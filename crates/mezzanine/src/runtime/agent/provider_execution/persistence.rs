@@ -44,8 +44,10 @@ pub(crate) fn execute_agent_provider_persistence_work(
     // Duplicate delivery is not failure of the genuine worker. Do not validate,
     // read, write, or emit an error that could consume its still-live generation.
     if !issuance.claim() {
+        let withdrawn_delivery = issuance.withdrawn();
         return Ok(RuntimeAgentProviderPersistenceOutcome {
-            duplicate_delivery: true,
+            duplicate_delivery: !withdrawn_delivery,
+            withdrawn_delivery,
             execution_failure: None,
             turn,
             generation,
@@ -70,6 +72,7 @@ pub(crate) fn execute_agent_provider_persistence_work(
         let snapshot = read.execute().map_err(|error| error.message().to_string());
         return Ok(RuntimeAgentProviderPersistenceOutcome {
             duplicate_delivery: false,
+            withdrawn_delivery: false,
             execution_failure: None,
             turn,
             generation,
@@ -93,6 +96,7 @@ pub(crate) fn execute_agent_provider_persistence_work(
         let sequence = read.next_sequence()?;
         return Ok(RuntimeAgentProviderPersistenceOutcome {
             duplicate_delivery: false,
+            withdrawn_delivery: false,
             execution_failure: None,
             turn,
             generation,
@@ -119,6 +123,7 @@ pub(crate) fn execute_agent_provider_persistence_work(
         }
         return Ok(RuntimeAgentProviderPersistenceOutcome {
             duplicate_delivery: false,
+            withdrawn_delivery: false,
             execution_failure: None,
             turn,
             generation,
@@ -263,6 +268,7 @@ pub(crate) fn execute_agent_provider_persistence_work(
 
     Ok(RuntimeAgentProviderPersistenceOutcome {
         duplicate_delivery: false,
+        withdrawn_delivery: false,
         execution_failure,
         turn,
         generation,

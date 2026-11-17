@@ -414,12 +414,7 @@ impl RuntimeSessionService {
         self.remove_agent_turn_model_profile(turn_id);
         self.agent.pending_agent_provider_tasks.remove(turn_id);
         self.agent.claimed_agent_provider_tasks.remove(turn_id);
-        self.agent
-            .pending_agent_provider_persistence
-            .remove(turn_id);
-        self.agent
-            .agent_provider_persistence_generations
-            .remove(turn_id);
+        self.clear_agent_provider_persistence_pending(turn_id);
         self.retire_completion_worker_deliveries(turn_id);
         self.clear_agent_provider_retry_attempt(turn_id);
         self.clear_blocked_agent_approvals_for_turn(turn_id);

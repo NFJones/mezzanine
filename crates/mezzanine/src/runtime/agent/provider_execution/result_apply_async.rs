@@ -330,10 +330,11 @@ impl RuntimeSessionService {
                 .as_ref()
                 .map(|root| super::super::issues::issue_action_project(self, turn, root))
                 .unwrap_or_default();
+            let (generation, issuance) = self.mark_agent_provider_persistence_phase(turn_id);
             let work = RuntimeAgentProviderPersistenceWork {
-                issuance: Default::default(),
+                issuance,
                 turn: turn.clone(),
-                generation: self.mark_agent_provider_persistence_pending(turn_id),
+                generation,
                 model_profile: model_profile.clone(),
                 provider_id: provider_id.to_string(),
                 execution: execution.clone(),
@@ -397,10 +398,11 @@ impl RuntimeSessionService {
         fork_read: Option<crate::runtime::control::RuntimeSubagentForkReadWork>,
         bookkeeping_read: Option<crate::runtime::RuntimeBookkeepingTranscriptReadWork>,
     ) {
+        let (generation, issuance) = self.mark_agent_provider_persistence_phase(&turn.turn_id);
         let work = RuntimeAgentProviderPersistenceWork {
-            issuance: Default::default(),
+            issuance,
             turn: turn.clone(),
-            generation: self.mark_agent_provider_persistence_pending(&turn.turn_id),
+            generation,
             model_profile: model_profile.clone(),
             provider_id: provider_id.to_string(),
             execution: execution.clone(),
@@ -431,6 +433,7 @@ impl RuntimeSessionService {
     ) -> Result<AgentTurnExecution> {
         let RuntimeAgentProviderPersistenceOutcome {
             duplicate_delivery: _,
+            withdrawn_delivery: _,
             execution_failure: _,
             turn,
             generation: _,

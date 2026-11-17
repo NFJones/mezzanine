@@ -456,6 +456,8 @@ pub(crate) struct RuntimeAgentProviderPersistenceOwner {
     pub(crate) turn: AgentTurnRecord,
     /// Exact worker generation admitted for this owner.
     pub(crate) generation: u64,
+    /// Same permanent phase cell carried by every delivery of the captured Work.
+    pub(crate) issuance: RuntimeProviderPersistenceIssuance,
 }
 
 impl RuntimeAgentProviderPersistenceOwner {
@@ -473,20 +475,37 @@ impl RuntimeAgentProviderPersistenceOwner {
 /// Claiming is permanent, including on validation or executor failure: replay
 /// must never be inferred from absence of an outcome. Equality is allocation
 /// identity and does not change when the worker claims it. This is an issuance
-/// fence, not budget/permission authority or custody of partial results.
+/// fence, not budget/permission authority or custody of partial results. Actor
+/// retirement may permanently withdraw only an unclaimed phase; it cannot
+/// cancel an issued worker or revoke individual actions inside that worker.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct RuntimeProviderPersistenceIssuance(std::sync::Arc<std::sync::atomic::AtomicBool>);
+pub(crate) struct RuntimeProviderPersistenceIssuance(std::sync::Arc<std::sync::atomic::AtomicU8>);
 
 impl RuntimeProviderPersistenceIssuance {
     pub(crate) fn claim(&self) -> bool {
         self.0
             .compare_exchange(
-                false,
-                true,
+                0,
+                1,
                 std::sync::atomic::Ordering::AcqRel,
                 std::sync::atomic::Ordering::Acquire,
             )
             .is_ok()
+    }
+
+    /// Orders withdrawal against the original worker's single claim. An issued
+    /// phase (1) remains issued; no failure/Stop can make it claimable again.
+    pub(crate) fn withdraw(&self) {
+        let _ = self.0.compare_exchange(
+            0,
+            2,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        );
+    }
+
+    pub(crate) fn withdrawn(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire) == 2
     }
 }
 
@@ -570,6 +589,8 @@ impl Eq for RuntimeProviderPersistenceFailure {}
 pub struct RuntimeAgentProviderPersistenceOutcome {
     /// Deny-only duplicate delivery marker: never consumes the original owner.
     pub(crate) duplicate_delivery: bool,
+    /// Exact phase retired before its first worker claim; no I/O was issued.
+    pub(crate) withdrawn_delivery: bool,
     /// Returned executor failure; preceding results remain real, later actions
     /// remain unissued. The actor retains this outcome without adopting/retrying.
     pub(crate) execution_failure: Option<RuntimeProviderPersistenceFailure>,

@@ -4255,29 +4255,53 @@ impl RuntimeSessionService {
     }
 
     /// Marks one validated provider turn as waiting on persistence settlement.
+    #[cfg(test)]
     pub(crate) fn mark_agent_provider_persistence_pending(&mut self, turn_id: &str) -> u64 {
+        self.mark_agent_provider_persistence_phase(turn_id).0
+    }
+
+    /// Captures the exact cell before any Work may leave the actor. Replacing
+    /// an unissued generation withdraws it, including already-drained clones.
+    fn mark_agent_provider_persistence_phase(
+        &mut self,
+        turn_id: &str,
+    ) -> (u64, super::agent_state::RuntimeProviderPersistenceIssuance) {
         self.agent.next_agent_provider_persistence_generation = self
             .agent
             .next_agent_provider_persistence_generation
             .saturating_add(1);
         let generation = self.agent.next_agent_provider_persistence_generation;
+        let issuance = super::agent_state::RuntimeProviderPersistenceIssuance::default();
         self.agent
             .pending_agent_provider_persistence
             .insert(turn_id.to_string());
         if let Some(turn) = self.agent_turn_ledger().turn(turn_id).cloned() {
-            self.agent.agent_provider_persistence_generations.insert(
+            let previous = self.agent.agent_provider_persistence_generations.insert(
                 turn_id.to_string(),
-                super::agent_state::RuntimeAgentProviderPersistenceOwner { turn, generation },
+                super::agent_state::RuntimeAgentProviderPersistenceOwner {
+                    turn,
+                    generation,
+                    issuance: issuance.clone(),
+                },
             );
+            if let Some(previous) = previous {
+                previous.issuance.withdraw();
+            }
+        } else {
+            issuance.withdraw();
         }
-        generation
+        (generation, issuance)
     }
 
     /// Clears one completed or cancelled provider persistence settlement.
     pub(crate) fn clear_agent_provider_persistence_pending(&mut self, turn_id: &str) -> bool {
-        self.agent
+        if let Some(owner) = self
+            .agent
             .agent_provider_persistence_generations
-            .remove(turn_id);
+            .remove(turn_id)
+        {
+            owner.issuance.withdraw();
+        }
         self.agent
             .pending_agent_provider_persistence
             .remove(turn_id)

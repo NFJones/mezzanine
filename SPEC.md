@@ -16670,6 +16670,13 @@ replace the retained cause/results or execute remaining candidates. This custody
 does not establish panic/cancellation recovery, stale-outcome acceptance,
 physical worker retirement, or per-action budget admission.
 
+The actor MUST share that phase's original issuance cell with captured Work.
+Retirement/replacement MUST permanently withdraw an unclaimed phase, including
+already-drained deliveries. A withdrawn delivery MUST perform no reads/writes
+and emit no settlement/failure for a replacement generation. Withdrawal MUST NOT
+cancel an already-claimed phase, reset issuance, infer physical retirement, or
+serve as per-action budget permission. Between-action fencing remains separate.
+
 The staged root activity observer MAY capture an already activated native binding
 and perform one coalesced read per namespace/root off actor. Adoption MUST match
 the original membership allocation, repository and query lifetime; a stale read

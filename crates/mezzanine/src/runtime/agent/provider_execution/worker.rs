@@ -255,7 +255,7 @@ impl RuntimeSessionService {
     ) -> Result<crate::runtime::RuntimeTransition> {
         // Even a directly submitted duplicate must not clear the genuine
         // generation, cancel its deadline, or adopt an empty substitute result.
-        if outcome.duplicate_delivery {
+        if outcome.duplicate_delivery || outcome.withdrawn_delivery {
             return Ok(crate::runtime::RuntimeTransition::default());
         }
         let turn_id = outcome.turn.turn_id.clone();

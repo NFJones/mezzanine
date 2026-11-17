@@ -1095,6 +1095,7 @@ async fn async_actor_persistence_validates_complete_action_frame_before_writes()
         "adoption_audit",
         "first_executor_error",
         "later_executor_error",
+        "stop_before_worker",
         "missing",
         "payload",
         "duplicate_result",
@@ -1211,6 +1212,16 @@ async fn async_actor_persistence_validates_complete_action_frame_before_writes()
                 work.memory_store.as_ref().unwrap().path(),
                 client_root.join("memory.sqlite")
             );
+            if fault == "stop_before_worker" {
+                // The actor already offered this exact Work, but its physical
+                // worker has not started. Genuine human Stop must withdraw
+                // that unissued phase, including deliveries already drained.
+                handle
+                    .execute_agent_shell_command(primary.clone(), "/stop".into())
+                    .await
+                    .unwrap();
+                assert!(!handle.agent_turn_is_running(&task.turn_id).await.unwrap());
+            }
             match fault {
                 "first_executor_error" | "later_executor_error" => {
                     // Fault only the actor-captured executor input. Canonical
@@ -1273,7 +1284,8 @@ async fn async_actor_persistence_validates_complete_action_frame_before_writes()
                     .id
                     .clear(),
                 "missing_batch" => work.execution.response.action_batch = None,
-                "none" | "duplicate_work" | "concurrent_work" | "adoption_audit" => {}
+                "none" | "duplicate_work" | "concurrent_work" | "adoption_audit"
+                | "stop_before_worker" => {}
                 _ => unreachable!(),
             }
             let repeated_work = work.clone();
@@ -1314,7 +1326,8 @@ async fn async_actor_persistence_validates_complete_action_frame_before_writes()
                 .unwrap();
                 (outcome, duplicate)
             };
-            assert!(duplicate.duplicate_delivery);
+            assert_eq!(duplicate.withdrawn_delivery, fault == "stop_before_worker");
+            assert_eq!(duplicate.duplicate_delivery, fault != "stop_before_worker");
             assert!(duplicate.memory_results.is_empty() && duplicate.issue_results.is_empty());
             assert!(
                 crate::host::async_runtime::side_effects::settle_agent_provider_persistence(
@@ -1360,7 +1373,23 @@ async fn async_actor_persistence_validates_complete_action_frame_before_writes()
             } else {
                 0
             };
-            if matches!(fault, "first_executor_error" | "later_executor_error") {
+            if fault == "stop_before_worker" {
+                assert_eq!(memory_count, 0, "stopped unissued phase wrote memory");
+                assert_eq!(count, 0, "stopped unissued phase wrote issues");
+                let outcome = outcome.unwrap();
+                assert!(outcome.withdrawn_delivery && !outcome.duplicate_delivery);
+                assert!(outcome.memory_results.is_empty() && outcome.issue_results.is_empty());
+                let mut batch = RuntimeEventBatch::new();
+                batch.push(RuntimeEvent::AgentProvider(
+                    AgentProviderEvent::PersistenceSettled {
+                        outcome: Box::new(outcome),
+                    },
+                ));
+                assert_eq!(
+                    handle.submit_runtime_events(batch).await.unwrap().applied,
+                    0
+                );
+            } else if matches!(fault, "first_executor_error" | "later_executor_error") {
                 let expected_issues = usize::from(fault == "later_executor_error");
                 assert_eq!(memory_count, 1);
                 assert_eq!(count, expected_issues as i64);

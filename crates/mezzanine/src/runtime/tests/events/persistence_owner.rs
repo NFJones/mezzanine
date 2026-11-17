@@ -5,6 +5,43 @@
 
 use super::*;
 
+/// Withdrawal is permanent only before the one original claim. The race has
+/// exactly one winner, never reopens issuance, and does not cancel an issued
+/// worker. This cell test is not per-action budget or physical-retirement proof.
+#[test]
+fn runtime_provider_persistence_withdrawal_orders_once_against_original_claim() {
+    use crate::runtime::agent_state::RuntimeProviderPersistenceIssuance;
+    let withdrawn = RuntimeProviderPersistenceIssuance::default();
+    withdrawn.withdraw();
+    assert!(withdrawn.withdrawn());
+    assert!(!withdrawn.clone().claim());
+    let issued = RuntimeProviderPersistenceIssuance::default();
+    assert!(issued.claim());
+    issued.withdraw();
+    assert!(!issued.withdrawn());
+    assert!(!issued.clone().claim());
+    for _ in 0..32 {
+        let original = RuntimeProviderPersistenceIssuance::default();
+        let delivery = original.clone();
+        let retirement = original.clone();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let other = barrier.clone();
+        let claimed = std::thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                barrier.wait();
+                delivery.claim()
+            });
+            other.wait();
+            retirement.withdraw();
+            worker.join().unwrap()
+        });
+        assert_eq!(original.withdrawn(), !claimed);
+        assert!(!original.claim());
+        original.withdraw();
+        assert_eq!(original.withdrawn(), !claimed);
+    }
+}
+
 /// A still-live persistence generation must not fail a replacement conversation
 /// or leave the original turn stranded after its pane binding changes.
 #[test]
@@ -272,6 +309,7 @@ fn empty_persistence_outcome(
 ) -> crate::runtime::RuntimeAgentProviderPersistenceOutcome {
     crate::runtime::RuntimeAgentProviderPersistenceOutcome {
         duplicate_delivery: false,
+        withdrawn_delivery: false,
         execution_failure: None,
         turn: turn.clone(),
         generation,

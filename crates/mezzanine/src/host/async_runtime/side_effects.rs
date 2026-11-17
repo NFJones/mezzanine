@@ -2320,7 +2320,7 @@ pub(super) async fn settle_agent_provider_persistence(
     .map_err(|error| {
         MezError::invalid_state(format!("provider persistence worker join failed: {error}"))
     })??;
-    Ok((!outcome.duplicate_delivery).then_some(outcome))
+    Ok((!outcome.duplicate_delivery && !outcome.withdrawn_delivery).then_some(outcome))
 }
 
 /// Atomically replaces one persistence target with a sibling temp-file rename.
