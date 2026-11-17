@@ -17,6 +17,15 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[test]
+fn budget_combined_journal_diagnostic_never_waits_for_a_held_lock() {
+    let pending = PendingProviderWireObservations::default();
+    let entries = pending.entries();
+    assert_eq!(pending.try_len(), None);
+    drop(entries);
+    assert_eq!(pending.try_len(), Some(0));
+}
+
 #[derive(Default)]
 struct ImmediateProvider {
     calls: AtomicUsize,

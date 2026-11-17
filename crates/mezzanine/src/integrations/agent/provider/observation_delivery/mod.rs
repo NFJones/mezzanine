@@ -434,6 +434,16 @@ impl PendingProviderWireObservations {
         self.entries().len()
     }
 
+    /// Failure diagnostics must not wait behind a producer's journal lock.
+    #[cfg(test)]
+    pub(crate) fn try_len(&self) -> Option<usize> {
+        match self.0.entries.try_lock() {
+            Ok(entries) => Some(entries.len()),
+            Err(std::sync::TryLockError::Poisoned(error)) => Some(error.into_inner().len()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.entries().is_empty()

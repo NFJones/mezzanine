@@ -80,6 +80,160 @@ pub(super) async fn endpoint(
 
 type Gate = Arc<(tokio::sync::Notify, tokio::sync::Notify)>;
 
+/// Observes original task handles, never replacement tasks or settlement proof.
+/// Labels are fixed here; request IDs, payloads and provider errors stay private.
+struct MonitorProbe {
+    family: &'static str,
+    task: tokio::task::AbortHandle,
+    observation: ProviderObservationOwner,
+}
+
+fn retirement_snapshot(
+    probes: &[MonitorProbe],
+    drains: &ProviderObservationDrains,
+    completed: [bool; 3],
+    sends: usize,
+) -> String {
+    let drains = match drains.try_lock() {
+        Ok(drains) => Some(drains),
+        Err(std::sync::TryLockError::Poisoned(error)) => Some(error.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    };
+    let families: Vec<_> = probes
+        .iter()
+        .map(|probe| {
+            let journal = drains
+                .as_ref()
+                .and_then(|drains| drains.get(&probe.observation))
+                .map(|drain| (drain.abort.is_finished(), drain.pending.try_len()));
+            format!(
+                "{}:monitor_task_finished={},journal_producer_task_finished_and_pending={journal:?}",
+                probe.family,
+                probe.task.is_finished(),
+            )
+        })
+        .collect();
+    format!(
+        "completed={completed:?},physical_submissions={sends},drain_map_available={},families=[{}]",
+        drains.is_some(),
+        families.join(";")
+    )
+}
+
+/// Failure-only snapshot of this private fixture, not durable-ACK inference.
+/// Existing-only/read-only and zero SQLite busy wait: diagnostics cannot create
+/// a missing store, retry a write or extend the original monitor allowance.
+fn receipt_snapshot(store: &TokenUsageStore) -> String {
+    let Ok(connection) = rusqlite::Connection::open_with_flags(
+        store.path(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) else {
+        return "receipt_snapshot_unavailable=open".into();
+    };
+    if connection.busy_timeout(Duration::ZERO).is_err() {
+        return "receipt_snapshot_unavailable=busy_policy".into();
+    }
+    let counts = connection.query_row(
+        "SELECT (SELECT COUNT(*) FROM budget_attempts), \
+         (SELECT COUNT(*) FROM budget_attempts WHERE terminal=0), \
+         (SELECT COUNT(*) FROM budget_admissions WHERE retired_receipt IS NULL), \
+         (SELECT COUNT(*) FROM budget_receipts)",
+        [],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        },
+    );
+    match counts {
+        Ok(counts) => format!("attempts_nonterminal_unretired_receipts={counts:?}"),
+        Err(_) => "receipt_snapshot_unavailable=query".into(),
+    }
+}
+
+/// A finished producer task is deliberately paired with an unfinished monitor:
+/// the snapshot must distinguish them without publishing the private owner key.
+#[tokio::test]
+async fn budget_combined_retirement_snapshot_distinguishes_tasks_without_owner_payloads() {
+    let (release, held) = tokio::sync::oneshot::channel::<()>();
+    let (entered, observed) = tokio::sync::oneshot::channel();
+    let monitor = tokio::spawn(async move {
+        entered.send(()).unwrap();
+        let _ = held.await;
+    });
+    observed.await.unwrap();
+    let producer = tokio::spawn(async {});
+    let abort = producer.abort_handle();
+    producer.await.unwrap();
+    let (_completion_sender, completion) = tokio::sync::oneshot::channel();
+    let key = ProviderObservationOwner::Title("PRIVATE_OWNER_KEY".into());
+    let drains: ProviderObservationDrains = Default::default();
+    drains.lock().unwrap().insert(
+        key.clone(),
+        ProviderObservationDrain {
+            abort,
+            completed: ProviderProducerCompletion::from(completion),
+            pending: Default::default(),
+            reported: None,
+        },
+    );
+    let probes = [MonitorProbe {
+        family: "title",
+        task: monitor.abort_handle(),
+        observation: key,
+    }];
+    let pending = retirement_snapshot(&probes, &drains, [true, true, false], 3);
+    let busy = {
+        let _guard = drains.lock().unwrap();
+        retirement_snapshot(&probes, &drains, [true, true, false], 3)
+    };
+    release.send(()).unwrap();
+    monitor.await.unwrap();
+    let finished = retirement_snapshot(&probes, &drains, [true; 3], 3);
+    assert!(
+        pending.contains("title:monitor_task_finished=false"),
+        "{pending}"
+    );
+    assert!(pending.contains("Some((true, Some(0)))"), "{pending}");
+    assert!(busy.contains("drain_map_available=false"), "{busy}");
+    assert!(
+        finished.contains("title:monitor_task_finished=true"),
+        "{finished}"
+    );
+    assert!(!format!("{pending}{busy}{finished}").contains("PRIVATE_OWNER_KEY"));
+}
+
+#[test]
+fn budget_combined_receipt_snapshot_is_existing_only_and_reports_unavailable_schema() {
+    let path = std::env::temp_dir().join(format!(
+        "mez-combined-diagnostic-{}",
+        crate::storage::token_usage::new_token_usage_event_id()
+    ));
+    std::fs::create_dir(&path).unwrap();
+    let mut root = super::super::super::budget_custody::FixtureRoot(Some(path.clone()));
+    let store = TokenUsageStore::new(path.join("PRIVATE_STORE.sqlite"));
+    let missing = receipt_snapshot(&store);
+    let created = store.path().exists();
+    store.initialize(1).unwrap();
+    let empty = receipt_snapshot(&store);
+    let unsupported = TokenUsageStore::new(path.join("PRIVATE_UNSUPPORTED.sqlite"));
+    drop(rusqlite::Connection::open(unsupported.path()).unwrap());
+    let unavailable = receipt_snapshot(&unsupported);
+    drop((store, unsupported));
+    root.cleanup();
+    assert_eq!(missing, "receipt_snapshot_unavailable=open");
+    assert!(!created, "read-only snapshot created a missing store");
+    assert_eq!(
+        empty,
+        "attempts_nonterminal_unretired_receipts=(0, 0, 0, 0)"
+    );
+    assert_eq!(unavailable, "receipt_snapshot_unavailable=query");
+    assert!(!format!("{missing}{empty}{unavailable}").contains("PRIVATE_"));
+}
+
 async fn next_gate(gates: &[Gate], seen: &[bool; 3]) -> usize {
     tokio::select! {
         _ = gates[0].0.notified(), if !seen[0] => 0,
@@ -153,6 +307,7 @@ async fn qualify(finite: bool, independent: bool) {
         .claim_agent_session_title_dispatch(&title_conversation, &id)
         .unwrap()
         .unwrap();
+    let title_attempt = title.task.attempt_id.clone();
     let title_root = title.budget_owner.as_ref().unwrap().member.root.clone();
     assert_eq!(title_root != member.root, independent);
     let gates: Vec<Gate> = (0..3)
@@ -180,6 +335,7 @@ async fn qualify(finite: bool, independent: bool) {
     let control = async {
         let mut workers = JoinSet::new();
         let mut owners = Default::default();
+        let mut probes = Vec::with_capacity(3);
         let exercise = std::panic::AssertUnwindSafe(async {
             let mut compactor = handle.claim_agent_compaction_task("%1".into(), generation).await.unwrap().unwrap();
             assert!(handle.drain_timer_side_effects(64).await.unwrap().iter().any(|effect| matches!(effect,
@@ -190,23 +346,27 @@ async fn qualify(finite: bool, independent: bool) {
             compactor.provider = compactor_provider;
             let child_agent = AgentId::opaque(child.turn.agent_id.clone()).unwrap();
             let child_owner = ProviderWorkerOwner::inference(child_agent.clone(), &child);
-            assert!(spawn_owned_agent_provider_worker(&mut workers, &mut owners, Some(child_owner),
+            let child_generation = child.claim_generation;
+            let task = spawn_owned_agent_provider_worker(&mut workers, &mut owners, Some(child_owner),
                 monitor_runtime_agent_provider_dispatch(handle.clone(), child_agent, child_turn.clone(), child, drains.clone())
-            ).is_some());
+            ).expect("original child producer registration refused");
+            probes.push(MonitorProbe { family: "descendant", task, observation: ProviderObservationOwner::Inference(child_turn.clone(), child_generation) });
             let compactor_owner = ProviderWorkerOwner::compaction(&compactor);
             let waiter = handle.clone();
-            assert!(spawn_owned_agent_provider_worker(&mut workers, &mut owners, Some(compactor_owner),
+            let task = spawn_owned_agent_provider_worker(&mut workers, &mut owners, Some(compactor_owner),
                 monitor_runtime_agent_compaction_dispatch(handle.clone(), "%1".into(), compactor, drains.clone(), move |dispatch, observer| {
                     execute_runtime_agent_compaction_dispatch_with_waiter(dispatch, observer, Some(waiter))
                 })
-            ).is_some());
+            ).expect("original compaction producer registration refused");
+            probes.push(MonitorProbe { family: "compactor", task, observation: ProviderObservationOwner::Compaction("%1".into(), generation) });
             let title_owner = ProviderWorkerOwner::title(&title);
             let waiter = handle.clone();
-            assert!(spawn_owned_agent_provider_worker(&mut workers, &mut owners, Some(title_owner),
+            let task = spawn_owned_agent_provider_worker(&mut workers, &mut owners, Some(title_owner),
                 monitor_runtime_agent_session_title_dispatch(handle.clone(), title, drains.clone(), move |dispatch, observer| {
                     Box::pin(execute_runtime_agent_session_title_dispatch_with_waiter(dispatch, observer, Some(waiter)))
                 })
-            ).is_some());
+            ).expect("original title producer registration refused");
+            probes.push(MonitorProbe { family: "title", task, observation: ProviderObservationOwner::Title(title_attempt) });
             let mut child_parked = false;
             tokio::time::timeout(Duration::from_secs(8), async {
                 loop {
@@ -241,7 +401,11 @@ async fn qualify(finite: bool, independent: bool) {
                 gates[next].1.notify_one();
             }
             let mut completed = [false; 3];
-            while let Some(result) = tokio::time::timeout(Duration::from_secs(10), workers.join_next()).await.expect("original monitor did not retire") {
+            while let Some(result) = tokio::time::timeout(Duration::from_secs(10), workers.join_next()).await.unwrap_or_else(|_| {
+                panic!("original monitor did not retire: {}; {}",
+                    retirement_snapshot(&probes, &drains, completed, sends.load(Ordering::SeqCst)),
+                    receipt_snapshot(&store));
+            }) {
                 let (event, _) = result.unwrap().unwrap().expect("original terminal event missing");
                 let index = match event {
                     RuntimeEvent::AgentProvider(AgentProviderEvent::BudgetSettled { completion, .. }) if matches!(completion.as_ref(), AgentProviderEvent::Completed { .. }) => 0,
