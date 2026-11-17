@@ -85,7 +85,8 @@ impl AsyncRuntimeSessionActor {
     /// remove it. Keeping this ordering here mirrors the timer worker contract.
     pub(super) fn track_runtime_timer_side_effect(&mut self, effect: &RuntimeSideEffect) {
         let (key, scheduled) = match effect {
-            RuntimeSideEffect::ScheduleTimer { key, .. } => (key, true),
+            RuntimeSideEffect::ScheduleTimer { key, .. }
+            | RuntimeSideEffect::ScheduleTimerAt { key, .. } => (key, true),
             RuntimeSideEffect::CancelTimer { key } => (key, false),
             _ => return,
         };
@@ -170,7 +171,32 @@ impl AsyncRuntimeSessionActor {
                 }
             }
             RuntimeTimerKind::ProviderPersistence => {
-                Self::track_owned_timer_key(&mut self.timers.provider_persistence, key, scheduled);
+                if scheduled {
+                    let deadline = match effect {
+                        RuntimeSideEffect::ScheduleTimerAt { deadline, .. } => *deadline,
+                        RuntimeSideEffect::ScheduleTimer { delay_ms, .. } => {
+                            tokio::time::Instant::now()
+                                + std::time::Duration::from_millis((*delay_ms).max(1))
+                        }
+                        _ => return,
+                    };
+                    self.timers
+                        .provider_persistence
+                        .insert(key.owner_id.clone(), (key.clone(), deadline));
+                } else if self
+                    .timers
+                    .provider_persistence
+                    .get(&key.owner_id)
+                    .is_some_and(|(current, _)| current == key)
+                    && !self
+                        .service
+                        .agent_provider_persistence_generation(&key.owner_id)
+                        .is_some_and(|generation| generation != key.generation)
+                {
+                    // The old generation's cancellation precedes enrollment of
+                    // its successor. Preserve their shared original deadline.
+                    self.timers.provider_persistence.remove(&key.owner_id);
+                }
             }
             RuntimeTimerKind::PanePipeHealth => {
                 Self::track_owned_timer_key(&mut self.timers.pane_pipe_health, key, scheduled);
@@ -619,7 +645,13 @@ impl AsyncRuntimeSessionActor {
         }
         let timer_schedules = incoming
             .iter()
-            .filter(|effect| matches!(effect, RuntimeSideEffect::ScheduleTimer { .. }))
+            .filter(|effect| {
+                matches!(
+                    effect,
+                    RuntimeSideEffect::ScheduleTimer { .. }
+                        | RuntimeSideEffect::ScheduleTimerAt { .. }
+                )
+            })
             .count();
         let timer_cancellations = incoming
             .iter()
@@ -820,7 +852,9 @@ impl AsyncRuntimeSessionActor {
         }
         if matches!(
             effect,
-            RuntimeSideEffect::ScheduleTimer { .. } | RuntimeSideEffect::CancelTimer { .. }
+            RuntimeSideEffect::ScheduleTimer { .. }
+                | RuntimeSideEffect::ScheduleTimerAt { .. }
+                | RuntimeSideEffect::CancelTimer { .. }
         ) {
             self.side_effect_routes.push_timer(effect);
             return;

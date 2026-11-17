@@ -1083,6 +1083,14 @@ pub enum RuntimeSideEffect {
         /// boundary and should remain aligned with the owning type invariant.
         delay_ms: u64,
     },
+    /// Schedule against an already captured monotonic deadline. Queue or worker
+    /// delay must not renew the original operation's finite time allowance.
+    ScheduleTimerAt {
+        /// Exact generation fenced by the runtime reducer.
+        key: RuntimeTimerKey,
+        /// Original deadline, not a relative delay restarted by the worker.
+        deadline: tokio::time::Instant,
+    },
     /// Cancel a runtime-owned timer.
     CancelTimer {
         /// Stores the key value for this data structure.

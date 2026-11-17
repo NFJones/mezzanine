@@ -566,7 +566,9 @@ impl RuntimeSideEffectRouter {
     pub(super) fn push_timer(&mut self, effect: RuntimeSideEffect) {
         debug_assert!(matches!(
             effect,
-            RuntimeSideEffect::ScheduleTimer { .. } | RuntimeSideEffect::CancelTimer { .. }
+            RuntimeSideEffect::ScheduleTimer { .. }
+                | RuntimeSideEffect::ScheduleTimerAt { .. }
+                | RuntimeSideEffect::CancelTimer { .. }
         ));
         self.timers.push_back(effect);
     }

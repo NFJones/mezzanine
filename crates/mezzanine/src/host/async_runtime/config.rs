@@ -540,7 +540,10 @@ pub(super) struct RuntimeTimerTracker {
     pub(super) next_provider_claim_generation: u64,
     pub(super) compaction_claim: HashSet<RuntimeTimerKey>,
     pub(super) compaction_retry: HashSet<RuntimeTimerKey>,
-    pub(super) provider_persistence: HashMap<String, RuntimeTimerKey>,
+    /// One original allowance for a response's consecutive persistence phases.
+    /// Generation replacement changes the key, never the captured deadline;
+    /// terminal cancellation/expiry removes the whole ownership record.
+    pub(super) provider_persistence: HashMap<String, (RuntimeTimerKey, tokio::time::Instant)>,
     pub(super) pane_pipe_health: HashMap<String, RuntimeTimerKey>,
     pub(super) synchronized_output: HashMap<String, RuntimeTimerKey>,
     /// One not-yet-offered recovery deadline per actual synchronized pane epoch.

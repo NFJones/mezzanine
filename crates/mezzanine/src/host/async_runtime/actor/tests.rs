@@ -22,6 +22,7 @@ mod completion_source_handoff;
 mod joined_dialogue;
 mod loop_reuse_continuation;
 mod loop_source_admission;
+mod provider_persistence_deadline;
 mod provider_retry_handoff;
 mod provider_source_handoff;
 mod raw_replay_bootstrap;

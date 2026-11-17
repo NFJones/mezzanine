@@ -5,6 +5,424 @@
 
 use super::super::*;
 
+/// Generation fencing must not renew the original persistence time allowance.
+#[tokio::test(flavor = "current_thread")]
+async fn async_actor_fork_persistence_deadline_survives_phase_change() {
+    persistence_deadline_after_fork(false, DeadlineFixtureFault::None).await;
+}
+
+/// A timer retained in the actor lane must already be due when finally offered.
+#[tokio::test(flavor = "current_thread")]
+async fn async_actor_fork_persistence_deadline_survives_delayed_timer_offer() {
+    persistence_deadline_after_fork(true, DeadlineFixtureFault::None).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeadlineFixtureFault {
+    None,
+    ForkObserverPanic,
+    TimerObserverPanic,
+    ElapsedBeforeContinuation,
+}
+
+/// Late read completion cannot offer a new writer ahead of an overdue timer.
+#[tokio::test(flavor = "current_thread")]
+async fn async_actor_fork_persistence_deadline_refuses_already_expired_continuation() {
+    persistence_deadline_after_fork(false, DeadlineFixtureFault::ElapsedBeforeContinuation).await;
+}
+
+/// The cleanup observer must own and join the original tasks after client unwind.
+#[tokio::test(flavor = "current_thread")]
+async fn async_actor_fork_persistence_deadline_fixture_joins_after_client_panic() {
+    for fault in [
+        DeadlineFixtureFault::ForkObserverPanic,
+        DeadlineFixtureFault::TimerObserverPanic,
+    ] {
+        persistence_deadline_after_fork(false, fault).await;
+    }
+}
+
+async fn persistence_deadline_after_fork(delay_offer: bool, fault: DeadlineFixtureFault) {
+    let root = std::env::temp_dir().join(format!(
+        "mez-fork-deadline-{}",
+        crate::storage::token_usage::new_token_usage_event_id()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    struct RetainedRoot(Option<std::path::PathBuf>);
+    impl Drop for RetainedRoot {
+        fn drop(&mut self) {
+            if let Some(root) = &self.0 {
+                eprintln!("fork deadline fixture retained: {}", root.display());
+            }
+        }
+    }
+    let mut retained = RetainedRoot(Some(root.clone()));
+    let store = AgentTranscriptStore::new(root.join("transcripts"));
+    let mut service = test_service();
+    service.set_config_root(root.clone());
+    service.set_agent_transcript_store(store.clone());
+    let primary = service
+        .attach_primary("primary", true, Size::new(100, 30).unwrap(), 120)
+        .unwrap();
+    service
+        .start_initial_pane_process(Some("cat >/dev/null"))
+        .unwrap();
+    let conversation = service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap()
+        .session_id
+        .clone();
+    store
+        .append(&mez_agent::TranscriptEntry {
+            conversation_id: conversation,
+            sequence: 1,
+            created_at_unix_seconds: 1,
+            role: mez_agent::TranscriptRole::User,
+            turn_id: "prior-turn".into(),
+            agent_id: "agent-%1".into(),
+            pane_id: "%1".into(),
+            content: "original parent history".into(),
+        })
+        .unwrap();
+    service
+        .agent_shell_store_mut()
+        .record_transcript_entries("%1", 1)
+        .unwrap();
+    service
+        .execute_agent_shell_command(&primary, "fork and record an issue")
+        .unwrap();
+    let task = service.pending_agent_provider_tasks()[0].clone();
+    let turn = service
+        .agent_turn_ledger()
+        .turn(&task.turn_id)
+        .unwrap()
+        .clone();
+    let execution = fork_issue_execution(&task, &turn);
+    let (handle, mut actor) = AsyncRuntimeActorFixture::from_service(service)
+        .build()
+        .unwrap();
+    let history = actor.retain_history_workers_for_tests();
+    let client_handle = handle.clone();
+    let paused = StdArc::new(std::sync::atomic::AtomicBool::new(false));
+    let client_paused = paused.clone();
+    // Keep the actual handles outside the client panic boundary. Borrowing a
+    // join never removes its handle until the result has been observed.
+    let fork_worker = StdArc::new(tokio::sync::Mutex::new(None));
+    let client_fork_worker = fork_worker.clone();
+    let timer_worker = StdArc::new(tokio::sync::Mutex::new(None));
+    let client_timer_worker = timer_worker.clone();
+    let fork_entered = StdArc::new(tokio::sync::Notify::new());
+    let (release_fork, fork_release) = std::sync::mpsc::sync_channel(1);
+    // This original handle stays outside the client panic boundary.
+    let clock = tokio::spawn(async {
+        loop {
+            tokio::task::yield_now().await;
+        }
+    });
+    let client = tokio::spawn(async move {
+        client_handle
+            .record_claimed_agent_provider_task_for_tests(task.turn_id.clone(), 1)
+            .await
+            .unwrap();
+        tokio::time::pause();
+        client_paused.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Keep automatic clock advancement out of physical blocking I/O. Only
+        // the two explicit advances below spend the captured timer allowance.
+        let start = tokio::time::Instant::now();
+        let mut batch = RuntimeEventBatch::new();
+        batch.push(RuntimeEvent::AgentProvider(AgentProviderEvent::Completed {
+            agent_id: AgentId::opaque(task.agent_id).unwrap(),
+            turn_id: task.turn_id,
+            claim_generation: 1,
+            execution: Box::new(execution),
+        }));
+        assert_eq!(
+            client_handle
+                .submit_runtime_events(batch)
+                .await
+                .unwrap()
+                .applied,
+            1
+        );
+        let (first_key, original_deadline) = client_handle
+            .drain_timer_side_effects(64)
+            .await
+            .unwrap()
+            .into_iter()
+            .find_map(|effect| match effect {
+                RuntimeSideEffect::ScheduleTimerAt { key, deadline }
+                    if key.kind == RuntimeTimerKind::ProviderPersistence =>
+                {
+                    Some((key, deadline))
+                }
+                _ => None,
+            })
+            .expect("first persistence deadline");
+        let delay_ms = u64::try_from(
+            original_deadline
+                .saturating_duration_since(start)
+                .as_millis(),
+        )
+        .unwrap();
+        let work = client_handle
+            .drain_persistence_side_effects(64)
+            .await
+            .unwrap()
+            .into_iter()
+            .find_map(|effect| match effect {
+                RuntimeSideEffect::SettleAgentProviderPersistence { work } => Some(work),
+                _ => None,
+            })
+            .unwrap();
+        assert!(work.fork_read.is_some());
+        let outcome = {
+            let mut owner = client_fork_worker.lock().await;
+            let entered = fork_entered.clone();
+            *owner = Some(tokio::task::spawn_blocking(move || {
+                if fault == DeadlineFixtureFault::ForkObserverPanic {
+                    entered.notify_one();
+                    fork_release.recv().unwrap();
+                }
+                crate::runtime::execute_agent_provider_persistence_work(*work)
+            }));
+            if fault == DeadlineFixtureFault::ForkObserverPanic {
+                fork_entered.notified().await;
+                panic!("injected fork observer panic");
+            }
+            let joined = owner.as_mut().unwrap().await;
+            owner.take();
+            joined
+        }
+        .unwrap()
+        .unwrap();
+        tokio::time::advance(Duration::from_millis(delay_ms / 4)).await;
+        if fault == DeadlineFixtureFault::ElapsedBeforeContinuation {
+            tokio::time::advance(
+                original_deadline.saturating_duration_since(tokio::time::Instant::now())
+                    + Duration::from_millis(1),
+            )
+            .await;
+        }
+        let mut batch = RuntimeEventBatch::new();
+        batch.push(RuntimeEvent::AgentProvider(
+            AgentProviderEvent::PersistenceSettled {
+                outcome: Box::new(outcome.clone()),
+            },
+        ));
+        assert_eq!(
+            client_handle
+                .submit_runtime_events(batch)
+                .await
+                .unwrap()
+                .applied,
+            1
+        );
+        // Stale original outcomes cannot consume the new generation or time.
+        let mut late = RuntimeEventBatch::new();
+        late.push(RuntimeEvent::AgentProvider(
+            AgentProviderEvent::PersistenceSettled {
+                outcome: Box::new(outcome),
+            },
+        ));
+        assert_eq!(
+            client_handle
+                .submit_runtime_events(late)
+                .await
+                .unwrap()
+                .applied,
+            0
+        );
+        if fault == DeadlineFixtureFault::ElapsedBeforeContinuation {
+            let offered = client_handle
+                .drain_persistence_side_effects(64)
+                .await
+                .unwrap();
+            assert!(
+                !offered.iter().any(|effect| matches!(
+                    effect,
+                    RuntimeSideEffect::SettleAgentProviderPersistence { .. }
+                )),
+                "already-expired continuation offered a new persistence worker"
+            );
+            return None;
+        }
+        let timers = client_handle.drain_timer_side_effects(64).await.unwrap();
+        let persistence_timers = timers
+            .into_iter()
+            .filter(|effect| match effect {
+                RuntimeSideEffect::ScheduleTimerAt { key, .. }
+                | RuntimeSideEffect::CancelTimer { key } => {
+                    key.kind == RuntimeTimerKind::ProviderPersistence
+                }
+                _ => false,
+            })
+            .collect::<Vec<_>>();
+        assert!(persistence_timers.iter().any(|effect| matches!(effect,
+            RuntimeSideEffect::CancelTimer { key } if key == &first_key)));
+        assert!(persistence_timers.iter().any(|effect| matches!(effect,
+            RuntimeSideEffect::ScheduleTimerAt { key, deadline } if key.generation != first_key.generation && *deadline == original_deadline)));
+        // Reoffer the genuine effects unchanged; unrelated child-shell timers
+        // are not an expiry oracle for this persistence-only service fixture.
+        client_handle
+            .queue_runtime_side_effects(persistence_timers)
+            .await
+            .unwrap();
+        let offered = StdArc::new(tokio::sync::Notify::new());
+        let timer_handle = client_handle.clone();
+        let offered_notice = offered.clone();
+        if delay_offer {
+            tokio::time::advance(
+                original_deadline.saturating_duration_since(tokio::time::Instant::now())
+                    + Duration::from_secs(1),
+            )
+            .await;
+        }
+        let mut timer_owner = client_timer_worker.lock().await;
+        *timer_owner = Some(tokio::spawn(async move {
+            run_async_runtime_timer_side_effect_service(
+                &timer_handle,
+                AsyncRuntimeSideEffectServiceConfig {
+                    max_polls: if delay_offer { 1 } else { 3 },
+                    drain_limit: 64,
+                    ..Default::default()
+                },
+                0,
+                move |polls, _| {
+                    if polls == 1 {
+                        offered_notice.notify_one();
+                    }
+                    false
+                },
+            )
+            .await
+        }));
+        if fault == DeadlineFixtureFault::TimerObserverPanic {
+            offered.notified().await;
+            panic!("injected timer observer panic");
+        }
+        if !delay_offer {
+            offered.notified().await;
+            tokio::time::advance(
+                original_deadline.saturating_duration_since(tokio::time::Instant::now())
+                    + Duration::from_millis(1),
+            )
+            .await;
+        }
+        // Poll the genuine service at this exact clock boundary; never wait
+        // until an erroneously renewed deadline could fire and hide the bug.
+        let mut report = None;
+        for _ in 0..128 {
+            if timer_owner.as_ref().unwrap().is_finished() {
+                report = Some(timer_owner.as_mut().unwrap().await);
+                timer_owner.take();
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        if report.is_none() {
+            timer_owner.as_ref().unwrap().abort();
+            let _ = timer_owner.as_mut().unwrap().await;
+            timer_owner.take();
+        }
+        report
+    });
+    let observation = async {
+        let result = client.await;
+        let timer_join = {
+            let mut owner = timer_worker.lock().await;
+            if let Some(timer) = owner.as_mut() {
+                timer.abort();
+                let joined = timer.await;
+                owner.take();
+                Some(joined)
+            } else {
+                None
+            }
+        };
+        clock.abort();
+        let _ = clock.await;
+        if paused.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::resume();
+        }
+        if fault == DeadlineFixtureFault::ForkObserverPanic {
+            release_fork.send(()).unwrap();
+        }
+        let fork_join = {
+            let mut owner = fork_worker.lock().await;
+            if let Some(worker) = owner.as_mut() {
+                let joined = worker.await;
+                owner.take();
+                Some(joined)
+            } else {
+                None
+            }
+        };
+        handle.shutdown().await.unwrap();
+        (result, fork_join, timer_join)
+    };
+    let (result, mut exit) = tokio::join!(observation, actor.run());
+    tokio::time::timeout(Duration::from_secs(30), history.join())
+        .await
+        .unwrap()
+        .unwrap();
+    let issue_count: i64 = if root.join("issues.sqlite").exists() {
+        let connection = rusqlite::Connection::open_with_flags(
+            root.join("issues.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        connection
+            .query_row("SELECT COUNT(*) FROM issues", [], |row| row.get(0))
+            .unwrap()
+    } else {
+        0
+    };
+    let pending = exit
+        .service
+        .agent_provider_persistence_progress_turn_ids()
+        .next()
+        .is_some();
+    exit.service.terminate_all_pane_processes().unwrap();
+    drop(exit);
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
+    assert!(!root.exists());
+    retained.0 = None;
+    let (result, fork_join, timer_join) = result;
+    assert_eq!(
+        issue_count, 0,
+        "unissued issue work cannot run during deadline expiry"
+    );
+    if fault == DeadlineFixtureFault::ElapsedBeforeContinuation {
+        assert!(fork_join.is_none() && timer_join.is_none());
+        assert!(result.unwrap().is_none());
+        assert!(!pending, "expired continuation retained its generation");
+        return;
+    }
+    if fault != DeadlineFixtureFault::None {
+        assert!(result.is_err_and(|error| error.is_panic()));
+        if fault == DeadlineFixtureFault::ForkObserverPanic {
+            fork_join.unwrap().unwrap().unwrap();
+            assert!(timer_join.is_none());
+        } else {
+            assert!(fork_join.is_none());
+            assert!(timer_join.unwrap().is_err_and(|error| error.is_cancelled()));
+        }
+        return;
+    }
+    assert!(fork_join.is_none() && timer_join.is_none());
+    let report = result.unwrap().map(|joined| joined.unwrap().unwrap());
+    assert!(
+        report.is_some_and(|report| report.fired == 1 && report.applied_events == 1),
+        "original deadline was renewed across continuation or timer delivery"
+    );
+    assert!(
+        !pending,
+        "the expired queued continuation must lose only its generation"
+    );
+}
+
 /// A MAAP fork completion must leave the actor responsive while its archive
 /// read waits, then allocate a child before admitting the later issue phase.
 /// Replaying the old worker outcome must not allocate another child or issue.
@@ -98,7 +516,7 @@ async fn async_actor_maap_fork_history_lock_preserves_phase_order() {
             .unwrap()
             .into_iter()
             .find_map(|effect| match effect {
-                RuntimeSideEffect::ScheduleTimer { key, .. }
+                RuntimeSideEffect::ScheduleTimerAt { key, .. }
                     if key.kind == RuntimeTimerKind::ProviderPersistence =>
                 {
                     Some(key)
@@ -174,14 +592,14 @@ async fn async_actor_maap_fork_history_lock_preserves_phase_order() {
         let second_lease = timers
             .into_iter()
             .find_map(|effect| match effect {
-                RuntimeSideEffect::ScheduleTimer { key, .. }
+                RuntimeSideEffect::ScheduleTimerAt { key, .. }
                     if key.kind == RuntimeTimerKind::ProviderPersistence =>
                 {
                     Some(key)
                 }
                 _ => None,
             })
-            .expect("later issue phase needs a fresh lease");
+            .expect("later issue phase needs a fresh generation on the original deadline");
         assert_ne!(second_lease.generation, first_lease.generation);
         let mut late = RuntimeEventBatch::new();
         late.push(RuntimeEvent::AgentProvider(
@@ -410,7 +828,7 @@ async fn run_terminal_bookkeeping_lock(expire: bool) {
                 .unwrap()
                 .into_iter()
                 .find_map(|effect| match effect {
-                    RuntimeSideEffect::ScheduleTimer { key, .. }
+                    RuntimeSideEffect::ScheduleTimerAt { key, .. }
                         if key.kind == RuntimeTimerKind::ProviderPersistence =>
                     {
                         Some(key)

@@ -2169,6 +2169,10 @@ fn apply_timer_side_effects(
                 active_timers.insert(key, Instant::now() + delay);
                 report.scheduled = report.scheduled.saturating_add(1);
             }
+            RuntimeSideEffect::ScheduleTimerAt { key, deadline } => {
+                active_timers.insert(key, deadline);
+                report.scheduled = report.scheduled.saturating_add(1);
+            }
             RuntimeSideEffect::CancelTimer { key } if active_timers.remove(&key).is_some() => {
                 report.cancelled = report.cancelled.saturating_add(1);
             }

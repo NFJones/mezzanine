@@ -403,6 +403,14 @@ is also inert. Failure does not reset issuance or authorize replay. This deliver
 fence does not retain partial results, qualify budget admission, or prove physical
 worker retirement after a caller drops observation.
 
+Consecutive persistence phases of one response retain the first actor-admitted
+absolute deadline. A fork-history phase cannot give a later memory/issue phase
+a fresh timeout, and delayed timer delivery does not move the deadline. An
+already-expired continuation is retired before another persistence worker is
+offered. Cancellation and expiry remain generation-qualified, and terminal
+retirement removes the timer metadata. These timer guarantees do not join an
+already-issued worker, recover undisclosed partial results, or authorize replay.
+
 When the actor accepts a memory/issue worker outcome, it retains that exact
 outcome and the pre-adoption source across fallible audit, presentation and
 continuation steps. Adoption failure leaves a turn-local refusal with the

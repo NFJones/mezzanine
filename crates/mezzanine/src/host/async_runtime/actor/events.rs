@@ -988,7 +988,12 @@ impl AsyncRuntimeSessionActor {
                 })
             }
             RuntimeTimerKind::ProviderPersistence => {
-                if self.timers.provider_persistence.get(&timer.key.owner_id) != Some(&timer.key) {
+                if !self
+                    .timers
+                    .provider_persistence
+                    .get(&timer.key.owner_id)
+                    .is_some_and(|(key, _)| key == &timer.key)
+                {
                     self.record_ignored_timer_event();
                     return Ok(RuntimeTransition::default());
                 }
@@ -1157,8 +1162,19 @@ impl AsyncRuntimeSessionActor {
         generation: u64,
     ) -> Vec<RuntimeSideEffect> {
         let key = RuntimeTimerKey::new(RuntimeTimerKind::ProviderPersistence, turn_id, generation);
-        if self.timers.provider_persistence.get(turn_id) == Some(&key) {
-            self.timers.provider_persistence.remove(turn_id);
+        if self
+            .timers
+            .provider_persistence
+            .get(turn_id)
+            .is_some_and(|(current, _)| current == &key)
+        {
+            if self
+                .service
+                .agent_provider_persistence_generation(turn_id)
+                .is_none()
+            {
+                self.timers.provider_persistence.remove(turn_id);
+            }
             vec![RuntimeSideEffect::CancelTimer { key }]
         } else {
             Vec::new()
@@ -2303,7 +2319,8 @@ impl AsyncRuntimeSessionActor {
         }
     }
 
-    /// Admits a lease for the current settlement phase before worker dispatch.
+    /// Admits the original response deadline for the current phase before dispatch.
+    /// A new generation or delayed timer-worker offer cannot renew this allowance.
     /// Failed admission retires only that undispatched generation, including
     /// a second memory/issue phase created after a fork-history continuation.
     fn admit_provider_settlement_deadline(
@@ -2314,11 +2331,41 @@ impl AsyncRuntimeSessionActor {
         let Some(generation) = self.service.agent_provider_persistence_generation(turn_id) else {
             return Ok(());
         };
-        let deadline = RuntimeSideEffect::ScheduleTimer {
+        let original_deadline = self
+            .timers
+            .provider_persistence
+            .get(turn_id)
+            .map(|(_, deadline)| *deadline)
+            .unwrap_or_else(|| {
+                tokio::time::Instant::now()
+                    + std::time::Duration::from_millis(
+                        super::DEFAULT_PROVIDER_PERSISTENCE_TIMEOUT_MS,
+                    )
+            });
+        if original_deadline <= tokio::time::Instant::now() {
+            self.timers.provider_persistence.remove(turn_id);
+            self.service
+                .retire_queued_provider_settlement(turn_id, generation);
+            self.side_effect_routes
+                .retire_queued_provider_settlement(turn_id, generation);
+            transition.side_effects.retain(|effect| {
+                !matches!(effect, RuntimeSideEffect::SettleAgentProviderPersistence { work }
+                    if work.turn.turn_id == turn_id && work.generation == generation)
+            });
+            let failure = self.service.apply_agent_provider_persistence_failed_transition(
+                turn_id, generation, "persistence_timeout", "persistence_timeout",
+                "original persistence deadline elapsed before continuation admission; earlier writes may have committed and must not be replayed",
+            )?;
+            transition.applied |= failure.applied;
+            transition.side_effects.extend(failure.side_effects);
+            return Ok(());
+        }
+        let deadline = RuntimeSideEffect::ScheduleTimerAt {
             key: RuntimeTimerKey::new(RuntimeTimerKind::ProviderPersistence, turn_id, generation),
-            delay_ms: super::DEFAULT_PROVIDER_PERSISTENCE_TIMEOUT_MS,
+            deadline: original_deadline,
         };
         if let Err(error) = self.queue_runtime_side_effects(vec![deadline]) {
+            self.timers.provider_persistence.remove(turn_id);
             self.service
                 .retire_queued_provider_settlement(turn_id, generation);
             self.side_effect_routes

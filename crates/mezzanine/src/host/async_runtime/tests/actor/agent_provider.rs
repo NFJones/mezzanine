@@ -1026,7 +1026,7 @@ async fn run_provider_persistence_handoff(saturate_deadline: bool) {
                     .unwrap()
                     .iter()
                     .all(
-                        |effect| !matches!(effect, RuntimeSideEffect::ScheduleTimer { key, .. }
+                        |effect| !matches!(effect, RuntimeSideEffect::ScheduleTimerAt { key, .. }
                     if key.kind == RuntimeTimerKind::ProviderPersistence)
                     )
             );
@@ -1050,7 +1050,7 @@ async fn run_provider_persistence_handoff(saturate_deadline: bool) {
             .unwrap()
             .into_iter()
             .find_map(|effect| match effect {
-                RuntimeSideEffect::ScheduleTimer { key, .. }
+                RuntimeSideEffect::ScheduleTimerAt { key, .. }
                     if key.kind == RuntimeTimerKind::ProviderPersistence =>
                 {
                     Some(key)

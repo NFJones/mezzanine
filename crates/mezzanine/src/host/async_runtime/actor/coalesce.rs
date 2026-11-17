@@ -454,6 +454,7 @@ pub(super) fn runtime_side_effect_kind(effect: &RuntimeSideEffect) -> &'static s
         RuntimeSideEffect::TerminatePane { .. } => "terminate-pane",
         RuntimeSideEffect::RenderClient { .. } => "render-client",
         RuntimeSideEffect::ScheduleTimer { .. } => "schedule-timer",
+        RuntimeSideEffect::ScheduleTimerAt { .. } => "schedule-timer",
         RuntimeSideEffect::CancelTimer { .. } => "cancel-timer",
         RuntimeSideEffect::ReadHostClipboard { .. } => "read-host-clipboard",
         RuntimeSideEffect::RefreshStatusPill { .. } => "refresh-status-pill",

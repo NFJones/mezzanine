@@ -151,6 +151,7 @@ async fn async_timer_side_effect_service_cancels_scheduled_timers() {
 
     let client = async {
         let key = RuntimeTimerKey::new(RuntimeTimerKind::CursorBlink, "primary", 9);
+        let absolute = RuntimeTimerKey::new(RuntimeTimerKind::CursorBlink, "absolute", 10);
         let queued = handle
             .queue_runtime_side_effects(vec![
                 RuntimeSideEffect::ScheduleTimer {
@@ -158,10 +159,15 @@ async fn async_timer_side_effect_service_cancels_scheduled_timers() {
                     delay_ms: 1,
                 },
                 RuntimeSideEffect::CancelTimer { key },
+                RuntimeSideEffect::ScheduleTimerAt {
+                    key: absolute.clone(),
+                    deadline: tokio::time::Instant::now() + Duration::from_millis(1),
+                },
+                RuntimeSideEffect::CancelTimer { key: absolute },
             ])
             .await
             .unwrap();
-        assert_eq!(queued, 2);
+        assert_eq!(queued, 4);
 
         let timer = run_async_runtime_timer_side_effect_service(
             &handle,
@@ -179,9 +185,9 @@ async fn async_timer_side_effect_service_cancels_scheduled_timers() {
         };
         let (report, ()) = tokio::join!(timer, clock);
         let report = report.unwrap();
-        assert_eq!(report.drained, 2);
-        assert_eq!(report.scheduled, 1);
-        assert_eq!(report.cancelled, 1);
+        assert_eq!(report.drained, 4);
+        assert_eq!(report.scheduled, 2);
+        assert_eq!(report.cancelled, 2);
         assert_eq!(report.fired, 0);
         assert_eq!(report.submitted_events, 0);
         handle.shutdown().await.unwrap();
@@ -189,6 +195,6 @@ async fn async_timer_side_effect_service_cancels_scheduled_timers() {
 
     let ((), exit) = tokio::join!(client, actor.run());
     assert!(exit.commands_processed >= 4);
-    assert_eq!(exit.metrics.runtime_timer_schedules_queued, 1);
-    assert_eq!(exit.metrics.runtime_timer_cancellations_queued, 1);
+    assert_eq!(exit.metrics.runtime_timer_schedules_queued, 2);
+    assert_eq!(exit.metrics.runtime_timer_cancellations_queued, 2);
 }

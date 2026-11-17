@@ -16639,6 +16639,15 @@ issuance or authorize replay. This delivery fence alone does not establish
 per-action budget authority, retained partial-result custody, or physical worker
 retirement after observation is dropped.
 
+Consecutive provider-persistence phases for one response MUST retain the first
+actor-admitted absolute deadline. Generation replacement, actor queue residence
+and delayed timer-service delivery MUST NOT renew that allowance. An already
+expired continuation MUST NOT offer another persistence worker. Timer expiry
+and cancellation MUST match the exact tracked generation; terminal retirement
+MUST discard that response's timer metadata. This timer contract does not prove
+physical worker retirement, preserve undisclosed partial results, or authorize
+effect replay or budget-driven continuation.
+
 After accepting a memory/issue persistence outcome, the actor MUST retain the
 exact issued outcome and pre-adoption source across fallible audit, presentation
 and continuation. Adoption refusal MUST preserve those results and the causal
