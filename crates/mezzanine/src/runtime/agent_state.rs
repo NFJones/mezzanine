@@ -539,11 +539,40 @@ pub struct RuntimeAgentProviderPersistenceWork {
     pub settled_action_results_before_persistence: Vec<mez_agent::ActionResult>,
 }
 
+/// Original returned executor error, retained by allocation alongside partial
+/// results. Equality identifies the same captured failure, not equivalent text.
+/// This is diagnostic custody, never a retry or continuation capability.
+#[derive(Clone)]
+pub(crate) struct RuntimeProviderPersistenceFailure {
+    pub(crate) result_index: usize,
+    pub(crate) error: std::sync::Arc<crate::error::MezError>,
+}
+
+impl std::fmt::Debug for RuntimeProviderPersistenceFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RuntimeProviderPersistenceFailure")
+            .field("result_index", &self.result_index)
+            .field("kind", &self.error.kind())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for RuntimeProviderPersistenceFailure {
+    fn eq(&self, other: &Self) -> bool {
+        self.result_index == other.result_index && std::sync::Arc::ptr_eq(&self.error, &other.error)
+    }
+}
+
+impl Eq for RuntimeProviderPersistenceFailure {}
+
 /// Actor-side metadata produced while settling provider persistence actions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeAgentProviderPersistenceOutcome {
     /// Deny-only duplicate delivery marker: never consumes the original owner.
     pub(crate) duplicate_delivery: bool,
+    /// Returned executor failure; preceding results remain real, later actions
+    /// remain unissued. The actor retains this outcome without adopting/retrying.
+    pub(crate) execution_failure: Option<RuntimeProviderPersistenceFailure>,
     /// Running turn that owned the validated persistence work.
     pub turn: AgentTurnRecord,
     /// Exact persistence settlement generation for rejecting late worker results.

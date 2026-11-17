@@ -16661,6 +16661,15 @@ An existing first-refusal source/cause MUST NOT be overwritten. Retained copies
 MUST NOT authorize replay or continuation. This accepted-outcome custody does not
 establish worker-side partial-result retention or acceptance of stale outcomes.
 
+A returned memory/issue executor error MUST preserve the original error and
+preceding issued results in the worker outcome, and MUST stop later candidates.
+After exact owner acceptance the actor MUST retain that partial outcome in its
+existing local no-replay refusal, not fabricate a failed execution, rollback,
+action result, or successful audit/publication. Duplicate delivery MUST NOT
+replace the retained cause/results or execute remaining candidates. This custody
+does not establish panic/cancellation recovery, stale-outcome acceptance,
+physical worker retirement, or per-action budget admission.
+
 The staged root activity observer MAY capture an already activated native binding
 and perform one coalesced read per namespace/root off actor. Adoption MUST match
 the original membership allocation, repository and query lifetime; a stale read

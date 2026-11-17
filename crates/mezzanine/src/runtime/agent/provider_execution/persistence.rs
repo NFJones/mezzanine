@@ -7,7 +7,9 @@
 //! results for actor-owned audit, presentation, scheduler, and continuation
 //! application. The complete captured action identity frame is checked before
 //! any memory/issue effects. This structural check is not budget admission,
-//! argument validation, or permission to replay an issued action.
+//! argument validation, or permission to replay an issued action. Returned
+//! executor errors retain preceding results and the original error; later
+//! candidates remain unissued. Panic/cancellation custody is not provided here.
 
 use super::super::{
     ActionStatus, AgentActionPayload, AgentTurnState, MezError, Result,
@@ -44,6 +46,7 @@ pub(crate) fn execute_agent_provider_persistence_work(
     if !issuance.claim() {
         return Ok(RuntimeAgentProviderPersistenceOutcome {
             duplicate_delivery: true,
+            execution_failure: None,
             turn,
             generation,
             model_profile,
@@ -67,6 +70,7 @@ pub(crate) fn execute_agent_provider_persistence_work(
         let snapshot = read.execute().map_err(|error| error.message().to_string());
         return Ok(RuntimeAgentProviderPersistenceOutcome {
             duplicate_delivery: false,
+            execution_failure: None,
             turn,
             generation,
             model_profile,
@@ -89,6 +93,7 @@ pub(crate) fn execute_agent_provider_persistence_work(
         let sequence = read.next_sequence()?;
         return Ok(RuntimeAgentProviderPersistenceOutcome {
             duplicate_delivery: false,
+            execution_failure: None,
             turn,
             generation,
             model_profile,
@@ -114,6 +119,7 @@ pub(crate) fn execute_agent_provider_persistence_work(
         }
         return Ok(RuntimeAgentProviderPersistenceOutcome {
             duplicate_delivery: false,
+            execution_failure: None,
             turn,
             generation,
             model_profile,
@@ -171,78 +177,93 @@ pub(crate) fn execute_agent_provider_persistence_work(
 
     let mut projected_results = execution.action_results.clone();
     let mut memory_results = Vec::new();
-    for (index, pending) in execution.action_results.iter().enumerate() {
-        if pending.status != ActionStatus::Running
-            || !matches!(pending.action_type, "memory_search" | "memory_store")
-        {
-            continue;
-        }
-        let action = batch
-            .actions
-            .iter()
-            .find(|action| action.id == pending.action_id)
-            .ok_or_else(|| {
-                MezError::invalid_state("running memory result does not match an action")
-            })?;
-        let result = super::super::memory::execute_memory_action_with_context(
-            &turn,
-            action,
-            memory_enabled,
-            memory_store.as_ref(),
-            &memory_scopes,
-            memory_default_ttl_days,
-        )?;
-        projected_results[index] = result.clone();
-        memory_results.push((index, result));
-    }
-
-    let projected_state =
-        runtime_agent_turn_state_from_action_results(&projected_results, execution.final_turn);
     let mut issue_results = Vec::new();
     let mut issue_records_changed = false;
-    if projected_state == AgentTurnState::Running {
+    let mut result_index = 0;
+    // Keep the partial outcome outside the fallible suffix. A returned error
+    // is not proof the failing executor had no effects, and never grants replay.
+    let executed = (|| -> Result<()> {
         for (index, pending) in execution.action_results.iter().enumerate() {
             if pending.status != ActionStatus::Running
-                || !matches!(
-                    pending.action_type,
-                    "issue_add" | "issue_update" | "issue_query" | "issue_delete"
-                )
+                || !matches!(pending.action_type, "memory_search" | "memory_store")
             {
                 continue;
             }
+            result_index = index;
             let action = batch
                 .actions
                 .iter()
                 .find(|action| action.id == pending.action_id)
                 .ok_or_else(|| {
-                    MezError::invalid_state("running issue result does not match an action")
+                    MezError::invalid_state("running memory result does not match an action")
                 })?;
-            if !matches!(
-                action.payload,
-                AgentActionPayload::IssueAdd { .. }
-                    | AgentActionPayload::IssueUpdate { .. }
-                    | AgentActionPayload::IssueQuery { .. }
-                    | AgentActionPayload::IssueDelete { .. }
-            ) {
-                return Err(MezError::invalid_state(
-                    "running issue result has a non-issue action payload",
-                ));
-            }
-            let (result, changed) = super::super::issues::execute_issue_action_with_context(
+            let result = super::super::memory::execute_memory_action_with_context(
                 &turn,
                 action,
-                issues_enabled,
-                issue_store.as_ref(),
-                &issue_project,
-                &mut issue_query_freshness,
+                memory_enabled,
+                memory_store.as_ref(),
+                &memory_scopes,
+                memory_default_ttl_days,
             )?;
-            issue_records_changed = issue_records_changed || changed;
-            issue_results.push((index, result));
+            projected_results[index] = result.clone();
+            memory_results.push((index, result));
         }
-    }
+
+        let projected_state =
+            runtime_agent_turn_state_from_action_results(&projected_results, execution.final_turn);
+        if projected_state == AgentTurnState::Running {
+            for (index, pending) in execution.action_results.iter().enumerate() {
+                if pending.status != ActionStatus::Running
+                    || !matches!(
+                        pending.action_type,
+                        "issue_add" | "issue_update" | "issue_query" | "issue_delete"
+                    )
+                {
+                    continue;
+                }
+                result_index = index;
+                let action = batch
+                    .actions
+                    .iter()
+                    .find(|action| action.id == pending.action_id)
+                    .ok_or_else(|| {
+                        MezError::invalid_state("running issue result does not match an action")
+                    })?;
+                if !matches!(
+                    action.payload,
+                    AgentActionPayload::IssueAdd { .. }
+                        | AgentActionPayload::IssueUpdate { .. }
+                        | AgentActionPayload::IssueQuery { .. }
+                        | AgentActionPayload::IssueDelete { .. }
+                ) {
+                    return Err(MezError::invalid_state(
+                        "running issue result has a non-issue action payload",
+                    ));
+                }
+                let (result, changed) = super::super::issues::execute_issue_action_with_context(
+                    &turn,
+                    action,
+                    issues_enabled,
+                    issue_store.as_ref(),
+                    &issue_project,
+                    &mut issue_query_freshness,
+                )?;
+                issue_records_changed = issue_records_changed || changed;
+                issue_results.push((index, result));
+            }
+        }
+        Ok(())
+    })();
+    let execution_failure = executed.err().map(|error| {
+        crate::runtime::agent_state::RuntimeProviderPersistenceFailure {
+            result_index,
+            error: std::sync::Arc::new(error),
+        }
+    });
 
     Ok(RuntimeAgentProviderPersistenceOutcome {
         duplicate_delivery: false,
+        execution_failure,
         turn,
         generation,
         model_profile,

@@ -269,6 +269,19 @@ impl RuntimeSessionService {
         };
         let model_profile = outcome.model_profile.clone();
         let provider_id = outcome.provider_id.clone();
+        if let Some(failure) = &outcome.execution_failure {
+            // This is an original worker outcome, not a new failed execution.
+            // Even the failing executor may have uncertain partial effects.
+            // Retain exact evidence before any audit/presentation, never apply
+            // the remaining Running candidates or regenerate the source.
+            let source = self.capture_provider_persistence_failure_source(&turn, &outcome);
+            self.retain_provider_persistence_adoption_refusal(source, &failure.error);
+            return Ok(self.runtime_pane_transition_with_render(
+                &turn.pane_id,
+                true,
+                Some(crate::runtime::RenderInvalidationReason::PaneOutput),
+            ));
+        }
         // The worker has already produced these results. Keep them, and the
         // source before any fallible audit/presentation/continuation, even if
         // those later stages cannot adopt the local execution. Read-only

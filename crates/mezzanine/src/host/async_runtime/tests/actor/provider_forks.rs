@@ -1093,6 +1093,8 @@ async fn async_actor_persistence_validates_complete_action_frame_before_writes()
         "duplicate_work",
         "concurrent_work",
         "adoption_audit",
+        "first_executor_error",
+        "later_executor_error",
         "missing",
         "payload",
         "duplicate_result",
@@ -1162,7 +1164,12 @@ async fn async_actor_persistence_validates_complete_action_frame_before_writes()
             },
         };
         execution.request.memory_actions_enabled = true;
-        let actions = vec![memory, first, second];
+        let mut actions = vec![memory, first, second];
+        if matches!(fault, "first_executor_error" | "later_executor_error") {
+            let mut unissued = actions[2].clone();
+            unissued.id = "unissued-third-issue".into();
+            actions.push(unissued);
+        }
         execution.action_results = actions
             .iter()
             .map(|action| mez_agent::ActionResult::running(&turn, action, Vec::new(), None))
@@ -1205,6 +1212,28 @@ async fn async_actor_persistence_validates_complete_action_frame_before_writes()
                 client_root.join("memory.sqlite")
             );
             match fault {
+                "first_executor_error" | "later_executor_error" => {
+                    // Fault only the actor-captured executor input. Canonical
+                    // wire validation already rejects this enum; this tests
+                    // partial-result custody, not a wire-validation bypass.
+                    let index = if fault == "first_executor_error" {
+                        1
+                    } else {
+                        2
+                    };
+                    let mez_agent::AgentActionPayload::IssueAdd { kind, .. } = &mut work
+                        .execution
+                        .response
+                        .action_batch
+                        .as_mut()
+                        .unwrap()
+                        .actions[index]
+                        .payload
+                    else {
+                        panic!("original issue action")
+                    };
+                    *kind = "invalid-internal-kind".into();
+                }
                 "missing" => work.execution.action_results[2].action_id = "absent".into(),
                 "payload" => {
                     work.execution
@@ -1331,7 +1360,92 @@ async fn async_actor_persistence_validates_complete_action_frame_before_writes()
             } else {
                 0
             };
-            if matches!(
+            if matches!(fault, "first_executor_error" | "later_executor_error") {
+                let expected_issues = usize::from(fault == "later_executor_error");
+                assert_eq!(memory_count, 1);
+                assert_eq!(count, expected_issues as i64);
+                let outcome = outcome.expect("executor error must retain earlier issued results");
+                assert_eq!(outcome.memory_results.len(), 1);
+                assert_eq!(outcome.issue_results.len(), expected_issues);
+                let failure = outcome.execution_failure.as_ref().unwrap();
+                assert_eq!(failure.result_index, expected_issues + 1);
+                assert_eq!(
+                    failure.error.kind(),
+                    crate::error::MezErrorKind::InvalidArgs
+                );
+                assert_eq!(failure.error.message(), "issue kind must be defect or task");
+                assert!(outcome.issue_records_changed == (expected_issues != 0));
+                assert!(
+                    outcome
+                        .memory_results
+                        .iter()
+                        .chain(&outcome.issue_results)
+                        .all(|(_, result)| result.status == mez_agent::ActionStatus::Succeeded)
+                );
+                // No invented result for the failing or skipped candidate.
+                assert!(
+                    outcome.execution.action_results[expected_issues + 1..]
+                        .iter()
+                        .all(|result| result.status == mez_agent::ActionStatus::Running)
+                );
+                for applied in [1, 0] {
+                    let mut batch = RuntimeEventBatch::new();
+                    batch.push(RuntimeEvent::AgentProvider(
+                        AgentProviderEvent::PersistenceSettled {
+                            outcome: Box::new(outcome.clone()),
+                        },
+                    ));
+                    assert_eq!(
+                        handle.submit_runtime_events(batch).await.unwrap().applied,
+                        applied
+                    );
+                    assert!(
+                        handle
+                            .provider_persistence_audit_probe_for_tests(outcome.clone(), None)
+                            .await
+                            .unwrap(),
+                        "partial outcome or original cause was lost"
+                    );
+                }
+                assert!(
+                    handle
+                        .drain_agent_provider_dispatch_side_effects(64)
+                        .await
+                        .unwrap()
+                        .is_empty(),
+                    "partial failure admitted another inference"
+                );
+                assert!(
+                    !handle
+                        .drain_persistence_side_effects(64)
+                        .await
+                        .unwrap()
+                        .iter()
+                        .any(|effect| matches!(
+                            effect,
+                            RuntimeSideEffect::SettleAgentProviderPersistence { .. }
+                        )),
+                    "partial failure reissued unexecuted candidates"
+                );
+                let connection = client_root.join("issues.sqlite").exists().then(|| {
+                    rusqlite::Connection::open_with_flags(
+                        client_root.join("issues.sqlite"),
+                        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                    )
+                    .unwrap()
+                });
+                let after = connection
+                    .as_ref()
+                    .map(|connection| {
+                        connection
+                            .query_row("SELECT COUNT(*) FROM issues", [], |row| {
+                                row.get::<_, i64>(0)
+                            })
+                            .unwrap()
+                    })
+                    .unwrap_or(0);
+                assert_eq!(after, count);
+            } else if matches!(
                 fault,
                 "none" | "duplicate_work" | "concurrent_work" | "adoption_audit"
             ) {

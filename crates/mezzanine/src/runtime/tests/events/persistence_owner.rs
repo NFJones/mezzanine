@@ -272,6 +272,7 @@ fn empty_persistence_outcome(
 ) -> crate::runtime::RuntimeAgentProviderPersistenceOutcome {
     crate::runtime::RuntimeAgentProviderPersistenceOutcome {
         duplicate_delivery: false,
+        execution_failure: None,
         turn: turn.clone(),
         generation,
         model_profile: runtime_model_profile("runtime-batch", "test"),

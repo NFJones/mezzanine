@@ -431,6 +431,7 @@ impl RuntimeSessionService {
     ) -> Result<AgentTurnExecution> {
         let RuntimeAgentProviderPersistenceOutcome {
             duplicate_delivery: _,
+            execution_failure: _,
             turn,
             generation: _,
             model_profile,

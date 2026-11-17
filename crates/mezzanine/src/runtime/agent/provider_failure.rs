@@ -138,11 +138,16 @@ impl RuntimeSessionService {
             .provider_failure_refusals
             .get(&expected.turn.turn_id)
             .filter(|refusal| {
-                refusal.cause.kind() == crate::error::MezErrorKind::Forbidden
-                    && refusal
-                        .cause
-                        .message()
-                        .contains("audit logging is required but disabled")
+                if let Some(failure) = &expected.execution_failure {
+                    refusal.cause.kind() == failure.error.kind()
+                        && refusal.cause.message() == failure.error.message()
+                } else {
+                    refusal.cause.kind() == crate::error::MezErrorKind::Forbidden
+                        && refusal
+                            .cause
+                            .message()
+                            .contains("audit logging is required but disabled")
+                }
             })
             .and_then(|refusal| refusal.source.persistence_outcome.as_deref())
             == Some(expected)
