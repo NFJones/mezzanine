@@ -260,6 +260,155 @@ fn runtime_provider_persistence_failure_is_exact_generation_and_once() {
     );
 }
 
+/// A genuine primary Pause arriving after one physical result must prevent
+/// offering another original persistence action. Explicit Resume supersedes
+/// that unissued sibling rather than implicitly executing it.
+#[tokio::test]
+async fn runtime_provider_persistence_step_honors_pause_before_next_offer() {
+    let root = std::env::temp_dir().join(format!(
+        "mez-persistence-pause-{}",
+        crate::storage::token_usage::new_token_usage_event_id()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let client_root = root.clone();
+    let result = tokio::spawn(async move {
+        let root = client_root;
+        let (mut service, turn, _) = persistence_fixture();
+        service.set_config_root(root.clone());
+        service.session.set_pane_live_state("%1", false).unwrap();
+        service.use_provider_settlement_effect_adapter();
+        service.clear_agent_provider_persistence_pending(&turn.turn_id);
+        let primary = service
+            .session()
+            .clients()
+            .iter()
+            .find(|client| service.session().is_attached_primary(&client.id))
+            .unwrap()
+            .id
+            .clone();
+        let action = |id: &str, payload| mez_agent::AgentAction {
+            id: id.into(),
+            payload,
+        };
+        let actions = vec![
+            action(
+                "memory",
+                mez_agent::AgentActionPayload::MemoryStore {
+                    kind: "fact".into(),
+                    priority: Some(50),
+                    scope: Some("global".into()),
+                    keywords: vec!["fixture".into()],
+                    content: "Generated pause fixture fact.".into(),
+                    expires_in_days: Some(1),
+                },
+            ),
+            action(
+                "issue",
+                mez_agent::AgentActionPayload::IssueAdd {
+                    kind: "task".into(),
+                    state: None,
+                    priority: None,
+                    title: "Unissued fixture issue".into(),
+                    body: None,
+                    notes: None,
+                    depends_on: Vec::new(),
+                },
+            ),
+        ];
+        let mut execution = empty_persistence_outcome(&turn, 0).execution;
+        execution.final_turn = false;
+        execution.terminal_state = AgentTurnState::Running;
+        execution.action_results = actions
+            .iter()
+            .map(|action| mez_agent::ActionResult::running(&turn, action, Vec::new(), None))
+            .collect();
+        execution.response.action_batch.as_mut().unwrap().actions = actions;
+        service
+            .apply_agent_provider_execution_async_for_tests(
+                &turn,
+                &runtime_model_profile("runtime-batch", "test"),
+                execution,
+            )
+            .await
+            .unwrap();
+        let work = service
+            .drain_provider_settlement_transition()
+            .side_effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                crate::runtime::RuntimeSideEffect::SettleAgentProviderPersistence { work } => {
+                    Some(work)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let outcome = tokio::task::spawn_blocking(move || {
+            crate::runtime::execute_agent_provider_persistence_work(*work)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let target = service
+            .capture_agent_lifecycle_target(&primary, "%1")
+            .unwrap();
+        let generation = service
+            .pause_agent_lifecycle_target(&primary, &target)
+            .unwrap();
+        assert!(
+            service
+                .apply_agent_provider_persistence_settled_transition(outcome)
+                .await
+                .unwrap()
+                .applied
+        );
+        let paused = service.agent_human_pause_status("%1");
+        let no_next_phase = service
+            .drain_provider_settlement_transition()
+            .side_effects
+            .is_empty();
+        let target = service
+            .capture_agent_lifecycle_target(&primary, "%1")
+            .unwrap();
+        let resumed = service
+            .resume_agent_lifecycle_target(&primary, &target, generation)
+            .unwrap();
+        let result = service.agent_turn_executions().get(&turn.turn_id).unwrap();
+        let memory_kept = result.action_results[0].status == mez_agent::ActionStatus::Succeeded;
+        let sibling_superseded =
+            result.action_results[1].status == mez_agent::ActionStatus::Cancelled;
+        drop(service);
+        let connection = rusqlite::Connection::open_with_flags(
+            root.join("memory.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let count = connection
+            .query_row("SELECT COUNT(*) FROM memory_records", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap();
+        drop(connection);
+        let no_issue_store = !root.join("issues.sqlite").exists();
+        (
+            paused,
+            no_next_phase,
+            resumed,
+            memory_kept,
+            sibling_superseded,
+            no_issue_store,
+            count,
+        )
+    })
+    .await;
+    std::fs::remove_dir_all(&root).unwrap();
+    assert!(!root.exists());
+    let (paused, no_next_phase, resumed, memory_kept, sibling_superseded, no_issue_store, count) =
+        result.unwrap();
+    assert_eq!(paused, Some("paused"));
+    assert!(no_next_phase && resumed && memory_kept && sibling_superseded && no_issue_store);
+    assert_eq!(count, 1);
+}
+
 /// Captures a live turn with one actor-owned persistence generation.
 fn persistence_fixture() -> (RuntimeSessionService, AgentTurnRecord, u64) {
     let mut service = test_runtime_service();
@@ -311,6 +460,7 @@ fn empty_persistence_outcome(
         duplicate_delivery: false,
         withdrawn_delivery: false,
         execution_failure: None,
+        context: None,
         turn: turn.clone(),
         generation,
         model_profile: runtime_model_profile("runtime-batch", "test"),

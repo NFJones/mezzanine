@@ -347,6 +347,7 @@ impl RuntimeSessionService {
                 issues_enabled: super::super::issues::runtime_issues_enabled(self),
                 issue_store,
                 issue_project,
+                issue_family_started: false,
                 issue_query_freshness: self
                     .agent
                     .agent_turn_issue_query_freshness
@@ -415,6 +416,7 @@ impl RuntimeSessionService {
             issues_enabled: false,
             issue_store: None,
             issue_project: String::new(),
+            issue_family_started: false,
             issue_query_freshness: Default::default(),
             actions_executed_before_persistence: actions_before_spawn,
             settled_action_results_before_persistence: observations.results().to_vec(),
@@ -435,6 +437,7 @@ impl RuntimeSessionService {
             duplicate_delivery: _,
             withdrawn_delivery: _,
             execution_failure: _,
+            context,
             turn,
             generation: _,
             model_profile,
@@ -500,6 +503,7 @@ impl RuntimeSessionService {
                 )
                 .await;
         }
+        let expected = execution.clone();
         let memory_actions_executed = memory_results.len();
         for (index, result) in memory_results {
             let pending = execution.action_results.get(index).ok_or_else(|| {
@@ -537,7 +541,11 @@ impl RuntimeSessionService {
             execution.final_turn,
         );
         terminal_observations.observe(&execution);
-        if execution.terminal_state == AgentTurnState::Running {
+        if execution.terminal_state == AgentTurnState::Running
+            || context
+                .as_ref()
+                .is_some_and(|context| context.issue_family_started)
+        {
             for (index, result) in issue_results {
                 let pending = execution.action_results.get(index).ok_or_else(|| {
                     super::super::MezError::invalid_state(
@@ -579,10 +587,63 @@ impl RuntimeSessionService {
         if !issue_query_freshness.is_empty() {
             self.agent
                 .agent_turn_issue_query_freshness
-                .insert(turn.turn_id.clone(), issue_query_freshness);
+                .insert(turn.turn_id.clone(), issue_query_freshness.clone());
         }
         if issue_records_changed {
             self.invalidate_agent_prompt_selector_extra_candidates();
+        }
+        // The final phase also advances the original canonical source before
+        // fallible failure feedback or continuation inspects it.
+        self.adopt_completion_canonical_transition(&turn, &expected, &execution)?;
+        if let Some(context) = context
+            && super::persistence::persistence_action_pending(
+                &execution,
+                context.issue_family_started,
+            )
+        {
+            // Publish the exact result before offering its next original
+            // sibling. Never reenter spawn/close/config or recapture stores,
+            // project/scopes/freshness from newer live configuration.
+            self.agent_turn_executions_mut()
+                .insert(turn.turn_id.clone(), execution.clone());
+            if self.agent_turn_is_human_paused(&turn.turn_id) {
+                // Explicit Resume supersedes unissued candidates under the
+                // existing pause contract; do not offer another original phase.
+                return self.retain_human_paused_execution(
+                    &turn,
+                    execution,
+                    terminal_observations.results(),
+                );
+            }
+            let (generation, issuance) = self.mark_agent_provider_persistence_phase(&turn.turn_id);
+            let work = RuntimeAgentProviderPersistenceWork {
+                issuance,
+                turn: turn.clone(),
+                generation,
+                model_profile,
+                provider_id,
+                execution: execution.clone(),
+                fork_read: None,
+                bookkeeping_read: None,
+                memory_enabled: context.memory_enabled,
+                memory_store: context.memory_store,
+                memory_scopes: context.memory_scopes,
+                memory_default_ttl_days: context.memory_default_ttl_days,
+                issues_enabled: context.issues_enabled,
+                issue_store: context.issue_store,
+                issue_project: context.issue_project,
+                issue_family_started: context.issue_family_started,
+                issue_query_freshness,
+                actions_executed_before_persistence: actions_executed_before_persistence
+                    .saturating_add(memory_actions_executed),
+                settled_action_results_before_persistence: terminal_observations.results().to_vec(),
+            };
+            self.persistence.queue_provider_settlement(
+                RuntimeSideEffect::SettleAgentProviderPersistence {
+                    work: Box::new(work),
+                },
+            );
+            return Ok(execution);
         }
         self.finalize_agent_provider_execution_after_persistence(
             &turn,

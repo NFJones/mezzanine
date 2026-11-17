@@ -523,6 +523,11 @@ impl RuntimeSessionService {
                     && self.completion_settlement_binding_current(turn_id)
                     && !self.agent_turn_is_human_paused(turn_id)
                     && !self.agent_provider_task_is_owned(turn_id)
+                    // A failed prefix is not a complete response while its
+                    // original persistence phase still owns later results.
+                    // Publication-only retries remain independent of this
+                    // settlement/failure reacquisition gate.
+                    && !self.agent.pending_agent_provider_persistence.contains(turn_id)
                     && self.completion_group_publication_ready(turn_id)
                     && self
                         .agent_turn_ledger()

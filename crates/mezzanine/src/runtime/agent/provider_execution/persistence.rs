@@ -9,7 +9,9 @@
 //! any memory/issue effects. This structural check is not budget admission,
 //! argument validation, or permission to replay an issued action. Returned
 //! executor errors retain preceding results and the original error; later
-//! candidates remain unissued. Panic/cancellation custody is not provided here.
+//! candidates remain unissued. Each ordinary phase executes at most one action
+//! before returning to the actor; captured stores/scopes survive that boundary.
+//! Panic/cancellation custody is not provided here.
 
 use super::super::{
     ActionStatus, AgentActionPayload, AgentTurnState, MezError, Result,
@@ -37,6 +39,7 @@ pub(crate) fn execute_agent_provider_persistence_work(
         issues_enabled,
         issue_store,
         issue_project,
+        mut issue_family_started,
         mut issue_query_freshness,
         actions_executed_before_persistence,
         settled_action_results_before_persistence,
@@ -49,6 +52,7 @@ pub(crate) fn execute_agent_provider_persistence_work(
             duplicate_delivery: !withdrawn_delivery,
             withdrawn_delivery,
             execution_failure: None,
+            context: None,
             turn,
             generation,
             model_profile,
@@ -81,6 +85,7 @@ pub(crate) fn execute_agent_provider_persistence_work(
             execution,
             fork_read: Some(read),
             fork_snapshot: Some(snapshot),
+            context: None,
             bookkeeping_read: None,
             bookkeeping_history: None,
             memory_results: Vec::new(),
@@ -107,6 +112,7 @@ pub(crate) fn execute_agent_provider_persistence_work(
             fork_snapshot: None,
             bookkeeping_read: Some(read),
             bookkeeping_history: Some((history, sequence)),
+            context: None,
             memory_results: Vec::new(),
             issue_results: Vec::new(),
             issue_query_freshness,
@@ -125,6 +131,7 @@ pub(crate) fn execute_agent_provider_persistence_work(
             duplicate_delivery: false,
             withdrawn_delivery: false,
             execution_failure: None,
+            context: None,
             turn,
             generation,
             model_profile,
@@ -180,7 +187,6 @@ pub(crate) fn execute_agent_provider_persistence_work(
         ));
     }
 
-    let mut projected_results = execution.action_results.clone();
     let mut memory_results = Vec::new();
     let mut issue_results = Vec::new();
     let mut issue_records_changed = false;
@@ -210,13 +216,15 @@ pub(crate) fn execute_agent_provider_persistence_work(
                 &memory_scopes,
                 memory_default_ttl_days,
             )?;
-            projected_results[index] = result.clone();
             memory_results.push((index, result));
+            return Ok(());
         }
 
-        let projected_state =
-            runtime_agent_turn_state_from_action_results(&projected_results, execution.final_turn);
-        if projected_state == AgentTurnState::Running {
+        let projected_state = runtime_agent_turn_state_from_action_results(
+            &execution.action_results,
+            execution.final_turn,
+        );
+        if issue_family_started || projected_state == AgentTurnState::Running {
             for (index, pending) in execution.action_results.iter().enumerate() {
                 if pending.status != ActionStatus::Running
                     || !matches!(
@@ -255,6 +263,8 @@ pub(crate) fn execute_agent_provider_persistence_work(
                 )?;
                 issue_records_changed = issue_records_changed || changed;
                 issue_results.push((index, result));
+                issue_family_started = true;
+                return Ok(());
             }
         }
         Ok(())
@@ -265,11 +275,24 @@ pub(crate) fn execute_agent_provider_persistence_work(
             error: std::sync::Arc::new(error),
         }
     });
+    let context = execution_failure.is_none().then_some(
+        crate::runtime::agent_state::RuntimeProviderPersistenceContext {
+            memory_enabled,
+            memory_store,
+            memory_scopes,
+            memory_default_ttl_days,
+            issues_enabled,
+            issue_store,
+            issue_project,
+            issue_family_started,
+        },
+    );
 
     Ok(RuntimeAgentProviderPersistenceOutcome {
         duplicate_delivery: false,
         withdrawn_delivery: false,
         execution_failure,
+        context,
         turn,
         generation,
         model_profile,
@@ -286,4 +309,312 @@ pub(crate) fn execute_agent_provider_persistence_work(
         actions_executed_before_persistence,
         settled_action_results_before_persistence,
     })
+}
+
+/// Preserve memory-before-issue ordering, including the existing rule that
+/// remaining memory actions settle before a failed memory family skips issues.
+pub(super) fn persistence_action_pending(
+    execution: &super::super::AgentTurnExecution,
+    issue_family_started: bool,
+) -> bool {
+    execution.action_results.iter().any(|result| {
+        result.status == ActionStatus::Running
+            && (matches!(result.action_type, "memory_search" | "memory_store")
+                || ((issue_family_started || execution.terminal_state == AgentTurnState::Running)
+                    && matches!(
+                        result.action_type,
+                        "issue_add" | "issue_update" | "issue_query" | "issue_delete"
+                    )))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::{RuntimeSessionService, RuntimeSideEffect};
+    use crate::test_support::runtime::RuntimeServiceFixture;
+    use mez_agent::{ActionResult, AgentAction, AgentTurnExecution, ModelProfile};
+
+    /// Reserves the exact production completion group before original worker
+    /// issuance, as mixed native batches do. This isolates the persistence and
+    /// recovery ports; it does not claim stored-send or full supervisor coverage.
+    #[tokio::test]
+    async fn persistence_failed_prefix_cannot_race_completion_recovery() {
+        for memory in [false, true] {
+            let root = std::env::temp_dir().join(format!(
+                "mez-persistence-recovery-{}",
+                crate::storage::token_usage::new_token_usage_event_id()
+            ));
+            std::fs::create_dir(&root).unwrap();
+            let owned = root.clone();
+            let result = tokio::spawn(async move {
+                let mut service = RuntimeServiceFixture::new()
+                    .control_socket(owned.join("control.sock"))
+                    .build();
+                service.set_config_root(owned.clone());
+                service.use_provider_settlement_effect_adapter();
+                service
+                    .attach_primary(
+                        "primary",
+                        true,
+                        mez_mux::layout::Size::new(80, 24).unwrap(),
+                        120,
+                    )
+                    .unwrap();
+                service.session.set_pane_live_state("%1", false).unwrap();
+                service
+                    .agent_shell_store_mut()
+                    .enter_or_resume("%1")
+                    .unwrap();
+                let started = service
+                    .start_agent_prompt_turn("%1", "original persistence")
+                    .unwrap();
+                let turn = service
+                    .agent_turn_ledger()
+                    .turn(&started.turn_id)
+                    .unwrap()
+                    .clone();
+                service.remove_pending_agent_provider_task(&turn.turn_id);
+                let profile = ModelProfile {
+                    provider: "runtime-batch".into(),
+                    model: "test".into(),
+                    ..Default::default()
+                };
+                let request = crate::integrations::agent::context::assemble_model_request(
+                    &profile,
+                    mez_agent::ProviderApiCompatibility::OpenAiResponses,
+                    &turn,
+                    &service.agent_turn_contexts()[&turn.turn_id],
+                )
+                .unwrap();
+                let action = |failed: bool| AgentAction {
+                    id: if failed { "failed" } else { "remaining" }.into(),
+                    payload: if memory {
+                        AgentActionPayload::MemoryStore {
+                            kind: "fact".into(),
+                            priority: None,
+                            scope: Some("global".into()),
+                            keywords: Vec::new(),
+                            content: if failed { "" } else { "Recovery fixture fact" }.into(),
+                            expires_in_days: Some(1),
+                        }
+                    } else {
+                        AgentActionPayload::IssueAdd {
+                            kind: "task".into(),
+                            state: None,
+                            priority: None,
+                            title: "Recovery fixture issue".into(),
+                            body: None,
+                            notes: None,
+                            depends_on: if failed {
+                                vec!["missing-fixture-dependency".into()]
+                            } else {
+                                Vec::new()
+                            },
+                        }
+                    },
+                };
+                let actions = vec![action(true), action(false)];
+                let execution = AgentTurnExecution {
+                    request,
+                    response: mez_agent::ModelResponse {
+                        provider: profile.provider.clone(),
+                        model: profile.model.clone(),
+                        raw_text: "original persistence".into(),
+                        usage: Default::default(),
+                        latest_request_usage: None,
+                        quota_usage: Default::default(),
+                        provider_transcript_events: Vec::new(),
+                        action_batch: Some(mez_agent::MaapBatch {
+                            rationale: "original persistence".into(),
+                            actions: actions.clone(),
+                        }),
+                    },
+                    action_results: actions
+                        .iter()
+                        .map(|action| ActionResult::running(&turn, action, Vec::new(), None))
+                        .collect(),
+                    final_turn: false,
+                    terminal_state: AgentTurnState::Running,
+                    latest_response_usage: Default::default(),
+                    routing_token_usage_by_model: Default::default(),
+                };
+                service
+                    .apply_agent_provider_execution_async_for_tests(&turn, &profile, execution)
+                    .await
+                    .unwrap();
+                let first = next_work(&mut service);
+                service
+                    .agent_turn_executions_mut()
+                    .insert(turn.turn_id.clone(), first.execution.clone());
+                let group =
+                    super::super::provider_log_execution_group_id(&first.execution).unwrap();
+                service
+                    .reserve_completion_group(&turn.turn_id, &group)
+                    .unwrap();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    execute_agent_provider_persistence_work(*first)
+                })
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(
+                    outcome
+                        .memory_results
+                        .iter()
+                        .chain(&outcome.issue_results)
+                        .next()
+                        .unwrap()
+                        .1
+                        .status,
+                    ActionStatus::Failed
+                );
+                service
+                    .apply_agent_provider_persistence_settled_transition(outcome)
+                    .await
+                    .unwrap();
+                let remaining = next_work(&mut service);
+                let generation = remaining.generation;
+                let prefix = service.agent_turn_executions()[&turn.turn_id].clone();
+                assert!(service.completion_group_publication_ready(&turn.turn_id));
+                assert_recovery_inert(&mut service, &turn.turn_id, generation, &prefix);
+                let outcome = tokio::task::spawn_blocking(move || {
+                    execute_agent_provider_persistence_work(*remaining)
+                })
+                .await
+                .unwrap()
+                .unwrap();
+                assert!(!outcome.withdrawn_delivery && outcome.execution_failure.is_none());
+                assert_eq!(
+                    outcome
+                        .memory_results
+                        .iter()
+                        .chain(&outcome.issue_results)
+                        .next()
+                        .unwrap()
+                        .1
+                        .status,
+                    ActionStatus::Succeeded
+                );
+                assert_recovery_inert(&mut service, &turn.turn_id, generation, &prefix);
+                service
+                    .apply_agent_provider_persistence_settled_transition(outcome.clone())
+                    .await
+                    .unwrap();
+                assert!(
+                    !service
+                        .apply_agent_provider_persistence_settled_transition(outcome)
+                        .await
+                        .unwrap()
+                        .applied
+                );
+                for _ in 0..4 {
+                    let effects = service.drain_provider_settlement_transition().side_effects;
+                    if effects.is_empty() {
+                        break;
+                    }
+                    for effect in effects {
+                        let RuntimeSideEffect::SettleAgentProviderPersistence { work } = effect
+                        else {
+                            continue;
+                        };
+                        let outcome = tokio::task::spawn_blocking(move || {
+                            execute_agent_provider_persistence_work(*work)
+                        })
+                        .await
+                        .unwrap()
+                        .unwrap();
+                        service
+                            .apply_agent_provider_persistence_settled_transition(outcome)
+                            .await
+                            .unwrap();
+                    }
+                }
+                assert_eq!(
+                    service.pending_agent_provider_tasks().len(),
+                    usize::from(!memory),
+                    "settled correction: memory={memory}, state={:?}, failures={:?}",
+                    service
+                        .agent_turn_ledger()
+                        .turn(&turn.turn_id)
+                        .map(|turn| turn.state),
+                    service.completion_required_failures_for_tests(&turn.turn_id),
+                );
+                assert_eq!(
+                    service
+                        .agent_turn_ledger()
+                        .turn(&turn.turn_id)
+                        .unwrap()
+                        .state,
+                    if memory {
+                        AgentTurnState::Failed
+                    } else {
+                        AgentTurnState::Running
+                    }
+                );
+                assert!(
+                    service
+                        .completion_required_failures_for_tests(&turn.turn_id)
+                        .is_empty()
+                );
+                assert!(!service.completion_admission_is_inhibited());
+                drop(service);
+                let (file, table) = if memory {
+                    ("memory.sqlite", "memory_records")
+                } else {
+                    ("issues.sqlite", "issues")
+                };
+                let connection = rusqlite::Connection::open_with_flags(
+                    owned.join(file),
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .unwrap();
+                assert_eq!(
+                    connection
+                        .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row
+                            .get::<_, i64>(0))
+                        .unwrap(),
+                    1
+                );
+            })
+            .await;
+            std::fs::remove_dir_all(&root).unwrap();
+            assert!(!root.exists());
+            result.unwrap();
+        }
+    }
+
+    fn next_work(service: &mut RuntimeSessionService) -> Box<RuntimeAgentProviderPersistenceWork> {
+        service
+            .drain_provider_settlement_transition()
+            .side_effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                RuntimeSideEffect::SettleAgentProviderPersistence { work } => Some(work),
+                _ => None,
+            })
+            .expect("original persistence phase")
+    }
+
+    fn assert_recovery_inert(
+        service: &mut RuntimeSessionService,
+        turn: &str,
+        generation: u64,
+        prefix: &AgentTurnExecution,
+    ) {
+        service.retry_completion_publications();
+        assert_eq!(
+            service.agent_provider_persistence_generation(turn),
+            Some(generation)
+        );
+        assert_eq!(
+            service.agent_turn_executions().get(turn),
+            Some(prefix),
+            "completion recovery consumed a persistence-owned prefix"
+        );
+        assert_eq!(service.completion_failure_audit_phase_for_tests(turn), None);
+        assert!(!service.agent_provider_task_is_pending(turn));
+        assert!(service.agent_turn_is_running(turn));
+        assert!(!service.completion_admission_is_inhibited());
+    }
 }

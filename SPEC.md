@@ -16677,6 +16677,21 @@ and emit no settlement/failure for a replacement generation. Withdrawal MUST NOT
 cancel an already-claimed phase, reset issuance, infer physical retirement, or
 serve as per-action budget permission. Between-action fencing remains separate.
 
+Each ordinary memory/issue worker phase MUST attempt at most one original action
+before returning to the actor. A subsequent phase MUST retain the original
+destinations, scopes, settings, project, query-freshness evidence and first
+absolute deadline; it MUST NOT reenter earlier action families or refresh
+ownership from live configuration. Existing family eligibility and the
+distinction between a returned failed result and an executor error MUST remain
+intact. Human Pause observed during adoption MUST retain settled evidence without
+offering another sibling; explicit Resume supersedes unissued candidates under
+the ordinary human-resume contract. Generic completion/failure reacquisition
+MUST NOT consume an intermediate prefix while its original persistence phase
+still owns progress; independent publication-only retries remain permitted.
+Final results MUST advance the same guarded canonical source before failure
+feedback or continuation. Returning between actions is not itself a
+writer-ordered budget claim, permission grant, or automatic budget release.
+
 The staged root activity observer MAY capture an already activated native binding
 and perform one coalesced read per namespace/root off actor. Adoption MUST match
 the original membership allocation, repository and query lifetime; a stale read

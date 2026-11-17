@@ -1351,6 +1351,67 @@ async fn async_actor_persistence_validates_complete_action_frame_before_writes()
                     "duplicate Work consumed the original persistence generation"
                 );
             }
+            let mut outcome = outcome;
+            if matches!(
+                fault,
+                "none"
+                    | "duplicate_work"
+                    | "concurrent_work"
+                    | "first_executor_error"
+                    | "later_executor_error"
+            ) {
+                // One worker no longer claims the whole family. Adopt each
+                // real prefix before driving the next original phase; the
+                // final/error outcome still owns all prior accepted evidence.
+                for _ in 0..3 {
+                    let current = outcome.as_ref().unwrap();
+                    if current.execution_failure.is_some() {
+                        break;
+                    }
+                    let settled = current
+                        .execution
+                        .action_results
+                        .iter()
+                        .filter(|result| result.status == mez_agent::ActionStatus::Succeeded)
+                        .count()
+                        + current.memory_results.len()
+                        + current.issue_results.len();
+                    if settled == 3 && !fault.ends_with("executor_error") {
+                        break;
+                    }
+                    let generation = current.generation;
+                    for applied in [1, 0] {
+                        let mut batch = RuntimeEventBatch::new();
+                        batch.push(RuntimeEvent::AgentProvider(
+                            AgentProviderEvent::PersistenceSettled {
+                                outcome: Box::new(current.clone()),
+                            },
+                        ));
+                        assert_eq!(
+                            handle.submit_runtime_events(batch).await.unwrap().applied,
+                            applied
+                        );
+                    }
+                    let next = handle
+                        .drain_persistence_side_effects(64)
+                        .await
+                        .unwrap()
+                        .into_iter()
+                        .find_map(|effect| match effect {
+                            RuntimeSideEffect::SettleAgentProviderPersistence { work } => {
+                                Some(work)
+                            }
+                            _ => None,
+                        })
+                        .expect("remaining original action phase");
+                    assert_ne!(next.generation, generation);
+                    outcome = tokio::task::spawn_blocking(move || {
+                        crate::runtime::execute_agent_provider_persistence_work(*next)
+                    })
+                    .await
+                    .unwrap();
+                }
+            }
             let count = if client_root.join("issues.sqlite").exists() {
                 let connection =
                     rusqlite::Connection::open(client_root.join("issues.sqlite")).unwrap();
@@ -1394,8 +1455,16 @@ async fn async_actor_persistence_validates_complete_action_frame_before_writes()
                 assert_eq!(memory_count, 1);
                 assert_eq!(count, expected_issues as i64);
                 let outcome = outcome.expect("executor error must retain earlier issued results");
-                assert_eq!(outcome.memory_results.len(), 1);
-                assert_eq!(outcome.issue_results.len(), expected_issues);
+                assert!(outcome.memory_results.is_empty() && outcome.issue_results.is_empty());
+                assert_eq!(
+                    outcome
+                        .execution
+                        .action_results
+                        .iter()
+                        .filter(|result| result.status == mez_agent::ActionStatus::Succeeded)
+                        .count(),
+                    expected_issues + 1
+                );
                 let failure = outcome.execution_failure.as_ref().unwrap();
                 assert_eq!(failure.result_index, expected_issues + 1);
                 assert_eq!(
@@ -1403,14 +1472,7 @@ async fn async_actor_persistence_validates_complete_action_frame_before_writes()
                     crate::error::MezErrorKind::InvalidArgs
                 );
                 assert_eq!(failure.error.message(), "issue kind must be defect or task");
-                assert!(outcome.issue_records_changed == (expected_issues != 0));
-                assert!(
-                    outcome
-                        .memory_results
-                        .iter()
-                        .chain(&outcome.issue_results)
-                        .all(|(_, result)| result.status == mez_agent::ActionStatus::Succeeded)
-                );
+                assert!(!outcome.issue_records_changed);
                 // No invented result for the failing or skipped candidate.
                 assert!(
                     outcome.execution.action_results[expected_issues + 1..]
@@ -1479,10 +1541,11 @@ async fn async_actor_persistence_validates_complete_action_frame_before_writes()
                 "none" | "duplicate_work" | "concurrent_work" | "adoption_audit"
             ) {
                 let outcome = outcome.unwrap();
-                assert_eq!(outcome.issue_results.len(), 2);
-                assert_eq!(outcome.memory_results.len(), 1);
+                let audit_failure = fault == "adoption_audit";
+                assert_eq!(outcome.issue_results.len(), usize::from(!audit_failure));
+                assert_eq!(outcome.memory_results.len(), usize::from(audit_failure));
                 assert_eq!(memory_count, 1);
-                assert_eq!(count, 2);
+                assert_eq!(count, if audit_failure { 0 } else { 2 });
                 // The real stores have already committed. Only now change the
                 // audit writer: its actual policy refusal occurs during actor
                 // adoption, before the first memory result is assigned.
@@ -1521,8 +1584,19 @@ async fn async_actor_persistence_validates_complete_action_frame_before_writes()
                 }
                 for (file, sql, expected) in [
                     ("memory.sqlite", "SELECT COUNT(*) FROM memory_records", 1),
-                    ("issues.sqlite", "SELECT COUNT(*) FROM issues", 2),
+                    (
+                        "issues.sqlite",
+                        "SELECT COUNT(*) FROM issues",
+                        if audit_failure { 0 } else { 2 },
+                    ),
                 ] {
+                    if audit_failure && file == "issues.sqlite" {
+                        assert!(
+                            !client_root.join(file).exists(),
+                            "audit refusal issued a later action"
+                        );
+                        continue;
+                    }
                     let connection = rusqlite::Connection::open(client_root.join(file)).unwrap();
                     let count = connection
                         .query_row(sql, [], |row| row.get::<_, i64>(0))
@@ -1564,7 +1638,7 @@ async fn async_actor_persistence_validates_complete_action_frame_before_writes()
 }
 
 /// Builds a provider execution with a fork before a durable issue action.
-fn fork_issue_execution(
+pub(super) fn fork_issue_execution(
     task: &crate::runtime::RuntimeAgentProviderTask,
     turn: &mez_agent::AgentTurnRecord,
 ) -> mez_agent::AgentTurnExecution {

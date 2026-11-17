@@ -550,12 +550,30 @@ pub struct RuntimeAgentProviderPersistenceWork {
     pub issue_store: Option<IssueStore>,
     /// Stable project key used by every issue action in this batch.
     pub issue_project: String,
+    /// The original issue loop has started. Preserve its eligibility across
+    /// returned failed results; this is not permission for another effect.
+    pub(crate) issue_family_started: bool,
     /// Successful query fingerprints already observed during this logical turn.
     pub issue_query_freshness: std::collections::BTreeMap<String, String>,
     /// Non-persistence actions settled before the actor deferred SQLite work.
     pub actions_executed_before_persistence: usize,
     /// Terminal action results observed before the SQLite family boundary.
     pub settled_action_results_before_persistence: Vec<mez_agent::ActionResult>,
+}
+
+/// Original persistence inputs carried back through the actor between actions.
+/// These are captured destinations/scopes, not refreshed configuration or an
+/// effect grant. Returning them cannot authorize another worker by itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RuntimeProviderPersistenceContext {
+    pub(crate) memory_enabled: bool,
+    pub(crate) memory_store: Option<PersistentMemoryStore>,
+    pub(crate) memory_scopes: Vec<MemoryScope>,
+    pub(crate) memory_default_ttl_days: u64,
+    pub(crate) issues_enabled: bool,
+    pub(crate) issue_store: Option<IssueStore>,
+    pub(crate) issue_project: String,
+    pub(crate) issue_family_started: bool,
 }
 
 /// Original returned executor error, retained by allocation alongside partial
@@ -594,6 +612,10 @@ pub struct RuntimeAgentProviderPersistenceOutcome {
     /// Returned executor failure; preceding results remain real, later actions
     /// remain unissued. The actor retains this outcome without adopting/retrying.
     pub(crate) execution_failure: Option<RuntimeProviderPersistenceFailure>,
+    /// Original action-phase inputs, absent for reads, duplicate/withdrawn work
+    /// and returned executor errors. Only exact actor adoption may offer a next
+    /// phase; this data is never a worker-side continuation or replay permit.
+    pub(crate) context: Option<RuntimeProviderPersistenceContext>,
     /// Running turn that owned the validated persistence work.
     pub turn: AgentTurnRecord,
     /// Exact persistence settlement generation for rejecting late worker results.
