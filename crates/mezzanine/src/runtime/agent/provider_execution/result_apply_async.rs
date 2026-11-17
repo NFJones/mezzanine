@@ -619,7 +619,7 @@ impl RuntimeSessionService {
         } else {
             0
         };
-        let inline_replay = self.capture_settled_inline_say_replay(turn, &execution, committed)?;
+        let inline_replay = self.capture_settled_inline_replay(turn, &execution, committed)?;
         self.append_agent_trace_maap_action_results(
             &turn.pane_id,
             &turn.turn_id,
@@ -650,7 +650,7 @@ impl RuntimeSessionService {
             &mut execution,
             "provider_execution_failed_action",
         )?;
-        self.present_settled_inline_say_execution(turn, &execution, inline_replay.as_ref())?;
+        self.present_settled_inline_execution(turn, &execution, inline_replay.as_ref())?;
         let actions_executed =
             shell_actions_dispatched.saturating_add(actions_executed_before_shell);
         let needs_bookkeeping = failure_feedback == CompletionSettlementDisposition::Declined

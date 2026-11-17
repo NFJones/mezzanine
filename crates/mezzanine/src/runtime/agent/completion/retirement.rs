@@ -1279,6 +1279,11 @@ impl RuntimeSessionService {
         if !self.completion_owns_transcript_policy(turn_id) {
             return Ok(true);
         }
+        // Result/publication gates have settled. Capture the actual original
+        // closure in the snapshot we transfer, rather than persisting pending
+        // protection and releasing it only in the live body afterward. A failed
+        // archive handoff still retains the existing group and source owner.
+        self.finish_completion_replay_group(turn_id)?;
         if let Err(error) = self.retain_completion_group_transcript(turn_id) {
             self.record_completion_required_failure(
                 turn_id,

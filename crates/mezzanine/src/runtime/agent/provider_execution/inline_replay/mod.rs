@@ -1,24 +1,25 @@
-//! Local Say results have no asynchronous completion-group owner. Their exact
+//! Settled inline results have no asynchronous completion-group owner. Their exact
 //! replay fence is captured at the actual result append and retired only after
 //! presentation succeeds. This owns no source body, effect or persistence ACK;
-//! mixed batches and all asynchronous obligations retain their existing owner.
+//! unfinished batches and all asynchronous obligations retain their existing owner.
 
 use super::super::{AgentTurnExecution, AgentTurnRecord, MezError, Result, RuntimeSessionService};
 use super::provider_log_execution_group_id;
-use mez_agent::{ActionStatus, AgentActionPayload, AgentTurnState, ReplayExecutionOwner};
+use mez_agent::{ActionStatus, AgentTurnState, ReplayExecutionOwner};
 use std::collections::BTreeSet;
 
 impl RuntimeSessionService {
-    /// Captures only newly committed successful local Say results. Duplicate
+    /// Captures only newly committed successful inline results. Duplicate
     /// application cannot borrow a newer source/protection interval. No source
-    /// is closed here; failed/foreign/mixed/unfinished executions grant no fence.
-    pub(super) fn capture_settled_inline_say_replay(
+    /// is closed here; failed/foreign/unfinished executions grant no fence.
+    /// An existing asynchronous completion owner always keeps its own gates.
+    pub(super) fn capture_settled_inline_replay(
         &self,
         turn: &AgentTurnRecord,
         execution: &AgentTurnExecution,
         committed: usize,
     ) -> Result<Option<ReplayExecutionOwner>> {
-        let local_says = committed > 0
+        let settled_inline = committed > 0
             && !self.completion_owns_transcript_policy(&turn.turn_id)
             && execution.request.turn_id == turn.turn_id
             && execution.request.agent_id == turn.agent_id
@@ -41,20 +42,19 @@ impl RuntimeSessionService {
                             .len()
                             == batch.actions.len()
                         && batch.actions.iter().all(|action| {
-                            matches!(action.payload, AgentActionPayload::Say { .. })
-                                && execution
-                                    .action_results
-                                    .iter()
-                                    .filter(|result| {
-                                        result.action_id == action.id
-                                            && result.action_type == "say"
-                                            && result.status == ActionStatus::Succeeded
-                                    })
-                                    .count()
-                                    == 1
+                            execution
+                                .action_results
+                                .iter()
+                                .filter(|result| {
+                                    result.action_id == action.id
+                                        && result.action_type == action.action_type()
+                                        && result.status == ActionStatus::Succeeded
+                                })
+                                .count()
+                                == 1
                         })
                 });
-        if !local_says {
+        if !settled_inline {
             return Ok(None);
         }
         let group = provider_log_execution_group_id(execution)?;
@@ -75,7 +75,7 @@ impl RuntimeSessionService {
     /// Completes the captured inline source only after actual presentation.
     /// Failed paint or a changed append/protection interval stays pending. This
     /// never reacquires a newer fence or retires asynchronous effect owners.
-    pub(super) fn present_settled_inline_say_execution(
+    pub(super) fn present_settled_inline_execution(
         &mut self,
         turn: &AgentTurnRecord,
         execution: &AgentTurnExecution,

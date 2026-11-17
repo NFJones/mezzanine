@@ -4,7 +4,9 @@
 
 use super::*;
 use crate::test_support::{replay_epoch::Fixture, runtime::RuntimeServiceFixture};
-use mez_agent::{ActionResult, AgentAction, ContextBlockOccurrenceId, ModelProfile};
+use mez_agent::{
+    ActionResult, AgentAction, AgentActionPayload, ContextBlockOccurrenceId, ModelProfile,
+};
 
 fn source() -> (
     Fixture,
@@ -104,13 +106,13 @@ fn inline_say_replay_requires_new_successful_original_results() {
     assert!(context.execution_group_is_pending(&group));
     assert!(
         service
-            .capture_settled_inline_say_replay(&turn, &execution, committed)
+            .capture_settled_inline_replay(&turn, &execution, committed)
             .unwrap()
             .is_some()
     );
     assert!(
         service
-            .capture_settled_inline_say_replay(&turn, &execution, 0)
+            .capture_settled_inline_replay(&turn, &execution, 0)
             .unwrap()
             .is_none()
     );
@@ -150,7 +152,7 @@ fn inline_say_replay_requires_new_successful_original_results() {
     for candidate in candidates {
         assert!(
             service
-                .capture_settled_inline_say_replay(&turn, &candidate, committed)
+                .capture_settled_inline_replay(&turn, &candidate, committed)
                 .unwrap()
                 .is_none()
         );
@@ -164,7 +166,7 @@ fn inline_say_replay_stale_frontier_and_renewed_interval_remain_protected() {
         let (_fixture, mut service, turn, execution, committed) = source();
         let group = provider_log_execution_group_id(&execution).unwrap();
         let receipt = service
-            .capture_settled_inline_say_replay(&turn, &execution, committed)
+            .capture_settled_inline_replay(&turn, &execution, committed)
             .unwrap()
             .unwrap();
         if new_source {
@@ -183,7 +185,7 @@ fn inline_say_replay_stale_frontier_and_renewed_interval_remain_protected() {
                 .unwrap();
         } else {
             service
-                .present_settled_inline_say_execution(&turn, &execution, Some(&receipt))
+                .present_settled_inline_execution(&turn, &execution, Some(&receipt))
                 .unwrap();
             let context = service
                 .agent_turn_contexts_mut()
@@ -194,13 +196,13 @@ fn inline_say_replay_stale_frontier_and_renewed_interval_remain_protected() {
         }
         assert!(
             service
-                .present_settled_inline_say_execution(&turn, &execution, Some(&receipt))
+                .present_settled_inline_execution(&turn, &execution, Some(&receipt))
                 .is_err()
         );
         assert!(service.agent_turn_contexts()[&turn.turn_id].execution_group_is_pending(&group));
         assert!(
             service
-                .capture_settled_inline_say_replay(&turn, &execution, 0)
+                .capture_settled_inline_replay(&turn, &execution, 0)
                 .unwrap()
                 .is_none()
         );
@@ -211,7 +213,7 @@ fn inline_say_replay_stale_frontier_and_renewed_interval_remain_protected() {
 fn inline_say_replay_changed_conversation_refuses_presentation_and_retirement() {
     let (_fixture, mut service, turn, execution, committed) = source();
     let receipt = service
-        .capture_settled_inline_say_replay(&turn, &execution, committed)
+        .capture_settled_inline_replay(&turn, &execution, committed)
         .unwrap()
         .unwrap();
     let original = service.agent_turn_contexts()[&turn.turn_id].clone();
@@ -229,7 +231,7 @@ fn inline_say_replay_changed_conversation_refuses_presentation_and_retirement() 
         .unwrap();
     assert!(
         service
-            .present_settled_inline_say_execution(&turn, &execution, Some(&receipt))
+            .present_settled_inline_execution(&turn, &execution, Some(&receipt))
             .is_err()
     );
     assert_eq!(service.agent_turn_contexts()[&turn.turn_id], original);
@@ -249,7 +251,7 @@ fn inline_say_replay_does_not_bypass_an_existing_completion_owner() {
         .unwrap();
     assert!(
         service
-            .capture_settled_inline_say_replay(&turn, &execution, committed)
+            .capture_settled_inline_replay(&turn, &execution, committed)
             .unwrap()
             .is_none()
     );

@@ -8,6 +8,231 @@
 use super::*;
 use mez_agent::{AgentContext, ReplayConversationId, ReplayEpochContext};
 
+/// Successful linear continuation must persist its original closure, not just
+/// close the live body. Otherwise a fresh history reader permanently pins the
+/// already completed native batch after its runtime receipt has disappeared.
+#[tokio::test]
+async fn runtime_completion_replay_closure_survives_cold_history() {
+    let mut fixture = fixture().await;
+    settle_with_publication_held(&mut fixture);
+    fixture
+        .service
+        .hold_agent_presentation_installs_for_tests(false);
+    fixture.service.retry_completion_publications();
+    let group = mez_agent::ContextExecutionGroupId::new(fixture.group.clone()).unwrap();
+    assert!(
+        fixture
+            .service
+            .agent_provider_task_is_pending(&fixture.turn.turn_id)
+    );
+    assert!(
+        !fixture.service.agent_turn_contexts()[&fixture.turn.turn_id]
+            .execution_group_is_pending(&group)
+    );
+    for work in fixture.service.claim_bookkeeping_candidates() {
+        let history = work.execute();
+        assert!(
+            fixture
+                .service
+                .complete_bookkeeping_candidate(work, history)
+                .unwrap()
+        );
+    }
+    let store = AgentTranscriptStore::new(fixture._root.0.join("transcripts"));
+    let states = store
+        .inspect(&fixture.turn.conversation_id)
+        .unwrap()
+        .into_iter()
+        .filter_map(|row| {
+            mez_agent::transcript::TranscriptExecutionStateRecord::from_transcript_content(
+                &row.content,
+            )
+            .unwrap()
+        })
+        .filter(|record| record.state().group() == fixture.group)
+        .collect::<Vec<_>>();
+    assert!(
+        !states
+            .last()
+            .expect("original producer lifecycle must be archived")
+            .state()
+            .is_pending(),
+        "archive retained pending state after successful continuation"
+    );
+    let owner = cold_replay(&fixture._root.0, &fixture.turn.conversation_id);
+    assert!(!owner.context().execution_group_is_pending(&group));
+    assert_group_is_compactable(owner, &group);
+}
+
+/// The incident's large issue listings took the inline path, not the native
+/// completion owner. Repeated successful query/say batches must close in both
+/// provider executors and remain eligible after terminal archive and cold read.
+#[tokio::test]
+async fn runtime_completion_replay_inline_queries_close_across_executors_and_reload() {
+    for asynchronous in [false, true] {
+        let root = CompletionRoot(
+            temp_root("inline-issue-replay"),
+            CompletionRootCleanup::RemoveOwned,
+        );
+        let mut service = test_runtime_service();
+        service.set_config_root(root.0.clone());
+        service.set_agent_transcript_store(AgentTranscriptStore::new(root.0.join("transcripts")));
+        service
+            .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
+            .unwrap();
+        mark_test_pane_ready(&mut service, "%1");
+        service
+            .agent_shell_store_mut()
+            .enter_or_resume("%1")
+            .unwrap();
+        let started = service
+            .start_agent_prompt_turn("%1", "inspect isolated issue snapshots")
+            .unwrap();
+        let turn = started.turn_id;
+        let mut groups = Vec::new();
+        for index in 0..3 {
+            let mut response = runtime_say_response(&turn, "collected issue snapshot", false);
+            response.action_batch.as_mut().unwrap().actions[0].id = format!("say-{index}");
+            response
+                .action_batch
+                .as_mut()
+                .unwrap()
+                .actions
+                .push(AgentAction {
+                    id: format!("query-{index}"),
+                    payload: AgentActionPayload::IssueQuery {
+                        kind: None,
+                        state: None,
+                        text: Some(format!("isolated-{index}")),
+                        limit: Some(10),
+                        refresh: false,
+                    },
+                });
+            let provider = RuntimeBatchProvider { response };
+            let profile = runtime_model_profile("runtime-batch", "test");
+            let execution = if asynchronous {
+                Box::pin(service.execute_agent_turn_with_provider_async(&turn, &provider, profile))
+                    .await
+            } else {
+                service.execute_agent_turn_with_provider(&turn, &provider, profile)
+            }
+            .unwrap();
+            assert!(
+                execution
+                    .action_results
+                    .iter()
+                    .all(|result| result.status == ActionStatus::Succeeded)
+            );
+            let body = &service.agent_turn_contexts()[&turn];
+            let group = body
+                .chronology()
+                .iter()
+                .rev()
+                .find(|event| event.block().source == ContextSourceKind::TranscriptAssistant)
+                .unwrap()
+                .execution_group_id()
+                .unwrap()
+                .clone();
+            assert!(
+                !body.execution_group_is_pending(&group),
+                "executor async={asynchronous}, batch={index}"
+            );
+            groups.push(group);
+        }
+        let mut response = runtime_say_response(&turn, "finished snapshots", true);
+        response.action_batch.as_mut().unwrap().actions[0].id = "finished-snapshots".into();
+        let provider = RuntimeBatchProvider { response };
+        service
+            .execute_agent_turn_with_provider(
+                &turn,
+                &provider,
+                runtime_model_profile("runtime-batch", "test"),
+            )
+            .unwrap();
+        for work in service.claim_bookkeeping_candidates() {
+            let history = work.execute();
+            assert!(
+                service
+                    .complete_bookkeeping_candidate(work, history)
+                    .unwrap()
+            );
+        }
+        let conversation = &service
+            .agent_turn_ledger()
+            .turn(&turn)
+            .unwrap()
+            .conversation_id;
+        let owner = cold_replay(&root.0, conversation);
+        for group in groups {
+            assert!(!owner.context().execution_group_is_pending(&group));
+            assert_group_is_compactable(owner.clone(), &group);
+        }
+    }
+}
+
+/// Reopens the actual archive in a fresh runtime with no original live receipts.
+fn cold_replay(root: &std::path::Path, conversation: &str) -> ReplayEpochContext {
+    let mut reader = test_runtime_service();
+    reader.set_config_root(root.to_owned());
+    reader.set_agent_transcript_store(AgentTranscriptStore::new(root.join("transcripts")));
+    let primary = reader
+        .attach_primary("reader", true, Size::new(80, 24).unwrap(), 120)
+        .unwrap();
+    mark_test_pane_ready(&mut reader, "%1");
+    reader
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap();
+    reader
+        .execute_agent_shell_command(&primary, &format!("/resume {conversation}"))
+        .unwrap();
+    assert!(
+        reader
+            .run_pending_deferred_agent_command_for_tests()
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        reader.agent_shell_store().get("%1").unwrap().session_id,
+        conversation
+    );
+    crate::runtime::execute_runtime_agent_prompt_history_work(
+        reader.prepare_runtime_agent_prompt_history_work("%1"),
+    )
+    .unwrap()
+    .replay_owner()
+    .unwrap()
+    .expect("saved original source must have a canonical owner")
+}
+
+/// Actual closed source must enter the summary selection; an unset flag alone
+/// would not prove that recoverability and whole-group eligibility survived.
+fn assert_group_is_compactable(
+    mut owner: ReplayEpochContext,
+    group: &mez_agent::ContextExecutionGroupId,
+) {
+    let mez_agent::ReplayCompactionPreparation::Ready(plan) = owner
+        .prepare_compaction(mez_agent::ReplayTailPolicy::new(128_000, 0).unwrap())
+        .unwrap()
+    else {
+        panic!("closed original source must be compactable")
+    };
+    let prepared = owner
+        .prepare_compaction_publication(
+            plan,
+            mez_agent::ReplayHeadPublication::Summary("closed source summary".into()),
+        )
+        .unwrap();
+    owner.adopt_compaction_publication(&prepared).unwrap();
+    assert!(
+        !owner
+            .context()
+            .chronology()
+            .iter()
+            .any(|event| event.execution_group_id() == Some(group))
+    );
+}
+
 /// The real completion group's retired receipt must not release a later
 /// protection allocation for the same unchanged native source. All original
 /// callback/publication gates have succeeded before the explicit renewal.

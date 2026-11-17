@@ -11423,13 +11423,18 @@ execution ownership and ordinary append receipts remain independently enforced.
 Actual lifecycle witnesses MUST survive in-memory history preparation/composition
 so a subsequent publication can qualify its extension against the committed parent;
 a descriptive checkpoint alone MUST NOT mint those witnesses.
-An execution containing only successful local `say` actions and no asynchronous
-completion owner MUST release its replay protection after actual presentation
-succeeds. The producer MUST capture its exact fence when the action results
-are newly appended, before presentation. Duplicate result application MUST NOT
+An execution containing only successful inline actions and no asynchronous
+completion owner MUST release its replay protection after required result handling
+and actual presentation succeed. This includes issue queries and mixed successful
+inline batches, not only local `say` output. The producer MUST capture its exact
+fence when the action results are newly appended, before presentation. Duplicate
+result application MUST NOT
 acquire a newer fence. Failed presentation, a changed source frontier, or renewed
-protection MUST leave that protection intact. Mixed batches and asynchronous
+protection MUST leave that protection intact. Unfinished batches and asynchronous
 completion groups MUST retain their existing independent retirement gates.
+Once those gates permit ordinary continuation, its original archive handoff MUST
+capture the actual replay-group closure before the live completion owner transfers;
+closing only the live body after projecting pending lifecycle metadata is insufficient.
 Original task input admitted by its actual live controller and checked arrival
 source MAY be marked recoverable for immutable publication backing before its
 ordinary append settles, but eligibility MUST still require its actual exact/pending lifecycle

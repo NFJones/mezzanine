@@ -464,6 +464,27 @@ fn runtime_issue_query_continuation_preserves_capability_state_and_chronology() 
         .unwrap();
 
     assert_eq!(first_execution.terminal_state, AgentTurnState::Running);
+    let context = &service.agent_turn_contexts()["turn-1"];
+    let group = context
+        .chronology()
+        .iter()
+        .find(|event| {
+            event.block().source == ContextSourceKind::TranscriptAssistant
+                && event.block().content.contains("querying open issues")
+        })
+        .unwrap()
+        .execution_group_id()
+        .unwrap();
+    assert!(
+        first_execution
+            .action_results
+            .iter()
+            .all(|result| { result.status == ActionStatus::Succeeded })
+    );
+    assert!(
+        !context.execution_group_is_pending(group),
+        "a fully settled inline issue query must not keep its replay group pending"
+    );
     assert_eq!(
         first_execution.request.interaction_kind,
         mez_agent::ModelInteractionKind::ActionExecution
