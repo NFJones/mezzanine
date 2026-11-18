@@ -11,6 +11,7 @@ mod panes;
 mod persistence;
 mod provider_dispatch;
 mod provider_forks;
+mod provider_persistence_observers;
 mod provider_persistence_panics;
 mod provider_persistence_steps;
 mod provider_retries;
