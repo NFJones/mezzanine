@@ -315,10 +315,22 @@ async fn budget_config_claim_orders_scalar_and_atomic_theme_effects() {
 }
 
 /// Original query and result drops are nonwriting; a reconstructed same-text
-/// pass, human Pause, Stop, and binding replacement cannot adopt its grant.
+/// pass, human Pause, Stop, binding replacement, controller loss and live-ledger
+/// expiry cannot adopt its grant. Check both scalar and frozen theme owners.
 #[tokio::test]
 async fn budget_config_claim_preserves_unissued_source_across_refusal() {
-    for gate in ["foreign", "pause", "stop", "rebind", "drop"] {
+    for (gate, theme) in [
+        "foreign",
+        "pause",
+        "stop",
+        "rebind",
+        "drop",
+        "controller",
+        "deadline",
+    ]
+    .into_iter()
+    .flat_map(|gate| [false, true].map(|theme| (gate, theme)))
+    {
         let Prepared {
             mut service,
             dispatch,
@@ -330,7 +342,8 @@ async fn budget_config_claim_preserves_unissued_source_across_refusal() {
         service.set_config_root(root.0.as_ref().unwrap().clone());
         service.permission_policy_mut().set_approval_bypass(true);
         let result = std::panic::AssertUnwindSafe(async {
-            let original = config_execution(&dispatch, false).await;
+            let original = config_execution(&dispatch, theme).await;
+            let history = service.terminal_history_limit();
             let mut source = RuntimeSessionService::begin_config_effect_execution(
                 dispatch.turn.clone(),
                 original.clone(),
@@ -349,8 +362,42 @@ async fn budget_config_claim_preserves_unissued_source_across_refusal() {
             let claim = tokio::task::spawn_blocking(move || work.execute())
                 .await
                 .unwrap();
+            assert!(
+                claim.writer_claimed_for_tests(),
+                "gate={gate}, theme={theme}"
+            );
             let primary = service.session().layout_owner_client_id().unwrap().clone();
             match gate {
+                "controller" | "deadline" => {
+                    // Change the actual live lifecycle only after the writer
+                    // has granted. Captured source/request identity stays exact;
+                    // neither numeric admission nor matching IDs bypass this gate.
+                    if gate == "controller" {
+                        service
+                            .detach_primary(&primary, mez_mux::layout::Size::new(80, 24).unwrap())
+                            .unwrap();
+                        assert!(service.session().layout_owner_client_id().is_none());
+                    } else {
+                        service
+                            .agent_turn_ledger_mut()
+                            .set_turn_deadline(
+                                &dispatch.turn.turn_id,
+                                crate::runtime::current_unix_millis() - 1,
+                            )
+                            .unwrap();
+                    }
+                    assert_eq!(
+                        service
+                            .apply_budget_config_effect_claim(&mut source, *claim)
+                            .unwrap(),
+                        None,
+                        "gate={gate}, theme={theme}"
+                    );
+                    assert!(matches!(
+                        service.prepare_budget_config_effect_claim(&source),
+                        RuntimeBudgetNativeClaimPreparation::Refused
+                    ));
+                }
                 "foreign" => {
                     let mut other = RuntimeSessionService::begin_config_effect_execution(
                         dispatch.turn.clone(),
@@ -420,6 +467,7 @@ async fn budget_config_claim_preserves_unissued_source_across_refusal() {
                 }
             }
             assert_eq!(source.execution(), &original);
+            assert_eq!(service.terminal_history_limit(), history);
             assert!(!path.exists());
         })
         .catch_unwind()
