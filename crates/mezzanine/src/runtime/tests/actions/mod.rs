@@ -5,6 +5,7 @@ use mez_agent::outcome::runtime_unrecovered_failure_output_lines;
 
 mod completion_owner;
 mod config;
+mod config_steps;
 mod deferred_logs;
 mod failure_recovery;
 mod issues;

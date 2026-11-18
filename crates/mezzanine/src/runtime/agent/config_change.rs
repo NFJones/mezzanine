@@ -1081,6 +1081,23 @@ impl RuntimeSessionService {
         turn: &AgentTurnRecord,
         execution: &mut AgentTurnExecution,
     ) -> Result<usize> {
+        self.execute_config_change_effects_for_turn(turn, execution, false)
+    }
+
+    /// Optionally executes at most one original configuration effect. Multiple theme
+    /// scalars retain their existing single persisted-batch/reload boundary;
+    /// otherwise only the first Running configuration result is attempted.
+    ///
+    /// This boundary does not itself grant budget permission. Callers that
+    /// drain it synchronously preserve legacy behavior; writer-ordered callers
+    /// must qualify each next effect before invoking it, including persist-path
+    /// creation. Settled results are never selected again.
+    pub(crate) fn execute_config_change_effects_for_turn(
+        &mut self,
+        turn: &AgentTurnRecord,
+        execution: &mut AgentTurnExecution,
+        single_effect: bool,
+    ) -> Result<usize> {
         if execution.terminal_state != AgentTurnState::Running {
             return Ok(0);
         }
@@ -1163,6 +1180,9 @@ impl RuntimeSessionService {
             )?;
             self.flush_ordered_provider_headers(&turn.pane_id, execution)?;
             executed = executed.saturating_add(1);
+            if single_effect {
+                break;
+            }
         }
         let suppressed_duplicate = execution
             .action_results
