@@ -16667,8 +16667,14 @@ After exact owner acceptance the actor MUST retain that partial outcome in its
 existing local no-replay refusal, not fabricate a failed execution, rollback,
 action result, or successful audit/publication. Duplicate delivery MUST NOT
 replace the retained cause/results or execute remaining candidates. This custody
-does not establish panic/cancellation recovery, stale-outcome acceptance,
-physical worker retirement, or per-action budget admission.
+MUST also survive unwind inside the single memory/issue executor boundary:
+retain the original phase, result index and preceding observations with a bounded
+uncertain-effects diagnostic, without formatting the arbitrary panic payload or
+claiming that a write did not happen. The failed phase MUST NOT return a sibling
+continuation context. This is not process-abort recovery, cancellation/observer
+custody, stale-outcome acceptance, physical worker retirement or per-action budget
+admission. Read-only fork/bookkeeping and preflight failures retain their separate
+failure contracts.
 
 The actor MUST share that phase's original issuance cell with captured Work.
 Retirement/replacement MUST permanently withdraw an unclaimed phase, including

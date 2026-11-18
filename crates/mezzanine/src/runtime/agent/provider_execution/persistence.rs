@@ -11,7 +11,9 @@
 //! executor errors retain preceding results and the original error; later
 //! candidates remain unissued. Each ordinary phase executes at most one action
 //! before returning to the actor; captured stores/scopes survive that boundary.
-//! Panic/cancellation custody is not provided here.
+//! Executor unwind returns the same original phase as an uncertain local
+//! refusal, not a fabricated failed action. Cancellation/observer custody and
+//! physical worker retirement are separate obligations, not provided here.
 
 use super::super::{
     ActionStatus, AgentActionPayload, AgentTurnState, MezError, Result,
@@ -37,6 +39,8 @@ pub(crate) fn execute_agent_provider_persistence_work(
     }
     let RuntimeAgentProviderPersistenceWork {
         issuance,
+        #[cfg(test)]
+        panic_at_effect_for_tests,
         budget_claim: _,
         turn,
         generation,
@@ -206,7 +210,11 @@ pub(crate) fn execute_agent_provider_persistence_work(
     let mut result_index = 0;
     // Keep the partial outcome outside the fallible suffix. A returned error
     // is not proof the failing executor had no effects, and never grants replay.
-    let executed = (|| -> Result<()> {
+    // The boundary owns no reusable mutable store transaction: executors own
+    // their local connections, which unwind normally. Retained vectors and the
+    // index are diagnostic evidence only after unwind; no continuation context
+    // or retry permission is returned. Do not format arbitrary panic payloads.
+    let executed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
         for (index, pending) in execution.action_results.iter().enumerate() {
             if pending.status != ActionStatus::Running
                 || !matches!(pending.action_type, "memory_search" | "memory_store")
@@ -221,6 +229,10 @@ pub(crate) fn execute_agent_provider_persistence_work(
                 .ok_or_else(|| {
                     MezError::invalid_state("running memory result does not match an action")
                 })?;
+            #[cfg(test)]
+            if panic_at_effect_for_tests == Some(false) {
+                panic!("fixture persistence executor before effect");
+            }
             let result = super::super::memory::execute_memory_action_with_context(
                 &turn,
                 action,
@@ -229,6 +241,10 @@ pub(crate) fn execute_agent_provider_persistence_work(
                 &memory_scopes,
                 memory_default_ttl_days,
             )?;
+            #[cfg(test)]
+            if panic_at_effect_for_tests == Some(true) {
+                panic!("fixture persistence executor after effect");
+            }
             memory_results.push((index, result));
             return Ok(());
         }
@@ -266,6 +282,10 @@ pub(crate) fn execute_agent_provider_persistence_work(
                         "running issue result has a non-issue action payload",
                     ));
                 }
+                #[cfg(test)]
+                if panic_at_effect_for_tests == Some(false) {
+                    panic!("fixture persistence executor before effect");
+                }
                 let (result, changed) = super::super::issues::execute_issue_action_with_context(
                     &turn,
                     action,
@@ -274,6 +294,10 @@ pub(crate) fn execute_agent_provider_persistence_work(
                     &issue_project,
                     &mut issue_query_freshness,
                 )?;
+                #[cfg(test)]
+                if panic_at_effect_for_tests == Some(true) {
+                    panic!("fixture persistence executor after effect");
+                }
                 issue_records_changed = issue_records_changed || changed;
                 issue_results.push((index, result));
                 issue_family_started = true;
@@ -281,7 +305,12 @@ pub(crate) fn execute_agent_provider_persistence_work(
             }
         }
         Ok(())
-    })();
+    }))
+    .unwrap_or_else(|_| {
+        Err(MezError::invalid_state(
+            "provider persistence executor panicked; effects may be uncertain; automatic replay disabled",
+        ))
+    });
     let execution_failure = executed.err().map(|error| {
         crate::runtime::agent_state::RuntimeProviderPersistenceFailure {
             result_index,

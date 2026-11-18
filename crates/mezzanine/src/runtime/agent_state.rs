@@ -534,6 +534,10 @@ impl Eq for RuntimeProviderPersistenceIssuance {}
 pub struct RuntimeAgentProviderPersistenceWork {
     /// Original phase issuance; every cloned delivery shares this identity.
     pub(crate) issuance: RuntimeProviderPersistenceIssuance,
+    /// Executor-boundary fault only: false before I/O, true after returned I/O
+    /// but before its result is retained. Not a production scheduling control.
+    #[cfg(test)]
+    pub(crate) panic_at_effect_for_tests: Option<bool>,
     /// Required writer-ordered admission for one ordinary action. Descriptive
     /// usage reads and cloned work cannot transfer this cell into a grant.
     pub(crate) budget_claim: Option<crate::runtime::RuntimeBudgetEffectClaim>,

@@ -2323,7 +2323,14 @@ pub(super) async fn settle_agent_provider_persistence(
     })
     .await
     .map_err(|error| {
-        MezError::invalid_state(format!("provider persistence worker join failed: {error}"))
+        // Executor unwind has its own original-outcome boundary. A panic
+        // outside it still cannot expose arbitrary payloads via actor events.
+        let cause = if error.is_panic() {
+            "panic"
+        } else {
+            "cancelled"
+        };
+        MezError::invalid_state(format!("provider persistence worker join failed: {cause}"))
     })??;
     Ok((!outcome.duplicate_delivery && !outcome.withdrawn_delivery).then_some(outcome))
 }

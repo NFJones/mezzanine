@@ -333,6 +333,8 @@ impl RuntimeSessionService {
             let (generation, issuance) = self.mark_agent_provider_persistence_phase(turn_id);
             let work = RuntimeAgentProviderPersistenceWork {
                 issuance,
+                #[cfg(test)]
+                panic_at_effect_for_tests: None,
                 budget_claim: None,
                 turn: turn.clone(),
                 generation,
@@ -399,6 +401,8 @@ impl RuntimeSessionService {
         let (generation, issuance) = self.mark_agent_provider_persistence_phase(&turn.turn_id);
         let work = RuntimeAgentProviderPersistenceWork {
             issuance,
+            #[cfg(test)]
+            panic_at_effect_for_tests: None,
             budget_claim: None,
             turn: turn.clone(),
             generation,
@@ -612,6 +616,8 @@ impl RuntimeSessionService {
             let (generation, issuance) = self.mark_agent_provider_persistence_phase(&turn.turn_id);
             let work = RuntimeAgentProviderPersistenceWork {
                 issuance,
+                #[cfg(test)]
+                panic_at_effect_for_tests: None,
                 budget_claim: None,
                 turn: turn.clone(),
                 generation,
