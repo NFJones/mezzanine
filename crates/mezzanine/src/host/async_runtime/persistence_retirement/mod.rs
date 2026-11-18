@@ -340,6 +340,11 @@ impl PersistenceServiceRetirement {
         self.0.work.provider_phase.joined_for_tests()
     }
 
+    #[cfg(test)]
+    pub(super) fn abort_provider_phase_for_tests(&self) {
+        self.0.work.provider_phase.abort_for_tests();
+    }
+
     /// Copies retained outcome evidence after publication failure, without replay.
     #[cfg(test)]
     pub(super) fn provider_phase_outcome_for_tests(

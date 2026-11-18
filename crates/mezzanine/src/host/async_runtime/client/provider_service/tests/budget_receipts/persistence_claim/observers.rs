@@ -11,23 +11,32 @@ use crate::host::async_runtime::persistence_retirement::PersistenceServiceRetire
 #[tokio::test]
 async fn budget_persistence_observer_loss_preserves_reserved_query_and_execution() {
     for cancel in [false, true] {
-        qualify(cancel, false, false).await;
+        qualify(cancel, false, false, false).await;
     }
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn budget_persistence_driver_loss_does_not_abandon_reserved_query() {
-    qualify(false, true, false).await;
+    qualify(false, true, false, false).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn budget_persistence_driver_and_actor_loss_retain_issued_outcome() {
-    qualify(false, true, true).await;
+    qualify(false, true, true, false).await;
 }
 
-async fn qualify(cancel: bool, abort_driver: bool, lose_actor: bool) {
+/// The enclosing phase can disappear after issuance, while the original
+/// blocking executor still owns the database. Driver exit is not its join.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn budget_persistence_phase_loss_must_join_original_executor() {
+    qualify(false, true, true, true).await;
+    qualify(false, false, false, true).await;
+}
+
+async fn qualify(cancel: bool, abort_driver: bool, lose_actor: bool, abort_phase: bool) {
     let Prepared {
         mut service,
         dispatch,
@@ -137,7 +146,7 @@ async fn qualify(cancel: bool, abort_driver: bool, lose_actor: bool) {
         .await;
         // Release the original transaction even after a caught assertion. Only
         // then return the other original descriptors and retire the SAME driver.
-        let executor_lock = lose_actor.then(|| {
+        let executor_lock = (lose_actor || abort_phase).then(|| {
             let lock = rusqlite::Connection::open(path.join("memory.sqlite")).unwrap();
             lock.execute_batch("PRAGMA journal_mode=WAL; BEGIN IMMEDIATE;")
                 .unwrap();
@@ -147,7 +156,7 @@ async fn qualify(cancel: bool, abort_driver: bool, lose_actor: bool) {
         drop(lock);
         handle.queue_runtime_side_effects(effects).await.unwrap();
         let publication = std::panic::AssertUnwindSafe(async {
-            if lose_actor {
+            if lose_actor || abort_phase {
                 tokio::time::timeout(Duration::from_secs(5), async {
                     while original.issuance.unclaimed() {
                         tokio::task::yield_now().await;
@@ -156,11 +165,18 @@ async fn qualify(cancel: bool, abort_driver: bool, lose_actor: bool) {
                 .await
                 .expect("original executor must issue before actor loss");
                 assert!(!original.issuance.withdrawn());
+                if abort_phase {
+                    writer.abort_provider_phase_for_tests();
+                }
                 assert!(
                     tokio::time::timeout(Duration::from_millis(20), writer.retire())
                         .await
                         .is_err(),
-                    "retirement must also wait for the original executor"
+                    "retirement must also wait for the original executor after phase loss"
+                );
+                assert_eq!(
+                    handle.lifecycle_state().await.unwrap(),
+                    RuntimeLifecycleState::Running
                 );
             }
         })
@@ -186,9 +202,9 @@ async fn qualify(cancel: bool, abort_driver: bool, lose_actor: bool) {
         }
         let checks = std::panic::AssertUnwindSafe(async {
             let actual = joined.as_ref().expect("original driver must join");
-            if abort_driver {
+            if abort_driver || abort_phase {
                 let error = actual.as_ref().unwrap_err();
-                assert!(error.message().contains("cancelled"));
+                assert!(error.message().contains(if abort_driver { "cancelled" } else { "phase task failed" }));
                 assert_eq!(
                     writer.retire().await.unwrap_err().message(),
                     error.message()
@@ -214,11 +230,11 @@ async fn qualify(cancel: bool, abort_driver: bool, lose_actor: bool) {
                 .query_row("SELECT COUNT(*) FROM memory_records", [], |row| row.get(0))
                 .unwrap();
             assert_eq!(count, 1, "one original memory effect");
-            if abort_driver {
+            if abort_driver || abort_phase {
                 // Only the admitted phase finishes. Driver loss cannot start
                 // the later unissued issue phase or infer a clean full drain.
                 assert!(!path.join("issues.sqlite").exists());
-                if lose_actor {
+                if lose_actor || abort_phase {
                     let retained = writer
                         .provider_phase_outcome_for_tests()
                         .expect("issued result must survive failed publication");
@@ -231,6 +247,12 @@ async fn qualify(cancel: bool, abort_driver: bool, lose_actor: bool) {
                         mez_agent::ActionStatus::Succeeded
                     );
                     assert!(retained.issue_results.is_empty());
+                    if !lose_actor {
+                        assert!(handle.agent_turn_is_running(&dispatch.turn.turn_id).await.unwrap());
+                        assert!(!handle.drain_persistence_side_effects(128).await.unwrap().iter().any(|effect| matches!(effect,
+                            RuntimeSideEffect::SettleAgentProviderPersistence { work }
+                                if work.turn.turn_id == dispatch.turn.turn_id && work.generation != original.generation)));
+                    }
                 } else {
                     let successor = handle.drain_persistence_side_effects(128).await.unwrap();
                     assert_eq!(
@@ -278,7 +300,7 @@ async fn qualify(cancel: bool, abort_driver: bool, lose_actor: bool) {
                                 if turn_id == &dispatch.turn.turn_id
                         ))
                         .count(),
-                    usize::from(!abort_driver),
+                    usize::from(!abort_driver && !abort_phase),
                     "original result adoption must produce exactly one continuation"
                 );
             }
@@ -312,7 +334,9 @@ async fn qualify(cancel: bool, abort_driver: bool, lose_actor: bool) {
     // phase join permits this fixture to remove its now-unused files.
     assert!(
         (matches!(joined, Some(Ok(_)))
-            || (abort_driver && joined.is_some() && writer.provider_phase_joined_for_tests()))
+            || ((abort_driver || abort_phase)
+                && joined.is_some()
+                && writer.provider_phase_joined_for_tests()))
             && wrapper_joined,
         "original retirement unproven; retain {}",
         path.display()

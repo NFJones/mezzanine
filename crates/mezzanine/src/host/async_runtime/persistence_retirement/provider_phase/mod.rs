@@ -7,6 +7,9 @@
 use super::*;
 use crate::runtime::{RuntimeAgentProviderPersistenceWork, RuntimeEvent, RuntimeEventBatch};
 
+mod executor;
+use executor::ExecutorCustody;
+
 #[derive(Clone, Debug, Default)]
 pub(in crate::host::async_runtime) struct PhaseReport {
     pub completed: u64,
@@ -24,6 +27,9 @@ struct Phase {
     // Diagnostic source only, never used to recreate a worker or new grant.
     _source: Box<RuntimeAgentProviderPersistenceWork>,
     _evidence: Arc<Mutex<Option<RuntimeEvent>>>,
+    executor: Arc<ExecutorCustody>,
+    #[cfg(test)]
+    abort: tokio::task::AbortHandle,
     state: tokio::sync::Mutex<State>,
 }
 
@@ -40,8 +46,11 @@ impl Phase {
             });
             *state = State::Joined(result);
         }
+        // A phase JoinError is not the blocking executor's exit. Join that
+        // original owner independently, preserving the initiating phase error.
+        let executor = self.executor.retire().await;
         match &*state {
-            State::Joined(result) => result.clone(),
+            State::Joined(result) => result.clone().and_then(|report| executor.map(|()| report)),
             State::Running(_) => Err(MezError::invalid_state("persistence phase join missing")),
         }
     }
@@ -73,11 +82,18 @@ impl ProviderPhaseCustody {
             let evidence = Arc::new(Mutex::new(None));
             let retained = evidence.clone();
             let handle = handle.clone();
+            let executor = Arc::new(ExecutorCustody::default());
+            let worker = executor.clone();
             let task =
-                tokio::spawn(async move { execute_and_publish(handle, work, retained).await });
+                tokio::spawn(
+                    async move { execute_and_publish(handle, work, retained, worker).await },
+                );
             let phase = Arc::new(Phase {
                 _source: source,
                 _evidence: evidence,
+                executor,
+                #[cfg(test)]
+                abort: task.abort_handle(),
                 state: tokio::sync::Mutex::new(State::Running(task)),
             });
             *slot = Some(phase.clone());
@@ -117,6 +133,11 @@ impl ProviderPhaseCustody {
     }
 
     #[cfg(test)]
+    pub(super) fn abort_for_tests(&self) {
+        self.0.lock().unwrap().as_ref().unwrap().abort.abort();
+    }
+
+    #[cfg(test)]
     pub(super) fn joined_for_tests(&self) -> bool {
         let slot = self.0.lock().unwrap();
         slot.as_ref().is_none_or(|phase| {
@@ -124,6 +145,7 @@ impl ProviderPhaseCustody {
                 .state
                 .try_lock()
                 .is_ok_and(|state| matches!(*state, State::Joined(_)))
+                && phase.executor.joined_for_tests()
         })
     }
 
@@ -134,11 +156,11 @@ impl ProviderPhaseCustody {
     ) -> Option<crate::runtime::RuntimeAgentProviderPersistenceOutcome> {
         let phase = self.0.lock().unwrap().clone()?;
         let evidence = phase._evidence.lock().unwrap();
-        match evidence.as_ref()? {
-            RuntimeEvent::AgentProvider(super::super::AgentProviderEvent::PersistenceSettled {
-                outcome,
-            }) => Some((**outcome).clone()),
-            _ => None,
+        match evidence.as_ref() {
+            Some(RuntimeEvent::AgentProvider(
+                super::super::AgentProviderEvent::PersistenceSettled { outcome },
+            )) => Some((**outcome).clone()),
+            _ => phase.executor.outcome_for_tests(),
         }
     }
 }
@@ -150,12 +172,13 @@ async fn execute_and_publish(
     handle: AsyncRuntimeSessionHandle,
     work: Box<RuntimeAgentProviderPersistenceWork>,
     retained: Arc<Mutex<Option<RuntimeEvent>>>,
+    executor: Arc<ExecutorCustody>,
 ) -> Result<PhaseReport> {
     let turn_id = work.turn.turn_id.clone();
     let generation = work.generation;
     let provider_id = work.provider_id.clone();
     let settled = match handle.claim_budget_persistence_work(work).await {
-        Ok(Some(work)) => super::super::side_effects::settle_agent_provider_persistence(work).await,
+        Ok(Some(work)) => executor.execute(work).await,
         Ok(None) => Ok(None),
         Err(error) => Err(error),
     };

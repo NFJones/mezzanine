@@ -16684,6 +16684,14 @@ driver's original failure. This does not imply a successful queue drain. The
 original outcome MUST be retained before fallible actor publication; publication
 failure MUST NOT recreate execution or automatically retry ambiguous application.
 Only the admitted phase may finish; driver loss MUST NOT start a later phase.
+Once a phase starts its blocking persistence executor, the supervised writer MUST
+retain that original executor handle independently of the phase task. Phase
+exit or cancellation MUST NOT count as executor retirement. Retirement MUST
+observe the executor's actual join and retain its original result even when
+returning the initiating phase/driver error. That late result is diagnostic
+custody only: retirement MUST NOT publish it, recreate work, or issue a successor.
+This guarantee starts at executor installation; it does not qualify phase loss
+during native budget observation or reconstruct a result after process abort.
 This does not establish cancellation safety for raw standalone helpers, process
 abort recovery, stale-outcome acceptance or retirement of other effect families.
 
