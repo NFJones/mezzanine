@@ -12,6 +12,79 @@ use crate::runtime::{
 };
 
 impl RuntimeSessionService {
+    /// Direct owner-port fixture: no response re-ingestion or cache-derived pass.
+    #[cfg(test)]
+    pub(crate) async fn apply_config_entry_for_tests(
+        &mut self,
+        turn: mez_agent::AgentTurnRecord,
+        model_profile: super::super::super::ModelProfile,
+        execution: mez_agent::AgentTurnExecution,
+        original_pass: bool,
+    ) -> Result<mez_agent::AgentTurnExecution> {
+        let config = original_pass
+            .then(|| Self::begin_config_effect_execution(turn.clone(), execution.clone()));
+        self.resume_agent_provider_execution_at_config(ConfigContinuation {
+            response: ResponseContinuation {
+                turn,
+                model_profile,
+                provider_id: execution.response.provider.clone(),
+                execution,
+                observations: Default::default(),
+                defer_external_actions: true,
+            },
+            actions_before_config: 0,
+            config,
+        })
+        .await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_config_pass_matches_for_tests(
+        &self,
+        turn: &str,
+        execution: &mez_agent::AgentTurnExecution,
+    ) -> bool {
+        self.agent
+            .retained_config_continuations
+            .get(turn)
+            .is_some_and(|source| {
+                source.response.execution == *execution
+                    && source
+                        .config
+                        .as_ref()
+                        .is_some_and(|config| config.execution() == execution)
+            })
+    }
+
+    /// Moves the retained source through the real entry again; no authority is
+    /// reconstructed from the canonical execution or the diagnostic snapshot.
+    #[cfg(test)]
+    pub(crate) async fn reenter_config_entry_for_tests(
+        &mut self,
+        turn: &str,
+    ) -> Result<mez_agent::AgentTurnExecution> {
+        let source = self
+            .agent
+            .retained_config_continuations
+            .remove(turn)
+            .ok_or_else(|| MezError::invalid_state("test original config source missing"))?;
+        self.resume_agent_provider_execution_at_config(source).await
+    }
+
+    /// Read-only allocation witness; matching text never substitutes an owner.
+    #[cfg(test)]
+    pub(crate) fn config_entry_offer_for_tests(&self, turn: &str) -> Option<std::sync::Arc<()>> {
+        Some(
+            self.agent
+                .retained_config_continuations
+                .get(turn)?
+                .config
+                .as_ref()?
+                .budget_offer
+                .clone(),
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn inject_config_phase_fault_for_tests(&mut self, turn: &str, stage: &'static str) {
         self.agent.config_phase_fault_for_tests = Some((turn.to_owned(), stage));
@@ -53,6 +126,84 @@ impl RuntimeSessionService {
             source.response.observations.results().to_vec(),
             cause.message().to_owned(),
         ))
+    }
+
+    /// Entry owns the pass before any fallible source validation or Pause
+    /// publication. The canonical cache is evidence, never a replacement pass.
+    pub(in crate::runtime::agent) async fn enter_budget_config_continuation(
+        &mut self,
+        mut source: ConfigContinuation,
+    ) -> Result<mez_agent::AgentTurnExecution> {
+        let turn = source.response.turn.clone();
+        let id = turn.turn_id.clone();
+        if self.agent.retained_config_continuations.contains_key(&id) {
+            // Never replace the first original, even with a same-text offer.
+            return Err(MezError::conflict("original config phase already retained"));
+        }
+        if source.config.is_none() {
+            source.config = Some(Self::begin_config_effect_execution(
+                turn.clone(),
+                source.response.execution.clone(),
+            ));
+        }
+        let execution = source.response.execution.clone();
+        self.agent
+            .retained_config_continuations
+            .insert(id.clone(), source);
+        let validation = (|| {
+            let retained = &self.agent.retained_config_continuations[&id];
+            let config = retained
+                .config
+                .as_ref()
+                .ok_or_else(|| MezError::invalid_state("config entry has no original pass"))?;
+            if config.execution() != &execution {
+                return Err(MezError::invalid_state(
+                    "config entry differs from original pass",
+                ));
+            }
+            config.next_budget_effect()?;
+            if self
+                .agent_turn_executions()
+                .get(&id)
+                .is_some_and(|current| current != &execution)
+            {
+                return Err(MezError::invalid_state(
+                    "config entry differs from canonical execution",
+                ));
+            }
+            self.ensure_completion_settlement_source_current(&turn, &execution)
+        })();
+        if let Err(error) = validation {
+            if let Some(source) = self.agent.retained_config_continuations.remove(&id) {
+                self.retain_config_phase_error(source, &error);
+            }
+            return Err(error);
+        }
+        self.agent_turn_executions_mut()
+            .insert(id.clone(), execution.clone());
+        if self.agent_turn_is_human_paused(&id) {
+            let observations = self.agent.retained_config_continuations[&id]
+                .response
+                .observations
+                .results()
+                .to_vec();
+            let result = self.retain_human_paused_execution(&turn, execution, &observations);
+            if let Err(error) = &result
+                && let Some(source) = self.agent.retained_config_continuations.remove(&id)
+            {
+                self.retain_config_phase_error(source, error);
+            }
+            return result;
+        }
+        if self.session.layout_owner_client_id().is_none() {
+            return Ok(execution);
+        }
+        let source = self
+            .agent
+            .retained_config_continuations
+            .remove(&id)
+            .ok_or_else(|| MezError::invalid_state("original config entry disappeared"))?;
+        self.retain_budget_config_phase(source)
     }
 
     pub(in crate::runtime::agent) fn retain_budget_config_phase(

@@ -16703,6 +16703,14 @@ overwriting the divergent source. This qualifies that retained-phase boundary,
 not all retention-entry/lifecycle paths, atomic-theme transport, held-time,
 approved-action transport, automatic/fair release or production activation.
 
+Enabled config entry MUST retain the incoming original pass before fallible
+mapping, canonical-source validation or human-Pause publication. Duplicate entry
+MUST NOT replace the first retained pass or refusal cause. Detachment and repeated
+entry MUST preserve that same allocation; a canonical execution snapshot MUST
+NOT reconstruct its authority. Captured family eligibility MUST survive entry
+without reopening an initially Failed family. These entry-owner guarantees do
+not qualify the complete lifecycle, approval, held-time or release paths above.
+
 After accepting a memory/issue persistence outcome, the actor MUST retain the
 exact issued outcome and pre-adoption source across fallible audit, presentation
 and continuation. Adoption refusal MUST preserve those results and the causal

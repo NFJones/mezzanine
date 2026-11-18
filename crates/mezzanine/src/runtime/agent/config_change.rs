@@ -138,6 +138,11 @@ impl RuntimeConfigEffectExecution {
         &self.execution
     }
 
+    /// Frozen family eligibility, not current permission or writer authority.
+    pub(in crate::runtime::agent) fn family_is_eligible(&self) -> bool {
+        self.eligible
+    }
+
     pub(crate) fn into_execution(self) -> AgentTurnExecution {
         self.execution
     }

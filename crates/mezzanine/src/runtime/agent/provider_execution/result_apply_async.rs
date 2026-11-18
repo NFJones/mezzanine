@@ -529,6 +529,23 @@ impl RuntimeSessionService {
         &mut self,
         continuation: ConfigContinuation,
     ) -> Result<AgentTurnExecution> {
+        if self.runtime_budget_assembly_enabled()
+            && continuation.config.as_ref().map_or(
+                continuation.response.execution.terminal_state == AgentTurnState::Running,
+                |config| config.family_is_eligible(),
+            )
+            && continuation
+                .response
+                .execution
+                .action_results
+                .iter()
+                .any(|result| {
+                    result.action_type == "config_change"
+                        && result.status == super::super::ActionStatus::Running
+                })
+        {
+            return Box::pin(self.enter_budget_config_continuation(continuation)).await;
+        }
         let turn_id = &continuation.response.turn.turn_id;
         if self.session.layout_owner_client_id().is_none()
             && continuation.response.execution.terminal_state == AgentTurnState::Running
