@@ -49,6 +49,13 @@ impl RuntimeBudgetEffectClaim {
     fn available(&self) -> bool {
         self.0.load(Ordering::SeqCst) == 0
     }
+
+    /// Observes reservation custody only, not blocking-thread entry, a numeric
+    /// grant, actor transfer, executor issuance or physical retirement.
+    #[cfg(test)]
+    pub(crate) fn preparing_for_tests(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == 1
+    }
 }
 
 #[derive(Debug)]

@@ -2,6 +2,8 @@
 //! writer -> exact actor transfer -> SQLite action. Production remains disabled;
 //! these regressions qualify the staged port, not fair root-wide release.
 
+mod observers;
+
 use super::*;
 use crate::host::async_runtime::AsyncRuntimeSessionActor;
 use crate::runtime::{RuntimeAgentProviderPersistenceWork, RuntimeBudgetNativeClaimPreparation};
