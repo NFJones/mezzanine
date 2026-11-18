@@ -204,12 +204,21 @@ async fn detached_config_suffix_respects_human_resume_and_replaced_binding() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn async_actor_detached_config_retains_original_response_suffix() {
-    Box::pin(qualify(false, false)).await;
-    Box::pin(qualify(true, false)).await;
-    Box::pin(qualify(false, true)).await;
+    Box::pin(qualify(false, false, None)).await;
+    Box::pin(qualify(true, false, None)).await;
+    Box::pin(qualify(false, true, None)).await;
 }
 
-async fn qualify(stop: bool, expire: bool) {
+/// Compose the real fork reader, detached suffix and successor writer instead
+/// of supplying a predecessor clock directly to the actor's timer tracker.
+#[tokio::test(flavor = "current_thread")]
+async fn async_actor_fork_config_gap_preserves_original_persistence_lease() {
+    Box::pin(qualify(false, false, Some(false))).await;
+    Box::pin(qualify(false, true, Some(false))).await;
+    Box::pin(qualify(false, false, Some(true))).await;
+}
+
+async fn qualify(stop: bool, expire: bool, fork_gap_spent: Option<bool>) {
     let root = std::env::temp_dir().join(format!(
         "mez-config-continuation-{}",
         crate::storage::token_usage::new_token_usage_event_id()
@@ -239,7 +248,7 @@ async fn qualify(stop: bool, expire: bool) {
         .unwrap()
         .clone();
     let mut execution = super::provider_forks::fork_issue_execution(&task, &turn);
-    let actions = vec![
+    let mut actions = vec![
         mez_agent::AgentAction {
             id: "config".into(),
             payload: mez_agent::AgentActionPayload::ConfigChange {
@@ -250,6 +259,12 @@ async fn qualify(stop: bool, expire: bool) {
         },
         execution.response.action_batch.as_ref().unwrap().actions[1].clone(),
     ];
+    if fork_gap_spent.is_some() {
+        actions.insert(
+            0,
+            execution.response.action_batch.as_ref().unwrap().actions[0].clone(),
+        );
+    }
     execution.action_results = actions
         .iter()
         .map(|action| mez_agent::ActionResult::running(&turn, action, Vec::new(), None))
@@ -279,6 +294,80 @@ async fn qualify(stop: bool, expire: bool) {
             handle.submit_runtime_events(batch).await.unwrap().applied,
             1
         );
+        let predecessor = if let Some(spent) = fork_gap_spent {
+            let (key, deadline) = handle
+                .drain_timer_side_effects(64)
+                .await
+                .unwrap()
+                .into_iter()
+                .find_map(|effect| match effect {
+                    RuntimeSideEffect::ScheduleTimerAt { key, deadline }
+                        if key.kind == RuntimeTimerKind::ProviderPersistence
+                            && key.owner_id == task.turn_id =>
+                    {
+                        Some((key, deadline))
+                    }
+                    _ => None,
+                })
+                .expect("original fork reader must be leased");
+            let fork = handle
+                .drain_persistence_side_effects(64)
+                .await
+                .unwrap()
+                .into_iter()
+                .find_map(|effect| match effect {
+                    RuntimeSideEffect::SettleAgentProviderPersistence { work }
+                        if work.turn.turn_id == task.turn_id =>
+                    {
+                        Some(work)
+                    }
+                    _ => None,
+                })
+                .expect("original fork read precedes config");
+            assert!(fork.fork_read.is_some());
+            assert_eq!(fork.generation, key.generation);
+            let outcome = tokio::task::spawn_blocking(move || {
+                crate::runtime::execute_agent_provider_persistence_work(*fork)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            for expected in [1, 0] {
+                let mut batch = RuntimeEventBatch::new();
+                batch.push(RuntimeEvent::AgentProvider(
+                    AgentProviderEvent::PersistenceSettled {
+                        outcome: Box::new(outcome.clone()),
+                    },
+                ));
+                assert_eq!(
+                    handle.submit_runtime_events(batch).await.unwrap().applied,
+                    expected
+                );
+            }
+            // The old callback is inert during the config gap, but its finite
+            // allowance still governs the later writer, even after expiry.
+            tokio::time::pause();
+            tokio::time::advance(if spent {
+                deadline.saturating_duration_since(tokio::time::Instant::now())
+                    + Duration::from_millis(1)
+            } else {
+                Duration::from_secs(30)
+            })
+            .await;
+            let mut batch = RuntimeEventBatch::new();
+            batch.push(RuntimeEvent::Timer(TimerEvent {
+                key: key.clone(),
+                now_ms: 1,
+            }));
+            assert_eq!(
+                handle.submit_runtime_events(batch).await.unwrap().applied,
+                0
+            );
+            tokio::time::resume();
+            Some((key, deadline))
+        } else {
+            None
+        };
         assert!(
             handle
                 .drain_persistence_side_effects(64)
@@ -346,7 +435,7 @@ async fn qualify(stop: bool, expire: bool) {
                 expected
             );
         }
-        if stop {
+        if stop || fork_gap_spent == Some(true) {
             assert!(!handle.agent_turn_is_running(&task.turn_id).await.unwrap());
             assert!(
                 handle
@@ -388,12 +477,41 @@ async fn qualify(stop: bool, expire: bool) {
                 _ => None,
             })
             .expect("resumed original persistence must own its deadline before issuance");
+        if let Some((original_key, original_deadline)) = predecessor {
+            assert_ne!(persistence_key.generation, original_key.generation);
+            assert_eq!(
+                deadline, original_deadline,
+                "config gap renewed fork allowance"
+            );
+        }
         assert_eq!(
-            work.execution.action_results[0].status,
+            work.execution.action_results[usize::from(fork_gap_spent.is_some())].status,
             mez_agent::ActionStatus::Succeeded
         );
-        assert_eq!(work.actions_executed_before_persistence, 1);
+        let prefix_count = 1 + usize::from(fork_gap_spent.is_some());
+        assert_eq!(work.actions_executed_before_persistence, prefix_count);
+        // The task-lifetime fork is still joined, not a fabricated terminal
+        // result. Config alone has settled before the original issue phase.
         assert_eq!(work.settled_action_results_before_persistence.len(), 1);
+        assert_eq!(
+            work.settled_action_results_before_persistence[0].action_type,
+            "config_change"
+        );
+        if fork_gap_spent.is_some() {
+            assert_eq!(
+                work.execution.action_results[0].status,
+                mez_agent::ActionStatus::Running
+            );
+            let spawn: serde_json::Value = serde_json::from_str(
+                work.execution.action_results[0]
+                    .structured_content_json
+                    .as_deref()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(spawn["delivery_status"], "accepted");
+            assert!(spawn["child_agent_id"].as_str().is_some());
+        }
         if expire {
             tokio::time::pause();
             tokio::time::advance(
@@ -470,7 +588,8 @@ async fn qualify(stop: bool, expire: bool) {
                 .await
                 .unwrap()
                 .len(),
-            1
+            usize::from(fork_gap_spent.is_none()),
+            "an unfinished original fork must retain its join gate"
         );
     });
     let (result, mut exit) = tokio::join!(
@@ -487,7 +606,25 @@ async fn qualify(stop: bool, expire: bool) {
         .unwrap();
     exit.service.terminate_all_pane_processes().unwrap();
     drop(exit);
+    let issue_count = if root.join("issues.sqlite").exists() {
+        let connection = rusqlite::Connection::open_with_flags(
+            root.join("issues.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        connection
+            .query_row("SELECT COUNT(*) FROM issues", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+    } else {
+        0
+    };
     std::fs::remove_dir_all(&root).unwrap();
     assert!(!root.exists());
     result.unwrap();
+    assert_eq!(
+        issue_count,
+        i64::from(!stop && !expire && fork_gap_spent != Some(true))
+    );
 }
