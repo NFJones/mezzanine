@@ -1298,6 +1298,40 @@ impl AsyncRuntimeSessionHandle {
         .await
     }
 
+    /// Transfers one original persistence phase through the sealed writer claim.
+    pub(crate) async fn claim_budget_persistence_work(
+        &self,
+        work: Box<crate::runtime::RuntimeAgentProviderPersistenceWork>,
+    ) -> Result<Option<Box<crate::runtime::RuntimeAgentProviderPersistenceWork>>> {
+        if work.budget_claim.is_none() {
+            return Ok(Some(work));
+        }
+        let preparation = self
+            .request(|reply| AsyncRuntimeRequest::PrepareBudgetPersistenceClaim { work, reply })
+            .await?;
+        let crate::runtime::RuntimeBudgetNativeClaimPreparation::Work(work) = preparation else {
+            return Ok(None);
+        };
+        let failure = work.failure_capture();
+        match tokio::task::spawn_blocking(move || work.execute()).await {
+            Ok(claim) => {
+                self.request(|reply| AsyncRuntimeRequest::FinishBudgetPersistenceClaim {
+                    claim,
+                    reply,
+                })
+                .await
+            }
+            Err(_) => {
+                self.request(|reply| AsyncRuntimeRequest::FailBudgetActivityRead {
+                    failure,
+                    reply,
+                })
+                .await?;
+                Ok(None)
+            }
+        }
+    }
+
     /// Claims one approved network or MCP action for worker execution.
     pub async fn claim_approved_external_action(
         &self,

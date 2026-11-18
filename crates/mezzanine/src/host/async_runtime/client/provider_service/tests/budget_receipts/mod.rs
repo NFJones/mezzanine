@@ -12,6 +12,7 @@ mod dispatch;
 mod exposure;
 mod internal_retry;
 mod mcp_claim;
+mod persistence_claim;
 mod pre_send;
 mod reconsideration;
 mod remember_retirement;

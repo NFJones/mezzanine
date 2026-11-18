@@ -1683,7 +1683,12 @@ where
                     let turn_id = work.turn.turn_id.clone();
                     let generation = work.generation;
                     let provider_id = work.provider_id.clone();
-                    match settle_agent_provider_persistence(work).await {
+                    let settlement = match handle.claim_budget_persistence_work(work).await {
+                        Ok(Some(work)) => settle_agent_provider_persistence(work).await,
+                        Ok(None) => Ok(None),
+                        Err(error) => Err(error),
+                    };
+                    match settlement {
                         Ok(Some(outcome)) => {
                             report.completed = report.completed.saturating_add(1);
                             batch.push(RuntimeEvent::AgentProvider(

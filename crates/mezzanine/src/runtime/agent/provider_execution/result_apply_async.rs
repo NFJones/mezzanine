@@ -4,10 +4,10 @@ use super::super::completion::CompletionSettlementDisposition;
 use super::super::outcome::RuntimeTerminalActionObservations;
 use super::super::{
     AgentTurnExecution, AgentTurnRecord, AgentTurnState, EventKind, ModelProfile,
-    ModelTokenUsageKey, Result, RuntimeSessionService, RuntimeSideEffect, TaskState,
-    current_unix_millis, json_escape, runtime_agent_execution_failure_error,
-    runtime_agent_execution_prompt_display_lines, runtime_agent_turn_state_from_action_results,
-    runtime_agent_turn_state_name, runtime_execution_ready_for_provider_continuation,
+    ModelTokenUsageKey, Result, RuntimeSessionService, TaskState, current_unix_millis, json_escape,
+    runtime_agent_execution_failure_error, runtime_agent_execution_prompt_display_lines,
+    runtime_agent_turn_state_from_action_results, runtime_agent_turn_state_name,
+    runtime_execution_ready_for_provider_continuation,
 };
 use crate::runtime::{RuntimeAgentProviderPersistenceOutcome, RuntimeAgentProviderPersistenceWork};
 
@@ -333,6 +333,7 @@ impl RuntimeSessionService {
             let (generation, issuance) = self.mark_agent_provider_persistence_phase(turn_id);
             let work = RuntimeAgentProviderPersistenceWork {
                 issuance,
+                budget_claim: None,
                 turn: turn.clone(),
                 generation,
                 model_profile: model_profile.clone(),
@@ -357,11 +358,7 @@ impl RuntimeSessionService {
                 actions_executed_before_persistence,
                 settled_action_results_before_persistence: terminal_observations.results().to_vec(),
             };
-            self.persistence.queue_provider_settlement(
-                RuntimeSideEffect::SettleAgentProviderPersistence {
-                    work: Box::new(work),
-                },
-            );
+            self.queue_provider_persistence_work(work);
             self.append_agent_trace_turn_event(
                 &turn.pane_id,
                 turn_id,
@@ -402,6 +399,7 @@ impl RuntimeSessionService {
         let (generation, issuance) = self.mark_agent_provider_persistence_phase(&turn.turn_id);
         let work = RuntimeAgentProviderPersistenceWork {
             issuance,
+            budget_claim: None,
             turn: turn.clone(),
             generation,
             model_profile: model_profile.clone(),
@@ -421,11 +419,7 @@ impl RuntimeSessionService {
             actions_executed_before_persistence: actions_before_spawn,
             settled_action_results_before_persistence: observations.results().to_vec(),
         };
-        self.persistence.queue_provider_settlement(
-            RuntimeSideEffect::SettleAgentProviderPersistence {
-                work: Box::new(work),
-            },
-        );
+        self.queue_provider_persistence_work(work);
     }
 
     /// Applies checked fork history or settled memory/issue results at their family boundary.
@@ -618,6 +612,7 @@ impl RuntimeSessionService {
             let (generation, issuance) = self.mark_agent_provider_persistence_phase(&turn.turn_id);
             let work = RuntimeAgentProviderPersistenceWork {
                 issuance,
+                budget_claim: None,
                 turn: turn.clone(),
                 generation,
                 model_profile,
@@ -638,11 +633,7 @@ impl RuntimeSessionService {
                     .saturating_add(memory_actions_executed),
                 settled_action_results_before_persistence: terminal_observations.results().to_vec(),
             };
-            self.persistence.queue_provider_settlement(
-                RuntimeSideEffect::SettleAgentProviderPersistence {
-                    work: Box::new(work),
-                },
-            );
+            self.queue_provider_persistence_work(work);
             return Ok(execution);
         }
         self.finalize_agent_provider_execution_after_persistence(

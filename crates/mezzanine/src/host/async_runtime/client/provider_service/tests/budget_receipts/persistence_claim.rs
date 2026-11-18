@@ -1,0 +1,942 @@
+//! Real parsed persistence response -> actor-owned phase -> native accounting
+//! writer -> exact actor transfer -> SQLite action. Production remains disabled;
+//! these regressions qualify the staged port, not fair root-wide release.
+
+use super::*;
+use crate::host::async_runtime::AsyncRuntimeSessionActor;
+use crate::runtime::{RuntimeAgentProviderPersistenceWork, RuntimeBudgetNativeClaimPreparation};
+use futures_util::FutureExt;
+use mez_agent::token_budget::{BudgetOverride, TokenLimit};
+
+async fn execution(dispatch: &RuntimeAgentProviderDispatch) -> mez_agent::AgentTurnExecution {
+    let body = serde_json::json!({"rationale":"original persistence","actions":[
+        {"type":"memory_store","kind":"fact","scope":"global","keywords":["fixture"],"content":"Generated budget persistence fact.","expires_in_days":1},
+        {"type":"issue_add","kind":"task","title":"Generated budget persistence issue","depends_on":[]}
+    ]}).to_string();
+    let provider = OpenAiCompatibleChatCompletionsProvider::without_auth(
+        super::activity_service::NativeResponse(body),
+    )
+    .unwrap()
+    .with_provider_id("local-chat")
+    .unwrap();
+    let mut request = crate::integrations::agent::context::assemble_model_request(
+        &dispatch.model_profile,
+        provider.api_compatibility(),
+        &dispatch.turn,
+        dispatch.context.durable(),
+    )
+    .unwrap();
+    request.memory_actions_enabled = true;
+    let response = provider.send_request_async(&request).await.unwrap();
+    let action_results = response
+        .action_batch
+        .as_ref()
+        .unwrap()
+        .actions
+        .iter()
+        .map(|action| mez_agent::ActionResult::running(&dispatch.turn, action, Vec::new(), None))
+        .collect();
+    mez_agent::AgentTurnExecution {
+        request,
+        latest_response_usage: response.usage,
+        response,
+        routing_token_usage_by_model: Default::default(),
+        action_results,
+        final_turn: false,
+        terminal_state: AgentTurnState::Running,
+    }
+}
+
+async fn limit(
+    store: &TokenUsageStore,
+    member: &BudgetMembership,
+    input: TokenLimit,
+    output: TokenLimit,
+) {
+    let operation = crate::storage::token_usage::budget::operations::BudgetPolicyOperation {
+        id: crate::storage::token_usage::new_token_usage_event_id(),
+        namespace: member.namespace.clone(),
+        root: member.root.clone(),
+        input: Some(BudgetOverride::Explicit(input)),
+        output: Some(BudgetOverride::Explicit(output)),
+    };
+    let store = store.clone();
+    tokio::task::spawn_blocking(move || store.commit_budget_policy(&operation))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+fn next(service: &mut RuntimeSessionService) -> Box<RuntimeAgentProviderPersistenceWork> {
+    service
+        .drain_provider_settlement_transition()
+        .side_effects
+        .into_iter()
+        .find_map(|effect| match effect {
+            RuntimeSideEffect::SettleAgentProviderPersistence { work } => Some(work),
+            _ => None,
+        })
+        .expect("original persistence phase")
+}
+
+async fn writer(
+    service: &mut RuntimeSessionService,
+    work: &RuntimeAgentProviderPersistenceWork,
+) -> Box<crate::runtime::RuntimeBudgetNativeClaimWork> {
+    let RuntimeBudgetNativeClaimPreparation::Work(claim) =
+        service.prepare_budget_persistence_claim(work)
+    else {
+        panic!("expected sealed original writer work");
+    };
+    claim
+}
+
+/// Without the worker grant guard, the first direct cloned delivery writes
+/// memory and consumes issuance before any native writer claim (RED oracle).
+#[tokio::test]
+async fn budget_persistence_writer_orders_each_original_action_and_retains_inputs() {
+    let Prepared {
+        mut service,
+        dispatch,
+        store,
+        member,
+        mut root,
+    } = prepared_case(BudgetLimits::default()).await;
+    let original_root = root.0.as_ref().unwrap().clone();
+    service.set_config_root(original_root.clone());
+    service.use_provider_settlement_effect_adapter();
+    let result = std::panic::AssertUnwindSafe(async {
+        let response = execution(&dispatch).await;
+        service
+            .apply_agent_provider_execution_async_for_tests(
+                &dispatch.turn,
+                &dispatch.model_profile,
+                response,
+            )
+            .await
+            .unwrap();
+        let first = next(&mut service);
+        assert!(first.budget_claim.is_some());
+        assert!(crate::runtime::execute_agent_provider_persistence_work(*first.clone()).is_err());
+        assert!(first.issuance.unclaimed());
+        assert!(!original_root.join("memory.sqlite").exists());
+        let claim = writer(&mut service, &first).await;
+        // A snapshot and a second observer cannot authorize this same phase.
+        assert!(matches!(
+            service.prepare_budget_persistence_claim(&first),
+            RuntimeBudgetNativeClaimPreparation::Refused
+        ));
+        let claim = tokio::task::spawn_blocking(move || claim.execute())
+            .await
+            .unwrap();
+        // A later crossing does not revoke an already writer-claimed effect.
+        limit(
+            &store,
+            &member,
+            TokenLimit::Limited(0),
+            TokenLimit::Unlimited,
+        )
+        .await;
+        let granted = service.finish_budget_persistence_claim(*claim).unwrap();
+        assert_eq!(granted, first);
+        let outcome = tokio::task::spawn_blocking(move || {
+            crate::runtime::execute_agent_provider_persistence_work(*granted)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(outcome.memory_results.len(), 1);
+        assert!(outcome.issue_results.is_empty());
+        assert!(
+            crate::runtime::execute_agent_provider_persistence_work(*first)
+                .unwrap()
+                .duplicate_delivery
+        );
+        service
+            .apply_agent_provider_persistence_settled_transition(outcome)
+            .await
+            .unwrap();
+        let remaining = next(&mut service);
+        let generation = remaining.generation;
+        let query_freshness = remaining.issue_query_freshness.clone();
+        // Original captured repositories and settings survive live replacement.
+        let changed = original_root.join("changed-config");
+        service.set_config_root(changed.clone());
+        let claim = writer(&mut service, &remaining).await;
+        let claim = tokio::task::spawn_blocking(move || claim.execute())
+            .await
+            .unwrap();
+        assert!(service.finish_budget_persistence_claim(*claim).is_none());
+        assert!(remaining.issuance.unclaimed());
+        assert!(!original_root.join("issues.sqlite").exists());
+        assert_eq!(
+            service.agent_provider_persistence_generation(&dispatch.turn.turn_id),
+            Some(generation)
+        );
+        assert!(service.budget_persistence_recovery_needed());
+        assert_eq!(
+            service.reoffer_budget_persistence_work(),
+            0,
+            "bounded retry backoff"
+        );
+        // Removing only one exceeded dimension remains denied under current totals.
+        limit(
+            &store,
+            &member,
+            TokenLimit::Unlimited,
+            TokenLimit::Limited(0),
+        )
+        .await;
+        let claim = writer(&mut service, &remaining).await;
+        let claim = tokio::task::spawn_blocking(move || claim.execute())
+            .await
+            .unwrap();
+        assert!(service.finish_budget_persistence_claim(*claim).is_none());
+        limit(
+            &store,
+            &member,
+            TokenLimit::Unlimited,
+            TokenLimit::Unlimited,
+        )
+        .await;
+        let claim = writer(&mut service, &remaining).await;
+        let claim = tokio::task::spawn_blocking(move || claim.execute())
+            .await
+            .unwrap();
+        let granted = service.finish_budget_persistence_claim(*claim).unwrap();
+        assert_eq!(granted.issue_query_freshness, query_freshness);
+        assert_eq!(
+            granted.issue_store.as_ref().unwrap().path(),
+            original_root.join("issues.sqlite")
+        );
+        let outcome = tokio::task::spawn_blocking(move || {
+            crate::runtime::execute_agent_provider_persistence_work(*granted)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(outcome.issue_results.len(), 1);
+        assert!(!changed.join("issues.sqlite").exists());
+        let db = rusqlite::Connection::open_with_flags(
+            original_root.join("issues.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM issues", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    })
+    .catch_unwind()
+    .await;
+    service.terminate_all_pane_processes().unwrap();
+    drop((service, dispatch, store));
+    root.cleanup();
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// Dropped writer work/results, capture/join faults, human Pause, Stop and
+/// conversation replacement never convert an unissued phase into an effect.
+#[tokio::test]
+async fn budget_persistence_claim_drop_and_owner_changes_do_not_issue_effects() {
+    for mode in [
+        "drop-work",
+        "drop-claim",
+        "panic",
+        "capture",
+        "pause",
+        "stop",
+        "rebind",
+    ] {
+        let Prepared {
+            mut service,
+            dispatch,
+            store,
+            member: _,
+            mut root,
+        } = prepared_case(BudgetLimits::default()).await;
+        let original_root = root.0.as_ref().unwrap().clone();
+        let primary = service
+            .session()
+            .clients()
+            .iter()
+            .find(|client| service.session().is_attached_primary(&client.id))
+            .unwrap()
+            .id
+            .clone();
+        service.set_config_root(original_root.clone());
+        service.use_provider_settlement_effect_adapter();
+        let result = std::panic::AssertUnwindSafe(async {
+            let response = execution(&dispatch).await;
+            service
+                .apply_agent_provider_execution_async_for_tests(
+                    &dispatch.turn,
+                    &dispatch.model_profile,
+                    response,
+                )
+                .await
+                .unwrap();
+            let first = next(&mut service);
+            if mode == "capture" {
+                service.inject_budget_activity_fault(dispatch.turn.turn_id.clone(), false);
+                assert!(matches!(
+                    service.prepare_budget_persistence_claim(&first),
+                    RuntimeBudgetNativeClaimPreparation::Refused
+                ));
+            } else {
+                if mode == "panic" {
+                    service.inject_budget_activity_fault(dispatch.turn.turn_id.clone(), true);
+                }
+                let work = writer(&mut service, &first).await;
+                if mode == "drop-work" {
+                    drop(work);
+                } else {
+                    let failure = work.failure_capture();
+                    let joined = tokio::task::spawn_blocking(move || work.execute()).await;
+                    if mode == "panic" {
+                        assert!(joined.is_err());
+                        assert!(service.fail_budget_activity_read(failure));
+                    } else {
+                        let claim = joined.unwrap();
+                        if mode == "drop-claim" {
+                            drop(claim);
+                        } else {
+                            match mode {
+                                "pause" => {
+                                    let primary = service
+                                        .session()
+                                        .clients()
+                                        .iter()
+                                        .find(|client| {
+                                            service.session().is_attached_primary(&client.id)
+                                        })
+                                        .unwrap()
+                                        .id
+                                        .clone();
+                                    let target = service
+                                        .capture_agent_lifecycle_target(&primary, "%1")
+                                        .unwrap();
+                                    service
+                                        .pause_agent_lifecycle_target(&primary, &target)
+                                        .unwrap();
+                                }
+                                "stop" => {
+                                    service
+                                        .execute_agent_shell_command(&primary, "/stop")
+                                        .unwrap();
+                                }
+                                "rebind" => {
+                                    service
+                                        .agent_shell_store_mut()
+                                        .finish_turn("%1", &dispatch.turn.turn_id)
+                                        .unwrap();
+                                    service
+                                        .agent_shell_store_mut()
+                                        .bind_conversation(
+                                            "%1",
+                                            "budget-persistence-replacement",
+                                            0,
+                                        )
+                                        .unwrap();
+                                }
+                                _ => unreachable!(),
+                            }
+                            assert!(
+                                service.finish_budget_persistence_claim(*claim).is_none(),
+                                "mode={mode}"
+                            );
+                        }
+                    }
+                }
+            }
+            assert!(!original_root.join("memory.sqlite").exists(), "mode={mode}");
+            assert!(!original_root.join("issues.sqlite").exists(), "mode={mode}");
+            if matches!(mode, "drop-work" | "drop-claim" | "panic" | "capture") {
+                assert!(first.issuance.unclaimed());
+                let work = writer(&mut service, &first).await;
+                let claim = tokio::task::spawn_blocking(move || work.execute())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    service.finish_budget_persistence_claim(*claim).unwrap(),
+                    first
+                );
+                // Withdrawal still wins before the original blocking executor,
+                // even after budget permission was transferred to the actor.
+                service
+                    .execute_agent_shell_command(&primary, "/stop")
+                    .unwrap();
+                assert!(
+                    crate::runtime::execute_agent_provider_persistence_work(*first)
+                        .unwrap()
+                        .withdrawn_delivery
+                );
+            } else {
+                assert!(matches!(
+                    service.prepare_budget_persistence_claim(&first),
+                    RuntimeBudgetNativeClaimPreparation::Refused
+                ));
+            }
+            assert!(!original_root.join("memory.sqlite").exists());
+        })
+        .catch_unwind()
+        .await;
+        service.terminate_all_pane_processes().unwrap();
+        drop((service, dispatch, store));
+        root.cleanup();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+}
+
+/// A positive nonwriting persistence hold is not an issued effect. Human
+/// Resume must supersede its unissued suffix while preserving the real prefix.
+#[tokio::test]
+async fn budget_persistence_human_resume_supersedes_only_unissued_suffix() {
+    for (pause_after_writer, settled_prefix, older_cache) in [
+        (false, false, false),
+        (true, false, false),
+        (false, false, true),
+        (true, false, true),
+        (false, true, false),
+        (true, true, false),
+    ] {
+        let Prepared {
+            mut service,
+            dispatch,
+            store,
+            member,
+            mut root,
+        } = prepared_case(BudgetLimits::default()).await;
+        let original_root = root.0.as_ref().unwrap().clone();
+        service.set_config_root(original_root.clone());
+        service.use_provider_settlement_effect_adapter();
+        let primary = service
+            .session()
+            .clients()
+            .iter()
+            .find(|client| service.session().is_attached_primary(&client.id))
+            .unwrap()
+            .id
+            .clone();
+        let result = std::panic::AssertUnwindSafe(async {
+            // The direct result-application port omits the enclosing provider
+            // event's claim removal; retire that original provider claim here.
+            service.remove_claimed_agent_provider_task(&dispatch.turn.turn_id);
+            let response = execution(&dispatch).await;
+            service
+                .apply_agent_provider_execution_async_for_tests(
+                    &dispatch.turn,
+                    &dispatch.model_profile,
+                    response,
+                )
+                .await
+                .unwrap();
+            let first = next(&mut service);
+            let suffix = if settled_prefix {
+                let claim = writer(&mut service, &first).await;
+                let claim = tokio::task::spawn_blocking(move || claim.execute())
+                    .await
+                    .unwrap();
+                let first = service.finish_budget_persistence_claim(*claim).unwrap();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    crate::runtime::execute_agent_provider_persistence_work(*first)
+                })
+                .await
+                .unwrap()
+                .unwrap();
+                service
+                    .apply_agent_provider_persistence_settled_transition(outcome)
+                    .await
+                    .unwrap();
+                next(&mut service)
+            } else {
+                assert!(
+                    !service
+                        .agent_turn_executions()
+                        .contains_key(&dispatch.turn.turn_id),
+                    "first response must not rely on manually seeded live execution"
+                );
+                first
+            };
+            if older_cache {
+                // Deliberately stale cache control, not another issued effect.
+                // The held response, rather than this turn-key collision, owns
+                // the exact action identities that Resume must cancel.
+                let mut old = suffix.execution.clone();
+                old.response.raw_text = "older cached response".into();
+                for action in &mut old.response.action_batch.as_mut().unwrap().actions {
+                    action.id = format!("older-{}", action.id);
+                }
+                for result in &mut old.action_results {
+                    result.action_id = format!("older-{}", result.action_id);
+                }
+                service
+                    .agent_turn_executions_mut()
+                    .insert(dispatch.turn.turn_id.clone(), old);
+            }
+            if !pause_after_writer {
+                limit(
+                    &store,
+                    &member,
+                    TokenLimit::Limited(0),
+                    TokenLimit::Unlimited,
+                )
+                .await;
+            }
+            let work = writer(&mut service, &suffix).await;
+            let claim = tokio::task::spawn_blocking(move || work.execute())
+                .await
+                .unwrap();
+            let target = service
+                .capture_agent_lifecycle_target(&primary, "%1")
+                .unwrap();
+            let generation = service
+                .pause_agent_lifecycle_target(&primary, &target)
+                .unwrap();
+            assert_eq!(service.agent_human_pause_status("%1"), Some("pausing"));
+            assert!(
+                service
+                    .resume_agent_lifecycle_target(&primary, &target, generation)
+                    .is_err(),
+                "an uncollected original writer result still owns progress"
+            );
+            assert!(service.finish_budget_persistence_claim(*claim).is_none());
+            assert!(suffix.issuance.unclaimed());
+            assert!(!original_root.join("issues.sqlite").exists());
+            assert_eq!(service.agent_human_pause_status("%1"), Some("paused"));
+            let target = service
+                .capture_agent_lifecycle_target(&primary, "%1")
+                .unwrap();
+            assert!(
+                service
+                    .resume_agent_lifecycle_target(&primary, &target, generation)
+                    .unwrap()
+            );
+            assert!(
+                service
+                    .agent_provider_persistence_generation(&dispatch.turn.turn_id)
+                    .is_none()
+            );
+            assert!(suffix.issuance.withdrawn());
+            let execution = &service.agent_turn_executions()[&dispatch.turn.turn_id];
+            assert_eq!(
+                execution.response.raw_text,
+                suffix.execution.response.raw_text
+            );
+            assert!(
+                execution
+                    .action_results
+                    .iter()
+                    .zip(&suffix.execution.action_results)
+                    .all(|(cancelled, original)| cancelled.action_id == original.action_id)
+            );
+            assert_eq!(
+                execution.action_results[0].status,
+                if settled_prefix {
+                    mez_agent::ActionStatus::Succeeded
+                } else {
+                    mez_agent::ActionStatus::Cancelled
+                }
+            );
+            assert_eq!(
+                execution.action_results[1].status,
+                mez_agent::ActionStatus::Cancelled
+            );
+            let context = &service.agent_turn_contexts()[&dispatch.turn.turn_id];
+            let observed: Vec<_> = context
+                .chronology()
+                .iter()
+                .filter(|event| event.block().source == mez_agent::ContextSourceKind::ActionResult)
+                .map(|event| event.block().label.clone())
+                .collect();
+            let expected: Vec<_> = execution
+                .action_results
+                .iter()
+                .map(|result| format!("action result {}", result.action_id))
+                .collect();
+            assert_eq!(
+                observed, expected,
+                "Resume must publish original prefix before cancelled suffix exactly once"
+            );
+            let request = crate::integrations::agent::context::assemble_model_request(
+                &dispatch.model_profile,
+                mez_agent::ProviderApiCompatibility::OpenAiChatCompletions,
+                &dispatch.turn,
+                context,
+            )
+            .unwrap();
+            let carried: Vec<_> = request
+                .messages
+                .iter()
+                .filter(|message| message.source == mez_agent::ContextSourceKind::ActionResult)
+                .map(|message| message.content.as_str())
+                .collect();
+            assert_eq!(
+                carried.len(),
+                2,
+                "next request must retain both original results"
+            );
+            assert!(
+                crate::runtime::execute_agent_provider_persistence_work(*suffix)
+                    .unwrap()
+                    .withdrawn_delivery
+            );
+            limit(
+                &store,
+                &member,
+                TokenLimit::Unlimited,
+                TokenLimit::Unlimited,
+            )
+            .await;
+            assert_eq!(service.reoffer_budget_persistence_work(), 0);
+            assert_eq!(original_root.join("memory.sqlite").exists(), settled_prefix);
+            assert!(!original_root.join("issues.sqlite").exists());
+        })
+        .catch_unwind()
+        .await;
+        service.terminate_all_pane_processes().unwrap();
+        drop((service, dispatch, store));
+        root.cleanup();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+}
+
+/// The real serialized service must process an essential checked append while
+/// the same drain contains an exhausted root's unissued optional action phase.
+#[tokio::test]
+async fn budget_persistence_serialized_service_keeps_essential_transcript_available() {
+    use crate::host::async_runtime::{
+        AsyncRuntimeSideEffectServiceConfig, run_async_persistence_side_effect_service,
+    };
+    use mez_agent::transcript::{TranscriptEntry, TranscriptRole};
+    let Prepared {
+        mut service,
+        dispatch,
+        store,
+        member,
+        mut root,
+    } = prepared_case(BudgetLimits::default()).await;
+    let original_root = root.0.as_ref().unwrap().clone();
+    service.set_config_root(original_root.clone());
+    service.use_provider_settlement_effect_adapter();
+    let response = execution(&dispatch).await;
+    service
+        .apply_agent_provider_execution_async_for_tests(
+            &dispatch.turn,
+            &dispatch.model_profile,
+            response,
+        )
+        .await
+        .unwrap();
+    let generation = service
+        .agent_provider_persistence_generation(&dispatch.turn.turn_id)
+        .unwrap();
+    let transcript = crate::storage::transcript::AgentTranscriptStore::new(
+        original_root.join("essential-transcript"),
+    );
+    let rows = vec![TranscriptEntry {
+        conversation_id: "original-essential-receipt".into(),
+        sequence: 1,
+        created_at_unix_seconds: 1,
+        role: TranscriptRole::Assistant,
+        turn_id: "original-essential-turn".into(),
+        agent_id: "agent-%1".into(),
+        pane_id: "%1".into(),
+        content: "Generated essential settlement fixture".into(),
+    }];
+    let batch =
+        crate::storage::transcript::TranscriptAppendBatch::owned_rows(rows.clone()).unwrap();
+    service.queue_transcript_for_tests(RuntimeSideEffect::PersistTranscriptEntries {
+        store: transcript.clone(),
+        path: transcript.transcript_path(batch.conversation_id()).unwrap(),
+        batch,
+    });
+    limit(
+        &store,
+        &member,
+        TokenLimit::Limited(0),
+        TokenLimit::Unlimited,
+    )
+    .await;
+    let (handle, actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+    let control = async {
+        let result = std::panic::AssertUnwindSafe(async {
+            let report = tokio::time::timeout(
+                Duration::from_secs(10),
+                run_async_persistence_side_effect_service(
+                    &handle,
+                    AsyncRuntimeSideEffectServiceConfig {
+                        max_polls: 8,
+                        drain_limit: 128,
+                        idle_interval: Duration::from_millis(1),
+                    },
+                    |_, _| false,
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(report.failed, 0);
+            assert!(report.completed >= 2 && report.bytes_written > 0);
+            assert_eq!(
+                transcript.inspect("original-essential-receipt").unwrap(),
+                rows
+            );
+            assert!(!original_root.join("memory.sqlite").exists());
+            assert!(!original_root.join("issues.sqlite").exists());
+            assert!(
+                handle
+                    .agent_turn_is_running(&dispatch.turn.turn_id)
+                    .await
+                    .unwrap()
+            );
+        })
+        .catch_unwind()
+        .await;
+        handle.shutdown().await.unwrap();
+        result
+    };
+    let (result, mut exit) = tokio::join!(control, actor.run());
+    let retained = exit
+        .service
+        .agent_provider_persistence_generation(&dispatch.turn.turn_id);
+    exit.service.terminate_all_pane_processes().unwrap();
+    drop((exit, handle, dispatch, store, transcript));
+    root.cleanup();
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+    assert_eq!(retained, Some(generation));
+}
+
+/// Exercises real actor request/worker ports, including held work returning the
+/// serialized lane rather than waiting for a policy change inside that lane.
+#[tokio::test]
+async fn budget_persistence_actor_claim_refuses_then_transfers_original_work_once() {
+    qualify_actor_claim(false).await;
+    qualify_actor_claim(true).await;
+}
+
+async fn qualify_actor_claim(expire: bool) {
+    let Prepared {
+        mut service,
+        dispatch,
+        store,
+        member,
+        mut root,
+    } = prepared_case(BudgetLimits::default()).await;
+    let original_root = root.0.as_ref().unwrap().clone();
+    service.set_config_root(original_root.clone());
+    let response = execution(&dispatch).await;
+    let (handle, actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+    let control = async {
+        let result = std::panic::AssertUnwindSafe(async {
+            let mut batch = RuntimeEventBatch::new();
+            batch.push(RuntimeEvent::AgentProvider(AgentProviderEvent::Completed {
+                agent_id: AgentId::opaque(dispatch.turn.agent_id.clone()).unwrap(),
+                turn_id: dispatch.turn.turn_id.clone(),
+                claim_generation: dispatch.claim_generation,
+                execution: Box::new(response),
+            }));
+            assert_eq!(
+                handle.submit_runtime_events(batch).await.unwrap().applied,
+                1
+            );
+            let first = handle
+                .drain_persistence_side_effects(128)
+                .await
+                .unwrap()
+                .into_iter()
+                .find_map(|effect| match effect {
+                    RuntimeSideEffect::SettleAgentProviderPersistence { work } => Some(work),
+                    _ => None,
+                })
+                .expect("actor-generated original persistence phase");
+            limit(
+                &store,
+                &member,
+                TokenLimit::Limited(0),
+                TokenLimit::Unlimited,
+            )
+            .await;
+            assert!(
+                handle
+                    .claim_budget_persistence_work(first.clone())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(first.issuance.unclaimed());
+            assert!(!original_root.join("memory.sqlite").exists());
+            assert!(
+                handle
+                    .agent_turn_is_running(&dispatch.turn.turn_id)
+                    .await
+                    .unwrap()
+            );
+            // No new user prompt or provider request: the existing actor idle
+            // timer owes exactly one original reoffer after its bounded delay.
+            // This fixture owns no external timer service; deliver the exact
+            // emitted token after its real bounded delay, not a fabricated key.
+            let timers = handle.drain_timer_side_effects(128).await.unwrap();
+            let original_deadline = timers
+                .iter()
+                .find_map(|effect| match effect {
+                    RuntimeSideEffect::ScheduleTimerAt { key, deadline }
+                        if key.kind == crate::runtime::RuntimeTimerKind::ProviderPersistence =>
+                    {
+                        Some((key.clone(), *deadline))
+                    }
+                    _ => None,
+                })
+                .expect("original persistence deadline");
+            let idle_key = timers
+                .into_iter()
+                .filter_map(|effect| match effect {
+                    RuntimeSideEffect::ScheduleTimer { key, .. }
+                        if key.kind == crate::runtime::RuntimeTimerKind::IdleCleanup =>
+                    {
+                        Some(key)
+                    }
+                    _ => None,
+                })
+                .last()
+                .expect("held phase must schedule idle recovery");
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            let mut timer = RuntimeEventBatch::new();
+            timer.push(RuntimeEvent::Timer(crate::runtime::TimerEvent {
+                key: idle_key,
+                now_ms: 0,
+            }));
+            assert_eq!(
+                handle.submit_runtime_events(timer).await.unwrap().applied,
+                1
+            );
+            let reoffered: Vec<_> = handle
+                .drain_persistence_side_effects(128)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter_map(|effect| match effect {
+                    RuntimeSideEffect::SettleAgentProviderPersistence { work } => Some(work),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                reoffered.len() == 1 && reoffered[0] == first,
+                "exact original reoffer missing"
+            );
+            let reoffer_timers = handle.drain_timer_side_effects(128).await.unwrap();
+            assert!(
+                reoffer_timers.iter().all(|effect| match effect {
+                    RuntimeSideEffect::ScheduleTimerAt { key, deadline }
+                        if key.kind == crate::runtime::RuntimeTimerKind::ProviderPersistence =>
+                        (key, deadline) == (&original_deadline.0, &original_deadline.1),
+                    RuntimeSideEffect::CancelTimer { key } => key != &original_deadline.0,
+                    _ => true,
+                }),
+                "reoffer must retain original generation and absolute deadline"
+            );
+            assert!(
+                handle
+                    .drain_persistence_side_effects(128)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .all(|effect| !matches!(
+                        effect,
+                        RuntimeSideEffect::SettleAgentProviderPersistence { .. }
+                    ))
+            );
+            if expire {
+                // Exact timer-adapter callback boundary: no synthetic key or
+                // replacement allowance. This is not wall-clock driver proof.
+                let mut timer = RuntimeEventBatch::new();
+                timer.push(RuntimeEvent::Timer(crate::runtime::TimerEvent {
+                    key: original_deadline.0,
+                    now_ms: 0,
+                }));
+                assert_eq!(
+                    handle.submit_runtime_events(timer).await.unwrap().applied,
+                    1
+                );
+                assert!(
+                    !handle
+                        .agent_turn_is_running(&dispatch.turn.turn_id)
+                        .await
+                        .unwrap()
+                );
+                assert!(first.issuance.withdrawn());
+                assert!(
+                    handle
+                        .claim_budget_persistence_work(first)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(!original_root.join("memory.sqlite").exists());
+                return;
+            }
+            limit(
+                &store,
+                &member,
+                TokenLimit::Unlimited,
+                TokenLimit::Unlimited,
+            )
+            .await;
+            let granted = handle
+                .claim_budget_persistence_work(first.clone())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                first == granted,
+                "grant must return the exact original Work"
+            );
+            let outcome =
+                crate::host::async_runtime::side_effects::settle_agent_provider_persistence(
+                    granted,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(outcome.memory_results.len(), 1);
+            assert!(
+                handle
+                    .claim_budget_persistence_work(first)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let mut batch = RuntimeEventBatch::new();
+            batch.push(RuntimeEvent::AgentProvider(
+                AgentProviderEvent::PersistenceSettled {
+                    outcome: Box::new(outcome),
+                },
+            ));
+            assert_eq!(
+                handle.submit_runtime_events(batch).await.unwrap().applied,
+                1
+            );
+        })
+        .catch_unwind()
+        .await;
+        handle.shutdown().await.unwrap();
+        result
+    };
+    let (result, mut exit) = tokio::join!(control, actor.run());
+    exit.service.terminate_all_pane_processes().unwrap();
+    drop((exit, handle, dispatch, store));
+    root.cleanup();
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}

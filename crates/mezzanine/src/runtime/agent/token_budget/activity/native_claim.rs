@@ -1,4 +1,4 @@
-//! Exact shell, approved-external and filesystem budget claims in the accounting
+//! Exact shell, approved-external, filesystem and persistence budget claims in the accounting
 //! writer transaction. The existing offer owns its atomic cell; the original
 //! query owns the only reservation guard. There is no second execution queue,
 //! inference registration, durable effect replay or lock over actor handoff.
@@ -44,6 +44,10 @@ impl RuntimeBudgetEffectClaim {
 
     pub(in crate::runtime::agent) fn transferred(&self) -> bool {
         self.0.load(Ordering::SeqCst) == 3
+    }
+
+    fn available(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == 0
     }
 }
 
@@ -109,6 +113,10 @@ pub(crate) struct RuntimeBudgetNativeClaim {
 /// the original external approval allocation, never just action identifier text.
 #[derive(Debug)]
 enum ClaimSource {
+    Persistence {
+        generation: u64,
+        issuance: crate::runtime::agent_state::RuntimeProviderPersistenceIssuance,
+    },
     Shell {
         marker: String,
         cancellation: crate::runtime::processes::native_cancellation::NativeActionCancellation,
@@ -126,6 +134,7 @@ enum ClaimSource {
 impl ClaimSource {
     fn is_live(&self) -> bool {
         match self {
+            Self::Persistence { issuance, .. } => issuance.unclaimed(),
             Self::Shell { cancellation, .. } => !cancellation.flag().load(Ordering::SeqCst),
             Self::External { offer } => offer.strong_count() > 0,
             Self::Filesystem {
@@ -204,6 +213,222 @@ impl RuntimeBudgetNativeClaimWork {
 }
 
 impl RuntimeSessionService {
+    /// Reserves the exact actor-retained action phase, never a caller-created
+    /// replacement. Refusal leaves that original unissued work in actor custody
+    /// and returns the serialized persistence lane immediately.
+    pub(crate) fn prepare_budget_persistence_claim(
+        &mut self,
+        offered: &crate::runtime::RuntimeAgentProviderPersistenceWork,
+    ) -> RuntimeBudgetNativeClaimPreparation {
+        let turn = &offered.turn.turn_id;
+        let eligible = self.persistence_budget_subject_is_current(&offered.turn);
+        let Some(owner) = self
+            .agent
+            .agent_provider_persistence_generations
+            .get_mut(turn)
+        else {
+            return RuntimeBudgetNativeClaimPreparation::Refused;
+        };
+        if owner.budget_work.as_deref() != Some(offered)
+            || !owner.issuance.unclaimed()
+            || !owner.matches_turn(&offered.turn)
+        {
+            return RuntimeBudgetNativeClaimPreparation::Refused;
+        }
+        owner.budget_reoffer_queued = false;
+        owner.budget_retry_after =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
+        if !eligible {
+            return RuntimeBudgetNativeClaimPreparation::Refused;
+        }
+        let Some(reservation) = owner
+            .budget_claim
+            .as_ref()
+            .and_then(RuntimeBudgetEffectClaim::reserve)
+        else {
+            return RuntimeBudgetNativeClaimPreparation::Refused;
+        };
+        let source = ClaimSource::Persistence {
+            generation: owner.generation,
+            issuance: owner.issuance.clone(),
+        };
+        match self.prepare_budget_activity_claim(turn) {
+            RuntimeBudgetActivityPreparation::Read(work) => {
+                RuntimeBudgetNativeClaimPreparation::Work(Box::new(RuntimeBudgetNativeClaimWork {
+                    work,
+                    reservation,
+                    action: String::new(),
+                    source,
+                    #[cfg(test)]
+                    writer_gate: None,
+                }))
+            }
+            _ => RuntimeBudgetNativeClaimPreparation::Refused,
+        }
+    }
+
+    /// Transfers an already writer-ordered grant to the original phase only.
+    /// Numeric crossing after its writer claim does not revoke it. Pause,
+    /// Stop/replacement, native qualification and original binding still do.
+    pub(crate) fn finish_budget_persistence_claim(
+        &mut self,
+        claim: RuntimeBudgetNativeClaim,
+    ) -> Option<Box<crate::runtime::RuntimeAgentProviderPersistenceWork>> {
+        let RuntimeBudgetNativeClaim {
+            read,
+            mut reservation,
+            source,
+            ..
+        } = claim;
+        let ClaimSource::Persistence {
+            generation,
+            issuance,
+        } = source
+        else {
+            return None;
+        };
+        let turn = read.work.turn.clone();
+        let transaction_ok = read.observed.is_ok();
+        if !self.apply_budget_activity_read(*read)
+            || !transaction_ok
+            || self.budget_activity_operationally_inhibits_turn(&turn.turn_id)
+            || !self.persistence_budget_subject_is_current(&turn)
+        {
+            return None;
+        }
+        let owner = self
+            .agent
+            .agent_provider_persistence_generations
+            .get(&turn.turn_id)?;
+        if owner.generation != generation
+            || owner.issuance != issuance
+            || !owner.issuance.unclaimed()
+            || !owner.matches_turn(&turn)
+            || owner.budget_claim.as_ref() != Some(&reservation.intent)
+        {
+            return None;
+        }
+        let work = owner.budget_work.as_ref()?;
+        if reservation
+            .intent
+            .0
+            .compare_exchange(2, 3, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return None;
+        }
+        reservation.handed_off = true;
+        Some(work.clone())
+    }
+
+    /// Current human/turn/session gates are independent of numeric permission.
+    fn persistence_budget_subject_is_current(&self, turn: &mez_agent::AgentTurnRecord) -> bool {
+        !self.agent_turn_is_human_paused(&turn.turn_id)
+            && self
+                .agent_turn_ledger()
+                .turn(&turn.turn_id)
+                .is_some_and(|current| {
+                    current.state == mez_agent::AgentTurnState::Running
+                        && current.agent_id == turn.agent_id
+                        && current.pane_id == turn.pane_id
+                        && current.conversation_id == turn.conversation_id
+                })
+            && self
+                .agent_shell_store()
+                .get(&turn.pane_id)
+                .is_some_and(|session| session.session_id == turn.conversation_id)
+    }
+
+    /// Positive nonwriting custody only. A live writer reservation, an
+    /// uncollected writer result, transferred permission, or claimed executor
+    /// remains issued/ambiguous and must still block human Resume.
+    pub(crate) fn budget_persistence_claim_is_quiescent(&self, turn: &str) -> bool {
+        self.agent
+            .agent_provider_persistence_generations
+            .get(turn)
+            .is_some_and(|owner| {
+                owner.budget_work.is_some()
+                    && owner.issuance.unclaimed()
+                    && owner
+                        .budget_claim
+                        .as_ref()
+                        .is_some_and(RuntimeBudgetEffectClaim::available)
+            })
+    }
+
+    /// Returns the exact nonwriting response and terminal observation order,
+    /// not whichever earlier execution remains cached under this turn. Human
+    /// Resume publishes original results before cancellation and withdrawal.
+    pub(crate) fn budget_persistence_quiescent_source(
+        &self,
+        turn: &str,
+    ) -> Option<(mez_agent::AgentTurnExecution, Vec<mez_agent::ActionResult>)> {
+        if !self.budget_persistence_claim_is_quiescent(turn) {
+            return None;
+        }
+        self.agent
+            .agent_provider_persistence_generations
+            .get(turn)?
+            .budget_work
+            .as_ref()
+            .map(|work| {
+                (
+                    work.execution.clone(),
+                    work.settled_action_results_before_persistence.clone(),
+                )
+            })
+    }
+
+    /// Keeps existing idle reconciliation alive for retained unissued phases.
+    /// This is a wake obligation, not a grant or evidence of physical retirement.
+    pub(crate) fn budget_persistence_recovery_needed(&self) -> bool {
+        self.agent
+            .agent_provider_persistence_generations
+            .values()
+            .any(|owner| {
+                owner.budget_work.is_some()
+                    && owner.issuance.unclaimed()
+                    && owner
+                        .budget_claim
+                        .as_ref()
+                        .is_some_and(|claim| !claim.transferred())
+            })
+    }
+
+    /// Bounded reoffers through the existing phase queue, not effect retries.
+    /// At most one descriptor per original phase is queued; a live query or
+    /// transferred claim is never reoffered. The first absolute phase deadline
+    /// remains actor-owned and Stop/replacement removes this retained source.
+    pub(crate) fn reoffer_budget_persistence_work(&mut self) -> usize {
+        let now = std::time::Instant::now();
+        let mut offers = Vec::new();
+        for owner in self
+            .agent
+            .agent_provider_persistence_generations
+            .values_mut()
+        {
+            if !owner.budget_reoffer_queued
+                && owner.issuance.unclaimed()
+                && owner
+                    .budget_claim
+                    .as_ref()
+                    .is_some_and(RuntimeBudgetEffectClaim::available)
+                && owner.budget_retry_after.is_some_and(|at| now >= at)
+                && let Some(work) = &owner.budget_work
+            {
+                owner.budget_reoffer_queued = true;
+                offers.push(work.clone());
+            }
+        }
+        let count = offers.len();
+        for work in offers {
+            self.persistence.queue_provider_settlement(
+                crate::runtime::RuntimeSideEffect::SettleAgentProviderPersistence { work },
+            );
+        }
+        count
+    }
+
     /// Registers original producer custody before preparing a budget claim.
     /// Refusal is unissued/pending, not a terminal patch result or permission.
     pub(crate) fn prepare_budget_filesystem_claim(

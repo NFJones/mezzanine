@@ -169,7 +169,18 @@ impl RuntimeSessionService {
             }
             // Issued effects are settled above. New user guidance supersedes
             // unissued candidates; their old approvals must not authorize new work.
-            if let Some(mut execution) = self.agent_turn_executions().get(turn_id).cloned() {
+            let retained_source = self.budget_persistence_quiescent_source(turn_id);
+            if let Some((_, observations)) = &retained_source {
+                // A between-action hold may precede ordinary finalization's
+                // context publication. Preserve its real prefix first, in the
+                // original observation order. Either fallible commit below
+                // leaves the paused Work/issuance intact; retries deduplicate.
+                self.commit_settled_action_results_context(turn_id, observations)?;
+            }
+            let retained_execution = retained_source
+                .map(|(execution, _)| execution)
+                .or_else(|| self.agent_turn_executions().get(turn_id).cloned());
+            if let Some(mut execution) = retained_execution {
                 let mut superseded = Vec::new();
                 let waiting_for_children =
                     self.execution_waiting_for_live_joined_subagents(turn_id, &execution);
@@ -193,6 +204,12 @@ impl RuntimeSessionService {
                 execution.terminal_state = AgentTurnState::Running;
                 self.agent_turn_executions_mut()
                     .insert(turn_id.to_string(), execution);
+                // Only positive nonwriting custody can be superseded here.
+                // Preserve the exact generation until canonical cancellation
+                // succeeded; live writer/result/executor owners stay fenced.
+                if self.budget_persistence_claim_is_quiescent(turn_id) {
+                    self.clear_agent_provider_persistence_pending(turn_id);
+                }
             }
             let pending = self
                 .agent
@@ -260,7 +277,8 @@ impl RuntimeSessionService {
         let turn_work = turn.is_some_and(|turn| {
             (self.agent.claimed_agent_provider_tasks.contains_key(turn)
                 && !self.budget_provider_claim_is_quiescent(turn))
-                || self.agent.pending_agent_provider_persistence.contains(turn)
+                || (self.agent.pending_agent_provider_persistence.contains(turn)
+                    && !self.budget_persistence_claim_is_quiescent(turn))
                 || !self.agent_worker_attempts_for_turn(turn).is_empty()
                 || self
                     .running_shell_transaction_targets_for_turn(turn)

@@ -23,8 +23,21 @@ use crate::runtime::{RuntimeAgentProviderPersistenceOutcome, RuntimeAgentProvide
 pub(crate) fn execute_agent_provider_persistence_work(
     work: RuntimeAgentProviderPersistenceWork,
 ) -> Result<RuntimeAgentProviderPersistenceOutcome> {
+    if work
+        .budget_claim
+        .as_ref()
+        .is_some_and(|claim| !claim.transferred())
+        && !work.issuance.withdrawn()
+    {
+        // An accidental direct delivery must not consume issuance, perform I/O,
+        // or turn a descriptive read into permission for this original phase.
+        return Err(MezError::invalid_state(
+            "provider persistence has no writer-ordered budget claim",
+        ));
+    }
     let RuntimeAgentProviderPersistenceWork {
         issuance,
+        budget_claim: _,
         turn,
         generation,
         model_profile,

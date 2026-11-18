@@ -16734,6 +16734,23 @@ that issued patch; its original effects, receipts and archive custody still sett
 Other families' atomic claim fencing, draining/quiescence proof, every inline
 action boundary and automatic release remain required before production activation.
 
+Enabled ordinary memory/issue persistence phases MUST also obtain an original
+phase-bound writer claim before worker issuance. The actor MUST retain the exact
+captured Work and its one-use issuance identity; refusing numeric or operational
+admission MUST leave it unissued, not fabricate a failed action. The serialized
+persistence lane MUST return to essential records and unrelated work rather than
+wait for a policy edit. Existing idle reconciliation MAY reoffer one descriptor
+per original unissued phase with bounded backoff, without resetting its first
+absolute deadline or recapturing destinations/configuration. Query cancellation
+or dropped untransferred claims MUST NOT authorize effects or replay issued work.
+Fork/history and terminal-bookkeeping reads remain essential settlement, not new
+autonomous effects. Human Pause MUST distinguish positively unissued retained
+phases from live writer queries, uncollected results and transferred/issued work.
+Only the former MAY quiesce for explicit Resume; ordinary Resume MUST preserve
+settled results and supersede unissued candidates without reopening issuance.
+This staged port does not establish budget-held active-time
+allowances, fair root-wide release, physical worker retirement or activation.
+
 Telemetry schema16 adds a config-derived budget projection and exact publication
 receipts without replacing lifetime accounts. The primary config MUST remain the
 only authored global policy. An uninitialized, updating or conflicted projection

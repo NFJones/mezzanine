@@ -4282,6 +4282,12 @@ impl RuntimeSessionService {
                     turn,
                     generation,
                     issuance: issuance.clone(),
+                    budget_claim: self
+                        .runtime_budget_assembly_enabled()
+                        .then(token_budget::activity::RuntimeBudgetEffectClaim::new),
+                    budget_work: None,
+                    budget_reoffer_queued: false,
+                    budget_retry_after: None,
                 },
             );
             if let Some(previous) = previous {
@@ -4291,6 +4297,34 @@ impl RuntimeSessionService {
             issuance.withdraw();
         }
         (generation, issuance)
+    }
+
+    /// Captures the original action phase before offering it. Read-only phases
+    /// deliberately have no effect grant and remain essential settlement work.
+    fn queue_provider_persistence_work(
+        &mut self,
+        mut work: super::agent_state::RuntimeAgentProviderPersistenceWork,
+    ) {
+        if work.fork_read.is_none()
+            && work.bookkeeping_read.is_none()
+            && let Some(owner) = self
+                .agent
+                .agent_provider_persistence_generations
+                .get_mut(&work.turn.turn_id)
+            && owner.generation == work.generation
+            && owner.issuance == work.issuance
+        {
+            work.budget_claim = owner.budget_claim.clone();
+            if work.budget_claim.is_some() {
+                owner.budget_work = Some(Box::new(work.clone()));
+                owner.budget_reoffer_queued = true;
+            }
+        }
+        self.persistence.queue_provider_settlement(
+            crate::runtime::RuntimeSideEffect::SettleAgentProviderPersistence {
+                work: Box::new(work),
+            },
+        );
     }
 
     /// Clears one completed or cancelled provider persistence settlement.

@@ -232,7 +232,7 @@ pub(crate) use agent::token_budget::activity::{
 };
 #[cfg(test)]
 pub(crate) use agent::token_budget::activity::{
-    RuntimeBudgetActivityPreparation, RuntimeBudgetActivityRead,
+    RuntimeBudgetActivityPreparation, RuntimeBudgetActivityRead, RuntimeBudgetNativeClaimWork,
 };
 pub(crate) use agent::token_budget::admission_work::{
     RuntimeBudgetAdmissionWork, RuntimeBudgetHeldAttempt,

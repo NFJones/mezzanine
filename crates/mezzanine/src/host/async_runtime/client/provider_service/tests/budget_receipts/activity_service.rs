@@ -7,7 +7,7 @@ use crate::host::async_runtime::AsyncRuntimeSessionActor;
 use futures_util::FutureExt;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 
-struct NativeResponse(String);
+pub(super) struct NativeResponse(pub(super) String);
 impl AsyncProviderHttpTransport for NativeResponse {
     fn send_async<'a>(
         &'a self,

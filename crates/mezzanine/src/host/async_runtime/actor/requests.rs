@@ -3211,6 +3211,16 @@ impl AsyncRuntimeSessionActor {
                 let _ = reply.send(self.service.fail_budget_activity_read(failure));
                 false
             }
+            AsyncRuntimeRequest::PrepareBudgetPersistenceClaim { work, reply } => {
+                let _ = reply.send(self.service.prepare_budget_persistence_claim(&work));
+                false
+            }
+            AsyncRuntimeRequest::FinishBudgetPersistenceClaim { claim, reply } => {
+                let work = self.service.finish_budget_persistence_claim(*claim);
+                let _ = reply.send(work);
+                self.notify_event_delivery();
+                false
+            }
             AsyncRuntimeRequest::PrepareBudgetNativeClaim {
                 turn_id,
                 action_id,

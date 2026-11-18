@@ -1195,6 +1195,7 @@ impl RuntimeSessionService {
         let external_transitions = self.reconcile_external_agent_registrations();
         let terminal_join_recoveries = self.recover_terminal_joined_subagent_results()?;
         let completion_publications = self.retry_completion_publications();
+        let persistence_reoffers = self.reoffer_budget_persistence_work();
         let dependency_wait_recoveries = self.recover_ready_dependency_waits()?;
         let stranded_shell_recoveries = self
             .recover_stranded_agent_shell_dispatches_with_actor_progress(actor_progress_turn_ids)?;
@@ -1204,6 +1205,7 @@ impl RuntimeSessionService {
             .saturating_add(external_transitions)
             .saturating_add(terminal_join_recoveries)
             .saturating_add(completion_publications)
+            .saturating_add(persistence_reoffers)
             .saturating_add(dependency_wait_recoveries)
             .saturating_add(stranded_shell_recoveries)
             .saturating_add(unreachable_turn_failures))
@@ -1221,6 +1223,7 @@ impl RuntimeSessionService {
     ) -> bool {
         self.external_agent_cleanup_needed()
             || self.completion_publication_retry_needed()
+            || self.budget_persistence_recovery_needed()
             || self.missing_pane_agent_turn_cleanup_needed()
             || self.runtime_agent_surface_startup_timer_needed()
             || self.hidden_shell_render_retention_timer_needed()

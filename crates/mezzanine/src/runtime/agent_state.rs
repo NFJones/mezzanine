@@ -458,6 +458,12 @@ pub(crate) struct RuntimeAgentProviderPersistenceOwner {
     pub(crate) generation: u64,
     /// Same permanent phase cell carried by every delivery of the captured Work.
     pub(crate) issuance: RuntimeProviderPersistenceIssuance,
+    /// Exact ordinary-action grant, absent when assembly is disabled.
+    pub(crate) budget_claim: Option<crate::runtime::RuntimeBudgetEffectClaim>,
+    /// Original unissued work, not a regenerated execution or another queue.
+    pub(crate) budget_work: Option<Box<RuntimeAgentProviderPersistenceWork>>,
+    pub(crate) budget_reoffer_queued: bool,
+    pub(crate) budget_retry_after: Option<std::time::Instant>,
 }
 
 impl RuntimeAgentProviderPersistenceOwner {
@@ -507,6 +513,10 @@ impl RuntimeProviderPersistenceIssuance {
     pub(crate) fn withdrawn(&self) -> bool {
         self.0.load(std::sync::atomic::Ordering::Acquire) == 2
     }
+
+    pub(crate) fn unclaimed(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire) == 0
+    }
 }
 
 impl PartialEq for RuntimeProviderPersistenceIssuance {
@@ -522,6 +532,9 @@ impl Eq for RuntimeProviderPersistenceIssuance {}
 pub struct RuntimeAgentProviderPersistenceWork {
     /// Original phase issuance; every cloned delivery shares this identity.
     pub(crate) issuance: RuntimeProviderPersistenceIssuance,
+    /// Required writer-ordered admission for one ordinary action. Descriptive
+    /// usage reads and cloned work cannot transfer this cell into a grant.
+    pub(crate) budget_claim: Option<crate::runtime::RuntimeBudgetEffectClaim>,
     /// Running turn that owns every action in the execution.
     pub turn: AgentTurnRecord,
     /// Exact persistence settlement generation for rejecting late worker results.

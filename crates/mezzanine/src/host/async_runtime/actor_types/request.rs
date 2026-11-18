@@ -1047,6 +1047,16 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
         reply: oneshot::Sender<bool>,
     },
     /// Captures one exact native offer without doing actor storage I/O.
+    PrepareBudgetPersistenceClaim {
+        work: Box<crate::runtime::RuntimeAgentProviderPersistenceWork>,
+        reply: oneshot::Sender<crate::runtime::RuntimeBudgetNativeClaimPreparation>,
+    },
+    /// Returns only the original retained work after sealed writer admission.
+    FinishBudgetPersistenceClaim {
+        claim: Box<crate::runtime::RuntimeBudgetNativeClaim>,
+        reply: oneshot::Sender<Option<Box<crate::runtime::RuntimeAgentProviderPersistenceWork>>>,
+    },
+    /// Captures one exact native offer without doing actor storage I/O.
     PrepareBudgetNativeClaim {
         turn_id: String,
         action_id: String,
@@ -1899,6 +1909,8 @@ impl AsyncRuntimeRequest {
             | Self::PendingAgentProviderTasks { .. }
             | Self::AgentTurnIsRunning { .. }
             | Self::FailBudgetActivityRead { .. }
+            | Self::PrepareBudgetPersistenceClaim { .. }
+            | Self::FinishBudgetPersistenceClaim { .. }
             | Self::PrepareBudgetNativeClaim { .. }
             | Self::FinishBudgetNativeClaim { .. }
             | Self::PrepareBudgetExternalClaim { .. }
