@@ -965,9 +965,11 @@ async fn budget_persistence_serialized_service_keeps_essential_transcript_availa
 /// serialized lane rather than waiting for a policy change inside that lane.
 #[tokio::test]
 async fn budget_persistence_actor_claim_refuses_then_transfers_original_work_once() {
-    qualify_actor_claim(false, false).await;
-    qualify_actor_claim(true, false).await;
-    qualify_actor_claim(true, true).await;
+    // Keep the actor-driving scenario out of the Tokio test wrapper's poll
+    // frame. This does not change thread-stack limits or runtime scheduling.
+    Box::pin(qualify_actor_claim(false, false)).await;
+    Box::pin(qualify_actor_claim(true, false)).await;
+    Box::pin(qualify_actor_claim(true, true)).await;
 }
 
 async fn qualify_actor_claim(expire: bool, replace: bool) {

@@ -613,6 +613,8 @@ pub(crate) struct RuntimeAgentComponent {
     /// One-shot failure at retained-owner cleanup, with no dispatch authority.
     #[cfg(test)]
     retained_config_cleanup_failure_for_tests: Option<String>,
+    #[cfg(test)]
+    config_phase_fault_for_tests: Option<(String, &'static str)>,
     /// Pre-reserved original phase evidence, independent of live pane bindings.
     persistence_custody: persistence_custody::PersistenceCustody,
     /// Exact issued requests retained independently of active content claims.
@@ -4314,7 +4316,8 @@ impl RuntimeSessionService {
         &mut self,
         mut work: super::agent_state::RuntimeAgentProviderPersistenceWork,
     ) -> Result<()> {
-        if work.fork_read.is_none()
+        if !work.config_effect
+            && work.fork_read.is_none()
             && work.bookkeeping_read.is_none()
             && let Err(error) = self.agent.persistence_custody.reserve(&work)
         {
@@ -4330,7 +4333,11 @@ impl RuntimeSessionService {
             && owner.generation == work.generation
             && owner.issuance == work.issuance
         {
-            work.budget_claim = owner.budget_claim.clone();
+            if work.config_effect {
+                owner.budget_claim = work.budget_claim.clone();
+            } else {
+                work.budget_claim = owner.budget_claim.clone();
+            }
             if work.budget_claim.is_some() {
                 owner.budget_work = Some(Box::new(work.clone()));
                 owner.budget_reoffer_queued = true;

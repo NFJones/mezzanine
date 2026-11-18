@@ -1061,7 +1061,9 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
     /// Returns only the original retained work after sealed writer admission.
     FinishBudgetPersistenceClaim {
         claim: Box<crate::runtime::RuntimeBudgetNativeClaim>,
-        reply: oneshot::Sender<Option<Box<crate::runtime::RuntimeAgentProviderPersistenceWork>>>,
+        reply: oneshot::Sender<
+            Result<Option<Box<crate::runtime::RuntimeAgentProviderPersistenceWork>>>,
+        >,
     },
     /// Captures one exact native offer without doing actor storage I/O.
     PrepareBudgetNativeClaim {

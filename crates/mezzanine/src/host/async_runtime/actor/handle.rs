@@ -1357,7 +1357,7 @@ impl AsyncRuntimeSessionHandle {
         claim: Box<crate::runtime::RuntimeBudgetNativeClaim>,
     ) -> Result<Option<Box<crate::runtime::RuntimeAgentProviderPersistenceWork>>> {
         self.request(|reply| AsyncRuntimeRequest::FinishBudgetPersistenceClaim { claim, reply })
-            .await
+            .await?
     }
 
     /// Retires original read bookkeeping after an observed reader JoinError.

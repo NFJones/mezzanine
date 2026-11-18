@@ -10,6 +10,8 @@ use super::super::outcome::RuntimeTerminalActionObservations;
 use super::super::{AgentTurnExecution, AgentTurnRecord, ModelProfile};
 use crate::error::Result;
 
+mod config_phase;
+
 /// Original post-ingestion source and actor observation order, before local
 /// action families. Captured settings and identity travel with the execution;
 /// they must not be reconstructed from a newer turn or pane execution cache.
@@ -41,4 +43,8 @@ pub(super) struct SpawnContinuation {
 pub(in crate::runtime::agent) struct ConfigContinuation {
     pub(in crate::runtime::agent) response: ResponseContinuation,
     pub(in crate::runtime::agent) actions_before_config: usize,
+    /// Exact original pass across writer observation, never rebuilt from the
+    /// canonical projection or the cloneable transport descriptor.
+    pub(in crate::runtime::agent) config:
+        Option<super::super::config_change::RuntimeConfigEffectExecution>,
 }

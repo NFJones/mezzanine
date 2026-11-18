@@ -2427,7 +2427,7 @@ impl AsyncRuntimeSessionActor {
     /// A new generation or delayed timer-worker offer cannot renew this allowance.
     /// Failed admission retires only that undispatched generation, including
     /// a second memory/issue phase created after a fork-history continuation.
-    fn admit_provider_settlement_deadline(
+    pub(super) fn admit_provider_settlement_deadline(
         &mut self,
         turn_id: &str,
         transition: &mut RuntimeTransition,

@@ -347,6 +347,7 @@ impl RuntimeSessionService {
                 actions_before_config: actions_before_spawn
                     .saturating_add(spawn_actions_executed)
                     .saturating_add(close_agent_actions_executed),
+                config: None,
             }),
         )
         .await
@@ -494,6 +495,9 @@ impl RuntimeSessionService {
                 );
                 continue;
             }
+            if self.agent_provider_persistence_generation(&id).is_some() {
+                continue;
+            }
             // Actor serialization makes the checked remove exclusive. The
             // original is moved, never reconstructed from canonical projections.
             let Some(mut source) = self.agent.retained_config_continuations.remove(&id) else {
@@ -521,7 +525,7 @@ impl RuntimeSessionService {
 
     /// Consumes only the config/persistence/shell suffix. Detached custody is
     /// installed before any of those effects; earlier families never reenter.
-    async fn resume_agent_provider_execution_at_config(
+    pub(super) async fn resume_agent_provider_execution_at_config(
         &mut self,
         continuation: ConfigContinuation,
     ) -> Result<AgentTurnExecution> {
@@ -573,11 +577,10 @@ impl RuntimeSessionService {
                     defer_external_actions,
                 },
             actions_before_config,
+            config,
         } = continuation;
         let turn = &retained_turn;
         let turn_id = turn.turn_id.as_str();
-        let model_profile = &retained_profile;
-        let provider_id = retained_provider.as_str();
         if self.agent_turn_is_human_paused(turn_id) {
             return self.retain_human_paused_execution(
                 turn,
@@ -585,11 +588,23 @@ impl RuntimeSessionService {
                 terminal_observations.results(),
             );
         }
-        // Preserve the original family eligibility across bounded effects.
-        // An ordinary failed scalar must not hide a later config sibling;
-        // neither this owner nor each step is budget admission. There is no
-        // await/reconciliation between these steps until admission is wired.
-        let mut config = Self::begin_config_effect_execution(turn.clone(), execution);
+        let mut config =
+            config.unwrap_or_else(|| Self::begin_config_effect_execution(turn.clone(), execution));
+        if self.runtime_budget_assembly_enabled() && !config.next_budget_effect()?.is_empty() {
+            return self.retain_budget_config_phase(ConfigContinuation {
+                response: ResponseContinuation {
+                    turn: retained_turn,
+                    model_profile: retained_profile,
+                    provider_id: retained_provider,
+                    execution: config.execution().clone(),
+                    observations: terminal_observations,
+                    defer_external_actions,
+                },
+                actions_before_config,
+                config: Some(config),
+            });
+        }
+        // Disabled assembly preserves the legacy synchronous family drain.
         let mut config_actions_executed = 0usize;
         loop {
             let executed = self.execute_next_config_effect(&mut config)?;
@@ -600,8 +615,41 @@ impl RuntimeSessionService {
             }
         }
         execution = config.into_execution();
-        let actions_executed_before_persistence =
-            actions_before_config.saturating_add(config_actions_executed);
+        self.resume_agent_provider_execution_after_config(
+            ResponseContinuation {
+                turn: retained_turn,
+                model_profile: retained_profile,
+                provider_id: retained_provider,
+                execution,
+                observations: terminal_observations,
+                defer_external_actions,
+            },
+            actions_before_config.saturating_add(config_actions_executed),
+        )
+        .await
+    }
+
+    /// The original config pass remains with its caller until this fallible
+    /// suffix transfers to another owner or completes. Never rebuild that pass.
+    pub(super) async fn resume_agent_provider_execution_after_config(
+        &mut self,
+        response: ResponseContinuation,
+        actions_executed_before_persistence: usize,
+    ) -> Result<AgentTurnExecution> {
+        let ResponseContinuation {
+            turn: retained_turn,
+            model_profile: retained_profile,
+            provider_id: retained_provider,
+            mut execution,
+            observations: mut terminal_observations,
+            defer_external_actions,
+        } = response;
+        let turn = &retained_turn;
+        let turn_id = turn.turn_id.as_str();
+        let model_profile = &retained_profile;
+        let provider_id = retained_provider.as_str();
+        #[cfg(test)]
+        self.take_config_phase_fault_for_tests(turn_id, "suffix")?;
         let persistence_actions_pending = execution.terminal_state == AgentTurnState::Running
             && execution.action_results.iter().any(|result| {
                 result.status == super::super::ActionStatus::Running
@@ -634,6 +682,7 @@ impl RuntimeSessionService {
                 .unwrap_or_default();
             let (generation, issuance) = self.mark_agent_provider_persistence_phase(turn_id);
             let work = RuntimeAgentProviderPersistenceWork {
+                config_effect: false,
                 issuance,
                 #[cfg(test)]
                 panic_at_effect_for_tests: None,
@@ -662,6 +711,8 @@ impl RuntimeSessionService {
                 actions_executed_before_persistence,
                 settled_action_results_before_persistence: terminal_observations.results().to_vec(),
             };
+            #[cfg(test)]
+            self.take_config_phase_fault_for_tests(turn_id, "persistence")?;
             self.queue_provider_persistence_work(work)?;
             self.append_agent_trace_turn_event(
                 &turn.pane_id,
@@ -670,12 +721,14 @@ impl RuntimeSessionService {
             )?;
             return Ok(execution);
         }
-        let memory_actions_executed =
-            self.execute_running_memory_actions_for_turn(turn, &mut execution)?;
+        let memory_result = self.execute_running_memory_actions_for_turn(turn, &mut execution);
         terminal_observations.observe(&execution);
-        let _issue_actions_executed =
-            self.execute_running_issue_actions_for_turn(turn, &mut execution)?;
+        self.observe_retained_config_suffix(turn_id, &execution, &terminal_observations);
+        let memory_actions_executed = memory_result?;
+        let issue_result = self.execute_running_issue_actions_for_turn(turn, &mut execution);
         terminal_observations.observe(&execution);
+        self.observe_retained_config_suffix(turn_id, &execution, &terminal_observations);
+        let _issue_actions_executed = issue_result?;
         self.finalize_agent_provider_execution_after_persistence(
             turn,
             model_profile,
@@ -702,6 +755,7 @@ impl RuntimeSessionService {
     ) -> Result<()> {
         let (generation, issuance) = self.mark_agent_provider_persistence_phase(&turn.turn_id);
         let work = RuntimeAgentProviderPersistenceWork {
+            config_effect: false,
             issuance,
             #[cfg(test)]
             panic_at_effect_for_tests: None,
@@ -921,6 +975,7 @@ impl RuntimeSessionService {
             }
             let (generation, issuance) = self.mark_agent_provider_persistence_phase(&turn.turn_id);
             let work = RuntimeAgentProviderPersistenceWork {
+                config_effect: false,
                 issuance,
                 #[cfg(test)]
                 panic_at_effect_for_tests: None,
@@ -976,9 +1031,10 @@ impl RuntimeSessionService {
                 terminal_observations.results(),
             );
         }
-        let shell_actions_dispatched =
-            self.dispatch_running_shell_actions_to_panes(turn, &mut execution)?;
+        let shell_result = self.dispatch_running_shell_actions_to_panes(turn, &mut execution);
         terminal_observations.observe(&execution);
+        self.observe_retained_config_suffix(&turn.turn_id, &execution, &terminal_observations);
+        let shell_actions_dispatched = shell_result?;
         let committed = if !terminal_observations.results().is_empty() {
             self.commit_settled_action_results_context(
                 &turn.turn_id,
@@ -995,13 +1051,17 @@ impl RuntimeSessionService {
             &execution.action_results,
         )?;
         self.record_runtime_agent_patch_results_for_turn(turn, &execution);
-        self.settle_unstarted_action_siblings(turn, &mut execution)?;
+        let siblings = self.settle_unstarted_action_siblings(turn, &mut execution);
+        self.observe_retained_config_suffix(&turn.turn_id, &execution, &terminal_observations);
+        siblings?;
         if execution.terminal_state == AgentTurnState::Failed {
             let error = runtime_agent_execution_failure_error(&execution);
             self.append_provider_request_failure_audit(turn, model_profile, provider_id, &error)?;
         }
         if execution.terminal_state == AgentTurnState::Blocked {
-            self.apply_permission_request_hooks_for_execution(turn, &mut execution)?;
+            let hooks = self.apply_permission_request_hooks_for_execution(turn, &mut execution);
+            self.observe_retained_config_suffix(&turn.turn_id, &execution, &terminal_observations);
+            hooks?;
         }
         self.finalize_settled_outbound_message_previews(&turn.pane_id, &turn.turn_id, &execution)
             .map_err(|error| {
@@ -1013,11 +1073,13 @@ impl RuntimeSessionService {
                 )
             })?;
         self.present_agent_action_outcomes_to_terminal_buffer(&turn.pane_id, &execution)?;
-        let failure_feedback = self.settle_agent_failure_feedback_for_correction(
+        let feedback = self.settle_agent_failure_feedback_for_correction(
             turn,
             &mut execution,
             "provider_execution_failed_action",
-        )?;
+        );
+        self.observe_retained_config_suffix(&turn.turn_id, &execution, &terminal_observations);
+        let failure_feedback = feedback?;
         self.present_settled_inline_execution(turn, &execution, inline_replay.as_ref())?;
         let actions_executed =
             shell_actions_dispatched.saturating_add(actions_executed_before_shell);

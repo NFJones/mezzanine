@@ -157,6 +157,15 @@ impl RuntimeSessionService {
     }
 
     /// Tests only actual retained refusal ownership, never error text.
+    #[cfg(test)]
+    pub(crate) fn provider_failure_cause_for_tests(&self, turn: &str) -> Option<&MezError> {
+        self.agent
+            .provider_failure_refusals
+            .get(turn)
+            .map(|refusal| &refusal.cause)
+    }
+
+    /// Tests only actual retained refusal ownership, never error text.
     pub(in crate::runtime) fn agent_provider_failure_is_refused(&self, turn_id: &str) -> bool {
         self.agent.provider_failure_refusals.contains_key(turn_id)
     }

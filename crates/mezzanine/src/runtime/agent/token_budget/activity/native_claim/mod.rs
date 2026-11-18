@@ -174,6 +174,9 @@ impl ClaimSource {
 }
 
 impl RuntimeBudgetNativeClaim {
+    pub(crate) fn is_config_effect(&self) -> bool {
+        matches!(self.source, ClaimSource::Config { .. })
+    }
     /// Original source identity for settling only its actor offer bookkeeping.
     pub(crate) fn subject(&self) -> (&str, &str) {
         (&self.read.work.turn.turn_id, &self.action)
@@ -256,6 +259,9 @@ impl RuntimeSessionService {
         &mut self,
         offered: &crate::runtime::RuntimeAgentProviderPersistenceWork,
     ) -> RuntimeBudgetNativeClaimPreparation {
+        if offered.config_effect {
+            return self.prepare_budget_config_phase(offered);
+        }
         let turn = &offered.turn.turn_id;
         let eligible = self.persistence_budget_subject_is_current(&offered.turn);
         let Some(owner) = self

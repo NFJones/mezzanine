@@ -546,6 +546,9 @@ pub struct RuntimeAgentProviderPersistenceWork {
     /// Required writer-ordered admission for one ordinary action. Descriptive
     /// usage reads and cloned work cannot transfer this cell into a grant.
     pub(crate) budget_claim: Option<crate::runtime::RuntimeBudgetEffectClaim>,
+    /// Claim-only config phases return to the actor; the SQLite worker must
+    /// never execute their diagnostic execution snapshot.
+    pub(crate) config_effect: bool,
     /// Running turn that owns every action in the execution.
     pub turn: AgentTurnRecord,
     /// Exact persistence settlement generation for rejecting late worker results.

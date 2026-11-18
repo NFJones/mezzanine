@@ -34,6 +34,7 @@ use crate::runtime::fs;
 /// each effect before stepping; no permission survives merely by retaining
 /// this value. An executor error closes the pass (effects may be uncertain),
 /// while an ordinary Failed action result preserves legacy sibling eligibility.
+#[derive(Debug)]
 pub(crate) struct RuntimeConfigEffectExecution {
     pub(in crate::runtime::agent) turn: AgentTurnRecord,
     execution: AgentTurnExecution,
@@ -1440,6 +1441,8 @@ impl RuntimeSessionService {
                 approval_state,
                 permit,
             )?;
+            #[cfg(test)]
+            self.take_config_phase_fault_for_tests(&turn.turn_id, "after_result")?;
             self.flush_ordered_provider_headers(&turn.pane_id, execution)?;
             executed = executed.saturating_add(1);
             if single_effect {

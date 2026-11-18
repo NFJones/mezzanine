@@ -16692,6 +16692,17 @@ transfer gates. Disabled assembly retains legacy execution. This staged service
 port does not establish supervised config transport, retained approvals, held-time
 allowances, automatic release or production activation.
 
+For an already-retained config phase, the staged supervised persistence port
+MUST run only the accounting observation off actor and transfer the exact sealed
+claim back to the actor for synchronous configuration execution. A config
+descriptor MUST NOT execute in the ordinary SQLite worker. Fallible effect and
+suffix handoff MUST retain the original nonclone pass, actual settled prefix and
+first cause before owner-aware refusal; stale-generation failure reporting MUST
+NOT substitute that custody. Canonical divergence MUST refuse execution without
+overwriting the divergent source. This qualifies that retained-phase boundary,
+not all retention-entry/lifecycle paths, atomic-theme transport, held-time,
+approved-action transport, automatic/fair release or production activation.
+
 After accepting a memory/issue persistence outcome, the actor MUST retain the
 exact issued outcome and pre-adoption source across fallible audit, presentation
 and continuation. Adoption refusal MUST preserve those results and the causal

@@ -7,6 +7,9 @@ use crate::runtime::RuntimeBudgetNativeClaimPreparation;
 use futures_util::FutureExt;
 use mez_agent::token_budget::TokenLimit;
 
+mod failures;
+mod transport;
+
 /// Source text/IDs cannot substitute another turn or resolve an ambiguous
 /// result/action mapping. Invalid input closes a direct pass, without I/O.
 #[tokio::test]

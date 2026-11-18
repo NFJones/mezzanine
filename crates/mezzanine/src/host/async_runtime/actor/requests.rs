@@ -3263,13 +3263,36 @@ impl AsyncRuntimeSessionActor {
                     .provider_persistence
                     .get(&turn)
                     .is_some_and(|clock| clock.expired(tokio::time::Instant::now()));
+                if claim.is_config_effect() {
+                    let result = if expired {
+                        Ok(false)
+                    } else {
+                        Box::pin(self.service.finish_budget_config_phase(*claim)).await
+                    };
+                    let mut transition = crate::runtime::RuntimeTransition::default();
+                    let admission = self.admit_provider_settlement_deadline(&turn, &mut transition);
+                    let queued = self.queue_runtime_side_effects(transition.side_effects);
+                    let deferred = self.queue_fitting_deferred_service_side_effects();
+                    self.reconcile_persistence_budget_clock(&turn);
+                    // The config result never enters the SQLite executor. An
+                    // error is already retained by its original actor owner.
+                    let _ = reply.send(
+                        result
+                            .and(admission)
+                            .and(queued)
+                            .and(deferred)
+                            .map(|_| None),
+                    );
+                    self.notify_event_delivery();
+                    return false;
+                }
                 let work = if expired {
                     None
                 } else {
                     self.service.finish_budget_persistence_claim(*claim)
                 };
                 self.reconcile_persistence_budget_clock(&turn);
-                let _ = reply.send(work);
+                let _ = reply.send(Ok(work));
                 self.notify_event_delivery();
                 false
             }
