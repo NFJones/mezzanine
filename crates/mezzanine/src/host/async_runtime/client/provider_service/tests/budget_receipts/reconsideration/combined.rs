@@ -8,17 +8,24 @@ use futures_util::FutureExt;
 
 #[tokio::test]
 async fn budget_reconsideration_combined_descendant_compactor_title_finite_progress() {
-    Box::pin(qualify(true, false)).await;
+    Box::pin(qualify(true, false, false)).await;
 }
 
 #[tokio::test]
 async fn budget_reconsideration_combined_descendant_compactor_title_unlimited_overlap() {
-    Box::pin(qualify(false, false)).await;
+    Box::pin(qualify(false, false, false)).await;
 }
 
 #[tokio::test]
 async fn budget_reconsideration_combined_independent_root_progresses_while_root_held() {
-    Box::pin(qualify(true, true)).await;
+    Box::pin(qualify(true, true, false)).await;
+}
+
+/// Actor-ready is not native authorization. A real policy change while the
+/// first windows are gated must permit the SAME monitors to reconsider again.
+#[tokio::test]
+async fn budget_reconsideration_combined_recovers_a_refused_first_window() {
+    Box::pin(qualify(false, false, true)).await;
 }
 
 /// Each endpoint owns exactly one complete HTTP exchange. Distinct servers
@@ -242,7 +249,7 @@ async fn next_gate(gates: &[Gate], seen: &[bool; 3]) -> usize {
     }
 }
 
-async fn qualify(finite: bool, independent: bool) {
+async fn qualify(finite: bool, independent: bool, refuse_window: bool) {
     let Prepared {
         mut service,
         dispatch,
@@ -394,14 +401,49 @@ async fn qualify(finite: bool, independent: bool) {
                 if independent { assert!(seen[2], "independent root did not progress while original root held"); }
                 assert!(tokio::time::timeout(Duration::from_millis(2200), next_gate(&gates, &seen)).await.is_err(), "finite root resumed a second original window");
             }
+            if refuse_window {
+                // Force a positive nonwriting denial after actor readiness,
+                // not a fabricated failed HTTP exchange or expired native lease.
+                super::super::remember_retirement::publish_policy(&store, "combined-raced-refusal", 'd',
+                    BudgetLimits { input: TokenLimit::Limited(0), output: TokenLimit::Unlimited }).await;
+            }
             for (index, entered) in seen.iter().enumerate() { if *entered { gates[index].1.notify_one(); } }
-            while seen.iter().any(|seen| !seen) {
-                let next = tokio::time::timeout(Duration::from_secs(10), next_gate(&gates, &seen)).await.expect("held original starved after earlier settlement");
-                seen[next] = true;
-                gates[next].1.notify_one();
+            if refuse_window {
+                tokio::time::timeout(Duration::from_secs(8), async {
+                    loop {
+                        let child_parked = handle.drain_timer_side_effects(64).await.unwrap().iter().any(|effect| matches!(effect,
+                            RuntimeSideEffect::CancelTimer { key } if key.kind == crate::runtime::RuntimeTimerKind::ProviderClaim && key.owner_id == child_turn && key.generation == 7
+                        ));
+                        if child_parked { break; }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    while !handle.budget_compaction_claim_is_quiescent("%1".into(), generation).await.unwrap()
+                        || !handle.budget_title_claim_is_quiescent(title_conversation.clone()).await.unwrap() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }).await.expect("original windows must positively refuse and repark");
+                assert_eq!(sends.load(Ordering::SeqCst), 0);
+                super::super::remember_retirement::publish_policy(&store, "combined-second-release", 'e', BudgetLimits::default()).await;
             }
             let mut completed = [false; 3];
-            while let Some(result) = tokio::time::timeout(Duration::from_secs(10), workers.join_next()).await.unwrap_or_else(|_| {
+            let mut repeated_windows = [0usize; 3];
+            // A readiness grant is not a native send permit. A positive refusal
+            // can lead the SAME producer back through this test gate. Continue
+            // releasing its original gates without resetting the completion
+            // timeout, creating replacement monitors or inferring retirement.
+            while let Some(result) = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    tokio::select! {
+                        result = workers.join_next() => break result,
+                        next = next_gate(&gates, &[false; 3]) => {
+                            assert!(!completed[next], "retired original entered another window");
+                            if seen[next] { repeated_windows[next] += 1; }
+                            seen[next] = true;
+                            gates[next].1.notify_one();
+                        }
+                    }
+                }
+            }).await.unwrap_or_else(|_| {
                 panic!("original monitor did not retire: {}; {}",
                     retirement_snapshot(&probes, &drains, completed, sends.load(Ordering::SeqCst)),
                     receipt_snapshot(&store));
@@ -418,6 +460,10 @@ async fn qualify(finite: bool, independent: bool) {
             }
             assert_eq!(completed, [true; 3]);
             assert_eq!(sends.load(Ordering::SeqCst), 3);
+            if refuse_window {
+                assert!(repeated_windows.iter().all(|count| *count >= 1),
+                    "every original must traverse a second real reconsideration window");
+            }
         }).catch_unwind().await;
         workers.abort_all();
         while workers.join_next().await.is_some() {}
