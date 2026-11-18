@@ -426,6 +426,8 @@ async fn persistence_deadline_after_fork(delay_offer: bool, fault: DeadlineFixtu
 /// A MAAP fork completion must leave the actor responsive while its archive
 /// read waits, then allocate a child before admitting the later issue phase.
 /// Replaying the old worker outcome must not allocate another child or issue.
+/// An earlier discovery result travels with the owned post-ingestion
+/// continuation, even though its MAAP position is after the deferred actions.
 #[tokio::test(flavor = "current_thread")]
 async fn async_actor_maap_fork_history_lock_preserves_phase_order() {
     let root = std::env::temp_dir().join(format!(
@@ -475,7 +477,29 @@ async fn async_actor_maap_fork_history_lock_preserves_phase_order() {
         .turn(&task.turn_id)
         .unwrap()
         .clone();
-    let execution = fork_issue_execution(&task, &turn);
+    let mut execution = fork_issue_execution(&task, &turn);
+    let discovery = mez_agent::AgentAction {
+        id: "before-fork-discovery".into(),
+        payload: mez_agent::AgentActionPayload::ListAgents {
+            agent_type: None,
+            scope: None,
+        },
+    };
+    execution
+        .action_results
+        .push(mez_agent::ActionResult::running(
+            &turn,
+            &discovery,
+            Vec::new(),
+            None,
+        ));
+    execution
+        .response
+        .action_batch
+        .as_mut()
+        .unwrap()
+        .actions
+        .push(discovery);
     let started = StdArc::new(tokio::sync::Notify::new());
     service.set_fork_history_started_for_tests(started.clone());
     let lock = std::fs::OpenOptions::new()
@@ -535,6 +559,17 @@ async fn async_actor_maap_fork_history_lock_preserves_phase_order() {
             })
             .expect("completion must queue a fork-only phase");
         assert!(work.fork_read.is_some());
+        let original_request = work.execution.request.clone();
+        let original_response = work.execution.response.clone();
+        let original_profile = work.model_profile.clone();
+        let original_provider = work.provider_id.clone();
+        let original_observations = work.settled_action_results_before_persistence.clone();
+        assert_eq!(original_observations.len(), 1);
+        assert_eq!(original_observations[0], work.execution.action_results[2]);
+        assert_eq!(
+            original_observations[0].status,
+            mez_agent::ActionStatus::Succeeded
+        );
         let worker = tokio::task::spawn_blocking(move || {
             crate::runtime::execute_agent_provider_persistence_work(*work)
         });
@@ -627,6 +662,15 @@ async fn async_actor_maap_fork_history_lock_preserves_phase_order() {
             })
             .expect("spawn must resume into the issue phase");
         assert!(work.fork_read.is_none());
+        assert_eq!(work.execution.request, original_request);
+        assert_eq!(work.execution.response, original_response);
+        assert_eq!(work.model_profile, original_profile);
+        assert_eq!(work.provider_id, original_provider);
+        assert_eq!(
+            work.settled_action_results_before_persistence,
+            original_observations
+        );
+        assert_eq!(work.execution.action_results[2], original_observations[0]);
         assert_eq!(
             work.execution.action_results[0].status,
             mez_agent::ActionStatus::Running

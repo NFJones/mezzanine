@@ -1,0 +1,34 @@
+//! Owned positions in application of an already-ingested provider response.
+//!
+//! Accounting, response chronology and ID scoping precede this boundary. Moving
+//! a continuation must never call that ingestion prefix again. These values are
+//! not Clone, a budget grant, a second execution queue or restart/replay state.
+//! Suspension and writer-ordered inline-effect admission remain separate work.
+
+use super::super::outcome::RuntimeTerminalActionObservations;
+use super::super::{AgentTurnExecution, AgentTurnRecord, ModelProfile};
+use crate::error::Result;
+
+/// Original post-ingestion source and actor observation order, before local
+/// action families. Captured settings and identity travel with the execution;
+/// they must not be reconstructed from a newer turn or pane execution cache.
+pub(super) struct ResponseContinuation {
+    pub(super) turn: AgentTurnRecord,
+    pub(super) model_profile: ModelProfile,
+    pub(super) provider_id: String,
+    pub(super) execution: AgentTurnExecution,
+    pub(super) observations: RuntimeTerminalActionObservations,
+    pub(super) defer_external_actions: bool,
+}
+
+/// Position after the early local/external families. A checked fork result is
+/// carried with its original read, never borrowed from mutable current history.
+/// Consuming this value cannot repeat skills, messages, discovery or network.
+pub(super) struct SpawnContinuation {
+    pub(super) response: ResponseContinuation,
+    pub(super) actions_before_spawn: usize,
+    pub(super) prepared_fork: Option<(
+        crate::runtime::control::RuntimeSubagentForkReadWork,
+        Result<crate::runtime::control::RuntimeSubagentForkSnapshot>,
+    )>,
+}

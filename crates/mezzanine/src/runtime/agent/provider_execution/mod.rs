@@ -12,6 +12,7 @@ mod inline_replay;
 mod loop_control;
 mod persistence;
 mod recovery;
+mod response_continuation;
 mod result_apply;
 mod result_apply_async;
 mod worker;

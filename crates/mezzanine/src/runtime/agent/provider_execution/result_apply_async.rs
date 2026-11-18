@@ -9,6 +9,7 @@ use super::super::{
     runtime_agent_turn_state_from_action_results, runtime_agent_turn_state_name,
     runtime_execution_ready_for_provider_continuation,
 };
+use super::response_continuation::{ResponseContinuation, SpawnContinuation};
 use crate::runtime::{RuntimeAgentProviderPersistenceOutcome, RuntimeAgentProviderPersistenceWork};
 
 /// Actor completion policy, separate from provider response and execution identity.
@@ -161,6 +162,35 @@ impl RuntimeSessionService {
         self.record_agent_copy_output(turn, &execution);
         let mut terminal_observations = RuntimeTerminalActionObservations::default();
         terminal_observations.observe(&execution);
+        self.apply_accounted_response_continuation(ResponseContinuation {
+            turn: turn.clone(),
+            model_profile: model_profile.clone(),
+            provider_id: provider_id.to_owned(),
+            execution,
+            observations: terminal_observations,
+            defer_external_actions,
+        })
+        .await
+    }
+
+    /// Consumes the original post-ingestion source. This suffix cannot account,
+    /// scope IDs or ingest chronology a second time when its owner is resumed.
+    async fn apply_accounted_response_continuation(
+        &mut self,
+        continuation: ResponseContinuation,
+    ) -> Result<AgentTurnExecution> {
+        let ResponseContinuation {
+            turn: retained_turn,
+            model_profile: retained_profile,
+            provider_id: retained_provider,
+            mut execution,
+            observations: mut terminal_observations,
+            defer_external_actions,
+        } = continuation;
+        let turn = &retained_turn;
+        let model_profile = &retained_profile;
+        let provider_id = retained_provider.as_str();
+        let turn_id = turn.turn_id.as_str();
         if self.agent_turn_is_human_paused(turn_id) {
             return self.retain_human_paused_execution(
                 turn,
@@ -243,36 +273,43 @@ impl RuntimeSessionService {
             )?;
             return Ok(execution);
         }
-        self.resume_agent_provider_execution_at_spawn(
-            turn,
-            model_profile,
-            provider_id,
-            execution,
-            terminal_observations,
+        self.resume_agent_provider_execution_at_spawn(SpawnContinuation {
+            response: ResponseContinuation {
+                turn: retained_turn,
+                model_profile: retained_profile,
+                provider_id: retained_provider,
+                execution,
+                observations: terminal_observations,
+                defer_external_actions,
+            },
             actions_before_spawn,
-            defer_external_actions,
-            None,
-        )
+            prepared_fork: None,
+        })
         .await
     }
 
     /// Resumes at the spawn family after an optional off-actor fork read.
     /// Earlier action families and provider accounting must never be replayed.
-    #[allow(clippy::too_many_arguments)]
     async fn resume_agent_provider_execution_at_spawn(
         &mut self,
-        turn: &AgentTurnRecord,
-        model_profile: &ModelProfile,
-        provider_id: &str,
-        mut execution: AgentTurnExecution,
-        mut terminal_observations: RuntimeTerminalActionObservations,
-        actions_before_spawn: usize,
-        defer_external_actions: bool,
-        prepared_fork: Option<(
-            &crate::runtime::control::RuntimeSubagentForkReadWork,
-            &Result<crate::runtime::control::RuntimeSubagentForkSnapshot>,
-        )>,
+        continuation: SpawnContinuation,
     ) -> Result<AgentTurnExecution> {
+        let SpawnContinuation {
+            response:
+                ResponseContinuation {
+                    turn: retained_turn,
+                    model_profile: retained_profile,
+                    provider_id: retained_provider,
+                    mut execution,
+                    observations: mut terminal_observations,
+                    defer_external_actions,
+                },
+            actions_before_spawn,
+            prepared_fork,
+        } = continuation;
+        let turn = &retained_turn;
+        let model_profile = &retained_profile;
+        let provider_id = retained_provider.as_str();
         let turn_id = turn.turn_id.as_str();
         if self.agent_turn_is_human_paused(turn_id) {
             return self.retain_human_paused_execution(
@@ -284,7 +321,9 @@ impl RuntimeSessionService {
         let spawn_actions_executed = self.execute_running_spawn_actions_for_turn_with_fork(
             turn,
             &mut execution,
-            prepared_fork,
+            prepared_fork
+                .as_ref()
+                .map(|(read, snapshot)| (read, snapshot)),
         )?;
         terminal_observations.observe(&execution);
         // Capture the actual joined source before later asynchronous siblings
@@ -490,16 +529,18 @@ impl RuntimeSessionService {
                 })?
                 .map_err(super::super::MezError::invalid_state);
             return self
-                .resume_agent_provider_execution_at_spawn(
-                    &turn,
-                    &model_profile,
-                    &provider_id,
-                    execution,
-                    terminal_observations,
-                    actions_executed_before_persistence,
-                    true,
-                    Some((&read, &snapshot)),
-                )
+                .resume_agent_provider_execution_at_spawn(SpawnContinuation {
+                    response: ResponseContinuation {
+                        turn,
+                        model_profile,
+                        provider_id,
+                        execution,
+                        observations: terminal_observations,
+                        defer_external_actions: true,
+                    },
+                    actions_before_spawn: actions_executed_before_persistence,
+                    prepared_fork: Some((read, snapshot)),
+                })
                 .await;
         }
         let expected = execution.clone();
