@@ -16711,6 +16711,17 @@ NOT reconstruct its authority. Captured family eligibility MUST survive entry
 without reopening an initially Failed family. These entry-owner guarantees do
 not qualify the complete lifecycle, approval, held-time or release paths above.
 
+For an exact retained config phase, only adoption of a successful original
+numeric denial before writer claim MAY park response-persistence and whole-turn
+allowances. A fresh query MUST end that numeric exclusion before observation;
+in-flight, dropped, failed or uncollected queries MUST consume active time.
+Restoration MUST preserve the same pass/offer and full query-turn qualification,
+update only its qualified ledger deadline, and pass that remaining allowance to
+successors. Postclaim crossing MUST NOT create a hold or revoke the issued step;
+an already-spent allowance MUST NOT revive. Independent human, scheduler and
+binding gates remain authoritative. This timing contract does not establish
+automatic/fair release, approved-action transport or production activation.
+
 After accepting a memory/issue persistence outcome, the actor MUST retain the
 exact issued outcome and pre-adoption source across fallible audit, presentation
 and continuation. Adoption refusal MUST preserve those results and the causal

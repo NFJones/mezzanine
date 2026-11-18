@@ -9,6 +9,7 @@ use mez_agent::token_budget::TokenLimit;
 
 mod entry;
 mod failures;
+mod timing;
 mod transport;
 
 /// Source text/IDs cannot substitute another turn or resolve an ambiguous

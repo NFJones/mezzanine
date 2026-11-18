@@ -470,6 +470,10 @@ impl RuntimeSessionService {
             let validation = if self.agent_turn_ledger().turn(&id).is_some_and(|current| {
                 current.deadline_at_unix_millis > 0
                     && current_unix_millis() >= current.deadline_at_unix_millis
+                    // A collected original denial parks the ledger timestamp
+                    // until fresh observation restores the excluded interval.
+                    // Keep canonical validation below active during that hold.
+                    && !self.budget_persistence_is_numerically_held(&id)
             }) {
                 Err(super::super::MezError::invalid_state(
                     "retained config suffix exceeded its original turn deadline",

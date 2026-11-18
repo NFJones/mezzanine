@@ -298,6 +298,12 @@ impl RuntimeSessionService {
         {
             return RuntimeBudgetNativeClaimPreparation::Refused;
         }
+        if !self.persistence_budget_subject_is_current(&offered.turn)
+            || self.session.layout_owner_client_id().is_none()
+            || self.agent_provider_failure_is_refused(id)
+        {
+            return RuntimeBudgetNativeClaimPreparation::Refused;
+        }
         let Some(owner) = self
             .agent
             .agent_provider_persistence_generations
@@ -311,12 +317,37 @@ impl RuntimeSessionService {
         if !owner.matches_turn(&offered.turn) || owner.issuance != offered.issuance {
             return RuntimeBudgetNativeClaimPreparation::Refused;
         }
+        if owner
+            .budget_claim
+            .as_ref()
+            .is_none_or(|claim| !claim.available())
+        {
+            return RuntimeBudgetNativeClaimPreparation::Refused;
+        }
         owner.budget_reoffer_queued = false;
         owner.budget_retry_after =
             Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
-        let Some(source) = self.agent.retained_config_continuations.remove(id) else {
+        // A fresh observation is active work, not an extension of the previous
+        // collected denial. Keep independent human/scheduler holds intact.
+        owner.budget_held = false;
+        if self
+            .resume_agent_turn_deadline(id, crate::runtime::current_unix_millis())
+            .is_err()
+        {
+            return RuntimeBudgetNativeClaimPreparation::Refused;
+        }
+        let Some(mut source) = self.agent.retained_config_continuations.remove(id) else {
             return RuntimeBudgetNativeClaimPreparation::Refused;
         };
+        if let Some(current) = self.agent_turn_ledger().turn(id) {
+            // Only the qualified allowance changes. Preserve the original
+            // pass/offer, request and all other captured turn fields; the read
+            // still has to equal this complete turn at sealed transfer.
+            source.response.turn.deadline_at_unix_millis = current.deadline_at_unix_millis;
+            if let Some(config) = &mut source.config {
+                config.turn.deadline_at_unix_millis = current.deadline_at_unix_millis;
+            }
+        }
         let prepared = source
             .config
             .as_ref()

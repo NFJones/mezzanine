@@ -56,7 +56,7 @@ impl RuntimeBudgetEffectClaim {
         self.0.load(Ordering::SeqCst) == 3
     }
 
-    fn available(&self) -> bool {
+    pub(in crate::runtime::agent) fn available(&self) -> bool {
         self.0.load(Ordering::SeqCst) == 0
     }
 
@@ -397,7 +397,10 @@ impl RuntimeSessionService {
     }
 
     /// Current human/turn/session gates are independent of numeric permission.
-    fn persistence_budget_subject_is_current(&self, turn: &mez_agent::AgentTurnRecord) -> bool {
+    pub(in crate::runtime::agent) fn persistence_budget_subject_is_current(
+        &self,
+        turn: &mez_agent::AgentTurnRecord,
+    ) -> bool {
         !self.agent_turn_is_human_paused(&turn.turn_id)
             && self.persistence_budget_binding_is_current(turn)
     }

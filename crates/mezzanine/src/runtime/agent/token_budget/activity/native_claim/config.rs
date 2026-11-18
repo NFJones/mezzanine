@@ -108,11 +108,41 @@ impl RuntimeSessionService {
             return Ok(None);
         }
         let transaction_ok = read.observed.is_ok();
+        let numerically_denied = read.observed.as_ref().is_ok_and(|state| {
+            state.limits.is_some_and(|limits| {
+                limits.input.exhausted(state.known.input)
+                    || limits.output.exhausted(state.known.output)
+            })
+        });
         if !self.apply_budget_activity_read(*read)
             || !transaction_ok
             || self.budget_activity_operationally_inhibits_turn(&source.turn.turn_id)
             || !self.config_budget_subject_is_current(&source.turn)
         {
+            return Ok(None);
+        }
+        // Only a successful original denial, still preparing rather than
+        // writer-claimed, can exclude time. Direct unretained service passes,
+        // failed/lost observations and postclaim crossings earn no hold.
+        if numerically_denied && reservation.intent.0.load(Ordering::SeqCst) == 1 {
+            if let Some(owner) = self
+                .agent
+                .agent_provider_persistence_generations
+                .get_mut(&source.turn.turn_id)
+                && owner.matches_turn(&source.turn)
+                && owner.issuance.unclaimed()
+                && owner.budget_claim.as_ref() == Some(&reservation.intent)
+                && owner
+                    .budget_work
+                    .as_ref()
+                    .is_some_and(|work| work.config_effect)
+            {
+                owner.budget_held = true;
+                self.park_agent_turn_deadline(
+                    &source.turn.turn_id,
+                    crate::runtime::current_unix_millis(),
+                );
+            }
             return Ok(None);
         }
         let actions = source.next_budget_effect()?;
