@@ -1284,6 +1284,23 @@ impl AsyncRuntimeSessionHandle {
         .await
     }
 
+    /// Fixture-only binding loss while the original persistence phase remains.
+    #[cfg(test)]
+    pub(crate) async fn replace_persistence_binding_for_tests(
+        &self,
+        pane: String,
+        conversation: String,
+    ) -> Result<()> {
+        self.request(
+            |reply| AsyncRuntimeRequest::ReplacePersistenceBindingForTests {
+                pane,
+                conversation,
+                reply,
+            },
+        )
+        .await?
+    }
+
     #[cfg(test)]
     pub(crate) async fn inject_budget_activity_fault(
         &self,

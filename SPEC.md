@@ -16740,15 +16740,21 @@ captured Work and its one-use issuance identity; refusing numeric or operational
 admission MUST leave it unissued, not fabricate a failed action. The serialized
 persistence lane MUST return to essential records and unrelated work rather than
 wait for a policy edit. Existing idle reconciliation MAY reoffer one descriptor
-per original unissued phase with bounded backoff, without resetting its first
-absolute deadline or recapturing destinations/configuration. Query cancellation
+per original unissued phase with bounded backoff, without resetting its remaining
+active allowance or recapturing destinations/configuration. A positively adopted
+numeric denial for that exact unissued phase MUST exclude held time from the
+response-persistence allowance. Writer observation, uncollected results and issued
+execution consume active time; operational/query failure alone MUST NOT create a
+numeric hold. Repeated offers, stale timer callbacks and successor phases MUST
+NOT renew the allowance, and an already exhausted allowance MUST NOT revive.
+Query cancellation
 or dropped untransferred claims MUST NOT authorize effects or replay issued work.
 Fork/history and terminal-bookkeeping reads remain essential settlement, not new
 autonomous effects. Human Pause MUST distinguish positively unissued retained
 phases from live writer queries, uncollected results and transferred/issued work.
 Only the former MAY quiesce for explicit Resume; ordinary Resume MUST preserve
 settled results and supersede unissued candidates without reopening issuance.
-This staged port does not establish budget-held active-time
+This staged port does not establish whole-turn budget-held active-time
 allowances, fair root-wide release, physical worker retirement or activation.
 
 Telemetry schema16 adds a config-derived budget projection and exact publication

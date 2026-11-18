@@ -464,6 +464,8 @@ pub(crate) struct RuntimeAgentProviderPersistenceOwner {
     pub(crate) budget_work: Option<Box<RuntimeAgentProviderPersistenceWork>>,
     pub(crate) budget_reoffer_queued: bool,
     pub(crate) budget_retry_after: Option<std::time::Instant>,
+    /// Positive numeric denial for this exact unissued phase, not reader loss.
+    pub(crate) budget_held: bool,
 }
 
 impl RuntimeAgentProviderPersistenceOwner {

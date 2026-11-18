@@ -1183,6 +1183,20 @@ async fn async_actor_expires_lost_provider_persistence_result() {
             .unwrap();
         assert!(handle.drain_timer_side_effects(8).await.unwrap().iter().any(|effect|
             matches!(effect, RuntimeSideEffect::ScheduleTimer { key: scheduled, .. } if scheduled == &key)));
+        let mut early = RuntimeEventBatch::new();
+        early.push(RuntimeEvent::Timer(TimerEvent {
+            key: key.clone(),
+            now_ms: 1,
+        }));
+        assert_eq!(
+            handle.submit_runtime_events(early).await.unwrap().applied,
+            0
+        );
+        assert!(handle.agent_turn_is_running(&turn_id).await.unwrap());
+        // Delivery alone is not expiry authority. Spend the captured active
+        // allowance without waiting two wall-clock minutes in this fixture.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(121)).await;
         let mut expired = RuntimeEventBatch::new();
         expired.push(RuntimeEvent::Timer(TimerEvent {
             key: key.clone(),
@@ -1213,6 +1227,7 @@ async fn async_actor_expires_lost_provider_persistence_result() {
                 .applied,
             0
         );
+        tokio::time::resume();
         handle.shutdown().await.unwrap();
     };
     let ((), exit) = tokio::join!(client, actor.run());

@@ -1035,6 +1035,13 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
         turn_id: String,
         reply: oneshot::Sender<crate::runtime::RuntimeBudgetActivityPreparation>,
     },
+    /// Fixture-only binding loss; does not clear the original pending phase.
+    #[cfg(test)]
+    ReplacePersistenceBindingForTests {
+        pane: String,
+        conversation: String,
+        reply: oneshot::Sender<Result<()>>,
+    },
     /// Adopts only the original live read; never grants an effect or requeues work.
     #[cfg(test)]
     ApplyBudgetActivityRead {
@@ -1892,9 +1899,9 @@ impl AsyncRuntimeRequest {
             | Self::ShowPrimaryErrorOverlay { .. }
             | Self::TakeRunningPaneProcessesForAdapter { .. } => Family::Terminal,
             #[cfg(test)]
-            Self::PrepareBudgetActivityRead { .. } | Self::ApplyBudgetActivityRead { .. } => {
-                Family::Provider
-            }
+            Self::PrepareBudgetActivityRead { .. }
+            | Self::ApplyBudgetActivityRead { .. }
+            | Self::ReplacePersistenceBindingForTests { .. } => Family::Provider,
             Self::RefreshProviderInfo { .. }
             | Self::CompleteProviderInfoRefresh { .. }
             | Self::ExecuteAgentShellCommand { .. }

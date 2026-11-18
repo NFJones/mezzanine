@@ -3203,6 +3203,34 @@ impl AsyncRuntimeSessionActor {
                 false
             }
             #[cfg(test)]
+            AsyncRuntimeRequest::ReplacePersistenceBindingForTests {
+                pane,
+                conversation,
+                reply,
+            } => {
+                if let Some(turn) = self
+                    .service
+                    .agent_shell_store()
+                    .get(&pane)
+                    .and_then(|session| session.running_turn_id.clone())
+                {
+                    self.service
+                        .agent_shell_store_mut()
+                        .finish_turn(&pane, &turn)
+                        .unwrap();
+                }
+                let result = self
+                    .service
+                    .agent_shell_store_mut()
+                    .bind_conversation(&pane, &conversation, 0)
+                    .map(|_| ())
+                    .map_err(|_| {
+                        MezError::invalid_state("fixture persistence binding unavailable")
+                    });
+                let _ = reply.send(result);
+                false
+            }
+            #[cfg(test)]
             AsyncRuntimeRequest::ApplyBudgetActivityRead { read, reply } => {
                 let _ = reply.send(self.service.apply_budget_activity_read(*read));
                 false
@@ -3212,11 +3240,33 @@ impl AsyncRuntimeSessionActor {
                 false
             }
             AsyncRuntimeRequest::PrepareBudgetPersistenceClaim { work, reply } => {
-                let _ = reply.send(self.service.prepare_budget_persistence_claim(&work));
+                let preparation = self.service.prepare_budget_persistence_claim(&work);
+                self.reconcile_persistence_budget_clock(&work.turn.turn_id);
+                let expired = self
+                    .timers
+                    .provider_persistence
+                    .get(&work.turn.turn_id)
+                    .is_some_and(|clock| clock.expired(tokio::time::Instant::now()));
+                let _ = reply.send(if expired {
+                    crate::runtime::RuntimeBudgetNativeClaimPreparation::Refused
+                } else {
+                    preparation
+                });
                 false
             }
             AsyncRuntimeRequest::FinishBudgetPersistenceClaim { claim, reply } => {
-                let work = self.service.finish_budget_persistence_claim(*claim);
+                let turn = claim.subject().0.to_owned();
+                let expired = self
+                    .timers
+                    .provider_persistence
+                    .get(&turn)
+                    .is_some_and(|clock| clock.expired(tokio::time::Instant::now()));
+                let work = if expired {
+                    None
+                } else {
+                    self.service.finish_budget_persistence_claim(*claim)
+                };
+                self.reconcile_persistence_budget_clock(&turn);
                 let _ = reply.send(work);
                 self.notify_event_delivery();
                 false

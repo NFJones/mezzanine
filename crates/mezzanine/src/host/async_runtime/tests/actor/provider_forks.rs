@@ -836,6 +836,10 @@ async fn run_terminal_bookkeeping_lock(expire: bool) {
                     _ => None,
                 })
                 .expect("bookkeeping must have a lease");
+            // Timer delivery is not expiry authority before the captured
+            // monotonic deadline. Keep the real blocked worker and lock live.
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(121)).await;
             let mut expired = RuntimeEventBatch::new();
             expired.push(RuntimeEvent::Timer(TimerEvent { key, now_ms: 1 }));
             assert_eq!(
@@ -854,6 +858,7 @@ async fn run_terminal_bookkeeping_lock(expire: bool) {
                 handle.lifecycle_state().await.unwrap(),
                 RuntimeLifecycleState::Running
             );
+            tokio::time::resume();
         }
         drop(lock);
         let outcome = tokio::time::timeout(Duration::from_secs(5), worker)

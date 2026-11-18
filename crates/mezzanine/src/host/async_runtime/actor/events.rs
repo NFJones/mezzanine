@@ -988,14 +988,35 @@ impl AsyncRuntimeSessionActor {
                 })
             }
             RuntimeTimerKind::ProviderPersistence => {
+                self.reconcile_persistence_budget_clock(&timer.key.owner_id);
                 if !self
                     .timers
                     .provider_persistence
                     .get(&timer.key.owner_id)
-                    .is_some_and(|(key, _)| key == &timer.key)
+                    .is_some_and(|clock| clock.key == timer.key)
                 {
                     self.record_ignored_timer_event();
                     return Ok(RuntimeTransition::default());
+                }
+                let clock = &self.timers.provider_persistence[&timer.key.owner_id];
+                if !clock.expired(tokio::time::Instant::now()) {
+                    // The old callback can already be queued at a hold/resume
+                    // boundary. Re-arm this same owner, never a fresh lease.
+                    let effect = if clock.held() {
+                        RuntimeSideEffect::ScheduleTimer {
+                            key: timer.key,
+                            delay_ms: 1000,
+                        }
+                    } else {
+                        RuntimeSideEffect::ScheduleTimerAt {
+                            key: timer.key,
+                            deadline: clock.deadline,
+                        }
+                    };
+                    return Ok(RuntimeTransition {
+                        applied: false,
+                        side_effects: vec![effect],
+                    });
                 }
                 self.timers.provider_persistence.remove(&timer.key.owner_id);
                 self.service
@@ -1166,7 +1187,7 @@ impl AsyncRuntimeSessionActor {
             .timers
             .provider_persistence
             .get(turn_id)
-            .is_some_and(|(current, _)| current == &key)
+            .is_some_and(|clock| clock.key == key)
         {
             if self
                 .service
@@ -2331,18 +2352,24 @@ impl AsyncRuntimeSessionActor {
         let Some(generation) = self.service.agent_provider_persistence_generation(turn_id) else {
             return Ok(());
         };
+        self.reconcile_persistence_budget_clock(turn_id);
+        let held = self
+            .timers
+            .provider_persistence
+            .get(turn_id)
+            .is_some_and(|clock| clock.held());
         let original_deadline = self
             .timers
             .provider_persistence
             .get(turn_id)
-            .map(|(_, deadline)| *deadline)
+            .map(|clock| clock.deadline)
             .unwrap_or_else(|| {
                 tokio::time::Instant::now()
                     + std::time::Duration::from_millis(
                         super::DEFAULT_PROVIDER_PERSISTENCE_TIMEOUT_MS,
                     )
             });
-        if original_deadline <= tokio::time::Instant::now() {
+        if !held && original_deadline <= tokio::time::Instant::now() {
             self.timers.provider_persistence.remove(turn_id);
             self.service
                 .retire_queued_provider_settlement(turn_id, generation);
@@ -2360,9 +2387,17 @@ impl AsyncRuntimeSessionActor {
             transition.side_effects.extend(failure.side_effects);
             return Ok(());
         }
-        let deadline = RuntimeSideEffect::ScheduleTimerAt {
-            key: RuntimeTimerKey::new(RuntimeTimerKind::ProviderPersistence, turn_id, generation),
-            deadline: original_deadline,
+        let key = RuntimeTimerKey::new(RuntimeTimerKind::ProviderPersistence, turn_id, generation);
+        let deadline = if held {
+            RuntimeSideEffect::ScheduleTimer {
+                key,
+                delay_ms: 1000,
+            }
+        } else {
+            RuntimeSideEffect::ScheduleTimerAt {
+                key,
+                deadline: original_deadline,
+            }
         };
         if let Err(error) = self.queue_runtime_side_effects(vec![deadline]) {
             self.timers.provider_persistence.remove(turn_id);

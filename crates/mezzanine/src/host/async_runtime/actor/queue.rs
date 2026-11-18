@@ -182,12 +182,19 @@ impl AsyncRuntimeSessionActor {
                     };
                     self.timers
                         .provider_persistence
-                        .insert(key.owner_id.clone(), (key.clone(), deadline));
+                        .entry(key.owner_id.clone())
+                        .and_modify(|clock| clock.key = key.clone())
+                        .or_insert_with(|| {
+                            super::provider_persistence_deadline::PersistenceDeadline::new(
+                                key.clone(),
+                                deadline,
+                            )
+                        });
                 } else if self
                     .timers
                     .provider_persistence
                     .get(&key.owner_id)
-                    .is_some_and(|(current, _)| current == key)
+                    .is_some_and(|clock| &clock.key == key)
                     && !self
                         .service
                         .agent_provider_persistence_generation(&key.owner_id)

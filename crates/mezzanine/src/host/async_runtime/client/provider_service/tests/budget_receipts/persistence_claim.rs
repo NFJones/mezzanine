@@ -721,11 +721,12 @@ async fn budget_persistence_serialized_service_keeps_essential_transcript_availa
 /// serialized lane rather than waiting for a policy change inside that lane.
 #[tokio::test]
 async fn budget_persistence_actor_claim_refuses_then_transfers_original_work_once() {
-    qualify_actor_claim(false).await;
-    qualify_actor_claim(true).await;
+    qualify_actor_claim(false, false).await;
+    qualify_actor_claim(true, false).await;
+    qualify_actor_claim(true, true).await;
 }
 
-async fn qualify_actor_claim(expire: bool) {
+async fn qualify_actor_claim(expire: bool, replace: bool) {
     let Prepared {
         mut service,
         dispatch,
@@ -858,32 +859,70 @@ async fn qualify_actor_claim(expire: bool) {
             );
             if expire {
                 // Exact timer-adapter callback boundary: no synthetic key or
-                // replacement allowance. This is not wall-clock driver proof.
+                // replacement allowance. A proven numeric hold must retain the
+                // original unissued source even if its old callback arrives.
+                // Advance only Tokio's actor clock, not native binding/lease or
+                // real writer clocks. This is not wall-clock driver proof.
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(121)).await;
+                if replace {
+                    handle
+                        .replace_persistence_binding_for_tests(
+                            dispatch.turn.pane_id.clone(),
+                            "replacement-persistence-conversation".into(),
+                        )
+                        .await
+                        .unwrap();
+                }
                 let mut timer = RuntimeEventBatch::new();
                 timer.push(RuntimeEvent::Timer(crate::runtime::TimerEvent {
-                    key: original_deadline.0,
+                    key: original_deadline.0.clone(),
                     now_ms: 0,
                 }));
                 assert_eq!(
                     handle.submit_runtime_events(timer).await.unwrap().applied,
-                    1
+                    0
                 );
                 assert!(
-                    !handle
+                    handle
                         .agent_turn_is_running(&dispatch.turn.turn_id)
                         .await
                         .unwrap()
                 );
-                assert!(first.issuance.withdrawn());
+                assert!(first.issuance.unclaimed());
+                if replace {
+                    // Ownership loss ends exclusion, but does not mint a fresh
+                    // allowance or mutate the replacement. The remaining active
+                    // interval expires at the SAME original callback owner.
+                    tokio::time::advance(Duration::from_secs(121)).await;
+                    let mut timer = RuntimeEventBatch::new();
+                    timer.push(RuntimeEvent::Timer(crate::runtime::TimerEvent {
+                        key: original_deadline.0.clone(),
+                        now_ms: 0,
+                    }));
+                    assert_eq!(
+                        handle.submit_runtime_events(timer).await.unwrap().applied,
+                        0
+                    );
+                    assert!(
+                        !handle
+                            .agent_turn_is_running(&dispatch.turn.turn_id)
+                            .await
+                            .unwrap()
+                    );
+                    assert!(first.issuance.withdrawn());
+                    assert!(!original_root.join("memory.sqlite").exists());
+                    tokio::time::resume();
+                    return;
+                }
                 assert!(
                     handle
-                        .claim_budget_persistence_work(first)
+                        .claim_budget_persistence_work(first.clone())
                         .await
                         .unwrap()
                         .is_none()
                 );
                 assert!(!original_root.join("memory.sqlite").exists());
-                return;
             }
             limit(
                 &store,
@@ -901,6 +940,19 @@ async fn qualify_actor_claim(expire: bool) {
                 first == granted,
                 "grant must return the exact original Work"
             );
+            if expire {
+                // A callback queued before the hold cannot shorten the now
+                // extended active deadline, even after writer transfer.
+                let mut timer = RuntimeEventBatch::new();
+                timer.push(RuntimeEvent::Timer(crate::runtime::TimerEvent {
+                    key: original_deadline.0.clone(),
+                    now_ms: 0,
+                }));
+                assert_eq!(
+                    handle.submit_runtime_events(timer).await.unwrap().applied,
+                    0
+                );
+            }
             let outcome =
                 crate::host::async_runtime::side_effects::settle_agent_provider_persistence(
                     granted,
@@ -926,6 +978,45 @@ async fn qualify_actor_claim(expire: bool) {
                 handle.submit_runtime_events(batch).await.unwrap().applied,
                 1
             );
+            if expire {
+                let successor = handle
+                    .drain_timer_side_effects(128)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .filter_map(|effect| match effect {
+                        RuntimeSideEffect::ScheduleTimerAt { key, deadline }
+                            if key.kind
+                                == crate::runtime::RuntimeTimerKind::ProviderPersistence
+                                && key.generation != original_deadline.0.generation =>
+                        {
+                            Some((key, deadline))
+                        }
+                        _ => None,
+                    })
+                    .last()
+                    .expect("next phase shares original active allowance");
+                assert!(successor.1 >= original_deadline.1 + Duration::from_secs(121));
+                tokio::time::advance(Duration::from_secs(121)).await;
+                let mut timer = RuntimeEventBatch::new();
+                timer.push(RuntimeEvent::Timer(crate::runtime::TimerEvent {
+                    key: successor.0,
+                    now_ms: 0,
+                }));
+                assert_eq!(
+                    handle.submit_runtime_events(timer).await.unwrap().applied,
+                    1
+                );
+                assert!(
+                    !handle
+                        .agent_turn_is_running(&dispatch.turn.turn_id)
+                        .await
+                        .unwrap()
+                );
+                assert!(original_root.join("memory.sqlite").exists());
+                assert!(!original_root.join("issues.sqlite").exists());
+                tokio::time::resume();
+            }
         })
         .catch_unwind()
         .await;
@@ -934,6 +1025,21 @@ async fn qualify_actor_claim(expire: bool) {
     };
     let (result, mut exit) = tokio::join!(control, actor.run());
     exit.service.terminate_all_pane_processes().unwrap();
+    if replace && result.is_ok() {
+        assert_eq!(
+            exit.service
+                .agent_provider_persistence_generation(&dispatch.turn.turn_id),
+            None
+        );
+        assert_eq!(
+            exit.service
+                .agent_shell_store()
+                .get(&dispatch.turn.pane_id)
+                .unwrap()
+                .session_id,
+            "replacement-persistence-conversation"
+        );
+    }
     drop((exit, handle, dispatch, store));
     root.cleanup();
     if let Err(panic) = result {

@@ -79,6 +79,7 @@ mod history_workers;
 mod initial_transcripts;
 pub(super) mod message_custody;
 mod provider_handoff;
+pub(super) mod provider_persistence_deadline;
 mod provider_retry_handoff;
 mod queue;
 mod replay_epoch_publication;

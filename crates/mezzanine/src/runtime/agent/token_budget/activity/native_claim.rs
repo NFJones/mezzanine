@@ -248,6 +248,8 @@ impl RuntimeSessionService {
         else {
             return RuntimeBudgetNativeClaimPreparation::Refused;
         };
+        // Writer observation is active work, even when retrying a numeric hold.
+        owner.budget_held = false;
         let source = ClaimSource::Persistence {
             generation: owner.generation,
             issuance: owner.issuance.clone(),
@@ -289,6 +291,12 @@ impl RuntimeSessionService {
         };
         let turn = read.work.turn.clone();
         let transaction_ok = read.observed.is_ok();
+        let numerically_denied = read.observed.as_ref().is_ok_and(|state| {
+            state.limits.is_some_and(|limits| {
+                limits.input.exhausted(state.known.input)
+                    || limits.output.exhausted(state.known.output)
+            })
+        });
         if !self.apply_budget_activity_read(*read)
             || !transaction_ok
             || self.budget_activity_operationally_inhibits_turn(&turn.turn_id)
@@ -299,13 +307,19 @@ impl RuntimeSessionService {
         let owner = self
             .agent
             .agent_provider_persistence_generations
-            .get(&turn.turn_id)?;
+            .get_mut(&turn.turn_id)?;
         if owner.generation != generation
             || owner.issuance != issuance
             || !owner.issuance.unclaimed()
             || !owner.matches_turn(&turn)
             || owner.budget_claim.as_ref() != Some(&reservation.intent)
         {
+            return None;
+        }
+        // Only the original successful denial can park this allowance. A
+        // dropped/failed query or a crossing AFTER claim is not such evidence.
+        if numerically_denied && reservation.intent.0.load(Ordering::SeqCst) == 1 {
+            owner.budget_held = true;
             return None;
         }
         let work = owner.budget_work.as_ref()?;
@@ -324,15 +338,20 @@ impl RuntimeSessionService {
     /// Current human/turn/session gates are independent of numeric permission.
     fn persistence_budget_subject_is_current(&self, turn: &mez_agent::AgentTurnRecord) -> bool {
         !self.agent_turn_is_human_paused(&turn.turn_id)
-            && self
-                .agent_turn_ledger()
-                .turn(&turn.turn_id)
-                .is_some_and(|current| {
-                    current.state == mez_agent::AgentTurnState::Running
-                        && current.agent_id == turn.agent_id
-                        && current.pane_id == turn.pane_id
-                        && current.conversation_id == turn.conversation_id
-                })
+            && self.persistence_budget_binding_is_current(turn)
+    }
+
+    /// Human Pause can overlap a numeric hold; losing the original binding
+    /// cannot. Detached owners must retain their finite cleanup allowance.
+    fn persistence_budget_binding_is_current(&self, turn: &mez_agent::AgentTurnRecord) -> bool {
+        self.agent_turn_ledger()
+            .turn(&turn.turn_id)
+            .is_some_and(|current| {
+                current.state == mez_agent::AgentTurnState::Running
+                    && current.agent_id == turn.agent_id
+                    && current.pane_id == turn.pane_id
+                    && current.conversation_id == turn.conversation_id
+            })
             && self
                 .agent_shell_store()
                 .get(&turn.pane_id)
@@ -354,6 +373,19 @@ impl RuntimeSessionService {
                         .as_ref()
                         .is_some_and(RuntimeBudgetEffectClaim::available)
             })
+    }
+
+    /// Positive numeric refusal plus exact unissued custody. Query/result loss,
+    /// operational inhibition and other roots cannot manufacture inactive time.
+    pub(crate) fn budget_persistence_is_numerically_held(&self, turn: &str) -> bool {
+        self.budget_persistence_claim_is_quiescent(turn)
+            && self
+                .agent
+                .agent_provider_persistence_generations
+                .get(turn)
+                .is_some_and(|owner| {
+                    owner.budget_held && self.persistence_budget_binding_is_current(&owner.turn)
+                })
     }
 
     /// Returns the exact nonwriting response and terminal observation order,
