@@ -407,8 +407,121 @@ async fn budget_config_claim_preserves_unissued_source_across_refusal() {
                 }
                 _ => {
                     drop(claim);
+                    let RuntimeBudgetNativeClaimPreparation::Work(work) =
+                        service.prepare_budget_config_effect_claim(&source)
+                    else {
+                        panic!("dropped result must release the original reservation");
+                    };
+                    let claim = tokio::task::spawn_blocking(move || work.execute())
+                        .await
+                        .unwrap();
+                    assert!(claim.writer_claimed_for_tests());
+                    drop(claim);
                 }
             }
+            assert_eq!(source.execution(), &original);
+            assert!(!path.exists());
+        })
+        .catch_unwind()
+        .await;
+        service.terminate_all_pane_processes().unwrap();
+        drop((service, dispatch, store));
+        root.cleanup();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+}
+
+/// Hold the original blocking reader before its writer transaction. Changes
+/// after preparation must be seen at the actual writer boundary, and source
+/// loss must withdraw authority even though the original reader still joins.
+#[tokio::test]
+async fn budget_config_claim_rechecks_crossing_and_source_loss_at_writer() {
+    for gate in ["input", "output", "source-loss"] {
+        let Prepared {
+            mut service,
+            dispatch,
+            store,
+            member,
+            mut root,
+        } = prepared_case(BudgetLimits::default()).await;
+        service.set_config_root(root.0.as_ref().unwrap().clone());
+        let path = root.0.as_ref().unwrap().join("config.toml");
+        let result = std::panic::AssertUnwindSafe(async {
+            let original = config_execution(&dispatch, false).await;
+            let history = service.terminal_history_limit();
+            let mut source = Some(RuntimeSessionService::begin_config_effect_execution(
+                dispatch.turn.clone(),
+                original.clone(),
+            ));
+            let RuntimeBudgetNativeClaimPreparation::Work(mut work) =
+                service.prepare_budget_config_effect_claim(source.as_ref().unwrap())
+            else {
+                panic!("original query required");
+            };
+            let (entered, release) = work.gate_native_writer_for_tests();
+            let worker = tokio::task::spawn_blocking(move || work.execute());
+            // Always release and observe this original worker even if a
+            // barrier/policy assertion fails. No live worker owns a deleted root.
+            let exercise = std::panic::AssertUnwindSafe(async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+                    .await
+                    .unwrap();
+                if gate == "source-loss" {
+                    drop(source.take());
+                } else {
+                    let (input, output) = if gate == "input" {
+                        (TokenLimit::Limited(0), TokenLimit::Unlimited)
+                    } else {
+                        (TokenLimit::Unlimited, TokenLimit::Limited(0))
+                    };
+                    policy(&store, &member, input, output).await;
+                }
+            })
+            .catch_unwind()
+            .await;
+            let released = release.send(());
+            let joined = worker.await;
+            if let Err(panic) = exercise {
+                std::panic::resume_unwind(panic);
+            }
+            released.unwrap();
+            let claim = joined.unwrap();
+            assert!(!claim.writer_claimed_for_tests(), "gate={gate}");
+            // A same-text replacement cannot adopt the dead original offer.
+            let mut source = source.unwrap_or_else(|| {
+                RuntimeSessionService::begin_config_effect_execution(
+                    dispatch.turn.clone(),
+                    original.clone(),
+                )
+            });
+            assert_eq!(
+                service
+                    .apply_budget_config_effect_claim(&mut source, *claim)
+                    .unwrap(),
+                None
+            );
+            assert_eq!(source.execution(), &original);
+            assert_eq!(service.terminal_history_limit(), history);
+            assert!(!path.exists());
+            policy(
+                &store,
+                &member,
+                TokenLimit::Unlimited,
+                TokenLimit::Unlimited,
+            )
+            .await;
+            let RuntimeBudgetNativeClaimPreparation::Work(work) =
+                service.prepare_budget_config_effect_claim(&source)
+            else {
+                panic!("unissued source must remain preparable");
+            };
+            let claim = tokio::task::spawn_blocking(move || work.execute())
+                .await
+                .unwrap();
+            assert!(claim.writer_claimed_for_tests());
+            drop(claim);
             assert_eq!(source.execution(), &original);
             assert!(!path.exists());
         })

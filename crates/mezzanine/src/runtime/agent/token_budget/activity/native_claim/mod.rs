@@ -178,6 +178,13 @@ impl RuntimeBudgetNativeClaim {
     pub(crate) fn subject(&self) -> (&str, &str) {
         (&self.read.work.turn.turn_id, &self.action)
     }
+
+    /// Observes only the sealed writer transition, not actor transfer,
+    /// executor issuance, or physical retirement. Never supplies a permit.
+    #[cfg(test)]
+    pub(crate) fn writer_claimed_for_tests(&self) -> bool {
+        self.reservation.intent.0.load(Ordering::SeqCst) == 2
+    }
 }
 
 impl RuntimeBudgetNativeClaimWork {
