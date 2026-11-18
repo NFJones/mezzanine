@@ -2,6 +2,7 @@
 //! writer -> exact actor transfer -> SQLite action. Production remains disabled;
 //! these regressions qualify the staged port, not fair root-wide release.
 
+mod mixed_backoff;
 mod observers;
 
 use super::*;

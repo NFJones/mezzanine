@@ -16676,6 +16676,17 @@ custody, stale-outcome acceptance, physical worker retirement or per-action budg
 admission. Read-only fork/bookkeeping and preflight failures retain their separate
 failure contracts.
 
+The supervised persistence writer MUST retain its one admitted provider phase
+outside the actual driver task. Driver exit MUST NOT detach that phase's native
+observation/executor join or discard its completed outcome before publication.
+Retirement MUST observe the original phase's actual exit even when returning the
+driver's original failure. This does not imply a successful queue drain. The
+original outcome MUST be retained before fallible actor publication; publication
+failure MUST NOT recreate execution or automatically retry ambiguous application.
+Only the admitted phase may finish; driver loss MUST NOT start a later phase.
+This does not establish cancellation safety for raw standalone helpers, process
+abort recovery, stale-outcome acceptance or retirement of other effect families.
+
 The actor MUST share that phase's original issuance cell with captured Work.
 Retirement/replacement MUST permanently withdraw an unclaimed phase, including
 already-drained deliveries. A withdrawn delivery MUST perform no reads/writes

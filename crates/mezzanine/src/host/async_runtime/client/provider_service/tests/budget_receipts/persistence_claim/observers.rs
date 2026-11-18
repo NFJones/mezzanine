@@ -1,8 +1,9 @@
 //! The protected original driver owns the budget-observation future, not its
 //! abortable wrapper. A real accounting writer lock holds the exact reserved
 //! query before effect transfer. Reservation observation is deliberately not a
-//! claim that the blocking thread has reached SQLite. Actual driver abort,
-//! direct-helper cancellation and stale-result adoption are separate tests.
+//! claim that the blocking thread has reached SQLite. Actual driver cancellation
+//! also retains the admitted phase, and failed publication retains its outcome.
+//! Direct-helper cancellation and stale-result adoption remain separate.
 
 use super::*;
 use crate::host::async_runtime::persistence_retirement::PersistenceServiceRetirement;
@@ -10,11 +11,23 @@ use crate::host::async_runtime::persistence_retirement::PersistenceServiceRetire
 #[tokio::test]
 async fn budget_persistence_observer_loss_preserves_reserved_query_and_execution() {
     for cancel in [false, true] {
-        qualify(cancel).await;
+        qualify(cancel, false, false).await;
     }
 }
 
-async fn qualify(cancel: bool) {
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn budget_persistence_driver_loss_does_not_abandon_reserved_query() {
+    qualify(false, true, false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn budget_persistence_driver_and_actor_loss_retain_issued_outcome() {
+    qualify(false, true, true).await;
+}
+
+async fn qualify(cancel: bool, abort_driver: bool, lose_actor: bool) {
     let Prepared {
         mut service,
         dispatch,
@@ -100,10 +113,15 @@ async fn qualify(cancel: bool) {
                 wrapper_joined = true;
                 assert!(result.unwrap_err().is_cancelled());
             }
+            #[cfg(target_os = "linux")]
+            if abort_driver {
+                writer.abort_driver_for_tests();
+            }
             assert!(
                 tokio::time::timeout(Duration::from_millis(20), writer.retire())
                     .await
-                    .is_err()
+                    .is_err(),
+                "driver retirement must wait for its original reserved query"
             );
             // A cancelled retire observer neither drops the reserved query nor
             // invents its result. No competing claim or executor may replace it.
@@ -119,9 +137,41 @@ async fn qualify(cancel: bool) {
         .await;
         // Release the original transaction even after a caught assertion. Only
         // then return the other original descriptors and retire the SAME driver.
+        let executor_lock = lose_actor.then(|| {
+            let lock = rusqlite::Connection::open(path.join("memory.sqlite")).unwrap();
+            lock.execute_batch("PRAGMA journal_mode=WAL; BEGIN IMMEDIATE;")
+                .unwrap();
+            lock
+        });
         lock.execute_batch("ROLLBACK;").unwrap();
         drop(lock);
         handle.queue_runtime_side_effects(effects).await.unwrap();
+        let publication = std::panic::AssertUnwindSafe(async {
+            if lose_actor {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while original.issuance.unclaimed() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("original executor must issue before actor loss");
+                assert!(!original.issuance.withdrawn());
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(20), writer.retire())
+                        .await
+                        .is_err(),
+                    "retirement must also wait for the original executor"
+                );
+            }
+        })
+        .catch_unwind()
+        .await;
+        if lose_actor {
+            handle.shutdown().await.unwrap();
+        }
+        // Connection drop rolls back the exact fixture transaction even when
+        // the preceding assertions failed. No issued writer is cancelled.
+        drop(executor_lock);
         drop(dependency);
         let joined = tokio::time::timeout(Duration::from_secs(10), writer.retire())
             .await
@@ -135,17 +185,24 @@ async fn qualify(cancel: bool) {
                 .is_ok();
         }
         let checks = std::panic::AssertUnwindSafe(async {
-            let report = joined
-                .as_ref()
-                .expect("original driver must join")
-                .as_ref()
-                .unwrap();
-            assert_eq!(report.failed, 0);
-            assert_eq!(
-                writer.retire().await.unwrap(),
-                *report,
-                "cached original join"
-            );
+            let actual = joined.as_ref().expect("original driver must join");
+            if abort_driver {
+                let error = actual.as_ref().unwrap_err();
+                assert!(error.message().contains("cancelled"));
+                assert_eq!(
+                    writer.retire().await.unwrap_err().message(),
+                    error.message()
+                );
+                assert!(writer.provider_phase_joined_for_tests());
+            } else {
+                let report = actual.as_ref().unwrap();
+                assert_eq!(report.failed, 0);
+                assert_eq!(
+                    writer.retire().await.unwrap(),
+                    *report,
+                    "cached original join"
+                );
+            }
             assert!(!original.issuance.unclaimed());
             assert!(!original.issuance.withdrawn());
             let db = rusqlite::Connection::open_with_flags(
@@ -157,15 +214,48 @@ async fn qualify(cancel: bool) {
                 .query_row("SELECT COUNT(*) FROM memory_records", [], |row| row.get(0))
                 .unwrap();
             assert_eq!(count, 1, "one original memory effect");
-            let issues = rusqlite::Connection::open_with_flags(
-                path.join("issues.sqlite"),
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )
-            .unwrap();
-            let count: i64 = issues
-                .query_row("SELECT COUNT(*) FROM issues", [], |row| row.get(0))
+            if abort_driver {
+                // Only the admitted phase finishes. Driver loss cannot start
+                // the later unissued issue phase or infer a clean full drain.
+                assert!(!path.join("issues.sqlite").exists());
+                if lose_actor {
+                    let retained = writer
+                        .provider_phase_outcome_for_tests()
+                        .expect("issued result must survive failed publication");
+                    assert_eq!(retained.turn, original.turn);
+                    assert_eq!(retained.generation, original.generation);
+                    assert_eq!(retained.execution, original.execution);
+                    assert_eq!(retained.memory_results.len(), 1);
+                    assert_eq!(
+                        retained.memory_results[0].1.status,
+                        mez_agent::ActionStatus::Succeeded
+                    );
+                    assert!(retained.issue_results.is_empty());
+                } else {
+                    let successor = handle.drain_persistence_side_effects(128).await.unwrap();
+                    assert_eq!(
+                        successor
+                            .iter()
+                            .filter(|effect| matches!(effect,
+                    RuntimeSideEffect::SettleAgentProviderPersistence { work }
+                        if work.turn.turn_id == dispatch.turn.turn_id
+                            && work.generation != original.generation
+                            && work.issuance.unclaimed()))
+                            .count(),
+                        1
+                    );
+                }
+            } else {
+                let issues = rusqlite::Connection::open_with_flags(
+                    path.join("issues.sqlite"),
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
                 .unwrap();
-            assert_eq!(count, 1, "one original issue effect");
+                let count: i64 = issues
+                    .query_row("SELECT COUNT(*) FROM issues", [], |row| row.get(0))
+                    .unwrap();
+                assert_eq!(count, 1, "one original issue effect");
+            }
             assert!(
                 crate::host::async_runtime::side_effects::settle_agent_provider_persistence(
                     original
@@ -175,28 +265,39 @@ async fn qualify(cancel: bool) {
                 .is_none(),
                 "duplicate original descriptor must be inert"
             );
-            assert_eq!(
-                handle
-                    .drain_agent_provider_dispatch_side_effects(64)
-                    .await
-                    .unwrap()
-                    .iter()
-                    .filter(|effect| matches!(
-                        effect,
-                        RuntimeSideEffect::DispatchAgentProvider { turn_id, .. }
-                            if turn_id == &dispatch.turn.turn_id
-                    ))
-                    .count(),
-                1,
-                "original result adoption must produce exactly one continuation"
-            );
+            if !lose_actor {
+                assert_eq!(
+                    handle
+                        .drain_agent_provider_dispatch_side_effects(64)
+                        .await
+                        .unwrap()
+                        .iter()
+                        .filter(|effect| matches!(
+                            effect,
+                            RuntimeSideEffect::DispatchAgentProvider { turn_id, .. }
+                                if turn_id == &dispatch.turn.turn_id
+                        ))
+                        .count(),
+                    usize::from(!abort_driver),
+                    "original result adoption must produce exactly one continuation"
+                );
+            }
         })
         .catch_unwind()
         .await;
-        handle.shutdown().await.unwrap();
-        (exercise, checks, joined, wrapper_joined, writer)
+        if !lose_actor {
+            handle.shutdown().await.unwrap();
+        }
+        (
+            exercise,
+            publication,
+            checks,
+            joined,
+            wrapper_joined,
+            writer,
+        )
     };
-    let ((exercise, checks, mut joined, wrapper_joined, writer), mut exit) =
+    let ((exercise, publication, checks, mut joined, wrapper_joined, writer), mut exit) =
         tokio::join!(control, actor.run());
     let history_joined = tokio::time::timeout(Duration::from_secs(10), history.join()).await;
     exit.service.terminate_all_pane_processes().unwrap();
@@ -207,16 +308,21 @@ async fn qualify(cancel: bool) {
             .await
             .ok();
     }
-    // Failed driver retirement is not successful drain proof. FixtureRoot's
-    // guard reports the exact retained path; no timeout authorizes unlinking.
+    // Driver failure is not a clean drain. Only a separately observed original
+    // phase join permits this fixture to remove its now-unused files.
     assert!(
-        matches!(joined, Some(Ok(_))) && wrapper_joined,
+        (matches!(joined, Some(Ok(_)))
+            || (abort_driver && joined.is_some() && writer.provider_phase_joined_for_tests()))
+            && wrapper_joined,
         "original retirement unproven; retain {}",
         path.display()
     );
     drop((writer, handle, dispatch, store));
     root.cleanup();
     if let Err(panic) = exercise {
+        std::panic::resume_unwind(panic);
+    }
+    if let Err(panic) = publication {
         std::panic::resume_unwind(panic);
     }
     if let Err(panic) = checks {

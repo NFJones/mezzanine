@@ -1031,8 +1031,14 @@ pub async fn run_async_persistence_side_effect_service<S>(
 where
     S: FnMut(u64, RuntimeLifecycleState) -> bool,
 {
-    run_async_persistence_side_effect_service_with_retirement(handle, config, should_stop, || true)
-        .await
+    run_async_persistence_side_effect_service_with_retirement(
+        handle,
+        config,
+        should_stop,
+        || true,
+        None,
+    )
+    .await
 }
 
 /// Separates stop/admission from an empty-queue retirement barrier. Observed
@@ -1044,6 +1050,7 @@ pub(super) async fn run_async_persistence_side_effect_service_with_retirement<S,
     config: AsyncRuntimeSideEffectServiceConfig,
     mut should_stop: S,
     mut can_finish: F,
+    provider_phase: Option<&super::persistence_retirement::ProviderPhaseCustody>,
 ) -> Result<AsyncPersistenceSideEffectServiceReport>
 where
     S: FnMut(u64, RuntimeLifecycleState) -> bool,
@@ -1112,6 +1119,7 @@ where
             .drained
             .saturating_add(u64::try_from(effects.len()).unwrap_or(u64::MAX));
         let mut batch = RuntimeEventBatch::new();
+        let mut transcript_failed = false;
         let mut effects = effects.into_iter().peekable();
         let persistence_batch_started = std::time::Instant::now();
         while let Some((effect, claim_id)) = effects.next() {
@@ -1680,39 +1688,62 @@ where
                     ));
                 }
                 RuntimeSideEffect::SettleAgentProviderPersistence { work } => {
-                    let turn_id = work.turn.turn_id.clone();
-                    let generation = work.generation;
-                    let provider_id = work.provider_id.clone();
-                    let settlement = match handle.claim_budget_persistence_work(work).await {
-                        Ok(Some(work)) => settle_agent_provider_persistence(work).await,
-                        Ok(None) => Ok(None),
-                        Err(error) => Err(error),
-                    };
-                    match settlement {
-                        Ok(Some(outcome)) => {
-                            report.completed = report.completed.saturating_add(1);
-                            batch.push(RuntimeEvent::AgentProvider(
-                                super::AgentProviderEvent::PersistenceSettled {
-                                    outcome: Box::new(outcome),
-                                },
-                            ));
+                    if let Some(custody) = provider_phase {
+                        // Preserve earlier completion order before this phase
+                        // publishes independently of the driver's remaining batch.
+                        if !batch.events.is_empty() {
+                            transcript_failed |= persistence_batch_has_transcript_failure(&batch);
+                            let prior = super::pane_io::submit_pane_runtime_events_bounded(
+                                handle,
+                                std::mem::take(&mut batch),
+                            )
+                            .await?;
+                            report.submitted_events =
+                                report.submitted_events.saturating_add(prior.accepted);
+                            report.applied_events =
+                                report.applied_events.saturating_add(prior.applied);
                         }
-                        // Consume only this delivery, without a success or
-                        // failure event for the genuine phase/deadline owner.
-                        Ok(None) => {
-                            report.completed = report.completed.saturating_add(1);
-                        }
-                        Err(error) => {
-                            report.failed = report.failed.saturating_add(1);
-                            batch.push(RuntimeEvent::AgentProvider(
-                                super::AgentProviderEvent::PersistenceFailed {
-                                    turn_id,
-                                    generation,
-                                    provider_id,
-                                    kind: "persistence".to_string(),
-                                    message: error.message().to_string(),
-                                },
-                            ));
+                        let phase = custody.execute(handle, work).await?;
+                        report.completed = report.completed.saturating_add(phase.completed);
+                        report.failed = report.failed.saturating_add(phase.failed);
+                        report.submitted_events =
+                            report.submitted_events.saturating_add(phase.submitted);
+                        report.applied_events = report.applied_events.saturating_add(phase.applied);
+                    } else {
+                        let turn_id = work.turn.turn_id.clone();
+                        let generation = work.generation;
+                        let provider_id = work.provider_id.clone();
+                        let settlement = match handle.claim_budget_persistence_work(work).await {
+                            Ok(Some(work)) => settle_agent_provider_persistence(work).await,
+                            Ok(None) => Ok(None),
+                            Err(error) => Err(error),
+                        };
+                        match settlement {
+                            Ok(Some(outcome)) => {
+                                report.completed = report.completed.saturating_add(1);
+                                batch.push(RuntimeEvent::AgentProvider(
+                                    super::AgentProviderEvent::PersistenceSettled {
+                                        outcome: Box::new(outcome),
+                                    },
+                                ));
+                            }
+                            // Consume only this delivery, without a success or
+                            // failure event for the genuine phase/deadline owner.
+                            Ok(None) => {
+                                report.completed = report.completed.saturating_add(1);
+                            }
+                            Err(error) => {
+                                report.failed = report.failed.saturating_add(1);
+                                batch.push(RuntimeEvent::AgentProvider(
+                                    super::AgentProviderEvent::PersistenceFailed {
+                                        turn_id,
+                                        generation,
+                                        provider_id,
+                                        kind: "persistence".to_string(),
+                                        message: error.message().to_string(),
+                                    },
+                                ));
+                            }
                         }
                     }
                 }
@@ -1796,13 +1827,7 @@ where
             crate::host::async_runtime::AsyncRuntimeLatencyPhase::PersistenceBatch,
             u64::try_from(persistence_batch_started.elapsed().as_millis()).unwrap_or(u64::MAX),
         );
-        let transcript_failed = batch.events.iter().any(|event| match event {
-            RuntimeEvent::Persistence(PersistenceEvent::TranscriptFailed { .. }) => true,
-            RuntimeEvent::Persistence(PersistenceEvent::TranscriptClaim { outcome, .. }) => {
-                matches!(outcome.as_ref(), PersistenceEvent::TranscriptFailed { .. })
-            }
-            _ => false,
-        });
+        transcript_failed |= persistence_batch_has_transcript_failure(&batch);
         if !batch.events.is_empty() {
             let ingress = super::pane_io::submit_pane_runtime_events_bounded(handle, batch).await?;
             report.submitted_events = report.submitted_events.saturating_add(ingress.accepted);
@@ -1815,6 +1840,18 @@ where
 
     report.terminal_state = *lifecycle_watcher.borrow();
     Ok(report)
+}
+
+/// Publication can split a drain into several batches. Failure backoff belongs
+/// to the whole drain, including an earlier batch already handed to the actor.
+fn persistence_batch_has_transcript_failure(batch: &RuntimeEventBatch) -> bool {
+    batch.events.iter().any(|event| match event {
+        RuntimeEvent::Persistence(PersistenceEvent::TranscriptFailed { .. }) => true,
+        RuntimeEvent::Persistence(PersistenceEvent::TranscriptClaim { outcome, .. }) => {
+            matches!(outcome.as_ref(), PersistenceEvent::TranscriptFailed { .. })
+        }
+        _ => false,
+    })
 }
 
 /// Builds an auxiliary wrapper with independently retained ordered-writer custody.

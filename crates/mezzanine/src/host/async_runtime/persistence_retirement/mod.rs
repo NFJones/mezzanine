@@ -8,6 +8,9 @@
 //! restart writes nor detach a handle during ordinary supervised retirement.
 //! Last-owner drop requests stop only; it is not an observed drain/join receipt.
 
+mod provider_phase;
+pub(super) use provider_phase::ProviderPhaseCustody;
+
 use super::side_effects::{
     AsyncPersistenceSideEffectServiceReport, AsyncRuntimeSideEffectServiceConfig,
     run_async_persistence_side_effect_service_with_retirement,
@@ -36,6 +39,8 @@ struct PersistenceWork {
     normal_complete: tokio::sync::watch::Sender<bool>,
     /// First actual driver failure, observed before dependent retirement waits.
     failure: Mutex<Option<MezError>>,
+    /// One original provider phase survives actual driver exit, not only wrapper loss.
+    provider_phase: ProviderPhaseCustody,
 }
 
 /// Actual running handle or its observed historical result.
@@ -134,6 +139,7 @@ impl PersistenceServiceRetirement {
                 dependents: AtomicUsize::new(0),
                 normal_complete,
                 failure: Mutex::new(None),
+                provider_phase: ProviderPhaseCustody::default(),
             }),
         }))
     }
@@ -208,6 +214,7 @@ impl PersistenceServiceRetirement {
                     normal_end || work.stop.load(Ordering::Acquire)
                 },
                 || work.dependents.load(Ordering::Acquire) == 0,
+                Some(&work.provider_phase),
             )
             .await
         });
@@ -293,8 +300,13 @@ impl PersistenceServiceRetirement {
                 self.retain_failure(result)?;
             }
         }
+        let phase = self.0.work.provider_phase.retire().await;
         match &*state {
-            PersistenceDriverState::Joined(result) => result.clone(),
+            // Preserve the original driver failure; phase failure/evidence is
+            // separately cached in its original slot, never reexecuted.
+            PersistenceDriverState::Joined(result) => {
+                result.clone().and_then(|report| phase.map(|()| report))
+            }
             _ => Err(MezError::invalid_state("persistence driver join missing")),
         }
     }
@@ -320,6 +332,20 @@ impl PersistenceServiceRetirement {
     pub(super) fn abort_driver_for_tests(&self) {
         self.start().unwrap();
         self.0.abort.lock().unwrap().as_ref().unwrap().abort();
+    }
+
+    /// Observes the retained phase's actual join, independently of driver success.
+    #[cfg(test)]
+    pub(super) fn provider_phase_joined_for_tests(&self) -> bool {
+        self.0.work.provider_phase.joined_for_tests()
+    }
+
+    /// Copies retained outcome evidence after publication failure, without replay.
+    #[cfg(test)]
+    pub(super) fn provider_phase_outcome_for_tests(
+        &self,
+    ) -> Option<crate::runtime::RuntimeAgentProviderPersistenceOutcome> {
+        self.0.work.provider_phase.outcome_for_tests()
     }
 
     /// Stops optional admission while retained publishers keep essential I/O live.
