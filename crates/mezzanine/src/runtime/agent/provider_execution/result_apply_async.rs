@@ -585,9 +585,21 @@ impl RuntimeSessionService {
                 terminal_observations.results(),
             );
         }
-        let config_actions_executed =
-            self.execute_running_config_change_actions_for_turn(turn, &mut execution)?;
-        terminal_observations.observe(&execution);
+        // Preserve the original family eligibility across bounded effects.
+        // An ordinary failed scalar must not hide a later config sibling;
+        // neither this owner nor each step is budget admission. There is no
+        // await/reconciliation between these steps until admission is wired.
+        let mut config = Self::begin_config_effect_execution(turn.clone(), execution);
+        let mut config_actions_executed = 0usize;
+        loop {
+            let executed = self.execute_next_config_effect(&mut config)?;
+            terminal_observations.observe(config.execution());
+            config_actions_executed = config_actions_executed.saturating_add(executed);
+            if executed == 0 {
+                break;
+            }
+        }
+        execution = config.into_execution();
         let actions_executed_before_persistence =
             actions_before_config.saturating_add(config_actions_executed);
         let persistence_actions_pending = execution.terminal_state == AgentTurnState::Running

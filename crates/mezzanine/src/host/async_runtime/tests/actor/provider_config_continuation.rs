@@ -218,6 +218,98 @@ async fn async_actor_fork_config_gap_preserves_original_persistence_lease() {
     Box::pin(qualify(false, false, Some(true))).await;
 }
 
+/// The async response suffix must drain the original config family even when
+/// a scalar returns Failed. This production-port control uses real config
+/// persistence and live control, not a reset of aggregate state or a grant.
+#[tokio::test]
+async fn async_config_family_preserves_siblings_after_failed_scalar() {
+    use futures_util::FutureExt;
+    let root = std::env::temp_dir().join(format!(
+        "mez-config-family-{}",
+        crate::storage::token_usage::new_token_usage_event_id()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let _retained_root = RetainedRoot(root.clone());
+    let mut service = test_service();
+    service.set_config_root(root.clone());
+    let exercise = std::panic::AssertUnwindSafe(async {
+        let primary = service
+            .attach_primary("primary", true, Size::new(100, 30).unwrap(), 120)
+            .unwrap();
+        service
+            .start_initial_pane_process(Some("cat >/dev/null"))
+            .unwrap();
+        service
+            .agent_shell_store_mut()
+            .enter_or_resume("%1")
+            .unwrap();
+        service
+            .execute_agent_shell_command(&primary, "apply original config family")
+            .unwrap();
+        let task = service.pending_agent_provider_tasks()[0].clone();
+        let turn = service
+            .agent_turn_ledger()
+            .turn(&task.turn_id)
+            .unwrap()
+            .clone();
+        let mut execution = super::provider_forks::fork_issue_execution(&task, &turn);
+        let actions = [("invalid", "not-an-integer"), ("later", "7")]
+            .into_iter()
+            .map(|(id, value)| mez_agent::AgentAction {
+                id: id.into(),
+                payload: mez_agent::AgentActionPayload::ConfigChange {
+                    setting_path: "history.lines".into(),
+                    operation: "set".into(),
+                    value: Some(value.into()),
+                },
+            })
+            .collect::<Vec<_>>();
+        execution.action_results = actions
+            .iter()
+            .map(|action| mez_agent::ActionResult::running(&turn, action, Vec::new(), None))
+            .collect();
+        execution.response.action_batch.as_mut().unwrap().actions = actions;
+        service
+            .scope_provider_execution_action_ids(&turn, &mut execution)
+            .unwrap();
+        let original = execution.clone();
+        service.remove_pending_agent_provider_task(&turn.turn_id);
+        let settled = service
+            .apply_agent_provider_execution_async_for_tests(&turn, &task.model_profile, execution)
+            .await
+            .unwrap();
+        assert_eq!(
+            settled.action_results[0].status,
+            mez_agent::ActionStatus::Failed
+        );
+        assert_eq!(
+            settled.action_results[1].status,
+            mez_agent::ActionStatus::Succeeded
+        );
+        // Config stepping retains Failed; the existing finalization policy
+        // then projects Running solely to schedule failure correction.
+        assert_eq!(settled.terminal_state, mez_agent::AgentTurnState::Running);
+        assert_eq!(service.pending_agent_provider_tasks().len(), 1);
+        assert_eq!(settled.request, original.request);
+        assert_eq!(settled.response, original.response);
+        assert_eq!(service.terminal_history_limit(), 7);
+        assert!(
+            std::fs::read_to_string(root.join("config.toml"))
+                .unwrap()
+                .contains("lines = 7")
+        );
+    })
+    .catch_unwind()
+    .await;
+    service.terminate_all_pane_processes().unwrap();
+    drop(service);
+    std::fs::remove_dir_all(&root).unwrap();
+    assert!(!root.exists());
+    if let Err(error) = exercise {
+        std::panic::resume_unwind(error);
+    }
+}
+
 async fn qualify(stop: bool, expire: bool, fork_gap_spent: Option<bool>) {
     let root = std::env::temp_dir().join(format!(
         "mez-config-continuation-{}",

@@ -24,6 +24,65 @@ use crate::config::{
 };
 use crate::runtime::fs;
 
+/// One original configuration-family pass. This non-clone owner remembers
+/// eligibility at entry, not a generic right to execute a Failed batch. Only
+/// the executor may mutate its source, so later steps cannot substitute a
+/// different response or infer eligibility from a cached execution.
+///
+/// It grants neither budget nor approval authority. The caller must qualify
+/// each effect before stepping; no permission survives merely by retaining
+/// this value. An executor error closes the pass (effects may be uncertain),
+/// while an ordinary Failed action result preserves legacy sibling eligibility.
+pub(crate) struct RuntimeConfigEffectExecution {
+    turn: AgentTurnRecord,
+    execution: AgentTurnExecution,
+    eligible: bool,
+    theme_batch: bool,
+}
+
+impl RuntimeConfigEffectExecution {
+    fn new(turn: AgentTurnRecord, execution: AgentTurnExecution) -> Self {
+        let eligible = execution.terminal_state == AgentTurnState::Running;
+        // Group selection belongs to the original pass. A scalar prefix must
+        // not turn its remaining theme siblings into a new atomic group.
+        let pending = execution
+            .action_results
+            .iter()
+            .filter(|result| {
+                result.status == ActionStatus::Running && result.action_type == "config_change"
+            })
+            .collect::<Vec<_>>();
+        let theme_batch = pending.len() > 1
+            && pending.iter().all(|result| {
+                execution
+                    .response
+                    .action_batch
+                    .as_ref()
+                    .and_then(|batch| {
+                        batch
+                            .actions
+                            .iter()
+                            .find(|action| action.id == result.action_id)
+                    })
+                    .is_some_and(runtime_config_change_action_is_theme_scalar_batchable)
+            });
+        Self {
+            turn,
+            execution,
+            eligible,
+            theme_batch,
+        }
+    }
+
+    pub(crate) fn execution(&self) -> &AgentTurnExecution {
+        &self.execution
+    }
+
+    pub(crate) fn into_execution(self) -> AgentTurnExecution {
+        self.execution
+    }
+}
+
 /// Runs the runtime config change control request operation for this subsystem.
 ///
 /// The function keeps parsing, state changes, and error propagation in
@@ -1098,7 +1157,50 @@ impl RuntimeSessionService {
         execution: &mut AgentTurnExecution,
         single_effect: bool,
     ) -> Result<usize> {
-        if execution.terminal_state != AgentTurnState::Running {
+        self.execute_config_change_family_effects(turn, execution, single_effect, false, true)
+    }
+
+    /// Captures family eligibility and group selection, not permission. The
+    /// returned owner exposes only immutable execution until consumed.
+    pub(crate) fn begin_config_effect_execution(
+        turn: AgentTurnRecord,
+        execution: AgentTurnExecution,
+    ) -> RuntimeConfigEffectExecution {
+        RuntimeConfigEffectExecution::new(turn, execution)
+    }
+
+    /// Attempts the next scalar or atomic theme group from the original pass.
+    /// Aggregate Failed state is never rewritten to Running. A returned error
+    /// disables further steps but leaves the source available for diagnostics.
+    pub(crate) fn execute_next_config_effect(
+        &mut self,
+        source: &mut RuntimeConfigEffectExecution,
+    ) -> Result<usize> {
+        if !source.eligible {
+            return Ok(0);
+        }
+        let result = self.execute_config_change_family_effects(
+            &source.turn,
+            &mut source.execution,
+            true,
+            true,
+            source.theme_batch,
+        );
+        if result.is_err() {
+            source.eligible = false;
+        }
+        result
+    }
+
+    fn execute_config_change_family_effects(
+        &mut self,
+        turn: &AgentTurnRecord,
+        execution: &mut AgentTurnExecution,
+        single_effect: bool,
+        original_family: bool,
+        theme_batch: bool,
+    ) -> Result<usize> {
+        if execution.terminal_state != AgentTurnState::Running && !original_family {
             return Ok(0);
         }
         let Some(batch) = execution.response.action_batch.clone() else {
@@ -1128,7 +1230,8 @@ impl RuntimeSessionService {
                     })
             })
             .collect::<Result<Vec<_>>>()?;
-        if pending_config_actions.len() > 1
+        if theme_batch
+            && pending_config_actions.len() > 1
             && pending_config_actions
                 .iter()
                 .all(|(_, action)| runtime_config_change_action_is_theme_scalar_batchable(action))

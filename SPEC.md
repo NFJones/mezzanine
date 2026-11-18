@@ -16670,6 +16670,16 @@ before Work leaves the actor. A preceding phase's remaining allowance MUST survi
 the detached gap; expiry or timer-capacity refusal MUST retire only the unissued
 original phase rather than dispatch without a lease or renew its allowance.
 
+A bounded config-family pass MUST preserve its original entry eligibility and
+group selection. An ordinary Failed config result MUST NOT discard later config
+siblings from that pass or require rewriting the aggregate state to Running.
+A newly presented Failed execution MUST NOT gain such eligibility. An all-theme
+group selected at entry retains its existing atomic persistence boundary; a scalar
+prefix MUST NOT regroup its remaining theme suffix. A returned executor error
+MUST close the pass rather than authorize retry. This owner is not budget or
+approval permission; synchronous draining does not establish between-effect
+writer-ordered admission.
+
 After accepting a memory/issue persistence outcome, the actor MUST retain the
 exact issued outcome and pre-adoption source across fallible audit, presentation
 and continuation. Adoption refusal MUST preserve those results and the causal

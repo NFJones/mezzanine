@@ -198,8 +198,8 @@ fn runtime_config_change_single_effect_keeps_theme_batch_atomic() {
     });
 }
 
-/// The legacy full drain must still attempt later siblings after an ordinary
-/// failed result. Single-effect mode must not silently attempt that suffix.
+/// The legacy full drain and an owned bounded pass both attempt later siblings
+/// after an ordinary failed result. Each bounded call attempts only one effect.
 #[test]
 fn runtime_config_change_effect_limit_preserves_failure_boundary() {
     for single in [false, true] {
@@ -211,21 +211,121 @@ fn runtime_config_change_effect_limit_preserves_failure_boundary() {
                     config_action("later", "history.lines", "7"),
                 ],
             );
+            let original = source.clone();
             let later = source.action_results[1].clone();
-            assert_eq!(
-                service
-                    .execute_config_change_effects_for_turn(turn, &mut source, single)
-                    .unwrap(),
-                if single { 1 } else { 2 }
-            );
-            assert_eq!(source.action_results[0].status, ActionStatus::Failed);
             if single {
-                assert_eq!(source.action_results[1], later);
+                let mut pass =
+                    RuntimeSessionService::begin_config_effect_execution(turn.clone(), source);
+                assert_eq!(service.execute_next_config_effect(&mut pass).unwrap(), 1);
+                assert_eq!(
+                    pass.execution().action_results[0].status,
+                    ActionStatus::Failed
+                );
+                assert_eq!(pass.execution().terminal_state, AgentTurnState::Failed);
+                assert_eq!(pass.execution().action_results[1], later);
                 assert_ne!(service.terminal_history_limit(), 7);
+                assert_eq!(
+                    service.execute_next_config_effect(&mut pass).unwrap(),
+                    1,
+                    "the original config family must retain its untouched sibling"
+                );
+                assert_eq!(pass.execution().terminal_state, AgentTurnState::Failed);
+                let settled = pass.execution().clone();
+                assert_eq!(service.execute_next_config_effect(&mut pass).unwrap(), 0);
+                assert_eq!(pass.execution(), &settled);
+                source = pass.into_execution();
             } else {
-                assert_eq!(source.action_results[1].status, ActionStatus::Succeeded);
-                assert_eq!(service.terminal_history_limit(), 7);
+                assert_eq!(
+                    service
+                        .execute_running_config_change_actions_for_turn(turn, &mut source)
+                        .unwrap(),
+                    2
+                );
             }
+            assert_eq!(source.action_results[0].status, ActionStatus::Failed);
+            assert_eq!(source.action_results[1].status, ActionStatus::Succeeded);
+            assert_eq!(source.terminal_state, AgentTurnState::Failed);
+            assert_eq!(source.request, original.request);
+            assert_eq!(source.response, original.response);
+            assert_eq!(service.terminal_history_limit(), 7);
         });
     }
+}
+
+/// A fresh owner cannot reenter a family that was already ineligible, even
+/// when a config result is still Running after an earlier family's failure.
+#[test]
+fn runtime_config_change_owned_pass_does_not_reopen_failed_execution() {
+    with_config_step_fixture(|service, turn, root| {
+        let mut source = execution(turn, vec![config_action("later", "history.lines", "7")]);
+        source.terminal_state = AgentTurnState::Failed;
+        let original = source.clone();
+        let mut pass = RuntimeSessionService::begin_config_effect_execution(turn.clone(), source);
+        assert_eq!(service.execute_next_config_effect(&mut pass).unwrap(), 0);
+        assert_eq!(pass.into_execution(), original);
+        assert!(!root.join("config.toml").exists());
+    });
+}
+
+/// Selecting a scalar at entry must keep later themes scalar as well. Conversely
+/// an initially all-theme pass retains its one persisted group/reload.
+#[test]
+fn runtime_config_change_owned_pass_preserves_original_grouping() {
+    for scalar_prefix in [false, true] {
+        with_config_step_fixture(|service, turn, _| {
+            let mut actions = vec![];
+            if scalar_prefix {
+                actions.push(config_action("scalar", "history.lines", "7"));
+            }
+            actions.extend([
+                config_action("primary", "theme.aliases.primary", "#112233"),
+                config_action("secondary", "theme.aliases.secondary", "#445566"),
+            ]);
+            let mut pass = RuntimeSessionService::begin_config_effect_execution(
+                turn.clone(),
+                execution(turn, actions),
+            );
+            if scalar_prefix {
+                assert_eq!(service.execute_next_config_effect(&mut pass).unwrap(), 1);
+                assert_eq!(service.execute_next_config_effect(&mut pass).unwrap(), 1);
+                assert_eq!(
+                    pass.execution().action_results[2].status,
+                    ActionStatus::Running
+                );
+                assert_eq!(service.execute_next_config_effect(&mut pass).unwrap(), 1);
+            } else {
+                assert_eq!(service.execute_next_config_effect(&mut pass).unwrap(), 2);
+            }
+            assert_eq!(service.execute_next_config_effect(&mut pass).unwrap(), 0);
+            assert!(
+                pass.execution()
+                    .action_results
+                    .iter()
+                    .all(|r| r.status == ActionStatus::Succeeded)
+            );
+        });
+    }
+}
+
+/// A returned executor error is not a retryable action failure. Keep the exact
+/// source, close the original pass, and never infer permission for its suffix.
+#[test]
+fn runtime_config_change_owned_pass_closes_after_executor_error() {
+    with_config_step_fixture(|service, turn, root| {
+        let mut source = execution(turn, vec![config_action("later", "history.lines", "7")]);
+        source
+            .response
+            .action_batch
+            .as_mut()
+            .unwrap()
+            .actions
+            .clear();
+        let original = source.clone();
+        let mut pass = RuntimeSessionService::begin_config_effect_execution(turn.clone(), source);
+        assert!(service.execute_next_config_effect(&mut pass).is_err());
+        assert_eq!(pass.execution(), &original);
+        assert_eq!(service.execute_next_config_effect(&mut pass).unwrap(), 0);
+        assert_eq!(pass.into_execution(), original);
+        assert!(!root.join("config.toml").exists());
+    });
 }
