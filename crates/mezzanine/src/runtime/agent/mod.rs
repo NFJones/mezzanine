@@ -4796,6 +4796,12 @@ impl RuntimeSessionService {
     /// Restores active time only after independent human/budget holds permit it.
     pub(crate) fn resume_agent_turn_deadline(&mut self, turn_id: &str, now_ms: u64) -> Result<()> {
         if self.agent_turn_is_human_paused(turn_id)
+            || self.budget_persistence_is_numerically_held(turn_id)
+            || self
+                .agent
+                .agent_scheduler
+                .waiting_turns()
+                .any(|work| work.turn_id == turn_id)
             || self
                 .agent
                 .claimed_agent_provider_tasks

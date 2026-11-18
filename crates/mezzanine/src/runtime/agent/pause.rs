@@ -249,6 +249,7 @@ impl RuntimeSessionService {
         }
         self.agent.human_pauses.remove(&target.pane_id);
         if let Some(turn_id) = resumed_provider {
+            self.resume_agent_turn_deadline(&turn_id, super::current_unix_millis())?;
             self.admit_completion_provider_continuation(&turn_id)?;
         }
         self.start_ready_agent_turns()?;

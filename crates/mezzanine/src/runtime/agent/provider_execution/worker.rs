@@ -251,7 +251,7 @@ impl RuntimeSessionService {
     /// Applies worker-settled provider persistence through actor-owned state.
     pub(crate) async fn apply_agent_provider_persistence_settled_transition(
         &mut self,
-        outcome: crate::runtime::RuntimeAgentProviderPersistenceOutcome,
+        mut outcome: crate::runtime::RuntimeAgentProviderPersistenceOutcome,
     ) -> Result<crate::runtime::RuntimeTransition> {
         // Even a directly submitted duplicate must not clear the genuine
         // generation, cancel its deadline, or adopt an empty substitute result.
@@ -290,6 +290,10 @@ impl RuntimeSessionService {
             || !outcome.issue_results.is_empty())
         .then(|| self.capture_provider_persistence_failure_source(&turn, &outcome));
         // Keep the phase continuation off the enclosing actor future's stack.
+        // Immutable owner identity was accepted above. Dispatch deadlines are
+        // mutable actor state: a captured pre-hold deadline must not shorten
+        // the next original phase or its provider/shell continuation.
+        outcome.turn = turn.clone();
         let applied = match Box::pin(self.apply_agent_provider_persistence_outcome(outcome)).await {
             Ok(_) => true,
             Err(error) => {

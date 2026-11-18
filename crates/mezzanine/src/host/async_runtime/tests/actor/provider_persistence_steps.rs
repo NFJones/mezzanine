@@ -88,9 +88,12 @@ async fn qualify(stop_after_memory: bool, failed_issue: bool) {
         .map(|action| mez_agent::ActionResult::running(&turn, action, Vec::new(), None))
         .collect();
     execution.response.action_batch.as_mut().unwrap().actions = actions;
-    let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
+    let (handle, mut actor) = AsyncRuntimeActorFixture::from_service(service)
         .build()
         .unwrap();
+    // Actor shutdown is not physical history-task retirement. Keep the actual
+    // handles while they may still append receipts beneath this fixture root.
+    let history_workers = actor.retain_history_workers_for_tests();
     let shutdown = handle.clone();
     let client_root = root.clone();
     let client = tokio::spawn(async move {
@@ -279,8 +282,13 @@ async fn qualify(stop_after_memory: bool, failed_issue: bool) {
         },
         actor.run()
     );
+    let history_result =
+        tokio::time::timeout(Duration::from_secs(10), history_workers.join()).await;
     exit.service.terminate_all_pane_processes().unwrap();
     drop(exit);
+    history_result
+        .expect("original history tasks must retire before cleanup")
+        .unwrap();
     std::fs::remove_dir_all(&root).unwrap();
     assert!(!root.exists());
     retained.0 = None;

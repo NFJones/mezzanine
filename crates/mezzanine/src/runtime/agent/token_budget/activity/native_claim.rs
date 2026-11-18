@@ -254,6 +254,12 @@ impl RuntimeSessionService {
             generation: owner.generation,
             issuance: owner.issuance.clone(),
         };
+        if self
+            .resume_agent_turn_deadline(turn, super::super::super::current_unix_millis())
+            .is_err()
+        {
+            return RuntimeBudgetNativeClaimPreparation::Refused;
+        }
         match self.prepare_budget_activity_claim(turn) {
             RuntimeBudgetActivityPreparation::Read(work) => {
                 RuntimeBudgetNativeClaimPreparation::Work(Box::new(RuntimeBudgetNativeClaimWork {
@@ -320,6 +326,19 @@ impl RuntimeSessionService {
         // dropped/failed query or a crossing AFTER claim is not such evidence.
         if numerically_denied && reservation.intent.0.load(Ordering::SeqCst) == 1 {
             owner.budget_held = true;
+            // This is the first positively nonwriting boundary. Neither a
+            // query in flight nor its uncollected result earns inactive time.
+            // Never revive a whole-turn allowance spent before the denial.
+            let now = super::super::super::current_unix_millis();
+            if self
+                .agent_turn_ledger()
+                .turn(&turn.turn_id)
+                .is_some_and(|current| {
+                    current.deadline_at_unix_millis == 0 || now < current.deadline_at_unix_millis
+                })
+            {
+                self.park_agent_turn_deadline(&turn.turn_id, now);
+            }
             return None;
         }
         let work = owner.budget_work.as_ref()?;

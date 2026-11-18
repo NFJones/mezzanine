@@ -16743,7 +16743,11 @@ wait for a policy edit. Existing idle reconciliation MAY reoffer one descriptor
 per original unissued phase with bounded backoff, without resetting its remaining
 active allowance or recapturing destinations/configuration. A positively adopted
 numeric denial for that exact unissued phase MUST exclude held time from the
-response-persistence allowance. Writer observation, uncollected results and issued
+response-persistence and whole-turn allowances. Whole-turn inactivity MUST share
+one earliest interval with overlapping human, provider-budget and peer waits;
+ending only one reason MUST NOT resume or double-credit the clock. Subsequent
+settlement MUST use the current qualified ledger deadline, not a stale captured
+pre-hold deadline. Writer observation, uncollected results and issued
 execution consume active time; operational/query failure alone MUST NOT create a
 numeric hold. Repeated offers, stale timer callbacks and successor phases MUST
 NOT renew the allowance, and an already exhausted allowance MUST NOT revive.
@@ -16754,8 +16758,8 @@ autonomous effects. Human Pause MUST distinguish positively unissued retained
 phases from live writer queries, uncollected results and transferred/issued work.
 Only the former MAY quiesce for explicit Resume; ordinary Resume MUST preserve
 settled results and supersede unissued candidates without reopening issuance.
-This staged port does not establish whole-turn budget-held active-time
-allowances, fair root-wide release, physical worker retirement or activation.
+This staged port does not establish held-time handling for other effect families,
+fair root-wide release, physical worker retirement or activation.
 
 Telemetry schema16 adds a config-derived budget projection and exact publication
 receipts without replacing lifetime accounts. The primary config MUST remain the

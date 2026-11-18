@@ -91,6 +91,245 @@ async fn writer(
     claim
 }
 
+/// A real writer denial must preserve whole-turn time as well as the response
+/// timer. The next query is active work; merely starting it ends exclusion.
+#[tokio::test]
+async fn budget_persistence_numeric_hold_preserves_whole_turn_deadline() {
+    qualify_whole_turn_hold(false).await;
+    qualify_whole_turn_hold(true).await;
+}
+
+async fn qualify_whole_turn_hold(human_overlap: bool) {
+    let Prepared {
+        mut service,
+        dispatch,
+        store,
+        member,
+        mut root,
+    } = prepared_case(BudgetLimits::default()).await;
+    service.set_config_root(root.0.as_ref().unwrap().clone());
+    service.use_provider_settlement_effect_adapter();
+    let result = std::panic::AssertUnwindSafe(async {
+        let response = execution(&dispatch).await;
+        service
+            .apply_agent_provider_execution_async_for_tests(
+                &dispatch.turn,
+                &dispatch.model_profile,
+                response,
+            )
+            .await
+            .unwrap();
+        let first = next(&mut service);
+        let turn = &dispatch.turn.turn_id;
+        let original = service
+            .agent_turn_ledger()
+            .turn(turn)
+            .unwrap()
+            .deadline_at_unix_millis;
+        assert_ne!(original, 0);
+        limit(
+            &store,
+            &member,
+            TokenLimit::Limited(0),
+            TokenLimit::Unlimited,
+        )
+        .await;
+        let claim = writer(&mut service, &first).await;
+        let denied = tokio::task::spawn_blocking(move || claim.execute())
+            .await
+            .unwrap();
+        assert!(service.finish_budget_persistence_claim(*denied).is_none());
+        assert!(service.budget_persistence_is_numerically_held(turn));
+        let started = crate::runtime::current_unix_millis();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        if human_overlap {
+            service.remove_claimed_agent_provider_task(turn);
+            let primary = service
+                .session()
+                .clients()
+                .iter()
+                .find(|client| service.session().is_attached_primary(&client.id))
+                .unwrap()
+                .id
+                .clone();
+            let target = service
+                .capture_agent_lifecycle_target(&primary, "%1")
+                .unwrap();
+            let generation = service
+                .pause_agent_lifecycle_target(&primary, &target)
+                .unwrap();
+            assert_eq!(service.agent_human_pause_status("%1"), Some("paused"));
+            service
+                .resume_agent_turn_deadline(turn, crate::runtime::current_unix_millis())
+                .unwrap();
+            assert_eq!(
+                service
+                    .agent_turn_ledger()
+                    .turn(turn)
+                    .unwrap()
+                    .deadline_at_unix_millis,
+                original
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let target = service
+                .capture_agent_lifecycle_target(&primary, "%1")
+                .unwrap();
+            let earliest_resume = crate::runtime::current_unix_millis();
+            assert!(
+                service
+                    .resume_agent_lifecycle_target(&primary, &target, generation)
+                    .unwrap()
+            );
+            // Human Resume does not lift numeric policy. Fair admission still
+            // owns the inactive interval until a real latest-policy read.
+            assert_eq!(
+                service
+                    .agent_turn_ledger()
+                    .turn(turn)
+                    .unwrap()
+                    .deadline_at_unix_millis,
+                original
+            );
+            limit(
+                &store,
+                &member,
+                TokenLimit::Unlimited,
+                TokenLimit::Unlimited,
+            )
+            .await;
+            let read = service.prepare_budget_activity_read(turn).unwrap().unwrap();
+            let read = tokio::task::spawn_blocking(move || read.execute())
+                .await
+                .unwrap();
+            assert!(service.apply_budget_activity_read(*read));
+            service.start_ready_agent_turns().unwrap();
+            let resumed = service
+                .agent_turn_ledger()
+                .turn(turn)
+                .unwrap()
+                .deadline_at_unix_millis;
+            assert!(resumed >= original + earliest_resume.saturating_sub(started));
+            service
+                .resume_agent_turn_deadline(turn, crate::runtime::current_unix_millis() + 1000)
+                .unwrap();
+            assert_eq!(
+                service
+                    .agent_turn_ledger()
+                    .turn(turn)
+                    .unwrap()
+                    .deadline_at_unix_millis,
+                resumed,
+                "overlapping holds must credit their shared interval only once"
+            );
+            assert!(first.issuance.withdrawn());
+            assert!(!root.0.as_ref().unwrap().join("memory.sqlite").exists());
+            return;
+        }
+        // This ordinary competing wake must not end the numeric hold.
+        service
+            .resume_agent_turn_deadline(turn, crate::runtime::current_unix_millis())
+            .unwrap();
+        assert_eq!(
+            service
+                .agent_turn_ledger()
+                .turn(turn)
+                .unwrap()
+                .deadline_at_unix_millis,
+            original
+        );
+        let earliest_query = crate::runtime::current_unix_millis();
+        let query = writer(&mut service, &first).await;
+        let extended = service
+            .agent_turn_ledger()
+            .turn(turn)
+            .unwrap()
+            .deadline_at_unix_millis;
+        assert!(
+            extended >= original + earliest_query.saturating_sub(started),
+            "numeric hold consumed whole-turn time: original={original}, extended={extended}"
+        );
+        assert!(!service.budget_persistence_is_numerically_held(turn));
+        drop(query);
+        // Query cancellation cannot create another inactive interval or grant.
+        service
+            .resume_agent_turn_deadline(turn, crate::runtime::current_unix_millis() + 1000)
+            .unwrap();
+        assert_eq!(
+            service
+                .agent_turn_ledger()
+                .turn(turn)
+                .unwrap()
+                .deadline_at_unix_millis,
+            extended
+        );
+        assert!(first.issuance.unclaimed());
+        assert!(!root.0.as_ref().unwrap().join("memory.sqlite").exists());
+        limit(
+            &store,
+            &member,
+            TokenLimit::Unlimited,
+            TokenLimit::Unlimited,
+        )
+        .await;
+        let claim = writer(&mut service, &first).await;
+        let claim = tokio::task::spawn_blocking(move || claim.execute())
+            .await
+            .unwrap();
+        let granted = service.finish_budget_persistence_claim(*claim).unwrap();
+        let outcome = tokio::task::spawn_blocking(move || {
+            crate::runtime::execute_agent_provider_persistence_work(*granted)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        service
+            .apply_agent_provider_persistence_settled_transition(outcome)
+            .await
+            .unwrap();
+        let successor = next(&mut service);
+        assert_eq!(
+            successor.turn.deadline_at_unix_millis, extended,
+            "settlement reused the captured pre-hold deadline"
+        );
+        // A later denial cannot revive an allowance that was already spent.
+        let expired = crate::runtime::current_unix_millis() - 1;
+        service
+            .agent_turn_ledger_mut()
+            .set_turn_deadline(turn, expired)
+            .unwrap();
+        limit(
+            &store,
+            &member,
+            TokenLimit::Limited(0),
+            TokenLimit::Unlimited,
+        )
+        .await;
+        let claim = writer(&mut service, &successor).await;
+        let claim = tokio::task::spawn_blocking(move || claim.execute())
+            .await
+            .unwrap();
+        assert!(service.finish_budget_persistence_claim(*claim).is_none());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        drop(writer(&mut service, &successor).await);
+        assert_eq!(
+            service
+                .agent_turn_ledger()
+                .turn(turn)
+                .unwrap()
+                .deadline_at_unix_millis,
+            expired
+        );
+    })
+    .catch_unwind()
+    .await;
+    service.terminate_all_pane_processes().unwrap();
+    drop((service, dispatch, store));
+    root.cleanup();
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
 /// Without the worker grant guard, the first direct cloned delivery writes
 /// memory and consumes issuance before any native writer claim (RED oracle).
 #[tokio::test]
@@ -1016,6 +1255,22 @@ async fn qualify_actor_claim(expire: bool, replace: bool) {
                 assert!(original_root.join("memory.sqlite").exists());
                 assert!(!original_root.join("issues.sqlite").exists());
                 tokio::time::resume();
+            } else {
+                let successor = handle
+                    .drain_persistence_side_effects(128)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .find_map(|effect| match effect {
+                        RuntimeSideEffect::SettleAgentProviderPersistence { work } => Some(work),
+                        _ => None,
+                    })
+                    .expect("next original issue phase");
+                assert!(
+                    successor.turn.deadline_at_unix_millis
+                        >= dispatch.turn.deadline_at_unix_millis + 1000,
+                    "running actor lost numeric-held whole-turn time"
+                );
             }
         })
         .catch_unwind()
