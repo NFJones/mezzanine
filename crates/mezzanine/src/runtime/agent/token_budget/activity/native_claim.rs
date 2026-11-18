@@ -11,7 +11,10 @@ use std::sync::atomic::{AtomicU8, Ordering};
 /// preparing (1), natively claimed (2), and transferred to the actor (3).
 /// A snapshot/clone cannot perform or recreate the sealed claim transition.
 #[derive(Debug, Clone)]
-pub(crate) struct RuntimeBudgetEffectClaim(Arc<AtomicU8>);
+pub(crate) struct RuntimeBudgetEffectClaim(
+    Arc<AtomicU8>,
+    #[cfg(test)] Arc<std::sync::atomic::AtomicBool>,
+);
 
 impl PartialEq for RuntimeBudgetEffectClaim {
     fn eq(&self, other: &Self) -> bool {
@@ -22,7 +25,11 @@ impl Eq for RuntimeBudgetEffectClaim {}
 
 impl RuntimeBudgetEffectClaim {
     pub(in crate::runtime::agent) fn new() -> Self {
-        Self(Arc::new(AtomicU8::new(0)))
+        Self(
+            Arc::new(AtomicU8::new(0)),
+            #[cfg(test)]
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
     }
 
     fn reserve(&self) -> Option<ClaimReservation> {
@@ -55,6 +62,12 @@ impl RuntimeBudgetEffectClaim {
     #[cfg(test)]
     pub(crate) fn preparing_for_tests(&self) -> bool {
         self.0.load(Ordering::SeqCst) == 1
+    }
+
+    /// Actual original blocking reader entry, not SQLite entry or a grant.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn reader_entered_for_tests(&self) -> bool {
+        self.1.load(Ordering::SeqCst)
     }
 }
 
@@ -186,6 +199,8 @@ impl RuntimeBudgetNativeClaimWork {
             #[cfg(test)]
             writer_gate,
         } = self;
+        #[cfg(test)]
+        reservation.intent.1.store(true, Ordering::SeqCst);
         #[cfg(test)]
         if let Some((entered, receiver)) = writer_gate {
             entered.notify_one();

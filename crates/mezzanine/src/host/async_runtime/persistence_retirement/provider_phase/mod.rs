@@ -9,6 +9,8 @@ use crate::runtime::{RuntimeAgentProviderPersistenceWork, RuntimeEvent, RuntimeE
 
 mod executor;
 use executor::ExecutorCustody;
+mod reader;
+use reader::ReaderCustody;
 
 #[derive(Clone, Debug, Default)]
 pub(in crate::host::async_runtime) struct PhaseReport {
@@ -28,6 +30,7 @@ struct Phase {
     _source: Box<RuntimeAgentProviderPersistenceWork>,
     _evidence: Arc<Mutex<Option<RuntimeEvent>>>,
     executor: Arc<ExecutorCustody>,
+    reader: Arc<ReaderCustody>,
     #[cfg(test)]
     abort: tokio::task::AbortHandle,
     state: tokio::sync::Mutex<State>,
@@ -48,6 +51,7 @@ impl Phase {
         }
         // A phase JoinError is not the blocking executor's exit. Join that
         // original owner independently, preserving the initiating phase error.
+        self.reader.retire().await;
         let executor = self.executor.retire().await;
         match &*state {
             State::Joined(result) => result.clone().and_then(|report| executor.map(|()| report)),
@@ -84,14 +88,16 @@ impl ProviderPhaseCustody {
             let handle = handle.clone();
             let executor = Arc::new(ExecutorCustody::default());
             let worker = executor.clone();
-            let task =
-                tokio::spawn(
-                    async move { execute_and_publish(handle, work, retained, worker).await },
-                );
+            let reader = Arc::new(ReaderCustody::default());
+            let observer = reader.clone();
+            let task = tokio::spawn(async move {
+                execute_and_publish(handle, work, retained, worker, observer).await
+            });
             let phase = Arc::new(Phase {
                 _source: source,
                 _evidence: evidence,
                 executor,
+                reader,
                 #[cfg(test)]
                 abort: task.abort_handle(),
                 state: tokio::sync::Mutex::new(State::Running(task)),
@@ -146,7 +152,18 @@ impl ProviderPhaseCustody {
                 .try_lock()
                 .is_ok_and(|state| matches!(*state, State::Joined(_)))
                 && phase.executor.joined_for_tests()
+                && phase.reader.joined_for_tests()
         })
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn reader_subject_for_tests(&self) -> Option<(String, String)> {
+        self.0
+            .lock()
+            .unwrap()
+            .as_ref()?
+            .reader
+            .retained_subject_for_tests()
     }
 
     /// Copies diagnostic evidence only; never supplies an execution capability.
@@ -173,11 +190,13 @@ async fn execute_and_publish(
     work: Box<RuntimeAgentProviderPersistenceWork>,
     retained: Arc<Mutex<Option<RuntimeEvent>>>,
     executor: Arc<ExecutorCustody>,
+    reader: Arc<ReaderCustody>,
 ) -> Result<PhaseReport> {
     let turn_id = work.turn.turn_id.clone();
     let generation = work.generation;
     let provider_id = work.provider_id.clone();
-    let settled = match handle.claim_budget_persistence_work(work).await {
+    let claimed = claim_budget_work(&handle, work, &reader).await;
+    let settled = match claimed {
         Ok(Some(work)) => executor.execute(work).await,
         Ok(None) => Ok(None),
         Err(error) => Err(error),
@@ -219,4 +238,29 @@ async fn execute_and_publish(
         report.applied = ingress.applied;
     }
     Ok(report)
+}
+
+/// The supervised path separates preparation, original raw-reader observation,
+/// and actor transfer. Cancellation cannot detach a reader already installed;
+/// only this running phase, not retirement, may transfer its sealed result.
+async fn claim_budget_work(
+    handle: &AsyncRuntimeSessionHandle,
+    work: Box<RuntimeAgentProviderPersistenceWork>,
+    reader: &ReaderCustody,
+) -> Result<Option<Box<RuntimeAgentProviderPersistenceWork>>> {
+    if work.budget_claim.is_none() {
+        return Ok(Some(work));
+    }
+    let preparation = handle.prepare_budget_persistence_work(work).await?;
+    let crate::runtime::RuntimeBudgetNativeClaimPreparation::Work(work) = preparation else {
+        return Ok(None);
+    };
+    let failure = work.failure_capture();
+    match reader.execute(work).await {
+        Ok(claim) => handle.finish_budget_persistence_work(claim).await,
+        Err(_) => {
+            handle.fail_budget_persistence_reader(failure).await?;
+            Ok(None)
+        }
+    }
 }

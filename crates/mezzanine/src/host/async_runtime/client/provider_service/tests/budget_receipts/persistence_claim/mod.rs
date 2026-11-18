@@ -4,6 +4,8 @@
 
 mod mixed_backoff;
 mod observers;
+#[cfg(target_os = "linux")]
+mod reader_loss;
 
 use super::*;
 use crate::host::async_runtime::AsyncRuntimeSessionActor;

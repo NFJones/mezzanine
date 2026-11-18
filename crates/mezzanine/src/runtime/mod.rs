@@ -228,11 +228,11 @@ mod agent;
 pub(crate) use agent::token_budget::activity::{
     RuntimeBudgetActivityFailure, RuntimeBudgetEffectClaim,
     RuntimeBudgetFilesystemClaimPreparation, RuntimeBudgetNativeClaim,
-    RuntimeBudgetNativeClaimPreparation,
+    RuntimeBudgetNativeClaimPreparation, RuntimeBudgetNativeClaimWork,
 };
 #[cfg(test)]
 pub(crate) use agent::token_budget::activity::{
-    RuntimeBudgetActivityPreparation, RuntimeBudgetActivityRead, RuntimeBudgetNativeClaimWork,
+    RuntimeBudgetActivityPreparation, RuntimeBudgetActivityRead,
 };
 pub(crate) use agent::token_budget::admission_work::{
     RuntimeBudgetAdmissionWork, RuntimeBudgetHeldAttempt,

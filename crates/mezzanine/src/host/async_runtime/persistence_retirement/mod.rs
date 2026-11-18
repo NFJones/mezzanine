@@ -345,6 +345,11 @@ impl PersistenceServiceRetirement {
         self.0.work.provider_phase.abort_for_tests();
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn provider_reader_subject_for_tests(&self) -> Option<(String, String)> {
+        self.0.work.provider_phase.reader_subject_for_tests()
+    }
+
     /// Copies retained outcome evidence after publication failure, without replay.
     #[cfg(test)]
     pub(super) fn provider_phase_outcome_for_tests(

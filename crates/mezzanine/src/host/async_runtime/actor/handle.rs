@@ -1323,21 +1323,13 @@ impl AsyncRuntimeSessionHandle {
         if work.budget_claim.is_none() {
             return Ok(Some(work));
         }
-        let preparation = self
-            .request(|reply| AsyncRuntimeRequest::PrepareBudgetPersistenceClaim { work, reply })
-            .await?;
+        let preparation = self.prepare_budget_persistence_work(work).await?;
         let crate::runtime::RuntimeBudgetNativeClaimPreparation::Work(work) = preparation else {
             return Ok(None);
         };
         let failure = work.failure_capture();
         match tokio::task::spawn_blocking(move || work.execute()).await {
-            Ok(claim) => {
-                self.request(|reply| AsyncRuntimeRequest::FinishBudgetPersistenceClaim {
-                    claim,
-                    reply,
-                })
-                .await
-            }
+            Ok(claim) => self.finish_budget_persistence_work(claim).await,
             Err(_) => {
                 self.request(|reply| AsyncRuntimeRequest::FailBudgetActivityRead {
                     failure,
@@ -1347,6 +1339,34 @@ impl AsyncRuntimeSessionHandle {
                 Ok(None)
             }
         }
+    }
+
+    /// Prepares only; the supervised phase retains the returned reader's raw
+    /// handle independently before observing it. No grant is transferred here.
+    pub(in crate::host::async_runtime) async fn prepare_budget_persistence_work(
+        &self,
+        work: Box<crate::runtime::RuntimeAgentProviderPersistenceWork>,
+    ) -> Result<crate::runtime::RuntimeBudgetNativeClaimPreparation> {
+        self.request(|reply| AsyncRuntimeRequest::PrepareBudgetPersistenceClaim { work, reply })
+            .await
+    }
+
+    /// Ordinary exact actor transfer, never called by reader retirement.
+    pub(in crate::host::async_runtime) async fn finish_budget_persistence_work(
+        &self,
+        claim: Box<crate::runtime::RuntimeBudgetNativeClaim>,
+    ) -> Result<Option<Box<crate::runtime::RuntimeAgentProviderPersistenceWork>>> {
+        self.request(|reply| AsyncRuntimeRequest::FinishBudgetPersistenceClaim { claim, reply })
+            .await
+    }
+
+    /// Retires original read bookkeeping after an observed reader JoinError.
+    pub(in crate::host::async_runtime) async fn fail_budget_persistence_reader(
+        &self,
+        failure: crate::runtime::RuntimeBudgetActivityFailure,
+    ) -> Result<bool> {
+        self.request(|reply| AsyncRuntimeRequest::FailBudgetActivityRead { failure, reply })
+            .await
     }
 
     /// Claims one approved network or MCP action for worker execution.

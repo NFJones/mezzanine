@@ -16690,8 +16690,15 @@ exit or cancellation MUST NOT count as executor retirement. Retirement MUST
 observe the executor's actual join and retain its original result even when
 returning the initiating phase/driver error. That late result is diagnostic
 custody only: retirement MUST NOT publish it, recreate work, or issue a successor.
-This guarantee starts at executor installation; it does not qualify phase loss
-during native budget observation or reconstruct a result after process abort.
+The same supervised phase slot MUST independently retain the original blocking
+native budget-reader handle from installation through its actual join. Phase
+loss during that observation MUST NOT release retirement early. Its noncloneable
+late result remains sealed in diagnostic custody; retirement MUST NOT transfer
+its grant to the actor, issue persistence, requery, or start a successor. Only
+the still-running original phase may consume that result once for normal actor
+qualification. These guarantees start at raw-worker installation; they do not
+reconstruct a result after process abort or prove settlement of an in-flight
+actor preparation/transfer request.
 This does not establish cancellation safety for raw standalone helpers, process
 abort recovery, stale-outcome acceptance or retirement of other effect families.
 
