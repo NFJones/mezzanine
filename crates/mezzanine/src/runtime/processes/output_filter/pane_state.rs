@@ -1224,6 +1224,7 @@ impl RuntimeSessionService {
         self.external_agent_cleanup_needed()
             || self.completion_publication_retry_needed()
             || self.budget_persistence_recovery_needed()
+            || self.retained_config_continuation_recovery_needed()
             || self.missing_pane_agent_turn_cleanup_needed()
             || self.runtime_agent_surface_startup_timer_needed()
             || self.hidden_shell_render_retention_timer_needed()

@@ -528,6 +528,7 @@ impl RuntimeSessionService {
                     // Publication-only retries remain independent of this
                     // settlement/failure reacquisition gate.
                     && !self.agent.pending_agent_provider_persistence.contains(turn_id)
+                    && !self.agent.retained_config_continuations.contains_key(turn_id)
                     && self.completion_group_publication_ready(turn_id)
                     && self
                         .agent_turn_ledger()

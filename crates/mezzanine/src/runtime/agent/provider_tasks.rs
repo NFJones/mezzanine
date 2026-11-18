@@ -859,6 +859,7 @@ impl RuntimeSessionService {
     /// that custody or replace the original execution with a failure report.
     pub(super) fn provider_offer_has_completion_progress_owner(&self, turn_id: &str) -> bool {
         self.native_filesystem_turn_has_owner(turn_id)
+            || self.retained_config_continuation_owns_turn(turn_id)
             || self.completion_publication_retry_needed_for_turn(turn_id)
             || self
                 .agent

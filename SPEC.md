@@ -16653,6 +16653,23 @@ MUST discard that response's timer metadata. This timer contract does not prove
 physical worker retirement, preserve undisclosed partial results, or authorize
 effect replay or budget-driven continuation.
 
+An accepted response with an unissued `config_change` while no layout-owning
+primary is attached MUST retain its original config/persistence/shell suffix.
+Later families MUST NOT overtake that config action. Reattachment MUST resume
+only that suffix through authoritative async reconciliation, preserving original
+request/response identity, prior action counts and terminal observation order;
+accounting, ingestion and earlier families MUST NOT replay. Synchronous attach
+MUST NOT execute a cloned cache in place of that owner. Stop retires the unissued
+suffix; human Pause inhibits it and explicit Resume publishes its settled prefix
+before superseding unissued candidates. Lost conversation binding or divergent
+canonical evidence MUST NOT dispatch into the replacement. This local retention
+does not grant budget permission, renew a deadline, establish fair budget release
+or reconstruct suspended work after restart.
+Persistence created by that resumption MUST acquire its exact-generation timer
+before Work leaves the actor. A preceding phase's remaining allowance MUST survive
+the detached gap; expiry or timer-capacity refusal MUST retire only the unissued
+original phase rather than dispatch without a lease or renew its allowance.
+
 After accepting a memory/issue persistence outcome, the actor MUST retain the
 exact issued outcome and pre-adoption source across fallible audit, presentation
 and continuation. Adoption refusal MUST preserve those results and the causal

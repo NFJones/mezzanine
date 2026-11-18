@@ -1196,6 +1196,15 @@ impl RuntimeSessionService {
             .cloned()
             .collect::<Vec<_>>();
         for turn in turns {
+            // An async response suffix owns its exact observations and later
+            // families. Synchronous reattachment must not dispatch a cache clone.
+            if self
+                .agent
+                .retained_config_continuations
+                .contains_key(&turn.turn_id)
+            {
+                continue;
+            }
             let Some(mut execution) = self.agent_turn_executions().get(&turn.turn_id).cloned()
             else {
                 continue;

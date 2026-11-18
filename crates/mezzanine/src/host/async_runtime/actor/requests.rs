@@ -851,7 +851,9 @@ impl AsyncRuntimeSessionActor {
                             reason: "routed control connection ended".to_string(),
                         },
                     ));
-                    let result = self.apply_runtime_event_batch(batch).await.map(|_| ());
+                    let result = Box::pin(self.apply_runtime_event_batch(batch))
+                        .await
+                        .map(|_| ());
                     self.notify_event_delivery();
                     result.and(route_result)
                 } else {
@@ -4145,7 +4147,7 @@ impl AsyncRuntimeSessionActor {
             AsyncRuntimeRequest::SubmitRuntimeEvents { batch, reply } => {
                 let previous_lifecycle_state = self.service.lifecycle_state();
                 let previous_id = self.side_effect_routes.next_transcript_claim_id();
-                let result = self.apply_runtime_event_batch(batch).await;
+                let result = Box::pin(self.apply_runtime_event_batch(batch)).await;
                 let should_notify = result.as_ref().is_ok_and(|report| report.applied > 0);
                 if should_notify {
                     // An applied event can queue a deferred dispatch - a settled

@@ -546,6 +546,8 @@ pub(crate) struct RuntimeAgentComponent {
     /// This controller-owned ledger spans provider continuations within one
     /// logical turn and is cleared with the rest of turn action bookkeeping.
     agent_turn_config_change_successes: BTreeMap<String, BTreeMap<String, ActionResult>>,
+    /// Original unissued config-family suffix, at most one per active turn.
+    retained_config_continuations: BTreeMap<String, provider_execution::ConfigContinuation>,
     /// Pre-shell hooks already completed for an action.
     agent_pre_shell_hook_completions: BTreeSet<RuntimeAgentPreShellHookCompletion>,
     /// Effective provider model profile retained for each active turn.
@@ -608,6 +610,9 @@ pub(crate) struct RuntimeAgentComponent {
     /// One immutable refusal per affected admitted turn. Originals remain
     /// diagnostic custody only; these values cannot authorize replay or ACKs.
     provider_failure_refusals: BTreeMap<String, provider_failure::ProviderFailureRefusal>,
+    /// One-shot failure at retained-owner cleanup, with no dispatch authority.
+    #[cfg(test)]
+    retained_config_cleanup_failure_for_tests: Option<String>,
     /// Pre-reserved original phase evidence, independent of live pane bindings.
     persistence_custody: persistence_custody::PersistenceCustody,
     /// Exact issued requests retained independently of active content claims.

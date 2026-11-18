@@ -222,9 +222,19 @@ impl AsyncRuntimeSessionActor {
                 runtime_event_requires_registry_persistence(&event);
             let event_requires_global_reconciliation =
                 runtime_event_requires_global_reconciliation(&event);
+            let resumed = if matches!(&event, RuntimeEvent::Timer(timer)
+                if timer.key.kind == RuntimeTimerKind::IdleCleanup
+                    && self.timers.idle_cleanup.as_ref() == Some(&timer.key))
+            {
+                Box::pin(self.resume_actor_config_continuations()).await?
+            } else {
+                RuntimeTransition::default()
+            };
             // Event families retain independently owned settlement state. Keep
             // their combined future off the event-batch caller's bounded stack.
-            let application = Box::pin(self.apply_runtime_event(event)).await?;
+            let mut application = Box::pin(self.apply_runtime_event(event)).await?;
+            application.applied |= resumed.applied;
+            application.side_effects.extend(resumed.side_effects);
             if application.applied {
                 registry_persistence_required =
                     registry_persistence_required || event_requires_registry_persistence;
@@ -251,12 +261,15 @@ impl AsyncRuntimeSessionActor {
                 .runtime_event_reconciliation_passes
                 .saturating_add(1);
             self.service.maybe_bootstrap_ready_panes()?;
+            let resumed = Box::pin(self.resume_actor_config_continuations()).await?;
+            batch_side_effects.extend(resumed.side_effects);
             let actor_progress_turn_ids = self.actor_owned_agent_progress_turn_ids();
             let reconciled = self
                 .service
                 .reconcile_agent_runtime_progress_paths_with_actor_progress(
                     &actor_progress_turn_ids,
-                )?;
+                )?
+                .saturating_add(usize::from(resumed.applied));
             if reconciled > 0 {
                 batch_side_effects
                     .extend(self.render_side_effects(RenderInvalidationReason::FullRedraw));
@@ -999,6 +1012,19 @@ impl AsyncRuntimeSessionActor {
                     return Ok(RuntimeTransition::default());
                 }
                 let clock = &self.timers.provider_persistence[&timer.key.owner_id];
+                if self
+                    .service
+                    .agent_provider_persistence_generation(&timer.key.owner_id)
+                    .is_none()
+                    && self
+                        .service
+                        .retained_config_continuation_owns_turn(&timer.key.owner_id)
+                {
+                    // The fork phase ended at a detached config boundary. Its
+                    // finite deadline remains evidence for the next phase, not
+                    // a live worker token to rearm or a renewable allowance.
+                    return Ok(RuntimeTransition::default());
+                }
                 if !clock.expired(tokio::time::Instant::now()) {
                     // The old callback can already be queued at a hold/resume
                     // boundary. Re-arm this same owner, never a fresh lease.
@@ -1193,6 +1219,7 @@ impl AsyncRuntimeSessionActor {
                 .service
                 .agent_provider_persistence_generation(turn_id)
                 .is_none()
+                && !self.service.retained_config_continuation_owns_turn(turn_id)
             {
                 self.timers.provider_persistence.remove(turn_id);
             }
@@ -2342,7 +2369,61 @@ impl AsyncRuntimeSessionActor {
         }
     }
 
-    /// Admits the original response deadline for the current phase before dispatch.
+    /// Resume only original suffixes, then enroll their exact persistence
+    /// generations before any deferred Work can leave the serialized actor.
+    /// Existing fork-phase clocks survive the config gap; failure uses the
+    /// ordinary queued-work retirement path rather than dispatch without a lease.
+    pub(super) async fn resume_actor_config_continuations(&mut self) -> Result<RuntimeTransition> {
+        let ids = self
+            .service
+            .retained_config_continuation_turn_ids()
+            .cloned()
+            .collect::<Vec<_>>();
+        // Resumption is not transactional: a later owner's cleanup may fail
+        // after an earlier suffix has already queued Work. Even on that error,
+        // disposition every snapshotted generation before returning to ingress.
+        let resumed = Box::pin(self.service.resume_retained_config_continuations()).await;
+        let mut transition = RuntimeTransition {
+            applied: resumed.as_ref().is_ok_and(|count| *count > 0),
+            side_effects: Vec::new(),
+        };
+        let mut admission_error = None;
+        for id in ids {
+            // Admission withdraws queued Work before its fallible failure
+            // settlement. One such error must not skip later owners' leases.
+            if let Err(error) = self.admit_provider_settlement_deadline(&id, &mut transition) {
+                admission_error.get_or_insert(error);
+            }
+        }
+        // Finished/Stopped retained owners no longer require their suspended
+        // response clocks. Do not leave an old same-generation callback live.
+        let stale = self
+            .timers
+            .provider_persistence
+            .iter()
+            .filter(|(id, _)| {
+                self.service
+                    .agent_provider_persistence_generation(id)
+                    .is_none()
+                    && !self.service.retained_config_continuation_owns_turn(id)
+            })
+            .map(|(id, clock)| (id.clone(), clock.key.clone()))
+            .collect::<Vec<_>>();
+        for (id, key) in stale {
+            self.timers.provider_persistence.remove(&id);
+            transition
+                .side_effects
+                .push(RuntimeSideEffect::CancelTimer { key });
+        }
+        // Preserve the initiating resume error rather than replacing it with
+        // later retirement diagnostics. Neither error permits effect replay.
+        resumed?;
+        if let Some(error) = admission_error {
+            return Err(error);
+        }
+        Ok(transition)
+    }
+
     /// A new generation or delayed timer-worker offer cannot renew this allowance.
     /// Failed admission retires only that undispatched generation, including
     /// a second memory/issue phase created after a fork-history continuation.

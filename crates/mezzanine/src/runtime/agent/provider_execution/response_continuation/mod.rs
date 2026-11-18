@@ -3,7 +3,8 @@
 //! Accounting, response chronology and ID scoping precede this boundary. Moving
 //! a continuation must never call that ingestion prefix again. These values are
 //! not Clone, a budget grant, a second execution queue or restart/replay state.
-//! Suspension and writer-ordered inline-effect admission remain separate work.
+//! Config suspension retains one original suffix per turn while detached;
+//! writer-ordered inline-effect admission remains separate work.
 
 use super::super::outcome::RuntimeTerminalActionObservations;
 use super::super::{AgentTurnExecution, AgentTurnRecord, ModelProfile};
@@ -12,7 +13,8 @@ use crate::error::Result;
 /// Original post-ingestion source and actor observation order, before local
 /// action families. Captured settings and identity travel with the execution;
 /// they must not be reconstructed from a newer turn or pane execution cache.
-pub(super) struct ResponseContinuation {
+#[derive(Debug)]
+pub(in crate::runtime::agent) struct ResponseContinuation {
     pub(super) turn: AgentTurnRecord,
     pub(super) model_profile: ModelProfile,
     pub(super) provider_id: String,
@@ -31,4 +33,12 @@ pub(super) struct SpawnContinuation {
         crate::runtime::control::RuntimeSubagentForkReadWork,
         Result<crate::runtime::control::RuntimeSubagentForkSnapshot>,
     )>,
+}
+
+/// Exact remaining families after spawn/close. A detached primary may suspend
+/// this source before config, but cannot let persistence or shell overtake it.
+#[derive(Debug)]
+pub(in crate::runtime::agent) struct ConfigContinuation {
+    pub(in crate::runtime::agent) response: ResponseContinuation,
+    pub(in crate::runtime::agent) actions_before_config: usize,
 }

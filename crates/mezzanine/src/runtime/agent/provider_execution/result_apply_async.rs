@@ -9,7 +9,7 @@ use super::super::{
     runtime_agent_turn_state_from_action_results, runtime_agent_turn_state_name,
     runtime_execution_ready_for_provider_continuation,
 };
-use super::response_continuation::{ResponseContinuation, SpawnContinuation};
+use super::response_continuation::{ConfigContinuation, ResponseContinuation, SpawnContinuation};
 use crate::runtime::{RuntimeAgentProviderPersistenceOutcome, RuntimeAgentProviderPersistenceWork};
 
 /// Actor completion policy, separate from provider response and execution identity.
@@ -162,14 +162,16 @@ impl RuntimeSessionService {
         self.record_agent_copy_output(turn, &execution);
         let mut terminal_observations = RuntimeTerminalActionObservations::default();
         terminal_observations.observe(&execution);
-        self.apply_accounted_response_continuation(ResponseContinuation {
-            turn: turn.clone(),
-            model_profile: model_profile.clone(),
-            provider_id: provider_id.to_owned(),
-            execution,
-            observations: terminal_observations,
-            defer_external_actions,
-        })
+        Box::pin(
+            self.apply_accounted_response_continuation(ResponseContinuation {
+                turn: turn.clone(),
+                model_profile: model_profile.clone(),
+                provider_id: provider_id.to_owned(),
+                execution,
+                observations: terminal_observations,
+                defer_external_actions,
+            }),
+        )
         .await
     }
 
@@ -273,18 +275,20 @@ impl RuntimeSessionService {
             )?;
             return Ok(execution);
         }
-        self.resume_agent_provider_execution_at_spawn(SpawnContinuation {
-            response: ResponseContinuation {
-                turn: retained_turn,
-                model_profile: retained_profile,
-                provider_id: retained_provider,
-                execution,
-                observations: terminal_observations,
-                defer_external_actions,
-            },
-            actions_before_spawn,
-            prepared_fork: None,
-        })
+        Box::pin(
+            self.resume_agent_provider_execution_at_spawn(SpawnContinuation {
+                response: ResponseContinuation {
+                    turn: retained_turn,
+                    model_profile: retained_profile,
+                    provider_id: retained_provider,
+                    execution,
+                    observations: terminal_observations,
+                    defer_external_actions,
+                },
+                actions_before_spawn,
+                prepared_fork: None,
+            }),
+        )
         .await
     }
 
@@ -308,8 +312,6 @@ impl RuntimeSessionService {
             prepared_fork,
         } = continuation;
         let turn = &retained_turn;
-        let model_profile = &retained_profile;
-        let provider_id = retained_provider.as_str();
         let turn_id = turn.turn_id.as_str();
         if self.agent_turn_is_human_paused(turn_id) {
             return self.retain_human_paused_execution(
@@ -332,13 +334,262 @@ impl RuntimeSessionService {
         let close_agent_actions_executed =
             self.execute_running_close_agent_actions_for_turn(turn, &mut execution)?;
         terminal_observations.observe(&execution);
+        Box::pin(
+            self.resume_agent_provider_execution_at_config(ConfigContinuation {
+                response: ResponseContinuation {
+                    turn: retained_turn,
+                    model_profile: retained_profile,
+                    provider_id: retained_provider,
+                    execution,
+                    observations: terminal_observations,
+                    defer_external_actions,
+                },
+                actions_before_config: actions_before_spawn
+                    .saturating_add(spawn_actions_executed)
+                    .saturating_add(close_agent_actions_executed),
+            }),
+        )
+        .await
+    }
+
+    /// Reports exact retained progress, not permission to dispatch its suffix.
+    pub(crate) fn retained_config_continuation_turn_ids(&self) -> impl Iterator<Item = &String> {
+        self.agent.retained_config_continuations.keys()
+    }
+
+    pub(crate) fn retained_config_continuation_owns_turn(&self, turn_id: &str) -> bool {
+        self.agent
+            .retained_config_continuations
+            .contains_key(turn_id)
+    }
+
+    /// Detached owners need no poll until attachment; stale binding/ledger
+    /// owners still need retirement. Human Pause never supplies resume authority.
+    pub(crate) fn retained_config_continuation_recovery_needed(&self) -> bool {
+        self.agent
+            .retained_config_continuations
+            .iter()
+            .any(|(id, source)| {
+                !self.retained_config_binding_current(&source.response.turn)
+                    || (self.session.layout_owner_client_id().is_some()
+                        && !self.agent_turn_is_human_paused(id)
+                        && !self.agent_provider_failure_is_refused(id))
+            })
+    }
+
+    fn retained_config_binding_current(&self, original: &AgentTurnRecord) -> bool {
+        self.agent_turn_ledger()
+            .turn(&original.turn_id)
+            .is_some_and(|current| {
+                (current.state == AgentTurnState::Running
+                    || (current.state == AgentTurnState::Blocked
+                        && (self.agent_turn_is_human_paused(&original.turn_id)
+                            || self.agent_provider_failure_is_refused(&original.turn_id))))
+                    && current.agent_id == original.agent_id
+                    && current.pane_id == original.pane_id
+                    && current.conversation_id == original.conversation_id
+            })
+            && self
+                .agent_shell_store()
+                .get(&original.pane_id)
+                .is_some_and(|session| session.session_id == original.conversation_id)
+    }
+
+    /// Positive unissued custody for explicit human supersession. The caller
+    /// publishes the original prefix before withdrawing this owner.
+    pub(in crate::runtime::agent) fn retained_config_continuation_source(
+        &self,
+        turn_id: &str,
+    ) -> Option<(AgentTurnExecution, Vec<super::super::ActionResult>)> {
+        let source = self.agent.retained_config_continuations.get(turn_id)?;
+        Some((
+            source.response.execution.clone(),
+            source.response.observations.results().to_vec(),
+        ))
+    }
+
+    /// Injects one cleanup failure while retaining the original source.
+    #[cfg(test)]
+    pub(crate) fn fail_retained_config_cleanup_for_tests(&mut self, turn_id: &str) {
+        self.agent.retained_config_cleanup_failure_for_tests = Some(turn_id.to_owned());
+    }
+
+    /// Reattachment consumes the original suffix once through authoritative
+    /// async actor reconciliation. Cache divergence refuses dispatch; binding
+    /// loss interrupts only the original turn, never its replacement pane.
+    pub(crate) async fn resume_retained_config_continuations(&mut self) -> Result<usize> {
+        let ids = self
+            .agent
+            .retained_config_continuations
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut resumed = 0usize;
+        for id in ids {
+            let source = &self.agent.retained_config_continuations[&id];
+            let original = source.response.turn.clone();
+            if !self.retained_config_binding_current(&original) {
+                if let Some(current) = self.agent_turn_ledger().turn(&id).cloned()
+                    && matches!(
+                        current.state,
+                        AgentTurnState::Running | AgentTurnState::Blocked
+                    )
+                    && current.conversation_id == original.conversation_id
+                    && current.agent_id == original.agent_id
+                    && current.pane_id == original.pane_id
+                {
+                    #[cfg(test)]
+                    if self
+                        .agent
+                        .retained_config_cleanup_failure_for_tests
+                        .as_deref()
+                        == Some(id.as_str())
+                    {
+                        self.agent.retained_config_cleanup_failure_for_tests = None;
+                        return Err(super::super::MezError::invalid_state(
+                            "injected retained config cleanup failure",
+                        ));
+                    }
+                    let _ = self.agent.agent_scheduler.cancel(&id);
+                    self.finish_agent_turn_without_shell_session(
+                        &current,
+                        AgentTurnState::Interrupted,
+                    )?;
+                }
+                self.agent.retained_config_continuations.remove(&id);
+                resumed = resumed.saturating_add(1);
+                continue;
+            }
+            if self.session.layout_owner_client_id().is_none()
+                || self.agent_turn_is_human_paused(&id)
+                || self.agent_provider_failure_is_refused(&id)
+            {
+                continue;
+            }
+            let validation = if self.agent_turn_ledger().turn(&id).is_some_and(|current| {
+                current.deadline_at_unix_millis > 0
+                    && current_unix_millis() >= current.deadline_at_unix_millis
+            }) {
+                Err(super::super::MezError::invalid_state(
+                    "retained config suffix exceeded its original turn deadline",
+                ))
+            } else if self.agent_turn_executions().get(&id) != Some(&source.response.execution) {
+                Err(super::super::MezError::invalid_state(
+                    "retained config suffix differs from canonical execution",
+                ))
+            } else {
+                self.ensure_completion_settlement_source_current(
+                    &original,
+                    &source.response.execution,
+                )
+            };
+            if let Err(error) = validation {
+                let profile = source.response.model_profile.clone();
+                let provider = source.response.provider_id.clone();
+                self.fail_agent_turn_after_provider_completion_application_error(
+                    &original,
+                    &provider,
+                    Some(&profile),
+                    &error,
+                );
+                continue;
+            }
+            // Actor serialization makes the checked remove exclusive. The
+            // original is moved, never reconstructed from canonical projections.
+            let Some(mut source) = self.agent.retained_config_continuations.remove(&id) else {
+                continue;
+            };
+            if let Some(current) = self.agent_turn_ledger().turn(&id) {
+                source.response.turn.deadline_at_unix_millis = current.deadline_at_unix_millis;
+            }
+            let profile = source.response.model_profile.clone();
+            let provider = source.response.provider_id.clone();
+            if let Err(error) =
+                Box::pin(self.resume_agent_provider_execution_at_config(source)).await
+            {
+                self.fail_agent_turn_after_provider_completion_application_error(
+                    &original,
+                    &provider,
+                    Some(&profile),
+                    &error,
+                );
+            }
+            resumed = resumed.saturating_add(1);
+        }
+        Ok(resumed)
+    }
+
+    /// Consumes only the config/persistence/shell suffix. Detached custody is
+    /// installed before any of those effects; earlier families never reenter.
+    async fn resume_agent_provider_execution_at_config(
+        &mut self,
+        continuation: ConfigContinuation,
+    ) -> Result<AgentTurnExecution> {
+        let turn_id = &continuation.response.turn.turn_id;
+        if self.session.layout_owner_client_id().is_none()
+            && continuation.response.execution.terminal_state == AgentTurnState::Running
+            && continuation
+                .response
+                .execution
+                .action_results
+                .iter()
+                .any(|result| {
+                    result.action_type == "config_change"
+                        && result.status == super::super::ActionStatus::Running
+                })
+        {
+            if self
+                .agent
+                .retained_config_continuations
+                .contains_key(turn_id)
+            {
+                return Err(super::super::MezError::conflict(
+                    "original config suffix is already retained",
+                ));
+            }
+            let execution = continuation.response.execution.clone();
+            if let Some(expected) = self.agent_turn_executions().get(turn_id).cloned() {
+                self.adopt_completion_canonical_transition(
+                    &continuation.response.turn,
+                    &expected,
+                    &execution,
+                )?;
+            }
+            self.agent_turn_executions_mut()
+                .insert(turn_id.clone(), execution.clone());
+            self.agent
+                .retained_config_continuations
+                .insert(turn_id.clone(), continuation);
+            return Ok(execution);
+        }
+        let ConfigContinuation {
+            response:
+                ResponseContinuation {
+                    turn: retained_turn,
+                    model_profile: retained_profile,
+                    provider_id: retained_provider,
+                    mut execution,
+                    observations: mut terminal_observations,
+                    defer_external_actions,
+                },
+            actions_before_config,
+        } = continuation;
+        let turn = &retained_turn;
+        let turn_id = turn.turn_id.as_str();
+        let model_profile = &retained_profile;
+        let provider_id = retained_provider.as_str();
+        if self.agent_turn_is_human_paused(turn_id) {
+            return self.retain_human_paused_execution(
+                turn,
+                execution,
+                terminal_observations.results(),
+            );
+        }
         let config_actions_executed =
             self.execute_running_config_change_actions_for_turn(turn, &mut execution)?;
         terminal_observations.observe(&execution);
-        let actions_executed_before_persistence = actions_before_spawn
-            .saturating_add(spawn_actions_executed)
-            .saturating_add(close_agent_actions_executed)
-            .saturating_add(config_actions_executed);
+        let actions_executed_before_persistence =
+            actions_before_config.saturating_add(config_actions_executed);
         let persistence_actions_pending = execution.terminal_state == AgentTurnState::Running
             && execution.action_results.iter().any(|result| {
                 result.status == super::super::ActionStatus::Running
@@ -528,8 +779,8 @@ impl RuntimeSessionService {
                     )
                 })?
                 .map_err(super::super::MezError::invalid_state);
-            return self
-                .resume_agent_provider_execution_at_spawn(SpawnContinuation {
+            return Box::pin(
+                self.resume_agent_provider_execution_at_spawn(SpawnContinuation {
                     response: ResponseContinuation {
                         turn,
                         model_profile,
@@ -540,8 +791,9 @@ impl RuntimeSessionService {
                     },
                     actions_before_spawn: actions_executed_before_persistence,
                     prepared_fork: Some((read, snapshot)),
-                })
-                .await;
+                }),
+            )
+            .await;
         }
         let expected = execution.clone();
         let memory_actions_executed = memory_results.len();

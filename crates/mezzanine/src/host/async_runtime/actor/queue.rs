@@ -202,7 +202,12 @@ impl AsyncRuntimeSessionActor {
                 {
                     // The old generation's cancellation precedes enrollment of
                     // its successor. Preserve their shared original deadline.
-                    self.timers.provider_persistence.remove(&key.owner_id);
+                    if !self
+                        .service
+                        .retained_config_continuation_owns_turn(&key.owner_id)
+                    {
+                        self.timers.provider_persistence.remove(&key.owner_id);
+                    }
                 }
             }
             RuntimeTimerKind::PanePipeHealth => {

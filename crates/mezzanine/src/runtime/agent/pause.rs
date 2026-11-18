@@ -169,7 +169,9 @@ impl RuntimeSessionService {
             }
             // Issued effects are settled above. New user guidance supersedes
             // unissued candidates; their old approvals must not authorize new work.
-            let retained_source = self.budget_persistence_quiescent_source(turn_id);
+            let retained_source = self
+                .budget_persistence_quiescent_source(turn_id)
+                .or_else(|| self.retained_config_continuation_source(turn_id));
             if let Some((_, observations)) = &retained_source {
                 // A between-action hold may precede ordinary finalization's
                 // context publication. Preserve its real prefix first, in the
@@ -210,6 +212,7 @@ impl RuntimeSessionService {
                 if self.budget_persistence_claim_is_quiescent(turn_id) {
                     self.clear_agent_provider_persistence_pending(turn_id);
                 }
+                self.agent.retained_config_continuations.remove(turn_id);
             }
             let pending = self
                 .agent

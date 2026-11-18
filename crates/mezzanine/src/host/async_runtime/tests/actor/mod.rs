@@ -9,6 +9,7 @@ mod lifecycle;
 mod objective_mirror;
 mod panes;
 mod persistence;
+mod provider_config_continuation;
 mod provider_dispatch;
 mod provider_forks;
 mod provider_persistence_observers;

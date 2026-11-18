@@ -11,20 +11,20 @@ use crate::host::async_runtime::persistence_retirement::PersistenceServiceRetire
 #[tokio::test]
 async fn budget_persistence_observer_loss_preserves_reserved_query_and_execution() {
     for cancel in [false, true] {
-        qualify(cancel, false, false, false).await;
+        Box::pin(qualify(cancel, false, false, false)).await;
     }
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn budget_persistence_driver_loss_does_not_abandon_reserved_query() {
-    qualify(false, true, false, false).await;
+    Box::pin(qualify(false, true, false, false)).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn budget_persistence_driver_and_actor_loss_retain_issued_outcome() {
-    qualify(false, true, true, false).await;
+    Box::pin(qualify(false, true, true, false)).await;
 }
 
 /// The enclosing phase can disappear after issuance, while the original
@@ -32,8 +32,10 @@ async fn budget_persistence_driver_and_actor_loss_retain_issued_outcome() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn budget_persistence_phase_loss_must_join_original_executor() {
-    qualify(false, true, true, true).await;
-    qualify(false, false, false, true).await;
+    // Keep scenario construction out of this wrapper's poll frame: each
+    // scenario already polls the real actor and original worker owners.
+    Box::pin(qualify(false, true, true, true)).await;
+    Box::pin(qualify(false, false, false, true)).await;
 }
 
 async fn qualify(cancel: bool, abort_driver: bool, lose_actor: bool, abort_phase: bool) {
