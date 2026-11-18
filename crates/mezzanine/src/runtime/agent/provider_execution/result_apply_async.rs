@@ -240,7 +240,7 @@ impl RuntimeSessionService {
                 actions_before_spawn,
                 Some(read),
                 None,
-            );
+            )?;
             return Ok(execution);
         }
         self.resume_agent_provider_execution_at_spawn(
@@ -360,7 +360,7 @@ impl RuntimeSessionService {
                 actions_executed_before_persistence,
                 settled_action_results_before_persistence: terminal_observations.results().to_vec(),
             };
-            self.queue_provider_persistence_work(work);
+            self.queue_provider_persistence_work(work)?;
             self.append_agent_trace_turn_event(
                 &turn.pane_id,
                 turn_id,
@@ -397,7 +397,7 @@ impl RuntimeSessionService {
         actions_before_spawn: usize,
         fork_read: Option<crate::runtime::control::RuntimeSubagentForkReadWork>,
         bookkeeping_read: Option<crate::runtime::RuntimeBookkeepingTranscriptReadWork>,
-    ) {
+    ) -> Result<()> {
         let (generation, issuance) = self.mark_agent_provider_persistence_phase(&turn.turn_id);
         let work = RuntimeAgentProviderPersistenceWork {
             issuance,
@@ -423,7 +423,7 @@ impl RuntimeSessionService {
             actions_executed_before_persistence: actions_before_spawn,
             settled_action_results_before_persistence: observations.results().to_vec(),
         };
-        self.queue_provider_persistence_work(work);
+        self.queue_provider_persistence_work(work)
     }
 
     /// Applies checked fork history or settled memory/issue results at their family boundary.
@@ -432,6 +432,7 @@ impl RuntimeSessionService {
         outcome: RuntimeAgentProviderPersistenceOutcome,
     ) -> Result<AgentTurnExecution> {
         let RuntimeAgentProviderPersistenceOutcome {
+            issuance: _,
             duplicate_delivery: _,
             withdrawn_delivery: _,
             execution_failure: _,
@@ -639,7 +640,7 @@ impl RuntimeSessionService {
                     .saturating_add(memory_actions_executed),
                 settled_action_results_before_persistence: terminal_observations.results().to_vec(),
             };
-            self.queue_provider_persistence_work(work);
+            self.queue_provider_persistence_work(work)?;
             return Ok(execution);
         }
         self.finalize_agent_provider_execution_after_persistence(
@@ -733,7 +734,7 @@ impl RuntimeSessionService {
                 actions_executed,
                 None,
                 Some(read),
-            );
+            )?;
             return Ok(execution);
         }
         let persisted_transcript_entries = if needs_bookkeeping {

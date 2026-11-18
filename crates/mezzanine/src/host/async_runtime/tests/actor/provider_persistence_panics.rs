@@ -8,12 +8,21 @@ use super::super::*;
 async fn async_actor_persistence_executor_panic_retains_original_source_without_replay() {
     for issue in [false, true] {
         for after in [false, true] {
-            qualify(issue, after).await;
+            qualify(issue, after, 0).await;
         }
     }
 }
 
-async fn qualify(issue: bool, after: bool) {
+/// Real actor ingress must retain the original issued executor failure even
+/// after Stop or the exact persistence timer retired its live generation.
+#[tokio::test(flavor = "current_thread")]
+async fn async_actor_persistence_stale_outcome_survives_stop_and_timeout() {
+    for stale in [1, 2] {
+        qualify(false, true, stale).await;
+    }
+}
+
+async fn qualify(issue: bool, after: bool, stale: u8) {
     let root = std::env::temp_dir().join(format!(
         "mez-persistence-panic-{}",
         crate::storage::token_usage::new_token_usage_event_id()
@@ -145,13 +154,68 @@ async fn qualify(issue: bool, after: bool) {
         assert_eq!(failure.result_index, usize::from(issue));
         assert!(failure.error.message().contains("effects may be uncertain"));
         assert!(!failure.error.message().contains("fixture"));
+        if stale == 1 {
+            handle
+                .execute_agent_shell_command(primary.clone(), "/stop".into())
+                .await
+                .unwrap();
+        } else if stale == 2 {
+            let key = RuntimeTimerKey::new(
+                RuntimeTimerKind::ProviderPersistence,
+                &task.turn_id,
+                outcome.generation,
+            );
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(121)).await;
+            let mut expired = RuntimeEventBatch::new();
+            expired.push(RuntimeEvent::Timer(TimerEvent { key, now_ms: 1 }));
+            assert_eq!(
+                handle.submit_runtime_events(expired).await.unwrap().applied,
+                1
+            );
+            tokio::time::resume();
+        }
+        if stale != 0 {
+            handle
+                .replace_persistence_binding_for_tests("%1".into(), "replacement".into())
+                .await
+                .unwrap();
+            handle.drain_timer_side_effects(64).await.unwrap();
+            for selector in 0..3 {
+                let mut forged = outcome.clone();
+                match selector {
+                    0 => {
+                        forged.issuance = Default::default();
+                        assert!(forged.issuance.claim());
+                    }
+                    1 => forged.generation += 1,
+                    _ => forged.turn.conversation_id = "foreign".into(),
+                }
+                let mut batch = RuntimeEventBatch::new();
+                batch.push(RuntimeEvent::AgentProvider(
+                    AgentProviderEvent::PersistenceSettled {
+                        outcome: Box::new(forged),
+                    },
+                ));
+                assert_eq!(
+                    handle.submit_runtime_events(batch).await.unwrap().applied,
+                    0
+                );
+                assert!(
+                    !handle
+                        .provider_persistence_audit_probe_for_tests(outcome.clone(), None)
+                        .await
+                        .unwrap()
+                );
+            }
+        }
         assert!(
             crate::host::async_runtime::side_effects::settle_agent_provider_persistence(duplicate)
                 .await
                 .unwrap()
                 .is_none()
         );
-        for applied in [1, 0] {
+        for applied in [usize::from(stale == 0), 0] {
             let mut batch = RuntimeEventBatch::new();
             batch.push(RuntimeEvent::AgentProvider(
                 AgentProviderEvent::PersistenceSettled {
@@ -212,6 +276,28 @@ async fn qualify(issue: bool, after: bool) {
             i64::from(issue || after)
         );
         assert_eq!(count("issues.sqlite", "issues"), i64::from(issue && after));
+        if stale != 0 {
+            assert!(
+                handle
+                    .drain_timer_side_effects(64)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "stale outcome must not cancel or rearm timers"
+            );
+            handle
+                .execute_agent_shell_command(primary, "replacement must remain usable".into())
+                .await
+                .unwrap();
+            assert!(
+                handle
+                    .pending_agent_provider_tasks()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|next| next.turn_id != task.turn_id)
+            );
+        }
     });
     let (result, mut exit) = tokio::join!(
         async {

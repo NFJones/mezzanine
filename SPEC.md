@@ -16694,6 +16694,21 @@ and emit no settlement/failure for a replacement generation. Withdrawal MUST NOT
 cancel an already-claimed phase, reset issuance, infer physical retirement, or
 serve as per-action budget permission. Between-action fencing remains separate.
 
+Before offering an ordinary memory/issue phase the actor MUST reserve diagnostic
+outcome custody, independent of budget activation. Stop, timeout or conversation
+replacement MUST NOT erase an issued reservation. A returned outcome matching
+the original issuance allocation, generation and immutable turn identity MUST
+remain available after live-owner rejection, without applying stale candidates,
+reopening issuance, scheduling continuation or refusing the replacement pane.
+Public IDs or matching text alone MUST NOT establish that custody. Duplicates
+MUST NOT replace the first retained result/cause. Normal accepted adoption MAY
+release the reservation after transfer to its existing settlement/refusal owner.
+The staged actor limits reserved plus retained ordinary phases to 128 per
+runtime; at capacity it MUST refuse a new phase before dispatch, not evict old
+issued evidence. Withdrawn unissued slots MAY be reclaimed. This is count-bounded
+local diagnostic retention, not a byte-budgeted spool, durable restart recovery,
+read-only phase custody, physical join proof or authority to replay effects.
+
 Each ordinary memory/issue worker phase MUST attempt at most one original action
 before returning to the actor. A subsequent phase MUST retain the original
 destinations, scopes, settings, project, query-freshness evidence and first

@@ -259,6 +259,7 @@ mod project_accounting;
 pub(crate) use compaction_delivery::{
     RuntimeCompactionDeliveryObserver, RuntimeCompactionDispatchDelivery,
 };
+mod persistence_custody;
 mod provider_context;
 mod provider_execution;
 mod provider_failure;
@@ -607,6 +608,8 @@ pub(crate) struct RuntimeAgentComponent {
     /// One immutable refusal per affected admitted turn. Originals remain
     /// diagnostic custody only; these values cannot authorize replay or ACKs.
     provider_failure_refusals: BTreeMap<String, provider_failure::ProviderFailureRefusal>,
+    /// Pre-reserved original phase evidence, independent of live pane bindings.
+    persistence_custody: persistence_custody::PersistenceCustody,
     /// Exact issued requests retained independently of active content claims.
     provider_accounting_owners:
         BTreeMap<(String, u64), project_accounting::ProviderAccountingOwner>,
@@ -4305,7 +4308,14 @@ impl RuntimeSessionService {
     fn queue_provider_persistence_work(
         &mut self,
         mut work: super::agent_state::RuntimeAgentProviderPersistenceWork,
-    ) {
+    ) -> Result<()> {
+        if work.fork_read.is_none()
+            && work.bookkeeping_read.is_none()
+            && let Err(error) = self.agent.persistence_custody.reserve(&work)
+        {
+            self.clear_agent_provider_persistence_generation(&work.turn.turn_id, work.generation);
+            return Err(error);
+        }
         if work.fork_read.is_none()
             && work.bookkeeping_read.is_none()
             && let Some(owner) = self
@@ -4326,6 +4336,7 @@ impl RuntimeSessionService {
                 work: Box::new(work),
             },
         );
+        Ok(())
     }
 
     /// Clears one completed or cancelled provider persistence settlement.
@@ -4337,6 +4348,7 @@ impl RuntimeSessionService {
         {
             owner.issuance.withdraw();
         }
+        self.agent.persistence_custody.release_withdrawn();
         self.agent
             .pending_agent_provider_persistence
             .remove(turn_id)

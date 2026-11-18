@@ -409,6 +409,246 @@ async fn runtime_provider_persistence_step_honors_pause_before_next_offer() {
     assert_eq!(count, 1);
 }
 
+/// A physically completed original phase remains diagnostic evidence after
+/// Stop/rebind, never authority to run its unissued issue sibling or fence a
+/// replacement conversation. This uses actual deferred Work and SQLite I/O;
+/// it does not claim a full supervisor or a physically running Stop race.
+#[tokio::test]
+async fn runtime_provider_persistence_stale_issued_outcome_is_retained() {
+    for stop in [false, true] {
+        for panic_after_write in [false, true] {
+            let root = std::env::temp_dir().join(format!(
+                "mez-persistence-stale-{}",
+                crate::storage::token_usage::new_token_usage_event_id()
+            ));
+            std::fs::create_dir(&root).unwrap();
+            let path = root.clone();
+            let result = tokio::spawn(async move {
+                let (mut service, turn, _) = persistence_fixture();
+                service.set_config_root(path.clone());
+                service.session.set_pane_live_state("%1", false).unwrap();
+                service.use_provider_settlement_effect_adapter();
+                service.clear_agent_provider_persistence_pending(&turn.turn_id);
+                let actions = vec![
+                    mez_agent::AgentAction {
+                        id: "original-memory".into(),
+                        payload: mez_agent::AgentActionPayload::MemoryStore {
+                            kind: "fact".into(),
+                            priority: None,
+                            scope: Some("global".into()),
+                            keywords: Vec::new(),
+                            content: "Generated stale outcome fact".into(),
+                            expires_in_days: Some(1),
+                        },
+                    },
+                    mez_agent::AgentAction {
+                        id: "unissued-issue".into(),
+                        payload: mez_agent::AgentActionPayload::IssueAdd {
+                            kind: "task".into(),
+                            state: None,
+                            priority: None,
+                            title: "Must never issue".into(),
+                            body: None,
+                            notes: None,
+                            depends_on: Vec::new(),
+                        },
+                    },
+                ];
+                let mut execution = empty_persistence_outcome(&turn, 0).execution;
+                execution.final_turn = false;
+                execution.terminal_state = AgentTurnState::Running;
+                execution.action_results = actions
+                    .iter()
+                    .map(|action| mez_agent::ActionResult::running(&turn, action, Vec::new(), None))
+                    .collect();
+                execution.response.action_batch.as_mut().unwrap().actions = actions;
+                service
+                    .apply_agent_provider_execution_async_for_tests(
+                        &turn,
+                        &runtime_model_profile("runtime-batch", "test"),
+                        execution,
+                    )
+                    .await
+                    .unwrap();
+                let mut work = service
+                    .drain_provider_settlement_transition()
+                    .side_effects
+                    .into_iter()
+                    .find_map(|effect| match effect {
+                        crate::runtime::RuntimeSideEffect::SettleAgentProviderPersistence {
+                            work,
+                        } => Some(work),
+                        _ => None,
+                    })
+                    .unwrap();
+                work.panic_at_effect_for_tests = panic_after_write.then_some(true);
+                let duplicate = work.clone();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    crate::runtime::execute_agent_provider_persistence_work(*work)
+                })
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(outcome.execution_failure.is_some(), panic_after_write);
+                let mut forged = outcome.clone();
+                forged.issuance = Default::default();
+                assert!(forged.issuance.claim());
+                assert!(
+                    !service
+                        .apply_agent_provider_persistence_settled_transition(forged)
+                        .await
+                        .unwrap()
+                        .applied
+                );
+                assert_eq!(
+                    service.agent_provider_persistence_generation(&turn.turn_id),
+                    Some(outcome.generation)
+                );
+                assert!(!service.retained_persistence_outcome_matches_for_tests(&outcome));
+                if stop {
+                    service.stop_agent_turn_for_pane("%1").unwrap();
+                } else {
+                    service
+                        .agent_shell_store_mut()
+                        .finish_turn("%1", &turn.turn_id)
+                        .unwrap();
+                }
+                service
+                    .agent_shell_store_mut()
+                    .bind_conversation("%1", "replacement", 0)
+                    .unwrap();
+                for forged_cid in [false, true] {
+                    let mut forged = outcome.clone();
+                    if forged_cid {
+                        forged.turn.conversation_id = "foreign".into();
+                    } else {
+                        forged.generation = forged.generation.saturating_add(1);
+                    }
+                    assert!(
+                        !service
+                            .apply_agent_provider_persistence_settled_transition(forged)
+                            .await
+                            .unwrap()
+                            .applied
+                    );
+                    assert!(!service.retained_persistence_outcome_matches_for_tests(&outcome));
+                }
+                assert!(
+                    !service
+                        .apply_agent_provider_persistence_settled_transition(outcome.clone())
+                        .await
+                        .unwrap()
+                        .applied
+                );
+                assert!(
+                    service.retained_persistence_outcome_matches_for_tests(&outcome),
+                    "genuine issued original outcome must survive stale-owner rejection"
+                );
+                assert_eq!(
+                    service.agent_provider_persistence_generation(&turn.turn_id),
+                    None
+                );
+                assert_replacement_can_start(&mut service, &turn.turn_id);
+                let mut altered_duplicate = outcome.clone();
+                altered_duplicate.memory_results.clear();
+                altered_duplicate.execution_failure = None;
+                assert!(
+                    !service
+                        .apply_agent_provider_persistence_settled_transition(altered_duplicate)
+                        .await
+                        .unwrap()
+                        .applied
+                );
+                assert!(
+                    !service
+                        .apply_agent_provider_persistence_settled_transition(outcome.clone())
+                        .await
+                        .unwrap()
+                        .applied
+                );
+                assert!(service.retained_persistence_outcome_matches_for_tests(&outcome));
+                assert!(
+                    crate::runtime::execute_agent_provider_persistence_work(*duplicate)
+                        .unwrap()
+                        .duplicate_delivery
+                );
+                // The one retained stale outcome is never evicted to make
+                // room for replacement effects. Refuse before queue/issuance.
+                service.set_persistence_custody_limit_for_tests(1);
+                let next = service
+                    .agent_turn_ledger()
+                    .turns()
+                    .iter()
+                    .find(|next| {
+                        next.turn_id != turn.turn_id && next.state == AgentTurnState::Running
+                    })
+                    .unwrap()
+                    .clone();
+                let action = outcome
+                    .execution
+                    .response
+                    .action_batch
+                    .as_ref()
+                    .unwrap()
+                    .actions[0]
+                    .clone();
+                let mut next_execution = empty_persistence_outcome(&next, 0).execution;
+                next_execution.final_turn = false;
+                next_execution.terminal_state = AgentTurnState::Running;
+                next_execution.action_results = vec![mez_agent::ActionResult::running(
+                    &next,
+                    &action,
+                    Vec::new(),
+                    None,
+                )];
+                next_execution
+                    .response
+                    .action_batch
+                    .as_mut()
+                    .unwrap()
+                    .actions = vec![action];
+                let error = service
+                    .apply_agent_provider_execution_async_for_tests(
+                        &next,
+                        &runtime_model_profile("runtime-batch", "test"),
+                        next_execution,
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(error.message().contains("custody full"));
+                assert_eq!(
+                    service.agent_provider_persistence_generation(&next.turn_id),
+                    None
+                );
+                assert!(service.retained_persistence_outcome_matches_for_tests(&outcome));
+                assert!(
+                    service
+                        .drain_provider_settlement_transition()
+                        .side_effects
+                        .is_empty()
+                );
+                let connection = rusqlite::Connection::open_with_flags(
+                    path.join("memory.sqlite"),
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .unwrap();
+                assert_eq!(
+                    connection
+                        .query_row("SELECT COUNT(*) FROM memory_records", [], |row| row
+                            .get::<_, i64>(0))
+                        .unwrap(),
+                    1
+                );
+                assert!(!path.join("issues.sqlite").exists());
+            })
+            .await;
+            std::fs::remove_dir_all(&root).unwrap();
+            assert!(!root.exists());
+            result.unwrap();
+        }
+    }
+}
+
 /// Captures a live turn with one actor-owned persistence generation.
 fn persistence_fixture() -> (RuntimeSessionService, AgentTurnRecord, u64) {
     let mut service = test_runtime_service();
@@ -457,6 +697,7 @@ fn empty_persistence_outcome(
     generation: u64,
 ) -> crate::runtime::RuntimeAgentProviderPersistenceOutcome {
     crate::runtime::RuntimeAgentProviderPersistenceOutcome {
+        issuance: Default::default(),
         duplicate_delivery: false,
         withdrawn_delivery: false,
         execution_failure: None,

@@ -519,6 +519,11 @@ impl RuntimeProviderPersistenceIssuance {
     pub(crate) fn unclaimed(&self) -> bool {
         self.0.load(std::sync::atomic::Ordering::Acquire) == 0
     }
+
+    /// Positive original worker claim; withdrawal never becomes issuance.
+    pub(crate) fn claimed(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire) == 1
+    }
 }
 
 impl PartialEq for RuntimeProviderPersistenceIssuance {
@@ -624,6 +629,8 @@ impl Eq for RuntimeProviderPersistenceFailure {}
 /// Actor-side metadata produced while settling provider persistence actions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeAgentProviderPersistenceOutcome {
+    /// Original allocation, never reconstructed from reported IDs or text.
+    pub(crate) issuance: RuntimeProviderPersistenceIssuance,
     /// Deny-only duplicate delivery marker: never consumes the original owner.
     pub(crate) duplicate_delivery: bool,
     /// Exact phase retired before its first worker claim; no I/O was issued.

@@ -2286,15 +2286,17 @@ impl AsyncRuntimeSessionActor {
             AgentProviderEvent::PersistenceSettled { outcome } => {
                 let turn_id = outcome.turn.turn_id.clone();
                 let generation = outcome.generation;
-                if self.service.agent_provider_persistence_generation(&turn_id) != Some(generation)
-                {
-                    return Ok(RuntimeTransition::default());
-                }
+                // Stale issued outcomes still require original diagnostic
+                // custody. They may not cancel/rearm a replacement's timers.
+                let was_current = self.service.agent_provider_persistence_generation(&turn_id)
+                    == Some(generation);
                 let mut transition = self
                     .service
                     .apply_agent_provider_persistence_settled_transition(*outcome)
                     .await?;
-                if self.service.agent_provider_persistence_generation(&turn_id) != Some(generation)
+                if was_current
+                    && self.service.agent_provider_persistence_generation(&turn_id)
+                        != Some(generation)
                 {
                     transition.side_effects.extend(
                         self.provider_persistence_cancel_timer_side_effects(&turn_id, generation),

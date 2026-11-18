@@ -134,6 +134,9 @@ impl RuntimeSessionService {
         &self,
         expected: &RuntimeAgentProviderPersistenceOutcome,
     ) -> bool {
+        if self.agent.persistence_custody.matches(expected) {
+            return true;
+        }
         self.agent
             .provider_failure_refusals
             .get(&expected.turn.turn_id)

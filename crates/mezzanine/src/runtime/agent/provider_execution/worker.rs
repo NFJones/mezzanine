@@ -258,6 +258,11 @@ impl RuntimeSessionService {
         if outcome.duplicate_delivery || outcome.withdrawn_delivery {
             return Ok(crate::runtime::RuntimeTransition::default());
         }
+        // Retain genuine issued evidence before live-owner retirement can
+        // reject it. This diagnostic slot cannot fence a replacement pane.
+        if !self.agent.persistence_custody.observe(&outcome) {
+            return Ok(crate::runtime::RuntimeTransition::default());
+        }
         let turn_id = outcome.turn.turn_id.clone();
         let Some(turn) = self.accept_provider_persistence_owner(
             &turn_id,
@@ -267,6 +272,9 @@ impl RuntimeSessionService {
         else {
             return Ok(crate::runtime::RuntimeTransition::default());
         };
+        self.agent
+            .persistence_custody
+            .release(&turn_id, outcome.generation);
         let model_profile = outcome.model_profile.clone();
         let provider_id = outcome.provider_id.clone();
         if let Some(failure) = &outcome.execution_failure {
@@ -329,6 +337,8 @@ impl RuntimeSessionService {
         let Some(turn) = self.accept_provider_persistence_owner(turn_id, generation, None)? else {
             return Ok(crate::runtime::RuntimeTransition::default());
         };
+        // Timeout/transport failure does not prove an issued executor has no
+        // later outcome. Its reserved diagnostic slot survives live retirement.
         let model_profile = self.agent.agent_turn_model_profiles.get(turn_id).cloned();
         let error = MezError::invalid_state(format!(
             "provider persistence settlement failed ({kind}): {message}"

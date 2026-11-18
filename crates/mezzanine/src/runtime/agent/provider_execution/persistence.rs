@@ -66,6 +66,7 @@ pub(crate) fn execute_agent_provider_persistence_work(
     if !issuance.claim() {
         let withdrawn_delivery = issuance.withdrawn();
         return Ok(RuntimeAgentProviderPersistenceOutcome {
+            issuance,
             duplicate_delivery: !withdrawn_delivery,
             withdrawn_delivery,
             execution_failure: None,
@@ -92,6 +93,7 @@ pub(crate) fn execute_agent_provider_persistence_work(
         read.signal_worker_started();
         let snapshot = read.execute().map_err(|error| error.message().to_string());
         return Ok(RuntimeAgentProviderPersistenceOutcome {
+            issuance,
             duplicate_delivery: false,
             withdrawn_delivery: false,
             execution_failure: None,
@@ -117,6 +119,7 @@ pub(crate) fn execute_agent_provider_persistence_work(
         let history = read.execute()?;
         let sequence = read.next_sequence()?;
         return Ok(RuntimeAgentProviderPersistenceOutcome {
+            issuance,
             duplicate_delivery: false,
             withdrawn_delivery: false,
             execution_failure: None,
@@ -145,6 +148,7 @@ pub(crate) fn execute_agent_provider_persistence_work(
             ));
         }
         return Ok(RuntimeAgentProviderPersistenceOutcome {
+            issuance,
             duplicate_delivery: false,
             withdrawn_delivery: false,
             execution_failure: None,
@@ -331,6 +335,7 @@ pub(crate) fn execute_agent_provider_persistence_work(
     );
 
     Ok(RuntimeAgentProviderPersistenceOutcome {
+        issuance,
         duplicate_delivery: false,
         withdrawn_delivery: false,
         execution_failure,
