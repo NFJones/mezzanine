@@ -7,6 +7,9 @@ use super::*;
 use crate::runtime::RuntimeNativeShellDispatch;
 use std::sync::atomic::{AtomicU8, Ordering};
 
+mod config;
+pub(in crate::runtime::agent) use config::RuntimeBudgetConfigEffectPermit;
+
 /// Shared identity of ONE original effect offer. States are available (0),
 /// preparing (1), natively claimed (2), and transferred to the actor (3).
 /// A snapshot/clone cannot perform or recreate the sealed claim transition.
@@ -133,6 +136,9 @@ pub(crate) struct RuntimeBudgetNativeClaim {
 /// the original external approval allocation, never just action identifier text.
 #[derive(Debug)]
 enum ClaimSource {
+    Config {
+        offer: Weak<()>,
+    },
     Persistence {
         generation: u64,
         issuance: crate::runtime::agent_state::RuntimeProviderPersistenceIssuance,
@@ -154,6 +160,7 @@ enum ClaimSource {
 impl ClaimSource {
     fn is_live(&self) -> bool {
         match self {
+            Self::Config { offer } => offer.strong_count() > 0,
             Self::Persistence { issuance, .. } => issuance.unclaimed(),
             Self::Shell { cancellation, .. } => !cancellation.flag().load(Ordering::SeqCst),
             Self::External { offer } => offer.strong_count() > 0,

@@ -16680,6 +16680,18 @@ MUST close the pass rather than authorize retry. This owner is not budget or
 approval permission; synchronous draining does not establish between-effect
 writer-ordered admission.
 
+The staged config-effect service boundary MUST refuse ungranted configuration
+execution when budget assembly is enabled, before persist-path creation or
+theme materialization. Its sealed accounting-writer claim MUST bind the original
+nonclone pass and exactly its next scalar or frozen atomic theme group; matching
+IDs/text or a reconstructed pass MUST NOT substitute that owner. Numeric denial
+MUST preserve the unissued source without synthetic action failure. A genuine
+pre-crossing claim MAY settle after a numeric crossing, but MUST NOT cover the
+next effect. Pause, Stop, binding loss and operational inhibition remain separate
+transfer gates. Disabled assembly retains legacy execution. This staged service
+port does not establish supervised config transport, retained approvals, held-time
+allowances, automatic release or production activation.
+
 After accepting a memory/issue persistence outcome, the actor MUST retain the
 exact issued outcome and pre-adoption source across fallible audit, presentation
 and continuation. Adoption refusal MUST preserve those results and the causal

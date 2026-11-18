@@ -8,6 +8,7 @@ mod cold_summary;
 mod compaction_wait;
 mod compaction_waves;
 mod completion_wait;
+mod config_claim;
 mod dispatch;
 mod exposure;
 mod internal_retry;

@@ -5,6 +5,7 @@
 //! into validated runtime control requests or batched persisted mutations while
 //! the parent runtime agent module continues to own turn lifecycle state.
 
+use super::token_budget::activity::{RuntimeBudgetConfigEffectPermit, RuntimeBudgetEffectClaim};
 use super::{
     ActionResult, ActionStatus, AgentAction, AgentActionPayload, AgentTurnExecution,
     AgentTurnRecord, AgentTurnState, CommandInvocation, ConfigFormat, ConfigLayer, ConfigMutation,
@@ -34,10 +35,12 @@ use crate::runtime::fs;
 /// this value. An executor error closes the pass (effects may be uncertain),
 /// while an ordinary Failed action result preserves legacy sibling eligibility.
 pub(crate) struct RuntimeConfigEffectExecution {
-    turn: AgentTurnRecord,
+    pub(in crate::runtime::agent) turn: AgentTurnRecord,
     execution: AgentTurnExecution,
     eligible: bool,
     theme_batch: bool,
+    pub(in crate::runtime::agent) budget_offer: std::sync::Arc<()>,
+    pub(in crate::runtime::agent) budget_claim: RuntimeBudgetEffectClaim,
 }
 
 impl RuntimeConfigEffectExecution {
@@ -71,7 +74,63 @@ impl RuntimeConfigEffectExecution {
             execution,
             eligible,
             theme_batch,
+            budget_offer: std::sync::Arc::new(()),
+            budget_claim: RuntimeBudgetEffectClaim::new(),
         }
+    }
+
+    /// Exact next scalar or original atomic group, never a cache projection.
+    pub(in crate::runtime::agent) fn next_budget_effect(&self) -> Result<Vec<AgentAction>> {
+        if !self.eligible {
+            return Ok(Vec::new());
+        }
+        let mut actions = Vec::new();
+        let mut ids = std::collections::BTreeSet::new();
+        for result in &self.execution.action_results {
+            if result.status != ActionStatus::Running || result.action_type != "config_change" {
+                continue;
+            }
+            if result.turn_id != self.turn.turn_id
+                || result.agent_id != self.turn.agent_id
+                || !ids.insert(&result.action_id)
+                || self
+                    .execution
+                    .action_results
+                    .iter()
+                    .filter(|r| r.action_id == result.action_id)
+                    .count()
+                    != 1
+            {
+                return Err(MezError::invalid_state(
+                    "config budget effect has ambiguous result ownership",
+                ));
+            }
+            let batch = self
+                .execution
+                .response
+                .action_batch
+                .as_ref()
+                .ok_or_else(|| {
+                    MezError::invalid_state("config budget effect has no original action")
+                })?;
+            let mut matching = batch.actions.iter().filter(|a| a.id == result.action_id);
+            let action = matching
+                .next()
+                .filter(|a| matches!(a.payload, AgentActionPayload::ConfigChange { .. }))
+                .ok_or_else(|| {
+                    MezError::invalid_state("config budget effect has no original action")
+                })?;
+            if matching.next().is_some() {
+                return Err(MezError::invalid_state(
+                    "config budget effect has ambiguous original action",
+                ));
+            }
+            actions.push(action.clone());
+        }
+        if !self.theme_batch {
+            actions.truncate(1);
+        }
+        Ok(actions)
     }
 
     pub(crate) fn execution(&self) -> &AgentTurnExecution {
@@ -579,6 +638,24 @@ impl RuntimeSessionService {
         caller_client_id: &mez_core::ids::ClientId,
         approval_state: &str,
     ) -> Result<ActionResult> {
+        self.execute_config_change_action_with_permit(
+            turn,
+            action,
+            caller_client_id,
+            approval_state,
+            None,
+        )
+    }
+
+    fn execute_config_change_action_with_permit(
+        &mut self,
+        turn: &AgentTurnRecord,
+        action: &AgentAction,
+        caller_client_id: &mez_core::ids::ClientId,
+        approval_state: &str,
+        permit: Option<&RuntimeBudgetConfigEffectPermit>,
+    ) -> Result<ActionResult> {
+        self.require_config_effect_permit(turn, std::slice::from_ref(action), permit)?;
         let AgentActionPayload::ConfigChange {
             setting_path,
             operation,
@@ -914,7 +991,10 @@ impl RuntimeSessionService {
         execution: &mut AgentTurnExecution,
         actions: &[(usize, AgentAction)],
         approval_state: &str,
+        permit: Option<&RuntimeBudgetConfigEffectPermit>,
     ) -> Result<usize> {
+        let originals: Vec<_> = actions.iter().map(|(_, a)| a.clone()).collect();
+        self.require_config_effect_permit(turn, &originals, permit)?;
         for (_, action) in actions {
             if !self.queue_ordered_provider_header(&turn.pane_id, execution, action)? {
                 self.append_agent_status_text_to_terminal_buffer(
@@ -1157,7 +1237,7 @@ impl RuntimeSessionService {
         execution: &mut AgentTurnExecution,
         single_effect: bool,
     ) -> Result<usize> {
-        self.execute_config_change_family_effects(turn, execution, single_effect, false, true)
+        self.execute_config_change_family_effects(turn, execution, single_effect, false, true, None)
     }
 
     /// Captures family eligibility and group selection, not permission. The
@@ -1179,17 +1259,83 @@ impl RuntimeSessionService {
         if !source.eligible {
             return Ok(0);
         }
+        // Missing admission is not an attempted executor error. Preserve the
+        // original unissued pass so a future supervised claim can resume it.
+        if self.runtime_budget_assembly_enabled() {
+            let actions = match source.next_budget_effect() {
+                Ok(actions) => actions,
+                Err(error) => {
+                    source.eligible = false;
+                    return Err(error);
+                }
+            };
+            self.require_config_effect_permit(&source.turn, &actions, None)?;
+        }
+        self.execute_config_effect_step(source, None)
+    }
+
+    /// Consumes one sealed writer permit. It cannot cover a different owner,
+    /// sibling step, rebuilt source or later theme grouping.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "config claim transport remains staged")
+    )]
+    pub(in crate::runtime::agent) fn execute_admitted_config_effect(
+        &mut self,
+        source: &mut RuntimeConfigEffectExecution,
+        permit: RuntimeBudgetConfigEffectPermit,
+    ) -> Result<usize> {
+        if !permit.matches_source(&source.budget_offer, &source.budget_claim) {
+            return Err(MezError::invalid_state(
+                "config effect permit differs from original owner",
+            ));
+        }
+        self.require_config_effect_permit(
+            &source.turn,
+            &source.next_budget_effect()?,
+            Some(&permit),
+        )?;
+        self.execute_config_effect_step(source, Some(&permit))
+    }
+
+    fn execute_config_effect_step(
+        &mut self,
+        source: &mut RuntimeConfigEffectExecution,
+        permit: Option<&RuntimeBudgetConfigEffectPermit>,
+    ) -> Result<usize> {
         let result = self.execute_config_change_family_effects(
             &source.turn,
             &mut source.execution,
             true,
             true,
             source.theme_batch,
+            permit,
         );
+        // Every attempted effect retires the previous allocation, including a
+        // returned error with uncertain partial effects. No permit is replayed.
+        source.budget_offer = std::sync::Arc::new(());
+        source.budget_claim = RuntimeBudgetEffectClaim::new();
         if result.is_err() {
             source.eligible = false;
         }
         result
+    }
+
+    fn require_config_effect_permit(
+        &self,
+        turn: &AgentTurnRecord,
+        actions: &[AgentAction],
+        permit: Option<&RuntimeBudgetConfigEffectPermit>,
+    ) -> Result<()> {
+        if !actions.is_empty()
+            && self.runtime_budget_assembly_enabled()
+            && permit.is_none_or(|permit| !permit.allows(turn, actions))
+        {
+            return Err(MezError::invalid_state(
+                "config effect has no writer-ordered budget permit",
+            ));
+        }
+        Ok(())
     }
 
     fn execute_config_change_family_effects(
@@ -1199,6 +1345,7 @@ impl RuntimeSessionService {
         single_effect: bool,
         original_family: bool,
         theme_batch: bool,
+        permit: Option<&RuntimeBudgetConfigEffectPermit>,
     ) -> Result<usize> {
         if execution.terminal_state != AgentTurnState::Running && !original_family {
             return Ok(0);
@@ -1230,6 +1377,16 @@ impl RuntimeSessionService {
                     })
             })
             .collect::<Result<Vec<_>>>()?;
+        let originals: Vec<_> = pending_config_actions
+            .iter()
+            .take(if single_effect && !theme_batch {
+                1
+            } else {
+                usize::MAX
+            })
+            .map(|(_, a)| a.clone())
+            .collect();
+        self.require_config_effect_permit(turn, &originals, permit)?;
         if theme_batch
             && pending_config_actions.len() > 1
             && pending_config_actions
@@ -1246,6 +1403,7 @@ impl RuntimeSessionService {
                 execution,
                 &pending_config_actions,
                 approval_state,
+                permit,
             );
         }
         let mut executed = 0usize;
@@ -1275,11 +1433,12 @@ impl RuntimeSessionService {
             }
             let permission_policy = self.permission_policy_for_turn(turn);
             let approval_state = runtime_config_change_approval_state(&permission_policy, &action);
-            execution.action_results[index] = self.execute_config_change_action_for_turn(
+            execution.action_results[index] = self.execute_config_change_action_with_permit(
                 turn,
                 &action,
                 &controller,
                 approval_state,
+                permit,
             )?;
             self.flush_ordered_provider_headers(&turn.pane_id, execution)?;
             executed = executed.saturating_add(1);

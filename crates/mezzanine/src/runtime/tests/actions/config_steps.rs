@@ -101,6 +101,47 @@ fn execution(
     }
 }
 
+/// Enabled accounting must refuse before even creating a default config file.
+/// The direct scalar port is also used by approved blocked actions.
+#[test]
+fn runtime_config_change_ungranted_effect_cannot_create_config_path() {
+    for theme in [false, true] {
+        with_config_step_fixture(|service, turn, root| {
+            service.enable_runtime_budget_membership_for_tests();
+            let actions = if theme {
+                vec![
+                    config_action("first", "theme.aliases.primary", "#112233"),
+                    config_action("second", "theme.aliases.secondary", "#445566"),
+                ]
+            } else {
+                vec![config_action("first", "history.lines", "7")]
+            };
+            let mut pass = RuntimeSessionService::begin_config_effect_execution(
+                turn.clone(),
+                execution(turn, actions.clone()),
+            );
+            let original = pass.execution().clone();
+            assert!(
+                service.execute_next_config_effect(&mut pass).is_err(),
+                "ungranted config effect executed"
+            );
+            assert_eq!(pass.execution(), &original);
+            let controller = service.session().layout_owner_client_id().unwrap().clone();
+            assert!(
+                service
+                    .execute_config_change_action_for_turn(
+                        turn,
+                        &actions[0],
+                        &controller,
+                        "approved",
+                    )
+                    .is_err()
+            );
+            assert!(!root.join("config.toml").exists());
+        });
+    }
+}
+
 #[test]
 fn runtime_config_change_single_effect_preserves_unissued_suffix() {
     with_config_step_fixture(|service, turn, root| {

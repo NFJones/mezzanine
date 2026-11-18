@@ -14,6 +14,7 @@ use crate::storage::token_usage::budget::admission::BudgetAdmissionWaitState;
 use std::sync::{Arc, Weak};
 
 mod native_claim;
+pub(in crate::runtime::agent) use native_claim::RuntimeBudgetConfigEffectPermit;
 pub(crate) use native_claim::{
     RuntimeBudgetEffectClaim, RuntimeBudgetFilesystemClaimPreparation, RuntimeBudgetNativeClaim,
     RuntimeBudgetNativeClaimPreparation, RuntimeBudgetNativeClaimWork,
