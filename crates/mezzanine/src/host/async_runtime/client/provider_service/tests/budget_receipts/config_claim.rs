@@ -91,6 +91,15 @@ async fn config_execution(
             {"type":"config_change","setting_path":"history.lines","operation":"set","value":"9"}
         ])
     };
+    parsed_config_execution(dispatch, actions).await
+}
+
+/// The connected mixed-family fixtures use the same real parser and request
+/// assembly as the scalar service controls; no result status is pre-settled.
+async fn parsed_config_execution(
+    dispatch: &RuntimeAgentProviderDispatch,
+    actions: serde_json::Value,
+) -> mez_agent::AgentTurnExecution {
     let provider =
         OpenAiCompatibleChatCompletionsProvider::without_auth(activity_service::NativeResponse(
             serde_json::json!({"rationale":"config claim","actions":actions}).to_string(),

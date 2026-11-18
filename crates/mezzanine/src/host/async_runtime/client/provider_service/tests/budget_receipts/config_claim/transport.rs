@@ -5,6 +5,187 @@ use crate::host::async_runtime::{
     persistence_retirement::ProviderPhaseCustody, run_async_persistence_side_effect_service,
 };
 
+/// A local prefix must settle at real Completed ingress, then the frozen theme
+/// group crosses the original accounting reader and actor effect boundary once.
+/// This does not manufacture a completion group or qualify stored-message
+/// receipt ownership; that mixed-source seam has separate coverage requirements.
+#[tokio::test]
+async fn budget_config_transport_mixed_prefix_keeps_atomic_theme_group() {
+    let Prepared {
+        mut service,
+        dispatch,
+        store,
+        mut root,
+        ..
+    } = prepared_case(BudgetLimits::default()).await;
+    let path = root.0.as_ref().unwrap().clone();
+    service.set_config_root(path.clone());
+    service.permission_policy_mut().set_approval_bypass(true);
+    let mut layers = service.config_layers().to_vec();
+    layers[0].scope = crate::config::ConfigScope::Primary;
+    layers[0].path = Some(path.join("config.toml"));
+    let primary_text = layers[0].text.clone();
+    service.replace_config_layers_async(layers).await.unwrap();
+    let response = parsed_config_execution(&dispatch, serde_json::json!([
+        {"type":"list_agents","agent_type":"all","scope":"project"},
+        {"type":"config_change","setting_path":"theme.aliases.primary","operation":"set","value":"#112233"},
+        {"type":"config_change","setting_path":"theme.aliases.secondary","operation":"set","value":"#445566"}
+    ])).await;
+    assert!(
+        response
+            .action_results
+            .iter()
+            .all(|result| result.status == mez_agent::ActionStatus::Running)
+    );
+    let original_request = response.request.clone();
+    let original_raw = response.response.raw_text.clone();
+    let config_events = |service: &RuntimeSessionService| {
+        service
+            .event_log()
+            .unwrap()
+            .replay_for(&crate::protocol::event::EventAudience::AllPrimaries)
+            .into_iter()
+            .filter(|event| event.kind == crate::protocol::event::EventKind::ConfigChanged)
+            .count()
+    };
+    let before_reload = config_events(&service);
+    let (handle, mut actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+    let history = actor.retain_history_workers_for_tests();
+    let control = async {
+        let exercise = std::panic::AssertUnwindSafe(async {
+            let mut events = RuntimeEventBatch::new();
+            events.push(RuntimeEvent::AgentProvider(AgentProviderEvent::Completed {
+                agent_id: AgentId::opaque(dispatch.turn.agent_id.clone()).unwrap(),
+                turn_id: dispatch.turn.turn_id.clone(),
+                claim_generation: dispatch.claim_generation,
+                execution: Box::new(response),
+            }));
+            assert_eq!(
+                handle.submit_runtime_events(events).await.unwrap().applied,
+                1
+            );
+            let effects = handle.drain_persistence_side_effects(128).await.unwrap();
+            let (mut offered, mut retained): (Vec<_>, Vec<_>) =
+                effects.into_iter().partition(|effect| {
+                    matches!(effect, RuntimeSideEffect::SettleAgentProviderPersistence { work }
+                    if work.turn.turn_id == dispatch.turn.turn_id)
+                });
+            assert_eq!(offered.len(), 1, "mixed prefix must reach config entry");
+            let RuntimeSideEffect::SettleAgentProviderPersistence { work } = offered.remove(0)
+            else {
+                unreachable!()
+            };
+            assert!(work.config_effect);
+            assert_eq!(work.execution.request, original_request);
+            assert_eq!(work.execution.response.raw_text, original_raw);
+            assert_eq!(work.execution.action_results[0].action_type, "list_agents");
+            assert_eq!(
+                work.execution.action_results[0].status,
+                mez_agent::ActionStatus::Succeeded
+            );
+            assert_eq!(
+                work.settled_action_results_before_persistence,
+                vec![work.execution.action_results[0].clone()]
+            );
+            assert!(
+                work.execution.action_results[1..]
+                    .iter()
+                    .all(|result| result.status == mez_agent::ActionStatus::Running)
+            );
+            assert!(!path.join("config.toml").exists());
+            std::fs::write(path.join("config.toml"), primary_text).unwrap();
+            let phase = ProviderPhaseCustody::default();
+            let duplicate = work.clone();
+            assert_eq!(phase.execute(&handle, work).await.unwrap().failed, 0);
+            let mut completed = handle.drain_persistence_side_effects(128).await.unwrap();
+            assert!(!completed.iter().any(|effect|
+                matches!(effect, RuntimeSideEffect::SettleAgentProviderPersistence { work }
+                    if work.turn.turn_id == dispatch.turn.turn_id && work.config_effect)),
+                "original atomic group must not become two scalar phases");
+            assert_eq!(
+                completed
+                    .iter()
+                    .filter(|effect| matches!(effect, RuntimeSideEffect::PersistConfig { .. }))
+                    .count(),
+                1,
+                "atomic batch must queue one tracked config receipt"
+            );
+            persist_config(&handle, &mut completed, "mixed atomic theme group").await;
+            let original_bytes = std::fs::read(path.join("config.toml")).unwrap();
+            let persisted: toml::Value =
+                toml::from_str(&std::fs::read_to_string(path.join("config.toml")).unwrap())
+                    .unwrap();
+            assert_eq!(
+                persisted["theme"]["aliases"]["primary"].as_str(),
+                Some("#112233")
+            );
+            assert_eq!(
+                persisted["theme"]["aliases"]["secondary"].as_str(),
+                Some("#445566")
+            );
+            assert_eq!(phase.execute(&handle, duplicate).await.unwrap().failed, 0);
+            assert!(
+                !handle
+                    .drain_persistence_side_effects(128)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|effect| matches!(
+                        effect,
+                        RuntimeSideEffect::Persist {
+                            target: crate::runtime::PersistenceTarget::Config,
+                            ..
+                        } | RuntimeSideEffect::PersistConfig { .. }
+                            | RuntimeSideEffect::SettleAgentProviderPersistence { .. }
+                    )),
+                "duplicate descriptor must not persist or issue a sibling"
+            );
+            assert_eq!(
+                std::fs::read(path.join("config.toml")).unwrap(),
+                original_bytes
+            );
+            retained.extend(completed);
+            handle.queue_runtime_side_effects(retained).await.unwrap();
+        })
+        .catch_unwind()
+        .await;
+        handle.shutdown().await.unwrap();
+        exercise
+    };
+    let (exercise, mut exit) = tokio::join!(control, actor.run());
+    let joined = tokio::time::timeout(Duration::from_secs(10), history.join()).await;
+    exit.service.terminate_all_pane_processes().unwrap();
+    let settled = exit
+        .service
+        .agent_turn_executions()
+        .get(&dispatch.turn.turn_id)
+        .cloned();
+    let after_reload = config_events(&exit.service);
+    drop((exit, handle, dispatch, store));
+    joined.unwrap().unwrap();
+    root.cleanup();
+    if let Err(panic) = exercise {
+        std::panic::resume_unwind(panic);
+    }
+    let settled = settled.expect("original execution must remain observable");
+    assert_eq!(after_reload, before_reload + 1, "one atomic live reload");
+    assert_eq!(settled.request, original_request);
+    assert_eq!(settled.response.raw_text, original_raw);
+    assert_eq!(settled.action_results.len(), 3);
+    assert!(
+        settled
+            .action_results
+            .iter()
+            .all(|result| result.status == mez_agent::ActionStatus::Succeeded),
+        "{settled:?}"
+    );
+    for result in &settled.action_results[1..] {
+        let payload: serde_json::Value =
+            serde_json::from_str(result.structured_content_json.as_deref().unwrap()).unwrap();
+        assert_eq!(payload["persistent_batch"]["mutation_count"], 2);
+    }
+}
+
 /// Returned actor-side errors must not depend on the phase's obsolete failure
 /// event to retain source. The same actor remains available for manual control.
 #[tokio::test]
@@ -122,7 +303,7 @@ async fn persist_config(
                 RuntimeSideEffect::Persist {
                     target: crate::runtime::PersistenceTarget::Config,
                     ..
-                }
+                } | RuntimeSideEffect::PersistConfig { .. }
             )
         });
     *effects = retained;
