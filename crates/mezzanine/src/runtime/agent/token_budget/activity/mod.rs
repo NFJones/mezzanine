@@ -363,6 +363,8 @@ impl RuntimeSessionService {
             return false;
         }
         state.pending = None;
+        let was_exhausted = state.exhausted();
+        let mut policy_advanced = false;
         match observed {
             Ok(current) => {
                 if state.observed.as_ref().is_some_and(|old| {
@@ -375,6 +377,10 @@ impl RuntimeSessionService {
                     state.failure =
                         Some(MezError::conflict("budget activity observation regressed"));
                 } else {
+                    policy_advanced = state.observed.as_ref().is_some_and(|old| {
+                        current.revisions.projection > old.revisions.projection
+                            || current.revisions.root_policy > old.revisions.root_policy
+                    });
                     state.observed = Some(current);
                     state.failure = None;
                     self.agent
@@ -386,6 +392,8 @@ impl RuntimeSessionService {
             Err(error) => state.failure = Some(error),
         }
         let exhausted = state.exhausted();
+        let release_observed =
+            was_exhausted && policy_advanced && !exhausted && !state.operationally_inhibited();
         let turns = self
             .agent_turn_ledger()
             .turns()
@@ -393,10 +401,37 @@ impl RuntimeSessionService {
             .filter(|turn| self.budget_activity_key_for_turn(&turn.turn_id).as_ref() == Some(&root))
             .map(|turn| turn.turn_id.clone())
             .collect::<Vec<_>>();
+        let mut expedited = false;
         for turn in turns {
             self.agent
                 .agent_scheduler
                 .set_budget_exhausted(&turn, exhausted);
+            // A qualified sufficient revision is a wake hint, not permission.
+            // Preserve the original Work/cell and shared inactive interval;
+            // preparation and the native writer still revalidate everything.
+            // A live query or issued source must not become another descriptor;
+            // independent lifecycle/permission gates remain authoritative at
+            // preparation and transfer, not this descriptive wake boundary.
+            if release_observed
+                && self.budget_persistence_is_numerically_held(&turn)
+                && let Some(owner) = self
+                    .agent
+                    .agent_provider_persistence_generations
+                    .get_mut(&turn)
+                && !owner.budget_reoffer_queued
+                && owner.issuance.unclaimed()
+                && owner
+                    .budget_claim
+                    .as_ref()
+                    .is_some_and(RuntimeBudgetEffectClaim::available)
+                && owner.budget_work.is_some()
+            {
+                owner.budget_retry_after = Some(std::time::Instant::now());
+                expedited = true;
+            }
+        }
+        if expedited {
+            self.reoffer_budget_persistence_work();
         }
         true
     }

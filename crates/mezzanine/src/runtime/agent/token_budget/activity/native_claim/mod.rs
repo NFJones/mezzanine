@@ -498,6 +498,18 @@ impl RuntimeSessionService {
             })
     }
 
+    /// Hold retry pacing away from wall time in revision-wake regressions.
+    #[cfg(test)]
+    pub(crate) fn defer_budget_persistence_reoffer_for_tests(&mut self, turn: &str) {
+        let owner = self
+            .agent
+            .agent_provider_persistence_generations
+            .get_mut(turn)
+            .expect("original test phase");
+        owner.budget_retry_after =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+    }
+
     /// Bounded reoffers through the existing phase queue, not effect retries.
     /// At most one descriptor per original phase is queued; a live query or
     /// transferred claim is never reoffered. The first absolute phase deadline

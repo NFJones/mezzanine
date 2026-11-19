@@ -11,6 +11,7 @@ mod entry;
 mod failures;
 mod lifecycle;
 mod query_failures;
+mod revision_observation;
 mod timing;
 mod transport;
 

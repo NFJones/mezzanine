@@ -16857,7 +16857,14 @@ admission MUST leave it unissued, not fabricate a failed action. The serialized
 persistence lane MUST return to essential records and unrelated work rather than
 wait for a policy edit. Existing idle reconciliation MAY reoffer one descriptor
 per original unissued phase with bounded backoff, without resetting its remaining
-active allowance or recapturing destinations/configuration. A positively adopted
+active allowance or recapturing destinations/configuration. An accepted,
+nonregressing newer policy observation that changes an exhausted root to within
+both known limits MUST expedite available original numeric-held phases through
+that same coalesced descriptor queue. The observation MUST NOT grant execution,
+end the inactive interval, replace original custody or bypass independent holds;
+native writer entry still decides admission against the latest account. This
+observation-driven hint does not establish policy-publication notification,
+cross-runtime convergence or fair root-wide release. A positively adopted
 numeric denial for that exact unissued phase MUST exclude held time from the
 response-persistence and whole-turn allowances. Whole-turn inactivity MUST share
 one earliest interval with overlapping human, provider-budget and peer waits;
