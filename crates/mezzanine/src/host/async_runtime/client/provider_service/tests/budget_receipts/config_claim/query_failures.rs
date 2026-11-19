@@ -7,6 +7,7 @@ async fn budget_config_query_failure_after_hold_consumes_active_time() {
         for mode in [
             "capture",
             "panic",
+            "read-error",
             "drop-work",
             "drop-denial",
             "expired-denial",
@@ -115,10 +116,32 @@ async fn qualify(theme: bool, mode: &str) {
                 drop(query);
             } else {
                 let failure = query.failure_capture();
+                // Fail the real writer-ordered observation at BEGIN IMMEDIATE,
+                // not capture/preparation. The existing store timeout is 250ms;
+                // retain the original lock until the original worker returns.
+                let lock = (mode == "read-error").then(|| {
+                    let connection = rusqlite::Connection::open(store.path()).unwrap();
+                    connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+                    connection
+                });
                 let joined = tokio::task::spawn_blocking(move || query.execute()).await;
+                if let Some(connection) = lock {
+                    connection.execute_batch("ROLLBACK").unwrap();
+                }
                 if mode == "panic" {
                     assert!(joined.unwrap_err().is_panic());
                     assert!(service.fail_budget_activity_read(failure));
+                } else if mode == "read-error" {
+                    let failed = joined.unwrap();
+                    assert!(
+                        failed
+                            .read_error_for_tests()
+                            .unwrap()
+                            .message()
+                            .contains("locked")
+                    );
+                    assert!(!failed.writer_claimed_for_tests());
+                    assert!(!service.finish_budget_config_phase(*failed).await.unwrap());
                 } else {
                     let denied = joined.unwrap();
                     assert!(!denied.writer_claimed_for_tests());

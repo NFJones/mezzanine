@@ -188,6 +188,13 @@ impl RuntimeBudgetNativeClaim {
     pub(crate) fn writer_claimed_for_tests(&self) -> bool {
         self.reservation.intent.0.load(Ordering::SeqCst) == 2
     }
+
+    /// Read-only evidence of the original accounting transaction failure.
+    /// This does not adopt the observation or release its reservation.
+    #[cfg(test)]
+    pub(crate) fn read_error_for_tests(&self) -> Option<&MezError> {
+        self.read.observed.as_ref().err()
+    }
 }
 
 impl RuntimeBudgetNativeClaimWork {
