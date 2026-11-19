@@ -190,8 +190,6 @@ impl RuntimeSessionService {
             defer_external_actions,
         } = continuation;
         let turn = &retained_turn;
-        let model_profile = &retained_profile;
-        let provider_id = retained_provider.as_str();
         let turn_id = turn.turn_id.as_str();
         if self.agent_turn_is_human_paused(turn_id) {
             return self.retain_human_paused_execution(
@@ -221,24 +219,62 @@ impl RuntimeSessionService {
                 .await?
         };
         terminal_observations.observe(&execution);
-        let mcp_discovery_actions_executed =
-            self.execute_running_mcp_discovery_actions_for_turn(turn, &mut execution)?;
-        terminal_observations.observe(&execution);
-        let _list_agents_actions_executed =
-            self.execute_running_list_agents_actions_for_turn(turn, &mut execution)?;
-        terminal_observations.observe(&execution);
+        let count = skill_actions_executed
+            .saturating_add(message_actions_executed)
+            .saturating_add(network_actions_executed);
+        let response = ResponseContinuation {
+            turn: retained_turn,
+            model_profile: retained_profile,
+            provider_id: retained_provider,
+            execution,
+            observations: terminal_observations,
+            defer_external_actions,
+        };
+        use super::super::metadata_effects::RuntimeMetadataEffectFamily;
+        if !RuntimeMetadataEffectFamily::McpDiscovery.has_evidence(&response.execution)
+            && !RuntimeMetadataEffectFamily::AgentDiscovery.has_evidence(&response.execution)
+        {
+            return Box::pin(self.resume_agent_provider_execution_after_metadata(response, count))
+                .await;
+        }
+        Box::pin(self.resume_agent_provider_execution_at_metadata(
+            response,
+            count,
+            super::super::metadata_effects::RuntimeMetadataEffectFamily::McpDiscovery,
+        ))
+        .await
+    }
+
+    /// Consumes the original suffix after both metadata family positions.
+    /// This cannot reenter accounting, chronology, skills, messages or network.
+    pub(super) async fn resume_agent_provider_execution_after_metadata(
+        &mut self,
+        response: ResponseContinuation,
+        actions_before_metadata: usize,
+    ) -> Result<AgentTurnExecution> {
+        let ResponseContinuation {
+            turn: retained_turn,
+            model_profile: retained_profile,
+            provider_id: retained_provider,
+            mut execution,
+            observations: mut terminal_observations,
+            defer_external_actions,
+        } = response;
+        let turn = &retained_turn;
+        let model_profile = &retained_profile;
+        let provider_id = retained_provider.as_str();
+        let expected = self.metadata_suffix_predecessor(turn, &execution)?;
         let mcp_actions_executed = if defer_external_actions {
-            self.queue_running_mcp_actions_for_turn(turn, &mut execution)?
+            self.queue_running_mcp_actions_for_turn(turn, &mut execution)
         } else {
             self.execute_running_mcp_actions_for_turn_async(turn, &mut execution)
-                .await?
+                .await
         };
         terminal_observations.observe(&execution);
-        let actions_before_spawn = skill_actions_executed
-            .saturating_add(message_actions_executed)
-            .saturating_add(network_actions_executed)
-            .saturating_add(mcp_discovery_actions_executed)
-            .saturating_add(mcp_actions_executed);
+        self.observe_retained_config_suffix(&turn.turn_id, &execution, &terminal_observations);
+        let mcp_actions_executed =
+            self.settle_metadata_suffix_step(turn, expected, &execution, mcp_actions_executed)?;
+        let actions_before_spawn = actions_before_metadata.saturating_add(mcp_actions_executed);
         let needs_fork = execution.terminal_state == AgentTurnState::Running
             && execution
                 .response
@@ -263,7 +299,7 @@ impl RuntimeSessionService {
             && needs_fork
             && let Some(read) = self.prepare_subagent_fork_read_work(&turn.agent_id)?
         {
-            self.queue_provider_settlement_phase(
+            let generation = self.queue_provider_settlement_phase(
                 turn,
                 model_profile,
                 provider_id,
@@ -273,6 +309,13 @@ impl RuntimeSessionService {
                 Some(read),
                 None,
             )?;
+            if let Some(source) = self
+                .agent
+                .retained_metadata_continuations
+                .get_mut(&turn.turn_id)
+            {
+                source.fork_generation = Some(generation);
+            }
             return Ok(execution);
         }
         Box::pin(
@@ -320,20 +363,32 @@ impl RuntimeSessionService {
                 terminal_observations.results(),
             );
         }
+        let expected = self.metadata_suffix_predecessor(turn, &execution)?;
         let spawn_actions_executed = self.execute_running_spawn_actions_for_turn_with_fork(
             turn,
             &mut execution,
             prepared_fork
                 .as_ref()
                 .map(|(read, snapshot)| (read, snapshot)),
-        )?;
+        );
         terminal_observations.observe(&execution);
+        self.observe_retained_config_suffix(turn_id, &execution, &terminal_observations);
+        let spawn_actions_executed =
+            self.settle_metadata_suffix_step(turn, expected, &execution, spawn_actions_executed)?;
         // Capture the actual joined source before later asynchronous siblings
         // settle; its waiting result must not block their ordered publication.
         self.retain_joined_parent_execution(turn, &execution)?;
+        let expected = self.metadata_suffix_predecessor(turn, &execution)?;
         let close_agent_actions_executed =
-            self.execute_running_close_agent_actions_for_turn(turn, &mut execution)?;
+            self.execute_running_close_agent_actions_for_turn(turn, &mut execution);
         terminal_observations.observe(&execution);
+        self.observe_retained_config_suffix(turn_id, &execution, &terminal_observations);
+        let close_agent_actions_executed = self.settle_metadata_suffix_step(
+            turn,
+            expected,
+            &execution,
+            close_agent_actions_executed,
+        )?;
         Box::pin(
             self.resume_agent_provider_execution_at_config(ConfigContinuation {
                 response: ResponseContinuation {
@@ -353,32 +408,95 @@ impl RuntimeSessionService {
         .await
     }
 
+    /// Capture the exact predecessor before a post-metadata executor mutates
+    /// it. A newer or foreign canonical execution is not an adoption witness.
+    fn metadata_suffix_predecessor(
+        &self,
+        turn: &AgentTurnRecord,
+        execution: &AgentTurnExecution,
+    ) -> Result<Option<AgentTurnExecution>> {
+        if !self
+            .agent
+            .retained_metadata_continuations
+            .contains_key(&turn.turn_id)
+        {
+            return Ok(None);
+        }
+        if self.agent_turn_executions().get(&turn.turn_id) != Some(execution) {
+            return Err(super::super::MezError::invalid_state(
+                "metadata suffix differs from canonical execution",
+            ));
+        }
+        self.ensure_completion_settlement_source_current(turn, execution)?;
+        Ok(Some(execution.clone()))
+    }
+
+    /// Retain the actual partial result even on an executor error. Publication
+    /// still requires the captured predecessor; its failure is not a reason to
+    /// replace the earlier executor error or to repeat the action.
+    fn settle_metadata_suffix_step(
+        &mut self,
+        turn: &AgentTurnRecord,
+        expected: Option<AgentTurnExecution>,
+        execution: &AgentTurnExecution,
+        executed: Result<usize>,
+    ) -> Result<usize> {
+        let publication = match expected {
+            Some(expected) if &expected != execution => {
+                self.publish_config_phase_execution(turn, &expected, execution)
+            }
+            _ => Ok(()),
+        };
+        let executed = executed?;
+        publication?;
+        Ok(executed)
+    }
+
     /// Reports exact retained progress, not permission to dispatch its suffix.
     pub(crate) fn retained_config_continuation_turn_ids(&self) -> impl Iterator<Item = &String> {
-        self.agent.retained_config_continuations.keys()
+        self.agent
+            .retained_config_continuations
+            .keys()
+            .chain(self.agent.retained_metadata_continuations.keys())
     }
 
     pub(crate) fn retained_config_continuation_owns_turn(&self, turn_id: &str) -> bool {
         self.agent
             .retained_config_continuations
             .contains_key(turn_id)
+            || self
+                .agent
+                .retained_metadata_continuations
+                .contains_key(turn_id)
     }
 
     /// Detached owners need no poll until attachment; stale binding/ledger
     /// owners still need retirement. Human Pause never supplies resume authority.
     pub(crate) fn retained_config_continuation_recovery_needed(&self) -> bool {
         self.agent
-            .retained_config_continuations
-            .iter()
-            .any(|(id, source)| {
-                !self.retained_config_binding_current(&source.response.turn)
-                    || (self.session.layout_owner_client_id().is_some()
-                        && !self.agent_turn_is_human_paused(id)
-                        && !self.agent_provider_failure_is_refused(id))
+            .retained_metadata_continuations
+            .values()
+            .any(|source| {
+                let turn = &source.response.turn;
+                (self
+                    .agent_provider_persistence_generation(&turn.turn_id)
+                    .is_none()
+                    || self.budget_persistence_claim_is_quiescent(&turn.turn_id))
+                    && !self.retained_config_binding_current(turn)
             })
+            || self
+                .agent
+                .retained_config_continuations
+                .iter()
+                .any(|(id, source)| {
+                    !self.retained_config_binding_current(&source.response.turn)
+                        || (self.session.layout_owner_client_id().is_some()
+                            && !self.agent_turn_is_human_paused(id)
+                            && !self.agent_provider_failure_is_refused(id))
+                })
     }
 
-    fn retained_config_binding_current(&self, original: &AgentTurnRecord) -> bool {
+    pub(super) fn retained_config_binding_current(&self, original: &AgentTurnRecord) -> bool {
         self.agent_turn_ledger()
             .turn(&original.turn_id)
             .is_some_and(|current| {
@@ -402,10 +520,18 @@ impl RuntimeSessionService {
         &self,
         turn_id: &str,
     ) -> Option<(AgentTurnExecution, Vec<super::super::ActionResult>)> {
-        let source = self.agent.retained_config_continuations.get(turn_id)?;
+        let response = if let Some(source) = self.agent.retained_config_continuations.get(turn_id) {
+            &source.response
+        } else {
+            &self
+                .agent
+                .retained_metadata_continuations
+                .get(turn_id)?
+                .response
+        };
         Some((
-            source.response.execution.clone(),
-            source.response.observations.results().to_vec(),
+            response.execution.clone(),
+            response.observations.results().to_vec(),
         ))
     }
 
@@ -419,13 +545,14 @@ impl RuntimeSessionService {
     /// async actor reconciliation. Cache divergence refuses dispatch; binding
     /// loss interrupts only the original turn, never its replacement pane.
     pub(crate) async fn resume_retained_config_continuations(&mut self) -> Result<usize> {
+        let metadata_retired = self.reconcile_retained_metadata_continuations()?;
         let ids = self
             .agent
             .retained_config_continuations
             .keys()
             .cloned()
             .collect::<Vec<_>>();
-        let mut resumed = 0usize;
+        let mut resumed = metadata_retired;
         for id in ids {
             let source = &self.agent.retained_config_continuations[&id];
             let original = source.response.turn.clone();
@@ -704,6 +831,7 @@ impl RuntimeSessionService {
             let (generation, issuance) = self.mark_agent_provider_persistence_phase(turn_id);
             let work = RuntimeAgentProviderPersistenceWork {
                 config_effect: false,
+                metadata_effect: false,
                 issuance,
                 #[cfg(test)]
                 panic_at_effect_for_tests: None,
@@ -773,10 +901,11 @@ impl RuntimeSessionService {
         actions_before_spawn: usize,
         fork_read: Option<crate::runtime::control::RuntimeSubagentForkReadWork>,
         bookkeeping_read: Option<crate::runtime::RuntimeBookkeepingTranscriptReadWork>,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         let (generation, issuance) = self.mark_agent_provider_persistence_phase(&turn.turn_id);
         let work = RuntimeAgentProviderPersistenceWork {
             config_effect: false,
+            metadata_effect: false,
             issuance,
             #[cfg(test)]
             panic_at_effect_for_tests: None,
@@ -800,7 +929,8 @@ impl RuntimeSessionService {
             actions_executed_before_persistence: actions_before_spawn,
             settled_action_results_before_persistence: observations.results().to_vec(),
         };
-        self.queue_provider_persistence_work(work)
+        self.queue_provider_persistence_work(work)?;
+        Ok(generation)
     }
 
     /// Applies checked fork history or settled memory/issue results at their family boundary.
@@ -815,7 +945,7 @@ impl RuntimeSessionService {
             execution_failure: _,
             context,
             turn,
-            generation: _,
+            generation,
             model_profile,
             provider_id,
             mut execution,
@@ -859,6 +989,16 @@ impl RuntimeSessionService {
         let mut terminal_observations = RuntimeTerminalActionObservations::default();
         terminal_observations.observe_results(&settled_action_results_before_persistence);
         if let Some(read) = fork_read {
+            let id = turn.turn_id.clone();
+            let metadata_owner = self.agent.retained_metadata_continuations.get(&id);
+            if metadata_owner.is_some_and(|source| {
+                source.fork_generation != Some(generation) || source.response.execution != execution
+            }) {
+                return Err(super::super::MezError::invalid_state(
+                    "fork outcome differs from retained metadata suffix",
+                ));
+            }
+            let owns_metadata_suffix = metadata_owner.is_some();
             let snapshot = fork_snapshot
                 .ok_or_else(|| {
                     super::super::MezError::invalid_state(
@@ -866,8 +1006,8 @@ impl RuntimeSessionService {
                     )
                 })?
                 .map_err(super::super::MezError::invalid_state);
-            return Box::pin(
-                self.resume_agent_provider_execution_at_spawn(SpawnContinuation {
+            let result = Box::pin(self.resume_agent_provider_execution_at_spawn(
+                SpawnContinuation {
                     response: ResponseContinuation {
                         turn,
                         model_profile,
@@ -878,9 +1018,13 @@ impl RuntimeSessionService {
                     },
                     actions_before_spawn: actions_executed_before_persistence,
                     prepared_fork: Some((read, snapshot)),
-                }),
-            )
+                },
+            ))
             .await;
+            if result.is_ok() && owns_metadata_suffix {
+                self.agent.retained_metadata_continuations.remove(&id);
+            }
+            return result;
         }
         let expected = execution.clone();
         let memory_actions_executed = memory_results.len();
@@ -997,6 +1141,7 @@ impl RuntimeSessionService {
             let (generation, issuance) = self.mark_agent_provider_persistence_phase(&turn.turn_id);
             let work = RuntimeAgentProviderPersistenceWork {
                 config_effect: false,
+                metadata_effect: false,
                 issuance,
                 #[cfg(test)]
                 panic_at_effect_for_tests: None,

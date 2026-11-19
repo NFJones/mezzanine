@@ -555,6 +555,9 @@ pub struct RuntimeAgentProviderPersistenceWork {
     /// Claim-only config phases return to the actor; the SQLite worker must
     /// never execute their diagnostic execution snapshot.
     pub(crate) config_effect: bool,
+    /// Claim-only metadata phase. Mutually exclusive with config_effect; its
+    /// diagnostic snapshot must never execute on the SQLite worker.
+    pub(crate) metadata_effect: bool,
     /// Running turn that owns every action in the execution.
     pub turn: AgentTurnRecord,
     /// Exact persistence settlement generation for rejecting late worker results.

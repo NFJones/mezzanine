@@ -213,6 +213,7 @@ impl RuntimeSessionService {
                     self.clear_agent_provider_persistence_pending(turn_id);
                 }
                 self.agent.retained_config_continuations.remove(turn_id);
+                self.agent.retained_metadata_continuations.remove(turn_id);
             }
             let pending = self
                 .agent

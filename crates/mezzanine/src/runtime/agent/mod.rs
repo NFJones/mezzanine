@@ -557,6 +557,9 @@ pub(crate) struct RuntimeAgentComponent {
     agent_turn_config_change_successes: BTreeMap<String, BTreeMap<String, ActionResult>>,
     /// Original unissued config-family suffix, at most one per active turn.
     retained_config_continuations: BTreeMap<String, provider_execution::ConfigContinuation>,
+    /// Earlier original metadata-family source, sharing the persistence lane,
+    /// not a second queue or a cache from which work can be reconstructed.
+    retained_metadata_continuations: BTreeMap<String, provider_execution::MetadataContinuation>,
     /// Pre-shell hooks already completed for an action.
     agent_pre_shell_hook_completions: BTreeSet<RuntimeAgentPreShellHookCompletion>,
     /// Effective provider model profile retained for each active turn.
@@ -4329,6 +4332,7 @@ impl RuntimeSessionService {
         mut work: super::agent_state::RuntimeAgentProviderPersistenceWork,
     ) -> Result<()> {
         if !work.config_effect
+            && !work.metadata_effect
             && work.fork_read.is_none()
             && work.bookkeeping_read.is_none()
             && let Err(error) = self.agent.persistence_custody.reserve(&work)
@@ -4345,7 +4349,7 @@ impl RuntimeSessionService {
             && owner.generation == work.generation
             && owner.issuance == work.issuance
         {
-            if work.config_effect {
+            if work.config_effect || work.metadata_effect {
                 owner.budget_claim = work.budget_claim.clone();
             } else {
                 work.budget_claim = owner.budget_claim.clone();

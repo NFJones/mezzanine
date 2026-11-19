@@ -123,9 +123,11 @@ the original pass; a prior grant covers only one action. Pause, Stop, rebinding,
 expiry, operational faults and divergent canonical evidence remain independent
 gates. Ordinary failed results preserve sibling eligibility, while executor or
 publication errors retain actual evidence and close the pass without replay.
-Metadata reads do not start MCP transports or grant tools. This is a direct
-service boundary only: legacy response ordering is unchanged, and actor-owned
-suspension, held-time accounting and automatic release are not yet connected.
+Metadata reads do not start MCP transports or grant tools. In the staged actor
+transport, the original response stays at the same family position while the
+existing persistence worker observes accounting. Only a collected numeric
+denial parks its allowance. This does not activate production enforcement or
+qualify automatic root-wide release.
 Rejected finalization does not disarm the original context's stack custody.
 Its first valid original-subject expense can still be retained; the sticky
 conflict continues to refuse checkpointing and acknowledgment.

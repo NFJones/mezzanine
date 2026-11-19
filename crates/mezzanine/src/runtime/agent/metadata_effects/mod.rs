@@ -23,6 +23,25 @@ pub(crate) enum RuntimeMetadataEffectFamily {
 }
 
 impl RuntimeMetadataEffectFamily {
+    /// Evidence presence only, not validity or dispatch permission. Inspect both
+    /// sides so missing/mislabeled rows cannot bypass admission validation.
+    pub(in crate::runtime::agent) fn has_evidence(self, execution: &AgentTurnExecution) -> bool {
+        execution
+            .action_results
+            .iter()
+            .any(|result| self.matches_type(result.action_type))
+            || execution
+                .response
+                .action_batch
+                .as_ref()
+                .is_some_and(|batch| {
+                    batch
+                        .actions
+                        .iter()
+                        .any(|action| self.matches_action(action))
+                })
+    }
+
     fn matches_type(self, action_type: &str) -> bool {
         match self {
             Self::McpDiscovery => matches!(action_type, "mcp_server_search" | "mcp_server_get"),

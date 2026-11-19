@@ -5,6 +5,20 @@
 use super::*;
 use crate::runtime::agent::metadata_effects::RuntimeMetadataEffectExecution;
 
+impl RuntimeBudgetNativeClaim {
+    /// A stale writer result cannot fail or advance a successor's phase, even
+    /// if both phases belong to the same turn and have identical action text.
+    pub(in crate::runtime::agent) fn matches_metadata_source(
+        &self,
+        source: &RuntimeMetadataEffectExecution,
+    ) -> bool {
+        matches!(&self.source, ClaimSource::Metadata { offer, .. }
+            if offer.ptr_eq(&Arc::downgrade(&source.budget_offer)))
+            && self.reservation.intent == source.budget_claim
+            && self.read.work.turn == source.turn
+    }
+}
+
 pub(in crate::runtime::agent) struct RuntimeBudgetMetadataEffectPermit {
     offer: Weak<()>,
     claim: RuntimeBudgetEffectClaim,
@@ -86,11 +100,47 @@ impl RuntimeSessionService {
             return Ok(None);
         }
         let transaction_ok = read.observed.is_ok();
+        let numerically_denied = read.observed.as_ref().is_ok_and(|state| {
+            state.limits.is_some_and(|limits| {
+                limits.input.exhausted(state.known.input)
+                    || limits.output.exhausted(state.known.output)
+            })
+        });
         if !self.apply_budget_activity_read(*read)
             || !transaction_ok
             || self.budget_activity_operationally_inhibits_turn(&source.turn.turn_id)
             || !self.metadata_budget_source_is_current(source)
         {
+            return Ok(None);
+        }
+        // Only an adopted successful pre-claim numeric denial on the exact
+        // actor-retained phase earns inactive time. A direct pass or failed
+        // observation does not; genuinely writer-claimed work remains active.
+        if numerically_denied && reservation.intent.0.load(Ordering::SeqCst) == 1 {
+            // The source check precedes this clock read. Do not credit an
+            // allowance that expired while adopting the observation.
+            let now = crate::runtime::current_unix_millis();
+            if self
+                .agent_turn_ledger()
+                .turn(&source.turn.turn_id)
+                .is_some_and(|turn| {
+                    turn.deadline_at_unix_millis == 0 || now < turn.deadline_at_unix_millis
+                })
+                && let Some(owner) = self
+                    .agent
+                    .agent_provider_persistence_generations
+                    .get_mut(&source.turn.turn_id)
+                && owner.matches_turn(&source.turn)
+                && owner.issuance.unclaimed()
+                && owner.budget_claim.as_ref() == Some(&reservation.intent)
+                && owner
+                    .budget_work
+                    .as_ref()
+                    .is_some_and(|work| work.metadata_effect && !work.config_effect)
+            {
+                owner.budget_held = true;
+                self.park_agent_turn_deadline(&source.turn.turn_id, now);
+            }
             return Ok(None);
         }
         let next = source.next_budget_effect()?;

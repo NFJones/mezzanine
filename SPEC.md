@@ -16728,9 +16728,16 @@ family eligibility survives an ordinary Failed result, never initially Failed
 input or an executor/publication error. Uncertain exits MUST retain actual
 results and both the first cause and any separate publication failure, closing
 that pass against replay. Safe metadata lookup MUST NOT start MCP transport or
-grant tools. Legacy response-family positions remain unchanged; this direct port
-does not establish retained actor transport, held-time credit, automatic release
-or production budget activation.
+grant tools. When the staged assembly is enabled, the actor MUST retain the
+original pass at its existing response-family position and use the supervised
+persistence lane only for its accounting observation. The returned claim MUST
+be qualified against that same pass before execution or local refusal. Only a
+collected preclaim numeric denial can park the original allowance; in-flight
+observations do not earn inactive time. A fallible suffix MUST preserve the
+settled prefix without replay, and legitimate suffix changes MUST publish
+against the exact canonical predecessor. Disabled assembly preserves legacy
+ordering and execution. This transport does not establish root-wide automatic
+release, approved-action qualification or production budget activation.
 
 For an already-retained config phase, the staged supervised persistence port
 MUST run only the accounting observation off actor and transfer the exact sealed

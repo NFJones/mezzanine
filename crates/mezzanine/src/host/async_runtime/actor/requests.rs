@@ -3280,11 +3280,11 @@ impl AsyncRuntimeSessionActor {
                     .provider_persistence
                     .get(&turn)
                     .is_some_and(|clock| clock.expired(tokio::time::Instant::now()));
-                if claim.is_config_effect() {
+                if claim.is_inline_effect() {
                     let result = if expired {
                         Ok(false)
                     } else {
-                        Box::pin(self.service.finish_budget_config_phase(*claim)).await
+                        Box::pin(self.service.finish_budget_inline_phase(*claim)).await
                     };
                     // The original query/result has now released its cell.
                     // Coalesced policy debt may offer that same descriptor,

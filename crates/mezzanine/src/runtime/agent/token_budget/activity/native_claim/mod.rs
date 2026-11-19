@@ -185,8 +185,15 @@ impl ClaimSource {
 }
 
 impl RuntimeBudgetNativeClaim {
-    pub(crate) fn is_config_effect(&self) -> bool {
-        matches!(self.source, ClaimSource::Config { .. })
+    pub(crate) fn is_inline_effect(&self) -> bool {
+        matches!(
+            self.source,
+            ClaimSource::Config { .. } | ClaimSource::Metadata { .. }
+        )
+    }
+
+    pub(in crate::runtime::agent) fn is_metadata_effect(&self) -> bool {
+        matches!(self.source, ClaimSource::Metadata { .. })
     }
     /// Original source identity for settling only its actor offer bookkeeping.
     pub(crate) fn subject(&self) -> (&str, &str) {
@@ -277,6 +284,9 @@ impl RuntimeSessionService {
         &mut self,
         offered: &crate::runtime::RuntimeAgentProviderPersistenceWork,
     ) -> RuntimeBudgetNativeClaimPreparation {
+        if offered.metadata_effect {
+            return self.prepare_budget_metadata_phase(offered);
+        }
         if offered.config_effect {
             return self.prepare_budget_config_phase(offered);
         }

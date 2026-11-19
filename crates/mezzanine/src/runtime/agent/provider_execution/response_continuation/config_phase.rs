@@ -246,6 +246,7 @@ impl RuntimeSessionService {
         let work = RuntimeAgentProviderPersistenceWork {
             issuance,
             config_effect: true,
+            metadata_effect: false,
             #[cfg(test)]
             panic_at_effect_for_tests: None,
             budget_claim: Some(budget_claim),
@@ -538,6 +539,14 @@ impl RuntimeSessionService {
                 .observe_results(observations.results());
             source.response.observations.observe(execution);
         }
+        if let Some(source) = self.agent.retained_metadata_continuations.get_mut(turn) {
+            source.response.execution = execution.clone();
+            source
+                .response
+                .observations
+                .observe_results(observations.results());
+            source.response.observations.observe(execution);
+        }
     }
 
     fn validate_config_phase_source(&self, source: &ConfigContinuation) -> Result<()> {
@@ -553,7 +562,7 @@ impl RuntimeSessionService {
     /// Completion groups stage their own canonical transition. The no-group
     /// case still needs the same guarded projection, never an overwrite of a
     /// divergent actor source or permission inferred from matching IDs.
-    fn publish_config_phase_execution(
+    pub(in crate::runtime::agent::provider_execution) fn publish_config_phase_execution(
         &mut self,
         turn: &mez_agent::AgentTurnRecord,
         expected: &mez_agent::AgentTurnExecution,

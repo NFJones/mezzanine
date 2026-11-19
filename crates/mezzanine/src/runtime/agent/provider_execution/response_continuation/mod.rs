@@ -11,6 +11,22 @@ use super::super::{AgentTurnExecution, AgentTurnRecord, ModelProfile};
 use crate::error::Result;
 
 mod config_phase;
+mod metadata_phase;
+
+/// Original position before MCP directory lookup or agent discovery. Only its
+/// nonclone pass can consume a writer permit; response is diagnostic/suffix
+/// custody and never a substitute pass.
+#[derive(Debug)]
+pub(in crate::runtime::agent) struct MetadataContinuation {
+    pub(in crate::runtime::agent) response: ResponseContinuation,
+    pub(in crate::runtime::agent) actions_before_metadata: usize,
+    pub(in crate::runtime::agent) family:
+        super::super::metadata_effects::RuntimeMetadataEffectFamily,
+    pub(in crate::runtime::agent) metadata:
+        super::super::metadata_effects::RuntimeMetadataEffectExecution,
+    /// Exact read-only successor generation; never a metadata grant.
+    pub(super) fork_generation: Option<u64>,
+}
 
 /// Original post-ingestion source and actor observation order, before local
 /// action families. Captured settings and identity travel with the execution;

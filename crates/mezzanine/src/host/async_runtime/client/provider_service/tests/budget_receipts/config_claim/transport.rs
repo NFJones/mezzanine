@@ -5,12 +5,29 @@ use crate::host::async_runtime::{
     persistence_retirement::ProviderPhaseCustody, run_async_persistence_side_effect_service,
 };
 
-/// A local prefix must settle at real Completed ingress, then the frozen theme
-/// group crosses the original accounting reader and actor effect boundary once.
+/// Real Completed ingress parks the discovery prefix at its own claim boundary.
+/// After it settles, the frozen theme group crosses the original accounting
+/// reader and actor effect boundary once.
 /// This does not manufacture a completion group or qualify stored-message
 /// receipt ownership; that mixed-source seam has separate coverage requirements.
 #[tokio::test]
 async fn budget_config_transport_mixed_prefix_keeps_atomic_theme_group() {
+    qualify_mixed_prefix(false, false).await;
+}
+
+#[tokio::test]
+async fn budget_config_transport_metadata_survives_fork_read() {
+    qualify_mixed_prefix(true, false).await;
+}
+
+/// A returned publication fault must preserve the real spawn result and stop
+/// the unissued config suffix, including when the fork descriptor is redelivered.
+#[tokio::test]
+async fn budget_config_transport_retains_spawn_result_after_publication_fault() {
+    qualify_mixed_prefix(true, true).await;
+}
+
+async fn qualify_mixed_prefix(fork: bool, fault: bool) {
     let Prepared {
         mut service,
         dispatch,
@@ -26,8 +43,40 @@ async fn budget_config_transport_mixed_prefix_keeps_atomic_theme_group() {
     layers[0].path = Some(path.join("config.toml"));
     let primary_text = layers[0].text.clone();
     service.replace_config_layers_async(layers).await.unwrap();
+    let child = service
+        .execute_spawn_action_for_turn(
+            &dispatch.turn,
+            &mez_agent::AgentAction {
+                id: "fixture-owned-child".into(),
+                payload: mez_agent::AgentActionPayload::SpawnAgent {
+                    role: "default".into(),
+                    placement: "new-window".into(),
+                    cooperation_mode: "explore-only".into(),
+                    read_scopes: None,
+                    write_scopes: None,
+                    session_mode: None,
+                    size: None,
+                    reasoning_effort: None,
+                    lifetime: mez_agent::SubagentLifetime::Persistent,
+                    objective: Some("idle budget transport fixture".into()),
+                    task_prompt: String::new(),
+                },
+            },
+        )
+        .unwrap();
+    let spawned: serde_json::Value =
+        serde_json::from_str(child.structured_content_json.as_deref().unwrap()).unwrap();
+    let child_id = spawned["spawn"]["agent"]["id"].as_str().unwrap().to_owned();
+    assert!(service.persistent_subagent(&child_id).is_some());
+    let middle = if fork {
+        serde_json::json!({"type":"spawn_agent","role":"default","session":"fork",
+            "lifetime":"persistent","objective":"forked fixture","task_prompt":""})
+    } else {
+        serde_json::json!({"type":"close_agent","agent_id":child_id})
+    };
     let response = parsed_config_execution(&dispatch, serde_json::json!([
         {"type":"list_agents","agent_type":"all","scope":"project"},
+        middle,
         {"type":"config_change","setting_path":"theme.aliases.primary","operation":"set","value":"#112233"},
         {"type":"config_change","setting_path":"theme.aliases.secondary","operation":"set","value":"#445566"}
     ])).await;
@@ -39,6 +88,9 @@ async fn budget_config_transport_mixed_prefix_keeps_atomic_theme_group() {
     );
     let original_request = response.request.clone();
     let original_raw = response.response.raw_text.clone();
+    if fault {
+        service.inject_config_phase_fault_for_tests(&dispatch.turn.turn_id, "spawn_publication");
+    }
     let config_events = |service: &RuntimeSessionService| {
         service
             .event_log()
@@ -70,12 +122,90 @@ async fn budget_config_transport_mixed_prefix_keeps_atomic_theme_group() {
                     matches!(effect, RuntimeSideEffect::SettleAgentProviderPersistence { work }
                     if work.turn.turn_id == dispatch.turn.turn_id)
                 });
-            assert_eq!(offered.len(), 1, "mixed prefix must reach config entry");
+            assert_eq!(offered.len(), 1, "mixed prefix must first reach discovery");
+            let RuntimeSideEffect::SettleAgentProviderPersistence { work: metadata } =
+                offered.remove(0)
+            else {
+                unreachable!()
+            };
+            assert!(metadata.metadata_effect && !metadata.config_effect);
+            assert_eq!(metadata.execution.request, original_request);
+            assert_eq!(metadata.execution.response.raw_text, original_raw);
+            assert!(
+                metadata
+                    .settled_action_results_before_persistence
+                    .is_empty()
+            );
+            assert!(
+                metadata
+                    .execution
+                    .action_results
+                    .iter()
+                    .all(|result| { result.status == mez_agent::ActionStatus::Running })
+            );
+            let phase = ProviderPhaseCustody::default();
+            assert_eq!(
+                phase
+                    .execute(&handle, metadata.clone())
+                    .await
+                    .unwrap()
+                    .failed,
+                0
+            );
+            assert_eq!(phase.execute(&handle, metadata).await.unwrap().failed, 0);
+            let effects = handle.drain_persistence_side_effects(128).await.unwrap();
+            let (mut offered, other): (Vec<_>, Vec<_>) = effects.into_iter().partition(|effect| {
+                matches!(effect, RuntimeSideEffect::SettleAgentProviderPersistence { work }
+                    if work.turn.turn_id == dispatch.turn.turn_id)
+            });
+            retained.extend(other);
+            if fork {
+                assert_eq!(offered.len(), 1, "discovery must yield to the fork read");
+                let RuntimeSideEffect::SettleAgentProviderPersistence { work } = offered.remove(0)
+                else {
+                    unreachable!()
+                };
+                assert!(work.fork_read.is_some() && !work.metadata_effect && !work.config_effect);
+                assert_eq!(
+                    work.execution.action_results[0].status,
+                    mez_agent::ActionStatus::Succeeded
+                );
+                assert_eq!(
+                    work.execution.action_results[1].status,
+                    mez_agent::ActionStatus::Running
+                );
+                let duplicate = work.clone();
+                assert_eq!(phase.execute(&handle, work).await.unwrap().failed, 0);
+                assert_eq!(phase.execute(&handle, duplicate).await.unwrap().failed, 0);
+                let effects = handle.drain_persistence_side_effects(128).await.unwrap();
+                let (next, other): (Vec<_>, Vec<_>) = effects.into_iter().partition(|effect| {
+                    matches!(effect, RuntimeSideEffect::SettleAgentProviderPersistence { work }
+                        if work.turn.turn_id == dispatch.turn.turn_id)
+                });
+                offered = next;
+                retained.extend(other);
+            }
+            if fault {
+                assert!(offered.is_empty(), "failed suffix must not offer config");
+                assert!(
+                    !retained
+                        .iter()
+                        .any(|effect| matches!(effect, RuntimeSideEffect::PersistConfig { .. }))
+                );
+                assert!(!path.join("config.toml").exists());
+                handle.queue_runtime_side_effects(retained).await.unwrap();
+                return;
+            }
+            assert_eq!(
+                offered.len(),
+                1,
+                "settled discovery must reach config entry once"
+            );
             let RuntimeSideEffect::SettleAgentProviderPersistence { work } = offered.remove(0)
             else {
                 unreachable!()
             };
-            assert!(work.config_effect);
+            assert!(work.config_effect && !work.metadata_effect);
             assert_eq!(work.execution.request, original_request);
             assert_eq!(work.execution.response.raw_text, original_raw);
             assert_eq!(work.execution.action_results[0].action_type, "list_agents");
@@ -85,16 +215,23 @@ async fn budget_config_transport_mixed_prefix_keeps_atomic_theme_group() {
             );
             assert_eq!(
                 work.settled_action_results_before_persistence,
-                vec![work.execution.action_results[0].clone()]
+                work.execution.action_results[..2]
+            );
+            assert_eq!(
+                work.execution.action_results[1].action_type,
+                if fork { "spawn_agent" } else { "close_agent" }
+            );
+            assert_eq!(
+                work.execution.action_results[1].status,
+                mez_agent::ActionStatus::Succeeded
             );
             assert!(
-                work.execution.action_results[1..]
+                work.execution.action_results[2..]
                     .iter()
                     .all(|result| result.status == mez_agent::ActionStatus::Running)
             );
             assert!(!path.join("config.toml").exists());
             std::fs::write(path.join("config.toml"), primary_text).unwrap();
-            let phase = ProviderPhaseCustody::default();
             let duplicate = work.clone();
             assert_eq!(phase.execute(&handle, work).await.unwrap().failed, 0);
             let mut completed = handle.drain_persistence_side_effects(128).await.unwrap();
@@ -161,6 +298,25 @@ async fn budget_config_transport_mixed_prefix_keeps_atomic_theme_group() {
         .get(&dispatch.turn.turn_id)
         .cloned();
     let after_reload = config_events(&exit.service);
+    let child_closed = exit.service.persistent_subagent(&child_id).is_none();
+    let fork_child_present = settled.as_ref().and_then(|execution| {
+        let payload = execution
+            .action_results
+            .get(1)?
+            .structured_content_json
+            .as_deref()?;
+        let payload: serde_json::Value = serde_json::from_str(payload).ok()?;
+        let id = payload["spawn"]["agent"]["id"].as_str()?;
+        Some(id != child_id && exit.service.persistent_subagent(id).is_some())
+    });
+    let retained_failure = exit
+        .service
+        .provider_failure_cause_for_tests(&dispatch.turn.turn_id)
+        .map(|cause| cause.message().to_owned());
+    let retained_execution = exit
+        .service
+        .provider_failure_source_for_tests(&dispatch.turn.turn_id)
+        .and_then(|(_, execution)| execution.cloned());
     drop((exit, handle, dispatch, store));
     joined.unwrap().unwrap();
     root.cleanup();
@@ -168,10 +324,30 @@ async fn budget_config_transport_mixed_prefix_keeps_atomic_theme_group() {
         std::panic::resume_unwind(panic);
     }
     let settled = settled.expect("original execution must remain observable");
-    assert_eq!(after_reload, before_reload + 1, "one atomic live reload");
     assert_eq!(settled.request, original_request);
     assert_eq!(settled.response.raw_text, original_raw);
-    assert_eq!(settled.action_results.len(), 3);
+    assert_eq!(child_closed, !fork);
+    assert_eq!(settled.action_results.len(), 4);
+    if fork {
+        assert_eq!(fork_child_present, Some(true));
+    }
+    if fault {
+        assert_eq!(after_reload, before_reload);
+        assert!(retained_failure.is_some_and(|cause| cause.contains("spawn_publication")));
+        assert_eq!(retained_execution.as_ref(), Some(&settled));
+        assert!(
+            settled.action_results[..2]
+                .iter()
+                .all(|result| result.status == mez_agent::ActionStatus::Succeeded)
+        );
+        assert!(
+            settled.action_results[2..]
+                .iter()
+                .all(|result| result.status == mez_agent::ActionStatus::Running)
+        );
+        return;
+    }
+    assert_eq!(after_reload, before_reload + 1, "one atomic live reload");
     assert!(
         settled
             .action_results
@@ -179,7 +355,7 @@ async fn budget_config_transport_mixed_prefix_keeps_atomic_theme_group() {
             .all(|result| result.status == mez_agent::ActionStatus::Succeeded),
         "{settled:?}"
     );
-    for result in &settled.action_results[1..] {
+    for result in &settled.action_results[2..] {
         let payload: serde_json::Value =
             serde_json::from_str(result.structured_content_json.as_deref().unwrap()).unwrap();
         assert_eq!(payload["persistent_batch"]["mutation_count"], 2);

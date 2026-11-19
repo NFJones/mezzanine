@@ -872,6 +872,8 @@ impl RuntimeSessionService {
                     result
                 }
             };
+            #[cfg(test)]
+            self.take_config_phase_fault_for_tests(&turn.turn_id, "spawn_publication")?;
             self.flush_ordered_provider_headers(&turn.pane_id, execution)?;
             executed = executed.saturating_add(1);
         }
