@@ -16901,6 +16901,11 @@ gates. Repeated or stale notices MUST NOT renew it. A notice MUST NOT authorize
 effects, fabricate inactive time or recreate a stopped/rebound phase, and native
 writer entry MUST still observe the latest policy. This staged ingress alone
 does not establish live publisher propagation or root-wide fair release.
+Actor adoption of a refused ordinary memory/issue writer result MUST reconcile
+that debt after its original reservation is released, as config adoption does;
+it MUST NOT rely solely on the ordinary paced retry. A successfully transferred
+executor MUST NOT be withheld or discarded by a subsequent wake-queue admission
+failure. Original phase and lane capacity ownership remain authoritative.
 A positively adopted
 numeric denial for that exact unissued phase MUST exclude held time from the
 response-persistence and whole-turn allowances. Whole-turn inactivity MUST share

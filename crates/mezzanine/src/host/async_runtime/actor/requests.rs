@@ -3312,8 +3312,19 @@ impl AsyncRuntimeSessionActor {
                 } else {
                     self.service.finish_budget_persistence_claim(*claim)
                 };
+                let result = if work.is_none() && !expired {
+                    // A refused original result has released its reservation.
+                    // Reconcile notice debt now, not only on a later idle poll.
+                    // Never put a transferred executor behind fallible queue
+                    // admission: its original worker already owns that work.
+                    self.service.reoffer_budget_persistence_work();
+                    self.queue_fitting_deferred_service_side_effects()
+                        .map(|_| None)
+                } else {
+                    Ok(work)
+                };
                 self.reconcile_persistence_budget_clock(&turn);
-                let _ = reply.send(Ok(work));
+                let _ = reply.send(result);
                 self.notify_event_delivery();
                 false
             }

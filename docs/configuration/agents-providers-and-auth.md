@@ -109,6 +109,10 @@ original unissued response phase, even while its writer query or uncollected
 result owns the reservation. Projection and root-override revisions are separate.
 A current observation satisfies the hint; otherwise original query retirement
 allows the existing reconciliation path to reoffer that same descriptor once.
+Actor adoption reconciles this debt after refused memory/issue and config results
+release their reservations, without waiting for ordinary retry polling. A writer
+claim already transferred to its executor is not reoffered or put behind another
+wake-queue admission.
 The hint is not permission, does not stop issued work or clear Pause/Stop, and
 cannot revive a replaced conversation. Primary-file publication, live propagation
 and complete root-wide release remain separate integration work; this port does

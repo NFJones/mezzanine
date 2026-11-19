@@ -4,6 +4,7 @@
 
 mod mixed_backoff;
 mod observers;
+mod policy_notice;
 #[cfg(target_os = "linux")]
 mod reader_loss;
 
