@@ -7,14 +7,19 @@
 use super::*;
 
 impl AsyncRuntimeSessionActor {
-    pub(super) fn pump_stored_bridge_message(&mut self) {
-        if !self.service.stored_bridge_message_has_priority()
-            || self
+    /// Shared by wake selection and the pump so a queued but ineligible
+    /// bridge cannot repeatedly wake the actor without making progress.
+    pub(super) fn stored_bridge_source_is_ready(&self) -> bool {
+        self.service.stored_bridge_message_has_priority()
+            && self
                 .service
                 .message_service()
                 .pending_native_continuity()
-                .is_some()
-        {
+                .is_none()
+    }
+
+    pub(super) fn pump_stored_bridge_message(&mut self) {
+        if !self.stored_bridge_source_is_ready() {
             return;
         }
         let Some(owner) = self.message_custody.as_mut() else {

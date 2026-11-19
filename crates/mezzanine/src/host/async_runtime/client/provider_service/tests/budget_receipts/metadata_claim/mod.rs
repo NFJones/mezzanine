@@ -10,6 +10,7 @@ use mez_agent::token_budget::{BudgetOverride, TokenLimit};
 
 mod failures;
 mod inline_messages;
+mod stored_messages;
 mod transport;
 
 async fn execution(

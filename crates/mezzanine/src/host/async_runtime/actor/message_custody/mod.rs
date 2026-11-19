@@ -70,6 +70,12 @@ pub(super) enum CustodyEvent {
     TerminalMaintenanceReady,
     /// Actual joined disposition, still requiring canonical lower adoption.
     Observed(Result<CustodyWorkerStatus>),
+    /// An actual accounting-reader join, not a message-storage result.
+    StoredSendBudgetJoined(
+        std::result::Result<Box<crate::runtime::RuntimeBudgetNativeClaim>, tokio::task::JoinError>,
+    ),
+    /// One queued original's bounded accounting backoff expired.
+    StoredSendBudgetRetry,
     /// Original job's backoff expired; no new admission may replace it.
     Retry,
     /// A pre-issuance metadata refusal can recheck current bounded state.
@@ -136,6 +142,12 @@ pub(in crate::host::async_runtime) struct ActorMessageCustody {
     root: MmpCustodyRoot,
     /// None disables polling an idle/failed root and prevents a busy loop.
     wake: Option<Wake>,
+    /// Original accounting reader, independent of the root's physical job.
+    stored_send_budget_reader: Option<actions::StoredSendBudgetReader>,
+    #[cfg(test)]
+    stored_send_denial_probe: Option<oneshot::Sender<(String, String)>>,
+    #[cfg(test)]
+    stored_send_reader_gate: Option<actions::StoredSendReaderGate>,
     /// Independent capacity poll; it never blocks unrelated fresh admission.
     payload_retry_at: Option<Instant>,
     /// Independent idle expiry deadline or pre-issuance capacity backoff.
@@ -373,6 +385,11 @@ impl AsyncRuntimeSessionActor {
         self.message_custody = Some(Box::new(ActorMessageCustody {
             root,
             wake: Some(Wake::Observe),
+            stored_send_budget_reader: None,
+            #[cfg(test)]
+            stored_send_denial_probe: None,
+            #[cfg(test)]
+            stored_send_reader_gate: None,
             payload_retry_at: None,
             terminal_retry_at: None,
             payload_reads: std::collections::VecDeque::new(),
@@ -472,13 +489,29 @@ impl AsyncRuntimeSessionActor {
                 && !owner.payload_reads.is_empty()
                 && owner.payload_retry_at.is_none_or(|at| at <= Instant::now())
         });
+        let stored_send_reader = self.message_custody.as_ref().and_then(|owner| {
+            owner
+                .stored_send_budget_reader
+                .as_ref()
+                .map(|reader| reader.task.clone())
+        });
+        let stored_send_ready = self.message_custody.as_ref().is_some_and(|owner| {
+            owner.pending.is_none()
+                && owner.wake.is_none()
+                && owner.failure.is_none()
+                && owner.shutdown.is_none()
+                && owner.stored_send_budget_reader.is_none()
+        });
+        let stored_send_retry = stored_send_ready
+            .then(|| self.service.stored_message_budget_retry_at())
+            .flatten();
         let sources_ready = self.message_custody.as_ref().is_some_and(|owner| {
             owner.pending.is_none()
                 && owner.wake.is_none()
                 && owner.failure.is_none()
                 && owner.shutdown.is_none()
-        }) && (self.service.has_pending_stored_bridge_message()
-            || !self.service.pending_stored_message_actions().is_empty());
+        }) && (self.stored_bridge_source_is_ready()
+            || (stored_send_ready && !self.service.pending_stored_message_actions().is_empty()));
         let native_input_ready = self.service.native_input_storage_required()
             && !handoff_owned
             && self.message_custody.as_ref().is_some_and(|o| {
@@ -638,6 +671,16 @@ impl AsyncRuntimeSessionActor {
         };
         async move {
             tokio::select! {
+                event = async move {
+                    if let Some(task) = stored_send_reader {
+                        CustodyEvent::StoredSendBudgetJoined((&mut *task.lock().await).await)
+                    } else if let Some(at) = stored_send_retry {
+                        tokio::time::sleep_until(Instant::from_std(at)).await;
+                        CustodyEvent::StoredSendBudgetRetry
+                    } else {
+                        pending().await
+                    }
+                } => event,
                 event = application => event,
                 _ = async move {
                     if let Some(at) = expiry_at { tokio::time::sleep_until(at).await; }
@@ -653,6 +696,7 @@ impl AsyncRuntimeSessionActor {
     pub(super) fn message_custody_quiescent_for_restore(&self) -> bool {
         self.message_custody.as_ref().is_some_and(|owner| {
             owner.pending.is_none()
+                && owner.stored_send_budget_reader.is_none()
                 && owner.parked_ack.is_none()
                 && owner.wake.is_none()
                 && owner.native_result.is_none()
@@ -679,6 +723,7 @@ impl AsyncRuntimeSessionActor {
         let ready = self.message_custody.as_ref().is_some_and(|owner| {
             owner.shutdown.is_some()
                 && owner.pending.is_none()
+                && owner.stored_send_budget_reader.is_none()
                 && owner.parked_ack.is_none()
                 && owner.wake.is_none()
                 && owner.native_result.is_none()
@@ -725,6 +770,13 @@ impl AsyncRuntimeSessionActor {
     /// lower owner. Errors retain pending ACK custody and schedule another bounded
     /// observation; they never publish success or free charged canonical input.
     pub(super) fn apply_message_custody_event(&mut self, event: CustodyEvent) {
+        let event = match event {
+            CustodyEvent::StoredSendBudgetJoined(result) => {
+                self.finish_stored_send_budget_reader(result);
+                return;
+            }
+            event => event,
+        };
         let Some(owner) = self.message_custody.as_mut() else {
             return;
         };
@@ -737,7 +789,9 @@ impl AsyncRuntimeSessionActor {
         let mut handoff_absence = None;
         let mut native_ack_receipt = None;
         let result = match event {
+            CustodyEvent::StoredSendBudgetJoined(_) => unreachable!("reader joined above"),
             CustodyEvent::AdmissionReady
+            | CustodyEvent::StoredSendBudgetRetry
             | CustodyEvent::NativeReceiveRetry
             | CustodyEvent::NativeApplicationReady => Ok(()),
             CustodyEvent::TerminalMaintenanceReady => {

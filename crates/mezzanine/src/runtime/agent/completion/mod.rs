@@ -22,7 +22,6 @@ mod messages;
 mod original;
 mod replay;
 pub(crate) use messages::RuntimeMessageActionAdmission;
-#[cfg(test)]
 pub(crate) use messages::RuntimeMessageActionSource;
 mod retirement;
 use retirement::CompletionGroup;

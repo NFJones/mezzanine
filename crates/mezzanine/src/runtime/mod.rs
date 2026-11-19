@@ -231,6 +231,7 @@ pub(crate) use agent::token_budget::activity::{
     RuntimeBudgetActivityFailure, RuntimeBudgetEffectClaim,
     RuntimeBudgetFilesystemClaimPreparation, RuntimeBudgetNativeClaim,
     RuntimeBudgetNativeClaimPreparation, RuntimeBudgetNativeClaimWork, RuntimeBudgetPolicyNotice,
+    RuntimeBudgetStoredMessagePermit,
 };
 #[cfg(test)]
 pub(crate) use agent::token_budget::activity::{
@@ -268,7 +269,8 @@ pub(crate) use agent::token_budget::resolution::{
 };
 pub(crate) use agent::{
     RuntimeAgentComponent, RuntimeCompactionDeliveryObserver, RuntimeCompactionDispatchDelivery,
-    RuntimeMessageActionAdmission, RuntimePowerInhibitionStatus, RuntimePreparedTrackedMessage,
+    RuntimeMessageActionAdmission, RuntimeMessageActionSource, RuntimePowerInhibitionStatus,
+    RuntimePreparedTrackedMessage,
 };
 /// Exposes runtime agent provider dispatch and loop state records.
 ///

@@ -15,6 +15,8 @@ pub(in crate::runtime::agent) use config::RuntimeBudgetConfigEffectPermit;
 )]
 mod metadata;
 pub(in crate::runtime::agent) use metadata::RuntimeBudgetMetadataEffectPermit;
+mod stored_message;
+pub(crate) use stored_message::RuntimeBudgetStoredMessagePermit;
 
 /// Shared identity of ONE original effect offer. States are available (0),
 /// preparing (1), natively claimed (2), and transferred to the actor (3).
@@ -160,6 +162,9 @@ enum ClaimSource {
     External {
         offer: Weak<()>,
     },
+    StoredMessage {
+        offer: Weak<()>,
+    },
     Filesystem {
         attempt: crate::runtime::agent::native_filesystem::NativeFilesystemAttempt,
         offer: Weak<crate::runtime::agent::native_filesystem::NativeFilesystemWork>,
@@ -175,6 +180,7 @@ impl ClaimSource {
             Self::Persistence { issuance, .. } => issuance.unclaimed(),
             Self::Shell { cancellation, .. } => !cancellation.flag().load(Ordering::SeqCst),
             Self::External { offer } => offer.strong_count() > 0,
+            Self::StoredMessage { offer } => offer.strong_count() > 0,
             Self::Filesystem {
                 offer,
                 cancellation,
@@ -205,6 +211,17 @@ impl RuntimeBudgetNativeClaim {
     #[cfg(test)]
     pub(crate) fn writer_claimed_for_tests(&self) -> bool {
         self.reservation.intent.0.load(Ordering::SeqCst) == 2
+    }
+
+    #[cfg(test)]
+    pub(crate) fn writer_numerically_denied_for_tests(&self) -> bool {
+        self.reservation.intent.0.load(Ordering::SeqCst) == 1
+            && self.read.observed.as_ref().is_ok_and(|state| {
+                state.limits.is_some_and(|limits| {
+                    limits.input.exhausted(state.known.input)
+                        || limits.output.exhausted(state.known.output)
+                })
+            })
     }
 
     /// Read-only evidence of the original accounting transaction failure.

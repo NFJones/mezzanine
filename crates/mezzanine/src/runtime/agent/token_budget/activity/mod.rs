@@ -20,6 +20,7 @@ pub(in crate::runtime::agent) use native_claim::RuntimeBudgetMetadataEffectPermi
 pub(crate) use native_claim::{
     RuntimeBudgetEffectClaim, RuntimeBudgetFilesystemClaimPreparation, RuntimeBudgetNativeClaim,
     RuntimeBudgetNativeClaimPreparation, RuntimeBudgetNativeClaimWork,
+    RuntimeBudgetStoredMessagePermit,
 };
 pub(crate) use policy_notice::RuntimeBudgetPolicyNotice;
 #[cfg(test)]

@@ -162,6 +162,7 @@ impl RuntimeSessionService {
     pub(crate) fn start_stored_message_action(
         &mut self,
         admission: &RuntimeMessageActionAdmission,
+        budget: Option<crate::runtime::RuntimeBudgetStoredMessagePermit>,
         start: impl FnOnce(
             &mut MessageService,
             &MessageAcceptanceTicket,
@@ -173,6 +174,27 @@ impl RuntimeSessionService {
             return Err(MezError::conflict(
                 "message source is not prepared for issuance",
             ));
+        }
+        if self.runtime_budget_assembly_enabled() {
+            let source = admission.source();
+            if self
+                .stored_message_budget_binding(source, Phase::Prepared)
+                .is_none()
+                || self.budget_activity_operationally_inhibits_turn(&source.turn_id)
+                || !self.request_parent_anchor_is_current(&receipt.turn, &receipt.parent_anchor)
+                || !self
+                    .message_service()
+                    .sender_registration_is_current(&receipt.registration)
+                || !receipt.budget_offer.as_ref().is_some_and(|offer| {
+                    budget
+                        .as_ref()
+                        .is_some_and(|permit| permit.allows(offer, &receipt.budget_claim))
+                })
+            {
+                return Err(MezError::conflict(
+                    "original stored message budget permit unavailable",
+                ));
+            }
         }
         match &admission.lower {
             MessageAdmission::Tracked(ticket) => self
@@ -190,6 +212,7 @@ impl RuntimeSessionService {
             .get_mut(&key)
             .ok_or_else(|| MezError::invalid_state("issued message source disappeared"))?;
         receipt.phase = Phase::Issued;
+        receipt.budget_offer = None;
         let attempt = receipt.owner.attempt.clone();
         self.record_completion_issued_attempt(&source.turn_id, &source.action_id, &attempt)
     }
@@ -307,6 +330,7 @@ impl RuntimeSessionService {
             .ok_or_else(|| MezError::invalid_state("message outcome source unavailable"))?;
         receipt.outcome = Some(outcome);
         receipt.prepared_lower = None;
+        receipt.budget_offer = None;
         receipt.phase = Phase::Outcome;
         if let Some(group) = self
             .agent

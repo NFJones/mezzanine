@@ -194,7 +194,7 @@ fn native_message_source_keeps_original_continuation_when_ready_queue_is_full() 
         .unwrap();
     let mut commit = None;
     service
-        .start_stored_message_action(&admission, |messages, ticket, requests| {
+        .start_stored_message_action(&admission, None, |messages, ticket, requests| {
             assert!(requests.is_none());
             let write = messages.begin_acceptance_write(ticket)?;
             let MessageAcceptanceWriteOutcome::Committed(fact) = write.persist(&mut Commit) else {

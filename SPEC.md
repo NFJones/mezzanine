@@ -16755,6 +16755,14 @@ unissued send. Already accepted delivery and wait settlement keep their
 original owners. This grant MUST NOT authorize a stored-send reservation or
 worker start, or substitute for approval validation.
 
+In the staged stored-send actor, a queued model send MUST obtain a separate
+writer grant before the original storage job starts. The accounting reader MUST
+retain its actual join independently of the message writer. Refused unissued
+sends retain their identity and rejoin the shared admission order after backoff;
+the refusal MUST NOT become a delivery result. Shutdown MUST collect an entered
+reader without letting its result restart a retired send. Issued acceptance,
+projection, and receipt settlement remain with the original message owner.
+
 For an already-retained config phase, the staged supervised persistence port
 MUST run only the accounting observation off actor and transfer the exact sealed
 claim back to the actor for synchronous configuration execution. A config

@@ -8,7 +8,7 @@
 //! No source or capability is serialized, and this is not a restart permission.
 
 use super::*;
-use crate::runtime::RuntimePreparedTrackedMessage;
+use crate::runtime::{RuntimeBudgetEffectClaim, RuntimePreparedTrackedMessage};
 use mez_agent::messaging::{Delivery, MessageAcceptanceTicket, MessageError, MessageScope};
 use std::sync::Arc;
 
@@ -83,6 +83,7 @@ const MAX_SOURCE_TEXT: usize = 8 * 1024 * 1024;
 /// One original action under its existing bounded completion-group lifetime.
 pub(super) struct MessageCompletionReceipt {
     source: RuntimeMessageActionSource,
+    // Admission order only; never part of the source or its completion identity.
     sequence: u64,
     group_identity: Arc<()>,
     pub(super) owner: ExternalCompletionOwner,
@@ -92,6 +93,10 @@ pub(super) struct MessageCompletionReceipt {
     action: AgentAction,
     result_index: usize,
     authorization: Authorization,
+    /// Only this queued receipt holds the strong reference; source descriptors do not.
+    budget_offer: Option<Arc<()>>,
+    budget_claim: RuntimeBudgetEffectClaim,
+    budget_retry_at: Option<std::time::Instant>,
     /// Exact preparation revision remains as inert duplicate provenance.
     admission_identity: Option<Arc<()>>,
     /// Payload-free lower cancellation ownership until an outcome transfers.
@@ -360,6 +365,9 @@ impl RuntimeSessionService {
                 action: action.clone(),
                 result_index,
                 authorization,
+                budget_offer: Some(Arc::new(())),
+                budget_claim: RuntimeBudgetEffectClaim::new(),
+                budget_retry_at: None,
                 admission_identity: None,
                 prepared_lower: None,
                 text_bytes,
@@ -371,20 +379,146 @@ impl RuntimeSessionService {
         );
         Ok(running)
     }
+
+    /// Captures only an actor-selected queued original. No lower reservation
+    /// or storage capacity is taken by the accounting reader.
+    pub(in crate::runtime::agent) fn stored_message_budget_candidate(
+        &self,
+        source: &RuntimeMessageActionSource,
+    ) -> Option<(&str, &str, std::sync::Weak<()>, &RuntimeBudgetEffectClaim)> {
+        let receipt = self.stored_message_budget_binding(source, Phase::Queued)?;
+        Some((
+            &receipt.source.turn_id,
+            &receipt.source.action_id,
+            Arc::downgrade(receipt.budget_offer.as_ref()?),
+            &receipt.budget_claim,
+        ))
+    }
+
+    fn stored_message_budget_binding(
+        &self,
+        source: &RuntimeMessageActionSource,
+        phase: Phase,
+    ) -> Option<&MessageCompletionReceipt> {
+        let receipt = self.message_source(source).ok()?;
+        if self.agent.completion_settlements.message_storage_stopping
+            || self.message_restore_pending()
+            || receipt.phase != phase
+            || self.agent_provider_failure_is_refused(&source.turn_id)
+            || self.agent_turn_is_human_paused(&source.turn_id)
+            || self
+                .agent
+                .pending_agent_provider_persistence
+                .contains(&source.turn_id)
+            || self.subagent_descendant_is_fenced(&receipt.turn.agent_id)
+            || self
+                .agent_shell_store()
+                .get(&receipt.turn.pane_id)
+                .is_none_or(|shell| shell.session_id != receipt.turn.conversation_id)
+            || !self
+                .agent_turn_ledger()
+                .turn(&source.turn_id)
+                .is_some_and(|turn| {
+                    matches!(
+                        turn.state,
+                        AgentTurnState::Running | AgentTurnState::Blocked
+                    ) && turn.agent_id == receipt.turn.agent_id
+                        && turn.pane_id == receipt.turn.pane_id
+                        && turn.conversation_id == receipt.turn.conversation_id
+                        && (turn.deadline_at_unix_millis == 0
+                            || crate::runtime::current_unix_millis() < turn.deadline_at_unix_millis)
+                })
+        {
+            return None;
+        }
+        Some(receipt)
+    }
+
+    /// Back off only the original unissued source. Other queued sources can
+    /// still be selected and the root remains available for unrelated work.
+    pub(crate) fn defer_stored_message_budget_claim(
+        &mut self,
+        source: &RuntimeMessageActionSource,
+    ) {
+        self.defer_stored_message_budget_claim_at(source, std::time::Instant::now());
+    }
+
+    /// Exercise the real admission order with elapsed retry deadlines, without
+    /// asserting that queue selection is evidence of a storage write.
+    #[cfg(test)]
+    pub(crate) fn stored_send_retry_cycle_for_tests(
+        &mut self,
+        now: std::time::Instant,
+    ) -> Option<String> {
+        let source = self
+            .pending_stored_message_actions_at(now)
+            .into_iter()
+            .next()?;
+        self.defer_stored_message_budget_claim_at(&source, now);
+        Some(source.action_id)
+    }
+
+    fn defer_stored_message_budget_claim_at(
+        &mut self,
+        source: &RuntimeMessageActionSource,
+        now: std::time::Instant,
+    ) {
+        if !self
+            .message_source(source)
+            .is_ok_and(|receipt| receipt.phase == Phase::Queued)
+        {
+            return;
+        }
+        let state = &mut self.agent.completion_settlements;
+        if let Some(receipt) = state
+            .messages
+            .get_mut(&(source.turn_id.clone(), source.action_id.clone()))
+        {
+            // A fresh source keeps FIFO priority; each deferred attempt rejoins
+            // behind currently queued native and bridge sources. Backoff alone
+            // cannot ensure fairness when earlier accounting reads are slow.
+            receipt.sequence = state.next_message_source;
+            state.next_message_source = state.next_message_source.saturating_add(1);
+            receipt.budget_retry_at = Some(now + std::time::Duration::from_secs(1));
+        }
+    }
+
+    fn stored_message_dispatch_candidate(&self, receipt: &MessageCompletionReceipt) -> bool {
+        receipt.phase == Phase::Queued
+            && !self.agent_turn_is_human_paused(&receipt.owner.turn_id)
+            && !self
+                .agent
+                .pending_agent_provider_persistence
+                .contains(&receipt.owner.turn_id)
+    }
+
+    pub(crate) fn stored_message_budget_retry_at(&self) -> Option<std::time::Instant> {
+        self.agent
+            .completion_settlements
+            .messages
+            .values()
+            .filter(|receipt| self.stored_message_dispatch_candidate(receipt))
+            .filter_map(|receipt| receipt.budget_retry_at)
+            .min()
+    }
+
     /// Lists only original queued sources; actor capacity selection precedes preparation.
     pub(crate) fn pending_stored_message_actions(&self) -> Vec<RuntimeMessageActionSource> {
+        self.pending_stored_message_actions_at(std::time::Instant::now())
+    }
+
+    fn pending_stored_message_actions_at(
+        &self,
+        now: std::time::Instant,
+    ) -> Vec<RuntimeMessageActionSource> {
         let mut sources = self
             .agent
             .completion_settlements
             .messages
             .values()
             .filter(|r| {
-                r.phase == Phase::Queued
-                    && !self.agent_turn_is_human_paused(&r.owner.turn_id)
-                    && !self
-                        .agent
-                        .pending_agent_provider_persistence
-                        .contains(&r.owner.turn_id)
+                self.stored_message_dispatch_candidate(r)
+                    && r.budget_retry_at.is_none_or(|at| at <= now)
             })
             .collect::<Vec<_>>();
         sources.sort_by_key(|r| r.sequence);
