@@ -71,6 +71,8 @@ pub(crate) use provider::build_async_agent_provider_service;
 #[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AsyncPaneCertificationSnapshot {
+    /// Whether the exact pane is still present in the runtime layout.
+    pub pane_present: bool,
     /// Whether the pane currently delegates input ownership to an agent shell.
     pub child_active: bool,
     /// Whether environment bootstrap still gates pane readiness.

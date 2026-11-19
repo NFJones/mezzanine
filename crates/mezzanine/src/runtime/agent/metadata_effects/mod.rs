@@ -21,6 +21,7 @@ pub(crate) enum RuntimeMetadataEffectFamily {
     InlineMessages,
     McpDiscovery,
     AgentDiscovery,
+    CloseAgents,
 }
 
 impl RuntimeMetadataEffectFamily {
@@ -49,6 +50,7 @@ impl RuntimeMetadataEffectFamily {
             Self::InlineMessages => action_type == "send_message",
             Self::McpDiscovery => matches!(action_type, "mcp_server_search" | "mcp_server_get"),
             Self::AgentDiscovery => action_type == "list_agents",
+            Self::CloseAgents => action_type == "close_agent",
         }
     }
 
@@ -301,6 +303,15 @@ impl RuntimeSessionService {
                 );
                 return outcome.post_accept_error.map_or(Ok(1), Err);
             }
+            if source.family == RuntimeMetadataEffectFamily::CloseAgents {
+                source.execution.action_results[index] =
+                    self.execute_close_agent_action_for_turn(&source.turn, action)?;
+                source.execution.terminal_state = runtime_agent_turn_state_from_action_results(
+                    &source.execution.action_results,
+                    source.execution.final_turn,
+                );
+                return Ok(1);
+            }
             if !self.queue_ordered_provider_header(
                 &source.turn.pane_id,
                 &source.execution,
@@ -325,7 +336,8 @@ impl RuntimeSessionService {
                 RuntimeMetadataEffectFamily::AgentDiscovery => {
                     self.execute_list_agents_action(&source.turn, action)?
                 }
-                RuntimeMetadataEffectFamily::InlineMessages => unreachable!(),
+                RuntimeMetadataEffectFamily::InlineMessages
+                | RuntimeMetadataEffectFamily::CloseAgents => unreachable!(),
             };
             source.execution.terminal_state = runtime_agent_turn_state_from_action_results(
                 &source.execution.action_results,

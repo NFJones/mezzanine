@@ -16921,6 +16921,16 @@ that issued patch; its original effects, receipts and archive custody still sett
 Other families' atomic claim fencing, draining/quiescence proof, every inline
 action boundary and automatic release remain required before production activation.
 
+With staged budget assembly enabled, an ordinary model-authored `close_agent`
+MUST claim its exact original occurrence in accounting-writer order before the
+actor may close the child. Each sibling needs its own claim. The actor MUST
+preserve live parent/child ownership and binding checks; a budget permit confers
+no lifecycle authority. The first close after spawn MUST use the guarded
+canonical prefix, including any retained stored-send source. A missing or
+divergent group-owned predecessor MUST NOT authorize spawn on that continuation.
+The close phase does not remove existing ordering fences on unissued stored
+sends or impose a numeric gate on human Stop or mandatory teardown.
+
 Enabled ordinary memory/issue persistence phases MUST also obtain an original
 phase-bound writer claim before worker issuance. The actor MUST retain the exact
 captured Work and its one-use issuance identity; refusing numeric or operational

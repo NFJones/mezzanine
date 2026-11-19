@@ -947,7 +947,7 @@ impl RuntimeSessionService {
     /// persistent metadata. Existing cleanup capabilities qualify native and
     /// sealed owned-loop continuity; saved lineage or matching IDs cannot.
     /// Rejections precede all signal, task, layout, scope and identity effects.
-    fn execute_close_agent_action_for_turn(
+    pub(super) fn execute_close_agent_action_for_turn(
         &mut self,
         turn: &AgentTurnRecord,
         action: &AgentAction,

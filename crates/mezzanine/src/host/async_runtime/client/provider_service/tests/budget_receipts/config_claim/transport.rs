@@ -27,6 +27,300 @@ async fn budget_config_transport_retains_spawn_result_after_publication_fault() 
     qualify_mixed_prefix(true, true).await;
 }
 
+#[tokio::test]
+async fn budget_config_transport_first_close_keeps_stored_send_and_spawn_prefix() {
+    Box::pin(qualify_first_close(false)).await;
+}
+
+#[tokio::test]
+async fn budget_config_transport_first_close_missing_canonical_refuses_before_spawn() {
+    Box::pin(qualify_first_close(true)).await;
+}
+
+async fn qualify_first_close(lose_canonical: bool) {
+    use crate::host::async_runtime::mmp_custody::{CustodyWorkerStatus, MmpCustodyRoot};
+    use crate::runtime::RuntimeBudgetNativeClaimPreparation;
+
+    let Prepared {
+        mut service,
+        dispatch,
+        store,
+        member,
+        mut root,
+    } = prepared_case(BudgetLimits::default()).await;
+    let turn = &dispatch.turn;
+    service.permission_policy_mut().set_approval_bypass(true);
+    let original_child = service
+        .execute_spawn_action_for_turn(
+            turn,
+            &mez_agent::AgentAction {
+                id: "first-close-fixture-child".into(),
+                payload: mez_agent::AgentActionPayload::SpawnAgent {
+                    role: "default".into(),
+                    placement: "new-window".into(),
+                    cooperation_mode: "explore-only".into(),
+                    read_scopes: None,
+                    write_scopes: None,
+                    session_mode: None,
+                    size: None,
+                    reasoning_effort: None,
+                    lifetime: mez_agent::SubagentLifetime::Persistent,
+                    objective: Some("Idle original close target".into()),
+                    task_prompt: String::new(),
+                },
+            },
+        )
+        .unwrap();
+    let child: serde_json::Value =
+        serde_json::from_str(original_child.structured_content_json.as_deref().unwrap()).unwrap();
+    let old_child = child["spawn"]["agent"]["id"].as_str().unwrap();
+    let old_pane = old_child.strip_prefix("agent-").unwrap();
+    let pane_count = |service: &RuntimeSessionService| {
+        service
+            .session()
+            .windows()
+            .iter()
+            .map(|window| window.panes().len())
+            .sum::<usize>()
+    };
+    let initial_panes = pane_count(&service);
+    let target =
+        service
+            .message_service_mut()
+            .register_agent(None, None, "first-close-target", vec![]);
+    service
+        .message_service_mut()
+        .subscribe(&target.agent_id)
+        .unwrap();
+    let mut spawn = serde_json::json!({"type":"spawn_agent","role":"default","lifetime":"persistent","objective":"Idle later child","task_prompt":""});
+    if lose_canonical {
+        spawn["session"] = serde_json::json!("fork");
+        service.inject_config_phase_fault_for_tests(&turn.turn_id, "fork_canonical_loss");
+    }
+    let response = parsed_config_execution(&dispatch, serde_json::json!([
+        {"type":"send_message","recipient":format!("agent:{}", target.agent_id),"scope":"session","content_type":"text/plain; charset=utf-8","payload":"first close stored prefix"},
+        spawn,
+        {"type":"close_agent","agent_id":old_child}
+    ])).await;
+    let custody = MmpCustodyRoot::open(
+        root.0.as_ref().unwrap().join("first-close-store"),
+        "first-close-store".into(),
+        Default::default(),
+        tokio::runtime::Handle::current(),
+    );
+    assert_eq!(custody.observe().await.unwrap(), CustodyWorkerStatus::Idle);
+    let (handle, mut actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+    actor.register_message_custody(custody.clone()).unwrap();
+    let history = actor.retain_history_workers_for_tests();
+    let control = async {
+        let exercise = std::panic::AssertUnwindSafe(async {
+            let mut events = RuntimeEventBatch::new();
+            events.push(RuntimeEvent::AgentProvider(AgentProviderEvent::Completed {
+                agent_id: AgentId::opaque(turn.agent_id.clone()).unwrap(),
+                turn_id: turn.turn_id.clone(),
+                claim_generation: dispatch.claim_generation,
+                execution: Box::new(response),
+            }));
+            assert_eq!(
+                handle.submit_runtime_events(events).await.unwrap().applied,
+                1
+            );
+            let mut effects = handle.drain_persistence_side_effects(128).await.unwrap();
+            if lose_canonical {
+                let index = effects
+                    .iter()
+                    .position(|effect| {
+                        matches!(effect,
+                            RuntimeSideEffect::SettleAgentProviderPersistence { work }
+                            if work.turn.turn_id == turn.turn_id && work.fork_read.is_some()
+                        )
+                    })
+                    .expect("the stored send prefix must yield to the real fork read");
+                let RuntimeSideEffect::SettleAgentProviderPersistence { work } =
+                    effects.remove(index)
+                else {
+                    unreachable!()
+                };
+                assert_eq!(
+                    work.execution.action_results[1].status,
+                    mez_agent::ActionStatus::Running
+                );
+                ProviderPhaseCustody::default()
+                    .execute(&handle, work)
+                    .await
+                    .unwrap();
+                assert!(
+                    !handle
+                        .drain_persistence_side_effects(128)
+                        .await
+                        .unwrap()
+                        .iter()
+                        .any(|effect| matches!(effect,
+                            RuntimeSideEffect::SettleAgentProviderPersistence { work }
+                            if work.turn.turn_id == turn.turn_id
+                        )),
+                    "a missing canonical source cannot issue a close claim"
+                );
+                handle.queue_runtime_side_effects(effects).await.unwrap();
+                return None;
+            }
+            let index = effects
+                .iter()
+                .position(|effect| {
+                    matches!(effect,
+                RuntimeSideEffect::SettleAgentProviderPersistence { work }
+                if work.turn.turn_id == turn.turn_id && work.metadata_effect)
+                })
+                .expect("the first close must be offered after the real spawn");
+            let RuntimeSideEffect::SettleAgentProviderPersistence { work } = effects.remove(index)
+            else {
+                unreachable!()
+            };
+            let results = &work.execution.action_results;
+            assert_eq!(results[0].status, mez_agent::ActionStatus::Running);
+            assert!(
+                results[0]
+                    .structured_content_json
+                    .as_deref()
+                    .unwrap()
+                    .contains("pending")
+            );
+            assert_eq!(results[1].status, mez_agent::ActionStatus::Succeeded);
+            assert_eq!(results[2].status, mez_agent::ActionStatus::Running);
+            let spawn: serde_json::Value =
+                serde_json::from_str(results[1].structured_content_json.as_deref().unwrap())
+                    .unwrap();
+            let new_child = spawn["spawn"]["agent"]["id"].as_str().unwrap().to_owned();
+            let send_id = format!("{}:{}", turn.turn_id, results[0].action_id);
+            policy(
+                &store,
+                &member,
+                TokenLimit::Limited(0),
+                TokenLimit::Unlimited,
+            )
+            .await;
+            let RuntimeBudgetNativeClaimPreparation::Work(query) = handle
+                .prepare_budget_persistence_work(work.clone())
+                .await
+                .unwrap()
+            else {
+                panic!("original close writer query")
+            };
+            let denied = tokio::task::spawn_blocking(move || query.execute())
+                .await
+                .unwrap();
+            assert!(denied.writer_numerically_denied_for_tests());
+            assert!(
+                handle
+                    .finish_budget_persistence_work(denied)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                handle
+                    .pane_certification_snapshot(old_pane)
+                    .await
+                    .unwrap()
+                    .pane_present
+            );
+            assert!(
+                handle
+                    .message_fanout_ready_for(target.agent_id.clone(), u64::MAX, 10)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            policy(
+                &store,
+                &member,
+                TokenLimit::Unlimited,
+                TokenLimit::Unlimited,
+            )
+            .await;
+            // The queued send cannot start while the original persistence
+            // phase owns the turn. A lift alone does not remove that fence.
+            let phase = ProviderPhaseCustody::default();
+            assert_eq!(
+                phase.execute(&handle, work.clone()).await.unwrap().failed,
+                0
+            );
+            assert_eq!(phase.execute(&handle, work).await.unwrap().failed, 0);
+            assert!(
+                !handle
+                    .pane_certification_snapshot(old_pane)
+                    .await
+                    .unwrap()
+                    .pane_present
+            );
+            handle.queue_runtime_side_effects(effects).await.unwrap();
+            let delivered = tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    if let Some(delivery) = handle
+                        .message_fanout_ready_for(target.agent_id.clone(), u64::MAX, 10)
+                        .await
+                        .unwrap()
+                    {
+                        break delivery;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the original stored send must retain its delivery owner");
+            assert_eq!(delivered.messages, 1);
+            assert!(String::from_utf8_lossy(&delivered.frame).contains(&send_id));
+            Some(new_child)
+        })
+        .catch_unwind()
+        .await;
+        (exercise, handle.shutdown().await)
+    };
+    let ((exercise, shutdown), mut exit) = tokio::join!(control, actor.run());
+    let joined = tokio::time::timeout(Duration::from_secs(10), history.join()).await;
+    let old_closed = exit.service.persistent_subagent(old_child).is_none();
+    let new_present = exercise.as_ref().is_ok_and(|id| {
+        id.as_ref()
+            .is_some_and(|id| exit.service.persistent_subagent(id).is_some())
+    });
+    let refusal = exit
+        .service
+        .provider_failure_cause_for_tests(&turn.turn_id)
+        .cloned();
+    let final_panes = pane_count(&exit.service);
+    let panes = exit.service.terminate_all_pane_processes();
+    drop((exit, custody, handle, dispatch, store));
+    panes.unwrap();
+    joined.unwrap().unwrap();
+    shutdown.unwrap();
+    root.cleanup();
+    if let Err(panic) = exercise {
+        std::panic::resume_unwind(panic);
+    }
+    if lose_canonical {
+        assert!(!old_closed);
+        assert_eq!(
+            final_panes, initial_panes,
+            "refusal must precede spawn allocation"
+        );
+        assert!(
+            refusal.as_ref().is_some_and(|cause| cause
+                .to_string()
+                .contains("settlement canonical execution is unavailable")),
+            "unexpected continuation refusal: {refusal:?}"
+        );
+        return;
+    }
+    assert!(
+        refusal.is_none(),
+        "unexpected continuation refusal: {refusal:?}"
+    );
+    assert!(
+        old_closed && new_present,
+        "only the original target may close"
+    );
+}
+
 async fn qualify_mixed_prefix(fork: bool, fault: bool) {
     let Prepared {
         mut service,
@@ -68,18 +362,24 @@ async fn qualify_mixed_prefix(fork: bool, fault: bool) {
         serde_json::from_str(child.structured_content_json.as_deref().unwrap()).unwrap();
     let child_id = spawned["spawn"]["agent"]["id"].as_str().unwrap().to_owned();
     assert!(service.persistent_subagent(&child_id).is_some());
-    let middle = if fork {
-        serde_json::json!({"type":"spawn_agent","role":"default","session":"fork",
-            "lifetime":"persistent","objective":"forked fixture","task_prompt":""})
-    } else {
-        serde_json::json!({"type":"close_agent","agent_id":child_id})
-    };
-    let response = parsed_config_execution(&dispatch, serde_json::json!([
-        {"type":"list_agents","agent_type":"all","scope":"project"},
-        middle,
-        {"type":"config_change","setting_path":"theme.aliases.primary","operation":"set","value":"#112233"},
-        {"type":"config_change","setting_path":"theme.aliases.secondary","operation":"set","value":"#445566"}
-    ])).await;
+    let mut actions =
+        vec![serde_json::json!({"type":"list_agents","agent_type":"all","scope":"project"})];
+    if fork {
+        actions.push(
+            serde_json::json!({"type":"spawn_agent","role":"default","session":"fork",
+            "lifetime":"persistent","objective":"forked fixture","task_prompt":""}),
+        );
+    }
+    let close_index = actions.len();
+    if !fault {
+        actions.push(serde_json::json!({"type":"close_agent","agent_id":child_id}));
+    }
+    let config_index = actions.len();
+    actions.extend([
+        serde_json::json!({"type":"config_change","setting_path":"theme.aliases.primary","operation":"set","value":"#112233"}),
+        serde_json::json!({"type":"config_change","setting_path":"theme.aliases.secondary","operation":"set","value":"#445566"}),
+    ]);
+    let response = parsed_config_execution(&dispatch, serde_json::Value::Array(actions)).await;
     assert!(
         response
             .action_results
@@ -196,10 +496,86 @@ async fn qualify_mixed_prefix(fork: bool, fault: bool) {
                 handle.queue_runtime_side_effects(retained).await.unwrap();
                 return;
             }
+            {
+                use crate::runtime::RuntimeBudgetNativeClaimPreparation;
+                use mez_agent::token_budget::TokenLimit;
+                assert_eq!(offered.len(), 1, "one original close claim");
+                let RuntimeSideEffect::SettleAgentProviderPersistence { work: close } =
+                    offered.remove(0)
+                else {
+                    unreachable!()
+                };
+                assert!(close.metadata_effect && !close.config_effect);
+                assert!(
+                    close.execution.action_results[..close_index]
+                        .iter()
+                        .all(|result| result.status == mez_agent::ActionStatus::Succeeded)
+                );
+                assert_eq!(
+                    close.execution.action_results[close_index].action_type,
+                    "close_agent"
+                );
+                assert_eq!(
+                    close.execution.action_results[close_index].status,
+                    mez_agent::ActionStatus::Running
+                );
+                super::super::remember_retirement::publish_policy(
+                    &store,
+                    "close-hold",
+                    'e',
+                    BudgetLimits {
+                        input: TokenLimit::Limited(0),
+                        output: TokenLimit::Unlimited,
+                    },
+                )
+                .await;
+                let RuntimeBudgetNativeClaimPreparation::Work(query) = handle
+                    .prepare_budget_persistence_work(close.clone())
+                    .await
+                    .unwrap()
+                else {
+                    panic!("original close writer query");
+                };
+                let denied = tokio::task::spawn_blocking(move || query.execute())
+                    .await
+                    .unwrap();
+                assert!(denied.writer_numerically_denied_for_tests());
+                assert!(
+                    handle
+                        .finish_budget_persistence_work(denied)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                let effects = handle.drain_persistence_side_effects(128).await.unwrap();
+                assert!(!effects.iter().any(|effect| matches!(effect,
+                    RuntimeSideEffect::SettleAgentProviderPersistence { work }
+                    if work.turn.turn_id == dispatch.turn.turn_id && work.config_effect)));
+                retained.extend(effects);
+                super::super::remember_retirement::publish_policy(
+                    &store,
+                    "close-release",
+                    'f',
+                    BudgetLimits::default(),
+                )
+                .await;
+                assert_eq!(
+                    phase.execute(&handle, close.clone()).await.unwrap().failed,
+                    0
+                );
+                assert_eq!(phase.execute(&handle, close).await.unwrap().failed, 0);
+                let effects = handle.drain_persistence_side_effects(128).await.unwrap();
+                let (next, other): (Vec<_>, Vec<_>) = effects.into_iter().partition(|effect| {
+                    matches!(effect, RuntimeSideEffect::SettleAgentProviderPersistence { work }
+                        if work.turn.turn_id == dispatch.turn.turn_id)
+                });
+                offered = next;
+                retained.extend(other);
+            }
             assert_eq!(
                 offered.len(),
                 1,
-                "settled discovery must reach config entry once"
+                "settled prefix must reach config entry once"
             );
             let RuntimeSideEffect::SettleAgentProviderPersistence { work } = offered.remove(0)
             else {
@@ -215,18 +591,18 @@ async fn qualify_mixed_prefix(fork: bool, fault: bool) {
             );
             assert_eq!(
                 work.settled_action_results_before_persistence,
-                work.execution.action_results[..2]
+                work.execution.action_results[..config_index]
             );
             assert_eq!(
-                work.execution.action_results[1].action_type,
-                if fork { "spawn_agent" } else { "close_agent" }
+                work.execution.action_results[close_index].action_type,
+                "close_agent"
             );
             assert_eq!(
-                work.execution.action_results[1].status,
+                work.execution.action_results[close_index].status,
                 mez_agent::ActionStatus::Succeeded
             );
             assert!(
-                work.execution.action_results[2..]
+                work.execution.action_results[config_index..]
                     .iter()
                     .all(|result| result.status == mez_agent::ActionStatus::Running)
             );
@@ -326,8 +702,8 @@ async fn qualify_mixed_prefix(fork: bool, fault: bool) {
     let settled = settled.expect("original execution must remain observable");
     assert_eq!(settled.request, original_request);
     assert_eq!(settled.response.raw_text, original_raw);
-    assert_eq!(child_closed, !fork);
-    assert_eq!(settled.action_results.len(), 4);
+    assert_eq!(child_closed, !fault);
+    assert_eq!(settled.action_results.len(), config_index + 2);
     if fork {
         assert_eq!(fork_child_present, Some(true));
     }
@@ -355,7 +731,7 @@ async fn qualify_mixed_prefix(fork: bool, fault: bool) {
             .all(|result| result.status == mez_agent::ActionStatus::Succeeded),
         "{settled:?}"
     );
-    for result in &settled.action_results[2..] {
+    for result in &settled.action_results[config_index..] {
         let payload: serde_json::Value =
             serde_json::from_str(result.structured_content_json.as_deref().unwrap()).unwrap();
         assert_eq!(payload["persistent_batch"]["mutation_count"], 2);

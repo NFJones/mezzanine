@@ -395,73 +395,101 @@ impl RuntimeSessionService {
     /// Earlier action families and provider accounting must never be replayed.
     async fn resume_agent_provider_execution_at_spawn(
         &mut self,
-        continuation: SpawnContinuation,
+        mut continuation: SpawnContinuation,
     ) -> Result<AgentTurnExecution> {
-        let SpawnContinuation {
-            response:
-                ResponseContinuation {
-                    turn: retained_turn,
-                    model_profile: retained_profile,
-                    provider_id: retained_provider,
-                    mut execution,
-                    observations: mut terminal_observations,
-                    defer_external_actions,
-                },
-            actions_before_spawn,
-            prepared_fork,
-        } = continuation;
-        let turn = &retained_turn;
-        let turn_id = turn.turn_id.as_str();
-        if self.agent_turn_is_human_paused(turn_id) {
+        if self.agent_turn_is_human_paused(&continuation.response.turn.turn_id) {
+            let response = continuation.response;
             return self.retain_human_paused_execution(
-                turn,
-                execution,
-                terminal_observations.results(),
+                &response.turn,
+                response.execution,
+                response.observations.results(),
             );
         }
-        let expected = self.metadata_suffix_predecessor(turn, &execution)?;
-        let spawn_actions_executed = self.execute_running_spawn_actions_for_turn_with_fork(
-            turn,
-            &mut execution,
-            prepared_fork
-                .as_ref()
-                .map(|(read, snapshot)| (read, snapshot)),
-        );
-        terminal_observations.observe(&execution);
-        self.observe_retained_config_suffix(turn_id, &execution, &terminal_observations);
-        let spawn_actions_executed =
-            self.settle_metadata_suffix_step(turn, expected, &execution, spawn_actions_executed)?;
-        // Capture the actual joined source before later asynchronous siblings
-        // settle; its waiting result must not block their ordered publication.
-        self.retain_joined_parent_execution(turn, &execution)?;
-        let expected = self.metadata_suffix_predecessor(turn, &execution)?;
-        let close_agent_actions_executed =
-            self.execute_running_close_agent_actions_for_turn(turn, &mut execution);
-        terminal_observations.observe(&execution);
-        self.observe_retained_config_suffix(turn_id, &execution, &terminal_observations);
-        let close_agent_actions_executed = self.settle_metadata_suffix_step(
-            turn,
-            expected,
-            &execution,
-            close_agent_actions_executed,
-        )?;
+        let (count, claim_close) = self.apply_spawn_and_prepare_close(&mut continuation)?;
+        if claim_close {
+            return self
+                .resume_agent_provider_execution_at_close_claim(continuation.response, count)
+                .await;
+        }
         Box::pin(
             self.resume_agent_provider_execution_at_config(ConfigContinuation {
-                response: ResponseContinuation {
-                    turn: retained_turn,
-                    model_profile: retained_profile,
-                    provider_id: retained_provider,
-                    execution,
-                    observations: terminal_observations,
-                    defer_external_actions,
-                },
-                actions_before_config: actions_before_spawn
-                    .saturating_add(spawn_actions_executed)
-                    .saturating_add(close_agent_actions_executed),
+                response: continuation.response,
+                actions_before_config: count,
                 config: None,
             }),
         )
         .await
+    }
+
+    /// Run the synchronous prefix without storing its execution snapshots in
+    /// the async poll frame. Only the original continuation crosses the yield.
+    fn apply_spawn_and_prepare_close(
+        &mut self,
+        continuation: &mut SpawnContinuation,
+    ) -> Result<(usize, bool)> {
+        let response = &mut continuation.response;
+        let turn = &response.turn;
+        let turn_id = turn.turn_id.as_str();
+        let execution = &mut response.execution;
+        let observations = &mut response.observations;
+        use super::super::metadata_effects::RuntimeMetadataEffectFamily;
+        let claim_close = self.runtime_budget_assembly_enabled()
+            && execution.terminal_state == AgentTurnState::Running
+            && RuntimeMetadataEffectFamily::CloseAgents.has_evidence(execution);
+        if claim_close {
+            // A stored send can own the canonical prefix before the first
+            // metadata pass exists. A missing group-owned source is also an
+            // integrity failure and must be rejected before spawning.
+            self.ensure_completion_settlement_source_current(turn, execution)?;
+        }
+        let expected =
+            if claim_close && let Some(current) = self.agent_turn_executions().get(turn_id) {
+                if current != execution {
+                    return Err(super::super::MezError::invalid_state(
+                        "spawn before close differs from canonical execution",
+                    ));
+                }
+                Some(execution.clone())
+            } else {
+                self.metadata_suffix_predecessor(turn, execution)?
+            };
+        let spawn_actions_executed = self.execute_running_spawn_actions_for_turn_with_fork(
+            turn,
+            execution,
+            continuation
+                .prepared_fork
+                .as_ref()
+                .map(|(read, snapshot)| (read, snapshot)),
+        );
+        observations.observe(execution);
+        self.observe_retained_config_suffix(turn_id, execution, observations);
+        let spawn_actions_executed =
+            self.settle_metadata_suffix_step(turn, expected, execution, spawn_actions_executed)?;
+        let count = continuation
+            .actions_before_spawn
+            .saturating_add(spawn_actions_executed);
+        // Capture the actual joined source before later asynchronous siblings
+        // settle; its waiting result must not block their ordered publication.
+        self.retain_joined_parent_execution(turn, execution)?;
+        let expected = self.metadata_suffix_predecessor(turn, execution)?;
+        if claim_close && execution.terminal_state == AgentTurnState::Running {
+            // The preceding family (including one retained across a fork read)
+            // has published its settled prefix. Only the new close pass owns
+            // the next action; it must not inherit the earlier writer grant.
+            self.agent.retained_metadata_continuations.remove(turn_id);
+            return Ok((count, true));
+        }
+        let close_agent_actions_executed =
+            self.execute_running_close_agent_actions_for_turn(turn, execution);
+        observations.observe(execution);
+        self.observe_retained_config_suffix(turn_id, execution, observations);
+        let close_agent_actions_executed = self.settle_metadata_suffix_step(
+            turn,
+            expected,
+            execution,
+            close_agent_actions_executed,
+        )?;
+        Ok((count.saturating_add(close_agent_actions_executed), false))
     }
 
     /// Capture the exact predecessor before a post-metadata executor mutates
@@ -1054,7 +1082,6 @@ impl RuntimeSessionService {
                     "fork outcome differs from retained metadata suffix",
                 ));
             }
-            let owns_metadata_suffix = metadata_owner.is_some();
             let snapshot = fork_snapshot
                 .ok_or_else(|| {
                     super::super::MezError::invalid_state(
@@ -1062,6 +1089,17 @@ impl RuntimeSessionService {
                     )
                 })?
                 .map_err(super::super::MezError::invalid_state);
+            #[cfg(test)]
+            if self
+                .take_config_phase_fault_for_tests(&id, "fork_canonical_loss")
+                .is_err()
+            {
+                // Simulate loss of the live row, not retirement of its group.
+                assert_eq!(
+                    self.agent_turn_executions_mut().remove(&id),
+                    Some(execution.clone())
+                );
+            }
             let result = Box::pin(self.resume_agent_provider_execution_at_spawn(
                 SpawnContinuation {
                     response: ResponseContinuation {
@@ -1077,7 +1115,13 @@ impl RuntimeSessionService {
                 },
             ))
             .await;
-            if result.is_ok() && owns_metadata_suffix {
+            if result.is_ok()
+                && self
+                    .agent
+                    .retained_metadata_continuations
+                    .get(&id)
+                    .is_some_and(|source| source.fork_generation == Some(generation))
+            {
                 self.agent.retained_metadata_continuations.remove(&id);
             }
             return result;

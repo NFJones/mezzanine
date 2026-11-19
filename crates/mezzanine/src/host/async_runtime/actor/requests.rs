@@ -1123,6 +1123,12 @@ impl AsyncRuntimeSessionActor {
             #[cfg(test)]
             AsyncRuntimeRequest::PaneCertificationSnapshot { pane_id, reply } => {
                 let _ = reply.send(crate::host::async_runtime::AsyncPaneCertificationSnapshot {
+                    pane_present: self.service.session().windows().iter().any(|window| {
+                        window
+                            .panes()
+                            .iter()
+                            .any(|pane| pane.id.as_str() == pane_id)
+                    }),
                     child_active: self.service.agent_subshell_is_active(&pane_id),
                     bootstrap_pending: self.service.pane_bootstrap_is_pending_for_tests(&pane_id),
                     foreign_bootstrap_phase: self

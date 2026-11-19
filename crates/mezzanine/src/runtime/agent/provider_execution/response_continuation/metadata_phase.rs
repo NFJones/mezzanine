@@ -11,6 +11,19 @@ use crate::runtime::{
 };
 
 impl RuntimeSessionService {
+    /// Construct the close-only future outside the common spawn poll frame.
+    pub(in crate::runtime::agent::provider_execution) fn resume_agent_provider_execution_at_close_claim(
+        &mut self,
+        response: ResponseContinuation,
+        count: usize,
+    ) -> std::pin::Pin<Box<impl Future<Output = Result<mez_agent::AgentTurnExecution>> + '_>> {
+        Box::pin(self.resume_agent_provider_execution_at_metadata(
+            response,
+            count,
+            RuntimeMetadataEffectFamily::CloseAgents,
+        ))
+    }
+
     pub(in crate::runtime::agent::provider_execution) async fn resume_agent_provider_execution_at_metadata(
         &mut self,
         mut response: ResponseContinuation,
@@ -40,6 +53,11 @@ impl RuntimeSessionService {
                 RuntimeMetadataEffectFamily::InlineMessages => {
                     return Err(MezError::invalid_state("inline budget assembly changed"));
                 }
+                RuntimeMetadataEffectFamily::CloseAgents => self
+                    .execute_running_close_agent_actions_for_turn(
+                        &response.turn,
+                        &mut response.execution,
+                    )?,
             };
             response.observations.observe(&response.execution);
             let count =
@@ -159,6 +177,16 @@ impl RuntimeSessionService {
             }
             RuntimeMetadataEffectFamily::AgentDiscovery => {
                 Box::pin(self.resume_agent_provider_execution_after_metadata(response, count)).await
+            }
+            RuntimeMetadataEffectFamily::CloseAgents => {
+                Box::pin(self.resume_agent_provider_execution_at_config(
+                    super::ConfigContinuation {
+                        response,
+                        actions_before_config: count,
+                        config: None,
+                    },
+                ))
+                .await
             }
         }
     }
