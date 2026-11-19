@@ -18,6 +18,7 @@ use std::sync::Arc;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RuntimeMetadataEffectFamily {
     Skills,
+    InlineMessages,
     McpDiscovery,
     AgentDiscovery,
 }
@@ -45,6 +46,7 @@ impl RuntimeMetadataEffectFamily {
     fn matches_type(self, action_type: &str) -> bool {
         match self {
             Self::Skills => matches!(action_type, "request_skills" | "call_skill"),
+            Self::InlineMessages => action_type == "send_message",
             Self::McpDiscovery => matches!(action_type, "mcp_server_search" | "mcp_server_get"),
             Self::AgentDiscovery => action_type == "list_agents",
         }
@@ -63,6 +65,9 @@ pub(crate) struct RuntimeMetadataEffectExecution {
     execution: AgentTurnExecution,
     family: RuntimeMetadataEffectFamily,
     eligible: bool,
+    // A macro dispatch can legitimately leave its result Running. The pass
+    // advances past that occurrence while the child owns its actual result.
+    inline_message_cursor: usize,
     failure: Option<MezError>,
     publication_failure: Option<MezError>,
     #[cfg(test)]
@@ -187,7 +192,11 @@ impl RuntimeMetadataEffectExecution {
                     "metadata effect has ambiguous original action",
                 ));
             }
-            if result.status == ActionStatus::Running && next.is_none() {
+            if result.status == ActionStatus::Running
+                && (self.family != RuntimeMetadataEffectFamily::InlineMessages
+                    || index >= self.inline_message_cursor)
+                && next.is_none()
+            {
                 next = Some((index, action.clone()));
             }
         }
@@ -206,6 +215,7 @@ impl RuntimeSessionService {
             eligible: execution.terminal_state == AgentTurnState::Running,
             execution,
             family,
+            inline_message_cursor: 0,
             failure: None,
             publication_failure: None,
             #[cfg(test)]
@@ -275,6 +285,22 @@ impl RuntimeSessionService {
             return Err(source.refuse(error));
         }
         let result: Result<usize> = (|| {
+            if source.family == RuntimeMetadataEffectFamily::InlineMessages {
+                // Stored messages issue on a different owner, after an
+                // asynchronous prepare/start boundary. Never spend this permit
+                // on a mere reservation for that path.
+                if self.stored_message_actions_enabled() {
+                    return Err(MezError::invalid_state("inline message transport changed"));
+                }
+                let outcome = self.execute_message_action_for_turn(&source.turn, index, action)?;
+                source.inline_message_cursor = index + 1;
+                source.execution.action_results[index] = outcome.result;
+                source.execution.terminal_state = runtime_agent_turn_state_from_action_results(
+                    &source.execution.action_results,
+                    source.execution.final_turn,
+                );
+                return outcome.post_accept_error.map_or(Ok(1), Err);
+            }
             if !self.queue_ordered_provider_header(
                 &source.turn.pane_id,
                 &source.execution,
@@ -299,6 +325,7 @@ impl RuntimeSessionService {
                 RuntimeMetadataEffectFamily::AgentDiscovery => {
                     self.execute_list_agents_action(&source.turn, action)?
                 }
+                RuntimeMetadataEffectFamily::InlineMessages => unreachable!(),
             };
             source.execution.terminal_state = runtime_agent_turn_state_from_action_results(
                 &source.execution.action_results,

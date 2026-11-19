@@ -1093,6 +1093,17 @@ impl RuntimeSessionService {
                 return Err(error);
             }
         }
+        self.finish_message_action_family(turn, execution, guarded_prefix)?;
+        Ok(executed)
+    }
+
+    /// Settle the wait and presentation suffix without dispatching any send.
+    pub(super) fn finish_message_action_family(
+        &mut self,
+        turn: &AgentTurnRecord,
+        execution: &mut AgentTurnExecution,
+        guarded_prefix: bool,
+    ) -> Result<()> {
         let expected = execution.clone();
         if !self.message_completion_pending(&turn.turn_id) {
             self.admit_request_wait_actions(turn, execution)?;
@@ -1106,8 +1117,7 @@ impl RuntimeSessionService {
         } else if !guarded_prefix && self.stored_message_actions_enabled() {
             self.adopt_completion_canonical_transition(turn, &expected, execution)?;
         }
-        self.finalize_settled_outbound_message_previews(&turn.pane_id, &turn.turn_id, execution)?;
-        Ok(executed)
+        self.finalize_settled_outbound_message_previews(&turn.pane_id, &turn.turn_id, execution)
     }
 
     /// Runs the execute message action for turn operation for this subsystem.

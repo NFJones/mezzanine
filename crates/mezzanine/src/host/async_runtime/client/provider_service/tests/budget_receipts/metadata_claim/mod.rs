@@ -9,6 +9,7 @@ use futures_util::FutureExt;
 use mez_agent::token_budget::{BudgetOverride, TokenLimit};
 
 mod failures;
+mod inline_messages;
 mod transport;
 
 async fn execution(

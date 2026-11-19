@@ -16748,6 +16748,13 @@ against the exact canonical predecessor. Disabled assembly preserves legacy
 ordering and execution. This transport does not establish root-wide automatic
 release, approved-action qualification or production budget activation.
 
+In the staged assembly, each policy-authorized inline `send_message` MUST
+consume its own exact writer grant at the original response position after
+skills and before network actions. A budget denial MUST preserve the original
+unissued send. Already accepted delivery and wait settlement keep their
+original owners. This grant MUST NOT authorize a stored-send reservation or
+worker start, or substitute for approval validation.
+
 For an already-retained config phase, the staged supervised persistence port
 MUST run only the accounting observation off actor and transfer the exact sealed
 claim back to the actor for synchronous configuration execution. A config

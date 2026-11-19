@@ -37,6 +37,9 @@ impl RuntimeSessionService {
                         &response.turn,
                         &mut response.execution,
                     )?,
+                RuntimeMetadataEffectFamily::InlineMessages => {
+                    return Err(MezError::invalid_state("inline budget assembly changed"));
+                }
             };
             response.observations.observe(&response.execution);
             let count =
@@ -128,8 +131,23 @@ impl RuntimeSessionService {
         family: RuntimeMetadataEffectFamily,
     ) -> Result<mez_agent::AgentTurnExecution> {
         match family {
+            RuntimeMetadataEffectFamily::Skills
+                if self.needs_inline_message_claims(&response.execution) =>
+            {
+                Box::pin(self.resume_agent_provider_execution_at_metadata(
+                    response,
+                    count,
+                    RuntimeMetadataEffectFamily::InlineMessages,
+                ))
+                .await
+            }
             RuntimeMetadataEffectFamily::Skills => {
-                Box::pin(self.resume_agent_provider_execution_after_skills(response, count)).await
+                Box::pin(self.resume_agent_provider_execution_after_skills(response, count, false))
+                    .await
+            }
+            RuntimeMetadataEffectFamily::InlineMessages => {
+                Box::pin(self.resume_agent_provider_execution_after_skills(response, count, true))
+                    .await
             }
             RuntimeMetadataEffectFamily::McpDiscovery => {
                 Box::pin(self.resume_agent_provider_execution_at_metadata(
@@ -356,8 +374,15 @@ impl RuntimeSessionService {
         let response = std::mem::replace(&mut source.response, snapshot);
         let count = source.actions_before_metadata;
         let family = source.family;
-        let has_successor = matches!(family, RuntimeMetadataEffectFamily::McpDiscovery)
-            && RuntimeMetadataEffectFamily::AgentDiscovery.has_evidence(&response.execution);
+        let has_successor = match family {
+            RuntimeMetadataEffectFamily::Skills => {
+                self.needs_inline_message_claims(&response.execution)
+            }
+            RuntimeMetadataEffectFamily::McpDiscovery => {
+                RuntimeMetadataEffectFamily::AgentDiscovery.has_evidence(&response.execution)
+            }
+            _ => false,
+        };
         if has_successor {
             self.agent.retained_metadata_continuations.remove(id);
         }

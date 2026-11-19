@@ -180,24 +180,37 @@ impl RuntimeSessionService {
         // Avoid polling a skill-phase trampoline for ordinary action batches.
         // Boxing a future limits its stored size, not the depth of its poll chain.
         use super::super::metadata_effects::RuntimeMetadataEffectFamily;
-        if !RuntimeMetadataEffectFamily::Skills.has_evidence(&continuation.execution) {
-            return Box::pin(self.resume_agent_provider_execution_after_skills(continuation, 0))
-                .await;
-        }
-        Box::pin(self.resume_agent_provider_execution_at_metadata(
-            continuation,
-            0,
-            RuntimeMetadataEffectFamily::Skills,
-        ))
-        .await
+        let family = if RuntimeMetadataEffectFamily::Skills.has_evidence(&continuation.execution) {
+            RuntimeMetadataEffectFamily::Skills
+        } else if self.needs_inline_message_claims(&continuation.execution) {
+            RuntimeMetadataEffectFamily::InlineMessages
+        } else {
+            return Box::pin(self.resume_agent_provider_execution_after_skills(
+                continuation,
+                0,
+                false,
+            ))
+            .await;
+        };
+        Box::pin(self.resume_agent_provider_execution_at_metadata(continuation, 0, family)).await
+    }
+
+    pub(super) fn needs_inline_message_claims(&self, execution: &AgentTurnExecution) -> bool {
+        self.runtime_budget_assembly_enabled()
+            && !self.stored_message_actions_enabled()
+            && execution.terminal_state == mez_agent::AgentTurnState::Running
+            && super::super::metadata_effects::RuntimeMetadataEffectFamily::InlineMessages
+                .has_evidence(execution)
     }
 
     /// Continues after the original skill family, without re-ingesting it.
     pub(super) async fn resume_agent_provider_execution_after_skills(
         &mut self,
         continuation: ResponseContinuation,
-        skill_actions_executed: usize,
+        actions_executed: usize,
+        inline_messages_claimed: bool,
     ) -> Result<AgentTurnExecution> {
+        use super::super::metadata_effects::RuntimeMetadataEffectFamily;
         let ResponseContinuation {
             turn: retained_turn,
             model_profile: retained_profile,
@@ -216,8 +229,12 @@ impl RuntimeSessionService {
             );
         }
         let expected = self.metadata_suffix_predecessor(turn, &execution)?;
-        let message_actions_executed =
-            self.execute_running_message_actions_for_turn(turn, &mut execution);
+        let message_actions_executed = if inline_messages_claimed {
+            self.finish_message_action_family(turn, &mut execution, true)
+                .map(|()| 0)
+        } else {
+            self.execute_running_message_actions_for_turn(turn, &mut execution)
+        };
         terminal_observations.observe(&execution);
         self.observe_retained_config_suffix(turn_id, &execution, &terminal_observations);
         let message_actions_executed =
@@ -241,7 +258,7 @@ impl RuntimeSessionService {
         self.observe_retained_config_suffix(turn_id, &execution, &terminal_observations);
         let network_actions_executed =
             self.settle_metadata_suffix_step(turn, expected, &execution, network_actions_executed)?;
-        let count = skill_actions_executed
+        let count = actions_executed
             .saturating_add(message_actions_executed)
             .saturating_add(network_actions_executed);
         let response = ResponseContinuation {
@@ -252,20 +269,25 @@ impl RuntimeSessionService {
             observations: terminal_observations,
             defer_external_actions,
         };
-        use super::super::metadata_effects::RuntimeMetadataEffectFamily;
         if !RuntimeMetadataEffectFamily::McpDiscovery.has_evidence(&response.execution)
             && !RuntimeMetadataEffectFamily::AgentDiscovery.has_evidence(&response.execution)
         {
             return Box::pin(self.resume_agent_provider_execution_after_metadata(response, count))
                 .await;
         }
-        // A new discovery family captures a fresh nonclone pass; the completed
-        // skill owner must never replace it or consume its future grant.
+        // A new discovery family captures a fresh nonclone pass; a completed
+        // earlier owner must never replace it or consume its future grant.
         if self
             .agent
             .retained_metadata_continuations
             .get(&response.turn.turn_id)
-            .is_some_and(|source| source.family == RuntimeMetadataEffectFamily::Skills)
+            .is_some_and(|source| {
+                matches!(
+                    source.family,
+                    RuntimeMetadataEffectFamily::Skills
+                        | RuntimeMetadataEffectFamily::InlineMessages
+                )
+            })
         {
             self.agent
                 .retained_metadata_continuations

@@ -134,6 +134,10 @@ transport, the original response stays at the same family position while the
 existing persistence worker observes accounting. Only a collected numeric
 denial parks its allowance. This does not activate production enforcement or
 qualify automatic root-wide release.
+Policy-authorized inline `send_message` actions also receive separate grants
+in the staged actor. Denial leaves the next send unissued, without undoing
+earlier acceptance or replaying delivery. This does not gate the separate
+stored-message worker or qualify approved sends.
 Rejected finalization does not disarm the original context's stack custody.
 Its first valid original-subject expense can still be retained; the sticky
 conflict continues to refuse checkpointing and acknowledgment.
