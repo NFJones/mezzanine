@@ -9,6 +9,7 @@ use super::*;
 enum Fault {
     None,
     Storage,
+    SqliteWriterLock,
     MonitorStorage,
     SettlementCancellation,
     CompletionCancellation,
@@ -19,6 +20,13 @@ enum Fault {
 async fn budget_retirement_storage_failure_retains_original_until_explicit_recovery() {
     qualify_retirement(Fault::None).await;
     qualify_retirement(Fault::Storage).await;
+}
+
+/// A competing writer must leave the original issued receipt unacknowledged.
+/// Releasing the lock permits only exact, absence-qualified bookkeeping.
+#[tokio::test]
+async fn budget_retirement_sqlite_writer_lock_preserves_original_receipt() {
+    qualify_retirement(Fault::SqliteWriterLock).await;
 }
 
 #[tokio::test]
@@ -196,9 +204,17 @@ async fn qualify_retirement(fault: Fault) {
             retained = drains.lock().unwrap().len() == 1 && weak_factory.upgrade().is_some();
             retained &= dependencies.lock().unwrap().len() == 1;
             original_error = retirement.retire().await.is_err();
-        } else if matches!(fault, Fault::Storage | Fault::MonitorStorage) {
+        } else if matches!(
+            fault,
+            Fault::Storage | Fault::MonitorStorage | Fault::SqliteWriterLock
+        ) {
             let connection = rusqlite::Connection::open(store.path()).unwrap();
-            connection.execute_batch("CREATE TRIGGER refuse_retired_receipt BEFORE INSERT ON budget_receipts BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
+            let writer_locked = matches!(fault, Fault::SqliteWriterLock);
+            if writer_locked {
+                connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+            } else {
+                connection.execute_batch("CREATE TRIGGER refuse_retired_receipt BEFORE INSERT ON budget_receipts BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
+            }
             original_error = retirement.retire().await.is_err();
             retained = drains.lock().unwrap().len() == 1 && weak_factory.upgrade().is_some();
             // The same failure stays bounded and cannot discard the original.
@@ -213,7 +229,11 @@ async fn qualify_retirement(fault: Fault) {
                     .is_ok()
             );
             connection
-                .execute_batch("DROP TRIGGER refuse_retired_receipt;")
+                .execute_batch(if writer_locked {
+                    "ROLLBACK"
+                } else {
+                    "DROP TRIGGER refuse_retired_receipt;"
+                })
                 .unwrap();
             // Explicit recovery is bookkeeping only, never another inference.
             let work = issued

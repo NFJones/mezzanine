@@ -478,29 +478,64 @@ async fn qualify(finite: bool, independent: bool, refuse_window: bool) {
             drain.abort.abort();
             drain.completed.observe().await;
         }
+        // Receipt delivery can fail even after the producer has been joined.
+        // Preserve that evidence, but do not strand the actor or the panes.
+        let mut cleanup_errors = Vec::new();
         for drain in &pending {
-            flush_pending_provider_observations(&handle, &drain.pending)
-                .await
-                .unwrap();
+            if let Err(error) = flush_pending_provider_observations(&handle, &drain.pending).await {
+                cleanup_errors.push(error.with_context("combined receipt flush"));
+            }
         }
-        handle
+        if let Err(error) = handle
             .execute_agent_shell_command(primary, "/stop".into())
             .await
-            .unwrap();
-        handle.shutdown().await.unwrap();
-        (exercise, server_results)
+        {
+            cleanup_errors.push(error.with_context("combined fixture Stop"));
+        }
+        if let Err(error) = handle.shutdown().await {
+            cleanup_errors.push(error.with_context("combined fixture shutdown"));
+        }
+        (exercise, server_results, cleanup_errors)
     };
-    let ((exercise, server_results), mut exit) = tokio::join!(control, actor.run());
-    exit.service.terminate_all_pane_processes().unwrap();
-    let known = store.budget_account(&member.root).unwrap().known;
-    let title_known = store.budget_account(&title_root).unwrap().known;
-    let outstanding: i64 = rusqlite::Connection::open(store.path()).unwrap().query_row(
-        "SELECT COUNT(*) FROM (SELECT id FROM budget_attempts WHERE terminal=0 UNION SELECT attempt FROM budget_admissions WHERE retired_receipt IS NULL)", [], |row| row.get(0),
-    ).unwrap();
+    let ((exercise, server_results, mut cleanup_errors), mut exit) =
+        tokio::join!(control, actor.run());
+    if let Err(error) = exit.service.terminate_all_pane_processes() {
+        cleanup_errors.push(error.with_context("combined fixture pane retirement"));
+    }
+    if !cleanup_errors.is_empty() {
+        eprintln!("combined budget fixture cleanup: {cleanup_errors:?}");
+        // Keep the original fixture because retirement or receipt delivery is
+        // unproven. Report the initiating failure before cleanup failures.
+        if let Err(panic) = exercise {
+            std::panic::resume_unwind(panic);
+        }
+        panic!("combined budget fixture cleanup did not settle");
+    }
+    let verification = (|| -> Result<_> {
+        let known = store.budget_account(&member.root)?.known;
+        let title_known = store.budget_account(&title_root)?.known;
+        let outstanding: i64 = rusqlite::Connection::open_with_flags(
+            store.path(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?
+        .query_row(
+            "SELECT COUNT(*) FROM (SELECT id FROM budget_attempts WHERE terminal=0 UNION SELECT attempt FROM budget_admissions WHERE retired_receipt IS NULL)",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok((known, title_known, outstanding))
+    })();
     drop((exit, handle, drains));
-    root.cleanup();
     if let Err(panic) = exercise {
+        if let Err(error) = verification {
+            eprintln!("combined budget fixture verification failed after teardown: {error}");
+        }
+        // Preserve the diagnostic root and the initiating failure.
         std::panic::resume_unwind(panic);
+    }
+    let (known, title_known, outstanding) = verification.expect("combined fixture verification");
+    if outstanding == 0 {
+        root.cleanup();
     }
     assert!(
         server_results.iter().all(std::result::Result::is_ok),
