@@ -35,6 +35,8 @@ pub(super) use continuation::ReplayEpochContinuation;
 mod execution_state;
 pub(super) use execution_state::ExecutionInterval;
 pub use execution_state::ReplayExecutionState;
+mod peer_state;
+pub use peer_state::ReplayPeerState;
 mod history_import;
 mod lifecycle;
 mod mcp_grants;

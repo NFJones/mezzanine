@@ -15,6 +15,11 @@ pub(super) fn semantic(row: &TranscriptEntry) -> Result<Option<(Event, Option<Re
     if row.role != TranscriptRole::System {
         return Ok(None);
     }
+    if mez_agent::transcript::TranscriptPeerStateRecord::from_transcript_content(&row.content)?
+        .is_some()
+    {
+        return Ok(None);
+    }
     if mez_agent::transcript::TranscriptExecutionStateRecord::from_transcript_content(&row.content)?
         .is_some()
     {
@@ -42,6 +47,14 @@ pub(super) fn revise(
     canonical: Option<&ContextBlock>,
 ) -> Result<(Option<ContextBlock>, Option<ContextBlockRecord>)> {
     for row in [original, &*updated] {
+        if row.role == TranscriptRole::System
+            && mez_agent::transcript::TranscriptPeerStateRecord::from_transcript_content(
+                &row.content,
+            )?
+            .is_some()
+        {
+            return Err(invalid("cannot edit original peer lifecycle controls"));
+        }
         if row.role == TranscriptRole::System
             && mez_agent::transcript::TranscriptExecutionStateRecord::from_transcript_content(
                 &row.content,

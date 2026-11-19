@@ -72,6 +72,10 @@ impl ExecutionInterval {
                 && self.identity == previous.identity
             || self.generation > previous.generation && self.identity != previous.identity
     }
+
+    pub(super) fn generation(&self) -> u64 {
+        self.generation
+    }
 }
 
 /// Original producer's descriptive source state, never a live completion handle.

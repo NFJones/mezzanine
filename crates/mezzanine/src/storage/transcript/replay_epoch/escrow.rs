@@ -1154,7 +1154,10 @@ pub(super) fn qualify_controls(
             ))
         })
         .collect::<BTreeMap<_, _>>();
-    for (id, source) in indexed {
+    for (id, source) in indexed
+        .iter()
+        .filter(|(_, source)| source.peer_sequence.is_none())
+    {
         let origin = ReplaySourceOrigin::new(&source.turn_id, &source.agent_id, &source.pane_id)?;
         if let Some(member) = members.get_mut(id) {
             if member.group != source.group
@@ -1259,6 +1262,113 @@ pub(super) fn qualify_controls(
     Ok(result)
 }
 
+/// Qualifies peer state against exact original source and producer precedence.
+/// Indexed metadata is supplied only after its manifest-bound fingerprint check.
+pub(super) fn qualify_peer_controls(
+    items: &[EscrowOccurrence],
+    conversation: &str,
+    rows: &[TranscriptEntry],
+    indexed: &BTreeMap<ContextBlockOccurrenceId, super::super::row_origins::IndexedExecutionSource>,
+) -> Result<Vec<mez_agent::ReplayPeerState>> {
+    let mut originals = BTreeMap::new();
+    for item in items
+        .iter()
+        .filter(|item| item.source == ContextSourceKind::PeerMessage)
+    {
+        originals.insert(
+            item.occurrence_id(),
+            (item.sequence, item.origin.clone(), None),
+        );
+    }
+    for (id, source) in indexed
+        .iter()
+        .filter(|(_, source)| source.peer_sequence.is_some())
+    {
+        let sequence = source
+            .peer_sequence
+            .ok_or_else(|| invalid("missing indexed peer sequence"))?;
+        let origin = ReplaySourceOrigin::new(&source.turn_id, &source.agent_id, &source.pane_id)?;
+        if originals
+            .get(id)
+            .is_some_and(|(old, producer, _)| *old != sequence || producer != &origin)
+        {
+            return Err(invalid("indexed peer conflicts with original escrow"));
+        }
+        originals.insert(*id, (sequence, origin, Some(source.image.sequence)));
+    }
+    let mut controls = Vec::new();
+    let mut seen = BTreeSet::new();
+    for row in rows {
+        if row.conversation_id != conversation {
+            return Err(invalid("foreign peer control window"));
+        }
+        if row.role != TranscriptRole::System {
+            continue;
+        }
+        if let Some(control) =
+            mez_agent::transcript::TranscriptPeerStateRecord::from_transcript_content(&row.content)?
+        {
+            controls.push((row, control));
+            continue;
+        }
+        let Some(record) = TranscriptContextRecord::from_transcript_content(&row.content)? else {
+            continue;
+        };
+        let sequence = match record.event() {
+            TranscriptContextEvent::NativePeerMessage { event } => event.event_sequence,
+            TranscriptContextEvent::PromptBoundary {
+                source: ContextSourceKind::PeerMessage,
+                event_sequence: Some(sequence),
+                ..
+            } => *sequence,
+            _ => continue,
+        };
+        let id = record.record().occurrence_id();
+        if !seen.insert(id) {
+            return Err(invalid("peer source repeats an occurrence"));
+        }
+        let origin = ReplaySourceOrigin::new(&row.turn_id, &row.agent_id, &row.pane_id)?;
+        if originals
+            .get(&id)
+            .is_some_and(|(old, producer, _)| *old != sequence || producer != &origin)
+        {
+            return Err(invalid("peer source changed original producer or sequence"));
+        }
+        originals.insert(id, (sequence, origin, Some(row.sequence)));
+    }
+    let mut result = Vec::new();
+    for (row, control) in controls {
+        let state = control.state();
+        let (sequence, origin, physical) = originals
+            .get(&state.occurrence())
+            .ok_or_else(|| invalid("peer control has no original source custody"))?;
+        if *sequence != state.sequence()
+            || origin != &ReplaySourceOrigin::new(&row.turn_id, &row.agent_id, &row.pane_id)?
+            || physical.is_some_and(|source| source >= row.sequence)
+        {
+            return Err(invalid(
+                "peer control changed original producer or precedence",
+            ));
+        }
+        result.push(state.clone());
+    }
+    Ok(result)
+}
+
+pub(super) fn peer_origin(
+    items: &[EscrowOccurrence],
+    id: ContextBlockOccurrenceId,
+) -> Option<(String, String, String)> {
+    let item = items
+        .iter()
+        .find(|item| item.occurrence_id() == id && item.source == ContextSourceKind::PeerMessage)?;
+    Some((
+        item.origin.turn_id.clone(),
+        item.origin.agent_id.clone(),
+        item.origin.pane_id.clone(),
+    ))
+}
+
 /// Checks original semantic copies and zero-model display/audit rows from one
 /// already validated archive view. The resolver uses proposed bytes before
 /// publication or required immutable files during replay; no lock is acquired.
@@ -1291,11 +1401,19 @@ pub(super) fn qualify_rows(
         Vec::new()
     };
     let mut control_sequences = BTreeSet::new();
+    let peer_controls = qualify_peer_controls(items, conversation, rows, indexed)?;
     for row in rows {
         if row.conversation_id != conversation {
             return Err(invalid("replay source copy has a foreign conversation"));
         }
         if row.role != TranscriptRole::System {
+            events.push(None);
+            continue;
+        }
+        if mez_agent::transcript::TranscriptPeerStateRecord::from_transcript_content(&row.content)?
+            .is_some()
+        {
+            control_sequences.insert(row.sequence);
             events.push(None);
             continue;
         }
@@ -1417,6 +1535,22 @@ pub(super) fn qualify_rows(
         // also covers cold closed intervals that cannot export a new producer
         // closure witness through execution_states(). No restored authority
         // escapes this validation-only clone.
+        let mut observed_peers = source.clone();
+        for state in peer_controls
+            .iter()
+            .filter(|state| covered.contains(&state.occurrence()))
+        {
+            observed_peers.restore_peer_state(state).map_err(|_| {
+                MezError::conflict("late publication control changed a selected peer interval")
+            })?;
+        }
+        if observed_peers.checkpoint().map_err(context_error)?
+            != source.checkpoint().map_err(context_error)?
+        {
+            return Err(MezError::conflict(
+                "late publication control renewed a selected peer",
+            ));
+        }
         let mut selected_controls = controls
             .into_iter()
             .filter(|state| selected_groups.contains(state.group()))

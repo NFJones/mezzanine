@@ -33,6 +33,7 @@ pub(in super::super) struct ReplayEpochContinuation {
     /// Fences captured at typed body transfer or actual canonical append.
     execution_frontiers: BTreeMap<ContextExecutionGroupId, ReplayExecutionOwner>,
     pending_peers: BTreeSet<ContextEventSequence>,
+    pub(in super::super) peer_intervals: BTreeMap<ContextBlockOccurrenceId, ExecutionInterval>,
     historical_instructions: BTreeSet<ContextEventSequence>,
 }
 
@@ -177,6 +178,7 @@ impl ReplayEpochContext {
             pending_groups: context.pending_execution_groups.clone(),
             execution_intervals: context.execution_intervals.clone(),
             pending_peers: context.pending_peer_messages.clone(),
+            peer_intervals: context.peer_intervals.clone(),
             historical_instructions: context.historical_instruction_events.clone(),
         };
         context.replay_continuation = Some(Box::new(continuation));
@@ -221,6 +223,13 @@ impl ReplayEpochContext {
             .is_subset(&context.pending_peer_messages)
         {
             return Err(invalid_source("pending peer protection changed"));
+        }
+        if state
+            .peer_intervals
+            .iter()
+            .any(|(id, interval)| context.peer_intervals.get(id) != Some(interval))
+        {
+            return Err(invalid_source("peer protection interval changed"));
         }
         if state.historical_instructions != context.historical_instruction_events {
             return Err(invalid_source("instruction lifecycle changed"));
@@ -268,7 +277,12 @@ impl ReplayEpochContext {
                         .insert(group.clone(), ContextExecutionProtection::new(interval));
                 }
                 if event.block.source == ContextSourceKind::PeerMessage {
-                    context.pending_peer_messages.insert(event.sequence());
+                    let id = event.record().occurrence_id();
+                    if !context.pending_peer_messages.contains(&event.sequence()) {
+                        let interval = ExecutionInterval::after(context.peer_intervals.get(&id))?;
+                        context.peer_intervals.insert(id, interval);
+                        context.pending_peer_messages.insert(event.sequence());
+                    }
                 }
             }
             if state
@@ -359,6 +373,14 @@ impl AgentContext {
             })
             .map(|group| self.activate_execution_protection(group))
             .transpose()?;
+        if event.block.source == ContextSourceKind::PeerMessage {
+            let id = event.record().occurrence_id();
+            if !self.pending_peer_messages.contains(&event.sequence()) {
+                let interval = ExecutionInterval::after(self.peer_intervals.get(&id))?;
+                self.peer_intervals.insert(id, interval);
+                self.pending_peer_messages.insert(event.sequence());
+            }
+        }
         if let Some(continuation) = &mut self.replay_continuation {
             if let (Some(group), Some(protection)) = (event.execution_group_id(), protection) {
                 continuation.execution_frontiers.insert(
@@ -374,6 +396,7 @@ impl AgentContext {
             if event.block.source == ContextSourceKind::PeerMessage {
                 self.pending_peer_messages.insert(event.sequence());
                 continuation.protect_peer(event.sequence(), event.record().occurrence_id());
+                continuation.peer_intervals.clone_from(&self.peer_intervals);
             }
         }
         Ok(())

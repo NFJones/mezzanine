@@ -371,13 +371,35 @@ impl ReplayMemorySource {
         if let Some(first) = rows.first() {
             // Check original ordering before rebinding any physical row position.
             super::qualify_execution_controls(durable, &first.conversation_id, rows)?;
+            super::qualify_peer_controls(durable, &first.conversation_id, rows)?;
         }
         for row in rows {
             if row.role == TranscriptRole::System
-                && TranscriptExecutionStateRecord::from_transcript_content(&row.content)?.is_some()
+                && (TranscriptExecutionStateRecord::from_transcript_content(&row.content)?
+                    .is_some()
+                    || mez_agent::transcript::TranscriptPeerStateRecord::from_transcript_content(
+                        &row.content,
+                    )?
+                    .is_some())
             {
                 selected.push((ContextBlockOccurrenceId::allocate(), row.clone()));
             }
+        }
+        for state in owner.peer_states()? {
+            let mut row = projected
+                .rows()
+                .iter()
+                .find(|row| {
+                    TranscriptContextRecord::from_transcript_content(&row.content)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|record| record.record().occurrence_id() == state.occurrence())
+                })
+                .cloned()
+                .ok_or_else(|| invalid("raw peer lifecycle original producer is missing"))?;
+            row.content = mez_agent::transcript::TranscriptPeerStateRecord::new(state)?
+                .to_transcript_content()?;
+            selected.push((ContextBlockOccurrenceId::allocate(), row));
         }
         for state in owner.execution_states()? {
             let first = state
@@ -416,6 +438,12 @@ impl ReplayMemorySource {
             self.controls.push((origin, row));
         }
         escrow::qualify_controls(
+            &self.escrow,
+            owner.conversation_id().as_str(),
+            &qualified,
+            &BTreeMap::new(),
+        )?;
+        escrow::qualify_peer_controls(
             &self.escrow,
             owner.conversation_id().as_str(),
             &qualified,

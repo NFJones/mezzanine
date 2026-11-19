@@ -1077,14 +1077,14 @@ impl RuntimeSessionService {
         }
     }
 
-    /// Releases a canonical pin only after every live request reference retires.
-    fn release_request_pin_if_unheld(
-        &mut self,
+    /// Reports shared request custody without sampling or retiring native work.
+    /// Ordinary receive handoff must preserve these independently owned pins.
+    pub(super) fn request_peer_source_is_held(
+        &self,
         turn: &str,
         sequence: mez_agent::ContextEventSequence,
-    ) {
-        let held = self
-            .agent
+    ) -> bool {
+        self.agent
             .request_waits
             .recipients
             .values()
@@ -1094,7 +1094,21 @@ impl RuntimeSessionService {
                     .into_iter()
                     .flatten()
                     .any(|pin| pin.0 == turn && pin.1 == sequence)
-            });
+            })
+    }
+
+    /// Releases only after all request and original native handoff owners retire.
+    /// Native completion performs its own source-qualified release if it finishes
+    /// after this request; a request cannot clear an unfinished receive's fence.
+    fn release_request_pin_if_unheld(
+        &mut self,
+        turn: &str,
+        sequence: mez_agent::ContextEventSequence,
+    ) {
+        let held = self.request_peer_source_is_held(turn, sequence)
+            || self
+                .native_owned_peer_events(turn)
+                .contains(&sequence.get());
         if !held && let Some(context) = self.agent_turn_contexts_mut().get_mut(turn) {
             context.release_pending_peer_message(sequence);
         }

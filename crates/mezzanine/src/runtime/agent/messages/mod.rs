@@ -249,6 +249,7 @@ impl RuntimeSessionService {
         }
         self.recover_request_waits_at(now_ms)?;
         self.recover_joined_coordination_wakes()?;
+        self.retire_memory_peer_handoffs()?;
         Ok(committed)
     }
 

@@ -324,7 +324,7 @@ fn mcp_grants_checkpoint_v1_import_and_v2_required_denials_are_checked() {
         .publish_compaction(frozen, ReplayHeadPublication::Summary("head".into()))
         .unwrap();
     let value = serde_json::to_value(source.checkpoint().unwrap()).unwrap();
-    assert_eq!(value["version"], 5);
+    assert_eq!(value["version"], 6);
     assert_eq!(value["retired_mcp_retrievals"].as_array().unwrap().len(), 1);
     let restore = |value| {
         ReplayEpochContext::from_checkpoint(
@@ -335,6 +335,7 @@ fn mcp_grants_checkpoint_v1_import_and_v2_required_denials_are_checked() {
     };
     let mut old = value.clone();
     old["version"] = serde_json::json!(1);
+    old.as_object_mut().unwrap().remove("peer_intervals");
     old.as_object_mut().unwrap().remove("compaction_reentry");
     old.as_object_mut().unwrap().remove("execution_intervals");
     old.as_object_mut()
@@ -347,6 +348,10 @@ fn mcp_grants_checkpoint_v1_import_and_v2_required_denials_are_checked() {
     assert_eq!(cold.context().chronology().last(), Some(&evidence));
     let mut version_two = value.clone();
     version_two["version"] = serde_json::json!(2);
+    version_two
+        .as_object_mut()
+        .unwrap()
+        .remove("peer_intervals");
     version_two
         .as_object_mut()
         .unwrap()
@@ -419,6 +424,7 @@ fn mcp_grants_explicit_revision_zero_denials_survive_checkpoint_and_source_check
     assert!(revived.validate_source_extension(&source).is_err());
     let mut downgraded = value;
     downgraded["version"] = serde_json::json!(1);
+    downgraded.as_object_mut().unwrap().remove("peer_intervals");
     downgraded
         .as_object_mut()
         .unwrap()

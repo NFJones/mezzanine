@@ -12,6 +12,8 @@ mod context_record;
 mod error;
 mod execution_state;
 pub use execution_state::{EXECUTION_STATE_RECORD_MARKER, TranscriptExecutionStateRecord};
+mod peer_state;
+pub use peer_state::{PEER_STATE_RECORD_MARKER, TranscriptPeerStateRecord};
 mod literal_replay;
 mod records;
 mod replay_projection;

@@ -577,6 +577,52 @@ impl<'a> RuntimeTranscriptProjection<'a> {
             mez_agent::ReplayConversationId::new(conversation)?,
             context.clone(),
         )?;
+        for state in owner.peer_states()? {
+            // The original native receipt still owns this row's first append.
+            // Import is conservatively pending until its later qualified state;
+            // ordinary bookkeeping cannot invent or race its source producer.
+            if self.native_owned_peers.contains(&state.sequence()) {
+                continue;
+            }
+            let original = crate::storage::transcript::replay_epoch::peer_control_origin(
+                None,
+                entries,
+                state.occurrence(),
+            )?;
+            let original = match original {
+                Some(original) => Some(original),
+                None => self
+                    .history_source
+                    .map(|source| source.peer_control_origin(state.occurrence()))
+                    .transpose()?
+                    .flatten(),
+            };
+            let Some(original) = original else {
+                if state.is_pending() {
+                    // Unqualified inherited source remains conservatively pinned
+                    // on import; it cannot export an original producer claim.
+                    continue;
+                }
+                return Err(MezError::conflict(
+                    "released peer original producer is unavailable",
+                ));
+            };
+            let row = TranscriptEntry {
+                conversation_id: conversation.into(),
+                sequence: entries
+                    .last()
+                    .map_or(1, |entry| entry.sequence.saturating_add(1)),
+                created_at_unix_seconds,
+                role: TranscriptRole::System,
+                turn_id: original.0,
+                agent_id: original.1,
+                pane_id: original.2,
+                content: mez_agent::transcript::TranscriptPeerStateRecord::new(state)?
+                    .to_transcript_content()?,
+            };
+            row.validate()?;
+            entries.push(row);
+        }
         for state in owner.execution_states()? {
             if state
                 .members()

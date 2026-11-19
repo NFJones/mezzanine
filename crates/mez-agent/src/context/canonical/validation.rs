@@ -382,6 +382,17 @@ impl super::AgentContext {
         {
             return Err(AgentContextError::new("pending execution interval changed"));
         }
+        for (id, interval) in &self.peer_intervals {
+            interval.validate()?;
+            if !self.chronology.iter().any(|event| {
+                event.record().occurrence_id() == *id
+                    && event.block().source == super::ContextSourceKind::PeerMessage
+            }) {
+                return Err(AgentContextError::new(
+                    "peer interval has no original source",
+                ));
+            }
+        }
         if self.pending_peer_messages.iter().any(|sequence| {
             !self.chronology.iter().any(|event| {
                 event.sequence() == *sequence

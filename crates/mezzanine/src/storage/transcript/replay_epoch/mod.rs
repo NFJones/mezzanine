@@ -50,6 +50,8 @@ mod memory;
 pub(crate) use memory::ReplayMemorySource;
 mod cursor;
 mod escrow;
+mod peer_controls;
+pub(crate) use peer_controls::{origin as peer_control_origin, qualify as qualify_peer_controls};
 mod payload;
 pub(crate) use escrow::ReplaySourceOrigin;
 /// Qualifies recorded lifecycle metadata from the actual leased raw/typed view.

@@ -183,5 +183,10 @@ fn restore_controls(
         }
         owner.restore_execution_state(state)?;
     }
+    for state in &arrivals.peer_controls {
+        if current.contains(&state.occurrence()) {
+            owner.restore_peer_state(state)?;
+        }
+    }
     Ok(())
 }

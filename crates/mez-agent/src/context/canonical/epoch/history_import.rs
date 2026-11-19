@@ -107,6 +107,9 @@ impl ReplayEpochContext {
         }
         body.restore_imported_history_sequences(reservations)?;
         let mut owner = Self::new(conversation, body)?;
+        for interval in owner.context.peer_intervals.values_mut() {
+            *interval = ExecutionInterval::unknown();
+        }
         owner.source_lifecycle.completed_instructions = completed;
         owner.source_lifecycle.task_admissions = tasks.iter().copied().collect();
         owner.validate_membership()?;

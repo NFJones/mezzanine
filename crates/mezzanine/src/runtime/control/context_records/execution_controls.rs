@@ -26,7 +26,12 @@ impl RuntimeContextRecords {
             conversation,
             rows,
         )?;
-        if controls.len() != self.control_sequences.len() {
+        let peers = crate::storage::transcript::replay_epoch::qualify_peer_controls(
+            snapshot,
+            conversation,
+            rows,
+        )?;
+        if controls.len() + peers.len() != self.control_sequences.len() {
             return Err(invalid());
         }
         for control in &controls {
@@ -42,6 +47,17 @@ impl RuntimeContextRecords {
             }
         }
         self.execution_controls = controls;
+        for peer in &peers {
+            let sequence = mez_agent::ContextEventSequence::new(peer.sequence())?;
+            if self
+                .source_sequences
+                .insert(peer.occurrence(), sequence)
+                .is_some_and(|prior| prior != sequence)
+            {
+                return Err(invalid());
+            }
+        }
+        self.peer_controls = peers;
         self.controls_qualified = true;
         Ok(())
     }

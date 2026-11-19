@@ -176,7 +176,7 @@ fn automatic_reentry_checkpoint_version_four_preserves_head_binding_and_legacy_u
     let source = retained();
     let checkpoint = source.checkpoint().unwrap();
     let value = serde_json::to_value(&checkpoint).unwrap();
-    assert_eq!(value["version"], 5);
+    assert_eq!(value["version"], 6);
     assert!(value["compaction_reentry"].is_object());
     let mapped = checkpoint
         .try_map_payloads(|_, body| Ok::<_, ()>(body))
@@ -191,6 +191,7 @@ fn automatic_reentry_checkpoint_version_four_preserves_head_binding_and_legacy_u
     for version in [1, 2, 3] {
         let mut legacy = value.clone();
         legacy["version"] = version.into();
+        legacy.as_object_mut().unwrap().remove("peer_intervals");
         legacy.as_object_mut().unwrap().remove("compaction_reentry");
         if version < 3 {
             legacy
@@ -223,6 +224,7 @@ fn automatic_reentry_checkpoint_version_four_preserves_head_binding_and_legacy_u
     // Genuine v4 data omits per-occurrence evidence and re-encodes exactly.
     let mut legacy = value.clone();
     legacy["version"] = 4.into();
+    legacy.as_object_mut().unwrap().remove("peer_intervals");
     legacy["compaction_reentry"]["input"]
         .as_object_mut()
         .unwrap()

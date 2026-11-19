@@ -7,6 +7,7 @@
 mod expiry;
 mod faults;
 mod lifecycle;
+mod memory_retirement;
 mod partial_send;
 mod protocol;
 mod retention;

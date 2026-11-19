@@ -9,6 +9,7 @@ use mez_agent::{ReplayConversationId, ReplayEpochContext};
 
 const CID: &str = "raw-task-history";
 
+mod peer_lifecycle;
 mod reservations;
 
 /// Real canonical admissions create both task boundaries around one pending

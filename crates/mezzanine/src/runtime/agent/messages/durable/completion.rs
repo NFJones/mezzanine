@@ -227,11 +227,35 @@ impl RuntimeSessionService {
             NativeReceipt::Acknowledged {
                 continuation: Some(c),
             } => {
-                if !continue_turn || !c.continue_turn {
-                    self.remove_pending_agent_provider_task(&c.work.turn.turn_id);
-                } else {
-                    self.continue_acknowledged_native_input(&c.work)?;
+                if !c.handoff_complete {
+                    if !continue_turn || !c.continue_turn {
+                        self.remove_pending_agent_provider_task(&c.work.turn.turn_id);
+                    } else if !self.continue_acknowledged_native_input(&c.work)? {
+                        return Err(MezError::invalid_state(
+                            "original native scheduler handoff is backpressured",
+                        ));
+                    }
+                    if let Some(NativeReceipt::Acknowledged {
+                        continuation: Some(continuation),
+                    }) = self
+                        .agent
+                        .received_peer_message_presentations
+                        .get_mut(id)
+                        .and_then(|receipt| receipt.durable_input.as_mut())
+                    {
+                        continuation.handoff_complete = true;
+                    }
+                    if self
+                        .agent_turn_ledger()
+                        .turn(&c.work.turn.turn_id)
+                        .is_some_and(|turn| turn.state == AgentTurnState::Queued)
+                    {
+                        // Admission already succeeded. An unrelated start error
+                        // cannot make this original message repeat its handoff.
+                        self.start_ready_agent_turns()?;
+                    }
                 }
+                self.retire_native_peer_protection(&c.work)?;
                 if let Some(receipt) = self.agent.received_peer_message_presentations.get_mut(id) {
                     receipt.durable_input =
                         Some(NativeReceipt::Acknowledged { continuation: None });
@@ -287,6 +311,7 @@ impl RuntimeSessionService {
                     continuation: Some(NativeContinuation {
                         work: work.clone(),
                         continue_turn,
+                        handoff_complete: false,
                         retry: None,
                     }),
                 });
@@ -310,7 +335,7 @@ impl RuntimeSessionService {
 
     /// Resumes only the original live turn after ACK. Repeated admission is
     /// coalesced by existing scheduler/provider ownership, never a new task.
-    fn continue_acknowledged_native_input(&mut self, work: &NativeWork) -> Result<()> {
+    fn continue_acknowledged_native_input(&mut self, work: &NativeWork) -> Result<bool> {
         #[cfg(test)]
         if std::mem::take(&mut self.agent.fail_next_native_ack_continuation) {
             return Err(MezError::invalid_state(
@@ -331,21 +356,87 @@ impl RuntimeSessionService {
                     .agent_turn_peer_wait_wake_pending
                     .insert(turn.turn_id.clone());
                 let _ = self.resume_parked_peer_wait(&turn)?;
+                if self
+                    .agent
+                    .agent_turn_peer_wait_wake_pending
+                    .contains(&turn.turn_id)
+                {
+                    return Ok(false);
+                }
             }
             if turn.state == AgentTurnState::Running
                 && !crate::runtime::control::runtime_owned_bridge_message(&work.envelope)
                 && !self.agent_provider_task_is_owned(&turn.turn_id)
                 && self.received_peer_input_can_offer_provider(&turn.turn_id)
             {
-                self.queue_agent_provider_task(turn.turn_id);
+                self.queue_agent_provider_task(turn.turn_id.clone());
             }
-            self.recover_received_peer_message_turn_scheduling(
-                crate::runtime::current_unix_millis(),
-            )?;
+            if turn.state == AgentTurnState::Queued && !self.agent_work_is_scheduled(&turn.turn_id)
+            {
+                self.enqueue_agent_work(ScheduledWork {
+                    turn_id: turn.turn_id,
+                    conversation_id: turn.conversation_id,
+                    agent_id: turn.agent_id,
+                    pane_id: Some(turn.pane_id),
+                    kind: mez_agent::ScheduledWorkKind::ShellCapable,
+                })?;
+            }
         } else {
             // Reused pane/CID/task labels cannot release an old namespace's
             // already queued provider offer into a replacement incarnation.
             self.remove_pending_agent_provider_task(&work.turn.turn_id);
+        }
+        Ok(true)
+    }
+
+    /// Retires only this original receipt's peer pin after exact ACK and its
+    /// successful local handoff (or explicit shutdown suppression). A tracked
+    /// request may still own the same source. Reused labels, replaced native
+    /// incarnations and changed occurrence identities grant no release rights.
+    /// Replay-owner errors retain the acknowledged continuation for local retry;
+    /// neither transport ACK nor canonical input is reissued by this transition.
+    fn retire_native_peer_protection(&mut self, work: &NativeWork) -> Result<()> {
+        if !self.native_receive_turn_is_current(work) {
+            return Ok(());
+        }
+        self.retire_received_peer_protection(&work.turn, &work.projection)
+    }
+
+    /// Shared exact-occurrence retirement for actual native or memory handoffs.
+    pub(super) fn retire_received_peer_protection(
+        &mut self,
+        turn: &AgentTurnRecord,
+        projection: &NativeInputProjection,
+    ) -> Result<()> {
+        let sequence = mez_agent::ContextEventSequence::new(projection.event_sequence())?;
+        if self.request_peer_source_is_held(&turn.turn_id, sequence) {
+            return Ok(());
+        }
+        let context = self
+            .agent_turn_contexts_mut()
+            .get_mut(&turn.turn_id)
+            .ok_or_else(|| MezError::invalid_state("original native peer context missing"))?;
+        let event = context
+            .chronology()
+            .iter()
+            .find(|event| event.sequence() == sequence)
+            .ok_or_else(|| MezError::invalid_state("original native peer occurrence missing"))?;
+        if event.block().source != mez_agent::ContextSourceKind::PeerMessage
+            || !projection.matches_event(
+                event.sequence().get(),
+                &event.block().label,
+                &event.block().content,
+                event.record(),
+            )
+        {
+            return Err(MezError::conflict(
+                "original native peer occurrence changed",
+            ));
+        }
+        if context.has_replay_owner() {
+            context.update_replay_owner(|owner| owner.release_peer(sequence))?;
+        } else {
+            context.release_pending_peer_message(sequence);
         }
         Ok(())
     }

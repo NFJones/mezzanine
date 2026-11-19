@@ -2158,6 +2158,15 @@ impl RuntimeSessionService {
             prompt_sequence,
         )?;
         context.validate_placement_order()?;
+        let history_source = if continued_interrupted_turn {
+            crate::runtime::control::RuntimeAgentHistorySource::with_continued_peer_sources(
+                self.interrupted_agent_history_source(&agent_id, &conversation_id),
+                history_source.as_ref(),
+                &context,
+            )?
+        } else {
+            history_source
+        };
         let turn_id = self.next_agent_turn_id();
         let context_blocks = context.blocks().len();
         let created_at_unix_seconds = current_unix_seconds();
@@ -2237,11 +2246,6 @@ impl RuntimeSessionService {
             turn_id.clone(),
             active_imported_history_sequence_high_water,
         );
-        let history_source = if continued_interrupted_turn {
-            self.interrupted_agent_history_source(&agent_id, &conversation_id)
-        } else {
-            history_source
-        };
         self.set_agent_turn_history_source(turn_id.clone(), history_source);
         if let Some(content) = current_environment_snapshot {
             self.set_agent_turn_current_environment_snapshot(turn_id.clone(), content);

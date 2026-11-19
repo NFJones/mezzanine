@@ -128,6 +128,8 @@ struct RuntimeReceivedPeerMessagePresentation {
     native_commit_proven: bool,
     /// Original durable receive custody; restored display rows never mint it.
     durable_input: Option<messages::durable::NativeReceipt>,
+    /// Actual memory-only receive handoff; never reconstructed from display.
+    memory_handoff: Option<messages::durable::MemoryPeerHandoff>,
     /// Authoritative MMP recipient that accepted the delivery.
     ///
     /// A pane name is only a presentation target: group and session fanout can

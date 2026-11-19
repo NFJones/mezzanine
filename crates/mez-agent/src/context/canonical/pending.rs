@@ -130,8 +130,18 @@ impl AgentContext {
                 "pending peer source is absent from context",
             ));
         };
+        let occurrence = event.record().occurrence_id();
+        if !self.pending_peer_messages.contains(&sequence) {
+            let interval = ExecutionInterval::after(self.peer_intervals.get(&occurrence))?;
+            self.peer_intervals.insert(occurrence, interval);
+        } else {
+            self.peer_intervals
+                .entry(occurrence)
+                .or_insert_with(ExecutionInterval::unknown);
+        }
         if let Some(continuation) = &mut self.replay_continuation {
-            continuation.protect_peer(sequence, event.record().occurrence_id());
+            continuation.protect_peer(sequence, occurrence);
+            continuation.peer_intervals.clone_from(&self.peer_intervals);
         }
         self.pending_peer_messages.insert(sequence);
         Ok(())

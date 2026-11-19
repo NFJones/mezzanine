@@ -124,6 +124,19 @@ impl ReplayEpochContext {
         let frontiers = group_frontiers(events);
         if previous
             .context
+            .peer_intervals
+            .iter()
+            .any(|(id, interval)| {
+                self.context
+                    .peer_intervals
+                    .get(id)
+                    .is_none_or(|current| !current.extends(interval))
+            })
+        {
+            return Err(invalid());
+        }
+        if previous
+            .context
             .execution_intervals
             .iter()
             .any(|(group, interval)| {

@@ -52,6 +52,7 @@ pub(in crate::runtime) struct RuntimeContextRecords {
     /// Actual zero-model control rows need independent custody before replay.
     control_sequences: std::collections::BTreeSet<u64>,
     execution_controls: Vec<mez_agent::ReplayExecutionState>,
+    peer_controls: Vec<mez_agent::ReplayPeerState>,
     controls_qualified: bool,
     /// Frozen typed history; never rebuilt from its read-only flat projection.
     replay: Option<ReplayHistory>,
@@ -415,6 +416,27 @@ impl RuntimeContextRecords {
                 stable: None,
             };
         }
+        match mez_agent::transcript::TranscriptPeerStateRecord::from_transcript_content(
+            &entry.content,
+        ) {
+            Ok(Some(_)) => {
+                self.control_sequences.insert(entry.sequence);
+                return DecodedContextRow {
+                    event: None,
+                    record: None,
+                    stable: None,
+                };
+            }
+            Err(_) => {
+                self.invalid = true;
+                return DecodedContextRow {
+                    event: None,
+                    record: None,
+                    stable: None,
+                };
+            }
+            Ok(None) => {}
+        }
         match mez_agent::transcript::TranscriptExecutionStateRecord::from_transcript_content(
             &entry.content,
         ) {
@@ -450,6 +472,9 @@ impl RuntimeContextRecords {
                         event_sequence: Some(event_sequence),
                         ..
                     } => Some(*event_sequence),
+                    TranscriptContextEvent::NativePeerMessage { event } => {
+                        Some(event.event_sequence)
+                    }
                     _ => None,
                 };
                 if observe_stable

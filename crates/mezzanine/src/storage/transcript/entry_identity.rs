@@ -21,6 +21,18 @@ pub(crate) fn canonical_transcript_entry_identity(entry: &TranscriptEntry) -> (S
     };
     if entry.role == TranscriptRole::System
         && let Ok(Some(control)) =
+            mez_agent::transcript::TranscriptPeerStateRecord::from_transcript_content(
+                &entry.content,
+            )
+    {
+        return (
+            String::from(control.state().occurrence()),
+            role,
+            entry.content.clone(),
+        );
+    }
+    if entry.role == TranscriptRole::System
+        && let Ok(Some(control)) =
             TranscriptExecutionStateRecord::from_transcript_content(&entry.content)
     {
         // Exact lifecycle state belongs to its original group across turns.

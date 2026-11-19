@@ -27,6 +27,9 @@ pub(in crate::storage::transcript) struct IndexedExecutionSource {
     pub(in crate::storage::transcript) turn_id: String,
     pub(in crate::storage::transcript) agent_id: String,
     pub(in crate::storage::transcript) pane_id: String,
+    /// Original peer sequence; absent for existing execution descriptors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::storage::transcript) peer_sequence: Option<u64>,
 }
 
 impl IndexedExecutionSource {
@@ -34,6 +37,9 @@ impl IndexedExecutionSource {
         ContextExecutionGroupId::new(self.group.clone())?;
         if self.ordinal == 0
             || self.image.sequence == 0
+            || self.peer_sequence.is_some_and(|sequence| {
+                sequence == 0 || sequence != self.ordinal || self.group != "canonical-peer-source"
+            })
             || [&self.turn_id, &self.agent_id, &self.pane_id]
                 .into_iter()
                 .any(|value| {
@@ -101,13 +107,23 @@ impl AgentTranscriptStore {
             else {
                 continue;
             };
-            let TranscriptContextEvent::ExecutionBlock {
-                execution_group_id: Some(group),
-                ordinal: Some(ordinal),
-                ..
-            } = record.event()
-            else {
-                continue;
+            let (group, ordinal, peer_sequence) = match record.event() {
+                TranscriptContextEvent::ExecutionBlock {
+                    execution_group_id: Some(group),
+                    ordinal: Some(ordinal),
+                    ..
+                } => (group.as_str().to_string(), *ordinal, None),
+                TranscriptContextEvent::NativePeerMessage { event } => (
+                    "canonical-peer-source".into(),
+                    event.event_sequence,
+                    Some(event.event_sequence),
+                ),
+                TranscriptContextEvent::PromptBoundary {
+                    source: mez_agent::ContextSourceKind::PeerMessage,
+                    event_sequence: Some(sequence),
+                    ..
+                } => ("canonical-peer-source".into(), *sequence, Some(*sequence)),
+                _ => continue,
             };
             let source = IndexedExecutionSource {
                 image: IndexedRowImage {
@@ -115,11 +131,12 @@ impl AgentTranscriptStore {
                     origin: record.record().occurrence_id(),
                     digest: self.transcript_entry_revision(row)?,
                 },
-                group: group.as_str().into(),
-                ordinal: *ordinal,
+                group,
+                ordinal,
                 turn_id: row.turn_id.clone(),
                 agent_id: row.agent_id.clone(),
                 pane_id: row.pane_id.clone(),
+                peer_sequence,
             };
             source.validate()?;
             sources.push(source);
@@ -184,6 +201,14 @@ impl AgentTranscriptStore {
         for row in rows {
             if row.conversation_id != conversation {
                 return Err(invalid("foreign execution control window"));
+            }
+            if row.role == TranscriptRole::System
+                && let Some(control) =
+                    mez_agent::transcript::TranscriptPeerStateRecord::from_transcript_content(
+                        &row.content,
+                    )?
+            {
+                requested.insert(control.state().occurrence());
             }
             if row.role == TranscriptRole::System
                 && let Some(control) =

@@ -3680,6 +3680,20 @@ impl AgentTranscriptStore {
         if current_revision != expected_revision {
             return Ok(CompareAndSwapTranscriptEntryResult::Stale { current_revision });
         }
+        if entry.role == mez_agent::TranscriptRole::System
+            && (mez_agent::transcript::TranscriptPeerStateRecord::from_transcript_content(
+                &entry.content,
+            )?
+            .is_some()
+                || mez_agent::transcript::TranscriptPeerStateRecord::from_transcript_content(
+                    &content,
+                )?
+                .is_some())
+        {
+            return Err(MezError::invalid_state(
+                "cannot edit original peer lifecycle controls",
+            ));
+        }
         // Lifecycle rows are original producer records, not editable model
         // text. Ordinary CAS cannot create or revise a closure claim, including
         // before the first head exists. User-role literal text stays ordinary.

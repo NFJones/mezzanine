@@ -1067,7 +1067,7 @@ async fn actor_native_prefix_preflight_failure_leaves_live_context_and_source_un
 /// Builds a real tracked native request and authenticated reverse-audience
 /// reply before transferring root scheduling to the actor. Tracking, acceptance
 /// and native continuity all use their production owners; no receipt is forged.
-async fn request_reply_scene(
+pub(super) async fn request_reply_scene(
     fixture: &Fixture,
 ) -> (
     AsyncRuntimeSessionHandle,
@@ -1481,6 +1481,7 @@ async fn actor_native_shutdown_drains_application_retry_without_provider_continu
 async fn assert_acknowledged_application_retry(shutdown: bool) {
     let fixture = Fixture::new(true);
     let (_, mut actor, recipient, turn) = scene(&fixture).await;
+    super::native_peer_retirement::enable_replay(&mut actor, &turn);
     accept(
         &mut actor,
         &recipient,
@@ -1516,6 +1517,16 @@ async fn assert_acknowledged_application_retry(shutdown: bool) {
         actor.service.has_pending_native_input(),
         "the actual ACK must not discard its failing scheduler continuation"
     );
+    let peer = actor.service.agent_turn_contexts()[&turn.turn_id]
+        .chronology()
+        .iter()
+        .find(|event| event.block().source == mez_agent::ContextSourceKind::PeerMessage)
+        .unwrap()
+        .sequence();
+    assert!(
+        actor.service.agent_turn_contexts()[&turn.turn_id].peer_message_is_pending(peer),
+        "ACK alone cannot retire source while its local handoff is failing"
+    );
     assert!(
         actor
             .service
@@ -1540,6 +1551,10 @@ async fn assert_acknowledged_application_retry(shutdown: bool) {
     tokio::time::sleep(Duration::from_millis(1100)).await;
     actor.poll_message_custody_for_tests();
     assert!(!actor.service.has_pending_native_input());
+    assert!(
+        !actor.service.agent_turn_contexts()[&turn.turn_id].peer_message_is_pending(peer),
+        "successful retry or explicit shutdown suppression must retire ordinary source"
+    );
     assert_eq!(fixture.probe.attempts.load(Ordering::SeqCst), writes);
     assert_eq!(
         fixture

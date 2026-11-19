@@ -167,7 +167,15 @@ impl AgentContext {
             }
         }
         for index in start..candidate.chronology.len() {
-            candidate.protect_replay_arrival(&candidate.chronology[index].clone())?;
+            let event = candidate.chronology[index].clone();
+            if event.block().source == super::ContextSourceKind::PeerMessage {
+                candidate.pending_peer_messages.insert(event.sequence());
+                candidate.peer_intervals.insert(
+                    event.record().occurrence_id(),
+                    super::epoch::ExecutionInterval::unknown(),
+                );
+            }
+            candidate.protect_replay_arrival(&event)?;
         }
         candidate.rebuild_projections();
         candidate.validate_durable()?;

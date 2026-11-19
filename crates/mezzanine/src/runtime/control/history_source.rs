@@ -16,6 +16,9 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(test)]
+mod tests;
+
 /// Immutable original store, replay inputs, epoch and accepted physical rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RuntimeAgentHistorySource {
@@ -34,6 +37,9 @@ pub(crate) struct RuntimeAgentHistorySource {
         Option<Arc<crate::storage::transcript::replay_epoch::ReplayRawHistorySource>>,
     /// Original checked logical window, shared through retries/interruption.
     rows: Arc<[mez_agent::TranscriptEntry]>,
+    /// Exact peer producers learned from a checked continued-history read.
+    /// These descriptors grant no row custody, ACK or runtime handoff rights.
+    peer_origins: BTreeMap<mez_agent::ContextBlockOccurrenceId, (String, String, String)>,
     /// Original legacy positions from the same leased row read.
     row_origins: crate::storage::transcript::TranscriptRowOrigins,
     /// Target policy captured at turn admission, independent of source window.
@@ -104,6 +110,82 @@ impl RuntimeAgentHistorySource {
         Ok(())
     }
 
+    /// Resolves an inherited peer's original producer from captured source only.
+    pub(in crate::runtime) fn peer_control_origin(
+        &self,
+        id: mez_agent::ContextBlockOccurrenceId,
+    ) -> Result<Option<(String, String, String)>> {
+        let original = crate::storage::transcript::replay_epoch::peer_control_origin(
+            self.replay.as_deref(),
+            &self.rows,
+            id,
+        )?;
+        if let (Some(original), Some(retained)) = (&original, self.peer_origins.get(&id))
+            && original != retained
+        {
+            return Err(MezError::conflict(
+                "continued peer original producer changed",
+            ));
+        }
+        Ok(original.or_else(|| self.peer_origins.get(&id).cloned()))
+    }
+
+    /// A correcting prompt keeps the interrupted source's store and policy, but
+    /// may have just read original rows appended since that source was captured.
+    /// Retain only producers of exact current occurrences from that checked read;
+    /// matching labels/text and the new turn's identity cannot supply provenance.
+    pub(in crate::runtime) fn with_continued_peer_sources(
+        original: Option<Arc<Self>>,
+        fresh: Option<&Arc<Self>>,
+        context: &mez_agent::AgentContext,
+    ) -> Result<Option<Arc<Self>>> {
+        let Some(mut original) = original else {
+            return Ok(None);
+        };
+        let current = context
+            .chronology()
+            .iter()
+            .filter(|event| event.block().source == mez_agent::ContextSourceKind::PeerMessage)
+            .map(|event| event.record().occurrence_id())
+            .collect::<BTreeSet<_>>();
+        if original.peer_origins.keys().any(|id| !current.contains(id)) {
+            Arc::make_mut(&mut original)
+                .peer_origins
+                .retain(|id, _| current.contains(id));
+        }
+        let Some(fresh) = fresh else {
+            return Ok(Some(original));
+        };
+        if original.store() != fresh.store() {
+            // Fresh replay from a replacement store cannot amend the original
+            // continuation's source. Keep that original owner unchanged.
+            return Ok(Some(original));
+        }
+        for event in context
+            .chronology()
+            .iter()
+            .filter(|event| event.block().source == mez_agent::ContextSourceKind::PeerMessage)
+        {
+            let id = event.record().occurrence_id();
+            if let Some(producer) = fresh.peer_control_origin(id)? {
+                match original.peer_control_origin(id)? {
+                    Some(old) if old != producer => {
+                        return Err(MezError::conflict(
+                            "continued peer original producer changed",
+                        ));
+                    }
+                    Some(_) => {}
+                    None => {
+                        Arc::make_mut(&mut original)
+                            .peer_origins
+                            .insert(id, producer);
+                    }
+                }
+            }
+        }
+        Ok(Some(original))
+    }
+
     /// Advances only the acknowledged replay base while keeping original row
     /// images, store and admitted target policy. This descriptor does not adopt
     /// a cold owner into the actor's live model context or grant append rights.
@@ -136,6 +218,10 @@ impl RuntimeAgentHistorySource {
             });
         }
         source_mut.epoch = None;
+        // The checked publication's original-source escrow now owns provenance
+        // for current peers; continuation-only descriptors must not accumulate
+        // after their occurrences leave canonical membership.
+        source_mut.peer_origins.clear();
         source_mut.replay = Some(snapshot);
         source_mut.memory = None;
         source_mut.raw = None;
@@ -190,6 +276,7 @@ impl RuntimeAgentHistorySource {
             memory: None,
             raw: None,
             rows: Arc::from([]),
+            peer_origins: BTreeMap::new(),
             row_origins: BTreeMap::new(),
             target_ephemeral: None,
         })
@@ -232,6 +319,7 @@ impl RuntimeAgentHistorySource {
             memory,
             raw,
             rows: rows.into(),
+            peer_origins: BTreeMap::new(),
             row_origins,
             target_ephemeral: None,
         }));

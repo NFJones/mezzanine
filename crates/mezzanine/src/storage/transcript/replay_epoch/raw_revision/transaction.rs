@@ -160,6 +160,14 @@ impl AgentTranscriptStore {
         updated.validate()?;
         for row in [&original, &updated] {
             if row.role == TranscriptRole::System
+                && mez_agent::transcript::TranscriptPeerStateRecord::from_transcript_content(
+                    &row.content,
+                )?
+                .is_some()
+            {
+                return Err(invalid("cannot edit original peer lifecycle controls"));
+            }
+            if row.role == TranscriptRole::System
                 && TranscriptExecutionStateRecord::from_transcript_content(&row.content)?.is_some()
             {
                 return Err(invalid(

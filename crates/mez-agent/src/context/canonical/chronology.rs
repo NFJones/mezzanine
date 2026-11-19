@@ -48,6 +48,7 @@ impl AgentContext {
         candidate
             .pending_peer_messages
             .clone_from(&live.pending_peer_messages);
+        candidate.peer_intervals.clone_from(&live.peer_intervals);
         candidate.next_event_sequence = candidate.next_event_sequence.max(live.next_event_sequence);
         candidate.rebuild_projections();
         candidate.validate_durable()?;

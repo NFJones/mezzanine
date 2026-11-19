@@ -45,6 +45,9 @@ pub struct ReplayEpochCheckpoint<P = String> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     execution_intervals: Option<Vec<(String, ExecutionInterval)>>,
     pending_peer_messages: Vec<u64>,
+    /// Version six preserves peer renewals without live handoff capabilities.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    peer_intervals: Option<Vec<(ContextBlockOccurrenceId, ExecutionInterval)>>,
     historical_instruction_events: Vec<u64>,
     /// Version one omitted this restrictive state. Its minimum denials are
     /// derived from actual member births when importing that original format.
@@ -157,6 +160,7 @@ impl<P> ReplayEpochCheckpoint<P> {
             pending_execution_groups: self.pending_execution_groups,
             execution_intervals: self.execution_intervals,
             pending_peer_messages: self.pending_peer_messages,
+            peer_intervals: self.peer_intervals,
             historical_instruction_events: self.historical_instruction_events,
             retired_mcp_retrievals: self.retired_mcp_retrievals,
             compaction_reentry: self.compaction_reentry,
@@ -181,7 +185,7 @@ impl ReplayEpochContext {
     pub fn checkpoint(&self) -> AgentContextResult<ReplayEpochCheckpoint> {
         self.validate_membership()?;
         Ok(ReplayEpochCheckpoint {
-            version: 5,
+            version: 6,
             conversation: self.conversation.as_str().to_owned(),
             revision: self.revision.get(),
             policy: self.policy,
@@ -217,6 +221,13 @@ impl ReplayEpochContext {
                 .iter()
                 .map(|sequence| sequence.get())
                 .collect(),
+            peer_intervals: Some(
+                self.context
+                    .peer_intervals
+                    .iter()
+                    .map(|(id, interval)| (*id, interval.clone()))
+                    .collect(),
+            ),
             historical_instruction_events: self
                 .context
                 .historical_instruction_events
@@ -260,8 +271,9 @@ impl ReplayEpochContext {
                 checkpoint.retired_mcp_retrievals.is_some(),
                 checkpoint.execution_intervals.is_some()
             ),
-            (1, false, false) | (2, true, false) | (3..=5, true, true)
+            (1, false, false) | (2, true, false) | (3..=6, true, true)
         ) || checkpoint.version < 4 && checkpoint.compaction_reentry.is_some()
+            || (checkpoint.version == 6) != checkpoint.peer_intervals.is_some()
             || checkpoint.version < 5
                 && checkpoint
                     .compaction_reentry
@@ -343,6 +355,32 @@ impl ReplayEpochContext {
             })
             .collect::<AgentContextResult<_>>()?;
         current_prefix.pending_peer_messages = sequences(checkpoint.pending_peer_messages)?;
+        let mut peer_intervals = BTreeMap::new();
+        if let Some(intervals) = checkpoint.peer_intervals {
+            for (id, interval) in intervals {
+                interval.validate()?;
+                if peer_intervals.insert(id, interval).is_some() {
+                    return Err(invalid("duplicate peer protection interval"));
+                }
+            }
+        } else {
+            peer_intervals.extend(
+                current_prefix
+                    .chronology
+                    .iter()
+                    .filter(|event| event.block().source == ContextSourceKind::PeerMessage)
+                    .map(|event| (event.record().occurrence_id(), ExecutionInterval::unknown())),
+            );
+        }
+        current_prefix.peer_intervals = peer_intervals;
+        if current_prefix.chronology.iter().any(|event| {
+            event.block().source == ContextSourceKind::PeerMessage
+                && !current_prefix
+                    .peer_intervals
+                    .contains_key(&event.record().occurrence_id())
+        }) {
+            return Err(invalid("missing peer protection interval"));
+        }
         current_prefix.historical_instruction_events =
             sequences(checkpoint.historical_instruction_events)?;
         // Ordinary projection rebuilds prune witnesses for deliberately removed
@@ -350,9 +388,11 @@ impl ReplayEpochContext {
         // persisted state, so require the complete witness set to survive.
         let historical_count = current_prefix.historical_instruction_events.len();
         let interval_count = current_prefix.execution_intervals.len();
+        let peer_interval_count = current_prefix.peer_intervals.len();
         current_prefix.rebuild_projections();
         if current_prefix.historical_instruction_events.len() != historical_count
             || current_prefix.execution_intervals.len() != interval_count
+            || current_prefix.peer_intervals.len() != peer_interval_count
         {
             return Err(invalid(
                 "historical instruction witness has no matching source",

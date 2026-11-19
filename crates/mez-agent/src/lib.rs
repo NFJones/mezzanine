@@ -286,7 +286,8 @@ pub use context::{
     ReplayCompactionPreparation, ReplayConversationId, ReplayEpochCheckpoint, ReplayEpochContext,
     ReplayEpochInputEstimates, ReplayEpochMember, ReplayEpochRevision, ReplayExecutionOwner,
     ReplayExecutionState, ReplayHeadPolicy, ReplayHeadPublication, ReplayInstructionOwner,
-    ReplayPreparedCompaction, ReplayProviderProjection, ReplaySummaryIdentity, ReplayTailPolicy,
+    ReplayPeerState, ReplayPreparedCompaction, ReplayProviderProjection, ReplaySummaryIdentity,
+    ReplayTailPolicy,
 };
 pub use context_appenders::{
     EMPTY_PROJECT_GUIDANCE_CONTEXT, MCP_CATALOG_REMOVED_CONTEXT,

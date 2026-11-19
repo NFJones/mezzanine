@@ -11070,8 +11070,18 @@ framing, records, order and lifecycle protection before admitting new current-bo
 arrivals. Only the actual pre-dispatch task-prelude inserter may qualify insertion
 in an existing reserved gap; an arbitrary reconstructed insertion MUST refuse.
 Current stable instructions and request metadata MAY change independently.
-Runtime peer release MUST retain its actual local handoff witness. Runtime group
-release MUST require the original captured execution handle and check actual
+Runtime peer release MUST retain its actual local handoff witness. The protection
+for an ordinary received peer MUST retire after its original transport cursor/ACK
+and successful local scheduler handoff, or explicit shutdown suppression of that
+handoff. Storage-backed native receives MUST require their actual durable ACK.
+Failed or unfinished native work MUST remain protected. Retirement MUST qualify
+the original receive owner, native incarnation where applicable, and exact canonical occurrence, and
+MUST preserve any independent tracked-request ownership of that source. A request
+retiring first MUST NOT clear an unfinished native receive's protection. Successful
+retirement MUST update the live replay owner so subsequent checkpoint/publication
+preserves eligibility without changing source bytes, occurrence identity or trust.
+Historical descriptive source alone MUST NOT authorize clearing existing pins.
+Runtime group release MUST require the original captured execution handle and check actual
 native closure before retaining its frontier witness. An unfenced generic release
 MUST NOT sample a newer frontier; it MUST preserve owned replay protection until
 the typed runtime handoff is connected. New group arrivals MUST invalidate prior
@@ -11117,7 +11127,7 @@ and frontier are unchanged. Retired handles and completed-source proofs MUST NOT
 close or verify the renewed interval. Repeated retention of a still-pending
 interval MUST remain idempotent. Cold checkpoints MUST mint fresh pending
 allocations rather than serializing or reconstructing these live tokens.
-Nested replay checkpoints MUST write version five, retaining version-three
+Nested replay checkpoints MUST write version six, retaining version-three
 descriptive execution intervals for retained groups. Each actual new interval
 has a fresh UUID and a checked, increasing per-group generation, independent of event, epoch and
 dispatch numbers. This metadata MUST remain distinct from the live allocation:
@@ -11449,6 +11459,21 @@ MUST refuse. User or display text MUST NOT acquire this meaning. Controls for
 already covered source MUST NOT restore that source to model history.
 Ordinary content edits MUST NOT introduce or modify lifecycle control records;
 User-role literal text remains ordinary editable content.
+Original peer protection and proven final handoff MUST use separate zero-model
+System controls in the strict `mez-transcript-context-record/v3` envelope.
+Each descriptor MUST bind one original peer occurrence, canonical sequence and
+monotonic protection interval. Replay MUST qualify the original producer and
+source precedence against actual accounted rows, immutable escrow or the
+fingerprint-checked original-source index before applying it. A stale release
+MUST NOT clear a renewed hold. Such controls MUST grant no transport ACK,
+scheduler continuation, request selection, instruction or model occurrence.
+Ordinary bookkeeping MUST carry these controls through saved and memory-source
+reconstruction. A crash before ordinary control persistence MAY conservatively
+retain a pin; descriptive historical mail alone MUST NOT authorize its release.
+Version-six nested checkpoints MUST retain peer intervals while their original
+raw occurrences remain, and older versions MUST keep unknown ancestry rather
+than manufacturing handoff evidence. Cold restoration MUST NOT export absence
+of a pending flag as fresh original producer proof.
 The original-store/parent history capture MUST accompany imported arrivals into
 publication preparation so their producer cannot become a later publisher's
 turn/agent/pane. The proposal MUST bind those exact original rows to actual source

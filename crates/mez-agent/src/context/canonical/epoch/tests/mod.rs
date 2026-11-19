@@ -11,6 +11,7 @@ mod execution_state;
 mod history_import;
 mod mcp_grants;
 mod observations;
+mod peer_state;
 mod prefix_import;
 mod protected_selection;
 mod publication;

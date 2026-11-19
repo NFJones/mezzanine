@@ -1264,6 +1264,7 @@ fn original_checkpoint_format(mut envelope: Envelope) -> Envelope {
     ] {
         let mut value = serde_json::to_value(&*checkpoint).unwrap();
         value["version"] = serde_json::json!(1);
+        value.as_object_mut().unwrap().remove("peer_intervals");
         value.as_object_mut().unwrap().remove("execution_intervals");
         value
             .as_object_mut()

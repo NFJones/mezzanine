@@ -1061,6 +1061,7 @@ mod native_bridge;
 mod native_bridge_continuation;
 mod native_bridge_sources;
 mod native_ordering;
+mod native_peer_retirement;
 mod native_receive;
 mod retirement;
 

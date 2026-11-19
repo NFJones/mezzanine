@@ -207,6 +207,11 @@ impl RuntimeSessionService {
         if durable_input.is_none() {
             self.record_request_reply_commit(turn, sequence, &envelope)?;
         }
+        let memory_handoff = if durable_input.is_none() {
+            self.capture_memory_peer_handoff(turn, sequence, &envelope)?
+        } else {
+            None
+        };
         let identity =
             Self::received_peer_message_presentation_id(&recipient_agent_id, sequence, &envelope);
         if durable_input.is_some()
@@ -251,6 +256,7 @@ impl RuntimeSessionService {
             .or_insert(super::super::RuntimeReceivedPeerMessagePresentation {
                 native_commit_proven: true,
                 durable_input,
+                memory_handoff,
                 recipient_agent_id,
                 occurrence,
                 pane_id: turn.pane_id.clone(),
@@ -348,6 +354,7 @@ impl RuntimeSessionService {
                 .or_insert(super::super::RuntimeReceivedPeerMessagePresentation {
                     native_commit_proven: false,
                     durable_input: None,
+                    memory_handoff: None,
                     recipient_agent_id,
                     occurrence: entry.occurrence,
                     pane_id: entry.pane_id.clone(),
@@ -518,6 +525,7 @@ impl RuntimeSessionService {
                         super::super::RuntimeReceivedPeerMessagePresentation {
                             native_commit_proven: false,
                             durable_input: None,
+                            memory_handoff: None,
                             recipient_agent_id: recipient.clone(),
                             occurrence: Default::default(),
                             pane_id: pane_id.clone(),
@@ -569,7 +577,6 @@ impl RuntimeSessionService {
             .agent
             .received_peer_message_presentations
             .iter()
-            .filter(|(_, receipt)| !receipt.native_continuation_is_pending())
             .map(|(identity, receipt)| (identity.clone(), receipt.clone()))
             .collect::<Vec<_>>();
         #[cfg(test)]
@@ -587,7 +594,9 @@ impl RuntimeSessionService {
                 });
             let acknowledged = self.received_peer_message_presentation_is_acknowledged(&receipt);
             if !pane_owns_conversation {
-                if receipt.native_commit_proven && !acknowledged {
+                if receipt.native_continuation_is_pending()
+                    || receipt.native_commit_proven && !acknowledged
+                {
                     continue;
                 }
                 self.agent
@@ -599,9 +608,7 @@ impl RuntimeSessionService {
                 continue;
             }
             if !receipt.presentation_eligible {
-                self.agent
-                    .received_peer_message_presentations
-                    .remove(&identity);
+                self.finish_peer_presentation_without_handoff(&identity);
                 continue;
             }
             if self.persistence.transcript_store().is_none() {
@@ -611,9 +618,7 @@ impl RuntimeSessionService {
                         identity.as_str(),
                     )?;
                 }
-                self.agent
-                    .received_peer_message_presentations
-                    .remove(&identity);
+                self.finish_peer_presentation_without_handoff(&identity);
                 continue;
             }
             if self.received_peer_message_presentation_is_persisted(
@@ -631,9 +636,7 @@ impl RuntimeSessionService {
                         },
                     )?;
                 }
-                self.agent
-                    .received_peer_message_presentations
-                    .remove(&identity);
+                self.finish_peer_presentation_without_handoff(&identity);
                 continue;
             }
             if receipt.presentation_attempted {
@@ -665,9 +668,7 @@ impl RuntimeSessionService {
                         &receipt.conversation_id,
                         identity.as_str(),
                     )? {
-                        self.agent
-                            .received_peer_message_presentations
-                            .remove(&identity);
+                        self.finish_peer_presentation_without_handoff(&identity);
                     }
                 }
                 continue;
@@ -704,9 +705,7 @@ impl RuntimeSessionService {
                 &receipt.conversation_id,
                 identity.as_str(),
             )? {
-                self.agent
-                    .received_peer_message_presentations
-                    .remove(&identity);
+                self.finish_peer_presentation_without_handoff(&identity);
             }
         }
         Ok(())
@@ -723,6 +722,41 @@ impl RuntimeSessionService {
             .map(|value| runtime_agent_peer_message_log_mode_from_config(&value))
             .unwrap_or(PeerMessageLogMode::Normal);
         runtime_peer_message_presentation_is_visible(log_mode, Some(content_type))
+    }
+
+    /// Display completion cannot consume independently unfinished input handoff.
+    fn finish_peer_presentation_without_handoff(&mut self, identity: &str) {
+        if let Some(receipt) = self
+            .agent
+            .received_peer_message_presentations
+            .get_mut(identity)
+            && receipt.native_continuation_is_pending()
+        {
+            receipt.presentation_attempted = true;
+            return;
+        }
+        self.agent
+            .received_peer_message_presentations
+            .remove(identity);
+    }
+
+    /// Drops completed display state after independent handoff retirement without
+    /// retrying a failed presentation within the same delivery sweep.
+    pub(super) fn finish_settled_peer_handoff(&mut self, identity: &str) -> Result<()> {
+        let Some(receipt) = self.agent.received_peer_message_presentations.get(identity) else {
+            return Ok(());
+        };
+        if receipt.presentation_attempted
+            && (!receipt.presentation_eligible
+                || self.persistence.transcript_store().is_none()
+                || self.received_peer_message_presentation_is_persisted(
+                    &receipt.conversation_id,
+                    identity,
+                )?)
+        {
+            self.finish_peer_presentation_without_handoff(identity);
+        }
+        Ok(())
     }
 
     /// Returns whether the receipt's delivery cursor confirms its transport commit.
@@ -942,12 +976,13 @@ impl super::super::RuntimeReceivedPeerMessagePresentation {
     /// ACK and application cleanup are separate boundaries. Keep the original
     /// continuation through presentation persistence or conversation retirement.
     fn native_continuation_is_pending(&self) -> bool {
-        matches!(
-            self.durable_input,
-            Some(super::durable::NativeReceipt::Acknowledged {
-                continuation: Some(_)
-            })
-        )
+        self.memory_handoff.is_some()
+            || matches!(
+                self.durable_input,
+                Some(super::durable::NativeReceipt::Acknowledged {
+                    continuation: Some(_)
+                })
+            )
     }
 
     /// Charges exactly the source strings retained by a live receiver receipt.

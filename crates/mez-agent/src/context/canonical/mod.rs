@@ -1287,6 +1287,8 @@ pub struct AgentContext {
     /// Exact committed peer references awaiting local request handoff. Runtime
     /// protection only; checkpointing it grants no delivery or ACK rights.
     pending_peer_messages: BTreeSet<ContextEventSequence>,
+    /// Original peer protection intervals, keyed by immutable occurrence.
+    peer_intervals: BTreeMap<ContextBlockOccurrenceId, epoch::ExecutionInterval>,
     /// Explicitly completed instruction occurrences. Their bytes and authorship
     /// remain immutable while their retention becomes historical. This typed
     /// lifecycle is not reconstructed from labels or bare block imports.
@@ -1319,6 +1321,7 @@ impl AgentContext {
             pending_execution_groups: BTreeMap::new(),
             execution_intervals: BTreeMap::new(),
             pending_peer_messages: BTreeSet::new(),
+            peer_intervals: BTreeMap::new(),
             historical_instruction_events: BTreeSet::new(),
             retired_mcp_retrievals: BTreeSet::new(),
             mcp_retrieval_scope: None,
@@ -2137,6 +2140,12 @@ impl AgentContext {
             .collect::<BTreeSet<_>>();
         self.execution_intervals
             .retain(|group, _| groups.contains(group));
+        self.peer_intervals.retain(|id, _| {
+            self.chronology.iter().any(|event| {
+                event.record().occurrence_id() == *id
+                    && event.block().source == ContextSourceKind::PeerMessage
+            })
+        });
         self.historical_instruction_events.retain(|sequence| {
             self.chronology.iter().any(|event| {
                 event.sequence == *sequence

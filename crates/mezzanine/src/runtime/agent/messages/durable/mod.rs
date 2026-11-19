@@ -17,6 +17,7 @@ use crate::storage::mmp_custody::native_input::NativeInputProjection;
 use crate::storage::transcript::AgentTranscriptStore;
 
 mod completion;
+mod memory_handoff;
 
 /// Monotonic application/admission backoff, never a storage retry or proof.
 #[derive(Debug, Clone)]
@@ -31,6 +32,8 @@ pub(in crate::runtime::agent) struct NativeRetry {
 pub(in crate::runtime::agent) struct NativeContinuation {
     work: Arc<NativeWork>,
     continue_turn: bool,
+    /// Successful scheduler handoff must not repeat if only retirement retries.
+    handoff_complete: bool,
     retry: Option<NativeRetry>,
 }
 
@@ -41,6 +44,14 @@ struct PreparedNativeInput {
     projection: Arc<NativeInputProjection>,
     turn: AgentTurnRecord,
     envelope: Arc<Envelope>,
+}
+
+/// Actual memory-only context commit retained until cursor and scheduler handoff.
+/// It shares the bounded receipt lifetime, but grants no durable native proof.
+#[derive(Debug, Clone)]
+pub(in crate::runtime::agent) struct MemoryPeerHandoff {
+    pub(super) turn: AgentTurnRecord,
+    pub(super) projection: NativeInputProjection,
 }
 
 /// One actual lower absence/selection, with an optional preflighted candidate.
