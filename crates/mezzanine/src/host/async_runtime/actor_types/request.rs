@@ -1048,6 +1048,16 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
         read: Box<crate::runtime::RuntimeBudgetActivityRead>,
         reply: oneshot::Sender<bool>,
     },
+    /// Deny-only policy hint; actual authorization remains writer-ordered.
+    NoticeBudgetPolicyChange {
+        notice: crate::runtime::RuntimeBudgetPolicyNotice,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    #[cfg(test)]
+    DeferBudgetPersistenceReofferForTests {
+        turn_id: String,
+        reply: oneshot::Sender<()>,
+    },
     /// Retains a joined reader failure under its exact original allocation/token.
     FailBudgetActivityRead {
         failure: crate::runtime::RuntimeBudgetActivityFailure,
@@ -1903,6 +1913,7 @@ impl AsyncRuntimeRequest {
             #[cfg(test)]
             Self::PrepareBudgetActivityRead { .. }
             | Self::ApplyBudgetActivityRead { .. }
+            | Self::DeferBudgetPersistenceReofferForTests { .. }
             | Self::ReplacePersistenceBindingForTests { .. } => Family::Provider,
             Self::RefreshProviderInfo { .. }
             | Self::CompleteProviderInfoRefresh { .. }
@@ -1917,6 +1928,7 @@ impl AsyncRuntimeRequest {
             | Self::CompleteBookkeepingCandidate { .. }
             | Self::PendingAgentProviderTasks { .. }
             | Self::AgentTurnIsRunning { .. }
+            | Self::NoticeBudgetPolicyChange { .. }
             | Self::FailBudgetActivityRead { .. }
             | Self::PrepareBudgetPersistenceClaim { .. }
             | Self::FinishBudgetPersistenceClaim { .. }

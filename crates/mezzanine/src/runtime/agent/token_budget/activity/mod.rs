@@ -14,11 +14,15 @@ use crate::storage::token_usage::budget::admission::BudgetAdmissionWaitState;
 use std::sync::{Arc, Weak};
 
 mod native_claim;
+mod policy_notice;
 pub(in crate::runtime::agent) use native_claim::RuntimeBudgetConfigEffectPermit;
 pub(crate) use native_claim::{
     RuntimeBudgetEffectClaim, RuntimeBudgetFilesystemClaimPreparation, RuntimeBudgetNativeClaim,
     RuntimeBudgetNativeClaimPreparation, RuntimeBudgetNativeClaimWork,
 };
+pub(crate) use policy_notice::RuntimeBudgetPolicyNotice;
+#[cfg(test)]
+pub(crate) use policy_notice::RuntimeBudgetPolicyRevision;
 
 pub(super) type RootKey = (String, String);
 

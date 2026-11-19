@@ -3241,6 +3241,23 @@ impl AsyncRuntimeSessionActor {
                 let _ = reply.send(self.service.fail_budget_activity_read(failure));
                 false
             }
+            AsyncRuntimeRequest::NoticeBudgetPolicyChange { notice, reply } => {
+                self.service.notice_budget_policy_change(notice);
+                // Capacity pressure leaves the original descriptor in the
+                // service queue, just as ordinary event reconciliation does.
+                let result = self
+                    .queue_fitting_deferred_service_side_effects()
+                    .map(|_| ());
+                let _ = reply.send(result);
+                false
+            }
+            #[cfg(test)]
+            AsyncRuntimeRequest::DeferBudgetPersistenceReofferForTests { turn_id, reply } => {
+                self.service
+                    .defer_budget_persistence_reoffer_for_tests(&turn_id);
+                let _ = reply.send(());
+                false
+            }
             AsyncRuntimeRequest::PrepareBudgetPersistenceClaim { work, reply } => {
                 let preparation = self.service.prepare_budget_persistence_claim(&work);
                 self.reconcile_persistence_budget_clock(&work.turn.turn_id);
@@ -3269,6 +3286,10 @@ impl AsyncRuntimeSessionActor {
                     } else {
                         Box::pin(self.service.finish_budget_config_phase(*claim)).await
                     };
+                    // The original query/result has now released its cell.
+                    // Coalesced policy debt may offer that same descriptor,
+                    // never an effect grant or concurrent writer reservation.
+                    self.service.reoffer_budget_persistence_work();
                     let mut transition = crate::runtime::RuntimeTransition::default();
                     let admission = self.admit_provider_settlement_deadline(&turn, &mut transition);
                     let queued = self.queue_runtime_side_effects(transition.side_effects);

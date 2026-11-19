@@ -4301,6 +4301,9 @@ impl RuntimeSessionService {
                     budget_reoffer_queued: false,
                     budget_retry_after: None,
                     budget_held: false,
+                    budget_notice_projection: 0,
+                    budget_notice_root_policy: 0,
+                    budget_notice_pending: false,
                 },
             );
             if let Some(previous) = previous {

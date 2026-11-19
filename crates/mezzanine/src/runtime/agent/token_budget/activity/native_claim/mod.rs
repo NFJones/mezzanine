@@ -515,6 +515,7 @@ impl RuntimeSessionService {
     /// transferred claim is never reoffered. The first absolute phase deadline
     /// remains actor-owned and Stop/replacement removes this retained source.
     pub(crate) fn reoffer_budget_persistence_work(&mut self) -> usize {
+        self.reconcile_budget_policy_notices();
         let now = std::time::Instant::now();
         let mut offers = Vec::new();
         for owner in self

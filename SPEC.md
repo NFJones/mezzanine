@@ -16889,7 +16889,19 @@ that same coalesced descriptor queue. The observation MUST NOT grant execution,
 end the inactive interval, replace original custody or bypass independent holds;
 native writer entry still decides admission against the latest account. This
 observation-driven hint does not establish policy-publication notification,
-cross-runtime convergence or fair root-wide release. A positively adopted
+cross-runtime convergence or fair root-wide release. A matching store/root policy
+revision notice MAY retain one coalesced wake debt beside each original unissued
+phase, including while its query or uncollected result owns the claim cell.
+Projection and root-override revision domains MUST remain independent. Debt MUST
+NOT release that reservation or create a concurrent descriptor. An accepted
+observation at or beyond both notice watermarks, even a newer numeric denial,
+MUST satisfy the debt; otherwise the existing progress pump MAY expedite one
+original descriptor after actual reservation release and current binding/human
+gates. Repeated or stale notices MUST NOT renew it. A notice MUST NOT authorize
+effects, fabricate inactive time or recreate a stopped/rebound phase, and native
+writer entry MUST still observe the latest policy. This staged ingress alone
+does not establish live publisher propagation or root-wide fair release.
+A positively adopted
 numeric denial for that exact unissued phase MUST exclude held time from the
 response-persistence and whole-turn allowances. Whole-turn inactivity MUST share
 one earliest interval with overlapping human, provider-budget and peer waits;

@@ -376,13 +376,33 @@ async fn budget_config_transport_retains_original_between_writer_claims() {
             let generation = second.generation;
             assert_eq!(phase.execute(&handle, second.clone()).await.unwrap().failed, 0);
             assert!(handle.agent_turn_is_running(&dispatch.turn.turn_id).await.unwrap());
+            let RuntimeBudgetNativeClaimPreparation::Work(query) = handle.prepare_budget_persistence_work(second.clone()).await.unwrap() else { panic!("original actor retry") };
+            let denied = tokio::task::spawn_blocking(move || query.execute()).await.unwrap();
+            assert!(!denied.writer_claimed_for_tests());
+            handle.defer_budget_persistence_reoffer_for_tests(&dispatch.turn.turn_id).await.unwrap();
             persist_config(&handle, &mut next, "first scalar").await;
             let persisted: toml::Value = toml::from_str(&std::fs::read_to_string(path.join("config.toml")).unwrap()).unwrap();
             assert_eq!(persisted.get("history").and_then(|v| v.get("lines")).and_then(toml::Value::as_integer), Some(7), "persisted={persisted:?}; result={:?}", second.execution.action_results[0]);
             policy(&store, &member, TokenLimit::Unlimited, TokenLimit::Unlimited).await;
-            // Explicitly offer the same original descriptor after policy repair;
-            // this qualifies transport, not automatic/fair release.
-            assert_eq!(phase.execute(&handle, second.clone()).await.unwrap().failed, 0);
+            let notice = crate::runtime::RuntimeBudgetPolicyNotice {
+                store: store.clone(), root: member.root.clone(),
+                revision: crate::runtime::RuntimeBudgetPolicyRevision::RootPolicy(
+                    store.budget_account(&member.root).unwrap().policy_revision),
+            };
+            handle.notice_budget_policy_change(notice.clone()).await.unwrap();
+            handle.notice_budget_policy_change(notice).await.unwrap();
+            let before_adoption = handle.drain_persistence_side_effects(128).await.unwrap();
+            assert!(!before_adoption.iter().any(|e| matches!(e, RuntimeSideEffect::SettleAgentProviderPersistence { work } if work.turn.turn_id == dispatch.turn.turn_id)), "uncollected original still owns its cell");
+            next.extend(before_adoption);
+            assert!(handle.finish_budget_persistence_work(denied).await.unwrap().is_none());
+            let mut woken = handle.drain_persistence_side_effects(128).await.unwrap();
+            let index = woken.iter().position(|e| matches!(e, RuntimeSideEffect::SettleAgentProviderPersistence { work } if work.turn.turn_id == dispatch.turn.turn_id))
+                .expect("policy notice must wake original before its deferred retry");
+            let RuntimeSideEffect::SettleAgentProviderPersistence { work: resumed } = woken.remove(index) else { unreachable!() };
+            assert_eq!(resumed, second);
+            assert!(!woken.iter().any(|e| matches!(e, RuntimeSideEffect::SettleAgentProviderPersistence { work } if work.turn.turn_id == dispatch.turn.turn_id)));
+            next.extend(woken);
+            assert_eq!(phase.execute(&handle, resumed).await.unwrap().failed, 0);
             let mut completed = handle.drain_persistence_side_effects(128).await.unwrap();
             persist_config(&handle, &mut completed, "resumed second scalar").await;
             next.extend(completed);

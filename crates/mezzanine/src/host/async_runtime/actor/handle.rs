@@ -1216,6 +1216,34 @@ impl AsyncRuntimeSessionHandle {
         .await?
     }
 
+    /// Expedites matching retained phases only; native writer observation is
+    /// still required. Publication callers remain staged, not model actions.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "policy publisher remains staged")
+    )]
+    pub(crate) async fn notice_budget_policy_change(
+        &self,
+        notice: crate::runtime::RuntimeBudgetPolicyNotice,
+    ) -> Result<()> {
+        self.request(|reply| AsyncRuntimeRequest::NoticeBudgetPolicyChange { notice, reply })
+            .await?
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn defer_budget_persistence_reoffer_for_tests(
+        &self,
+        turn_id: &str,
+    ) -> Result<()> {
+        self.request(
+            |reply| AsyncRuntimeRequest::DeferBudgetPersistenceReofferForTests {
+                turn_id: turn_id.to_owned(),
+                reply,
+            },
+        )
+        .await
+    }
+
     /// Reobserves coherent known expense/policy through the original binding.
     /// This read is not a permit: the actor still validates the current effect
     /// owner, and another same-root outstanding query keeps claims inhibited.

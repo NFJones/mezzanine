@@ -104,6 +104,15 @@ previously authorized work cannot poll transport; cancellation recovers only the
 original receipt evidence. Production dispatch does not install this staged hook
 yet: fair waiting, reversible root holding, terminal coverage and physical
 exposure release remain required before budgets can be enabled.
+The staged actor policy-notice port retains one coalesced wake hint beside an
+original unissued response phase, even while its writer query or uncollected
+result owns the reservation. Projection and root-override revisions are separate.
+A current observation satisfies the hint; otherwise original query retirement
+allows the existing reconciliation path to reoffer that same descriptor once.
+The hint is not permission, does not stop issued work or clear Pause/Stop, and
+cannot revive a replaced conversation. Primary-file publication, live propagation
+and complete root-wide release remain separate integration work; this port does
+not enable `/session-budget` or production enforcement.
 Rejected finalization does not disarm the original context's stack custody.
 Its first valid original-subject expense can still be retained; the sticky
 conflict continues to refuse checkpointing and acknowledgment.

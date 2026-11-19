@@ -9,7 +9,7 @@ async fn observe(service: &mut RuntimeSessionService, turn: &str) {
     assert!(service.apply_budget_activity_read(*read));
 }
 
-fn offers(
+pub(super) fn offers(
     service: &mut RuntimeSessionService,
 ) -> Vec<crate::runtime::RuntimeAgentProviderPersistenceWork> {
     service

@@ -466,6 +466,12 @@ pub(crate) struct RuntimeAgentProviderPersistenceOwner {
     pub(crate) budget_retry_after: Option<std::time::Instant>,
     /// Positive numeric denial for this exact unissued phase, not reader loss.
     pub(crate) budget_held: bool,
+    /// Deny-only notice watermarks, bounded by original phase ownership.
+    pub(crate) budget_notice_projection: u64,
+    pub(crate) budget_notice_root_policy: u64,
+    /// One coalesced descriptor wake, including while a query owns the cell.
+    /// Cleared by an up-to-date observation or a single original reoffer.
+    pub(crate) budget_notice_pending: bool,
 }
 
 impl RuntimeAgentProviderPersistenceOwner {
