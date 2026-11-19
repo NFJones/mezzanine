@@ -16861,7 +16861,9 @@ active allowance or recapturing destinations/configuration. A positively adopted
 numeric denial for that exact unissued phase MUST exclude held time from the
 response-persistence and whole-turn allowances. Whole-turn inactivity MUST share
 one earliest interval with overlapping human, provider-budget and peer waits;
-ending only one reason MUST NOT resume or double-credit the clock. Subsequent
+ending only one reason MUST NOT resume or double-credit the clock. Requeued,
+waiting or blocked work MUST retain that interval until ordinary scheduler
+selection admits it; clearing an inhibition alone is not reacquisition. Subsequent
 settlement MUST use the current qualified ledger deadline, not a stale captured
 pre-hold deadline. Writer observation, uncollected results and issued
 execution consume active time; operational/query failure alone MUST NOT create a

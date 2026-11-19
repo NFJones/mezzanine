@@ -73,12 +73,18 @@ async fn qualify(theme: bool, prefix: bool, after_writer: bool, stop: bool) {
             first
         };
         let bytes = std::fs::read(path.join("config.toml")).ok();
+        let deadline = service
+            .agent_turn_ledger()
+            .turn(&dispatch.turn.turn_id)
+            .unwrap()
+            .deadline_at_unix_millis;
+        let mut held_bracket = None;
         if !after_writer {
             policy(
                 &store,
                 &member,
                 TokenLimit::Limited(0),
-                TokenLimit::Unlimited,
+                TokenLimit::Limited(0),
             )
             .await;
         }
@@ -91,8 +97,11 @@ async fn qualify(theme: bool, prefix: bool, after_writer: bool, stop: bool) {
             .await
             .unwrap();
         if !after_writer {
+            let before = crate::runtime::current_unix_millis();
             assert!(!service.finish_budget_config_phase(*claim).await.unwrap());
+            held_bracket = Some((before, crate::runtime::current_unix_millis()));
             assert!(service.budget_persistence_is_numerically_held(&dispatch.turn.turn_id));
+            tokio::time::sleep(Duration::from_millis(25)).await;
         } else {
             // Keep the actual sealed result alive while Pause is accepted.
             assert!(claim.writer_claimed_for_tests());
@@ -122,6 +131,29 @@ async fn qualify(theme: bool, prefix: bool, after_writer: bool, stop: bool) {
         assert_eq!(service.agent_human_pause_status("%1"), Some("paused"));
         assert!(original.issuance.unclaimed());
         assert_eq!(std::fs::read(path.join("config.toml")).ok(), bytes);
+        if held_bracket.is_some() {
+            // Pause may block the ledger. A refused preparation must not erase
+            // the shared parked interval or manufacture another query/credit.
+            assert!(matches!(
+                service.prepare_budget_config_phase(&original),
+                RuntimeBudgetNativeClaimPreparation::Refused
+            ));
+            service
+                .resume_agent_turn_deadline(
+                    &dispatch.turn.turn_id,
+                    crate::runtime::current_unix_millis(),
+                )
+                .unwrap();
+            assert_eq!(
+                service
+                    .agent_turn_ledger()
+                    .turn(&dispatch.turn.turn_id)
+                    .unwrap()
+                    .deadline_at_unix_millis,
+                deadline
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
         if stop {
             service
                 .execute_agent_shell_command(&primary, "/stop")
@@ -166,6 +198,93 @@ async fn qualify(theme: bool, prefix: bool, after_writer: bool, stop: bool) {
                 labels, expected,
                 "real prefix must precede cancellations exactly once"
             );
+            if let Some((held_before, held_after)) = held_bracket {
+                let turn = &dispatch.turn.turn_id;
+                // Explicit Resume supersedes this unissued config source but
+                // does not grant scheduler admission under exhausted policy.
+                assert_eq!(
+                    service
+                        .agent_turn_ledger()
+                        .turn(turn)
+                        .unwrap()
+                        .deadline_at_unix_millis,
+                    deadline
+                );
+                policy(
+                    &store,
+                    &member,
+                    TokenLimit::Unlimited,
+                    TokenLimit::Limited(0),
+                )
+                .await;
+                let read = service.prepare_budget_activity_read(turn).unwrap().unwrap();
+                let read = tokio::task::spawn_blocking(move || read.execute())
+                    .await
+                    .unwrap();
+                assert!(service.apply_budget_activity_read(*read));
+                service.start_ready_agent_turns().unwrap();
+                service
+                    .resume_agent_turn_deadline(turn, crate::runtime::current_unix_millis())
+                    .unwrap();
+                assert_eq!(
+                    service
+                        .agent_turn_ledger()
+                        .turn(turn)
+                        .unwrap()
+                        .deadline_at_unix_millis,
+                    deadline,
+                    "lifting only one exhausted dimension must preserve the hold"
+                );
+                policy(
+                    &store,
+                    &member,
+                    TokenLimit::Unlimited,
+                    TokenLimit::Unlimited,
+                )
+                .await;
+                let read = service.prepare_budget_activity_read(turn).unwrap().unwrap();
+                let read = tokio::task::spawn_blocking(move || read.execute())
+                    .await
+                    .unwrap();
+                assert!(service.apply_budget_activity_read(*read));
+                let release_before = crate::runtime::current_unix_millis();
+                service
+                    .resume_agent_turn_deadline(turn, release_before)
+                    .unwrap();
+                assert_eq!(
+                    service
+                        .agent_turn_ledger()
+                        .turn(turn)
+                        .unwrap()
+                        .deadline_at_unix_millis,
+                    deadline,
+                    "policy repair alone is not fair scheduler reacquisition"
+                );
+                service.start_ready_agent_turns().unwrap();
+                let release_after = crate::runtime::current_unix_millis();
+                let restored = service
+                    .agent_turn_ledger()
+                    .turn(turn)
+                    .unwrap()
+                    .deadline_at_unix_millis;
+                assert!(restored >= deadline + release_before.saturating_sub(held_after));
+                assert!(
+                    restored <= deadline + release_after.saturating_sub(held_before),
+                    "overlapping human and budget waits are not additive allowances"
+                );
+                service
+                    .resume_agent_turn_deadline(turn, release_after + 1000)
+                    .unwrap();
+                assert_eq!(
+                    service
+                        .agent_turn_ledger()
+                        .turn(turn)
+                        .unwrap()
+                        .deadline_at_unix_millis,
+                    restored,
+                    "fair release consumes the earliest parked interval exactly once"
+                );
+            }
         }
         assert!(
             service

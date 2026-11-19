@@ -4817,14 +4817,21 @@ impl RuntimeSessionService {
             .or_insert(now_ms);
     }
 
-    /// Restores active time only after independent human/budget holds permit it.
+    /// Restores active time only after independent holds and fair admission
+    /// permit it. Requeueing a blocked turn is not scheduler reacquisition.
     pub(crate) fn resume_agent_turn_deadline(&mut self, turn_id: &str, now_ms: u64) -> Result<()> {
         if self.agent_turn_is_human_paused(turn_id)
             || self.budget_persistence_is_numerically_held(turn_id)
             || self
                 .agent
                 .agent_scheduler
+                .queued_turns()
+                .any(|work| work.turn_id == turn_id)
+            || self
+                .agent
+                .agent_scheduler
                 .waiting_turns()
+                .chain(self.agent.agent_scheduler.blocked_turns())
                 .any(|work| work.turn_id == turn_id)
             || self
                 .agent
