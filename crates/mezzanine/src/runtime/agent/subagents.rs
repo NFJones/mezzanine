@@ -800,83 +800,103 @@ impl RuntimeSessionService {
                 .ok_or_else(|| {
                     MezError::invalid_state("running spawn result does not match an action")
                 })?;
-            if !self.queue_ordered_provider_header(&turn.pane_id, execution, &action)? {
-                self.append_agent_status_text_to_terminal_buffer(
-                    &turn.pane_id,
-                    "agent: spawn agent",
-                )?;
-            }
-            let prepared = match (&action.payload, prepared_fork) {
-                (
-                    AgentActionPayload::SpawnAgent {
-                        session_mode: Some(mez_agent::SubagentSessionMode::Fork),
-                        ..
-                    },
-                    Some((work, snapshot)),
-                ) => Some(snapshot.as_ref().map(|snapshot| (work, snapshot.clone()))),
-                _ => None,
-            };
-            let outcome = match prepared {
-                Some(Ok(snapshot)) => {
-                    self.execute_spawn_action_for_turn_with_fork(turn, &action, Some(snapshot))
-                }
-                Some(Err(error)) => Err(SpawnActionExecutionError::before_allocation(
-                    MezError::invalid_state(format!(
-                        "fork history preparation failed: {}",
-                        error.message()
-                    )),
-                )),
-                None => self.execute_spawn_action_for_turn(turn, &action),
-            };
-            execution.action_results[index] = match outcome {
-                Ok(result) => result,
-                Err(spawn_error) => {
-                    let status = if spawn_error.kind() == crate::error::MezErrorKind::Forbidden {
-                        ActionStatus::Denied
-                    } else {
-                        ActionStatus::Failed
-                    };
-                    let error_code = runtime_mezzanine_error_code(spawn_error.kind());
-                    let diagnostic = spawn_error.message().to_string();
-                    let evidence = runtime_spawn_action_child_evidence(spawn_error.allocation());
-                    let mut result = ActionResult::failed(
-                        turn,
-                        &action,
-                        status,
-                        error_code,
-                        diagnostic.clone(),
-                    )?;
-                    if runtime_spawn_agent_denial_reason(&diagnostic)
-                        == Some(RuntimeSpawnAgentDenialReason::Depth)
-                    {
-                        let guidance = "no child was created; maximum delegation depth reached; do not retry spawn_agent or bypass or increase the limit; complete the remaining work directly with non-delegating actions; report a concrete blocker only if direct execution is unavailable.";
-                        result
-                            .content
-                            .push(mez_agent::ActionContentBlock::text(guidance));
-                        result.structured_content_json = Some(format!(
-                            r#"{{"spawn":null,"delivery_status":"failed",{},"reason":"{}","guidance":"{}","error":{{"code":"{}","message":"{}"}}}}"#,
-                            evidence,
-                            json_escape(&diagnostic),
-                            json_escape(guidance),
-                            error_code,
-                            json_escape(&diagnostic)
-                        ));
-                    } else {
-                        result.structured_content_json = Some(format!(
-                            r#"{{"spawn":null,"delivery_status":"failed",{},"error":{{"code":"{}","message":"{}"}}}}"#,
-                            evidence,
-                            error_code,
-                            json_escape(&diagnostic)
-                        ));
-                    }
-                    result
-                }
-            };
-            #[cfg(test)]
-            self.take_config_phase_fault_for_tests(&turn.turn_id, "spawn_publication")?;
-            self.flush_ordered_provider_headers(&turn.pane_id, execution)?;
+            self.execute_spawn_action_step(turn, execution, index, &action, prepared_fork)?;
             executed = executed.saturating_add(1);
         }
+        self.finish_spawn_action_family(turn, execution)?;
+        Ok(executed)
+    }
+
+    /// Executes one original result slot, preserving any actual allocation
+    /// evidence even if header publication fails after result assignment.
+    fn execute_spawn_action_step(
+        &mut self,
+        turn: &AgentTurnRecord,
+        execution: &mut AgentTurnExecution,
+        index: usize,
+        action: &AgentAction,
+        prepared_fork: Option<(
+            &crate::runtime::control::RuntimeSubagentForkReadWork,
+            &Result<crate::runtime::control::RuntimeSubagentForkSnapshot>,
+        )>,
+    ) -> Result<()> {
+        if !self.queue_ordered_provider_header(&turn.pane_id, execution, action)? {
+            self.append_agent_status_text_to_terminal_buffer(&turn.pane_id, "agent: spawn agent")?;
+        }
+        let prepared = match (&action.payload, prepared_fork) {
+            (
+                AgentActionPayload::SpawnAgent {
+                    session_mode: Some(mez_agent::SubagentSessionMode::Fork),
+                    ..
+                },
+                Some((work, snapshot)),
+            ) => Some(snapshot.as_ref().map(|snapshot| (work, snapshot.clone()))),
+            _ => None,
+        };
+        let outcome = match prepared {
+            Some(Ok(snapshot)) => {
+                self.execute_spawn_action_for_turn_with_fork(turn, action, Some(snapshot))
+            }
+            Some(Err(error)) => Err(SpawnActionExecutionError::before_allocation(
+                MezError::invalid_state(format!(
+                    "fork history preparation failed: {}",
+                    error.message()
+                )),
+            )),
+            None => self.execute_spawn_action_for_turn(turn, action),
+        };
+        execution.action_results[index] = match outcome {
+            Ok(result) => result,
+            Err(spawn_error) => {
+                let status = if spawn_error.kind() == crate::error::MezErrorKind::Forbidden {
+                    ActionStatus::Denied
+                } else {
+                    ActionStatus::Failed
+                };
+                let error_code = runtime_mezzanine_error_code(spawn_error.kind());
+                let diagnostic = spawn_error.message().to_string();
+                let evidence = runtime_spawn_action_child_evidence(spawn_error.allocation());
+                let mut result =
+                    ActionResult::failed(turn, action, status, error_code, diagnostic.clone())?;
+                if runtime_spawn_agent_denial_reason(&diagnostic)
+                    == Some(RuntimeSpawnAgentDenialReason::Depth)
+                {
+                    let guidance = "no child was created; maximum delegation depth reached; do not retry spawn_agent or bypass or increase the limit; complete the remaining work directly with non-delegating actions; report a concrete blocker only if direct execution is unavailable.";
+                    result
+                        .content
+                        .push(mez_agent::ActionContentBlock::text(guidance));
+                    result.structured_content_json = Some(format!(
+                        r#"{{"spawn":null,"delivery_status":"failed",{},"reason":"{}","guidance":"{}","error":{{"code":"{}","message":"{}"}}}}"#,
+                        evidence,
+                        json_escape(&diagnostic),
+                        json_escape(guidance),
+                        error_code,
+                        json_escape(&diagnostic)
+                    ));
+                } else {
+                    result.structured_content_json = Some(format!(
+                        r#"{{"spawn":null,"delivery_status":"failed",{},"error":{{"code":"{}","message":"{}"}}}}"#,
+                        evidence,
+                        error_code,
+                        json_escape(&diagnostic)
+                    ));
+                }
+                result
+            }
+        };
+        #[cfg(test)]
+        self.take_config_phase_fault_for_tests(&turn.turn_id, "spawn_publication")?;
+        self.flush_ordered_provider_headers(&turn.pane_id, execution)?;
+        Ok(())
+    }
+
+    /// Runs once after the ordered spawn pass, never as part of one sibling's
+    /// allocation. A joined child may still own a Running action result.
+    fn finish_spawn_action_family(
+        &mut self,
+        turn: &AgentTurnRecord,
+        execution: &mut AgentTurnExecution,
+    ) -> Result<()> {
         if execution.action_results.iter().any(|result| {
             result.action_type == "spawn_agent" && result.status == ActionStatus::Running
         }) {
@@ -902,7 +922,7 @@ impl RuntimeSessionService {
             }
             self.admit_completion_provider_continuation(&turn.turn_id)?;
         }
-        Ok(executed)
+        Ok(())
     }
 
     /// Executes pending `close_agent` actions for caller-owned persistent children.
