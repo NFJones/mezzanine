@@ -915,9 +915,27 @@ async fn checkpoint_work(work: RuntimeBudgetReceiptWork) -> Result<()> {
     let owner = work.commit_owner();
     match owner.commit().await {
         Ok(_) => Ok(()),
-        Err(original) => match owner.reconcile().await? {
-            Some(_) => Ok(()),
-            None => Err(original),
+        Err(original) => match owner.reconcile().await {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) if original.is_budget_receipt_begin_contended() => owner
+                .retry_begin_contention()
+                .await
+                .map(|_| ())
+                .map_err(|error| {
+                    if error.is_budget_receipt_begin_contended() {
+                        error
+                    } else {
+                        original.with_context(format!(
+                            "original receipt recovery refused ({:?})",
+                            error.kind()
+                        ))
+                    }
+                }),
+            Ok(None) => Err(original),
+            Err(error) => Err(original.with_context(format!(
+                "original receipt reconciliation refused ({:?})",
+                error.kind()
+            ))),
         },
     }
 }

@@ -576,6 +576,8 @@ pub struct MezError {
     /// This local transcript failure happened before any append, so only the
     /// persistence operation may be retried without ambiguous partial writes.
     local_transcript_precommit_retryable: bool,
+    /// SQLite refused BEGIN for the original budget receipt; no statement ran.
+    budget_receipt_begin_contended: bool,
     /// A local context/request contract refused assembly. Failure reporting
     /// must not try to manufacture another request from that rejected source.
     agent_request_assembly_failure: bool,
@@ -615,6 +617,7 @@ impl MezError {
             provider_output_limit_state: None,
             provider_evidence: None,
             local_transcript_precommit_retryable: false,
+            budget_receipt_begin_contended: false,
             agent_request_assembly_failure: false,
             pane_backend_failure: false,
             sandbox_lifecycle_failure: None,
@@ -723,6 +726,16 @@ impl MezError {
     pub(crate) fn with_agent_request_assembly_failure(mut self) -> Self {
         self.agent_request_assembly_failure = true;
         self
+    }
+
+    /// Records typed local provenance; never infer it from error text.
+    pub(crate) fn with_budget_receipt_begin_contention(mut self) -> Self {
+        self.budget_receipt_begin_contended = true;
+        self
+    }
+
+    pub(crate) fn is_budget_receipt_begin_contended(&self) -> bool {
+        self.budget_receipt_begin_contended
     }
 
     /// Adds caller context while preserving the original classification and all
@@ -897,6 +910,7 @@ impl From<io::Error> for MezError {
             provider_output_limit_state: None,
             provider_evidence: None,
             local_transcript_precommit_retryable: false,
+            budget_receipt_begin_contended: false,
             agent_request_assembly_failure: false,
             pane_backend_failure: false,
             sandbox_lifecycle_failure: None,

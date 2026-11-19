@@ -248,7 +248,18 @@ impl TokenUsageStore {
         receipt.attempt.validate()?;
         let body = encode(receipt)?;
         let mut connection = self.open_budget()?;
-        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let tx = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| {
+                let contended = matches!(&error, rusqlite::Error::SqliteFailure(code, _)
+                    if matches!(code.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked));
+                let error = MezError::from(error);
+                if contended {
+                    error.with_budget_receipt_begin_contention()
+                } else {
+                    error
+                }
+            })?;
         if namespace(&tx)? != receipt.attempt.namespace {
             return Err(MezError::conflict("budget receipt namespace mismatch"));
         }

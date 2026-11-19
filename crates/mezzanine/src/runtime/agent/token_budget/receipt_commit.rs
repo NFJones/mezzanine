@@ -2,9 +2,9 @@
 //!
 //! This is a request-local owner, not a queue or a second expense ledger. Frozen
 //! receipt clones share the actual blocking handle and its immutable outcome.
-//! Cancelling an ACK waiter drops only a mutex borrow. Failed/uncertain writes
-//! are never automatically repeated: observe the writer, query the exact receipt,
-//! then explicitly retry bookkeeping only after positive absence. This owner
+//! Cancelling an ACK waiter drops only a mutex borrow. An uncertain write is
+//! never automatically repeated. A refused BEGIN may retry once after a joined
+//! failure and exact absence, retaining the first cause across waiter loss. This owner
 //! cannot qualify physical retirement or authorize provider work. An already
 //! qualified terminal work item may atomically commit its original release.
 
@@ -31,6 +31,7 @@ struct State {
     query: Option<JoinHandle<Result<Option<BudgetReceiptOutcome>>>>,
     recovered: Option<BudgetReceiptOutcome>,
     retry_after_absence: bool,
+    contention_retry_cause: Option<MezError>,
     settlement_query: Option<JoinHandle<Result<Option<BudgetReceiptSettlement>>>>,
 }
 
@@ -159,8 +160,41 @@ impl RuntimeBudgetReceiptCommit {
     /// actual failed writer join. Never retries provider/effects. This method
     /// has no internal retry loop; its caller owns bounded backoff and holds.
     pub(crate) async fn retry_after_absence(&self) -> Result<BudgetReceiptOutcome> {
+        let work = self.work.clone();
+        self.retry_qualified(false, move || work.execute()).await
+    }
+
+    /// One automatic bookkeeping retry per immutable receipt, not per delivery.
+    /// Only a joined BEGIN-contention error and exact absence can qualify it.
+    pub(crate) async fn retry_begin_contention(&self) -> Result<BudgetReceiptOutcome> {
+        let work = self.work.clone();
+        self.retry_qualified(true, move || work.execute()).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn retry_begin_contention_with_for_test<F>(
+        &self,
+        execute: F,
+    ) -> Result<BudgetReceiptOutcome>
+    where
+        F: FnOnce() -> Result<BudgetReceiptOutcome> + Send + 'static,
+    {
+        self.retry_qualified(true, execute).await
+    }
+
+    async fn retry_qualified<F>(
+        &self,
+        contention_only: bool,
+        execute: F,
+    ) -> Result<BudgetReceiptOutcome>
+    where
+        F: FnOnce() -> Result<BudgetReceiptOutcome> + Send + 'static,
+    {
         let mut state = self.shared.0.lock().await;
         observe_query(&mut state).await?;
+        if contention_only && matches!(state.writer, Writer::Running(_)) {
+            return observe_writer(&mut state).await;
+        }
         if let Some(outcome) = &state.recovered {
             return Ok(outcome.clone());
         }
@@ -172,9 +206,20 @@ impl RuntimeBudgetReceiptCommit {
                 "budget receipt retry requires joined failure and original absence",
             ));
         }
+        if contention_only {
+            let Writer::Completed(Err(error)) = &state.writer else {
+                unreachable!("qualified failed writer")
+            };
+            if state.contention_retry_cause.is_some() {
+                return observe_writer(&mut state).await;
+            }
+            if !error.is_budget_receipt_begin_contended() {
+                return Err(error.clone());
+            }
+            state.contention_retry_cause = Some(error.clone());
+        }
         state.retry_after_absence = false;
-        let work = self.work.clone();
-        state.writer = Writer::Running(tokio::task::spawn_blocking(move || work.execute()));
+        state.writer = Writer::Running(tokio::task::spawn_blocking(execute));
         observe_writer(&mut state).await
     }
 
@@ -209,6 +254,11 @@ async fn observe_writer(state: &mut State) -> Result<BudgetReceiptOutcome> {
         state.writer = Writer::Completed(result);
     }
     match &state.writer {
+        Writer::Completed(Err(retry_error)) if let Some(first) = &state.contention_retry_cause => {
+            Err(first
+                .clone()
+                .with_context(format!("receipt retry failed ({:?})", retry_error.kind())))
+        }
         Writer::Completed(result) => result.clone(),
         _ => Err(MezError::invalid_state("budget receipt writer not started")),
     }

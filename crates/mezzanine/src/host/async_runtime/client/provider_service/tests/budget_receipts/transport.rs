@@ -216,6 +216,20 @@ async fn budget_wire_loopback_retirement_writer_faults_keep_original_custody() {
     }
 }
 
+/// A terminal receipt blocked before BEGIN can recover without repeating the
+/// physical request, dropping the original reader, or acknowledging early.
+#[tokio::test]
+async fn budget_wire_loopback_terminal_begin_contention_recovers_original() {
+    qualify(true, false, false, false, 4).await;
+}
+
+/// Once the automatic retry also encounters the writer lock, redelivery may
+/// observe the same receipt but cannot spend another automatic write attempt.
+#[tokio::test]
+async fn budget_wire_loopback_terminal_begin_contention_exhausts_automatic_retry() {
+    qualify(true, false, false, false, 5).await;
+}
+
 async fn qualify(responses: bool, stream: bool, cancel: bool, blocked_callback: bool, fault: u8) {
     qualify_usage(
         responses,
@@ -1176,6 +1190,30 @@ async fn qualify_dialect_usage(
                         }
                         release_writer.send(()).unwrap();
                         assert!(owner.reconcile().await.unwrap().is_some());
+                    }
+                    4 | 5 => {
+                        let db = rusqlite::Connection::open(store.path()).unwrap();
+                        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+                        let refusal = owner.commit().await.unwrap_err();
+                        assert_eq!(refusal.kind(), crate::error::MezErrorKind::Io);
+                        assert!(refusal.is_budget_receipt_begin_contended());
+                        if fault == 5 {
+                            let error = pending.checkpoint(&observation).await.unwrap_err();
+                            assert!(error.is_budget_receipt_begin_contended());
+                        }
+                        assert_eq!(rows(&store, "budget_receipts"), 1);
+                        assert!(futures_util::poll!(&mut lane_waiter).is_pending());
+                        db.execute_batch("ROLLBACK").unwrap();
+                        if fault == 5 {
+                            assert!(pending.checkpoint(&observation).await.is_err());
+                            assert_eq!(rows(&store, "budget_receipts"), 1);
+                            pending.acknowledge(&observation.request_id);
+                            assert_eq!(pending.len(), 1);
+                            assert!(owner.reconcile().await.unwrap().is_none());
+                            owner.retry_after_absence().await.unwrap();
+                        }
+                        // The normal delivery below must recover this exact
+                        // receipt before submitting observation or ACK.
                     }
                     _ => unreachable!(),
                 }

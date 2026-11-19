@@ -274,6 +274,58 @@ async fn runtime_budget_receipt_failed_query_is_not_absence_or_a_retry_grant() {
     assert_eq!(receipt_count(&scene), 1);
 }
 
+/// Cancel the retry observer after its writer starts. Redelivery must retain
+/// the original BEGIN refusal even when the actual retry fails differently.
+#[tokio::test]
+async fn runtime_budget_receipt_cancelled_contention_retry_preserves_first_error() {
+    let mut scene = Scene::new();
+    let work = receipt(&mut scene).await;
+    let owner = work.commit_owner();
+    let db = rusqlite::Connection::open(scene.store.path()).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let first = owner.commit().await.unwrap_err();
+    assert!(first.is_budget_receipt_begin_contended());
+    db.execute_batch("ROLLBACK; CREATE TRIGGER refuse_retry BEFORE INSERT ON budget_receipts BEGIN SELECT RAISE(ABORT,'fixture retry refused'); END;").unwrap();
+    assert!(owner.reconcile().await.unwrap().is_none());
+
+    let retry = owner.clone();
+    let execute = work.clone();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let waiter = tokio::spawn(async move {
+        retry
+            .retry_begin_contention_with_for_test(move || {
+                let _ = started.send(());
+                blocked
+                    .recv()
+                    .map_err(|_| MezError::invalid_state("retry fixture released"))?;
+                let error = execute.execute().unwrap_err();
+                assert!(error.message().contains("fixture retry refused"));
+                Err(error)
+            })
+            .await
+    });
+    ready.await.unwrap();
+    waiter.abort();
+    assert!(waiter.await.unwrap_err().is_cancelled());
+    release.send(()).unwrap();
+    let refusal = owner.commit().await.unwrap_err();
+    assert!(refusal.is_budget_receipt_begin_contended());
+    assert!(refusal.message().contains(first.message()));
+    assert!(refusal.message().contains("receipt retry failed"));
+    assert_eq!(receipt_count(&scene), 0);
+
+    db.execute_batch("DROP TRIGGER refuse_retry").unwrap();
+    assert!(owner.reconcile().await.unwrap().is_none());
+    assert_eq!(
+        owner.retry_begin_contention().await.unwrap_err().message(),
+        refusal.message()
+    );
+    assert_eq!(receipt_count(&scene), 0);
+    assert_eq!(owner.retry_after_absence().await.unwrap().known.input, 11);
+    assert_eq!(receipt_count(&scene), 1);
+}
+
 #[tokio::test]
 async fn runtime_budget_receipt_cancelled_query_keeps_its_actual_handle_and_source() {
     let mut scene = Scene::new();

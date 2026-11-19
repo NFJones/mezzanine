@@ -88,6 +88,10 @@ canceled waiters. Its one original permit can be delivered only once; recovery
 of committed evidence never creates another. Explicit reconsideration of a
 nonwriting hold or retry after joined failure and fresh exact absence belongs
 to the existing request owner, not an automatic provider retry loop.
+If SQLite refuses to start a wire receipt transaction because it is busy or
+locked, the checkpoint can retry that same write once after confirming the
+receipt is absent. It does not resend the provider request or acknowledge an
+unwritten receipt. An uncertain write or failed verification does not qualify.
 Native adapters also retain a planned exchange identity before transport polling.
 It is not a send permit or proof that a request reached the provider. Completion
 and cancellation finalize the same identity, including cancellation before any

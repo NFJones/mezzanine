@@ -16621,6 +16621,13 @@ never-issued refusals and unused-permit retirement MUST NOT qualify response
 publication. This bounded handoff is descriptive custody, not a second ledger,
 live-claim proof, executable response gate or production activation.
 
+If SQLite reports busy or locked at BEGIN for an original wire receipt,
+checkpointing MAY retry only that immutable bookkeeping write, at most once
+automatically per receipt. It MUST first join the original writer and verify
+exact receipt absence. A failed read or an uncertain write MUST NOT authorize
+this retry, and duplicate delivery MUST NOT replenish it. Durable settlement
+and actor acknowledgment still apply; inference and effects MUST NOT replay.
+
 For staged ordinary provider completion, a sealed issued terminal receipt with
 its original durable ACK and a weak original-result lifetime MAY qualify a
 distinct settled-response wait. It MUST NOT be represented as an unissued Held
