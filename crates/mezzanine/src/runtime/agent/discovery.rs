@@ -80,7 +80,7 @@ impl RuntimeSessionService {
     }
 
     /// Projects one read-only `list_agents` action into a settled result.
-    fn execute_list_agents_action(
+    pub(super) fn execute_list_agents_action(
         &self,
         turn: &AgentTurnRecord,
         action: &AgentAction,

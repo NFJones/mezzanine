@@ -117,6 +117,8 @@ use crate::ui::command::{
 };
 use crate::ui::readline::{ReadlineInputDecoder, ReadlinePrompt, ReadlinePromptKind};
 #[cfg(test)]
+pub(crate) use agent::RuntimeMetadataEffectFamily;
+#[cfg(test)]
 pub(crate) use config::runtime_effective_provider_options;
 use mez_agent::mcp::{
     McpApprovalSetting, McpExternalCapability, McpRegistry, McpServerKind, McpServerStatus,

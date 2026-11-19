@@ -247,6 +247,13 @@ mod memory;
 mod message_commits;
 mod message_outcomes;
 mod messages;
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "metadata claim transport remains staged")
+)]
+mod metadata_effects;
+#[cfg(test)]
+pub(crate) use metadata_effects::RuntimeMetadataEffectFamily;
 mod outcome;
 mod presentation;
 mod presentation_occurrence;

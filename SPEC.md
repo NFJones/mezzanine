@@ -16717,6 +16717,21 @@ transfer gates. Disabled assembly retains legacy execution. This staged service
 port does not establish supervised config transport, retained approvals, held-time
 allowances, automatic release or production activation.
 
+The staged metadata-effect service port for MCP directory lookup and agent
+discovery MUST bind each writer grant to the original nonclone family pass and
+its exact next action. It MUST validate request identity and bidirectional unique
+action/result mapping for the family before any effect. Numeric denial MUST
+preserve unissued source; a genuine earlier grant MAY survive numeric lowering
+but MUST NOT authorize the next sibling or bypass Pause, Stop, binding loss,
+deadline expiry, operational inhibition or canonical-source refusal. Captured
+family eligibility survives an ordinary Failed result, never initially Failed
+input or an executor/publication error. Uncertain exits MUST retain actual
+results and both the first cause and any separate publication failure, closing
+that pass against replay. Safe metadata lookup MUST NOT start MCP transport or
+grant tools. Legacy response-family positions remain unchanged; this direct port
+does not establish retained actor transport, held-time credit, automatic release
+or production budget activation.
+
 For an already-retained config phase, the staged supervised persistence port
 MUST run only the accounting observation off actor and transfer the exact sealed
 claim back to the actor for synchronous configuration execution. A config

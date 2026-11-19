@@ -117,6 +117,15 @@ The hint is not permission, does not stop issued work or clear Pause/Stop, and
 cannot revive a replaced conversation. Primary-file publication, live propagation
 and complete root-wide release remain separate integration work; this port does
 not enable `/session-budget` or production enforcement.
+The staged metadata-effect service port also checks each original MCP directory
+lookup or agent-discovery action through the accounting writer. Denial preserves
+the original pass; a prior grant covers only one action. Pause, Stop, rebinding,
+expiry, operational faults and divergent canonical evidence remain independent
+gates. Ordinary failed results preserve sibling eligibility, while executor or
+publication errors retain actual evidence and close the pass without replay.
+Metadata reads do not start MCP transports or grant tools. This is a direct
+service boundary only: legacy response ordering is unchanged, and actor-owned
+suspension, held-time accounting and automatic release are not yet connected.
 Rejected finalization does not disarm the original context's stack custody.
 Its first valid original-subject expense can still be retained; the sticky
 conflict continues to refuse checkpointing and acknowledgment.

@@ -152,7 +152,7 @@ impl RuntimeSessionService {
     }
 
     /// Projects one fixed MCP discovery action into a settled safe result.
-    fn execute_mcp_discovery_action(
+    pub(super) fn execute_mcp_discovery_action(
         &self,
         turn: &AgentTurnRecord,
         action: &AgentAction,
