@@ -22,6 +22,11 @@ impl RuntimeSessionService {
         }
         if !self.runtime_budget_assembly_enabled() {
             let executed = match family {
+                RuntimeMetadataEffectFamily::Skills => self
+                    .execute_running_skill_actions_for_turn(
+                        &response.turn,
+                        &mut response.execution,
+                    )?,
                 RuntimeMetadataEffectFamily::McpDiscovery => self
                     .execute_running_mcp_discovery_actions_for_turn(
                         &response.turn,
@@ -34,13 +39,12 @@ impl RuntimeSessionService {
                     )?,
             };
             response.observations.observe(&response.execution);
-            let count = count.saturating_add(
-                if matches!(family, RuntimeMetadataEffectFamily::McpDiscovery) {
+            let count =
+                count.saturating_add(if family != RuntimeMetadataEffectFamily::AgentDiscovery {
                     executed
                 } else {
                     0
-                },
-            );
+                });
             return Box::pin(self.advance_metadata_family(response, count, family)).await;
         }
         let id = response.turn.turn_id.clone();
@@ -124,6 +128,9 @@ impl RuntimeSessionService {
         family: RuntimeMetadataEffectFamily,
     ) -> Result<mez_agent::AgentTurnExecution> {
         match family {
+            RuntimeMetadataEffectFamily::Skills => {
+                Box::pin(self.resume_agent_provider_execution_after_skills(response, count)).await
+            }
             RuntimeMetadataEffectFamily::McpDiscovery => {
                 Box::pin(self.resume_agent_provider_execution_at_metadata(
                     response,
@@ -289,7 +296,7 @@ impl RuntimeSessionService {
             .observations
             .observe(&source.response.execution);
         if let Ok(Some(count)) = &result
-            && matches!(source.family, RuntimeMetadataEffectFamily::McpDiscovery)
+            && source.family != RuntimeMetadataEffectFamily::AgentDiscovery
         {
             source.actions_before_metadata = source.actions_before_metadata.saturating_add(*count);
         }
@@ -361,7 +368,9 @@ impl RuntimeSessionService {
                         .agent
                         .retained_metadata_continuations
                         .get(id)
-                        .is_some_and(|source| source.fork_generation.is_none())
+                        .is_some_and(|source| {
+                            source.family == family && source.fork_generation.is_none()
+                        })
                 {
                     self.agent.retained_metadata_continuations.remove(id);
                 }

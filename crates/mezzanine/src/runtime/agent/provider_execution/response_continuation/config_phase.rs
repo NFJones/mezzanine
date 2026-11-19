@@ -562,7 +562,7 @@ impl RuntimeSessionService {
     /// Completion groups stage their own canonical transition. The no-group
     /// case still needs the same guarded projection, never an overwrite of a
     /// divergent actor source or permission inferred from matching IDs.
-    pub(in crate::runtime::agent::provider_execution) fn publish_config_phase_execution(
+    pub(in crate::runtime::agent) fn publish_config_phase_execution(
         &mut self,
         turn: &mez_agent::AgentTurnRecord,
         expected: &mez_agent::AgentTurnExecution,

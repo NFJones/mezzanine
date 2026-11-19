@@ -9,29 +9,89 @@ use crate::host::async_runtime::{
 #[tokio::test]
 async fn budget_metadata_transport_holds_original_and_rechecks_sibling() {
     for mcp in [false, true] {
-        let Prepared {
-            mut service,
-            dispatch,
-            store,
-            member,
-            mut root,
-        } = prepared_case(BudgetLimits::default()).await;
-        service.use_provider_settlement_effect_adapter();
-        let response = execution(&dispatch, mcp).await;
-        let request = response.request.clone();
-        let raw = response.response.raw_text.clone();
-        policy(
-            &store,
-            &member,
-            TokenLimit::Limited(0),
-            TokenLimit::Unlimited,
-        )
-        .await;
-        let (handle, mut actor) =
-            AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
-        let history = actor.retain_history_workers_for_tests();
-        let control = async {
-            let exercise = std::panic::AssertUnwindSafe(async {
+        qualify_metadata_transport(mcp, false, false).await;
+    }
+}
+
+#[tokio::test]
+async fn budget_metadata_transport_skills_recheck_before_load_and_hand_off() {
+    qualify_metadata_transport(false, true, false).await;
+}
+
+/// Both rejected sends must publish their own results even when no send
+/// reaches storage reservation and there is no message completion group.
+#[tokio::test]
+async fn budget_metadata_transport_skills_preserve_two_rejected_stored_sends() {
+    qualify_metadata_transport(false, true, true).await;
+}
+
+async fn qualify_metadata_transport(mcp: bool, skills: bool, rejected_sends: bool) {
+    let Prepared {
+        mut service,
+        dispatch,
+        store,
+        member,
+        mut root,
+    } = prepared_case(BudgetLimits::default()).await;
+    service.use_provider_settlement_effect_adapter();
+    if rejected_sends {
+        service.enable_stored_message_actions().unwrap();
+    }
+    let response = if skills {
+        let root = root.0.as_ref().unwrap();
+        service.set_config_root(root.clone());
+        let skill = root.join("skills/budget-review");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "---\nname: budget-review\ndescription: Budget fixture metadata\ndiscovery: true\n---\nBUDGET_SKILL_BODY\n").unwrap();
+        let mut layers = service.config_layers().to_vec();
+        layers[0].text = layers[0].text.replacen("[agents]\n", "[agents]\nenabled_actions=[\"say\",\"request_skills\",\"call_skill\",\"list_agents\",\"send_message\"]\n", 1);
+        layers[0].text.push_str("\n[skills]\ndiscovery=true\n");
+        service.replace_config_layers_async(layers).await.unwrap();
+        let pane = &dispatch.turn.pane_id;
+        let surface = mez_agent::AllowedActionSet::from_actions([
+            mez_agent::AllowedAction::Say,
+            mez_agent::AllowedAction::RequestSkills,
+            mez_agent::AllowedAction::CallSkill,
+            mez_agent::AllowedAction::ListAgents,
+            mez_agent::AllowedAction::SendMessage,
+        ]);
+        let mut session = service.agent_shell_store().get(pane).unwrap().clone();
+        session.allowed_actions = Some(surface.clone());
+        service
+            .agent_shell_store_mut()
+            .restore_session(pane, session)
+            .unwrap();
+        let mut actions = vec![
+            serde_json::json!({"type":"request_skills"}),
+            serde_json::json!({"type":"call_skill","name":"budget-review"}),
+        ];
+        if rejected_sends {
+            for recipient in ["pane:not-a-pane", "window:not-a-window"] {
+                actions.push(serde_json::json!({"type":"send_message","recipient":recipient,
+                    "scope":"project","content_type":"text/plain; charset=utf-8","payload":"offline fixture"}));
+            }
+        } else {
+            actions.push(
+                serde_json::json!({"type":"list_agents","agent_type":"all","scope":"project"}),
+            );
+        }
+        parsed_execution(&dispatch, serde_json::Value::Array(actions), Some(surface)).await
+    } else {
+        execution(&dispatch, mcp).await
+    };
+    let request = response.request.clone();
+    let raw = response.response.raw_text.clone();
+    policy(
+        &store,
+        &member,
+        TokenLimit::Limited(0),
+        TokenLimit::Unlimited,
+    )
+    .await;
+    let (handle, mut actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+    let history = actor.retain_history_workers_for_tests();
+    let control = async {
+        let exercise = std::panic::AssertUnwindSafe(async {
                 let mut events = RuntimeEventBatch::new();
                 events.push(RuntimeEvent::AgentProvider(AgentProviderEvent::Completed {
                     agent_id: AgentId::opaque(dispatch.turn.agent_id.clone()).unwrap(),
@@ -64,6 +124,11 @@ async fn budget_metadata_transport_holds_original_and_rechecks_sibling() {
                 let RuntimeSideEffect::SettleAgentProviderPersistence { work } = offered.remove(0) else { unreachable!() };
                 let first = work.execution.action_results[0].clone();
                 assert_eq!(first.status, if mcp { mez_agent::ActionStatus::Failed } else { mez_agent::ActionStatus::Succeeded });
+                if skills {
+                    let catalog = first.structured_content_json.as_deref().unwrap();
+                    assert!(catalog.contains("Budget fixture metadata"));
+                    assert!(!catalog.contains("BUDGET_SKILL_BODY"));
+                }
                 assert_eq!(work.execution.action_results[1].status, mez_agent::ActionStatus::Running);
                 policy(&store, &member, TokenLimit::Unlimited, TokenLimit::Limited(0)).await;
                 let RuntimeBudgetNativeClaimPreparation::Work(query) = handle.prepare_budget_persistence_work(work.clone()).await.unwrap() else { panic!("sibling writer query") };
@@ -72,38 +137,120 @@ async fn budget_metadata_transport_holds_original_and_rechecks_sibling() {
                 assert!(handle.finish_budget_persistence_work(denied).await.unwrap().is_none());
                 policy(&store, &member, TokenLimit::Unlimited, TokenLimit::Unlimited).await;
                 assert_eq!(phase.execute(&handle, work).await.unwrap().failed, 0);
+                if skills && !rejected_sends {
+                    let effects = handle.drain_persistence_side_effects(128).await.unwrap();
+                    let (mut offered, rest): (Vec<_>, Vec<_>) = effects.into_iter().partition(|effect| matches!(effect,
+                        RuntimeSideEffect::SettleAgentProviderPersistence { work } if work.turn.turn_id == dispatch.turn.turn_id));
+                    other.extend(rest);
+                    assert_eq!(offered.len(), 1);
+                    let RuntimeSideEffect::SettleAgentProviderPersistence { work } = offered.remove(0) else { unreachable!() };
+                    assert_eq!(work.execution.action_results[1].status, mez_agent::ActionStatus::Succeeded);
+                    assert_eq!(work.execution.action_results[2].status, mez_agent::ActionStatus::Running);
+                    assert_eq!(phase.execute(&handle, work).await.unwrap().failed, 0);
+                }
                 handle.queue_runtime_side_effects(other).await.unwrap();
             }).catch_unwind().await;
-            handle.shutdown().await.unwrap();
-            exercise
-        };
-        let (exercise, mut exit) = tokio::join!(control, actor.run());
-        let joined = tokio::time::timeout(Duration::from_secs(10), history.join()).await;
-        exit.service.terminate_all_pane_processes().unwrap();
-        let settled = exit
+        handle.shutdown().await.unwrap();
+        exercise
+    };
+    let (exercise, mut exit) = tokio::join!(control, actor.run());
+    let joined = tokio::time::timeout(Duration::from_secs(10), history.join()).await;
+    exit.service.terminate_all_pane_processes().unwrap();
+    let settled = exit
+        .service
+        .agent_turn_executions()
+        .get(&dispatch.turn.turn_id)
+        .cloned();
+    let refusal = exit
+        .service
+        .provider_failure_cause_for_tests(&dispatch.turn.turn_id)
+        .cloned();
+    let correction = rejected_sends.then(|| {
+        let id = &dispatch.turn.turn_id;
+        let offers = exit
             .service
-            .agent_turn_executions()
-            .get(&dispatch.turn.turn_id)
-            .cloned();
-        drop((exit, handle, dispatch, store));
-        joined.unwrap().unwrap();
-        root.cleanup();
-        if let Err(panic) = exercise {
-            std::panic::resume_unwind(panic);
-        }
-        let settled = settled.expect("original execution remains observable");
-        assert_eq!(settled.request, request);
-        assert_eq!(settled.response.raw_text, raw);
-        assert_eq!(
-            settled.action_results[0].status,
-            if mcp {
-                mez_agent::ActionStatus::Failed
-            } else {
-                mez_agent::ActionStatus::Succeeded
-            }
+            .pending_agent_provider_tasks()
+            .iter()
+            .filter(|task| &task.turn_id == id)
+            .count();
+        let context = exit.service.agent_turn_contexts().get(id).cloned();
+        let projected = context.map(|context| {
+            exit.service
+                .prepare_agent_turn_model_context(
+                    exit.service.agent_turn_ledger().turn(id).unwrap(),
+                    context,
+                    &exit.service.mcp_registry().prompt_summary(),
+                    &dispatch.model_profile,
+                )
+                .map(|(prepared, _)| prepared.to_agent_context())
+        });
+        (
+            offers,
+            projected,
+            exit.service.has_pending_stored_message_actions(),
+        )
+    });
+    drop((exit, handle, dispatch, store));
+    joined.unwrap().unwrap();
+    root.cleanup();
+    if let Err(panic) = exercise {
+        std::panic::resume_unwind(panic);
+    }
+    if let Some((offers, projected, pending_send)) = correction {
+        assert!(
+            refusal.is_none(),
+            "ordinary send refusal must not refuse the turn: {refusal:?}"
         );
         assert_eq!(
-            settled.action_results[1].status,
+            offers, 1,
+            "correction must be offered for the original turn once"
+        );
+        assert!(
+            !pending_send,
+            "invalid recipient must never reserve a stored send"
+        );
+        let context = projected.expect("original correction context").unwrap();
+        let blocks = context.blocks();
+        for recipient in ["pane:not-a-pane", "window:not-a-window"] {
+            assert_eq!(
+                blocks
+                    .iter()
+                    .filter(|block| {
+                        block.content.contains("send_message failed]")
+                            && block.content.contains("invalid_message_recipient")
+                            && block.content.contains(recipient)
+                    })
+                    .count(),
+                1,
+                "original failed send for {recipient}"
+            );
+        }
+        assert!(
+            blocks
+                .iter()
+                .any(|block| block.content.contains("BUDGET_SKILL_BODY"))
+        );
+        return;
+    }
+    let settled = settled.expect("original execution remains observable");
+    assert_eq!(settled.request, request);
+    assert_eq!(settled.response.raw_text, raw);
+    assert_eq!(
+        settled.action_results[0].status,
+        if mcp {
+            mez_agent::ActionStatus::Failed
+        } else {
+            mez_agent::ActionStatus::Succeeded
+        }
+    );
+    assert_eq!(
+        settled.action_results[1].status,
+        mez_agent::ActionStatus::Succeeded
+    );
+    if skills {
+        assert!(format!("{:?}", settled.action_results[1].content).contains("BUDGET_SKILL_BODY"));
+        assert_eq!(
+            settled.action_results[2].status,
             mez_agent::ActionStatus::Succeeded
         );
     }

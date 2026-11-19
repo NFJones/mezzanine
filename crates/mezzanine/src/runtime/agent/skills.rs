@@ -263,6 +263,18 @@ impl RuntimeSessionService {
         }
     }
 
+    /// Applies one skill action after the original metadata pass has claimed it.
+    /// Live selection receipts and loaded-skill state are still checked by the
+    /// existing skill executor; a budget grant does not authorize a skill.
+    pub(super) fn execute_budgeted_skill_step(
+        &mut self,
+        turn: &AgentTurnRecord,
+        action: &AgentAction,
+    ) -> Result<ActionResult> {
+        let mut skill_context = self.runtime_skill_action_context_for_turn(&turn.turn_id)?;
+        self.execute_skill_action_for_turn(turn, action, &mut skill_context)
+    }
+
     /// Executes any provider-produced non-effecting skill actions and appends
     /// their results to running turn context for provider continuation.
     ///

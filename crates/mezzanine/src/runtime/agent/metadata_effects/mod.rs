@@ -3,21 +3,21 @@
 //! ordinary Failed results, and retires its allocation after each attempted
 //! effect. It cannot grant budget, install MCP tools or recreate a continuation.
 //!
-//! The explicit writer-claim port is staged. Legacy family drains remain at
-//! their existing response positions until an actor-owned continuation carries
-//! this pass through supervised observation; production assembly stays off.
+//! The staged actor transports this pass through supervised observation at the
+//! original response positions; disabled assembly uses legacy family drains.
 
 use super::token_budget::activity::{RuntimeBudgetEffectClaim, RuntimeBudgetMetadataEffectPermit};
 use super::{
-    ActionStatus, AgentAction, AgentActionPayload, AgentTurnExecution, AgentTurnRecord,
-    AgentTurnState, MezError, Result, RuntimeSessionService, runtime_agent_action_summary,
+    ActionStatus, AgentAction, AgentTurnExecution, AgentTurnRecord, AgentTurnState, MezError,
+    Result, RuntimeSessionService, runtime_agent_action_summary,
     runtime_agent_turn_state_from_action_results,
 };
 use std::sync::Arc;
 
 /// Existing ordered families, not a merged batch or caller-selected tool name.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RuntimeMetadataEffectFamily {
+    Skills,
     McpDiscovery,
     AgentDiscovery,
 }
@@ -44,20 +44,14 @@ impl RuntimeMetadataEffectFamily {
 
     fn matches_type(self, action_type: &str) -> bool {
         match self {
+            Self::Skills => matches!(action_type, "request_skills" | "call_skill"),
             Self::McpDiscovery => matches!(action_type, "mcp_server_search" | "mcp_server_get"),
             Self::AgentDiscovery => action_type == "list_agents",
         }
     }
 
     fn matches_action(self, action: &AgentAction) -> bool {
-        match self {
-            Self::McpDiscovery => matches!(
-                action.payload,
-                AgentActionPayload::McpServerSearch { .. }
-                    | AgentActionPayload::McpServerGet { .. }
-            ),
-            Self::AgentDiscovery => matches!(action.payload, AgentActionPayload::ListAgents { .. }),
-        }
+        self.matches_type(action.action_type())
     }
 }
 
@@ -136,12 +130,7 @@ impl RuntimeMetadataEffectExecution {
                         "metadata action has no original result",
                     ));
                 };
-                let expected_type = match action.payload {
-                    AgentActionPayload::McpServerSearch { .. } => "mcp_server_search",
-                    AgentActionPayload::McpServerGet { .. } => "mcp_server_get",
-                    AgentActionPayload::ListAgents { .. } => "list_agents",
-                    _ => unreachable!("family action was selected by its payload"),
-                };
+                let expected_type = action.action_type();
                 if results.next().is_some()
                     || result.turn_id != self.turn.turn_id
                     || result.agent_id != self.turn.agent_id
@@ -192,16 +181,7 @@ impl RuntimeMetadataEffectExecution {
                 .next()
                 .filter(|action| self.family.matches_action(action))
                 .ok_or_else(|| MezError::invalid_state("metadata effect has no original action"))?;
-            let exact_type = match action.payload {
-                AgentActionPayload::McpServerSearch { .. } => "mcp_server_search",
-                AgentActionPayload::McpServerGet { .. } => "mcp_server_get",
-                AgentActionPayload::ListAgents { .. } => "list_agents",
-                _ => {
-                    return Err(MezError::invalid_state(
-                        "metadata effect payload is not metadata",
-                    ));
-                }
-            };
+            let exact_type = action.action_type();
             if matching.next().is_some() || result.action_type != exact_type {
                 return Err(MezError::invalid_state(
                     "metadata effect has ambiguous original action",
@@ -310,6 +290,9 @@ impl RuntimeSessionService {
                 )?;
             }
             source.execution.action_results[index] = match source.family {
+                RuntimeMetadataEffectFamily::Skills => {
+                    self.execute_budgeted_skill_step(&source.turn, action)?
+                }
                 RuntimeMetadataEffectFamily::McpDiscovery => {
                     self.execute_mcp_discovery_action(&source.turn, action)?
                 }

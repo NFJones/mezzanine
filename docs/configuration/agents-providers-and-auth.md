@@ -121,9 +121,11 @@ The hint is not permission, does not stop issued work or clear Pause/Stop, and
 cannot revive a replaced conversation. Primary-file publication, live propagation
 and complete root-wide release remain separate integration work; this port does
 not enable `/session-budget` or production enforcement.
-The staged metadata-effect service port also checks each original MCP directory
-lookup or agent-discovery action through the accounting writer. Denial preserves
-the original pass; a prior grant covers only one action. Pause, Stop, rebinding,
+The staged metadata-effect service port also checks each original skill
+discovery or load, MCP directory lookup, or agent-discovery action through the
+accounting writer. Skill loading still requires a valid current-turn selection
+and live trust and policy checks. Denial preserves the original pass; a prior
+grant covers only one action. Pause, Stop, rebinding,
 expiry, operational faults and divergent canonical evidence remain independent
 gates. Ordinary failed results preserve sibling eligibility, while executor or
 publication errors retain actual evidence and close the pass without replay.

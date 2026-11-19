@@ -162,24 +162,41 @@ impl RuntimeSessionService {
         self.record_agent_copy_output(turn, &execution);
         let mut terminal_observations = RuntimeTerminalActionObservations::default();
         terminal_observations.observe(&execution);
-        Box::pin(
-            self.apply_accounted_response_continuation(ResponseContinuation {
-                turn: turn.clone(),
-                model_profile: model_profile.clone(),
-                provider_id: provider_id.to_owned(),
-                execution,
-                observations: terminal_observations,
-                defer_external_actions,
-            }),
-        )
+        let continuation = ResponseContinuation {
+            turn: turn.clone(),
+            model_profile: model_profile.clone(),
+            provider_id: provider_id.to_owned(),
+            execution,
+            observations: terminal_observations,
+            defer_external_actions,
+        };
+        if self.agent_turn_is_human_paused(&turn.turn_id) {
+            return self.retain_human_paused_execution(
+                turn,
+                continuation.execution,
+                continuation.observations.results(),
+            );
+        }
+        // Avoid polling a skill-phase trampoline for ordinary action batches.
+        // Boxing a future limits its stored size, not the depth of its poll chain.
+        use super::super::metadata_effects::RuntimeMetadataEffectFamily;
+        if !RuntimeMetadataEffectFamily::Skills.has_evidence(&continuation.execution) {
+            return Box::pin(self.resume_agent_provider_execution_after_skills(continuation, 0))
+                .await;
+        }
+        Box::pin(self.resume_agent_provider_execution_at_metadata(
+            continuation,
+            0,
+            RuntimeMetadataEffectFamily::Skills,
+        ))
         .await
     }
 
-    /// Consumes the original post-ingestion source. This suffix cannot account,
-    /// scope IDs or ingest chronology a second time when its owner is resumed.
-    async fn apply_accounted_response_continuation(
+    /// Continues after the original skill family, without re-ingesting it.
+    pub(super) async fn resume_agent_provider_execution_after_skills(
         &mut self,
         continuation: ResponseContinuation,
+        skill_actions_executed: usize,
     ) -> Result<AgentTurnExecution> {
         let ResponseContinuation {
             turn: retained_turn,
@@ -198,12 +215,13 @@ impl RuntimeSessionService {
                 terminal_observations.results(),
             );
         }
-        let skill_actions_executed =
-            self.execute_running_skill_actions_for_turn(turn, &mut execution)?;
-        terminal_observations.observe(&execution);
+        let expected = self.metadata_suffix_predecessor(turn, &execution)?;
         let message_actions_executed =
             self.execute_running_message_actions_for_turn(turn, &mut execution);
         terminal_observations.observe(&execution);
+        self.observe_retained_config_suffix(turn_id, &execution, &terminal_observations);
+        let message_actions_executed =
+            self.settle_metadata_suffix_step(turn, expected, &execution, message_actions_executed);
         let message_actions_executed = message_actions_executed.map_err(|error| {
             self.retain_settled_results_after_application_error(
                 turn_id,
@@ -212,13 +230,17 @@ impl RuntimeSessionService {
                 error,
             )
         })?;
+        let expected = self.metadata_suffix_predecessor(turn, &execution)?;
         let network_actions_executed = if defer_external_actions {
-            self.queue_running_network_actions_for_turn(turn, &mut execution)?
+            self.queue_running_network_actions_for_turn(turn, &mut execution)
         } else {
             self.execute_running_network_actions_for_turn_async(turn, &mut execution)
-                .await?
+                .await
         };
         terminal_observations.observe(&execution);
+        self.observe_retained_config_suffix(turn_id, &execution, &terminal_observations);
+        let network_actions_executed =
+            self.settle_metadata_suffix_step(turn, expected, &execution, network_actions_executed)?;
         let count = skill_actions_executed
             .saturating_add(message_actions_executed)
             .saturating_add(network_actions_executed);
@@ -236,6 +258,18 @@ impl RuntimeSessionService {
         {
             return Box::pin(self.resume_agent_provider_execution_after_metadata(response, count))
                 .await;
+        }
+        // A new discovery family captures a fresh nonclone pass; the completed
+        // skill owner must never replace it or consume its future grant.
+        if self
+            .agent
+            .retained_metadata_continuations
+            .get(&response.turn.turn_id)
+            .is_some_and(|source| source.family == RuntimeMetadataEffectFamily::Skills)
+        {
+            self.agent
+                .retained_metadata_continuations
+                .remove(&response.turn.turn_id);
         }
         Box::pin(self.resume_agent_provider_execution_at_metadata(
             response,

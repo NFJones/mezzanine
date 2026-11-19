@@ -1043,6 +1043,13 @@ impl RuntimeSessionService {
         let Some(batch) = execution.response.action_batch.clone() else {
             return Ok(0);
         };
+        // Stored sends may capture a canonical prefix at every reservation.
+        // A retained skill continuation must publish each intervening result,
+        // including a refusal that never creates a completion group.
+        let guarded_prefix = self
+            .agent
+            .retained_metadata_continuations
+            .contains_key(&turn.turn_id);
         let mut executed = 0usize;
         for index in 0..execution.action_results.len() {
             if execution.action_results[index].status != ActionStatus::Running
@@ -1058,18 +1065,31 @@ impl RuntimeSessionService {
                 .ok_or_else(|| {
                     MezError::invalid_state("running message result does not match an action")
                 })?;
-            if self.stored_message_actions_enabled() {
+            if guarded_prefix {
+                if self.agent_turn_executions().get(&turn.turn_id) != Some(execution) {
+                    return Err(MezError::invalid_state(
+                        "message step differs from retained canonical execution",
+                    ));
+                }
+                self.ensure_completion_settlement_source_current(turn, execution)?;
+            } else if self.stored_message_actions_enabled() {
                 self.agent_turn_executions_mut()
                     .insert(turn.turn_id.clone(), execution.clone());
             }
             let expected = execution.clone();
             let outcome = self.execute_message_action_for_turn(turn, index, &action)?;
             execution.action_results[index] = outcome.result;
-            if self.stored_message_actions_enabled() {
+            if guarded_prefix {
+                let publication = self.publish_config_phase_execution(turn, &expected, execution);
+                if let Some(error) = outcome.post_accept_error {
+                    return Err(error);
+                }
+                publication?;
+            } else if self.stored_message_actions_enabled() {
                 self.adopt_completion_canonical_transition(turn, &expected, execution)?;
             }
             executed = executed.saturating_add(1);
-            if let Some(error) = outcome.post_accept_error {
+            if !guarded_prefix && let Some(error) = outcome.post_accept_error {
                 return Err(error);
             }
         }
@@ -1081,7 +1101,9 @@ impl RuntimeSessionService {
             &execution.action_results,
             execution.final_turn,
         );
-        if self.stored_message_actions_enabled() {
+        if guarded_prefix && &expected != execution {
+            self.publish_config_phase_execution(turn, &expected, execution)?;
+        } else if !guarded_prefix && self.stored_message_actions_enabled() {
             self.adopt_completion_canonical_transition(turn, &expected, execution)?;
         }
         self.finalize_settled_outbound_message_previews(&turn.pane_id, &turn.turn_id, execution)?;

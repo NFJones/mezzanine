@@ -28,6 +28,14 @@ async fn execution(
             {"type":"list_agents","agent_type":"primary","scope":"project"}
         ])
     };
+    parsed_execution(dispatch, actions, None).await
+}
+
+async fn parsed_execution(
+    dispatch: &RuntimeAgentProviderDispatch,
+    actions: serde_json::Value,
+    allowed_actions: Option<mez_agent::AllowedActionSet>,
+) -> mez_agent::AgentTurnExecution {
     let provider =
         OpenAiCompatibleChatCompletionsProvider::without_auth(activity_service::NativeResponse(
             serde_json::json!({"rationale":"metadata claim fixture","actions":actions}).to_string(),
@@ -35,13 +43,16 @@ async fn execution(
         .unwrap()
         .with_provider_id("local-chat")
         .unwrap();
-    let request = crate::integrations::agent::context::assemble_model_request(
+    let mut request = crate::integrations::agent::context::assemble_model_request(
         &dispatch.model_profile,
         provider.api_compatibility(),
         &dispatch.turn,
         dispatch.context.durable(),
     )
     .unwrap();
+    if let Some(allowed_actions) = allowed_actions {
+        request.allowed_actions = allowed_actions;
+    }
     let response = provider.send_request_async(&request).await.unwrap();
     let action_results = response
         .action_batch
