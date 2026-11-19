@@ -10,6 +10,7 @@ use mez_agent::token_budget::TokenLimit;
 mod entry;
 mod failures;
 mod lifecycle;
+mod query_failures;
 mod timing;
 mod transport;
 
