@@ -1022,32 +1022,56 @@ impl RuntimeSessionService {
         turn_id: &str,
         execution: &AgentTurnExecution,
     ) -> bool {
-        if self.agent.sandbox_failure_assessments.contains_key(turn_id) {
+        self.next_pending_shell_dispatch(turn_id, execution)
+            .is_some()
+    }
+
+    /// Recovery must not reoffer work solely because a pane action is retained.
+    /// Check the first pending slot: a later native patch cannot overtake it.
+    pub(crate) fn execution_has_retryable_shell_dispatch(
+        &self,
+        turn_id: &str,
+        execution: &AgentTurnExecution,
+    ) -> bool {
+        let Some(action) = self.next_pending_shell_dispatch(turn_id, execution) else {
             return false;
-        }
-        let batch = execution.response.action_batch.as_ref();
-        execution.terminal_state == AgentTurnState::Running
-            && execution.action_results.iter().any(|result| {
-                let local_shell_backed = batch
-                    .and_then(|batch| {
-                        batch
-                            .actions
-                            .iter()
-                            .find(|action| action.id == result.action_id)
-                    })
-                    .is_some_and(|action| {
-                        matches!(
-                            action.payload,
-                            AgentActionPayload::ApplyPatch { .. }
-                                | AgentActionPayload::ShellCommand { .. }
-                        )
-                    });
-                result.status == ActionStatus::Running
-                    && local_shell_backed
-                    && !self.agent_action_has_pending_pre_shell_hook(turn_id, &result.action_id)
-                    && !self.agent_action_has_running_shell_transaction(turn_id, &result.action_id)
-                    && !self.agent_action_has_native_owner(turn_id, &result.action_id)
+        };
+        !self.runtime_budget_assembly_enabled()
+            || self.agent_turn_ledger().turn(turn_id).is_some_and(|turn| {
+                self.effective_agent_shell_mode_for_pane(&turn.pane_id)
+                    == crate::runtime::config::ShellMode::Native
+                    || self.native_filesystem_action_requires_adapter(turn_id, &action.id)
             })
+    }
+
+    fn next_pending_shell_dispatch<'a>(
+        &self,
+        turn_id: &str,
+        execution: &'a AgentTurnExecution,
+    ) -> Option<&'a AgentAction> {
+        if self.agent.sandbox_failure_assessments.contains_key(turn_id) {
+            return None;
+        }
+        if execution.terminal_state != AgentTurnState::Running {
+            return None;
+        }
+        let batch = execution.response.action_batch.as_ref()?;
+        execution.action_results.iter().find_map(|result| {
+            if result.status != ActionStatus::Running {
+                return None;
+            }
+            let action = batch
+                .actions
+                .iter()
+                .find(|action| action.id == result.action_id)?;
+            (matches!(
+                action.payload,
+                AgentActionPayload::ApplyPatch { .. } | AgentActionPayload::ShellCommand { .. }
+            ) && !self.agent_action_has_pending_pre_shell_hook(turn_id, &result.action_id)
+                && !self.agent_action_has_running_shell_transaction(turn_id, &result.action_id)
+                && !self.agent_action_has_native_owner(turn_id, &result.action_id))
+            .then_some(action)
+        })
     }
 
     /// Runs the agent action has pending pre shell hook operation for this subsystem.
@@ -1321,11 +1345,17 @@ impl RuntimeSessionService {
             trace?;
         }
         let mut dispatched = self.dispatch_running_shell_actions_to_panes(&turn, &mut execution)?;
-        while self
-            .agent
-            .pending_apply_patch_phases
-            .keys()
-            .any(|key| key.starts_with(&format!("{turn_id}/")))
+        // Budget-deferred pane patch steps retain their original phase. Do
+        // not spin here on a phase that cannot obtain a pane transfer grant.
+        let pane_transfer_deferred = self.runtime_budget_assembly_enabled()
+            && self.effective_agent_shell_mode_for_pane(&turn.pane_id)
+                != crate::runtime::config::ShellMode::Native;
+        while !pane_transfer_deferred
+            && self
+                .agent
+                .pending_apply_patch_phases
+                .keys()
+                .any(|key| key.starts_with(&format!("{turn_id}/")))
             && self.execution_has_pending_shell_dispatch(turn_id, &execution)
         {
             dispatched = dispatched.saturating_add(
@@ -1636,6 +1666,16 @@ impl RuntimeSessionService {
                     }
                 }
                 continue;
+            }
+            if !native_mode
+                && self.runtime_budget_assembly_enabled()
+                && (is_apply_patch
+                    || matches!(action.payload, AgentActionPayload::ShellCommand { .. }))
+            {
+                // Leave the original slot and any retained patch phase intact.
+                // Pane preparation may itself write to the PTY (for example,
+                // a readiness probe), so defer before starting it.
+                break;
             }
             let permission_evaluation = execution.action_results[index]
                 .permission_evaluation
@@ -2347,6 +2387,9 @@ impl RuntimeSessionService {
                             action.id, dispatched
                         ),
                     )?;
+                    break;
+                }
+                Ok(super::shell_state::ShellActionDispatchOutcome::BudgetPaneTransferDeferred) => {
                     break;
                 }
                 Ok(fallback @ super::shell_state::ShellActionDispatchOutcome::SandboxFallbackEligible { .. }) => {

@@ -62,6 +62,186 @@ async fn observe(scene: &mut Scene, turn: &AgentTurnRecord) {
     assert!(scene.service.apply_budget_activity_read(*read));
 }
 
+/// An inert PTY sink exercises wrapper transfer without executing the command.
+/// Staged pane actions lack a writer claim, even after a sufficient edit;
+/// ordinary pane mode continues to transfer the same valid command.
+#[tokio::test]
+async fn runtime_budget_exhausted_pane_shell_cannot_transfer_unclaimed_action() {
+    Box::pin(qualify_pane_shell_transfer(true)).await;
+    Box::pin(qualify_pane_shell_transfer(false)).await;
+}
+
+async fn qualify_pane_shell_transfer(staged: bool) {
+    let mut scene = Scene::new();
+    scene
+        .service
+        .attach_primary("primary", true, Size::new(120, 30).unwrap(), 120)
+        .unwrap();
+    scene
+        .service
+        .start_initial_pane_process(Some("cat >/dev/null"))
+        .unwrap();
+    mark_test_pane_ready(&mut scene.service, "%1");
+    scene
+        .service
+        .permission_policy_mut()
+        .set_approval_bypass(true);
+    let turn = if staged {
+        let turn = scene.start();
+        prepare(&mut scene, &turn).await;
+        policy(
+            &scene,
+            BudgetLimits {
+                input: TokenLimit::Limited(0),
+                output: TokenLimit::Unlimited,
+            },
+        )
+        .await;
+        observe(&mut scene, &turn).await;
+        turn
+    } else {
+        let started = scene
+            .service
+            .start_agent_prompt_turn("%1", "ordinary pane transfer control")
+            .unwrap();
+        scene
+            .service
+            .agent_turn_ledger()
+            .turn(&started.turn_id)
+            .unwrap()
+            .clone()
+    };
+    let action = mez_agent::AgentAction {
+        id: "budget-pane-shell".into(),
+        payload: mez_agent::AgentActionPayload::ShellCommand {
+            summary: "Harmless pane budget fixture".into(),
+            command: "pwd".into(),
+            interactive: false,
+            stateful: false,
+            timeout_ms: None,
+        },
+    };
+    let dispatch = |scene: &mut Scene| {
+        let transferred = scene
+            .service
+            .dispatch_shell_action_to_pane_for_tests(&turn, &action, "pwd", None)
+            .unwrap();
+        let registered = !scene
+            .service
+            .running_shell_transactions_for_tests()
+            .is_empty();
+        (transferred, registered)
+    };
+    let first = dispatch(&mut scene);
+    let after_lift = if staged && first == (false, false) {
+        policy(&scene, BudgetLimits::default()).await;
+        observe(&mut scene, &turn).await;
+        Some(dispatch(&mut scene))
+    } else {
+        None
+    };
+    drop(scene);
+    if staged {
+        assert_eq!(first, (false, false), "exhausted pane transfer was issued");
+        assert_eq!(
+            after_lift,
+            Some((false, false)),
+            "policy lift is not a grant"
+        );
+    } else {
+        assert_eq!(first, (true, true), "ordinary pane transfer changed");
+    }
+}
+
+#[tokio::test]
+async fn runtime_budget_deferred_pane_shell_does_not_schedule_recovery_after_lift() {
+    let mut scene = Scene::new();
+    let turn = scene.start();
+    prepare(&mut scene, &turn).await;
+    policy(
+        &scene,
+        BudgetLimits {
+            input: TokenLimit::Limited(0),
+            output: TokenLimit::Unlimited,
+        },
+    )
+    .await;
+    observe(&mut scene, &turn).await;
+    let action = mez_agent::AgentAction {
+        id: "retained-pane-shell".into(),
+        payload: mez_agent::AgentActionPayload::ShellCommand {
+            summary: "Inspect fixture working directory".into(),
+            command: "pwd".into(),
+            interactive: false,
+            stateful: false,
+            timeout_ms: None,
+        },
+    };
+    let execution = mez_agent::AgentTurnExecution {
+        request: runtime_model_request_fixture_for_agent(&turn.turn_id, &turn.agent_id),
+        response: mez_agent::ModelResponse {
+            provider: "runtime-batch".into(),
+            model: "test".into(),
+            raw_text: String::new(),
+            usage: Default::default(),
+            latest_request_usage: None,
+            quota_usage: Default::default(),
+            action_batch: Some(mez_agent::MaapBatch {
+                rationale: "Retain original pane action".into(),
+                actions: vec![action.clone()],
+            }),
+            provider_transcript_events: Vec::new(),
+        },
+        latest_response_usage: Default::default(),
+        routing_token_usage_by_model: Default::default(),
+        action_results: vec![mez_agent::ActionResult::running(
+            &turn,
+            &action,
+            Vec::new(),
+            None,
+        )],
+        final_turn: false,
+        terminal_state: AgentTurnState::Running,
+    };
+    scene
+        .service
+        .agent_turn_executions_mut()
+        .insert(turn.turn_id.clone(), execution.clone());
+    policy(&scene, BudgetLimits::default()).await;
+    observe(&mut scene, &turn).await;
+    scene
+        .service
+        .remove_pending_agent_provider_task(&turn.turn_id);
+    let timer = scene
+        .service
+        .stranded_agent_shell_dispatch_recovery_timer_needed();
+    let recovered = scene
+        .service
+        .recover_stranded_agent_shell_dispatches()
+        .unwrap();
+    let recovered_again = scene
+        .service
+        .recover_stranded_agent_shell_dispatches()
+        .unwrap();
+    let offered = scene.service.agent_provider_task_is_pending(&turn.turn_id);
+    let retained = scene.service.agent_turn_executions().get(&turn.turn_id) == Some(&execution);
+    let pending = scene
+        .service
+        .execution_has_pending_shell_dispatch(&turn.turn_id, &execution);
+    let transaction = !scene
+        .service
+        .running_shell_transactions_for_tests()
+        .is_empty();
+    drop(scene);
+    assert!(
+        !timer,
+        "deferred pane action armed the shell recovery timer"
+    );
+    assert_eq!((recovered, recovered_again), (0, 0));
+    assert!(!offered && !transaction);
+    assert!(retained && pending);
+}
+
 /// Actual delegated construction, not copied IDs, shares root inhibition.
 /// Independent root B keeps its ordinary provider preparation/claim available.
 #[tokio::test]

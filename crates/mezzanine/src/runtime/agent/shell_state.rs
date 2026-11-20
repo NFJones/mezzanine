@@ -191,6 +191,8 @@ pub(super) struct ShellActionDispatch<'a> {
 pub(super) enum ShellActionDispatchOutcome {
     /// The pane accepted a concrete shell transaction.
     Dispatched,
+    /// Staged budget assembly has no exact writer claim for this pane transfer.
+    BudgetPaneTransferDeferred,
     /// A sandbox could not represent an otherwise prompt-eligible action, so
     /// the caller may offer one exact approval-gated unsandboxed retry.
     SandboxFallbackEligible {
@@ -230,6 +232,11 @@ impl RuntimeSessionService {
         } = dispatch;
         let native_mode =
             self.effective_agent_shell_mode_for_pane(&turn.pane_id) == ShellMode::Native;
+        if !native_mode && self.runtime_budget_assembly_enabled() {
+            // A root observation is not a transfer permit. Keep this final
+            // boundary closed until pane writes have an exact writer claim.
+            return Ok(ShellActionDispatchOutcome::BudgetPaneTransferDeferred);
+        }
         if native_mode && matches!(action.payload, AgentActionPayload::ApplyPatch { .. }) {
             return Err(MezError::invalid_state(
                 "native patches require filesystem selection before shell dispatch",

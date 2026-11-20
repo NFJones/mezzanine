@@ -280,7 +280,7 @@ impl RuntimeSessionService {
         self.agent_turn_executions()
             .iter()
             .filter(|(turn_id, execution)| {
-                (self.execution_has_pending_shell_dispatch(turn_id, execution)
+                (self.execution_has_retryable_shell_dispatch(turn_id, execution)
                     || runtime_execution_ready_for_provider_continuation(execution))
                     && !self.agent_provider_task_is_owned(turn_id)
                     && !self
