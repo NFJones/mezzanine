@@ -268,6 +268,12 @@ pub(crate) struct BlockedAgentApprovalRef {
     pub(crate) occurrence: std::sync::Arc<()>,
     /// Original config proposal, captured before any approval or reacquisition.
     pub(crate) config_action: Option<mez_agent::AgentAction>,
+    /// Exact send proposal, including fields outside the public approval preview.
+    pub(crate) message_action: Option<mez_agent::AgentAction>,
+    /// Managed child selected at proposal time, if this send uses the macro route.
+    pub(crate) message_macro_target: Option<String>,
+    /// Whether the original proposal belongs to the durable send lane.
+    pub(crate) message_uses_stored_route: bool,
     /// Original primary destination, selected without creating configuration.
     pub(crate) config_target: Option<std::path::PathBuf>,
     /// Policy under which the actual decision was accepted, never recaptured at reacquisition.

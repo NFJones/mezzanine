@@ -806,8 +806,10 @@ impl RuntimeSessionService {
             .filter(|turn| self.budget_activity_inhibits_turn(&turn.turn_id))
             .map(|turn| turn.turn_id.clone())
             .collect::<std::collections::HashSet<_>>();
+        let deferred_macro_pane = self.agent.approved_macro_start_deferred_pane.clone();
         while let Some(running) = self.agent.agent_scheduler.start_ready_where(|work| {
             !budget_blocked_turns.contains(&work.turn_id)
+                && (deferred_macro_pane.is_none() || work.pane_id != deferred_macro_pane)
                 && work
                     .pane_id
                     .as_ref()

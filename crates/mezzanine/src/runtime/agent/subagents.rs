@@ -2268,6 +2268,12 @@ impl RuntimeSessionService {
             self.start_ready_agent_turns()?;
             return Ok(());
         }
+        // A child result does not decide a sibling approval. Keep the
+        // parent's blocked scheduler and ledger ownership intact.
+        if terminal_state == AgentTurnState::Blocked {
+            self.start_ready_agent_turns()?;
+            return Ok(());
+        }
         if terminal_state != AgentTurnState::Running {
             let execution = self
                 .agent_turn_executions()

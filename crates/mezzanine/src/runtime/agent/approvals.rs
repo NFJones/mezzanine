@@ -107,6 +107,28 @@ impl RuntimeSessionService {
             .iter()
             .filter(|result| result.status == ActionStatus::Blocked)
         {
+            let message_action = if self.runtime_budget_assembly_enabled()
+                && result.action_type == "send_message"
+            {
+                execution.response.action_batch.as_ref().and_then(|batch| {
+                    batch
+                        .actions
+                        .iter()
+                        .find(|action| {
+                            action.id == result.action_id
+                                && matches!(action.payload, AgentActionPayload::SendMessage { .. })
+                        })
+                        .cloned()
+                })
+            } else {
+                None
+            };
+            let message_macro_target = message_action
+                .as_ref()
+                .and_then(|action| self.approved_message_macro_target(action));
+            let message_uses_stored_route = message_action.is_some()
+                && message_macro_target.is_none()
+                && self.stored_message_actions_enabled();
             let native_filesystem_domain = result.action_type == "apply_patch"
                 && self.effective_agent_shell_mode_for_pane(&turn.pane_id)
                     == crate::runtime::config::ShellMode::Native;
@@ -121,6 +143,9 @@ impl RuntimeSessionService {
                     turn_id: turn.turn_id.clone(),
                     action_id: result.action_id.clone(),
                     occurrence: std::sync::Arc::new(()),
+                    message_action,
+                    message_macro_target,
+                    message_uses_stored_route,
                     config_decision_policy: None,
                     config_target: if self.runtime_budget_assembly_enabled()
                         && result.action_type == "config_change"
@@ -666,7 +691,7 @@ impl RuntimeSessionService {
         }
     }
 
-    /// Do not consume an irreversible decision while an earlier config owns
+    /// Do not consume an irreversible decision while an earlier gated approval owns
     /// this turn. The pending request can still be decided after settlement.
     pub(crate) fn check_budget_config_approval_decision(&self, approval_id: &str) -> Result<()> {
         if !self.runtime_budget_assembly_enabled() {
@@ -682,6 +707,11 @@ impl RuntimeSessionService {
             .contains_key(turn_id)
             || self
                 .agent
+                .retained_metadata_continuations
+                .get(turn_id)
+                .is_some_and(|source| source.metadata.approved_message.is_some())
+            || self
+                .agent
                 .blocked_agent_approval_refs
                 .iter()
                 .any(|(id, other)| {
@@ -689,14 +719,15 @@ impl RuntimeSessionService {
                         && other.turn_id == *turn_id
                         && other.config_decision_policy.is_some()
                 })
-            || (reference.config_action.is_some()
+            || ((reference.config_action.is_some()
+                || (reference.message_action.is_some() && !reference.message_uses_stored_route))
                 && self
                     .agent_turn_ledger()
                     .turn(turn_id)
                     .is_none_or(|turn| turn.state != AgentTurnState::Blocked))
         {
             return Err(MezError::conflict(
-                "configuration approval is waiting for the current action to settle",
+                "approval is waiting for the current action to settle",
             ));
         }
         Ok(())
@@ -711,7 +742,10 @@ impl RuntimeSessionService {
         let Some(reference) = self.agent.blocked_agent_approval_refs.get(approval_id) else {
             return;
         };
-        if reference.config_action.is_none() || reference.config_decision_policy.is_some() {
+        if (reference.config_action.is_none()
+            && (reference.message_action.is_none() || reference.message_uses_stored_route))
+            || reference.config_decision_policy.is_some()
+        {
             return;
         }
         let Some(turn) = self.agent_turn_ledger().turn(&reference.turn_id) else {
@@ -756,9 +790,15 @@ impl RuntimeSessionService {
         let Some((approval_id, approval)) = decided else {
             return Ok(false);
         };
-        let staged_config = budgeted
-            && approval.action_kind == "config_change"
-            && approval.decision == Some(mez_agent::permissions::ApprovalDecision::Approve);
+        let staged_approval = budgeted
+            && (approval.action_kind == "config_change"
+                || self
+                    .agent
+                    .blocked_agent_approval_refs
+                    .get(&approval_id)
+                    .is_some_and(|reference| {
+                        reference.message_action.is_some() && !reference.message_uses_stored_route
+                    }));
         match approval.decision {
             Some(mez_agent::permissions::ApprovalDecision::Approve) => {
                 let controller = approval
@@ -766,7 +806,7 @@ impl RuntimeSessionService {
                     .as_deref()
                     .and_then(mez_core::ids::ClientId::opaque)
                     .or_else(|| {
-                        (!staged_config)
+                        (!staged_approval)
                             .then(|| self.session.layout_owner_client_id().cloned())
                             .flatten()
                     })
@@ -877,6 +917,36 @@ impl RuntimeSessionService {
                 ));
             }
         }
+        let macro_target = self.approved_message_macro_target(&action);
+        let stored_message_approval = action.action_type() == "send_message"
+            && macro_target.is_none()
+            && self.stored_message_actions_enabled();
+        if self.runtime_budget_assembly_enabled()
+            && (approval.action_kind == "send_message"
+                || approval_ref.message_action.is_some()
+                || action.action_type() == "send_message")
+        {
+            let result = &execution.action_results[result_index];
+            if approval.action_kind != "send_message"
+                || approval_ref.message_action.as_ref() != Some(&action)
+                || result.action_type != "send_message"
+                || result.turn_id != turn.turn_id
+                || result.agent_id != turn.agent_id
+                || batch.actions.iter().filter(|a| a.id == action.id).count() != 1
+                || execution
+                    .action_results
+                    .iter()
+                    .filter(|r| r.action_id == action.id)
+                    .count()
+                    != 1
+                || macro_target != approval_ref.message_macro_target
+                || stored_message_approval != approval_ref.message_uses_stored_route
+            {
+                return Err(MezError::conflict(
+                    "approved send differs from its original proposal or route",
+                ));
+            }
+        }
         if execution.action_results[result_index].status != ActionStatus::Blocked {
             return Ok(None);
         }
@@ -891,20 +961,6 @@ impl RuntimeSessionService {
             // the frozen native request as approval for executable shell work.
             self.retain_native_filesystem_approval(&turn, &action, &execution, approval_id)?;
         }
-        let stored_message_approval = self.stored_message_actions_enabled()
-            && match &action.payload {
-                AgentActionPayload::SendMessage {
-                    recipient,
-                    content_type,
-                    ..
-                } => self
-                    .macro_managed_message_target(
-                        recipient,
-                        &super::runtime_maap_message_content_type(content_type),
-                    )
-                    .is_none(),
-                _ => false,
-            };
         if turn.state == AgentTurnState::Blocked && !stored_message_approval {
             self.agent.agent_scheduler.requeue_blocked(&turn.turn_id)?;
             self.append_agent_trace_turn_event(
@@ -1215,6 +1271,16 @@ impl RuntimeSessionService {
                         "approved send_message no longer matches the approved recipient or payload",
                     ));
                 }
+                if self.runtime_budget_assembly_enabled() && !stored_message_approval {
+                    return self.stage_approved_inline_message(
+                        turn,
+                        execution,
+                        approval,
+                        approval_ref,
+                        caller_client_id,
+                        result_index,
+                    );
+                }
                 // An inline approved send may have no outstanding worker
                 // receipt. Reserve its existing completion owner before the
                 // effect so startup-error cleanup can transfer original-target
@@ -1359,15 +1425,26 @@ impl RuntimeSessionService {
             && execution.terminal_state == AgentTurnState::Blocked
             && (execution.action_results[result_index].action_type == "config_change"
                 || execution.action_results.iter().any(|result| {
-                    result.status == ActionStatus::Blocked && result.action_type == "config_change"
+                    result.status == ActionStatus::Blocked
+                        && (result.action_type == "config_change"
+                            || self
+                                .agent
+                                .blocked_agent_approval_refs
+                                .values()
+                                .any(|reference| {
+                                    reference.turn_id == turn.turn_id
+                                        && reference.action_id == result.action_id
+                                        && reference.message_action.is_some()
+                                        && !reference.message_uses_stored_route
+                                }))
                 }))
         {
             // Keep the other approval occurrences pending. Publish this
-            // result now; the next approval must not have to recover it.
-            self.append_action_result_context_if_absent(
-                &turn.turn_id,
-                &execution.action_results[result_index],
-            )?;
+            // result now if terminal; live macro work owns its later result.
+            let result = &execution.action_results[result_index];
+            if result.is_terminal() {
+                self.append_action_result_context_if_absent(&turn.turn_id, result)?;
+            }
             self.agent_turn_executions_mut()
                 .insert(turn.turn_id.clone(), execution);
             self.agent.agent_scheduler.block_running(&turn.turn_id)?;

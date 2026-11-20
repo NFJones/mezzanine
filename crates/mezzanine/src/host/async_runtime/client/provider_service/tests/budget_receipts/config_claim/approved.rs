@@ -43,6 +43,16 @@ async fn budget_approved_config_after_approved_send_keeps_original_approval() {
 }
 
 #[tokio::test]
+async fn budget_approved_config_before_approved_send_keeps_original_approval() {
+    Box::pin(qualify(Scenario::ConfigFirst)).await;
+}
+
+#[tokio::test]
+async fn budget_approved_send_late_publication_failure_preserves_delivery() {
+    Box::pin(qualify(Scenario::SendPublicationFault)).await;
+}
+
+#[tokio::test]
 async fn budget_approved_config_fallback_target_cannot_change_after_claim() {
     Box::pin(qualify(Scenario::FallbackSwap)).await;
 }
@@ -57,6 +67,8 @@ enum Scenario {
     WithdrawPolicy,
     SubstituteAction,
     SendFirst,
+    SendPublicationFault,
+    ConfigFirst,
     FallbackSwap,
 }
 
@@ -91,7 +103,8 @@ async fn qualify(scenario: Scenario) {
                 {"type":"config_change","setting_path":"history.lines","operation":"set","value":"19"}
             ));
         }
-        let target = (scenario == Scenario::SendFirst).then(|| {
+        let send_first = matches!(scenario, Scenario::SendFirst | Scenario::SendPublicationFault);
+        let target = (send_first || scenario == Scenario::ConfigFirst).then(|| {
             let peer = "agent-config-sibling-peer";
             service.ensure_runtime_message_identity(peer, None, "worker", &[], crate::runtime::current_unix_millis()).unwrap();
             actions.push(serde_json::json!({"type":"send_message","recipient":format!("agent:{peer}"),"scope":"session","content_type":"text/plain; charset=utf-8","payload":"approved config sibling"}));
@@ -186,7 +199,7 @@ async fn qualify(scenario: Scenario) {
         .to_string();
         let mut connection =
             crate::control::ControlConnectionState::trusted_existing_client(primary.clone());
-        if let Some(target) = &target {
+        if let Some(target) = &target && send_first {
             let send = service.blocked_approvals().pending().into_iter()
                 .find(|request| request.action_kind == "send_message").unwrap();
             let send_body = serde_json::json!({"jsonrpc":"2.0","id":"send-first","method":"approval/decide",
@@ -196,7 +209,75 @@ async fn qualify(scenario: Scenario) {
             ).unwrap();
             let (reply, _) = crate::control::decode_control_frame(&output, 4096).unwrap();
             assert!(serde_json::from_str::<serde_json::Value>(&reply).unwrap().get("error").is_none(), "{reply}");
-            assert_eq!(service.message_service().receive_for(target, u64::MAX).len(), 1);
+            assert!(service.message_service().receive_for(target, u64::MAX).is_empty(),
+                "approval and scheduler reacquisition must not deliver an inline send before its writer claim");
+            let mut phases = service.drain_provider_settlement_transition().side_effects.into_iter()
+                .filter_map(|effect| match effect {
+                    RuntimeSideEffect::SettleAgentProviderPersistence { work }
+                        if work.metadata_effect && work.turn.turn_id == turn.turn_id => Some(work),
+                    _ => None,
+                }).collect::<Vec<_>>();
+            assert_eq!(phases.len(), 1, "one exact approved inline writer offer");
+            let send_phase = phases.remove(0);
+            let RuntimeBudgetNativeClaimPreparation::Work(query) =
+                service.prepare_budget_persistence_claim(&send_phase)
+            else {
+                panic!("original approved inline writer query");
+            };
+            let id = &turn.turn_id;
+            policy(&store, &member, TokenLimit::Limited(0), TokenLimit::Unlimited).await;
+            let denied = tokio::task::spawn_blocking(move || query.execute()).await.unwrap();
+            assert!(!denied.writer_claimed_for_tests());
+            assert!(!Box::pin(service.finish_budget_inline_phase(*denied)).await.unwrap());
+            assert!(service.budget_persistence_is_numerically_held(id));
+            assert!(service.message_service().receive_for(target, u64::MAX).is_empty());
+            assert_eq!(service.agent_turn_executions()[id], send_phase.execution);
+            let (output, _) = service.handle_control_input_for_connection(
+                &crate::control::encode_control_body(&body), 4096, &mut connection,
+            ).unwrap();
+            let (reply, _) = crate::control::decode_control_frame(&output, 4096).unwrap();
+            assert!(reply.contains("waiting for the current action"), "{reply}");
+            assert_eq!(service.blocked_approvals().pending()[0].id, approval);
+            assert!(service.pending_agent_provider_tasks().is_empty());
+            service.defer_budget_persistence_reoffer_for_tests(id);
+            policy(&store, &member, TokenLimit::Unlimited, TokenLimit::Unlimited).await;
+            revision_observation::observe(&mut service, id).await;
+            let mut offers = service.drain_provider_settlement_transition().side_effects.into_iter();
+            assert!(matches!(offers.next(), Some(RuntimeSideEffect::SettleAgentProviderPersistence { work }) if work == send_phase));
+            assert!(offers.next().is_none());
+            let RuntimeBudgetNativeClaimPreparation::Work(query) =
+                service.prepare_budget_persistence_claim(&send_phase)
+            else {
+                panic!("same approved inline writer query after lift");
+            };
+            let grant = tokio::task::spawn_blocking(move || query.execute()).await.unwrap();
+            assert!(grant.writer_claimed_for_tests());
+            if scenario == Scenario::SendPublicationFault {
+                service.fail_next_approved_message_late_publication_for_tests();
+            }
+            let finished = Box::pin(service.finish_budget_inline_phase(*grant)).await;
+            assert!(matches!(service.prepare_budget_persistence_claim(&send_phase), RuntimeBudgetNativeClaimPreparation::Refused));
+            let delivered = service.message_service().receive_for(target, u64::MAX);
+            assert_eq!(delivered.len(), 1);
+            if scenario == Scenario::SendPublicationFault {
+                assert!(finished.unwrap_err().message().contains("approved message late publication failure"));
+                let (context, execution) = service.provider_failure_source_for_tests(id).unwrap();
+                let results = &execution.unwrap().action_results;
+                assert_eq!(results[1].status, mez_agent::ActionStatus::Succeeded);
+                assert_eq!(results[0].status, mez_agent::ActionStatus::Blocked);
+                let accepted: serde_json::Value = serde_json::from_str(
+                    results[1].structured_content_json.as_deref().unwrap(),
+                ).unwrap();
+                assert_eq!(accepted["message_id"], delivered[0].id);
+                let sequence = format!("\"sequence\":{}", accepted["sequence"].as_u64().unwrap());
+                assert_eq!(context.blocks().iter().filter(|block| {
+                    block.content.contains(&delivered[0].id) && block.content.contains(&sequence)
+                }).count(), 1, "the accepted result must reach context once before publication");
+                assert!(service.pending_agent_provider_tasks().is_empty());
+                assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+                return;
+            }
+            assert!(finished.unwrap());
             assert_eq!(service.agent_turn_ledger().turn(&turn.turn_id).unwrap().state, AgentTurnState::Blocked);
             assert!(revision_observation::offers(&mut service).is_empty());
             assert!(service.pending_agent_provider_tasks().is_empty());
@@ -245,8 +326,10 @@ async fn qualify(scenario: Scenario) {
         assert_eq!(service.agent_turn_executions()[id], offered.execution);
         assert!(service.pending_agent_provider_tasks().is_empty());
 
-        let second = sibling.then(|| {
-            let id = service.blocked_approvals().pending()[0].id.clone();
+        let second = (sibling || scenario == Scenario::ConfigFirst).then(|| {
+            let pending = service.blocked_approvals().pending();
+            assert_eq!(pending.len(), 1);
+            let id = pending[0].id.clone();
             let body = serde_json::json!({"jsonrpc":"2.0", "id":"second-config",
                 "method":"approval/decide", "params":{"approval_id":id,
                 "decision":"approve", "idempotency_key":"second-config"}}).to_string();
@@ -353,6 +436,30 @@ async fn qualify(scenario: Scenario) {
                 &crate::control::encode_control_body(&second), 4096, &mut connection,
             ).unwrap();
             let (reply, _) = crate::control::decode_control_frame(&output, 4096).unwrap();
+            if scenario == Scenario::ConfigFirst {
+                let target = target.as_ref().unwrap();
+                assert!(service.message_service().receive_for(target, u64::MAX).is_empty());
+                let mut effects = service.drain_provider_settlement_transition().side_effects.into_iter();
+                let Some(RuntimeSideEffect::SettleAgentProviderPersistence { work }) = effects.next() else {
+                    panic!("expected a separate send offer: {reply}");
+                };
+                assert!(effects.next().is_none());
+                assert!(work.metadata_effect);
+                assert_ne!(work.issuance, offered.issuance);
+                assert_eq!(work.execution.action_results[0].status, mez_agent::ActionStatus::Succeeded);
+                assert_eq!(work.execution.action_results[1].status, mez_agent::ActionStatus::Blocked);
+                let RuntimeBudgetNativeClaimPreparation::Work(query) = service.prepare_budget_persistence_claim(&work) else {
+                    panic!("expected the original send writer query");
+                };
+                let grant = tokio::task::spawn_blocking(move || query.execute()).await.unwrap();
+                assert!(grant.writer_claimed_for_tests());
+                assert!(Box::pin(service.finish_budget_inline_phase(*grant)).await.unwrap());
+                let messages = service.message_service().receive_for(target, u64::MAX);
+                assert_eq!(messages.len(), 1);
+                assert_eq!(messages[0].payload, "approved config sibling");
+                assert_eq!(service.pending_agent_provider_tasks().len(), 1);
+                return;
+            }
             let mut offers = revision_observation::offers(&mut service);
             assert_eq!(offers.len(), 1, "{reply}");
             let next = offers.remove(0);

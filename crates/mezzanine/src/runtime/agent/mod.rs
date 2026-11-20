@@ -816,6 +816,9 @@ pub(crate) struct RuntimeAgentComponent {
     pending_terminal_subagent_pane_closes: BTreeSet<String>,
     /// Persistent macro-managed child agents keyed by child agent id.
     macro_managed_subagent_agents: BTreeMap<String, MacroManagedSubagent>,
+    /// Synchronous approved macro dispatch must publish its parent slot before
+    /// the selected child pane may start queued work (including `/loop`).
+    approved_macro_start_deferred_pane: Option<String>,
     /// Active macro runs keyed by parent orchestration turn id.
     macro_runs_by_parent_turn: BTreeMap<String, MacroRunState>,
     /// Parent macro run keyed by child step turn id.

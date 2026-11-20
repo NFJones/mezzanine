@@ -16733,6 +16733,18 @@ an issued write settles through approval completion, not response replay or
 sibling selection. Its actual result MUST be retained before fallible
 publication. These checks do not gate direct human configuration commands.
 
+With staged budget assembly enabled, an approved model-authored inline
+`send_message` MUST also obtain a writer grant for its exact original Blocked
+occurrence. Approval and scheduler reacquisition do not issue it. Numeric
+denial preserves the unissued send and its sibling approvals. The original
+decision, controller, policy, route and canonical source remain independent
+transfer gates. After acceptance, the actual terminal result MUST reach the
+original action-result context before final approval presentation. An issued
+macro step retains its existing child-result dependency; the parent MUST
+publish the issued slot before that child starts. Child completion does not
+settle another approval. Human message ingress and durable model messages
+retain their separate admission paths.
+
 The staged metadata-effect service port for skill discovery/loading, MCP
 directory lookup and agent discovery MUST bind each writer grant to the
 original nonclone family pass and its exact next action. Skill claims MUST NOT

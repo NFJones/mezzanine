@@ -4,13 +4,160 @@
 
 use super::{MetadataContinuation, ResponseContinuation};
 use crate::error::{MezError, Result};
+use crate::runtime::agent::metadata_effects::{
+    ApprovedInlineMessage, RuntimeMetadataEffectExecution,
+};
 use crate::runtime::agent::{RuntimeSessionService, metadata_effects::RuntimeMetadataEffectFamily};
 use crate::runtime::{
-    RuntimeAgentProviderPersistenceWork, RuntimeBudgetNativeClaim,
+    BlockedAgentApprovalRef, RuntimeAgentProviderPersistenceWork, RuntimeBudgetNativeClaim,
     RuntimeBudgetNativeClaimPreparation,
 };
 
 impl RuntimeSessionService {
+    /// Classify without granting authority or dispatching a child step.
+    pub(in crate::runtime::agent) fn approved_message_macro_target(
+        &self,
+        action: &mez_agent::AgentAction,
+    ) -> Option<String> {
+        let mez_agent::AgentActionPayload::SendMessage {
+            recipient,
+            content_type,
+            ..
+        } = &action.payload
+        else {
+            return None;
+        };
+        self.macro_managed_message_target(
+            recipient,
+            &crate::runtime::agent::runtime_maap_message_content_type(content_type),
+        )
+    }
+
+    /// Transfer the decided occurrence into the original inline writer lane.
+    pub(in crate::runtime::agent) fn stage_approved_inline_message(
+        &mut self,
+        turn: mez_agent::AgentTurnRecord,
+        execution: mez_agent::AgentTurnExecution,
+        request: &mez_agent::permissions::BlockedApprovalRequest,
+        reference: BlockedAgentApprovalRef,
+        controller: &mez_core::ids::ClientId,
+        index: usize,
+    ) -> Result<Option<usize>> {
+        let id = turn.turn_id.clone();
+        if !self.persistence_budget_subject_is_current(&turn)
+            || !self.persistence.provider_settlement_uses_adapter()
+            || self.retained_config_continuation_owns_turn(&id)
+            || self.agent_provider_persistence_generation(&id).is_some()
+        {
+            return Err(MezError::conflict(
+                "approved inline send cannot take writer custody",
+            ));
+        }
+        let model_profile = self.agent_turn_model_profile(&id).cloned().ok_or_else(|| {
+            MezError::invalid_state("approved send has no retained model profile")
+        })?;
+        let action = reference
+            .message_action
+            .ok_or_else(|| MezError::conflict("original approved send is unavailable"))?;
+        let macro_target = reference.message_macro_target;
+        let metadata = Self::begin_approved_inline_message(
+            turn.clone(),
+            execution.clone(),
+            ApprovedInlineMessage {
+                request: request.clone(),
+                occurrence: reference.occurrence,
+                controller: controller.clone(),
+                action,
+                index,
+                policy: reference.config_decision_policy.ok_or_else(|| {
+                    MezError::conflict("approved send has no decision-time policy")
+                })?,
+                macro_target,
+            },
+        );
+        let mut observations =
+            crate::runtime::agent::outcome::RuntimeTerminalActionObservations::default();
+        observations.observe(&execution);
+        let source = MetadataContinuation {
+            response: ResponseContinuation {
+                turn,
+                model_profile,
+                provider_id: execution.response.provider.clone(),
+                execution,
+                observations,
+                defer_external_actions: true,
+            },
+            actions_before_metadata: 0,
+            family: RuntimeMetadataEffectFamily::InlineMessages,
+            metadata,
+            fork_generation: None,
+        };
+        self.validate_metadata_phase(&source)?;
+        self.agent
+            .retained_metadata_continuations
+            .insert(id.clone(), source);
+        self.queue_metadata_phase(&id).map(|_| Some(1))
+    }
+
+    /// The accounting grant cannot replace current approval, policy or routing.
+    pub(in crate::runtime::agent) fn validate_approved_inline_message(
+        &self,
+        source: &RuntimeMetadataEffectExecution,
+    ) -> Result<()> {
+        use mez_agent::permissions::{ApprovalDecision, BlockedApprovalState};
+        let Some(approval) = &source.approved_message else {
+            return Ok(());
+        };
+        let request = &approval.request;
+        let turn = &source.turn;
+        let current = self.permission_policy_for_turn(turn);
+        let original = &approval.policy;
+        let mez_agent::AgentActionPayload::SendMessage {
+            recipient,
+            content_type,
+            ..
+        } = &approval.action.payload
+        else {
+            return Err(MezError::conflict("approved inline send payload changed"));
+        };
+        let macro_target = self.macro_managed_message_target(
+            recipient,
+            &crate::runtime::agent::runtime_maap_message_content_type(content_type),
+        );
+        if request.state != BlockedApprovalState::Approved
+            || request.decision != Some(ApprovalDecision::Approve)
+            || request.action_kind != "send_message"
+            || request.pane_id != turn.pane_id
+            || request.requesting_agent_id != turn.agent_id
+            || request.decided_by_client_id.as_deref() != Some(approval.controller.as_str())
+            || !self.session.is_attached_primary(&approval.controller)
+            || self.blocked_approvals().get(&request.id) != Some(request)
+            || !self
+                .agent
+                .blocked_agent_approval_refs
+                .get(&request.id)
+                .is_some_and(|reference| {
+                    std::sync::Arc::ptr_eq(&reference.occurrence, &approval.occurrence)
+                        && reference.turn_id == turn.turn_id
+                        && reference.action_id == approval.action.id
+                        && reference.message_action.as_ref() == Some(&approval.action)
+                })
+            || current.preset != original.preset
+            || current.approval_policy != original.approval_policy
+            || current.approval_bypass() != original.approval_bypass()
+            || current.rules() != original.rules()
+            || current.trusted_directories != original.trusted_directories
+            || macro_target != approval.macro_target
+            || (macro_target.is_none() && self.stored_message_actions_enabled())
+            || source.next_budget_effect()?.is_none()
+        {
+            return Err(MezError::conflict(
+                "approved inline send lost original authority",
+            ));
+        }
+        Ok(())
+    }
+
     /// Construct the close-only future outside the common spawn poll frame.
     pub(in crate::runtime::agent::provider_execution) fn resume_agent_provider_execution_at_close_claim(
         &mut self,
@@ -405,12 +552,97 @@ impl RuntimeSessionService {
             .insert(id.clone(), source);
         match result {
             Err(error) => {
+                let source = &self.agent.retained_metadata_continuations[&id];
+                let error = if let Some(approval) = &source.metadata.approved_message
+                    && source.response.execution.action_results[approval.index].is_terminal()
+                {
+                    let execution = source.response.execution.clone();
+                    self.retain_settled_results_after_application_error(
+                        &id,
+                        &execution,
+                        std::slice::from_ref(&execution.action_results[approval.index]),
+                        error,
+                    )
+                } else {
+                    error
+                };
                 self.refuse_metadata_phase(&id, &error);
                 Err(error)
             }
             Ok(None) => Ok(false),
             Ok(Some(_)) => {
                 self.clear_agent_provider_persistence_pending(&id);
+                if let Some(approval) = &self.agent.retained_metadata_continuations[&id]
+                    .metadata
+                    .approved_message
+                {
+                    let index = approval.index;
+                    let approval_id = approval.request.id.clone();
+                    let turn = self.agent.retained_metadata_continuations[&id]
+                        .response
+                        .turn
+                        .clone();
+                    let execution = self.agent.retained_metadata_continuations[&id]
+                        .response
+                        .execution
+                        .clone();
+                    let settled = (|| {
+                        let result = &execution.action_results[index];
+                        if result.is_terminal() {
+                            self.append_action_result_context_if_absent(&id, result)?;
+                        }
+                        self.finalize_settled_outbound_message_previews(
+                            &turn.pane_id,
+                            &id,
+                            &execution,
+                        )
+                    })();
+                    if let Err(error) = settled {
+                        self.refuse_metadata_phase(&id, &error);
+                        return Err(error);
+                    }
+                    if self.action_result_has_live_join(&id, &execution.action_results[index])
+                        && execution.terminal_state == mez_agent::AgentTurnState::Running
+                    {
+                        // The exact live child owns this Running slot. Park the
+                        // parent before starting the child, even at capacity one.
+                        let parked = (|| {
+                            self.flush_ordered_provider_headers(&turn.pane_id, &execution)?;
+                            self.agent.agent_scheduler.wait_running(&id)?;
+                            self.agent_turn_ledger_mut()
+                                .finish_turn(&id, mez_agent::AgentTurnState::Blocked)?;
+                            self.reconcile_active_turn_sleep_inhibition();
+                            Ok(())
+                        })();
+                        if let Err(error) = parked {
+                            self.refuse_metadata_phase(&id, &error);
+                            return Err(error);
+                        }
+                        self.agent.retained_metadata_continuations.remove(&id);
+                        // A synchronous startup failure now settles through
+                        // the original child dependency, not an unissued pass.
+                        self.start_ready_agent_turns()?;
+                        return Ok(true);
+                    }
+                    let original = self.agent.retained_metadata_continuations.remove(&id);
+                    return match self.finish_approved_action_execution(
+                        &turn,
+                        execution,
+                        &approval_id,
+                        index,
+                    ) {
+                        Ok(_) => Ok(true),
+                        Err(error) => {
+                            if let Some(original) = original {
+                                self.agent
+                                    .retained_metadata_continuations
+                                    .insert(id.clone(), original);
+                            }
+                            self.refuse_metadata_phase(&id, &error);
+                            Err(error)
+                        }
+                    };
+                }
                 let pending = self.agent.retained_metadata_continuations[&id]
                     .metadata
                     .next_budget_effect();
@@ -547,7 +779,8 @@ impl RuntimeSessionService {
         self.ensure_completion_settlement_source_current(
             &source.response.turn,
             &source.response.execution,
-        )
+        )?;
+        self.validate_approved_inline_message(&source.metadata)
     }
 
     /// Data for explicit Resume after the caller proves the writer is unissued.

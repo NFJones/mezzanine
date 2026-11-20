@@ -78,12 +78,25 @@ pub(crate) struct RuntimeMetadataEffectExecution {
     // child owns its actual result. This pass never dispatches that slot again.
     dispatch_cursor: usize,
     pub(in crate::runtime::agent) prepared_spawn_fork: Option<Box<PreparedSpawnFork>>,
+    pub(in crate::runtime::agent) approved_message: Option<Box<ApprovedInlineMessage>>,
     failure: Option<MezError>,
     publication_failure: Option<MezError>,
     #[cfg(test)]
     faults: (bool, bool),
     pub(in crate::runtime::agent) budget_offer: Arc<()>,
     pub(in crate::runtime::agent) budget_claim: RuntimeBudgetEffectClaim,
+}
+
+/// One original approved slot, not eligibility to run the message family.
+#[derive(Debug)]
+pub(in crate::runtime::agent) struct ApprovedInlineMessage {
+    pub request: super::BlockedApprovalRequest,
+    pub occurrence: Arc<()>,
+    pub controller: mez_core::ids::ClientId,
+    pub action: AgentAction,
+    pub index: usize,
+    pub policy: super::PermissionPolicy,
+    pub macro_target: Option<String>,
 }
 
 impl RuntimeMetadataEffectExecution {
@@ -165,6 +178,47 @@ impl RuntimeMetadataEffectExecution {
             return Err(MezError::invalid_state(
                 "metadata request differs from original turn",
             ));
+        }
+        if let Some(approved) = &self.approved_message {
+            if self.dispatch_cursor != 0 {
+                return Ok(None);
+            }
+            let id = &approved.action.id;
+            let unique_action =
+                self.execution
+                    .response
+                    .action_batch
+                    .as_ref()
+                    .is_some_and(|batch| {
+                        let mut matching = batch.actions.iter().filter(|action| &action.id == id);
+                        matching.next() == Some(&approved.action) && matching.next().is_none()
+                    });
+            let exact_result = self
+                .execution
+                .action_results
+                .get(approved.index)
+                .is_some_and(|result| {
+                    &result.action_id == id
+                        && result.action_type == "send_message"
+                        && result.status == ActionStatus::Blocked
+                        && result.turn_id == self.turn.turn_id
+                        && result.agent_id == self.turn.agent_id
+                });
+            if !unique_action
+                || !exact_result
+                || self
+                    .execution
+                    .action_results
+                    .iter()
+                    .filter(|result| &result.action_id == id)
+                    .count()
+                    != 1
+            {
+                return Err(MezError::conflict(
+                    "approved inline send differs from its original slot",
+                ));
+            }
+            return Ok(Some((approved.index, approved.action.clone())));
         }
         // Inspect the batch as well as Running results: a missing or relabeled
         // later result must not hide a family action behind an earlier effect.
@@ -265,6 +319,7 @@ impl RuntimeSessionService {
             family,
             dispatch_cursor: 0,
             prepared_spawn_fork: None,
+            approved_message: None,
             failure: None,
             publication_failure: None,
             #[cfg(test)]
@@ -272,6 +327,21 @@ impl RuntimeSessionService {
             budget_offer: Arc::new(()),
             budget_claim: RuntimeBudgetEffectClaim::new(),
         }
+    }
+
+    pub(in crate::runtime::agent) fn begin_approved_inline_message(
+        turn: AgentTurnRecord,
+        execution: AgentTurnExecution,
+        approval: ApprovedInlineMessage,
+    ) -> RuntimeMetadataEffectExecution {
+        let mut source = Self::begin_metadata_effect_execution(
+            turn,
+            execution,
+            RuntimeMetadataEffectFamily::InlineMessages,
+        );
+        source.eligible = true;
+        source.approved_message = Some(Box::new(approval));
+        source
     }
 
     /// Disabled-assembly service port. Missing admission does not consume the
@@ -335,6 +405,40 @@ impl RuntimeSessionService {
         }
         let result: Result<usize> = (|| {
             if source.family == RuntimeMetadataEffectFamily::InlineMessages {
+                if let Some(approval) = &source.approved_message {
+                    self.validate_approved_inline_message(source)?;
+                    let group =
+                        super::provider_execution::provider_log_execution_group_id(&expected)?;
+                    self.reserve_completion_group(&source.turn.turn_id, &group)?;
+                    self.queue_ordered_provider_header(&source.turn.pane_id, &expected, action)?;
+                    // This exact permit is consumed even on a possibly applied error.
+                    source.dispatch_cursor = index + 1;
+                    let previous = std::mem::replace(
+                        &mut self.agent.approved_macro_start_deferred_pane,
+                        approval
+                            .macro_target
+                            .as_deref()
+                            .and_then(|id| id.strip_prefix("agent-"))
+                            .map(str::to_owned),
+                    );
+                    let outcome = self.execute_approved_message_action_for_turn(
+                        &source.turn,
+                        index,
+                        action,
+                        &approval.request.id,
+                    );
+                    self.agent.approved_macro_start_deferred_pane = previous;
+                    self.agent
+                        .blocked_agent_approval_refs
+                        .remove(&approval.request.id);
+                    let outcome = outcome?;
+                    source.execution.action_results[index] = outcome.result;
+                    source.execution.terminal_state = runtime_agent_turn_state_from_action_results(
+                        &source.execution.action_results,
+                        source.execution.final_turn,
+                    );
+                    return outcome.post_accept_error.map_or(Ok(1), Err);
+                }
                 // Stored messages issue on a different owner, after an
                 // asynchronous prepare/start boundary. Never spend this permit
                 // on a mere reservation for that path.
