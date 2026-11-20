@@ -207,6 +207,23 @@ pub(super) enum ShellActionDispatchOutcome {
     NativeDispatched,
 }
 
+/// Prepared input and resources for one pane transaction. Owning these bytes
+/// is not dispatch authority: registration and transfer remain actor-owned.
+struct PreparedPaneShellTransfer {
+    marker_id: String,
+    wrapper: String,
+    transaction_input: mez_agent::ShellTransactionInput,
+    receiver_payload: Option<mez_mux::process::ShellInputDelivery>,
+    payload_len: usize,
+    stateful: bool,
+    classification: ShellClassification,
+    effective_timeout_ms: u64,
+    previous_readiness: PaneReadinessState,
+    sandbox_audit_summary: Option<crate::security::sandbox::SandboxAuditSummary>,
+    managed_home_activity_lock: Option<crate::security::sandbox::BubblewrapManagedHomeActivityLock>,
+    seatbelt_workload_lease: Option<crate::security::sandbox::SeatbeltWorkloadLease>,
+}
+
 impl RuntimeSessionService {
     /// Runs the dispatch shell action to pane operation for this subsystem.
     ///
@@ -774,6 +791,52 @@ impl RuntimeSessionService {
                 self.append_agent_command_preview_to_terminal_buffer(&turn.pane_id, command)?;
             }
         }
+        self.transfer_prepared_pane_shell_action(
+            turn,
+            action,
+            command,
+            permission_evaluation,
+            PreparedPaneShellTransfer {
+                marker_id,
+                wrapper,
+                transaction_input,
+                receiver_payload,
+                payload_len,
+                stateful,
+                classification,
+                effective_timeout_ms,
+                previous_readiness,
+                sandbox_audit_summary,
+                managed_home_activity_lock,
+                seatbelt_workload_lease,
+            },
+        )
+    }
+
+    /// Register the original transaction before writing its wrapper. Keep the
+    /// existing audit and teardown ordering on both transfer outcomes.
+    fn transfer_prepared_pane_shell_action(
+        &mut self,
+        turn: &AgentTurnRecord,
+        action: &AgentAction,
+        command: &str,
+        permission_evaluation: Option<&PermissionEvaluation>,
+        prepared: PreparedPaneShellTransfer,
+    ) -> Result<ShellActionDispatchOutcome> {
+        let PreparedPaneShellTransfer {
+            marker_id,
+            wrapper,
+            transaction_input,
+            receiver_payload,
+            payload_len,
+            stateful,
+            classification,
+            effective_timeout_ms,
+            previous_readiness,
+            sandbox_audit_summary,
+            managed_home_activity_lock,
+            seatbelt_workload_lease,
+        } = prepared;
         let wrapper_bytes = wrapper.len().saturating_add(payload_len);
         self.revoke_pane_readiness_override(
             &turn.pane_id,
@@ -817,7 +880,7 @@ impl RuntimeSessionService {
         if !stateful {
             self.register_encoded_shell_output_transaction(&marker_id);
         }
-        if shell_identity.classification() == ShellClassification::Fish && payload_len > 0 {
+        if classification == ShellClassification::Fish && payload_len > 0 {
             self.require_shell_transaction_payload_receiver_ready(&marker_id);
         }
         if let Some(receiver_payload) = receiver_payload {
