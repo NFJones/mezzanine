@@ -121,7 +121,7 @@ async fn qualify_join_during_hold(next: Next, resume: bool, resume_before_join: 
         let take_offer = |service: &mut RuntimeSessionService| {
             let mut offers = service.drain_provider_settlement_transition().side_effects.into_iter().filter_map(|effect| match effect {
                 RuntimeSideEffect::SettleAgentProviderPersistence { work }
-                    if work.turn.turn_id == parent.turn_id && (work.metadata_effect || work.config_effect) => Some(work),
+                    if work.turn.turn_id == parent.turn_id && work.is_actor_phase() => Some(work),
                 _ => None,
             });
             let work = offers.next().expect("one original spawn offer");
@@ -155,9 +155,9 @@ async fn qualify_join_during_hold(next: Next, resume: bool, resume_before_join: 
         if next == Next::AfterFailure {
             assert_eq!(sibling.execution.action_results[1].status, mez_agent::ActionStatus::Failed);
         }
-        assert_eq!(sibling.config_effect, next == Next::Config);
+        assert_eq!(sibling.is_config_phase(), next == Next::Config);
         let prepare = |service: &mut RuntimeSessionService| {
-            if sibling.config_effect {
+            if sibling.is_config_phase() {
                 service.prepare_budget_config_phase(&sibling)
             } else {
                 service.prepare_budget_metadata_phase(&sibling)

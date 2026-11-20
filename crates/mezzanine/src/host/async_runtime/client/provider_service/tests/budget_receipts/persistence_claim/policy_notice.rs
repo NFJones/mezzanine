@@ -58,7 +58,7 @@ async fn qualify(issue_phase: bool, newer_denial: bool) {
             } else {
                 first
             };
-            assert!(!second.config_effect);
+            assert!(!second.is_actor_phase());
             assert_eq!(second.execution.request, original_request);
             assert_eq!(second.execution.response.raw_text, original_raw);
             assert_eq!(

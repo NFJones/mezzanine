@@ -4334,8 +4334,7 @@ impl RuntimeSessionService {
         &mut self,
         mut work: super::agent_state::RuntimeAgentProviderPersistenceWork,
     ) -> Result<()> {
-        if !work.config_effect
-            && !work.metadata_effect
+        if !work.is_actor_phase()
             && work.fork_read.is_none()
             && work.bookkeeping_read.is_none()
             && let Err(error) = self.agent.persistence_custody.reserve(&work)
@@ -4352,7 +4351,7 @@ impl RuntimeSessionService {
             && owner.generation == work.generation
             && owner.issuance == work.issuance
         {
-            if work.config_effect || work.metadata_effect {
+            if work.is_actor_phase() {
                 owner.budget_claim = work.budget_claim.clone();
             } else {
                 work.budget_claim = owner.budget_claim.clone();

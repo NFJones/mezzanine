@@ -238,7 +238,7 @@ async fn qualify(scenario: Scenario) {
             let mut phases = service.drain_provider_settlement_transition().side_effects.into_iter()
                 .filter_map(|effect| match effect {
                     RuntimeSideEffect::SettleAgentProviderPersistence { work }
-                        if work.metadata_effect && work.turn.turn_id == turn.turn_id => Some(work),
+                        if work.is_metadata_phase() && work.turn.turn_id == turn.turn_id => Some(work),
                     _ => None,
                 }).collect::<Vec<_>>();
             assert_eq!(phases.len(), 1, "one exact approved inline writer offer");
@@ -636,7 +636,7 @@ async fn qualify(scenario: Scenario) {
                     panic!("expected a separate send offer: {reply}");
                 };
                 assert!(effects.next().is_none());
-                assert!(work.metadata_effect);
+                assert!(work.is_metadata_phase());
                 assert_ne!(work.issuance, offered.issuance);
                 assert_eq!(work.execution.action_results[0].status, mez_agent::ActionStatus::Succeeded);
                 assert_eq!(work.execution.action_results[1].status, mez_agent::ActionStatus::Blocked);

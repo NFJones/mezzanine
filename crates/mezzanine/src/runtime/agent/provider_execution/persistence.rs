@@ -25,7 +25,7 @@ use crate::runtime::{RuntimeAgentProviderPersistenceOutcome, RuntimeAgentProvide
 pub(crate) fn execute_agent_provider_persistence_work(
     work: RuntimeAgentProviderPersistenceWork,
 ) -> Result<RuntimeAgentProviderPersistenceOutcome> {
-    if work.config_effect || work.metadata_effect {
+    if work.is_actor_phase() {
         return Err(MezError::invalid_state(
             "inline phase requires original actor custody",
         ));
@@ -47,8 +47,7 @@ pub(crate) fn execute_agent_provider_persistence_work(
         #[cfg(test)]
         panic_at_effect_for_tests,
         budget_claim: _,
-        config_effect: _,
-        metadata_effect: _,
+        phase: _,
         turn,
         generation,
         model_profile,

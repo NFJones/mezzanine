@@ -291,7 +291,7 @@ async fn budget_metadata_transport_mcp_only_retains_suffix_failure() {
                     _ => None,
                 })
                 .expect("original MCP metadata phase");
-            assert!(work.metadata_effect);
+            assert!(work.is_metadata_phase());
             let RuntimeBudgetNativeClaimPreparation::Work(query) =
                 service.prepare_budget_persistence_claim(&work)
             else {
@@ -377,7 +377,7 @@ async fn budget_metadata_transport_diverged_reoffer_retires_numeric_hold() {
                     _ => None,
                 })
                 .expect("retained metadata phase");
-            assert!(work.metadata_effect);
+            assert!(work.is_metadata_phase());
             policy(
                 &store,
                 &member,

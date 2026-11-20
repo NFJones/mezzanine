@@ -195,7 +195,7 @@ async fn budget_config_entry_does_not_reopen_initially_failed_family() {
             assert!(service.config_entry_offer_for_tests(&dispatch.turn.turn_id).is_none());
             assert!(!path.join("config.toml").exists());
             assert!(!service.drain_provider_settlement_transition().side_effects.iter().any(|effect|
-                matches!(effect, RuntimeSideEffect::SettleAgentProviderPersistence { work } if work.config_effect)));
+                matches!(effect, RuntimeSideEffect::SettleAgentProviderPersistence { work } if work.is_config_phase())));
         }).catch_unwind().await;
         service.terminate_all_pane_processes().unwrap();
         drop((service, dispatch, store));

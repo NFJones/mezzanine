@@ -543,7 +543,16 @@ impl PartialEq for RuntimeProviderPersistenceIssuance {
 
 impl Eq for RuntimeProviderPersistenceIssuance {}
 
-/// Immutable actor-validated SQLite work for one provider completion.
+/// Identifies the consumer of one provider settlement phase. Actor phases
+/// carry diagnostic snapshots that must never execute on the SQLite worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RuntimeProviderPersistencePhase {
+    Worker,
+    Config,
+    Metadata,
+}
+
+/// Immutable descriptor for one provider settlement phase.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeAgentProviderPersistenceWork {
     /// Original phase issuance; every cloned delivery shares this identity.
@@ -555,12 +564,8 @@ pub struct RuntimeAgentProviderPersistenceWork {
     /// Required writer-ordered admission for one ordinary action. Descriptive
     /// usage reads and cloned work cannot transfer this cell into a grant.
     pub(crate) budget_claim: Option<crate::runtime::RuntimeBudgetEffectClaim>,
-    /// Claim-only config phases return to the actor; the SQLite worker must
-    /// never execute their diagnostic execution snapshot.
-    pub(crate) config_effect: bool,
-    /// Claim-only metadata phase. Mutually exclusive with config_effect; its
-    /// diagnostic snapshot must never execute on the SQLite worker.
-    pub(crate) metadata_effect: bool,
+    /// Worker execution or claim-only actor handoff.
+    pub(crate) phase: RuntimeProviderPersistencePhase,
     /// Running turn that owns every action in the execution.
     pub turn: AgentTurnRecord,
     /// Exact persistence settlement generation for rejecting late worker results.
@@ -598,6 +603,21 @@ pub struct RuntimeAgentProviderPersistenceWork {
     pub actions_executed_before_persistence: usize,
     /// Terminal action results observed before the SQLite family boundary.
     pub settled_action_results_before_persistence: Vec<mez_agent::ActionResult>,
+}
+
+impl RuntimeAgentProviderPersistenceWork {
+    /// Reports whether this descriptor returns to its original actor owner.
+    pub(crate) fn is_actor_phase(&self) -> bool {
+        self.phase != RuntimeProviderPersistencePhase::Worker
+    }
+
+    pub(crate) fn is_config_phase(&self) -> bool {
+        self.phase == RuntimeProviderPersistencePhase::Config
+    }
+
+    pub(crate) fn is_metadata_phase(&self) -> bool {
+        self.phase == RuntimeProviderPersistencePhase::Metadata
+    }
 }
 
 /// Original persistence inputs carried back through the actor between actions.

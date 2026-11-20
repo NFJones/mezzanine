@@ -992,8 +992,7 @@ impl RuntimeSessionService {
                 .unwrap_or_default();
             let (generation, issuance) = self.mark_agent_provider_persistence_phase(turn_id);
             let work = RuntimeAgentProviderPersistenceWork {
-                config_effect: false,
-                metadata_effect: false,
+                phase: crate::runtime::agent_state::RuntimeProviderPersistencePhase::Worker,
                 issuance,
                 #[cfg(test)]
                 panic_at_effect_for_tests: None,
@@ -1066,8 +1065,7 @@ impl RuntimeSessionService {
     ) -> Result<u64> {
         let (generation, issuance) = self.mark_agent_provider_persistence_phase(&turn.turn_id);
         let work = RuntimeAgentProviderPersistenceWork {
-            config_effect: false,
-            metadata_effect: false,
+            phase: crate::runtime::agent_state::RuntimeProviderPersistencePhase::Worker,
             issuance,
             #[cfg(test)]
             panic_at_effect_for_tests: None,
@@ -1318,8 +1316,7 @@ impl RuntimeSessionService {
             }
             let (generation, issuance) = self.mark_agent_provider_persistence_phase(&turn.turn_id);
             let work = RuntimeAgentProviderPersistenceWork {
-                config_effect: false,
-                metadata_effect: false,
+                phase: crate::runtime::agent_state::RuntimeProviderPersistencePhase::Worker,
                 issuance,
                 #[cfg(test)]
                 panic_at_effect_for_tests: None,

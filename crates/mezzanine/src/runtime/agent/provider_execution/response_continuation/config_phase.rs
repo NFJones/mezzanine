@@ -379,8 +379,7 @@ impl RuntimeSessionService {
         let (generation, issuance) = self.mark_agent_provider_persistence_phase(&id);
         let work = RuntimeAgentProviderPersistenceWork {
             issuance,
-            config_effect: true,
-            metadata_effect: false,
+            phase: crate::runtime::agent_state::RuntimeProviderPersistencePhase::Config,
             #[cfg(test)]
             panic_at_effect_for_tests: None,
             budget_claim: Some(budget_claim),

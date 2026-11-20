@@ -149,7 +149,7 @@ impl RuntimeSessionService {
                 && owner
                     .budget_work
                     .as_ref()
-                    .is_some_and(|work| work.metadata_effect && !work.config_effect)
+                    .is_some_and(|work| work.is_metadata_phase())
             {
                 owner.budget_held = numerically_denied;
                 self.park_agent_turn_deadline(&source.turn.turn_id, now);

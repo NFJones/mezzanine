@@ -16,7 +16,7 @@ async fn next_phase(
     for effect in effects {
         match effect {
             RuntimeSideEffect::SettleAgentProviderPersistence { work }
-                if work.turn.turn_id == turn && work.metadata_effect =>
+                if work.turn.turn_id == turn && work.is_metadata_phase() =>
             {
                 phases.push(work)
             }
@@ -210,7 +210,7 @@ async fn qualify_approved_macro_send(fail_start: bool, pending_config: bool) {
                 panic!("separate config writer offer after the child settles");
             };
             assert!(effects.next().is_none());
-            assert!(work.config_effect);
+            assert!(work.is_config_phase());
             assert_eq!(work.execution.action_results[0], macro_result);
             let RuntimeBudgetNativeClaimPreparation::Work(query) = service.prepare_budget_persistence_claim(&work) else {
                 panic!("original config writer query");

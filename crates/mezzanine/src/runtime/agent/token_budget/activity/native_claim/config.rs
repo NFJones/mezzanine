@@ -145,7 +145,7 @@ impl RuntimeSessionService {
                 && owner
                     .budget_work
                     .as_ref()
-                    .is_some_and(|work| work.config_effect)
+                    .is_some_and(|work| work.is_config_phase())
             {
                 owner.budget_held = true;
                 self.park_agent_turn_deadline(

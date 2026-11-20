@@ -409,8 +409,7 @@ impl RuntimeSessionService {
         let (generation, issuance) = self.mark_agent_provider_persistence_phase(id);
         let work = RuntimeAgentProviderPersistenceWork {
             issuance,
-            config_effect: false,
-            metadata_effect: true,
+            phase: crate::runtime::agent_state::RuntimeProviderPersistencePhase::Metadata,
             budget_claim,
             #[cfg(test)]
             panic_at_effect_for_tests: None,
@@ -445,8 +444,7 @@ impl RuntimeSessionService {
         offered: &RuntimeAgentProviderPersistenceWork,
     ) -> RuntimeBudgetNativeClaimPreparation {
         let id = &offered.turn.turn_id;
-        if !offered.metadata_effect
-            || offered.config_effect
+        if !offered.is_metadata_phase()
             || !self.persistence_budget_subject_is_current(&offered.turn)
             || self.agent_provider_failure_is_refused(id)
         {
@@ -832,7 +830,7 @@ impl RuntimeSessionService {
         let id = &work.turn.turn_id;
         let original =
             || MezError::invalid_state("inline Resume source differs from its original owner");
-        let response = if work.metadata_effect && !work.config_effect {
+        let response = if work.is_metadata_phase() {
             let source = self
                 .agent
                 .retained_metadata_continuations
@@ -843,7 +841,7 @@ impl RuntimeSessionService {
             }
             self.validate_metadata_phase(source)?;
             &source.response
-        } else if work.config_effect && !work.metadata_effect {
+        } else if work.is_config_phase() {
             let source = self
                 .agent
                 .retained_config_continuations

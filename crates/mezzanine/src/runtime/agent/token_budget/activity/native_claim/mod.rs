@@ -316,11 +316,15 @@ impl RuntimeSessionService {
         &mut self,
         offered: &crate::runtime::RuntimeAgentProviderPersistenceWork,
     ) -> RuntimeBudgetNativeClaimPreparation {
-        if offered.metadata_effect {
-            return self.prepare_budget_metadata_phase(offered);
-        }
-        if offered.config_effect {
-            return self.prepare_budget_config_phase(offered);
+        use crate::runtime::agent_state::RuntimeProviderPersistencePhase;
+        match offered.phase {
+            RuntimeProviderPersistencePhase::Metadata => {
+                return self.prepare_budget_metadata_phase(offered);
+            }
+            RuntimeProviderPersistencePhase::Config => {
+                return self.prepare_budget_config_phase(offered);
+            }
+            RuntimeProviderPersistencePhase::Worker => {}
         }
         let turn = &offered.turn.turn_id;
         let eligible = self.persistence_budget_subject_is_current(&offered.turn);
@@ -549,7 +553,7 @@ impl RuntimeSessionService {
         else {
             return Ok(None);
         };
-        if work.metadata_effect || work.config_effect {
+        if work.is_actor_phase() {
             return self.quiescent_inline_response_source(work).map(Some);
         }
         Ok(Some((

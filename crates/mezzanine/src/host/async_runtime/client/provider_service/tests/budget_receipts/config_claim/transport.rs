@@ -169,7 +169,7 @@ async fn qualify_first_close(lose_canonical: bool) {
                 .position(|effect| {
                     matches!(effect,
                 RuntimeSideEffect::SettleAgentProviderPersistence { work }
-                if work.turn.turn_id == turn.turn_id && work.metadata_effect)
+                if work.turn.turn_id == turn.turn_id && work.is_metadata_phase())
                 })
                 .expect("the original spawn must be offered before close");
             let RuntimeSideEffect::SettleAgentProviderPersistence { work: spawn } =
@@ -205,7 +205,7 @@ async fn qualify_first_close(lose_canonical: bool) {
                 .position(|effect| {
                     matches!(effect,
                         RuntimeSideEffect::SettleAgentProviderPersistence { work }
-                        if work.turn.turn_id == turn.turn_id && work.metadata_effect
+                        if work.turn.turn_id == turn.turn_id && work.is_metadata_phase()
                     )
                 })
                 .expect("the first close must be offered after the real spawn");
@@ -465,7 +465,7 @@ async fn qualify_mixed_prefix(fork: bool, fault: bool) {
             else {
                 unreachable!()
             };
-            assert!(metadata.metadata_effect && !metadata.config_effect);
+            assert!(metadata.is_metadata_phase());
             assert_eq!(metadata.execution.request, original_request);
             assert_eq!(metadata.execution.response.raw_text, original_raw);
             assert!(
@@ -502,7 +502,7 @@ async fn qualify_mixed_prefix(fork: bool, fault: bool) {
                 else {
                     unreachable!()
                 };
-                assert!(work.fork_read.is_some() && !work.metadata_effect && !work.config_effect);
+                assert!(work.fork_read.is_some() && !work.is_actor_phase());
                 assert_eq!(
                     work.execution.action_results[0].status,
                     mez_agent::ActionStatus::Succeeded
@@ -527,7 +527,7 @@ async fn qualify_mixed_prefix(fork: bool, fault: bool) {
                 else {
                     unreachable!()
                 };
-                assert!(spawn.metadata_effect && !spawn.config_effect && spawn.fork_read.is_none());
+                assert!(spawn.is_metadata_phase() && spawn.fork_read.is_none());
                 assert_eq!(
                     spawn.execution.action_results[1].status,
                     mez_agent::ActionStatus::Running
@@ -570,7 +570,7 @@ async fn qualify_mixed_prefix(fork: bool, fault: bool) {
                 else {
                     unreachable!()
                 };
-                assert!(close.metadata_effect && !close.config_effect);
+                assert!(close.is_metadata_phase());
                 assert!(
                     close.execution.action_results[..close_index]
                         .iter()
@@ -615,7 +615,7 @@ async fn qualify_mixed_prefix(fork: bool, fault: bool) {
                 let effects = handle.drain_persistence_side_effects(128).await.unwrap();
                 assert!(!effects.iter().any(|effect| matches!(effect,
                     RuntimeSideEffect::SettleAgentProviderPersistence { work }
-                    if work.turn.turn_id == dispatch.turn.turn_id && work.config_effect)));
+                    if work.turn.turn_id == dispatch.turn.turn_id && work.is_config_phase())));
                 retained.extend(effects);
                 super::super::remember_retirement::publish_policy(
                     &store,
@@ -646,7 +646,7 @@ async fn qualify_mixed_prefix(fork: bool, fault: bool) {
             else {
                 unreachable!()
             };
-            assert!(work.config_effect && !work.metadata_effect);
+            assert!(work.is_config_phase());
             assert_eq!(work.execution.request, original_request);
             assert_eq!(work.execution.response.raw_text, original_raw);
             assert_eq!(work.execution.action_results[0].action_type, "list_agents");
@@ -678,7 +678,7 @@ async fn qualify_mixed_prefix(fork: bool, fault: bool) {
             let mut completed = handle.drain_persistence_side_effects(128).await.unwrap();
             assert!(!completed.iter().any(|effect|
                 matches!(effect, RuntimeSideEffect::SettleAgentProviderPersistence { work }
-                    if work.turn.turn_id == dispatch.turn.turn_id && work.config_effect)),
+                    if work.turn.turn_id == dispatch.turn.turn_id && work.is_config_phase())),
                 "original atomic group must not become two scalar phases");
             assert_eq!(
                 completed
