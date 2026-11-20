@@ -278,24 +278,27 @@ impl RuntimeSessionService {
                     && completion.parent_action_id == dependency.parent_action_id
                     && completion.child_turn_id == dependency.child_turn_id
                     && completion.child_agent_id == dependency.child_agent_id
-                    && self
-                        .agent
-                        .agent_loop_turns
-                        .iter()
-                        .any(|(turn_id, loop_turn)| {
-                            loop_turn.loop_id == state.loop_id
-                                && self.agent_turn_ledger().turns().iter().any(|turn| {
-                                    turn.turn_id == *turn_id
-                                        && turn.agent_id == dependency.child_agent_id
-                                        && matches!(
-                                            turn.state,
-                                            AgentTurnState::Queued
-                                                | AgentTurnState::Running
-                                                | AgentTurnState::Blocked
-                                        )
-                                })
-                        })
+                    && self.loop_has_live_joined_work(&state.loop_id, completion)
             })
+        })
+    }
+
+    fn loop_has_live_joined_work(
+        &self,
+        loop_id: &str,
+        completion: &RuntimeAgentLoopCompletion,
+    ) -> bool {
+        self.agent.agent_loop_turns.iter().any(|(turn_id, work)| {
+            work.loop_id == loop_id
+                && self.agent_turn_ledger().turn(turn_id).is_some_and(|turn| {
+                    turn.agent_id == completion.child_agent_id
+                        && matches!(
+                            turn.state,
+                            AgentTurnState::Queued
+                                | AgentTurnState::Running
+                                | AgentTurnState::Blocked
+                        )
+                })
         })
     }
 
@@ -565,17 +568,37 @@ impl RuntimeSessionService {
         execution.terminal_state == AgentTurnState::Running
             && execution.action_results.iter().any(|result| {
                 result.action_type == "spawn_agent"
-                    && result.status == ActionStatus::Running
-                    && self
-                        .agent
-                        .joined_subagent_dependencies
-                        .values()
-                        .any(|dependency| {
-                            dependency.parent_turn_id == parent_turn_id
-                                && dependency.parent_action_id == result.action_id
-                                && self.joined_subagent_dependency_has_live_child(dependency)
-                        })
+                    && self.action_result_has_live_join(parent_turn_id, result)
             })
+    }
+
+    /// The exact child dependency or macro loop controller protects only its
+    /// own issued result slot, never an unissued sibling.
+    pub(super) fn action_result_has_live_join(
+        &self,
+        parent_turn_id: &str,
+        result: &ActionResult,
+    ) -> bool {
+        result.turn_id == parent_turn_id
+            && matches!(result.action_type, "spawn_agent" | "send_message")
+            && result.status == ActionStatus::Running
+            && (self
+                .agent
+                .joined_subagent_dependencies
+                .values()
+                .any(|dependency| {
+                    dependency.parent_turn_id == parent_turn_id
+                        && dependency.parent_action_id == result.action_id
+                        && self.joined_subagent_dependency_has_live_child(dependency)
+                })
+                || (result.action_type == "send_message"
+                    && self.agent.agent_loops_by_id.values().any(|state| {
+                        state.completion.as_ref().is_some_and(|completion| {
+                            completion.parent_turn_id == parent_turn_id
+                                && completion.parent_action_id == result.action_id
+                                && self.loop_has_live_joined_work(&state.loop_id, completion)
+                        })
+                    })))
     }
 
     /// Reconstructs a missing joined-child record from the persisted parent result.
@@ -809,7 +832,7 @@ impl RuntimeSessionService {
 
     /// Executes one original result slot, preserving any actual allocation
     /// evidence even if header publication fails after result assignment.
-    fn execute_spawn_action_step(
+    pub(super) fn execute_spawn_action_step(
         &mut self,
         turn: &AgentTurnRecord,
         execution: &mut AgentTurnExecution,
@@ -892,7 +915,7 @@ impl RuntimeSessionService {
 
     /// Runs once after the ordered spawn pass, never as part of one sibling's
     /// allocation. A joined child may still own a Running action result.
-    fn finish_spawn_action_family(
+    pub(super) fn finish_spawn_action_family(
         &mut self,
         turn: &AgentTurnRecord,
         execution: &mut AgentTurnExecution,
@@ -2137,9 +2160,7 @@ impl RuntimeSessionService {
                 AgentTurnState::Running,
             )
         } else {
-            let Some(execution) = self
-                .agent_turn_executions_mut()
-                .get_mut(&dependency.parent_turn_id)
+            let Some(execution) = self.agent_turn_executions().get(&dependency.parent_turn_id)
             else {
                 return Err(MezError::invalid_state(
                     "joined subagent parent execution is missing",
@@ -2148,6 +2169,15 @@ impl RuntimeSessionService {
             // Ordinary joins retain their exact current source. Interleaved
             // responses settle through the separate retained original above.
             let result_index = prepared.matching_result_slot(execution)?;
+            self.observe_join_in_response_phase(
+                &parent_turn.turn_id,
+                result_index,
+                &observed_result,
+            );
+            let execution = self
+                .agent_turn_executions_mut()
+                .get_mut(&parent_turn.turn_id)
+                .ok_or_else(|| MezError::invalid_state("joined canonical execution disappeared"))?;
             execution.action_results[result_index] = observed_result.clone();
             execution.final_turn = false;
             execution.terminal_state = runtime_agent_turn_state_from_action_results(
@@ -2223,6 +2253,21 @@ impl RuntimeSessionService {
             .remove(&dependency.child_turn_id);
         self.retire_settled_joined_sources(&parent_turn.turn_id)?;
         self.prune_joined_parent_execution_custody();
+        // An intermediate aggregate may already be Failed while the original
+        // response still owns unissued siblings. Settle the child now, but
+        // leave terminalization and provider admission to that response.
+        if self
+            .agent
+            .pending_agent_provider_persistence
+            .contains(&parent_turn.turn_id)
+            || self
+                .agent
+                .retained_config_continuations
+                .contains_key(&parent_turn.turn_id)
+        {
+            self.start_ready_agent_turns()?;
+            return Ok(());
+        }
         if terminal_state != AgentTurnState::Running {
             let execution = self
                 .agent_turn_executions()

@@ -150,11 +150,24 @@ impl RuntimeSessionService {
                                 result.action_type == "wait"
                                     && result.status == ActionStatus::Running
                             }))
-                            || self.execution_waiting_for_live_joined_subagents(turn_id, execution)
+                            || execution
+                                .action_results
+                                .iter()
+                                .any(|result| self.action_result_has_live_join(turn_id, result))
                     });
             let mut resumed_scheduler = self.agent.agent_scheduler.clone();
             resumed_scheduler.set_human_paused(turn_id, false);
-            if !pending_dependencies {
+            if pending_dependencies {
+                if resumed_scheduler
+                    .blocked_turns()
+                    .any(|work| work.turn_id == turn_id)
+                {
+                    // Pause can block the parent before the response reaches
+                    // its ordinary dependency wait. Keep the same scheduler
+                    // claim so the child's result can wake it fairly.
+                    resumed_scheduler.wait_blocked(turn_id)?;
+                }
+            } else {
                 if resumed_scheduler
                     .blocked_turns()
                     .any(|work| work.turn_id == turn_id)
@@ -170,7 +183,7 @@ impl RuntimeSessionService {
             // Issued effects are settled above. New user guidance supersedes
             // unissued candidates; their old approvals must not authorize new work.
             let retained_source = self
-                .budget_persistence_quiescent_source(turn_id)
+                .budget_persistence_quiescent_source(turn_id)?
                 .or_else(|| self.retained_config_continuation_source(turn_id));
             if let Some((_, observations)) = &retained_source {
                 // A between-action hold may precede ordinary finalization's
@@ -184,12 +197,10 @@ impl RuntimeSessionService {
                 .or_else(|| self.agent_turn_executions().get(turn_id).cloned());
             if let Some(mut execution) = retained_execution {
                 let mut superseded = Vec::new();
-                let waiting_for_children =
-                    self.execution_waiting_for_live_joined_subagents(turn_id, &execution);
                 for result in &mut execution.action_results {
                     if matches!(result.status, ActionStatus::Running | ActionStatus::Blocked)
                         && !(result.action_type == "wait" && admitted_peer_wait)
-                        && !waiting_for_children
+                        && !self.action_result_has_live_join(turn_id, result)
                     {
                         result.status = ActionStatus::Cancelled;
                         result.is_error = false;

@@ -53,6 +53,9 @@ impl RuntimeSessionService {
                 RuntimeMetadataEffectFamily::InlineMessages => {
                     return Err(MezError::invalid_state("inline budget assembly changed"));
                 }
+                RuntimeMetadataEffectFamily::SpawnAgents => {
+                    return Err(MezError::invalid_state("spawn budget assembly changed"));
+                }
                 RuntimeMetadataEffectFamily::CloseAgents => self
                     .execute_running_close_agent_actions_for_turn(
                         &response.turn,
@@ -68,17 +71,33 @@ impl RuntimeSessionService {
                 });
             return Box::pin(self.advance_metadata_family(response, count, family)).await;
         }
+        match self.retain_metadata_phase(response, count, family, None)? {
+            (execution, None) => Ok(execution),
+            (_, Some(id)) => Box::pin(self.resume_completed_metadata_phase(&id)).await,
+        }
+    }
+
+    /// Install the exact pass before queueing any writer work. A checked fork
+    /// read stays actor-owned and is never copied into an admission descriptor.
+    fn retain_metadata_phase(
+        &mut self,
+        response: ResponseContinuation,
+        count: usize,
+        family: RuntimeMetadataEffectFamily,
+        fork: Option<Box<crate::runtime::agent::metadata_effects::PreparedSpawnFork>>,
+    ) -> Result<(mez_agent::AgentTurnExecution, Option<String>)> {
         let id = response.turn.turn_id.clone();
         if self.agent.retained_metadata_continuations.contains_key(&id) {
             return Err(MezError::conflict(
                 "original metadata phase already retained",
             ));
         }
-        let metadata = Self::begin_metadata_effect_execution(
+        let mut metadata = Self::begin_metadata_effect_execution(
             response.turn.clone(),
             response.execution.clone(),
             family,
         );
+        metadata.prepared_spawn_fork = fork;
         self.agent.retained_metadata_continuations.insert(
             id.clone(),
             MetadataContinuation {
@@ -118,7 +137,7 @@ impl RuntimeSessionService {
         self.agent_turn_executions_mut()
             .insert(id.clone(), execution.clone());
         if pending.is_none() {
-            return Box::pin(self.resume_completed_metadata_phase(&id)).await;
+            return Ok((execution, Some(id)));
         }
         if !self.agent.retained_metadata_continuations[&id]
             .response
@@ -137,9 +156,40 @@ impl RuntimeSessionService {
             if let Err(error) = &result {
                 self.refuse_metadata_phase(&id, error);
             }
-            return result;
+            return result.map(|execution| (execution, None));
         }
         self.queue_metadata_phase(&id)
+            .map(|execution| (execution, None))
+    }
+
+    pub(in crate::runtime::agent::provider_execution) fn resume_agent_provider_execution_at_spawn_claim(
+        &mut self,
+        continuation: super::SpawnContinuation,
+    ) -> std::pin::Pin<Box<impl Future<Output = Result<mez_agent::AgentTurnExecution>> + '_>> {
+        let retained = self
+            .ensure_completion_settlement_source_current(
+                &continuation.response.turn,
+                &continuation.response.execution,
+            )
+            .and_then(|()| {
+                // The predecessor has published the MCP prefix. An accepted
+                // fork read also grants no authority to allocate a child.
+                self.agent
+                    .retained_metadata_continuations
+                    .remove(&continuation.response.turn.turn_id);
+                self.retain_metadata_phase(
+                    continuation.response,
+                    continuation.actions_before_spawn,
+                    RuntimeMetadataEffectFamily::SpawnAgents,
+                    continuation.prepared_fork.map(Box::new),
+                )
+            });
+        Box::pin(async move {
+            match retained? {
+                (execution, None) => Ok(execution),
+                (_, Some(id)) => Box::pin(self.resume_completed_metadata_phase(&id)).await,
+            }
+        })
     }
 
     async fn advance_metadata_family(
@@ -177,6 +227,10 @@ impl RuntimeSessionService {
             }
             RuntimeMetadataEffectFamily::AgentDiscovery => {
                 Box::pin(self.resume_agent_provider_execution_after_metadata(response, count)).await
+            }
+            RuntimeMetadataEffectFamily::SpawnAgents => {
+                Box::pin(self.resume_agent_provider_execution_after_claimed_spawn(response, count))
+                    .await
             }
             RuntimeMetadataEffectFamily::CloseAgents => {
                 Box::pin(self.resume_agent_provider_execution_at_config(
@@ -436,6 +490,49 @@ impl RuntimeSessionService {
         }
     }
 
+    /// Preserve the independently validated child result while a later action
+    /// owns the writer lane. Never use the callback to repair a divergent pass.
+    pub(in crate::runtime::agent) fn observe_join_in_response_phase(
+        &mut self,
+        id: &str,
+        index: usize,
+        result: &mez_agent::ActionResult,
+    ) {
+        if let Some(mut source) = self.agent.retained_metadata_continuations.remove(id) {
+            if let Some(expected) = self.agent_turn_executions().get(id)
+                && expected == &source.response.execution
+                && source
+                    .metadata
+                    .observe_joined_result(expected, index, result)
+            {
+                source.response.execution = source.metadata.execution().clone();
+                source
+                    .response
+                    .observations
+                    .observe(&source.response.execution);
+            }
+            self.agent
+                .retained_metadata_continuations
+                .insert(id.to_owned(), source);
+        }
+        if let Some(mut source) = self.agent.retained_config_continuations.remove(id) {
+            if let Some(expected) = self.agent_turn_executions().get(id)
+                && expected == &source.response.execution
+                && let Some(config) = &mut source.config
+                && config.observe_joined_result(expected, index, result)
+            {
+                source.response.execution = config.execution().clone();
+                source
+                    .response
+                    .observations
+                    .observe(&source.response.execution);
+            }
+            self.agent
+                .retained_config_continuations
+                .insert(id.to_owned(), source);
+        }
+    }
+
     fn validate_metadata_phase(&self, source: &MetadataContinuation) -> Result<()> {
         if source.response.execution != *source.metadata.execution()
             || self
@@ -451,6 +548,49 @@ impl RuntimeSessionService {
             &source.response.turn,
             &source.response.execution,
         )
+    }
+
+    /// Data for explicit Resume after the caller proves the writer is unissued.
+    /// The work descriptor identifies the owner, not its newest joined results.
+    pub(in crate::runtime::agent) fn quiescent_inline_response_source(
+        &self,
+        work: &RuntimeAgentProviderPersistenceWork,
+    ) -> Result<(mez_agent::AgentTurnExecution, Vec<mez_agent::ActionResult>)> {
+        let id = &work.turn.turn_id;
+        let original =
+            || MezError::invalid_state("inline Resume source differs from its original owner");
+        let response = if work.metadata_effect && !work.config_effect {
+            let source = self
+                .agent
+                .retained_metadata_continuations
+                .get(id)
+                .ok_or_else(original)?;
+            if work.budget_claim.as_ref() != Some(&source.metadata.budget_claim) {
+                return Err(original());
+            }
+            self.validate_metadata_phase(source)?;
+            &source.response
+        } else if work.config_effect && !work.metadata_effect {
+            let source = self
+                .agent
+                .retained_config_continuations
+                .get(id)
+                .ok_or_else(original)?;
+            let config = source.config.as_ref().ok_or_else(original)?;
+            if work.budget_claim.as_ref() != Some(&config.budget_claim)
+                || config.execution() != &source.response.execution
+            {
+                return Err(original());
+            }
+            self.validate_config_phase_source(source)?;
+            &source.response
+        } else {
+            return Err(original());
+        };
+        Ok((
+            response.execution.clone(),
+            response.observations.results().to_vec(),
+        ))
     }
 
     /// Idle reconciliation only validates or retires an unissued phase. A

@@ -164,12 +164,49 @@ async fn qualify_first_close(lose_canonical: bool) {
                 handle.queue_runtime_side_effects(effects).await.unwrap();
                 return None;
             }
-            let index = effects
+            let spawn_index = effects
                 .iter()
                 .position(|effect| {
                     matches!(effect,
                 RuntimeSideEffect::SettleAgentProviderPersistence { work }
                 if work.turn.turn_id == turn.turn_id && work.metadata_effect)
+                })
+                .expect("the original spawn must be offered before close");
+            let RuntimeSideEffect::SettleAgentProviderPersistence { work: spawn } =
+                effects.remove(spawn_index)
+            else {
+                unreachable!()
+            };
+            assert_eq!(
+                spawn.execution.action_results[1].status,
+                mez_agent::ActionStatus::Running
+            );
+            assert!(
+                !handle
+                    .drain_persistence_side_effects(128)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|effect| matches!(effect,
+                        RuntimeSideEffect::SettleAgentProviderPersistence { work }
+                        if work.turn.turn_id == turn.turn_id
+                    )),
+                "the spawn claim must precede the close offer"
+            );
+            let phase = ProviderPhaseCustody::default();
+            assert_eq!(
+                phase.execute(&handle, spawn.clone()).await.unwrap().failed,
+                0
+            );
+            assert_eq!(phase.execute(&handle, spawn).await.unwrap().failed, 0);
+            effects.extend(handle.drain_persistence_side_effects(128).await.unwrap());
+            let index = effects
+                .iter()
+                .position(|effect| {
+                    matches!(effect,
+                        RuntimeSideEffect::SettleAgentProviderPersistence { work }
+                        if work.turn.turn_id == turn.turn_id && work.metadata_effect
+                    )
                 })
                 .expect("the first close must be offered after the real spawn");
             let RuntimeSideEffect::SettleAgentProviderPersistence { work } = effects.remove(index)
@@ -482,6 +519,34 @@ async fn qualify_mixed_prefix(fork: bool, fault: bool) {
                     matches!(effect, RuntimeSideEffect::SettleAgentProviderPersistence { work }
                         if work.turn.turn_id == dispatch.turn.turn_id)
                 });
+                offered = next;
+                retained.extend(other);
+                assert_eq!(offered.len(), 1, "a checked fork read grants no spawn");
+                let RuntimeSideEffect::SettleAgentProviderPersistence { work: spawn } =
+                    offered.remove(0)
+                else {
+                    unreachable!()
+                };
+                assert!(spawn.metadata_effect && !spawn.config_effect && spawn.fork_read.is_none());
+                assert_eq!(
+                    spawn.execution.action_results[1].status,
+                    mez_agent::ActionStatus::Running
+                );
+                // The fault, when armed, occurs only after the writer grants
+                // this spawn and the real child result has been assigned.
+                let _outcome = phase.execute(&handle, spawn.clone()).await;
+                assert_eq!(phase.execute(&handle, spawn).await.unwrap().failed, 0);
+                let (next, other): (Vec<_>, Vec<_>) = handle
+                    .drain_persistence_side_effects(128)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .partition(|effect| {
+                        matches!(effect,
+                            RuntimeSideEffect::SettleAgentProviderPersistence { work }
+                            if work.turn.turn_id == dispatch.turn.turn_id
+                        )
+                    });
                 offered = next;
                 retained.extend(other);
             }

@@ -405,6 +405,15 @@ impl RuntimeSessionService {
                 response.observations.results(),
             );
         }
+        if self.runtime_budget_assembly_enabled()
+            && continuation.response.execution.terminal_state == AgentTurnState::Running
+            && super::super::metadata_effects::RuntimeMetadataEffectFamily::SpawnAgents
+                .has_evidence(&continuation.response.execution)
+        {
+            return self
+                .resume_agent_provider_execution_at_spawn_claim(continuation)
+                .await;
+        }
         let (count, claim_close) = self.apply_spawn_and_prepare_close(&mut continuation)?;
         if claim_close {
             return self
@@ -468,6 +477,58 @@ impl RuntimeSessionService {
         let count = continuation
             .actions_before_spawn
             .saturating_add(spawn_actions_executed);
+        self.apply_post_spawn_suffix(response, count, claim_close)
+    }
+
+    pub(super) async fn resume_agent_provider_execution_after_claimed_spawn(
+        &mut self,
+        mut response: ResponseContinuation,
+        count: usize,
+    ) -> Result<AgentTurnExecution> {
+        let claim_close = self.finish_claimed_spawn_prefix(&mut response, count)?;
+        let (count, claim_close) = claim_close;
+        if claim_close {
+            return self
+                .resume_agent_provider_execution_at_close_claim(response, count)
+                .await;
+        }
+        Box::pin(
+            self.resume_agent_provider_execution_at_config(ConfigContinuation {
+                response,
+                actions_before_config: count,
+                config: None,
+            }),
+        )
+        .await
+    }
+
+    fn finish_claimed_spawn_prefix(
+        &mut self,
+        response: &mut ResponseContinuation,
+        count: usize,
+    ) -> Result<(usize, bool)> {
+        let turn = &response.turn;
+        let execution = &mut response.execution;
+        let expected = self.metadata_suffix_predecessor(turn, execution)?;
+        let result = self.finish_spawn_action_family(turn, execution);
+        response.observations.observe(execution);
+        self.observe_retained_config_suffix(&turn.turn_id, execution, &response.observations);
+        self.settle_metadata_suffix_step(turn, expected, execution, result.map(|()| 0))?;
+        let claim_close = super::super::metadata_effects::RuntimeMetadataEffectFamily::CloseAgents
+            .has_evidence(execution);
+        self.apply_post_spawn_suffix(response, count, claim_close)
+    }
+
+    fn apply_post_spawn_suffix(
+        &mut self,
+        response: &mut ResponseContinuation,
+        count: usize,
+        claim_close: bool,
+    ) -> Result<(usize, bool)> {
+        let turn = &response.turn;
+        let turn_id = turn.turn_id.as_str();
+        let execution = &mut response.execution;
+        let observations = &mut response.observations;
         // Capture the actual joined source before later asynchronous siblings
         // settle; its waiting result must not block their ordered publication.
         self.retain_joined_parent_execution(turn, execution)?;

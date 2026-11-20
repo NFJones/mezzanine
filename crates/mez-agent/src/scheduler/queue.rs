@@ -219,6 +219,19 @@ impl AgentScheduler {
         Ok(work)
     }
 
+    /// Transfers a blocked turn to its dependency wait without acquiring
+    /// provider capacity or releasing its exclusive agent/pane claim.
+    pub fn wait_blocked(&mut self, turn_id: &str) -> SchedulerResult<()> {
+        let work = self
+            .blocked
+            .remove(turn_id)
+            .ok_or_else(|| SchedulerError::new(SchedulerErrorKind::NotFound, "turn not found"))?;
+        self.waiting.insert(turn_id.to_string(), work);
+        self.turn_states
+            .insert(turn_id.to_string(), SchedulerTurnState::Waiting);
+        Ok(())
+    }
+
     /// Queues a dependency-waiting parent for fair capacity reacquisition.
     ///
     /// The parent re-enters the normal ready queue while a private claim keeps

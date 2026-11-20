@@ -14,6 +14,11 @@ use super::{
 };
 use std::sync::Arc;
 
+pub(in crate::runtime::agent) type PreparedSpawnFork = (
+    crate::runtime::control::RuntimeSubagentForkReadWork,
+    Result<crate::runtime::control::RuntimeSubagentForkSnapshot>,
+);
+
 /// Existing ordered families, not a merged batch or caller-selected tool name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RuntimeMetadataEffectFamily {
@@ -21,6 +26,7 @@ pub(crate) enum RuntimeMetadataEffectFamily {
     InlineMessages,
     McpDiscovery,
     AgentDiscovery,
+    SpawnAgents,
     CloseAgents,
 }
 
@@ -50,6 +56,7 @@ impl RuntimeMetadataEffectFamily {
             Self::InlineMessages => action_type == "send_message",
             Self::McpDiscovery => matches!(action_type, "mcp_server_search" | "mcp_server_get"),
             Self::AgentDiscovery => action_type == "list_agents",
+            Self::SpawnAgents => action_type == "spawn_agent",
             Self::CloseAgents => action_type == "close_agent",
         }
     }
@@ -67,9 +74,10 @@ pub(crate) struct RuntimeMetadataEffectExecution {
     execution: AgentTurnExecution,
     family: RuntimeMetadataEffectFamily,
     eligible: bool,
-    // A macro dispatch can legitimately leave its result Running. The pass
-    // advances past that occurrence while the child owns its actual result.
-    inline_message_cursor: usize,
+    // A macro dispatch or joined spawn can leave its result Running while the
+    // child owns its actual result. This pass never dispatches that slot again.
+    dispatch_cursor: usize,
+    pub(in crate::runtime::agent) prepared_spawn_fork: Option<Box<PreparedSpawnFork>>,
     failure: Option<MezError>,
     publication_failure: Option<MezError>,
     #[cfg(test)]
@@ -81,6 +89,45 @@ pub(crate) struct RuntimeMetadataEffectExecution {
 impl RuntimeMetadataEffectExecution {
     pub(crate) fn execution(&self) -> &AgentTurnExecution {
         &self.execution
+    }
+
+    /// Mirror only a validated joined-result slot from the current canonical
+    /// predecessor. The pending occurrence and its writer reservation do not
+    /// change, even if its descriptor was captured before the child finished.
+    pub(super) fn observe_joined_result(
+        &mut self,
+        expected: &AgentTurnExecution,
+        index: usize,
+        result: &mez_agent::ActionResult,
+    ) -> bool {
+        if !matches!(
+            self.family,
+            RuntimeMetadataEffectFamily::InlineMessages
+                | RuntimeMetadataEffectFamily::SpawnAgents
+                | RuntimeMetadataEffectFamily::CloseAgents
+        ) || (self.family.matches_type(result.action_type) && index >= self.dispatch_cursor)
+            || self.failure.is_some()
+            || &self.execution != expected
+            || !self
+                .execution
+                .action_results
+                .get(index)
+                .is_some_and(|slot| {
+                    matches!(slot.action_type, "spawn_agent" | "send_message")
+                        && slot.action_type == result.action_type
+                        && slot.turn_id == result.turn_id
+                        && slot.agent_id == result.agent_id
+                        && slot.action_id == result.action_id
+                        && slot.status == ActionStatus::Running
+                })
+        {
+            return false;
+        }
+        self.execution.action_results[index] = result.clone();
+        self.execution.final_turn = false;
+        self.execution.terminal_state =
+            runtime_agent_turn_state_from_action_results(&self.execution.action_results, false);
+        true
     }
 
     pub(crate) fn into_execution(self) -> AgentTurnExecution {
@@ -195,8 +242,7 @@ impl RuntimeMetadataEffectExecution {
                 ));
             }
             if result.status == ActionStatus::Running
-                && (self.family != RuntimeMetadataEffectFamily::InlineMessages
-                    || index >= self.inline_message_cursor)
+                && index >= self.dispatch_cursor
                 && next.is_none()
             {
                 next = Some((index, action.clone()));
@@ -217,7 +263,8 @@ impl RuntimeSessionService {
             eligible: execution.terminal_state == AgentTurnState::Running,
             execution,
             family,
-            inline_message_cursor: 0,
+            dispatch_cursor: 0,
+            prepared_spawn_fork: None,
             failure: None,
             publication_failure: None,
             #[cfg(test)]
@@ -295,13 +342,34 @@ impl RuntimeSessionService {
                     return Err(MezError::invalid_state("inline message transport changed"));
                 }
                 let outcome = self.execute_message_action_for_turn(&source.turn, index, action)?;
-                source.inline_message_cursor = index + 1;
+                source.dispatch_cursor = index + 1;
                 source.execution.action_results[index] = outcome.result;
                 source.execution.terminal_state = runtime_agent_turn_state_from_action_results(
                     &source.execution.action_results,
                     source.execution.final_turn,
                 );
                 return outcome.post_accept_error.map_or(Ok(1), Err);
+            }
+            if source.family == RuntimeMetadataEffectFamily::SpawnAgents {
+                let step = self.execute_spawn_action_step(
+                    &source.turn,
+                    &mut source.execution,
+                    index,
+                    action,
+                    source
+                        .prepared_spawn_fork
+                        .as_deref()
+                        .map(|(read, snapshot)| (read, snapshot)),
+                );
+                source.dispatch_cursor = index + 1;
+                source.execution.terminal_state = runtime_agent_turn_state_from_action_results(
+                    &source.execution.action_results,
+                    source.execution.final_turn,
+                );
+                // A real child can finish as soon as the actor yields, even
+                // if this step's presentation failed after allocating it.
+                let joined = self.retain_joined_parent_execution(&source.turn, &source.execution);
+                return step.and(joined).map(|()| 1);
             }
             if source.family == RuntimeMetadataEffectFamily::CloseAgents {
                 source.execution.action_results[index] =
@@ -337,6 +405,7 @@ impl RuntimeSessionService {
                     self.execute_list_agents_action(&source.turn, action)?
                 }
                 RuntimeMetadataEffectFamily::InlineMessages
+                | RuntimeMetadataEffectFamily::SpawnAgents
                 | RuntimeMetadataEffectFamily::CloseAgents => unreachable!(),
             };
             source.execution.terminal_state = runtime_agent_turn_state_from_action_results(

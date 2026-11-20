@@ -1,0 +1,329 @@
+//! An issued child can settle while the original sibling claim is held.
+
+use super::*;
+
+#[tokio::test]
+async fn budget_spawn_join_settles_during_sibling_hold() {
+    Box::pin(qualify_join_during_hold(Next::Spawn, false, false)).await;
+}
+
+#[tokio::test]
+async fn budget_spawn_resume_supersedes_only_unissued_sibling() {
+    for child_still_live in [false, true] {
+        Box::pin(qualify_join_during_hold(
+            Next::Spawn,
+            true,
+            child_still_live,
+        ))
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn budget_spawn_failed_prefix_keeps_pending_sibling_after_join() {
+    Box::pin(qualify_join_during_hold(Next::AfterFailure, false, false)).await;
+}
+
+#[tokio::test]
+async fn budget_spawn_resume_preserves_issued_macro_send() {
+    for next in [
+        Next::MacroAndSpawn,
+        Next::MacroSettlesFirst,
+        Next::LoopAndSpawn,
+    ] {
+        Box::pin(qualify_join_during_hold(next, true, true)).await;
+    }
+}
+
+#[tokio::test]
+async fn budget_spawn_join_preserves_held_close_and_config() {
+    for next in [Next::Close, Next::Config] {
+        Box::pin(qualify_join_during_hold(next, false, false)).await;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Next {
+    Spawn,
+    MacroAndSpawn,
+    MacroSettlesFirst,
+    LoopAndSpawn,
+    AfterFailure,
+    Close,
+    Config,
+}
+
+async fn qualify_join_during_hold(next: Next, resume: bool, resume_before_join: bool) {
+    let Prepared {
+        mut service,
+        dispatch,
+        store,
+        member,
+        mut root,
+    } = prepared_case(BudgetLimits::default()).await;
+    service.use_provider_settlement_effect_adapter();
+    service.permission_policy_mut().set_approval_bypass(true);
+    let exercise = std::panic::AssertUnwindSafe(async {
+        let parent = &dispatch.turn;
+        service.remove_claimed_agent_provider_task(&parent.turn_id);
+        assert_eq!(service.subagent_wait_policy(), crate::runtime::SubagentWaitPolicy::Join);
+        let mut actions = vec![serde_json::json!({"type":"spawn_agent","role":"default","task_prompt":"Finish the first fixture task"})];
+        let mut close_target = None;
+        let config_path = root.0.as_ref().unwrap().join("config.toml");
+        let mixed = matches!(next, Next::MacroAndSpawn | Next::MacroSettlesFirst | Next::LoopAndSpawn);
+        let loop_send = next == Next::LoopAndSpawn;
+        let spawn_slot = usize::from(mixed);
+        if mixed {
+            let setup = parsed_execution(&dispatch, serde_json::json!([
+                {"type":"spawn_agent","role":"default","lifetime":"persistent","objective":"Macro send target","task_prompt":""}
+            ]), None).await;
+            let action = &setup.response.action_batch.as_ref().unwrap().actions[0];
+            let spawned = service.execute_spawn_action_for_turn(parent, action).unwrap();
+            let data: serde_json::Value = serde_json::from_str(spawned.structured_content_json.as_deref().unwrap()).unwrap();
+            let id = data["spawn"]["agent"]["id"].as_str().unwrap();
+            service.register_macro_managed_subagent(id, &parent.turn_id, &parent.agent_id, "mixed-resume");
+            let payload = if loop_send { "/loop --limit 1 Finish the macro fixture task" } else { "Finish the macro fixture task" };
+            actions.insert(0, serde_json::json!({"type":"send_message","recipient":format!("agent:{id}"),"scope":"session","content_type":"text/plain; charset=utf-8","payload":payload}));
+        }
+        match next {
+            Next::Close => {
+                let setup = parsed_execution(&dispatch, serde_json::json!([
+                    {"type":"spawn_agent","role":"default","lifetime":"persistent","objective":"Existing close target","task_prompt":""}
+                ]), None).await;
+                let action = &setup.response.action_batch.as_ref().unwrap().actions[0];
+                let spawned = service.execute_spawn_action_for_turn(parent, action).unwrap();
+                let data: serde_json::Value = serde_json::from_str(spawned.structured_content_json.as_deref().unwrap()).unwrap();
+                let target = data["spawn"]["agent"]["id"].as_str().unwrap().to_owned();
+                actions.push(serde_json::json!({"type":"close_agent","agent_id":target}));
+                close_target = Some(target);
+            }
+            Next::Config => {
+                service.set_config_root(root.0.as_ref().unwrap().clone());
+                let mut layers = service.config_layers().to_vec();
+                layers[0].scope = crate::config::ConfigScope::Primary;
+                layers[0].path = Some(config_path.clone());
+                std::fs::write(&config_path, &layers[0].text).unwrap();
+                service.replace_config_layers_async(layers).await.unwrap();
+                actions.push(serde_json::json!({"type":"config_change","setting_path":"history.lines","operation":"set","value":"17"}));
+            }
+            Next::AfterFailure | Next::Spawn | Next::MacroAndSpawn | Next::MacroSettlesFirst | Next::LoopAndSpawn => {
+                if next == Next::AfterFailure {
+                    actions.push(serde_json::json!({"type":"spawn_agent","role":"missing-fixture-role","task_prompt":"Unallocatable fixture"}));
+                }
+                actions.push(serde_json::json!({"type":"spawn_agent","role":"default","lifetime":"persistent","objective":"Idle sibling fixture","task_prompt":""}));
+            }
+        }
+        let last = actions.len() - 1;
+        let response = parsed_execution(&dispatch, serde_json::Value::Array(actions), None).await;
+        Box::pin(service.apply_agent_provider_execution_async_for_tests(
+            parent, &dispatch.model_profile, response,
+        )).await.unwrap();
+        let take_offer = |service: &mut RuntimeSessionService| {
+            let mut offers = service.drain_provider_settlement_transition().side_effects.into_iter().filter_map(|effect| match effect {
+                RuntimeSideEffect::SettleAgentProviderPersistence { work }
+                    if work.turn.turn_id == parent.turn_id && (work.metadata_effect || work.config_effect) => Some(work),
+                _ => None,
+            });
+            let work = offers.next().expect("one original spawn offer");
+            assert!(offers.next().is_none());
+            work
+        };
+        if mixed {
+            let send = take_offer(&mut service);
+            let RuntimeBudgetNativeClaimPreparation::Work(query) = service.prepare_budget_metadata_phase(&send) else { panic!("macro send query") };
+            let grant = tokio::task::spawn_blocking(move || query.execute()).await.unwrap();
+            assert!(grant.writer_claimed_for_tests());
+            assert!(Box::pin(service.finish_budget_inline_phase(*grant)).await.unwrap());
+        }
+        let first = take_offer(&mut service);
+        let RuntimeBudgetNativeClaimPreparation::Work(query) = service.prepare_budget_metadata_phase(&first) else { panic!("first spawn query") };
+        let grant = tokio::task::spawn_blocking(move || query.execute()).await.unwrap();
+        assert!(grant.writer_claimed_for_tests());
+        if next != Next::AfterFailure {
+            policy(&store, &member, TokenLimit::Limited(0), TokenLimit::Unlimited).await;
+        }
+        assert!(Box::pin(service.finish_budget_inline_phase(*grant)).await.unwrap());
+        if next == Next::AfterFailure {
+            let rejected = take_offer(&mut service);
+            let RuntimeBudgetNativeClaimPreparation::Work(query) = service.prepare_budget_metadata_phase(&rejected) else { panic!("failed spawn query") };
+            let grant = tokio::task::spawn_blocking(move || query.execute()).await.unwrap();
+            assert!(grant.writer_claimed_for_tests());
+            assert!(Box::pin(service.finish_budget_inline_phase(*grant)).await.unwrap());
+            policy(&store, &member, TokenLimit::Limited(0), TokenLimit::Unlimited).await;
+        }
+        let sibling = take_offer(&mut service);
+        if next == Next::AfterFailure {
+            assert_eq!(sibling.execution.action_results[1].status, mez_agent::ActionStatus::Failed);
+        }
+        assert_eq!(sibling.config_effect, next == Next::Config);
+        let prepare = |service: &mut RuntimeSessionService| {
+            if sibling.config_effect {
+                service.prepare_budget_config_phase(&sibling)
+            } else {
+                service.prepare_budget_metadata_phase(&sibling)
+            }
+        };
+        let original_join: serde_json::Value = serde_json::from_str(sibling.execution.action_results[spawn_slot].structured_content_json.as_deref().unwrap()).unwrap();
+        assert_eq!(original_join["join_state"], "waiting");
+        let child_id = original_join["child_turn_id"].as_str().unwrap();
+        assert!(service.has_joined_subagent_dependency(child_id));
+        let RuntimeBudgetNativeClaimPreparation::Work(query) = prepare(&mut service) else { panic!("original sibling query") };
+        let denied = tokio::task::spawn_blocking(move || query.execute()).await.unwrap();
+        assert!(denied.writer_numerically_denied_for_tests());
+        assert!(!Box::pin(service.finish_budget_inline_phase(*denied)).await.unwrap());
+        let mut before_resume = sibling.execution.action_results[..last].to_vec();
+        if next == Next::MacroSettlesFirst {
+            before_resume[0] = settle_macro_child(&mut service, &dispatch, &sibling.execution.action_results[0], false).await;
+        }
+        if resume_before_join {
+            let primary = service.session().layout_owner_client_id().unwrap().clone();
+            let target = service.capture_agent_lifecycle_target(&primary, &parent.pane_id).unwrap();
+            let generation = service.pause_agent_lifecycle_target(&primary, &target).unwrap();
+            assert!(service.resume_agent_lifecycle_target(&primary, &target, generation).unwrap());
+            let execution = &service.agent_turn_executions()[&parent.turn_id];
+            assert_eq!(execution.action_results[..last], before_resume);
+            assert_eq!(execution.action_results[last].status, mez_agent::ActionStatus::Cancelled);
+            assert!(service.has_joined_subagent_dependency(child_id));
+            assert!(matches!(prepare(&mut service), RuntimeBudgetNativeClaimPreparation::Refused));
+            assert!(!service.agent_provider_task_is_pending(&parent.turn_id));
+        }
+        let child = service.agent_turn_ledger().turn(child_id).unwrap().clone();
+        let mut child_dispatch = dispatch.clone();
+        child_dispatch.turn = child.clone();
+        let mut finished = parsed_execution(&child_dispatch, serde_json::json!([
+            {"type":"say","status":"final","content_type":"text/plain; charset=utf-8","text":"ORIGINAL_CHILD_FINISHED"}
+        ]), None).await;
+        let say = &finished.response.action_batch.as_ref().unwrap().actions[0];
+        finished.action_results[0] = mez_agent::ActionResult::succeeded(
+            &child, say, vec!["ORIGINAL_CHILD_FINISHED".into()], None,
+        );
+        finished.terminal_state = AgentTurnState::Completed;
+        finished.final_turn = true;
+        service.emit_subagent_task_result_for_execution(&child, &finished).unwrap();
+        assert!(!service.has_joined_subagent_dependency(child_id));
+        let settled = service.agent_turn_executions()[&parent.turn_id].action_results[spawn_slot].clone();
+        assert_eq!(settled.status, mez_agent::ActionStatus::Succeeded);
+        assert!(settled.structured_content_json.as_deref().unwrap().contains("ORIGINAL_CHILD_FINISHED"));
+        if resume_before_join {
+            if mixed && next != Next::MacroSettlesFirst {
+                assert!(!service.agent_provider_task_is_pending(&parent.turn_id));
+                settle_macro_child(&mut service, &dispatch, &sibling.execution.action_results[0], loop_send).await;
+            }
+            assert_eq!(service.agent_turn_executions()[&parent.turn_id].action_results[last].status, mez_agent::ActionStatus::Cancelled);
+            assert!(!service.agent_provider_task_is_pending(&parent.turn_id));
+            policy(&store, &member, TokenLimit::Unlimited, TokenLimit::Unlimited).await;
+            let read = service.prepare_budget_activity_read(&parent.turn_id).unwrap().unwrap();
+            let read = tokio::task::spawn_blocking(move || read.execute()).await.unwrap();
+            assert!(service.apply_budget_activity_read(*read));
+            service.start_ready_agent_turns().unwrap();
+            assert_eq!(service.pending_agent_provider_tasks().iter().filter(|task| task.turn_id == parent.turn_id).count(), 1);
+            return;
+        }
+        assert_eq!(service.agent_turn_executions()[&parent.turn_id].action_results[last], sibling.execution.action_results[last]);
+        assert!(service.agent_turn_is_running(&parent.turn_id), "the active response still owns settlement");
+        assert!(!service.agent_provider_task_is_pending(&parent.turn_id));
+        if let Some(target) = &close_target {
+            assert!(service.persistent_subagent(target).is_some());
+        }
+        if resume {
+            let primary = service.session().layout_owner_client_id().unwrap().clone();
+            let target = service.capture_agent_lifecycle_target(&primary, &parent.pane_id).unwrap();
+            let generation = service.pause_agent_lifecycle_target(&primary, &target).unwrap();
+            assert_eq!(service.agent_human_pause_status(&parent.pane_id), Some("paused"));
+            assert!(service.resume_agent_lifecycle_target(&primary, &target, generation).unwrap());
+            let execution = &service.agent_turn_executions()[&parent.turn_id];
+            assert_eq!(execution.action_results[0], settled);
+            assert_eq!(execution.action_results[1].status, mez_agent::ActionStatus::Cancelled);
+            assert!(matches!(service.prepare_budget_metadata_phase(&sibling), RuntimeBudgetNativeClaimPreparation::Refused));
+            return;
+        }
+        policy(&store, &member, TokenLimit::Unlimited, TokenLimit::Unlimited).await;
+        let RuntimeBudgetNativeClaimPreparation::Work(query) = prepare(&mut service) else { panic!("joined result must not replace original sibling claim") };
+        let grant = tokio::task::spawn_blocking(move || query.execute()).await.unwrap();
+        assert!(grant.writer_claimed_for_tests());
+        assert!(Box::pin(service.finish_budget_inline_phase(*grant)).await.unwrap());
+        assert!(matches!(prepare(&mut service), RuntimeBudgetNativeClaimPreparation::Refused));
+        if next == Next::AfterFailure {
+            let id = &parent.turn_id;
+            assert_eq!(service.pending_agent_provider_tasks().iter().filter(|task| &task.turn_id == id).count(), 1);
+            assert!(service.provider_failure_cause_for_tests(id).is_none());
+            let (prepared, _) = service.prepare_agent_turn_model_context(
+                service.agent_turn_ledger().turn(id).unwrap(),
+                service.agent_turn_contexts()[id].clone(),
+                &service.mcp_registry().prompt_summary(),
+                &dispatch.model_profile,
+            ).unwrap();
+            let projected = prepared.to_agent_context();
+            for evidence in ["ORIGINAL_CHILD_FINISHED", "missing-fixture-role", "subagent spawn accepted"] {
+                assert!(projected.blocks().iter().any(|block| block.content.contains(evidence)), "missing correction evidence: {evidence}");
+            }
+            return;
+        }
+        let execution = &service.agent_turn_executions()[&parent.turn_id];
+        assert_eq!(execution.action_results[0], settled);
+        assert_eq!(execution.action_results[last].status, mez_agent::ActionStatus::Succeeded);
+        if let Some(target) = &close_target {
+            assert!(service.persistent_subagent(target).is_none());
+        }
+        if next == Next::Config {
+            assert!(std::fs::read_to_string(&config_path).unwrap().contains("lines = 17"));
+        }
+    }).catch_unwind().await;
+    service.terminate_all_pane_processes().unwrap();
+    drop((service, dispatch, store));
+    root.cleanup();
+    if let Err(panic) = exercise {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+async fn settle_macro_child(
+    service: &mut RuntimeSessionService,
+    dispatch: &RuntimeAgentProviderDispatch,
+    original: &mez_agent::ActionResult,
+    loop_send: bool,
+) -> mez_agent::ActionResult {
+    let data: serde_json::Value =
+        serde_json::from_str(original.structured_content_json.as_deref().unwrap()).unwrap();
+    assert_eq!(data["join_policy"], "macro_step");
+    let id = data["child_turn_id"].as_str().unwrap();
+    assert_eq!(service.has_joined_subagent_dependency(id), !loop_send);
+    let child = service.agent_turn_ledger().turn(id).unwrap().clone();
+    if loop_send {
+        let completion = service
+            .agent_loop_state(&child.pane_id)
+            .unwrap()
+            .completion
+            .as_ref()
+            .unwrap();
+        assert_eq!(completion.parent_action_id, original.action_id);
+        assert_eq!(completion.child_turn_id, id);
+    }
+    let mut child_dispatch = dispatch.clone();
+    child_dispatch.turn = child.clone();
+    let mut finished = parsed_execution(&child_dispatch, serde_json::json!([
+        {"type":"say","status":"final","content_type":"text/plain; charset=utf-8","text":"MACRO_CHILD_FINISHED"}
+    ]), None).await;
+    let say = &finished.response.action_batch.as_ref().unwrap().actions[0];
+    finished.action_results[0] =
+        mez_agent::ActionResult::succeeded(&child, say, vec!["MACRO_CHILD_FINISHED".into()], None);
+    finished.terminal_state = AgentTurnState::Completed;
+    finished.final_turn = true;
+    service
+        .emit_subagent_task_result_for_execution(&child, &finished)
+        .unwrap();
+    assert!(!service.has_joined_subagent_dependency(id));
+    if loop_send {
+        assert!(service.agent_loop_state(&child.pane_id).is_none());
+    }
+    let result = &service.agent_turn_executions()[&dispatch.turn.turn_id].action_results[0];
+    assert_eq!(result.status, mez_agent::ActionStatus::Succeeded);
+    assert!(
+        result
+            .structured_content_json
+            .as_deref()
+            .unwrap()
+            .contains("MACRO_CHILD_FINISHED")
+    );
+    result.clone()
+}

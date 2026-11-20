@@ -549,7 +549,7 @@ impl RuntimeSessionService {
         }
     }
 
-    fn validate_config_phase_source(&self, source: &ConfigContinuation) -> Result<()> {
+    pub(super) fn validate_config_phase_source(&self, source: &ConfigContinuation) -> Result<()> {
         let turn = &source.response.turn;
         if self.agent_turn_executions().get(&turn.turn_id) != Some(&source.response.execution) {
             return Err(MezError::invalid_state(

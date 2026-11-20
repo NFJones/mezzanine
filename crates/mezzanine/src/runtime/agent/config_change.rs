@@ -138,6 +138,26 @@ impl RuntimeConfigEffectExecution {
         &self.execution
     }
 
+    /// Mirrors an independently validated child result without refreshing the
+    /// original config selection, eligibility, or writer reservation.
+    pub(super) fn observe_joined_result(
+        &mut self,
+        expected: &AgentTurnExecution,
+        index: usize,
+        result: &ActionResult,
+    ) -> bool {
+        if &self.execution != expected {
+            return false;
+        }
+        self.execution.action_results[index] = result.clone();
+        self.execution.final_turn = false;
+        self.execution.terminal_state = super::runtime_agent_turn_state_from_action_results(
+            &self.execution.action_results,
+            false,
+        );
+        true
+    }
+
     /// Frozen family eligibility, not current permission or writer authority.
     pub(in crate::runtime::agent) fn family_is_eligible(&self) -> bool {
         self.eligible

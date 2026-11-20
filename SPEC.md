@@ -16931,6 +16931,16 @@ divergent group-owned predecessor MUST NOT authorize spawn on that continuation.
 The close phase does not remove existing ordering fences on unissued stored
 sends or impose a numeric gate on human Stop or mandatory teardown.
 
+With staged budget assembly enabled, an ordinary model-authored `spawn_agent`
+MUST obtain a separate accounting-writer claim for each original occurrence
+before allocating a child. A checked fork history read is input to that spawn,
+not a claim. A joined result that remains Running after allocation MUST NOT
+cause a second dispatch. An already-issued joined task or macro step MAY settle
+its exact result while later claims are held, without replacing their grants
+or finishing the parent response ahead of unissued siblings. Human Resume
+MUST preserve issued joined slots and settled results when superseding unissued
+siblings, and use ordinary dependency reacquisition for remaining live joins.
+
 Enabled ordinary memory/issue persistence phases MUST also obtain an original
 phase-bound writer claim before worker issuance. The actor MUST retain the exact
 captured Work and its one-use issuance identity; refusing numeric or operational

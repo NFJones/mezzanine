@@ -503,21 +503,25 @@ impl RuntimeSessionService {
     pub(crate) fn budget_persistence_quiescent_source(
         &self,
         turn: &str,
-    ) -> Option<(mez_agent::AgentTurnExecution, Vec<mez_agent::ActionResult>)> {
+    ) -> Result<Option<(mez_agent::AgentTurnExecution, Vec<mez_agent::ActionResult>)>> {
         if !self.budget_persistence_claim_is_quiescent(turn) {
-            return None;
+            return Ok(None);
         }
-        self.agent
+        let Some(work) = self
+            .agent
             .agent_provider_persistence_generations
-            .get(turn)?
-            .budget_work
-            .as_ref()
-            .map(|work| {
-                (
-                    work.execution.clone(),
-                    work.settled_action_results_before_persistence.clone(),
-                )
-            })
+            .get(turn)
+            .and_then(|owner| owner.budget_work.as_deref())
+        else {
+            return Ok(None);
+        };
+        if work.metadata_effect || work.config_effect {
+            return self.quiescent_inline_response_source(work).map(Some);
+        }
+        Ok(Some((
+            work.execution.clone(),
+            work.settled_action_results_before_persistence.clone(),
+        )))
     }
 
     /// Keeps existing idle reconciliation alive for retained unissued phases.
