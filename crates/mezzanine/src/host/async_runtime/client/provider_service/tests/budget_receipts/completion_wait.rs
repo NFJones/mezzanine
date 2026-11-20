@@ -28,6 +28,11 @@ async fn budget_completed_response_adopts_and_executes_original_native_candidate
     Box::pin(qualify(CompletionCase::Adopt)).await;
 }
 
+#[tokio::test]
+async fn budget_completed_response_lift_does_not_authorize_pane_transfer() {
+    Box::pin(qualify(CompletionCase::PaneContainment)).await;
+}
+
 /// A previously offered action is not an issued effect. Lowering after response
 /// adoption must fence the real native claim, retaining it for a sufficient edit.
 #[tokio::test]
@@ -156,6 +161,7 @@ enum CompletionCase {
     Stop,
     ReadFailure,
     Adopt,
+    PaneContainment,
     ClaimRecross,
     ClaimWriterContention,
     ExternalWriterContention,
@@ -246,6 +252,7 @@ async fn qualify(mode: CompletionCase) {
     let adopt = matches!(
         mode,
         CompletionCase::Adopt
+            | CompletionCase::PaneContainment
             | CompletionCase::ClaimRecross
             | CompletionCase::ClaimWriterContention
             | CompletionCase::ExternalWriterContention
@@ -314,6 +321,24 @@ async fn qualify(mode: CompletionCase) {
     if adopt && !mcp {
         service.permission_policy_mut().set_approval_bypass(true);
     }
+    // Keep the real disposable PTY under this test's ownership. The actor
+    // must queue any transfer to this exact generation; never run its bytes.
+    let mut pane = if mode == CompletionCase::PaneContainment {
+        let mut layers = service.config_layers().to_vec();
+        assert_eq!(layers.len(), 1);
+        assert!(layers[0].text.contains("shell_mode=\"native\""));
+        layers[0].text = layers[0]
+            .text
+            .replace("shell_mode=\"native\"", "shell_mode=\"pane\"");
+        service.replace_config_layers_async(layers).await.unwrap();
+        service.set_pane_readiness("%1", mez_agent::PaneReadinessState::Ready);
+        let mut processes = service
+            .take_running_pane_process_instances_for_adapter(1)
+            .unwrap();
+        Some(processes.pop().unwrap())
+    } else {
+        None
+    };
     let counter = root.0.as_ref().unwrap().join("retained-candidate-count");
     let command = if adopt {
         format!(
@@ -655,6 +680,38 @@ async fn qualify(mode: CompletionCase) {
                 let adopted = handle.submit_runtime_events(batch).await.map_err(|error| error.to_string())?;
                 let expected = mode != CompletionCase::StopBeforeAdoption;
                 if (adopted.applied > 0) != expected { return Err("original Completed adoption disposition changed".to_owned()); }
+                if let Some((instance, _)) = &pane {
+                    let effects = handle.drain_pane_process_io_side_effects(instance.clone(), 64).await.unwrap();
+                    if effects.iter().any(|effect| matches!(effect,
+                        crate::runtime::RuntimeSideEffect::PaneProcessIo {
+                            effect: crate::runtime::PaneProcessIoEffect::WriteShellInput { .. }, ..
+                        })) {
+                        return Err("policy lift authorized a pane wrapper or preparation write".to_owned());
+                    }
+                    if !handle.agent_turn_is_running(&turn).await.unwrap() {
+                        return Err("pane containment terminalized the original turn".to_owned());
+                    }
+                    let RuntimeEvent::AgentProvider(AgentProviderEvent::BudgetSettled { completion, .. }) = &event else {
+                        return Err("original settled pane response missing".to_owned());
+                    };
+                    let AgentProviderEvent::Completed { execution, .. } = completion.as_ref() else {
+                        return Err("original pane execution missing".to_owned());
+                    };
+                    if !handle.retains_pane_action_for_tests(turn.clone(), instance.pane_id.clone(), execution.clone()).await.unwrap() {
+                        return Err("original pane action was not retained unissued".to_owned());
+                    }
+                    let mut duplicate = RuntimeEventBatch::new();
+                    duplicate.push(event);
+                    if handle.submit_runtime_events(duplicate).await.unwrap().applied != 0 {
+                        return Err("duplicate Completed reapplied retained pane response".to_owned());
+                    }
+                    if handle.drain_runtime_side_effects(256).await.unwrap().iter().any(|effect| matches!(effect,
+                        crate::runtime::RuntimeSideEffect::DispatchNativeShellAction { turn_id, .. } if turn_id == &turn
+                    )) {
+                        return Err("original pane action was offered to the native executor".to_owned());
+                    }
+                    return Ok(published);
+                }
                 let offers = handle.drain_runtime_side_effects(256).await.unwrap().into_iter().filter_map(|effect| match effect {
                     crate::runtime::RuntimeSideEffect::DispatchNativeShellAction { turn_id, action_id } if turn_id == turn => Some(action_id),
                     crate::runtime::RuntimeSideEffect::DispatchApprovedExternalAction { turn_id, action_id } if external && turn_id == turn => Some(action_id),
@@ -1005,6 +1062,9 @@ async fn qualify(mode: CompletionCase) {
     };
     let ((exercise, server_result, cleanup, retired_without_fallback), mut exit) =
         tokio::join!(control, actor.run());
+    if let Some((_, process)) = &mut pane {
+        process.terminate(Duration::from_millis(100)).unwrap();
+    }
     let mcp_cleanup = if let Some(fixture) = mcp_fixture {
         fixture.stop().await
     } else {
@@ -1075,6 +1135,7 @@ async fn qualify(mode: CompletionCase) {
             && !matches!(
                 mode,
                 CompletionCase::StopBeforeAdoption
+                    | CompletionCase::PaneContainment
                     | CompletionCase::MonitorError
                     | CompletionCase::NativeClaimPause
                     | CompletionCase::NativeClaimStop

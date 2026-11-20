@@ -3125,6 +3125,37 @@ impl AsyncRuntimeSessionActor {
                 false
             }
             #[cfg(test)]
+            AsyncRuntimeRequest::RetainsPaneActionForTests {
+                turn_id,
+                pane_id,
+                mut expected,
+                reply,
+            } => {
+                let service = &self.service;
+                let retained = service.agent_turn_ledger().turn(&turn_id).is_some_and(|turn| {
+                    if turn.pane_id != pane_id
+                        || service.effective_agent_shell_mode_for_pane(&pane_id).name() != "pane"
+                        || service.scope_provider_execution_action_ids(turn, &mut expected).is_err()
+                    {
+                        return false;
+                    }
+                    let Some([action]) = expected.response.action_batch.as_ref().map(|batch| batch.actions.as_slice()) else {
+                        return false;
+                    };
+                    service.agent_turn_executions().get(&turn_id).is_some_and(|execution| {
+                        execution.response.action_batch.as_ref().is_some_and(|batch| {
+                            batch.actions.as_slice() == std::slice::from_ref(action)
+                        }) && matches!(execution.action_results.as_slice(), [result]
+                            if result.action_id == action.id && result.status == mez_agent::ActionStatus::Running)
+                            && service.execution_has_pending_shell_dispatch(&turn_id, execution)
+                            && !service.agent_action_has_native_owner(&turn_id, &action.id)
+                            && !service.agent_action_has_running_shell_transaction(&turn_id, &action.id)
+                    })
+                });
+                let _ = reply.send(retained);
+                false
+            }
+            #[cfg(test)]
             AsyncRuntimeRequest::BudgetTitleClaimIsQuiescent {
                 conversation,
                 reply,

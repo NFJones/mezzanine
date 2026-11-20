@@ -999,6 +999,22 @@ impl AsyncRuntimeSessionHandle {
             .await?
     }
 
+    #[cfg(test)]
+    pub(crate) async fn retains_pane_action_for_tests(
+        &self,
+        turn_id: String,
+        pane_id: String,
+        expected: Box<mez_agent::AgentTurnExecution>,
+    ) -> Result<bool> {
+        self.request(|reply| AsyncRuntimeRequest::RetainsPaneActionForTests {
+            turn_id,
+            pane_id,
+            expected,
+            reply,
+        })
+        .await
+    }
+
     /// Park the exact held auxiliary, never its retained late expense owner.
     pub(crate) async fn park_budget_auxiliary_claim(
         &self,

@@ -1029,6 +1029,14 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
         /// boundary and should remain aligned with the owning type invariant.
         reply: oneshot::Sender<Result<bool>>,
     },
+    /// Inspect the exact original unissued pane slot without advancing it.
+    #[cfg(test)]
+    RetainsPaneActionForTests {
+        turn_id: String,
+        pane_id: String,
+        expected: Box<mez_agent::AgentTurnExecution>,
+        reply: oneshot::Sender<bool>,
+    },
     /// Captures a bounded root-policy read without doing actor filesystem I/O.
     #[cfg(test)]
     PrepareBudgetActivityRead {
@@ -1988,6 +1996,8 @@ impl AsyncRuntimeRequest {
             Self::InjectBudgetActivityFault { .. } => Family::Provider,
             #[cfg(test)]
             Self::BudgetMcpSchemaProbeForTests { .. } => Family::Provider,
+            #[cfg(test)]
+            Self::RetainsPaneActionForTests { .. } => Family::Provider,
             #[cfg(test)]
             Self::ProviderPersistenceAuditProbeForTests { .. } => Family::Provider,
             #[cfg(test)]
