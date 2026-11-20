@@ -2131,6 +2131,163 @@ fn runtime_pane_shell_delivery_refuses_a_stale_adapter_endpoint() {
     assert_eq!(queued, &delivery);
 }
 
+/// A late Start or receiver-ready observation cannot spend the original
+/// transaction's deferred payload on a replacement adapter generation.
+#[test]
+fn runtime_pane_shell_payload_callbacks_refuse_stale_adapter_endpoint() {
+    for fish_receiver in [false, true] {
+        let mut service = bubblewrap_probe_service();
+        let turn = path_resolution_turn();
+        let process = service.take_running_pane_process_for_adapter("%1").unwrap();
+        let original = service.adapter_owned_pane_process_instance("%1").unwrap();
+        let marker = "stale-payload-endpoint";
+        let payload = mez_mux::process::ShellInputDelivery::receiver_acknowledged(
+            b"true\n".to_vec(),
+            marker.to_string(),
+            false,
+        );
+        service.register_running_shell_transaction(
+            marker.to_string(),
+            RunningShellTransactionRef {
+                turn_id: turn.turn_id.clone(),
+                kind: RunningShellTransactionKind::AgentAction {
+                    action_id: "stale-payload-action".to_string(),
+                },
+                pane_id: turn.pane_id.clone(),
+                command: "true".to_string(),
+                started_at_unix_ms: 0,
+                timeout_ms: None,
+                pending_input_payload: Some(payload.clone()),
+                observed_output_bytes: 0,
+                observed_output_preview: String::new(),
+                observed_output_truncated: false,
+            },
+            true,
+        );
+        if fish_receiver {
+            service.require_shell_transaction_payload_receiver_ready(marker);
+            assert_eq!(
+                service
+                    .observe_agent_shell_transaction_start(
+                        "%1",
+                        marker,
+                        &turn.turn_id,
+                        &turn.agent_id,
+                        "%1",
+                    )
+                    .unwrap(),
+                1
+            );
+        }
+        let _ = service.drain_pane_io_transition();
+        service
+            .restore_running_pane_process_from_adapter("%1", process)
+            .unwrap();
+        let mut process = service.take_running_pane_process_for_adapter("%1").unwrap();
+        let current = service.adapter_owned_pane_process_instance("%1").unwrap();
+        let outcome = if fish_receiver {
+            service.observe_shell_transaction_payload_receiver_ready(
+                "%1",
+                marker,
+                &turn.turn_id,
+                &turn.agent_id,
+                "%1",
+            )
+        } else {
+            service.observe_agent_shell_transaction_start(
+                "%1",
+                marker,
+                &turn.turn_id,
+                &turn.agent_id,
+                "%1",
+            )
+        };
+        let effects = service.drain_pane_io_transition().side_effects;
+        let retained = service
+            .running_shell_transactions_for_tests()
+            .get(marker)
+            .cloned();
+        process
+            .terminate(std::time::Duration::from_millis(100))
+            .unwrap();
+        service.terminate_all_pane_processes().unwrap();
+
+        assert_ne!(original, current);
+        assert!(pane_input_effects(&effects).is_empty());
+        assert_eq!(outcome.unwrap(), 0);
+        assert_eq!(retained.unwrap().pending_input_payload, Some(payload));
+    }
+}
+
+/// Expiry settles the old action without interrupting or degrading its replacement.
+#[test]
+fn runtime_pane_shell_timeout_retires_only_the_stale_adapter_lease() {
+    let (mut service, turn_id, action_id) = sandbox_fallback_execution_service();
+    register_dispatch_fixture_chronology(&mut service, &turn_id);
+    let marker = "stale-timeout-endpoint";
+    let pane_id = "%1";
+    let process = service
+        .take_running_pane_process_for_adapter(pane_id)
+        .unwrap();
+    let original = service
+        .adapter_owned_pane_process_instance(pane_id)
+        .unwrap();
+    service.register_running_shell_transaction(
+        marker.to_string(),
+        RunningShellTransactionRef {
+            turn_id: turn_id.clone(),
+            kind: RunningShellTransactionKind::AgentAction { action_id },
+            pane_id: pane_id.to_string(),
+            command: "env".to_string(),
+            started_at_unix_ms: 0,
+            timeout_ms: Some(1),
+            pending_input_payload: None,
+            observed_output_bytes: 0,
+            observed_output_preview: String::new(),
+            observed_output_truncated: false,
+        },
+        true,
+    );
+    let _ = service.drain_pane_io_transition();
+    service
+        .restore_running_pane_process_from_adapter(pane_id, process)
+        .unwrap();
+    let mut process = service
+        .take_running_pane_process_for_adapter(pane_id)
+        .unwrap();
+    let replacement = service
+        .adapter_owned_pane_process_instance(pane_id)
+        .unwrap();
+    mark_test_pane_ready(&mut service, pane_id);
+    let before = service.pane_readiness_state(pane_id);
+
+    let expired = service.expire_timed_out_shell_transactions(1);
+    let duplicate = service.expire_timed_out_shell_transactions(1);
+    let effects = service.drain_pane_io_transition().side_effects;
+    let after = service.pane_readiness_state(pane_id);
+    let retired = service.running_shell_transaction(marker).is_none();
+    process
+        .terminate(std::time::Duration::from_millis(100))
+        .unwrap();
+    service.terminate_all_pane_processes().unwrap();
+
+    assert_ne!(original, replacement);
+    assert_eq!(expired.unwrap(), 1);
+    assert_eq!(duplicate.unwrap(), 0);
+    assert!(retired);
+    assert_eq!(before, after);
+    assert!(pane_input_effects(&effects).is_empty());
+    assert!(!effects.iter().any(|effect| matches!(effect,
+        RuntimeSideEffect::PaneProcessIo { instance, .. } if instance == &replacement
+    )));
+    assert!(effects.iter().any(|effect| matches!(effect,
+        RuntimeSideEffect::PaneProcessIo {
+            instance,
+            effect: crate::runtime::PaneProcessIoEffect::ReleaseShellInputLease { owner_id },
+        } if instance == &original && owner_id == marker
+    )));
+}
+
 /// Verifies the final pane-transaction boundary reauthorizes the exact command
 /// against current policy instead of trusting a planning-time allow decision.
 #[test]

@@ -115,6 +115,44 @@ impl RuntimeSessionService {
         Ok(())
     }
 
+    /// A callback for an adapter-leased transaction cannot consume protocol
+    /// state after its original endpoint has been replaced. Manager-owned
+    /// transactions have no adapter lease and keep their existing path.
+    pub(super) fn shell_input_lease_is_current(&self, marker: &str) -> bool {
+        self.process
+            .shell_transaction_input_leases
+            .get(marker)
+            .is_none_or(|instance| {
+                self.adapter_owned_pane_process_instance(&instance.pane_id)
+                    .as_ref()
+                    == Some(instance)
+                    && self.pane_process_instance_is_current(instance)
+            })
+    }
+
+    /// Delivers a deferred payload to the endpoint that owns its marker.
+    pub(super) fn write_leased_shell_payload(
+        &mut self,
+        marker: &str,
+        pane_id: &str,
+        payload: mez_mux::process::ShellInputDelivery,
+    ) -> Result<()> {
+        match self
+            .process
+            .shell_transaction_input_leases
+            .get(marker)
+            .cloned()
+        {
+            Some(instance) if instance.pane_id == pane_id => {
+                self.write_pane_shell_delivery_to_instance(instance, payload)
+            }
+            Some(_) => Err(MezError::conflict(
+                "shell input lease belongs to a different pane",
+            )),
+            None => self.write_runtime_pane_shell_delivery(pane_id, payload),
+        }
+    }
+
     /// Cancels the unsent tail of one transaction-scoped shell delivery.
     /// Stale transactions cannot discard input for replacement process generations.
     pub(in crate::runtime) fn cancel_runtime_pane_shell_delivery(

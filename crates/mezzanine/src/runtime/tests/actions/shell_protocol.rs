@@ -2155,6 +2155,19 @@ fn runtime_managed_fish_child_exit_write_failure_is_retryable() {
 /// second authenticated frame-admission event.
 #[test]
 fn runtime_managed_fish_cancellation_write_failure_is_retryable() {
+    qualify_managed_fish_admission(None);
+}
+
+/// A stale receiver cannot consume BEGIN or cancel a frame on the replacement.
+#[test]
+fn runtime_managed_fish_admission_callbacks_refuse_replacement_adapter() {
+    qualify_managed_fish_admission(Some(false));
+    qualify_managed_fish_admission(Some(true));
+}
+
+// None tests a same-generation write failure; Some selects the stale event,
+// before or after the original receiver has held the editor.
+fn qualify_managed_fish_admission(replace_after_editor_held: Option<bool>) {
     let Some(fish_path) = find_test_shell(
         "fish",
         &[
@@ -2184,7 +2197,7 @@ fn runtime_managed_fish_cancellation_write_failure_is_retryable() {
         .take_running_pane_process_for_adapter(pane_id)
         .unwrap();
     let marker = "fish-cancel-retry-marker";
-    service.running_shell_transactions_mut_for_tests().insert(
+    service.register_running_shell_transaction(
         marker.to_string(),
         RunningShellTransactionRef {
             turn_id: "bootstrap-fish-cancel-retry".to_string(),
@@ -2200,6 +2213,7 @@ fn runtime_managed_fish_cancellation_write_failure_is_retryable() {
             observed_output_preview: String::new(),
             observed_output_truncated: false,
         },
+        true,
     );
     service.prepend_fish_shell_receiver_payloads(
         marker,
@@ -2209,22 +2223,73 @@ fn runtime_managed_fish_cancellation_write_failure_is_retryable() {
         mez_mux::process::ShellInputDelivery::generated_source(b"payload\n".to_vec()),
     );
 
-    assert_eq!(
+    let editor_held = mez_terminal::ManagedShellProtocolEvent::EditorHeld {
+        marker: marker.to_string(),
+    };
+    if replace_after_editor_held != Some(false) {
+        assert_eq!(
+            service
+                .observe_managed_shell_protocol_event(
+                    pane_id,
+                    mez_terminal::MANAGED_SHELL_PROTOCOL_VERSION,
+                    mez_terminal::ManagedShellAdapter::Fish,
+                    token.as_str(),
+                    &editor_held,
+                )
+                .unwrap(),
+            1
+        );
+        let _ = service.drain_pane_io_transition();
+        assert!(service.exit_agent_subshell_if_active(pane_id).unwrap());
+    }
+    if let Some(frame_admitted) = replace_after_editor_held {
+        // Only the second case has accepted EditorHeld and an exit intent,
+        // so FrameAdmitted would send cancellation on the original endpoint.
+        let original = service
+            .adapter_owned_pane_process_instance(pane_id)
+            .unwrap();
+        let _ = service.drain_pane_io_transition();
         service
-            .observe_managed_shell_protocol_event(
-                pane_id,
-                mez_terminal::MANAGED_SHELL_PROTOCOL_VERSION,
-                mez_terminal::ManagedShellAdapter::Fish,
-                token.as_str(),
-                &mez_terminal::ManagedShellProtocolEvent::EditorHeld {
-                    marker: marker.to_string(),
-                },
-            )
-            .unwrap(),
-        1
-    );
-    let _ = service.drain_pane_io_transition();
-    assert!(service.exit_agent_subshell_if_active(pane_id).unwrap());
+            .restore_running_pane_process_from_adapter(pane_id, process)
+            .unwrap();
+        process = service
+            .take_running_pane_process_for_adapter(pane_id)
+            .unwrap();
+        let replacement = service
+            .adapter_owned_pane_process_instance(pane_id)
+            .unwrap();
+        let before = service.shell_transaction_protocol_diagnostic_for_tests(marker);
+        let event = if frame_admitted {
+            mez_terminal::ManagedShellProtocolEvent::FrameAdmitted {
+                marker: marker.to_string(),
+            }
+        } else {
+            editor_held
+        };
+        let outcome = service.observe_managed_shell_protocol_event(
+            pane_id,
+            mez_terminal::MANAGED_SHELL_PROTOCOL_VERSION,
+            mez_terminal::ManagedShellAdapter::Fish,
+            token.as_str(),
+            &event,
+        );
+        let after = service.shell_transaction_protocol_diagnostic_for_tests(marker);
+        let effects = service.drain_pane_io_transition().side_effects;
+        let retained = service.running_shell_transaction(marker).is_some();
+        process.terminate(Duration::from_millis(100)).unwrap();
+        service.terminate_all_pane_processes().unwrap();
+
+        assert_ne!(original, replacement);
+        assert!(retained);
+        assert_eq!(before, after);
+        assert!(
+            effects.is_empty(),
+            "stale frame cannot alter either endpoint"
+        );
+        assert_eq!(outcome.unwrap(), 0);
+        return;
+    }
+
     let _ = service.drain_pane_io_transition();
     service.fail_next_pane_input_write_for_tests();
 
@@ -2250,6 +2315,98 @@ fn runtime_managed_fish_cancellation_write_failure_is_retryable() {
     assert_eq!(retry.len(), 1);
     assert!(!retry[0].pane_input_parts().1.is_empty());
     let _ = process.terminate(Duration::from_millis(100));
+}
+
+/// Only the adapter holding the original marker may discard an editable draft.
+#[test]
+fn runtime_managed_fish_editor_cleared_requires_original_adapter() {
+    let Some(fish_path) = find_test_shell(
+        "fish",
+        &[
+            "/usr/bin/fish",
+            "/usr/local/bin/fish",
+            "/opt/homebrew/bin/fish",
+        ],
+    ) else {
+        eprintln!("skipping managed Fish editor-clear regression because fish is unavailable");
+        return;
+    };
+    for replace_adapter in [false, true] {
+        let mut service = test_runtime_service();
+        service.enable_legacy_managed_startup_for_tests();
+        service.session.shell = ResolvedShell::new(fish_path.clone(), ShellSource::ShellEnv).into();
+        service
+            .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
+            .unwrap();
+        service.start_initial_pane_process(None).unwrap();
+        let pane_id = "%1";
+        let token = service
+            .fish_receiver_token_for_pane(pane_id)
+            .cloned()
+            .unwrap();
+        let mut process = service
+            .take_running_pane_process_for_adapter(pane_id)
+            .unwrap();
+        let original = service
+            .adapter_owned_pane_process_instance(pane_id)
+            .unwrap();
+        let marker = "fish-editor-clear-endpoint";
+        let frame = mez_mux::process::ShellInputDelivery::generated_source(b"fixture\n".to_vec());
+        service.register_running_shell_transaction(
+            marker.to_string(),
+            RunningShellTransactionRef {
+                turn_id: "bootstrap-fish-editor-clear".to_string(),
+                kind: RunningShellTransactionKind::Bootstrap,
+                pane_id: pane_id.to_string(),
+                command: "bootstrap".to_string(),
+                started_at_unix_ms: 0,
+                timeout_ms: None,
+                pending_input_payload: None,
+                observed_output_bytes: 0,
+                observed_output_preview: String::new(),
+                observed_output_truncated: false,
+            },
+            true,
+        );
+        service.prepend_fish_shell_receiver_payloads(
+            marker,
+            frame.clone(),
+            frame.clone(),
+            frame.clone(),
+            frame,
+        );
+        if replace_adapter {
+            service
+                .restore_running_pane_process_from_adapter(pane_id, process)
+                .unwrap();
+            process = service
+                .take_running_pane_process_for_adapter(pane_id)
+                .unwrap();
+        }
+        let endpoint = service
+            .adapter_owned_pane_process_instance(pane_id)
+            .unwrap();
+        let _ = service.drain_pane_io_transition();
+        service.record_user_process_input(pane_id, b"editable draft");
+        let outcome = service.observe_managed_shell_protocol_event(
+            pane_id,
+            mez_terminal::MANAGED_SHELL_PROTOCOL_VERSION,
+            mez_terminal::ManagedShellAdapter::Fish,
+            token.as_str(),
+            &mez_terminal::ManagedShellProtocolEvent::EditorCleared {
+                marker: Some(marker.to_string()),
+            },
+        );
+        let draft_retained = service.pane_has_unsubmitted_process_input(pane_id);
+        let effects = service.drain_pane_io_transition().side_effects;
+        process.terminate(Duration::from_millis(100)).unwrap();
+        service.terminate_all_pane_processes().unwrap();
+
+        assert_eq!(original != endpoint, replace_adapter);
+        assert_eq!(draft_retained, replace_adapter);
+        assert_eq!(outcome.unwrap(), usize::from(!replace_adapter));
+        assert!(effects.is_empty());
+    }
 }
 
 /// Verifies managed zsh startup admission fails closed after its bounded

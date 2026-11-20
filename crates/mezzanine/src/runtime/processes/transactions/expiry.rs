@@ -37,6 +37,7 @@ impl RuntimeSessionService {
             .collect::<Vec<_>>();
         let mut expired_count = 0usize;
         for (marker, transaction, timeout_ms, elapsed_ms) in expired {
+            let endpoint_is_current = self.shell_input_lease_is_current(&marker);
             if matches!(
                 transaction.kind,
                 RunningShellTransactionKind::Bootstrap
@@ -44,7 +45,9 @@ impl RuntimeSessionService {
             ) {
                 let _ = self.observe_managed_shell_transport_failure(&transaction.pane_id, &marker);
             }
-            self.cancel_runtime_pane_shell_delivery(&transaction.pane_id, &marker);
+            if endpoint_is_current {
+                self.cancel_runtime_pane_shell_delivery(&transaction.pane_id, &marker);
+            }
             if self.remove_running_shell_transaction(&marker).is_none() {
                 continue;
             }
@@ -69,6 +72,7 @@ impl RuntimeSessionService {
                         &action_id,
                         timeout_ms,
                         elapsed_ms,
+                        endpoint_is_current,
                     )?;
                 }
                 RunningShellTransactionKind::FocusedShellHook => {
@@ -221,19 +225,24 @@ impl RuntimeSessionService {
         action_id: &str,
         timeout_ms: u64,
         elapsed_ms: u64,
+        endpoint_is_current: bool,
     ) -> Result<()> {
-        self.interrupt_shell_transaction_pane(&transaction.pane_id)?;
-        let previous = self.pane_readiness_state(&transaction.pane_id);
-        self.set_pane_readiness(&transaction.pane_id, PaneReadinessState::Degraded);
-        self.append_agent_trace_turn_event(
-            &transaction.pane_id,
-            &transaction.turn_id,
-            &format!(
-                "pane_readiness {} -> degraded reason=shell_transaction_timeout marker={}",
-                runtime_pane_readiness_state_name(previous),
-                marker
-            ),
-        )?;
+        // The action still times out if its adapter was replaced. The current
+        // pane, however, is not evidence of a receiver we can interrupt.
+        if endpoint_is_current {
+            self.interrupt_shell_transaction_pane(&transaction.pane_id)?;
+            let previous = self.pane_readiness_state(&transaction.pane_id);
+            self.set_pane_readiness(&transaction.pane_id, PaneReadinessState::Degraded);
+            self.append_agent_trace_turn_event(
+                &transaction.pane_id,
+                &transaction.turn_id,
+                &format!(
+                    "pane_readiness {} -> degraded reason=shell_transaction_timeout marker={}",
+                    runtime_pane_readiness_state_name(previous),
+                    marker
+                ),
+            )?;
+        }
         let message = format!("shell command timed out after {timeout_ms} ms");
         let terminal_observation = serde_json::json!({
             "source": "pty",

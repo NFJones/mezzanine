@@ -624,6 +624,9 @@ impl RuntimeSessionService {
         if shell == ManagedShellKind::Zsh && marker.is_some() {
             return Ok(0);
         }
+        if !self.shell_input_lease_is_current(&expected_marker) {
+            return Ok(0);
+        }
         if shell == ManagedShellKind::Zsh {
             let Some(trigger) = self.active_zsh_trigger_for_pane(output_pane_id) else {
                 return Ok(0);
@@ -674,7 +677,9 @@ impl RuntimeSessionService {
             );
         }
         let confirmation_len = confirmation.bytes.len();
-        if let Err(error) = self.write_runtime_pane_shell_delivery(output_pane_id, confirmation) {
+        if let Err(error) =
+            self.write_leased_shell_payload(&expected_marker, output_pane_id, confirmation)
+        {
             self.fail_shell_transactions_for_pane_write_failure(output_pane_id, error.message())?;
             return Err(error);
         }
@@ -698,11 +703,7 @@ impl RuntimeSessionService {
         if !matches!(shell, ManagedShellKind::Fish | ManagedShellKind::Zsh) {
             return Ok(0);
         }
-        let Some(handoff) = self
-            .process
-            .pane_managed_shell_handoffs
-            .get_mut(output_pane_id)
-        else {
+        let Some(handoff) = self.process.pane_managed_shell_handoffs.get(output_pane_id) else {
             return Ok(0);
         };
         if handoff.shell() != shell {
@@ -715,6 +716,16 @@ impl RuntimeSessionService {
         if shell == ManagedShellKind::Zsh && marker.is_some() {
             return Ok(0);
         }
+        if !self.shell_input_lease_is_current(&expected_marker) {
+            return Ok(0);
+        }
+        let Some(handoff) = self
+            .process
+            .pane_managed_shell_handoffs
+            .get_mut(output_pane_id)
+        else {
+            return Ok(0);
+        };
         let transition = reduce_managed_shell_handoff(
             handoff,
             ManagedShellHandoffEvent::EditorCleared {
@@ -750,6 +761,9 @@ impl RuntimeSessionService {
         token: &str,
         marker: &str,
     ) -> Result<usize> {
+        if !self.shell_input_lease_is_current(marker) {
+            return Ok(0);
+        }
         let Some(transaction) = self.process.running_shell_transactions.get(marker).cloned() else {
             return Ok(0);
         };
@@ -822,7 +836,7 @@ impl RuntimeSessionService {
             );
         }
         let admission_len = admission.bytes.len();
-        if let Err(error) = self.write_runtime_pane_shell_delivery(output_pane_id, admission) {
+        if let Err(error) = self.write_leased_shell_payload(marker, output_pane_id, admission) {
             self.fail_shell_transactions_for_pane_write_failure(output_pane_id, error.message())?;
             return Ok(0);
         }
@@ -844,6 +858,9 @@ impl RuntimeSessionService {
         token: &str,
         marker: &str,
     ) -> Result<usize> {
+        if !self.shell_input_lease_is_current(marker) {
+            return Ok(0);
+        }
         let Some(transaction) = self.process.running_shell_transactions.get(marker).cloned() else {
             return Ok(0);
         };
@@ -968,6 +985,9 @@ impl RuntimeSessionService {
         _agent_id: &str,
         pane_id: &str,
     ) -> Result<usize> {
+        if !self.shell_input_lease_is_current(marker) {
+            return Ok(0);
+        }
         let Some(transaction) = self.process.running_shell_transactions.get(marker).cloned() else {
             return Ok(0);
         };
@@ -1022,6 +1042,9 @@ impl RuntimeSessionService {
         _agent_id: &str,
         pane_id: &str,
     ) -> Result<usize> {
+        if !self.shell_input_lease_is_current(marker) {
+            return Ok(0);
+        }
         let Some(transaction) = self.process.running_shell_transactions.get(marker).cloned() else {
             return Ok(0);
         };
@@ -1055,6 +1078,9 @@ impl RuntimeSessionService {
         token: &str,
         marker: &str,
     ) -> Result<usize> {
+        if !self.shell_input_lease_is_current(marker) {
+            return Ok(0);
+        }
         let Some(transaction) = self.process.running_shell_transactions.get(marker).cloned() else {
             return Ok(0);
         };
@@ -1108,7 +1134,7 @@ impl RuntimeSessionService {
         if let Some(transaction) = self.process.running_shell_transactions.get_mut(marker) {
             transaction.started_at_unix_ms = current_unix_millis();
         }
-        if let Err(error) = self.write_runtime_pane_shell_delivery(output_pane_id, payload) {
+        if let Err(error) = self.write_leased_shell_payload(marker, output_pane_id, payload) {
             self.fail_shell_transactions_for_pane_write_failure(output_pane_id, error.message())?;
             return Ok(0);
         }
@@ -1225,6 +1251,9 @@ impl RuntimeSessionService {
         else {
             return Ok(0);
         };
+        if !self.shell_input_lease_is_current(&marker) {
+            return Ok(0);
+        }
         let Some(transaction) = self
             .process
             .running_shell_transactions
@@ -1273,7 +1302,7 @@ impl RuntimeSessionService {
             );
         }
         let payload_len = payload.bytes.len();
-        if let Err(error) = self.write_runtime_pane_shell_delivery(output_pane_id, payload) {
+        if let Err(error) = self.write_leased_shell_payload(&marker, output_pane_id, payload) {
             self.fail_shell_transactions_for_pane_write_failure(output_pane_id, error.message())?;
             return Err(error);
         }
@@ -1873,6 +1902,9 @@ impl RuntimeSessionService {
         marker: &str,
         pane_id: &str,
     ) -> Result<()> {
+        if !self.shell_input_lease_is_current(marker) {
+            return Ok(());
+        }
         let Some(transaction) = self.process.running_shell_transactions.get(marker).cloned() else {
             return Ok(());
         };
@@ -1899,7 +1931,7 @@ impl RuntimeSessionService {
                 .shell_transaction_receiver_acknowledgements
                 .insert(marker.to_string(), acknowledgement_count);
         }
-        if let Err(error) = self.write_runtime_pane_shell_delivery(pane_id, payload) {
+        if let Err(error) = self.write_leased_shell_payload(marker, pane_id, payload) {
             self.fail_shell_transactions_for_pane_write_failure(pane_id, error.message())?;
             return Ok(());
         }

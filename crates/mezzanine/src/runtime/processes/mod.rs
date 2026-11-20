@@ -1800,6 +1800,9 @@ impl RuntimeSessionService {
         };
         let shell = handoff.shell();
         let marker = handoff.identity().marker.clone();
+        if !self.shell_input_lease_is_current(&marker) {
+            return Ok(false);
+        }
         let cancellation = match shell {
             ManagedShellKind::Bash => {
                 let token = self
