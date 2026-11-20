@@ -1376,6 +1376,13 @@ impl RuntimeSessionService {
         terminal_observations.observe(&execution);
         self.observe_retained_config_suffix(&turn.turn_id, &execution, &terminal_observations);
         let shell_actions_dispatched = shell_result?;
+        if self.agent_provider_failure_is_refused(&turn.turn_id) {
+            self.commit_settled_action_results_context(
+                &turn.turn_id,
+                terminal_observations.results(),
+            )?;
+            return Ok(execution);
+        }
         let committed = if !terminal_observations.results().is_empty() {
             self.commit_settled_action_results_context(
                 &turn.turn_id,

@@ -1399,6 +1399,9 @@ impl RuntimeSessionService {
         result_index: usize,
     ) -> Result<Option<usize>> {
         self.agent.blocked_agent_approval_refs.remove(approval_id);
+        if self.agent_provider_failure_is_refused(&turn.turn_id) {
+            return Ok(Some(1));
+        }
         execution.terminal_state = runtime_agent_turn_state_from_action_results(
             &execution.action_results,
             execution.final_turn,

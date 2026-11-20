@@ -265,11 +265,12 @@ impl RuntimeSessionService {
         let sandbox_evidence = turn
             .as_ref()
             .map(|turn| self.sandbox_evidence_for_action_id(turn, &failure.action_id, None, None));
-        self.append_sandbox_fallback_result_audit(
+        let audit = self.append_sandbox_fallback_result_audit(
             &transaction_ref.turn_id,
             &failure.action_id,
             "failed",
-        )?;
+        );
+        self.settle_pane_result_audit(&transaction_ref.turn_id, audit)?;
         self.clear_sandbox_bypass_for_action(&transaction_ref.turn_id, &failure.action_id);
         let Some(turn) = turn else {
             return Ok(0);
@@ -363,6 +364,10 @@ impl RuntimeSessionService {
             },
         );
 
+        if self.agent_provider_failure_is_refused(&turn.turn_id) {
+            self.retain_refused_pane_result(&turn.turn_id, std::slice::from_ref(&observed_result));
+            return Ok(1);
+        }
         self.append_agent_trace_turn_event(&turn.pane_id, &turn.turn_id, &transition_trace)?;
         self.append_agent_trace_maap_action_results(
             &turn.pane_id,

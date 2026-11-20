@@ -2255,6 +2255,7 @@ impl RuntimeSessionService {
             action_id: action_id.clone(),
             marker: marker.to_string(),
         };
+        let dispatch_refused = self.agent_provider_failure_is_refused(turn_id);
         if let Some(sandbox_backend) = sandbox_backend {
             let backend_name = sandbox_backend.as_str();
             let status = if transaction_ref.observed_output_truncated {
@@ -2299,13 +2300,15 @@ impl RuntimeSessionService {
                 }
                 Ok(status) if status.exit_code().is_none() => {
                     self.set_pane_readiness(pane_id, PaneReadinessState::Ready);
-                    if self.offer_sandbox_pre_payload_fallback_approval(
-                        sandbox_backend,
-                        marker,
-                        turn_id,
-                        action_id,
-                        "trusted_status_closed_without_exit_code",
-                    )? {
+                    if !dispatch_refused
+                        && self.offer_sandbox_pre_payload_fallback_approval(
+                            sandbox_backend,
+                            marker,
+                            turn_id,
+                            action_id,
+                            "trusted_status_closed_without_exit_code",
+                        )?
+                    {
                         return Ok(1);
                     }
                     let message = match sandbox_backend {
@@ -2410,7 +2413,8 @@ impl RuntimeSessionService {
                     );
                 }
                 Ok(_) => {
-                    if exit_code != 0
+                    if !dispatch_refused
+                        && exit_code != 0
                         && self.queue_sandbox_failure_assessment(
                             sandbox_backend,
                             &turn,
@@ -2425,12 +2429,58 @@ impl RuntimeSessionService {
                 }
             }
         }
-        if self.dispatch_apply_patch_followup_if_needed(
-            &turn,
-            action_id,
-            &transaction_ref,
-            exit_code,
-        )? {
+        if dispatch_refused
+            && exit_code == 0
+            && apply_patch_transaction_phase(&transaction_ref.command)
+                == Some(ApplyPatchTransactionPhase::Read)
+            && self
+                .agent_turn_executions()
+                .get(turn_id)
+                .is_some_and(|execution| {
+                    execution
+                        .response
+                        .action_batch
+                        .as_ref()
+                        .is_some_and(|batch| {
+                            batch.actions.iter().any(|action| {
+                                &action.id == action_id
+                                    && matches!(
+                                        action.payload,
+                                        AgentActionPayload::ApplyPatch { .. }
+                                    )
+                            })
+                        })
+                })
+        {
+            // This end marker settles only the issued read, not the patch.
+            self.set_pane_readiness(pane_id, PaneReadinessState::Ready);
+            return self.fail_running_shell_transaction_action(
+                &transaction_ref,
+                marker,
+                RuntimeShellTransactionActionFailure {
+                    action_id: action_id.clone(),
+                    status: ActionStatus::Failed,
+                    code: "patch_followup_refused".to_string(),
+                    message:
+                        "Patch read completed; required dispatch audit prevents the next phase"
+                            .to_string(),
+                    sent_to_pane: true,
+                    terminal_observation: serde_json::json!({
+                        "source": "pty", "marker": marker, "exit_code": exit_code,
+                        "boundary_state": "patch-read-completed-followup-refused"
+                    }),
+                    trace_reason: "patch_followup_refused".to_string(),
+                },
+            );
+        }
+        if !dispatch_refused
+            && self.dispatch_apply_patch_followup_if_needed(
+                &turn,
+                action_id,
+                &transaction_ref,
+                exit_code,
+            )?
+        {
             return Ok(1);
         }
         // Resolve the effective boundary before the fallback audit entry and
@@ -2452,7 +2502,7 @@ impl RuntimeSessionService {
             sandbox_plan.as_ref(),
             sandbox_evaluation.as_deref(),
         );
-        self.append_sandbox_fallback_result_audit(
+        let audit = self.append_sandbox_fallback_result_audit(
             turn_id,
             action_id,
             if exit_code == 0 {
@@ -2460,7 +2510,8 @@ impl RuntimeSessionService {
             } else {
                 "failed"
             },
-        )?;
+        );
+        self.settle_pane_result_audit(turn_id, audit)?;
         self.clear_sandbox_bypass_for_action(turn_id, action_id);
 
         let (
@@ -2755,6 +2806,15 @@ impl RuntimeSessionService {
                 confirmed_patch_sections,
             )
         };
+        if dispatch_refused {
+            self.set_pane_readiness(pane_id, PaneReadinessState::Ready);
+            self.settle_agent_shell_output_preview(pane_id, &preview_owner);
+            self.retain_refused_pane_result(turn_id, &observed_results);
+            if let Some(execution) = self.agent_turn_executions().get(turn_id).cloned() {
+                self.record_runtime_agent_patch_results_for_turn(&turn, &execution);
+            }
+            return Ok(1);
+        }
         if matches!(
             observed_action.payload,
             AgentActionPayload::ShellCommand { .. }

@@ -191,6 +191,9 @@ pub(super) struct ShellActionDispatch<'a> {
 pub(super) enum ShellActionDispatchOutcome {
     /// The pane accepted a concrete shell transaction.
     Dispatched,
+    /// The wrapper was handed off, but required audit failed. The transaction
+    /// still owns the result; this is never a pre-dispatch failure.
+    PaneTransferAuditRefused(MezError),
     /// Staged budget assembly has no exact writer claim for this pane transfer.
     BudgetPaneTransferDeferred,
     /// A sandbox could not represent an otherwise prompt-eligible action, so
@@ -922,23 +925,26 @@ impl RuntimeSessionService {
             self.set_pane_readiness(&turn.pane_id, PaneReadinessState::Degraded);
             return Err(error);
         }
-        self.append_agent_shell_command_audit(
+        if let Err(error) = self.append_agent_shell_command_audit(
             turn,
             action,
             command,
             permission_evaluation,
             sandbox_audit_summary.as_ref(),
             "sent",
-        )?;
-        self.append_agent_trace_turn_event(
+        ) {
+            return Ok(ShellActionDispatchOutcome::PaneTransferAuditRefused(error));
+        }
+        let trace = self.append_agent_trace_turn_event(
             &turn.pane_id,
             &turn.turn_id,
             &format!(
                 "pane_input accepted bytes={} action={} marker={}",
                 wrapper_bytes, action.id, marker_id
             ),
-        )?;
-        self.append_agent_trace_turn_event(
+        );
+        self.note_completion_optional_error(&turn.turn_id, trace);
+        let trace = self.append_agent_trace_turn_event(
             &turn.pane_id,
             &turn.turn_id,
             &format!(
@@ -947,7 +953,8 @@ impl RuntimeSessionService {
                 action.id,
                 runtime_agent_terminal_preview(command)
             ),
-        )?;
+        );
+        self.note_completion_optional_error(&turn.turn_id, trace);
         Ok(ShellActionDispatchOutcome::Dispatched)
     }
 

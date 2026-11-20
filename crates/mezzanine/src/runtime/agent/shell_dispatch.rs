@@ -1049,7 +1049,9 @@ impl RuntimeSessionService {
         turn_id: &str,
         execution: &'a AgentTurnExecution,
     ) -> Option<&'a AgentAction> {
-        if self.agent.sandbox_failure_assessments.contains_key(turn_id) {
+        if self.agent.sandbox_failure_assessments.contains_key(turn_id)
+            || self.agent_provider_failure_is_refused(turn_id)
+        {
             return None;
         }
         if execution.terminal_state != AgentTurnState::Running {
@@ -1305,7 +1307,9 @@ impl RuntimeSessionService {
         &mut self,
         turn_id: &str,
     ) -> Result<Option<AgentTurnExecution>> {
-        if self.agent_turn_is_human_paused(turn_id) {
+        if self.agent_turn_is_human_paused(turn_id)
+            || self.agent_provider_failure_is_refused(turn_id)
+        {
             return Ok(None);
         }
         let Some(mut execution) = self.agent_turn_executions().get(turn_id).cloned() else {
@@ -1345,6 +1349,9 @@ impl RuntimeSessionService {
             trace?;
         }
         let mut dispatched = self.dispatch_running_shell_actions_to_panes(&turn, &mut execution)?;
+        if self.agent_provider_failure_is_refused(turn_id) {
+            return Ok(Some(execution));
+        }
         // Budget-deferred pane patch steps retain their original phase. Do
         // not spin here on a phase that cannot obtain a pane transfer grant.
         let pane_transfer_deferred = self.runtime_budget_assembly_enabled()
@@ -1361,6 +1368,9 @@ impl RuntimeSessionService {
             dispatched = dispatched.saturating_add(
                 self.dispatch_running_shell_actions_to_panes(&turn, &mut execution)?,
             );
+            if self.agent_provider_failure_is_refused(turn_id) {
+                return Ok(Some(execution));
+            }
         }
         self.record_runtime_agent_patch_results_for_turn(&turn, &execution);
         if execution.terminal_state == AgentTurnState::Failed
@@ -1595,7 +1605,9 @@ impl RuntimeSessionService {
         turn: &AgentTurnRecord,
         execution: &mut AgentTurnExecution,
     ) -> Result<usize> {
-        if self.agent_turn_is_human_paused(&turn.turn_id) {
+        if self.agent_turn_is_human_paused(&turn.turn_id)
+            || self.agent_provider_failure_is_refused(&turn.turn_id)
+        {
             return Ok(0);
         }
         if execution.terminal_state != AgentTurnState::Running {
@@ -2366,14 +2378,15 @@ impl RuntimeSessionService {
                 Ok(super::shell_state::ShellActionDispatchOutcome::Dispatched) => {
                     self.record_shell_dispatch_history(&turn.turn_id, command);
                     dispatched = dispatched.saturating_add(1);
-                    self.append_agent_trace_turn_event(
+                    let trace = self.append_agent_trace_turn_event(
                         &turn.pane_id,
                         &turn.turn_id,
                         &format!(
                             "action {} dispatched shell_transaction dispatched_count={}",
                             action.id, dispatched
                         ),
-                    )?;
+                    );
+                    self.note_completion_optional_error(&turn.turn_id, trace);
                     break;
                 }
                 Ok(super::shell_state::ShellActionDispatchOutcome::NativeDispatched) => {
@@ -2391,6 +2404,22 @@ impl RuntimeSessionService {
                 }
                 Ok(super::shell_state::ShellActionDispatchOutcome::BudgetPaneTransferDeferred) => {
                     break;
+                }
+                Ok(super::shell_state::ShellActionDispatchOutcome::PaneTransferAuditRefused(error)) => {
+                    // The live transaction is the owner of the eventual result.
+                    // Do not replace its Running slot with a dispatch failure.
+                    self.record_shell_dispatch_history(&turn.turn_id, command);
+                    execution.terminal_state = AgentTurnState::Running;
+                    self.agent_turn_executions_mut()
+                        .insert(turn.turn_id.clone(), execution.clone());
+                    if let Some(source) = self.capture_provider_failure_source(&turn.turn_id) {
+                        self.retain_provider_failure_refusal(
+                            source,
+                            &error,
+                            MezError::invalid_state("pane shell transfer already handed off; automatic replay disabled"),
+                        );
+                    }
+                    return Ok(dispatched.saturating_add(1));
                 }
                 Ok(fallback @ super::shell_state::ShellActionDispatchOutcome::SandboxFallbackEligible { .. }) => {
                     self.mark_sandbox_preparation_fallback_pending(

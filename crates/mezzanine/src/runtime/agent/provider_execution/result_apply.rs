@@ -189,6 +189,13 @@ impl RuntimeSessionService {
         let shell_actions_dispatched =
             self.dispatch_running_shell_actions_to_panes(turn, &mut execution)?;
         terminal_observations.observe(&execution);
+        if self.agent_provider_failure_is_refused(&turn.turn_id) {
+            self.commit_settled_action_results_context(
+                &turn.turn_id,
+                terminal_observations.results(),
+            )?;
+            return Ok(execution);
+        }
         let committed = if !terminal_observations.results().is_empty() {
             self.commit_settled_action_results_context(
                 &turn.turn_id,

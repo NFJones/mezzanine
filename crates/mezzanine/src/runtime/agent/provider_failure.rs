@@ -29,6 +29,8 @@ pub(super) struct ProviderFailureRefusal {
     cause: MezError,
     settlement: MezError,
     local_errors: Vec<MezError>,
+    pane_result_audit_error: Option<MezError>,
+    pane_result_context_error: Option<MezError>,
 }
 
 impl std::fmt::Debug for ProviderFailureSource {
@@ -165,6 +167,18 @@ impl RuntimeSessionService {
             .map(|refusal| &refusal.cause)
     }
 
+    #[cfg(test)]
+    pub(crate) fn refused_pane_settlement_errors_for_tests(
+        &self,
+        turn: &str,
+    ) -> (Option<&MezError>, Option<&MezError>) {
+        let refusal = &self.agent.provider_failure_refusals[turn];
+        (
+            refusal.pane_result_audit_error.as_ref(),
+            refusal.pane_result_context_error.as_ref(),
+        )
+    }
+
     /// Tests only actual retained refusal ownership, never error text.
     pub(in crate::runtime) fn agent_provider_failure_is_refused(&self, turn_id: &str) -> bool {
         self.agent.provider_failure_refusals.contains_key(turn_id)
@@ -203,10 +217,20 @@ impl RuntimeSessionService {
             .values()
             .find(|refusal| refusal.source.turn.pane_id == pane)
         {
-            return Err(refusal.cause.clone().with_context(format!(
+            let mut diagnostic = format!(
                 "provider failure settlement refused for {}; source retained, automatic retry disabled; settlement: {}",
                 refusal.source.turn.turn_id, refusal.settlement
-            )));
+            );
+            if let Some(error) = &refusal.pane_result_audit_error {
+                diagnostic.push_str(&format!("; required pane result audit: {:?}", error.kind()));
+            }
+            if let Some(error) = &refusal.pane_result_context_error {
+                diagnostic.push_str(&format!(
+                    "; required pane result chronology: {:?}",
+                    error.kind()
+                ));
+            }
+            return Err(refusal.cause.clone().with_context(diagnostic));
         }
         Ok(())
     }
@@ -241,6 +265,8 @@ impl RuntimeSessionService {
                 cause: cause.clone(),
                 settlement,
                 local_errors: Vec::new(),
+                pane_result_audit_error: None,
+                pane_result_context_error: None,
             },
         );
         self.agent
@@ -287,6 +313,41 @@ impl RuntimeSessionService {
         // secondary-error ledger on duplicate failure delivery.
         if let Some(refusal) = self.agent.provider_failure_refusals.get_mut(&turn.turn_id) {
             refusal.local_errors = local_errors;
+        }
+    }
+
+    /// Settles the original pane result as far as possible without reopening
+    /// the refused turn. Required failures remain distinct from optional paint
+    /// diagnostics. The live execution retains the observed result even if
+    /// chronology cannot accept it; neither audit nor the action is replayed.
+    pub(in crate::runtime) fn retain_refused_pane_result(
+        &mut self,
+        turn_id: &str,
+        results: &[ActionResult],
+    ) {
+        if let Err(error) = self.commit_settled_action_results_context(turn_id, results)
+            && let Some(refusal) = self.agent.provider_failure_refusals.get_mut(turn_id)
+        {
+            refusal.pane_result_context_error.get_or_insert(error);
+        }
+    }
+
+    /// An entered fallback audit may have had effects. Keep its first error,
+    /// but do not drop the actual pane result or try the audit again.
+    pub(in crate::runtime) fn settle_pane_result_audit(
+        &mut self,
+        turn_id: &str,
+        audit: Result<()>,
+    ) -> Result<()> {
+        match audit {
+            Err(error) => match self.agent.provider_failure_refusals.get_mut(turn_id) {
+                Some(refusal) => {
+                    refusal.pane_result_audit_error.get_or_insert(error);
+                    Ok(())
+                }
+                None => Err(error),
+            },
+            Ok(()) => Ok(()),
         }
     }
 }

@@ -2195,6 +2195,210 @@ fn runtime_host_access_does_not_enforce_network_policy() {
     service.terminate_all_pane_processes().unwrap();
 }
 
+/// A required audit refusal after enqueue cannot relabel the original pane
+/// action as never dispatched. The adapter is an inert sink in this fixture.
+#[test]
+fn runtime_pane_shell_audit_refusal_preserves_queued_occurrence() {
+    qualify_refused_pane_shell_result(false, false);
+}
+
+/// Neither losing chronology nor refusing fallback-result audit can discard
+/// the original result. The shell text resembles a patch read but is not one.
+#[test]
+fn runtime_pane_shell_audit_refusal_retains_required_settlement_errors() {
+    qualify_refused_pane_shell_result(true, false);
+}
+
+/// A successful read marker records the issued read, not a successful patch
+/// or authorization to generate and send the write phase.
+#[test]
+fn runtime_pane_shell_audit_refusal_fences_patch_write_after_read() {
+    qualify_refused_pane_shell_result(false, true);
+}
+
+fn qualify_refused_pane_shell_result(fallback_with_missing_context: bool, patch_read: bool) {
+    let (mut service, turn_id, action_id) = sandbox_fallback_execution_service();
+    if fallback_with_missing_context {
+        configure_available_bubblewrap(&mut service);
+        arm_sandbox_bypass_for_action(&mut service, &turn_id, &action_id, "original-fallback");
+    } else {
+        service.permission_policy_mut().approval_policy = ApprovalPolicy::HostAccess;
+    }
+    let execution = service
+        .agent_turn_executions_mut()
+        .get_mut(&turn_id)
+        .unwrap();
+    execution.action_results[0].status = ActionStatus::Running;
+    execution.terminal_state = AgentTurnState::Running;
+    let action = &mut execution.response.action_batch.as_mut().unwrap().actions[0];
+    if patch_read {
+        action.payload = mez_agent::AgentActionPayload::ApplyPatch {
+            patch:
+                "*** Begin Patch\n*** Add File: inert-pane-test-note.txt\n+fixture\n*** End Patch"
+                    .into(),
+            strip: None,
+        };
+        execution.action_results[0].action_type = "apply_patch";
+    } else {
+        let mez_agent::AgentActionPayload::ShellCommand { command, .. } = &mut action.payload
+        else {
+            unreachable!();
+        };
+        *command = "true # __MEZ_APPLY_PATCH_READ_PHASE__".into();
+    }
+    register_dispatch_fixture_chronology(&mut service, &turn_id);
+    let mut process = service.take_running_pane_process_for_adapter("%1").unwrap();
+    let instance = service.adapter_owned_pane_process_instance("%1").unwrap();
+    mark_test_pane_ready(&mut service, "%1");
+    service.set_audit_log(AuditLog::new(crate::security::audit::AuditConfig {
+        enabled: false,
+        path: std::path::PathBuf::new(),
+        hash_chain: false,
+        required: true,
+    }));
+
+    let dispatched = service.dispatch_stored_running_shell_actions(&turn_id);
+    let effects = service.drain_pane_io_transition().side_effects;
+    let retained = service.agent_turn_executions().get(&turn_id).cloned();
+    let marker = service
+        .running_shell_transactions_for_tests()
+        .iter()
+        .find_map(|(marker, transaction)| {
+            (transaction.turn_id == turn_id
+                && matches!(&transaction.kind,
+                    RunningShellTransactionKind::AgentAction { action_id: owned } if owned == &action_id))
+            .then(|| marker.clone())
+        });
+    let refusal = service.provider_failure_cause_for_tests(&turn_id).cloned();
+    if fallback_with_missing_context && refusal.is_some() {
+        service.agent_turn_contexts_mut().remove(&turn_id);
+    }
+    let settlement = marker.as_ref().map(|marker| {
+        // Model the worker's correlated start/end observations without ever
+        // sending the detached adapter's queued wrapper to the PTY.
+        let expected_payload = service.running_shell_transactions_for_tests()[marker]
+            .pending_input_payload
+            .clone();
+        let start =
+            service.observe_agent_shell_transaction_start("%1", marker, &turn_id, "agent-%1", "%1");
+        let start_effects = service.drain_pane_io_transition().side_effects;
+        let end = service
+            .observe_agent_shell_transaction_end("%1", marker, &turn_id, "agent-%1", "%1", 0);
+        let duplicate = service
+            .observe_agent_shell_transaction_end("%1", marker, &turn_id, "agent-%1", "%1", 1);
+        (start, end, duplicate, expected_payload, start_effects)
+    });
+    let settled = service.agent_turn_executions().get(&turn_id).cloned();
+    let redispatch = service.dispatch_stored_running_shell_actions(&turn_id);
+    let followup_effects = service.drain_pane_io_transition().side_effects;
+    let context_results = service.agent_turn_contexts().get(&turn_id).map(|context| {
+        let status = if patch_read {
+            "apply_patch failed"
+        } else {
+            "shell_command succeeded"
+        };
+        let header = format!("[action_result {action_id} {status}]");
+        context
+            .blocks()
+            .iter()
+            .filter(|block| {
+                block.source == mez_agent::ContextSourceKind::ActionResult
+                    && block.content.contains(&header)
+            })
+            .count()
+    });
+    let still_refused = service.agent_provider_failure_is_refused(&turn_id);
+    let (audit_error, context_error) = if still_refused {
+        let (audit, context) = service.refused_pane_settlement_errors_for_tests(&turn_id);
+        (audit.cloned(), context.cloned())
+    } else {
+        (None, None)
+    };
+    process
+        .terminate(std::time::Duration::from_millis(100))
+        .unwrap();
+    service.terminate_all_pane_processes().unwrap();
+
+    let marker = marker.expect("queued wrapper must retain its original transaction");
+    let [
+        RuntimeSideEffect::PaneProcessIo {
+            instance: target,
+            effect: crate::runtime::PaneProcessIoEffect::WriteShellInput { delivery },
+        },
+    ] = pane_input_effects(&effects).as_slice()
+    else {
+        panic!("expected exactly one queued wrapper");
+    };
+    assert_eq!(target, &instance);
+    assert_eq!(delivery.delivery_id.as_deref(), Some(marker.as_str()));
+    assert_eq!(
+        retained.unwrap().action_results[0].status,
+        ActionStatus::Running,
+        "audit refusal must not fabricate an unexecuted action result: {dispatched:?}"
+    );
+    assert_eq!(
+        refusal.unwrap().kind(),
+        crate::error::MezErrorKind::Forbidden
+    );
+    let (start, end, duplicate, expected_payload, start_effects) = settlement.unwrap();
+    start.unwrap();
+    match (
+        expected_payload,
+        pane_input_effects(&start_effects).as_slice(),
+    ) {
+        (None, []) => {}
+        (
+            Some(expected),
+            [
+                RuntimeSideEffect::PaneProcessIo {
+                    instance: target,
+                    effect: crate::runtime::PaneProcessIoEffect::WriteShellInput { delivery },
+                },
+            ],
+        ) => {
+            assert_eq!(target, &instance);
+            assert_eq!(delivery, &expected);
+        }
+        _ => panic!("start must release only the original transaction payload"),
+    }
+    assert_eq!(end.unwrap(), 1);
+    assert_eq!(duplicate.unwrap(), 0);
+    let settled = settled.unwrap();
+    let result = &settled.action_results[0];
+    if patch_read {
+        assert_eq!(result.status, ActionStatus::Failed);
+        assert_eq!(
+            result.error.as_ref().unwrap().code,
+            "patch_followup_refused"
+        );
+        let observation: serde_json::Value =
+            serde_json::from_str(result.structured_content_json.as_deref().unwrap()).unwrap();
+        assert_eq!(observation["terminal_observation"]["marker"], marker);
+        assert_eq!(observation["terminal_observation"]["exit_code"], 0);
+    } else {
+        assert_eq!(result.status, ActionStatus::Succeeded);
+    }
+    assert!(redispatch.unwrap().is_none());
+    assert!(pane_input_effects(&followup_effects).is_empty());
+    assert!(still_refused);
+    if fallback_with_missing_context {
+        assert_eq!(
+            audit_error.unwrap().kind(),
+            crate::error::MezErrorKind::Forbidden
+        );
+        assert!(
+            context_error
+                .unwrap()
+                .message()
+                .contains("turn context is unavailable")
+        );
+    } else {
+        assert!(audit_error.is_none());
+        assert!(context_error.is_none());
+        assert_eq!(context_results, Some(1));
+    }
+}
+
 /// Builds one explicitly authorized shell evaluation for sandbox fallback
 /// lifecycle tests that begin after permission approval has completed.
 fn sandbox_fallback_allowed_evaluation() -> mez_agent::permissions::PermissionEvaluation {
