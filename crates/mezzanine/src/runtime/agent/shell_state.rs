@@ -211,6 +211,7 @@ pub(super) enum ShellActionDispatchOutcome {
 /// is not dispatch authority: registration and transfer remain actor-owned.
 struct PreparedPaneShellTransfer {
     marker_id: String,
+    adapter_instance: Option<crate::runtime::PaneProcessInstance>,
     wrapper: String,
     transaction_input: mez_agent::ShellTransactionInput,
     receiver_payload: Option<mez_mux::process::ShellInputDelivery>,
@@ -374,6 +375,7 @@ impl RuntimeSessionService {
             MezError::invalid_state("pane shell identity is unavailable at dispatch")
         })?;
         self.require_pane_ready_for_agent_command(&turn.pane_id)?;
+        let adapter_instance = self.adapter_owned_pane_process_instance(&turn.pane_id);
         let previous_readiness = self.pane_readiness_state(&turn.pane_id);
         let marker = runtime_marker_for_action(turn, &action.id)?;
         let marker_id = marker.as_str().to_string();
@@ -798,6 +800,7 @@ impl RuntimeSessionService {
             permission_evaluation,
             PreparedPaneShellTransfer {
                 marker_id,
+                adapter_instance,
                 wrapper,
                 transaction_input,
                 receiver_payload,
@@ -825,6 +828,7 @@ impl RuntimeSessionService {
     ) -> Result<ShellActionDispatchOutcome> {
         let PreparedPaneShellTransfer {
             marker_id,
+            adapter_instance,
             wrapper,
             transaction_input,
             receiver_payload,
@@ -837,6 +841,15 @@ impl RuntimeSessionService {
             managed_home_activity_lock,
             seatbelt_workload_lease,
         } = prepared;
+        if self.adapter_owned_pane_process_instance(&turn.pane_id) != adapter_instance
+            || adapter_instance
+                .as_ref()
+                .is_some_and(|instance| !self.pane_process_instance_is_current(instance))
+        {
+            return Err(MezError::conflict(
+                "prepared pane shell transfer target changed",
+            ));
+        }
         let wrapper_bytes = wrapper.len().saturating_add(payload_len);
         self.revoke_pane_readiness_override(
             &turn.pane_id,
@@ -899,7 +912,11 @@ impl RuntimeSessionService {
             wrapper.into_bytes(),
             marker_id.clone(),
         );
-        if let Err(error) = self.write_runtime_pane_shell_delivery(&turn.pane_id, delivery) {
+        let write = match adapter_instance {
+            Some(instance) => self.write_pane_shell_delivery_to_instance(instance, delivery),
+            None => self.write_runtime_pane_shell_delivery(&turn.pane_id, delivery),
+        };
+        if let Err(error) = write {
             self.remove_running_shell_transaction(&marker_id);
             self.clear_shell_transaction_protocol_state(&marker_id);
             self.set_pane_readiness(&turn.pane_id, PaneReadinessState::Degraded);

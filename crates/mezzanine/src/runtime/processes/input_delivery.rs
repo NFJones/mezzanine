@@ -84,6 +84,37 @@ impl RuntimeSessionService {
         ))
     }
 
+    /// Queues a validated delivery for the captured live pane generation only.
+    /// Success means actor enqueue, not physical PTY acceptance.
+    pub(in crate::runtime) fn write_pane_shell_delivery_to_instance(
+        &mut self,
+        instance: PaneProcessInstance,
+        delivery: mez_mux::process::ShellInputDelivery,
+    ) -> Result<()> {
+        if self
+            .adapter_owned_pane_process_instance(&instance.pane_id)
+            .as_ref()
+            != Some(&instance)
+            || !self.pane_process_instance_is_current(&instance)
+        {
+            return Err(MezError::conflict(
+                "prepared pane shell transfer target changed",
+            ));
+        }
+        if delivery.bytes.is_empty() {
+            return Err(MezError::invalid_args("pane input must not be empty"));
+        }
+        delivery
+            .validate_logical_records()
+            .map_err(|error| MezError::invalid_args(error.to_string()))?;
+        self.persistence
+            .queue_pane_input(RuntimeSideEffect::PaneProcessIo {
+                instance,
+                effect: PaneProcessIoEffect::WriteShellInput { delivery },
+            });
+        Ok(())
+    }
+
     /// Cancels the unsent tail of one transaction-scoped shell delivery.
     /// Stale transactions cannot discard input for replacement process generations.
     pub(in crate::runtime) fn cancel_runtime_pane_shell_delivery(

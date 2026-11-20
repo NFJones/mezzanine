@@ -2036,6 +2036,7 @@ fn runtime_pane_shell_wrapper_retains_its_exact_transaction_marker() {
     *command = "pwd".into();
     service.permission_policy_mut().approval_policy = ApprovalPolicy::HostAccess;
     let mut process = service.take_running_pane_process_for_adapter("%1").unwrap();
+    let expected_instance = service.adapter_owned_pane_process_instance("%1").unwrap();
     mark_test_pane_ready(&mut service, "%1");
 
     // Seed only the lookup table, not a competing adapter lease. Its empty
@@ -2081,11 +2082,53 @@ fn runtime_pane_shell_wrapper_retains_its_exact_transaction_marker() {
     else {
         panic!("expected one adapter-owned wrapper");
     };
-    assert_eq!(instance.pane_id, turn.pane_id);
+    assert_eq!(instance, &expected_instance);
     assert_eq!(
         delivery.delivery_id.as_deref(),
         Some(expected.as_deref().unwrap())
     );
+}
+
+/// A fresh adapter handoff for the same live process is a new endpoint, even
+/// when its pane ID and PID did not change. Neither attempt writes to the PTY.
+#[test]
+fn runtime_pane_shell_delivery_refuses_a_stale_adapter_endpoint() {
+    let mut service = bubblewrap_probe_service();
+    let process = service.take_running_pane_process_for_adapter("%1").unwrap();
+    let original = service.adapter_owned_pane_process_instance("%1").unwrap();
+    service
+        .restore_running_pane_process_from_adapter("%1", process)
+        .unwrap();
+    let mut process = service.take_running_pane_process_for_adapter("%1").unwrap();
+    let current = service.adapter_owned_pane_process_instance("%1").unwrap();
+    let delivery = mez_mux::process::ShellInputDelivery::generated_source(b"pwd\n".to_vec());
+    let stale = service.write_pane_shell_delivery_to_instance(original.clone(), delivery.clone());
+    let stale_effects = service.drain_pane_io_transition().side_effects;
+    let fresh = service.write_pane_shell_delivery_to_instance(current.clone(), delivery.clone());
+    let fresh_effects = service.drain_pane_io_transition().side_effects;
+    process
+        .terminate(std::time::Duration::from_millis(100))
+        .unwrap();
+    service.terminate_all_pane_processes().unwrap();
+
+    assert_ne!(original.generation, current.generation);
+    assert_eq!(
+        stale.unwrap_err().kind(),
+        crate::error::MezErrorKind::Conflict
+    );
+    assert!(pane_input_effects(&stale_effects).is_empty());
+    fresh.unwrap();
+    let [
+        RuntimeSideEffect::PaneProcessIo {
+            instance,
+            effect: crate::runtime::PaneProcessIoEffect::WriteShellInput { delivery: queued },
+        },
+    ] = pane_input_effects(&fresh_effects).as_slice()
+    else {
+        panic!("expected one exact-generation delivery");
+    };
+    assert_eq!(instance, &current);
+    assert_eq!(queued, &delivery);
 }
 
 /// Verifies the final pane-transaction boundary reauthorizes the exact command
