@@ -150,6 +150,7 @@ enum ClaimSource {
     Metadata {
         offer: Weak<()>,
         action: mez_agent::AgentAction,
+        observation_only: bool,
     },
     Persistence {
         generation: u64,
@@ -274,16 +275,30 @@ impl RuntimeBudgetNativeClaimWork {
         if work.panic_reader {
             panic!("private budget activity reader fixture panic");
         }
-        let observed = work.owner.store.claim_budget_activity(
-            &work.owner.member,
-            &work.owner.binding_owner,
-            &work.owner.lease,
-            || {
-                if work.identity.strong_count() > 0 && source.is_live() {
-                    reservation.intent.claim();
-                }
-            },
-        );
+        let observed = if matches!(
+            source,
+            ClaimSource::Metadata {
+                observation_only: true,
+                ..
+            }
+        ) {
+            work.owner.store.budget_admission_wait_state(
+                &work.owner.member,
+                &work.owner.binding_owner,
+                &work.owner.lease,
+            )
+        } else {
+            work.owner.store.claim_budget_activity(
+                &work.owner.member,
+                &work.owner.binding_owner,
+                &work.owner.lease,
+                || {
+                    if work.identity.strong_count() > 0 && source.is_live() {
+                        reservation.intent.claim();
+                    }
+                },
+            )
+        };
         Box::new(RuntimeBudgetNativeClaim {
             read: Box::new(RuntimeBudgetActivityRead { work, observed }),
             reservation,
@@ -497,6 +512,25 @@ impl RuntimeSessionService {
                 })
     }
 
+    /// The original active interval excludes a collected numeric hold and a
+    /// proved, nonwriting capacity wait. A live query always consumes time.
+    pub(crate) fn budget_persistence_deadline_is_held(&self, turn: &str) -> bool {
+        self.budget_persistence_is_numerically_held(turn)
+            || (self.budget_persistence_claim_is_quiescent(turn)
+                && self
+                    .agent
+                    .agent_turn_peer_wait_started_at_ms
+                    .contains_key(turn)
+                && self
+                    .agent
+                    .agent_provider_persistence_generations
+                    .get(turn)
+                    .is_some_and(|owner| {
+                        owner.budget_capacity_parked
+                            && self.persistence_budget_binding_is_current(&owner.turn)
+                    }))
+    }
+
     /// Returns the exact nonwriting response and terminal observation order,
     /// not whichever earlier execution remains cached under this turn. Human
     /// Resume publishes original results before cancellation and withdrawal.
@@ -558,14 +592,65 @@ impl RuntimeSessionService {
     /// remains actor-owned and Stop/replacement removes this retained source.
     pub(crate) fn reoffer_budget_persistence_work(&mut self) -> usize {
         self.reconcile_budget_policy_notices();
+        let ready: Vec<_> = self
+            .agent
+            .agent_scheduler
+            .waiting_turns()
+            .filter_map(|wait| {
+                let id = &wait.turn_id;
+                let owner = self.agent.agent_provider_persistence_generations.get(id)?;
+                (owner.budget_capacity_parked
+                    && !owner.budget_reoffer_queued
+                    && self.budget_persistence_deadline_is_held(id)
+                    && self.persistence_budget_subject_is_current(&owner.turn)
+                    && !self.budget_activity_inhibits_turn(id))
+                .then(|| id.clone())
+            })
+            .collect();
+        for id in ready {
+            // Queue pressure leaves the same scheduler wait and phase intact.
+            let _ = self.agent.agent_scheduler.requeue_waiting(&id);
+        }
+        if self.agent.agent_scheduler.reacquiring_turns().any(|work| {
+            self.agent
+                .agent_provider_persistence_generations
+                .get(&work.turn_id)
+                .is_some_and(|owner| owner.budget_capacity_parked)
+        }) && let Err(error) = self.start_ready_agent_turns()
+        {
+            eprintln!(
+                "mezzanine: budget persistence scheduler wake refused ({:?})",
+                error.kind()
+            );
+        }
         let now = std::time::Instant::now();
-        let mut offers = Vec::new();
-        for owner in self
+        // A qualified capacity wait needs no probe while policy is sufficient.
+        // A lost or failed probe instead leaves active time running: even a
+        // shared lift cannot replace its missing proof of a clean wait.
+        let probe_needed: std::collections::BTreeSet<_> = self
             .agent
             .agent_provider_persistence_generations
-            .values_mut()
-        {
+            .iter()
+            .filter(|(id, owner)| {
+                if !owner.budget_capacity_parked
+                    || !self.persistence_budget_subject_is_current(&owner.turn)
+                {
+                    return false;
+                }
+                if self.budget_persistence_deadline_is_held(id) {
+                    return self.budget_activity_inhibits_turn(id);
+                }
+                self.agent_turn_ledger().turn(id).is_some_and(|turn| {
+                    turn.deadline_at_unix_millis == 0
+                        || crate::runtime::current_unix_millis() < turn.deadline_at_unix_millis
+                })
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut offers = Vec::new();
+        for (id, owner) in self.agent.agent_provider_persistence_generations.iter_mut() {
             if !owner.budget_reoffer_queued
+                && (!owner.budget_capacity_parked || probe_needed.contains(id))
                 && owner.issuance.unclaimed()
                 && owner
                     .budget_claim

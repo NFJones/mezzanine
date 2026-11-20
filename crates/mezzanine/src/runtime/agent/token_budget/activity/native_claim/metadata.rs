@@ -58,6 +58,11 @@ impl RuntimeSessionService {
         let Some(reservation) = source.budget_claim.reserve() else {
             return RuntimeBudgetNativeClaimPreparation::Refused;
         };
+        let observation_only = self
+            .agent
+            .agent_provider_persistence_generations
+            .get(&source.turn.turn_id)
+            .is_some_and(|owner| owner.budget_capacity_parked);
         match self.prepare_budget_activity_claim(&source.turn.turn_id) {
             RuntimeBudgetActivityPreparation::Read(work) => {
                 RuntimeBudgetNativeClaimPreparation::Work(Box::new(RuntimeBudgetNativeClaimWork {
@@ -67,6 +72,7 @@ impl RuntimeSessionService {
                     source: ClaimSource::Metadata {
                         offer: Arc::downgrade(&source.budget_offer),
                         action,
+                        observation_only,
                     },
                     #[cfg(test)]
                     writer_gate: None,
@@ -90,7 +96,12 @@ impl RuntimeSessionService {
             source: origin,
             ..
         } = claim;
-        let ClaimSource::Metadata { offer, action } = origin else {
+        let ClaimSource::Metadata {
+            offer,
+            action,
+            observation_only,
+        } = origin
+        else {
             return Ok(None);
         };
         if !offer.ptr_eq(&Arc::downgrade(&source.budget_offer))
@@ -113,10 +124,12 @@ impl RuntimeSessionService {
         {
             return Ok(None);
         }
-        // Only an adopted successful pre-claim numeric denial on the exact
-        // actor-retained phase earns inactive time. A direct pass or failed
-        // observation does not; genuinely writer-claimed work remains active.
-        if numerically_denied && reservation.intent.0.load(Ordering::SeqCst) == 1 {
+        // An exact, timely denial or completed parked probe ends active query
+        // time. A sufficient probe leaves only fair capacity waiting, not an
+        // executable grant. Failed probes and issued claims stay active.
+        if (numerically_denied || observation_only)
+            && reservation.intent.0.load(Ordering::SeqCst) == 1
+        {
             // The source check precedes this clock read. Do not credit an
             // allowance that expired while adopting the observation.
             let now = crate::runtime::current_unix_millis();
@@ -138,9 +151,12 @@ impl RuntimeSessionService {
                     .as_ref()
                     .is_some_and(|work| work.metadata_effect && !work.config_effect)
             {
-                owner.budget_held = true;
+                owner.budget_held = numerically_denied;
                 self.park_agent_turn_deadline(&source.turn.turn_id, now);
             }
+            return Ok(None);
+        }
+        if observation_only {
             return Ok(None);
         }
         let next = source.next_budget_effect()?;

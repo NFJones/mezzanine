@@ -466,6 +466,9 @@ pub(crate) struct RuntimeAgentProviderPersistenceOwner {
     pub(crate) budget_retry_after: Option<std::time::Instant>,
     /// Positive numeric denial for this exact unissued phase, not reader loss.
     pub(crate) budget_held: bool,
+    /// The original approved metadata phase released its scheduler slot. Its
+    /// reoffers may observe policy, but cannot claim until fair selection.
+    pub(crate) budget_capacity_parked: bool,
     /// Deny-only notice watermarks, bounded by original phase ownership.
     pub(crate) budget_notice_projection: u64,
     pub(crate) budget_notice_root_policy: u64,

@@ -1,4 +1,4 @@
-//! The existing response-persistence clock, excluding only proven numeric waits.
+//! The existing response-persistence clock, excluding proven budget and capacity waits.
 //! Query/executor custody stays active; callbacks never create a new allowance.
 
 use super::{AsyncRuntimeSessionActor, RuntimeTimerKey};
@@ -52,7 +52,7 @@ impl AsyncRuntimeSessionActor {
     /// Called after prepare/finish and before timer adoption. No I/O, new timer
     /// owner or query is created. Existing callback ownership stays outstanding.
     pub(super) fn reconcile_persistence_budget_clock(&mut self, turn: &str) {
-        let held = self.service.budget_persistence_is_numerically_held(turn);
+        let held = self.service.budget_persistence_deadline_is_held(turn);
         if let Some(clock) = self.timers.provider_persistence.get_mut(turn) {
             clock.reconcile(held, Instant::now());
         }

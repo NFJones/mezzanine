@@ -803,7 +803,23 @@ impl RuntimeSessionService {
             .agent_turn_ledger()
             .turns()
             .iter()
-            .filter(|turn| self.budget_activity_inhibits_turn(&turn.turn_id))
+            .filter(|turn| {
+                let id = &turn.turn_id;
+                self.budget_activity_inhibits_turn(id)
+                    || (self
+                        .agent
+                        .agent_provider_persistence_generations
+                        .get(id)
+                        .is_some_and(|owner| {
+                            owner.budget_capacity_parked && owner.budget_reoffer_queued
+                        }))
+                    || (self
+                        .agent
+                        .agent_provider_persistence_generations
+                        .get(id)
+                        .is_some_and(|owner| owner.budget_capacity_parked)
+                        && !self.budget_persistence_deadline_is_held(id))
+            })
             .map(|turn| turn.turn_id.clone())
             .collect::<std::collections::HashSet<_>>();
         let deferred_macro_pane = self.agent.approved_macro_start_deferred_pane.clone();
@@ -841,6 +857,19 @@ impl RuntimeSessionService {
             {
                 let _ = self.agent.agent_scheduler.cancel(&turn.turn_id);
                 self.finish_agent_turn_without_shell_session(&turn, AgentTurnState::Interrupted)?;
+                continue;
+            }
+            // A selected persistence waiter resumes the exact existing writer
+            // offer, not the provider or approval startup path.
+            if let Some(owner) = self
+                .agent
+                .agent_provider_persistence_generations
+                .get_mut(&turn.turn_id)
+                && owner.budget_capacity_parked
+            {
+                owner.budget_capacity_parked = false;
+                owner.budget_retry_after = Some(std::time::Instant::now());
+                started = started.saturating_add(1);
                 continue;
             }
             // A budget waiter retains its ORIGINAL inference claim and ledger

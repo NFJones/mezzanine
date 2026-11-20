@@ -495,6 +495,19 @@ impl RuntimeSessionService {
                 .is_some_and(RootActivity::exhausted)
     }
 
+    /// A live same-root read will coalesce another capture. This is not a
+    /// policy observation, and a dropped token does not keep this gate closed.
+    pub(in crate::runtime::agent) fn budget_activity_read_is_in_flight(
+        &self,
+        turn_id: &str,
+    ) -> bool {
+        self.budget_activity_key_for_turn(turn_id)
+            .and_then(|key| self.agent.budget_memberships.activity.get(&key))
+            .and_then(|state| state.pending.as_ref())
+            .and_then(Weak::upgrade)
+            .is_some()
+    }
+
     /// A native claim may predate a numeric crossing, never an unresolved
     /// membership/read/integrity refusal. Adoption acknowledgment is not proof
     /// that these independently retained operational gates were cleared.

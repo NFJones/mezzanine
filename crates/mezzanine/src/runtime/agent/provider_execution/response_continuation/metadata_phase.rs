@@ -463,6 +463,9 @@ impl RuntimeSessionService {
             || !owner.issuance.unclaimed()
             || owner.budget_claim.as_ref() != Some(&source.metadata.budget_claim)
             || !source.metadata.budget_claim.available()
+            // While parked, an old copy of the exact descriptor is not a
+            // wake. Only a queued probe can consume the observation slot.
+            || (owner.budget_capacity_parked && !owner.budget_reoffer_queued)
         {
             return RuntimeBudgetNativeClaimPreparation::Refused;
         }
@@ -470,6 +473,7 @@ impl RuntimeSessionService {
             self.refuse_metadata_phase(id, &error);
             return RuntimeBudgetNativeClaimPreparation::Refused;
         }
+        let coalesced = owner.budget_capacity_parked && self.budget_activity_read_is_in_flight(id);
         let Some(owner) = self
             .agent
             .agent_provider_persistence_generations
@@ -480,11 +484,22 @@ impl RuntimeSessionService {
         owner.budget_reoffer_queued = false;
         owner.budget_retry_after =
             Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
+        // No probe starts in this actor turn. Keep the original positive
+        // denial or capacity wait intact; a shared observation can wake the
+        // scheduler, but only a new writer query can authorize this send.
+        if coalesced {
+            return RuntimeBudgetNativeClaimPreparation::Refused;
+        }
         owner.budget_held = false;
-        if self
-            .resume_agent_turn_deadline(id, crate::runtime::current_unix_millis())
-            .is_err()
-        {
+        let now = crate::runtime::current_unix_millis();
+        let clock = if owner.budget_capacity_parked {
+            // The exact nonwriting probe needs no scheduler slot, but must
+            // consume the same remaining active allowance as a writer query.
+            self.restart_agent_turn_active_clock(id, now)
+        } else {
+            self.resume_agent_turn_deadline(id, now)
+        };
+        if clock.is_err() {
             return RuntimeBudgetNativeClaimPreparation::Refused;
         }
         let Some(mut source) = self.agent.retained_metadata_continuations.remove(id) else {
@@ -569,7 +584,32 @@ impl RuntimeSessionService {
                 self.refuse_metadata_phase(&id, &error);
                 Err(error)
             }
-            Ok(None) => Ok(false),
+            Ok(None) => {
+                if self.agent.retained_metadata_continuations[&id]
+                    .metadata
+                    .approved_message
+                    .is_some()
+                    && self.budget_persistence_is_numerically_held(&id)
+                    && self
+                        .agent
+                        .agent_scheduler
+                        .running_turns()
+                        .any(|work| work.turn_id == id)
+                {
+                    self.agent.agent_scheduler.wait_running(&id)?;
+                    if let Some(owner) = self
+                        .agent
+                        .agent_provider_persistence_generations
+                        .get_mut(&id)
+                    {
+                        owner.budget_capacity_parked = true;
+                    }
+                    self.reconcile_active_turn_sleep_inhibition();
+                    self.start_ready_agent_turns()?;
+                }
+                self.reoffer_budget_persistence_work();
+                Ok(false)
+            }
             Ok(Some(_)) => {
                 self.clear_agent_provider_persistence_pending(&id);
                 if let Some(approval) = &self.agent.retained_metadata_continuations[&id]

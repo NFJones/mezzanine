@@ -48,6 +48,26 @@ async fn budget_approved_config_before_approved_send_keeps_original_approval() {
 }
 
 #[tokio::test]
+async fn budget_approved_send_resume_while_reacquiring_supersedes_original() {
+    Box::pin(qualify(Scenario::ResumeSend)).await;
+}
+
+#[tokio::test]
+async fn budget_approved_send_expired_probe_cannot_reacquire() {
+    Box::pin(qualify(Scenario::ExpiredProbe)).await;
+}
+
+#[tokio::test]
+async fn budget_approved_send_coalesced_probe_preserves_capacity_wait() {
+    Box::pin(qualify(Scenario::CoalescedProbe)).await;
+}
+
+#[tokio::test]
+async fn budget_approved_send_lost_probe_retries_after_shared_lift() {
+    Box::pin(qualify(Scenario::LostProbe)).await;
+}
+
+#[tokio::test]
 async fn budget_approved_send_late_publication_failure_preserves_delivery() {
     Box::pin(qualify(Scenario::SendPublicationFault)).await;
 }
@@ -67,6 +87,10 @@ enum Scenario {
     WithdrawPolicy,
     SubstituteAction,
     SendFirst,
+    ResumeSend,
+    ExpiredProbe,
+    CoalescedProbe,
+    LostProbe,
     SendPublicationFault,
     ConfigFirst,
     FallbackSwap,
@@ -103,7 +127,7 @@ async fn qualify(scenario: Scenario) {
                 {"type":"config_change","setting_path":"history.lines","operation":"set","value":"19"}
             ));
         }
-        let send_first = matches!(scenario, Scenario::SendFirst | Scenario::SendPublicationFault);
+        let send_first = matches!(scenario, Scenario::SendFirst | Scenario::ResumeSend | Scenario::ExpiredProbe | Scenario::CoalescedProbe | Scenario::LostProbe | Scenario::SendPublicationFault);
         let target = (send_first || scenario == Scenario::ConfigFirst).then(|| {
             let peer = "agent-config-sibling-peer";
             service.ensure_runtime_message_identity(peer, None, "worker", &[], crate::runtime::current_unix_millis()).unwrap();
@@ -225,11 +249,32 @@ async fn qualify(scenario: Scenario) {
                 panic!("original approved inline writer query");
             };
             let id = &turn.turn_id;
+            let contender = if matches!(scenario, Scenario::SendFirst | Scenario::ResumeSend) {
+                service.configure_agent_scheduler_limit(1).unwrap();
+                let pane = service.session_mut_for_tests()
+                    .split_active_pane(&layout_owner, mez_mux::layout::SplitDirection::Vertical)
+                    .unwrap();
+                service.agent_shell_store_mut().enter_or_resume(pane.as_str()).unwrap();
+                service.set_pane_readiness(pane.as_str(), mez_agent::PaneReadinessState::Ready);
+                service.execute_terminal_command(&layout_owner, &format!("select-pane -t {pane}")).unwrap();
+                service.execute_agent_shell_command(&layout_owner, "independent budget fixture").unwrap();
+                let other = service.agent_turn_ledger().turns().last().unwrap().clone();
+                assert_eq!(other.pane_id, pane.as_str());
+                assert_ne!(other.conversation_id, turn.conversation_id);
+                assert_eq!(other.state, AgentTurnState::Queued);
+                Some(other)
+            } else {
+                None
+            };
             policy(&store, &member, TokenLimit::Limited(0), TokenLimit::Unlimited).await;
             let denied = tokio::task::spawn_blocking(move || query.execute()).await.unwrap();
             assert!(!denied.writer_claimed_for_tests());
             assert!(!Box::pin(service.finish_budget_inline_phase(*denied)).await.unwrap());
             assert!(service.budget_persistence_is_numerically_held(id));
+            assert!(
+                !service.agent_scheduler().running_turns().any(|work| work.turn_id == *id),
+                "a collected numeric denial must release provider capacity without issuing the send"
+            );
             assert!(service.message_service().receive_for(target, u64::MAX).is_empty());
             assert_eq!(service.agent_turn_executions()[id], send_phase.execution);
             let (output, _) = service.handle_control_input_for_connection(
@@ -238,10 +283,151 @@ async fn qualify(scenario: Scenario) {
             let (reply, _) = crate::control::decode_control_frame(&output, 4096).unwrap();
             assert!(reply.contains("waiting for the current action"), "{reply}");
             assert_eq!(service.blocked_approvals().pending()[0].id, approval);
-            assert!(service.pending_agent_provider_tasks().is_empty());
+            assert!(!service.agent_provider_task_is_pending(id));
+            if let Some(other) = &contender {
+                assert!(service.agent_provider_task_is_pending(&other.turn_id));
+                assert!(service.agent_scheduler().running_turns().any(|work| work.turn_id == other.turn_id));
+            }
             service.defer_budget_persistence_reoffer_for_tests(id);
             policy(&store, &member, TokenLimit::Unlimited, TokenLimit::Unlimited).await;
-            revision_observation::observe(&mut service, id).await;
+            let notice = crate::runtime::RuntimeBudgetPolicyNotice {
+                store: store.clone(),
+                root: member.root.clone(),
+                revision: crate::runtime::RuntimeBudgetPolicyRevision::RootPolicy(3),
+            };
+            service.notice_budget_policy_change(notice.clone());
+            service.notice_budget_policy_change(notice);
+            let mut probes = service.drain_provider_settlement_transition().side_effects.into_iter();
+            assert!(matches!(probes.next(), Some(RuntimeSideEffect::SettleAgentProviderPersistence { work }) if work == send_phase));
+            assert!(probes.next().is_none());
+            if scenario == Scenario::CoalescedProbe {
+                // The root's first reader still owns the observation, so the
+                // parked phase must not start another probe or its active clock.
+                let original_read = service.prepare_budget_activity_read(id).unwrap().unwrap();
+                assert!(matches!(service.prepare_budget_persistence_claim(&send_phase), RuntimeBudgetNativeClaimPreparation::Refused));
+                assert!(service.budget_persistence_deadline_is_held(id));
+                assert!(service.agent_scheduler().waiting_turns().any(|work| work.turn_id == *id));
+                let observation = tokio::task::spawn_blocking(move || original_read.execute()).await.unwrap();
+                assert!(service.apply_budget_activity_read(*observation));
+                assert!(service.agent_scheduler().running_turns().any(|work| work.turn_id == *id));
+                assert!(service.message_service().receive_for(target, u64::MAX).is_empty());
+                assert!(!service.agent_provider_task_is_pending(id));
+                let mut offers = service.drain_provider_settlement_transition().side_effects.into_iter();
+                assert!(matches!(offers.next(), Some(RuntimeSideEffect::SettleAgentProviderPersistence { work }) if work == send_phase));
+                assert!(offers.next().is_none());
+                let RuntimeBudgetNativeClaimPreparation::Work(query) = service.prepare_budget_persistence_claim(&send_phase) else {
+                    panic!("coalesced observation must reoffer the original writer after selection");
+                };
+                let grant = tokio::task::spawn_blocking(move || query.execute()).await.unwrap();
+                assert!(grant.writer_claimed_for_tests());
+                assert!(Box::pin(service.finish_budget_inline_phase(*grant)).await.unwrap());
+                assert_eq!(service.message_service().receive_for(target, u64::MAX).len(), 1);
+                assert!(matches!(service.prepare_budget_persistence_claim(&send_phase), RuntimeBudgetNativeClaimPreparation::Refused));
+                assert_eq!(service.blocked_approvals().pending()[0].id, approval);
+                return;
+            }
+            if scenario == Scenario::LostProbe {
+                let RuntimeBudgetNativeClaimPreparation::Work(probe) = service.prepare_budget_persistence_claim(&send_phase) else {
+                    panic!("original read-only probe");
+                };
+                let lost = tokio::task::spawn_blocking(move || probe.execute()).await.unwrap();
+                assert!(!lost.writer_claimed_for_tests());
+                drop(lost);
+                assert!(!service.budget_persistence_deadline_is_held(id));
+                revision_observation::observe(&mut service, id).await;
+                assert!(!service.budget_persistence_deadline_is_held(id));
+                assert!(service.agent_scheduler().waiting_turns().any(|work| work.turn_id == *id));
+                assert!(service.message_service().receive_for(target, u64::MAX).is_empty());
+                tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+                assert_eq!(service.reoffer_budget_persistence_work(), 1, "a shared lift cannot strand a send whose own probe was lost");
+                let mut retry = service.drain_provider_settlement_transition().side_effects.into_iter();
+                assert!(matches!(retry.next(), Some(RuntimeSideEffect::SettleAgentProviderPersistence { work }) if work == send_phase));
+                assert!(retry.next().is_none());
+            }
+            let RuntimeBudgetNativeClaimPreparation::Work(probe) =
+                service.prepare_budget_persistence_claim(&send_phase)
+            else {
+                panic!("read-only policy probe for the original parked send");
+            };
+            let observation = tokio::task::spawn_blocking(move || probe.execute()).await.unwrap();
+            assert!(!observation.writer_claimed_for_tests(), "a parked probe cannot claim even under unlimited policy");
+            assert!(service.message_service().receive_for(target, u64::MAX).is_empty());
+            assert!(!service.budget_persistence_deadline_is_held(id), "an uncollected probe consumes active allowance");
+            let short_deadline = (scenario == Scenario::SendFirst).then(|| {
+                let deadline = crate::runtime::current_unix_millis() + 1000;
+                service.agent_turn_ledger_mut().set_turn_deadline(id, deadline).unwrap();
+                deadline
+            });
+            if scenario == Scenario::ExpiredProbe {
+                service.agent_turn_ledger_mut().set_turn_deadline(id, crate::runtime::current_unix_millis() - 1).unwrap();
+            }
+            let queue_blocker = (scenario == Scenario::SendFirst).then(|| {
+                service.configure_agent_scheduler_queue_limits(1, usize::MAX).unwrap();
+                let pane = service.session_mut_for_tests()
+                    .split_active_pane(&layout_owner, mez_mux::layout::SplitDirection::Horizontal)
+                    .unwrap();
+                service.agent_shell_store_mut().enter_or_resume(pane.as_str()).unwrap();
+                service.set_pane_readiness(pane.as_str(), mez_agent::PaneReadinessState::Ready);
+                service.execute_terminal_command(&layout_owner, &format!("select-pane -t {pane}")).unwrap();
+                service.execute_agent_shell_command(&layout_owner, "queued capacity fixture").unwrap();
+                let queued = service.agent_turn_ledger().turns().last().unwrap().clone();
+                assert_eq!(queued.pane_id, pane.as_str());
+                assert_eq!(queued.state, AgentTurnState::Queued);
+                queued
+            });
+            assert!(!Box::pin(service.finish_budget_inline_phase(*observation)).await.unwrap());
+            assert!(service.message_service().receive_for(target, u64::MAX).is_empty());
+            assert!(!service.agent_provider_task_is_pending(id));
+            if scenario == Scenario::ExpiredProbe {
+                assert!(!service.budget_persistence_deadline_is_held(id));
+                assert!(!service.agent_scheduler().running_turns().any(|work| work.turn_id == *id));
+                assert!(service.drain_provider_settlement_transition().side_effects.is_empty());
+                return;
+            }
+            if let Some(other) = contender {
+                assert!(service.budget_persistence_deadline_is_held(id), "a timely completed probe leaves only capacity waiting");
+                if let Some(queued) = queue_blocker {
+                    assert!(service.agent_scheduler().waiting_turns().any(|work| work.turn_id == *id),
+                        "queue pressure must leave the original wait intact");
+                    assert_eq!(service.reoffer_budget_persistence_work(), 0);
+                    assert!(service.cancel_agent_work(&queued.turn_id));
+                    service.agent_turn_ledger_mut().finish_turn(&queued.turn_id, AgentTurnState::Interrupted).unwrap();
+                    assert_eq!(service.reoffer_budget_persistence_work(), 0);
+                }
+                assert!(service.agent_scheduler().reacquiring_turns().any(|work| work.turn_id == *id));
+                assert!(service.drain_provider_settlement_transition().side_effects.is_empty());
+                assert!(matches!(
+                    service.prepare_budget_persistence_claim(&send_phase),
+                    RuntimeBudgetNativeClaimPreparation::Refused
+                ), "redelivery must not install another probe while waiting for capacity");
+                if let Some(deadline) = short_deadline {
+                    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+                    assert!(crate::runtime::current_unix_millis() > deadline);
+                    assert!(service.budget_persistence_deadline_is_held(id));
+                    assert_eq!(service.agent_turn_ledger().turn(id).unwrap().deadline_at_unix_millis, deadline);
+                    assert_eq!(service.reoffer_budget_persistence_work(), 0);
+                }
+                if scenario == Scenario::ResumeSend {
+                    let lifecycle = service.capture_agent_lifecycle_target(&layout_owner, &turn.pane_id).unwrap();
+                    let generation = service.pause_agent_lifecycle_target(&layout_owner, &lifecycle).unwrap();
+                    assert!(service.resume_agent_lifecycle_target(&layout_owner, &lifecycle, generation).unwrap());
+                    assert!(!service.agent_provider_task_is_pending(id));
+                    assert_eq!(service.agent_turn_executions()[id].action_results[1].status, mez_agent::ActionStatus::Cancelled);
+                }
+                assert!(service.remove_pending_agent_provider_task(&other.turn_id));
+                let current = service.agent_turn_ledger().turn(&other.turn_id).unwrap().clone();
+                service.complete_running_agent_turn_and_start_ready(&current, AgentTurnState::Completed, "fixture independent work settled").unwrap();
+                service.reoffer_budget_persistence_work();
+                if scenario == Scenario::ResumeSend {
+                    assert_eq!(service.agent_turn_ledger().turn(id).unwrap().state, AgentTurnState::Running);
+                    assert_eq!(service.pending_agent_provider_tasks().iter().filter(|task| task.turn_id == *id).count(), 1);
+                    assert!(matches!(service.prepare_budget_persistence_claim(&send_phase), RuntimeBudgetNativeClaimPreparation::Refused));
+                    assert!(service.message_service().receive_for(target, u64::MAX).is_empty());
+                    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+                    return;
+                }
+            }
+            assert!(service.pending_agent_provider_tasks().is_empty());
             let mut offers = service.drain_provider_settlement_transition().side_effects.into_iter();
             assert!(matches!(offers.next(), Some(RuntimeSideEffect::SettleAgentProviderPersistence { work }) if work == send_phase));
             assert!(offers.next().is_none());
@@ -250,6 +436,12 @@ async fn qualify(scenario: Scenario) {
             else {
                 panic!("same approved inline writer query after lift");
             };
+            if short_deadline.is_some() {
+                let now = crate::runtime::current_unix_millis();
+                let resumed_deadline = service.agent_turn_ledger().turn(id).unwrap().deadline_at_unix_millis;
+                assert!(resumed_deadline > now);
+                assert!(resumed_deadline <= now + 1000, "capacity waiting cannot renew the allowance");
+            }
             let grant = tokio::task::spawn_blocking(move || query.execute()).await.unwrap();
             assert!(grant.writer_claimed_for_tests());
             if scenario == Scenario::SendPublicationFault {

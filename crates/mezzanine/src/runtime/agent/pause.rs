@@ -118,6 +118,11 @@ impl RuntimeSessionService {
                 .cloned()
                 .ok_or_else(|| MezError::conflict("retained pause task unavailable"))?;
             self.ensure_completion_required_gates_ready(turn_id)?;
+            let persistence_capacity_wait = self
+                .agent
+                .agent_provider_persistence_generations
+                .get(turn_id)
+                .is_some_and(|owner| owner.budget_capacity_parked && owner.matches_turn(&turn));
             if self.budget_provider_claim_is_quiescent(turn_id) {
                 // No request has been issued from this positive hold. Resume
                 // removes only the human reason; the original worker still
@@ -257,8 +262,17 @@ impl RuntimeSessionService {
             }
             self.record_completion_human_resume(turn_id, generation)?;
             self.prepare_completion_continuation_handoff(turn_id)?;
+            // The withdrawn writer no longer owns the Running ledger entry.
+            // Ordinary startup must resume it only when the scheduler selects it.
+            if persistence_capacity_wait && turn.state == AgentTurnState::Running {
+                self.agent_turn_ledger_mut()
+                    .finish_turn(turn_id, AgentTurnState::Blocked)?;
+            }
             self.agent.agent_scheduler = resumed_scheduler;
-            if !pending_dependencies && turn.state == AgentTurnState::Running {
+            if !persistence_capacity_wait
+                && !pending_dependencies
+                && turn.state == AgentTurnState::Running
+            {
                 resumed_provider = Some(turn_id.to_string());
             }
         }

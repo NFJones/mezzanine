@@ -4313,6 +4313,7 @@ impl RuntimeSessionService {
                     budget_reoffer_queued: false,
                     budget_retry_after: None,
                     budget_held: false,
+                    budget_capacity_parked: false,
                     budget_notice_projection: 0,
                     budget_notice_root_policy: 0,
                     budget_notice_pending: false,
@@ -4861,6 +4862,12 @@ impl RuntimeSessionService {
         {
             return Ok(());
         }
+        self.restart_agent_turn_active_clock(turn_id, now_ms)
+    }
+
+    /// Resume active accounting after the caller proves its pause gates. A
+    /// read-only budget probe counts as active even without a scheduler slot.
+    fn restart_agent_turn_active_clock(&mut self, turn_id: &str, now_ms: u64) -> Result<()> {
         let Some(parked_at_ms) = self
             .agent
             .agent_turn_peer_wait_started_at_ms
