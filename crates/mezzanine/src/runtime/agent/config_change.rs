@@ -40,8 +40,21 @@ pub(crate) struct RuntimeConfigEffectExecution {
     execution: AgentTurnExecution,
     eligible: bool,
     theme_batch: bool,
+    pub(in crate::runtime::agent) approval: Option<ApprovedConfigEffect>,
     pub(in crate::runtime::agent) budget_offer: std::sync::Arc<()>,
     pub(in crate::runtime::agent) budget_claim: RuntimeBudgetEffectClaim,
+}
+
+/// Exact decision and proposal, independent of the accounting writer grant.
+#[derive(Debug)]
+pub(in crate::runtime::agent) struct ApprovedConfigEffect {
+    pub request: super::BlockedApprovalRequest,
+    pub occurrence: std::sync::Arc<()>,
+    pub controller: mez_core::ids::ClientId,
+    pub action: AgentAction,
+    pub target: std::path::PathBuf,
+    pub result_index: usize,
+    pub policy: PermissionPolicy,
 }
 
 impl RuntimeConfigEffectExecution {
@@ -75,6 +88,23 @@ impl RuntimeConfigEffectExecution {
             execution,
             eligible,
             theme_batch,
+            approval: None,
+            budget_offer: std::sync::Arc::new(()),
+            budget_claim: RuntimeBudgetEffectClaim::new(),
+        }
+    }
+
+    pub(in crate::runtime::agent) fn approved(
+        turn: AgentTurnRecord,
+        execution: AgentTurnExecution,
+        approval: ApprovedConfigEffect,
+    ) -> Self {
+        Self {
+            turn,
+            execution,
+            eligible: true,
+            theme_batch: false,
+            approval: Some(approval),
             budget_offer: std::sync::Arc::new(()),
             budget_claim: RuntimeBudgetEffectClaim::new(),
         }
@@ -84,6 +114,42 @@ impl RuntimeConfigEffectExecution {
     pub(in crate::runtime::agent) fn next_budget_effect(&self) -> Result<Vec<AgentAction>> {
         if !self.eligible {
             return Ok(Vec::new());
+        }
+        if let Some(approved) = &self.approval {
+            let action = &approved.action;
+            let valid = self
+                .execution
+                .action_results
+                .get(approved.result_index)
+                .is_some_and(|r| {
+                    r.action_id == action.id
+                        && r.action_type == "config_change"
+                        && r.status == ActionStatus::Blocked
+                        && r.turn_id == self.turn.turn_id
+                        && r.agent_id == self.turn.agent_id
+                })
+                && self
+                    .execution
+                    .action_results
+                    .iter()
+                    .filter(|r| r.action_id == action.id)
+                    .count()
+                    == 1
+                && self
+                    .execution
+                    .response
+                    .action_batch
+                    .as_ref()
+                    .is_some_and(|batch| {
+                        let mut matches = batch.actions.iter().filter(|a| a.id == action.id);
+                        matches.next() == Some(action) && matches.next().is_none()
+                    });
+            if !valid {
+                return Err(MezError::conflict(
+                    "approved config result differs from its original slot",
+                ));
+            }
+            return Ok(vec![action.clone()]);
         }
         let mut actions = Vec::new();
         let mut ids = std::collections::BTreeSet::new();
@@ -670,6 +736,7 @@ impl RuntimeSessionService {
             caller_client_id,
             approval_state,
             None,
+            None,
         )
     }
 
@@ -680,6 +747,7 @@ impl RuntimeSessionService {
         caller_client_id: &mez_core::ids::ClientId,
         approval_state: &str,
         permit: Option<&RuntimeBudgetConfigEffectPermit>,
+        approved_target: Option<&std::path::Path>,
     ) -> Result<ActionResult> {
         self.require_config_effect_permit(turn, std::slice::from_ref(action), permit)?;
         let AgentActionPayload::ConfigChange {
@@ -746,7 +814,7 @@ impl RuntimeSessionService {
                 "host-access can only be selected directly by the primary user",
             )?);
         }
-        let persist_path = self.ensure_agent_config_change_persist_path()?;
+        let persist_path = self.ensure_agent_config_change_persist_path(approved_target)?;
         let signature = match runtime_config_change_signature(action, &persist_path) {
             Ok(signature) => signature,
             Err(error) => {
@@ -1034,7 +1102,7 @@ impl RuntimeSessionService {
             }
         }
         let preparation = (|| -> Result<_> {
-            let persist_path = self.ensure_agent_config_change_persist_path()?;
+            let persist_path = self.ensure_agent_config_change_persist_path(None)?;
             let mut pending = Vec::new();
             let mut duplicates = Vec::new();
             for (index, action) in actions {
@@ -1193,14 +1261,8 @@ impl RuntimeSessionService {
         Ok(executed)
     }
 
-    /// Ensures model-authored configuration changes have a persistent user
-    /// config file target before they are applied live.
-    ///
-    /// The model-facing `config_change` action intentionally does not let the
-    /// model choose arbitrary files. The runtime selects the active primary
-    /// config layer when one exists, or creates the default private config file
-    /// under the configured Mezzanine config root.
-    fn ensure_agent_config_change_persist_path(&mut self) -> Result<std::path::PathBuf> {
+    /// Resolves the configured primary destination without creating any files.
+    pub(super) fn agent_config_change_target(&self) -> Result<Option<std::path::PathBuf>> {
         if let Some(path) = self
             .integration
             .config_layers()
@@ -1208,6 +1270,42 @@ impl RuntimeSessionService {
             .find(|layer| layer.scope == ConfigScope::Primary && layer.path.is_some())
             .and_then(|layer| layer.path.clone())
         {
+            return Ok(Some(path));
+        }
+        self.integration
+            .config_root()
+            .map(|root| {
+                let paths = ConfigPaths::from_root(root.to_owned());
+                Ok(paths
+                    .select_primary_file()?
+                    .unwrap_or_else(|| paths.default_primary_file()))
+            })
+            .transpose()
+    }
+
+    /// Ensures model-authored configuration changes have a persistent user
+    /// config file target before they are applied live.
+    ///
+    /// The model-facing `config_change` action intentionally does not let the
+    /// model choose arbitrary files. The runtime selects the active primary
+    /// config layer when one exists, or creates the default private config file
+    /// under the configured Mezzanine config root.
+    fn ensure_agent_config_change_persist_path(
+        &mut self,
+        approved_target: Option<&std::path::Path>,
+    ) -> Result<std::path::PathBuf> {
+        if let Some(path) = self
+            .integration
+            .config_layers()
+            .iter()
+            .find(|layer| layer.scope == ConfigScope::Primary && layer.path.is_some())
+            .and_then(|layer| layer.path.clone())
+        {
+            if approved_target.is_some_and(|expected| expected != path) {
+                return Err(MezError::conflict(
+                    "approved primary config destination changed",
+                ));
+            }
             return Ok(path);
         }
         let root = self
@@ -1219,7 +1317,13 @@ impl RuntimeSessionService {
                 "config_change persistence requires a configured config root or primary config file",
             )
         })?;
-        let path = ConfigPaths::from_root(root).ensure_default_config()?;
+        let paths = ConfigPaths::from_root(root);
+        let path = if let Some(expected) = approved_target {
+            paths.ensure_selected_primary_config(expected)?;
+            expected.to_owned()
+        } else {
+            paths.ensure_default_config()?
+        };
         let format = ConfigFormat::from_path(&path)?;
         let text = fs::read_to_string(&path)?;
         self.integration.config_layers_mut().push(ConfigLayer {
@@ -1321,6 +1425,30 @@ impl RuntimeSessionService {
             &source.next_budget_effect()?,
             Some(&permit),
         )?;
+        if let Some(approved) = &source.approval {
+            // A transferred claim is spent even if the executor returns an
+            // error with uncertain effects. Do not re-enter the Blocked slot.
+            source.eligible = false;
+            self.agent
+                .blocked_agent_approval_refs
+                .remove(&approved.request.id);
+            let result = self.execute_config_change_action_with_permit(
+                &source.turn,
+                &approved.action,
+                &approved.controller,
+                "approved",
+                Some(&permit),
+                Some(&approved.target),
+            )?;
+            source.execution.action_results[approved.result_index] = result;
+            source.execution.terminal_state = runtime_agent_turn_state_from_action_results(
+                &source.execution.action_results,
+                source.execution.final_turn,
+            );
+            #[cfg(test)]
+            self.take_config_phase_fault_for_tests(&source.turn.turn_id, "after_result")?;
+            return Ok(1);
+        }
         self.execute_config_effect_step(source, Some(&permit))
     }
 
@@ -1465,6 +1593,7 @@ impl RuntimeSessionService {
                 &controller,
                 approval_state,
                 permit,
+                None,
             )?;
             #[cfg(test)]
             self.take_config_phase_fault_for_tests(&turn.turn_id, "after_result")?;

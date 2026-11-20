@@ -701,6 +701,10 @@ impl RuntimeSessionService {
         for id in ids {
             let source = &self.agent.retained_config_continuations[&id];
             let original = source.response.turn.clone();
+            let generation = self.agent_provider_persistence_generation(&id);
+            if generation.is_some() && !self.budget_persistence_claim_is_quiescent(&id) {
+                continue;
+            }
             if !self.retained_config_binding_current(&original) {
                 if let Some(current) = self.agent_turn_ledger().turn(&id).cloned()
                     && matches!(
@@ -728,6 +732,10 @@ impl RuntimeSessionService {
                         &current,
                         AgentTurnState::Interrupted,
                     )?;
+                }
+                if let Some(generation) = generation {
+                    self.retire_queued_provider_settlement(&id, generation);
+                    self.clear_agent_provider_persistence_generation(&id, generation);
                 }
                 self.agent.retained_config_continuations.remove(&id);
                 resumed = resumed.saturating_add(1);
@@ -759,19 +767,28 @@ impl RuntimeSessionService {
                     &original,
                     &source.response.execution,
                 )
-            };
+            }
+            .and_then(|()| self.validate_config_phase_approval(source))
+            .and_then(|()| {
+                if generation.is_none()
+                    && source
+                        .config
+                        .as_ref()
+                        .is_some_and(|config| config.approval.is_some())
+                {
+                    return Err(super::super::MezError::invalid_state(
+                        "approved config lost its original persistence phase",
+                    ));
+                }
+                Ok(())
+            });
             if let Err(error) = validation {
-                let profile = source.response.model_profile.clone();
-                let provider = source.response.provider_id.clone();
-                self.fail_agent_turn_after_provider_completion_application_error(
-                    &original,
-                    &provider,
-                    Some(&profile),
-                    &error,
-                );
+                if let Some(source) = self.agent.retained_config_continuations.remove(&id) {
+                    self.retain_config_phase_error(source, &error);
+                }
                 continue;
             }
-            if self.agent_provider_persistence_generation(&id).is_some() {
+            if generation.is_some() {
                 continue;
             }
             // Actor serialization makes the checked remove exclusive. The

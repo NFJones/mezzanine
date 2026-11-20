@@ -7,6 +7,7 @@ use crate::runtime::RuntimeBudgetNativeClaimPreparation;
 use futures_util::FutureExt;
 use mez_agent::token_budget::TokenLimit;
 
+mod approved;
 mod entry;
 mod failures;
 mod lifecycle;

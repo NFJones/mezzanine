@@ -112,6 +112,13 @@ impl RuntimeSessionService {
             }
         }
 
+        if request.method == "approval/decide"
+            && let Some(id) =
+                runtime_json_string_field(request.params.as_deref().unwrap_or("{}"), "approval_id")
+            && let Err(error) = self.check_budget_config_approval_decision(&id)
+        {
+            return runtime_json_rpc_error(&request.id, error.kind(), error.message());
+        }
         let response = if let Some(audit_log) = self.persistence.audit_log_mut() {
             dispatch_control_request_with_approvals_and_audit(
                 body,
@@ -173,6 +180,7 @@ impl RuntimeSessionService {
             if matches!(decision_kind, Some(ApprovalDecision::Approve))
                 && let Some(approval) = decided_approval.as_ref()
             {
+                self.capture_config_decision_policy(&approval_id);
                 match self.resume_approved_blocked_agent_action(
                     &approval_id,
                     approval,

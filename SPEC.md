@@ -16724,6 +16724,15 @@ transfer gates. Disabled assembly retains legacy execution. This staged service
 port does not establish supervised config transport, retained approvals, held-time
 allowances, automatic release or production activation.
 
+For an approved model-authored configuration change, approval and scheduler
+reacquisition MUST NOT stand in for accounting-writer admission. The staged
+config lane MUST retain the exact approved Blocked occurrence and revalidate
+the original decision, controller, policy, binding and canonical source before
+preparation and transfer. A numeric denial leaves that occurrence unissued;
+an issued write settles through approval completion, not response replay or
+sibling selection. Its actual result MUST be retained before fallible
+publication. These checks do not gate direct human configuration commands.
+
 The staged metadata-effect service port for skill discovery/loading, MCP
 directory lookup and agent discovery MUST bind each writer grant to the
 original nonclone family pass and its exact next action. Skill claims MUST NOT

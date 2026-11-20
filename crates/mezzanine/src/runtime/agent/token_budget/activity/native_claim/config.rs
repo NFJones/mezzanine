@@ -38,6 +38,19 @@ impl RuntimeBudgetConfigEffectPermit {
     }
 }
 
+impl RuntimeBudgetNativeClaim {
+    /// A stale callback is not authority even to refuse the current pass.
+    pub(in crate::runtime::agent) fn matches_config_source(
+        &self,
+        source: &RuntimeConfigEffectExecution,
+    ) -> bool {
+        matches!(&self.source, ClaimSource::Config { offer }
+            if offer.ptr_eq(&Arc::downgrade(&source.budget_offer)))
+            && self.reservation.intent == source.budget_claim
+            && self.read.work.turn == source.turn
+    }
+}
+
 impl RuntimeSessionService {
     /// Captures a query without SQLite/config I/O. Caller must retain the
     /// original pass across supervised execution of the returned nonclone work.
@@ -92,6 +105,9 @@ impl RuntimeSessionService {
         source: &mut RuntimeConfigEffectExecution,
         claim: RuntimeBudgetNativeClaim,
     ) -> crate::error::Result<Option<usize>> {
+        if !claim.matches_config_source(source) {
+            return Ok(None);
+        }
         let RuntimeBudgetNativeClaim {
             read,
             mut reservation,
@@ -101,12 +117,6 @@ impl RuntimeSessionService {
         let ClaimSource::Config { offer } = origin else {
             return Ok(None);
         };
-        if !offer.ptr_eq(&Arc::downgrade(&source.budget_offer))
-            || reservation.intent != source.budget_claim
-            || read.work.turn != source.turn
-        {
-            return Ok(None);
-        }
         let transaction_ok = read.observed.is_ok();
         let numerically_denied = read.observed.as_ref().is_ok_and(|state| {
             state.limits.is_some_and(|limits| {

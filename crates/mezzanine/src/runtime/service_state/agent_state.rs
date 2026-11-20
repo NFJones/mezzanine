@@ -252,7 +252,7 @@ pub(crate) struct PaneDescriptor {
 ///
 /// The type keeps related data explicit so callers can inspect and move
 /// structured runtime state without parsing display text.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct BlockedAgentApprovalRef {
     /// Stores the turn id value for this data structure.
     ///
@@ -264,6 +264,14 @@ pub(crate) struct BlockedAgentApprovalRef {
     /// The field is part of structured state exchanged across this module
     /// boundary and should remain aligned with the owning type invariant.
     pub(crate) action_id: String,
+    /// Allocation identity of this live approval continuation (not its audit ID).
+    pub(crate) occurrence: std::sync::Arc<()>,
+    /// Original config proposal, captured before any approval or reacquisition.
+    pub(crate) config_action: Option<mez_agent::AgentAction>,
+    /// Original primary destination, selected without creating configuration.
+    pub(crate) config_target: Option<std::path::PathBuf>,
+    /// Policy under which the actual decision was accepted, never recaptured at reacquisition.
+    pub(crate) config_decision_policy: Option<mez_agent::permissions::PermissionPolicy>,
     /// Immutable original native filesystem domain, minted when blocked.
     /// This is routing provenance, never approval or a substitute for its exact
     /// source proof. Losing that proof must reject rather than choose a shell.

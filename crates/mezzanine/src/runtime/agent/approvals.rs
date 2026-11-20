@@ -120,6 +120,28 @@ impl RuntimeSessionService {
                 BlockedAgentApprovalRef {
                     turn_id: turn.turn_id.clone(),
                     action_id: result.action_id.clone(),
+                    occurrence: std::sync::Arc::new(()),
+                    config_decision_policy: None,
+                    config_target: if self.runtime_budget_assembly_enabled()
+                        && result.action_type == "config_change"
+                    {
+                        self.agent_config_change_target().ok().flatten()
+                    } else {
+                        None
+                    },
+                    config_action: execution.response.action_batch.as_ref().and_then(|batch| {
+                        batch
+                            .actions
+                            .iter()
+                            .find(|action| {
+                                action.id == result.action_id
+                                    && matches!(
+                                        action.payload,
+                                        AgentActionPayload::ConfigChange { .. }
+                                    )
+                            })
+                            .cloned()
+                    }),
                     native_filesystem_domain,
                     sandbox_bypass_after_approval: sandbox_bypass_action_id
                         == Some(result.action_id.as_str())
@@ -381,6 +403,12 @@ impl RuntimeSessionService {
                         "policy-resolved blocked approval requires an attached primary client",
                     )
                 })?;
+            if self
+                .check_budget_config_approval_decision(&approval_id)
+                .is_err()
+            {
+                continue;
+            }
             let decided = self
                 .integration
                 .blocked_approvals_mut()
@@ -392,6 +420,7 @@ impl RuntimeSessionService {
                     current_unix_seconds(),
                 )?
                 .clone();
+            self.capture_config_decision_policy(&approval_id);
             let count =
                 self.resume_approved_blocked_agent_action(&approval_id, &decided, &controller)?;
             let count = count.unwrap_or(0);
@@ -450,6 +479,12 @@ impl RuntimeSessionService {
                         "policy-resolved blocked approval requires an attached primary client",
                     )
                 })?;
+            if self
+                .check_budget_config_approval_decision(&approval_id)
+                .is_err()
+            {
+                continue;
+            }
             let decided = self
                 .integration
                 .blocked_approvals_mut()
@@ -461,6 +496,7 @@ impl RuntimeSessionService {
                     current_unix_seconds(),
                 )?
                 .clone();
+            self.capture_config_decision_policy(&approval_id);
             let count = self
                 .resume_approved_blocked_agent_action(&approval_id, &decided, &controller)?
                 .unwrap_or(0);
@@ -630,6 +666,63 @@ impl RuntimeSessionService {
         }
     }
 
+    /// Do not consume an irreversible decision while an earlier config owns
+    /// this turn. The pending request can still be decided after settlement.
+    pub(crate) fn check_budget_config_approval_decision(&self, approval_id: &str) -> Result<()> {
+        if !self.runtime_budget_assembly_enabled() {
+            return Ok(());
+        }
+        let Some(reference) = self.agent.blocked_agent_approval_refs.get(approval_id) else {
+            return Ok(());
+        };
+        let turn_id = &reference.turn_id;
+        if self
+            .agent
+            .retained_config_continuations
+            .contains_key(turn_id)
+            || self
+                .agent
+                .blocked_agent_approval_refs
+                .iter()
+                .any(|(id, other)| {
+                    id != approval_id
+                        && other.turn_id == *turn_id
+                        && other.config_decision_policy.is_some()
+                })
+            || (reference.config_action.is_some()
+                && self
+                    .agent_turn_ledger()
+                    .turn(turn_id)
+                    .is_none_or(|turn| turn.state != AgentTurnState::Blocked))
+        {
+            return Err(MezError::conflict(
+                "configuration approval is waiting for the current action to settle",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Snapshot the policy at successful decision ingress, before scheduling
+    /// can yield. Do not refresh it on reacquisition or on a duplicate reply.
+    pub(crate) fn capture_config_decision_policy(&mut self, approval_id: &str) {
+        if !self.runtime_budget_assembly_enabled() {
+            return;
+        }
+        let Some(reference) = self.agent.blocked_agent_approval_refs.get(approval_id) else {
+            return;
+        };
+        if reference.config_action.is_none() || reference.config_decision_policy.is_some() {
+            return;
+        }
+        let Some(turn) = self.agent_turn_ledger().turn(&reference.turn_id) else {
+            return;
+        };
+        let policy = self.permission_policy_for_turn(turn);
+        if let Some(reference) = self.agent.blocked_agent_approval_refs.get_mut(approval_id) {
+            reference.config_decision_policy = Some(policy);
+        }
+    }
+
     /// Resumes one decided action after its turn fairly reacquires capacity.
     ///
     /// Returns `true` when a retained approved or redirected action was
@@ -642,6 +735,9 @@ impl RuntimeSessionService {
         if self.agent_turn_is_human_paused(turn_id) {
             return Ok(false);
         }
+        let budgeted = self.runtime_budget_assembly_enabled();
+        // This is a fresh projection of live references, not an ownership
+        // table. Taking its list must never consume the original approval.
         let approval_ids = self
             .blocked_agent_approval_ids_by_turn()
             .remove(turn_id)
@@ -660,13 +756,20 @@ impl RuntimeSessionService {
         let Some((approval_id, approval)) = decided else {
             return Ok(false);
         };
+        let staged_config = budgeted
+            && approval.action_kind == "config_change"
+            && approval.decision == Some(mez_agent::permissions::ApprovalDecision::Approve);
         match approval.decision {
             Some(mez_agent::permissions::ApprovalDecision::Approve) => {
                 let controller = approval
                     .decided_by_client_id
                     .as_deref()
                     .and_then(mez_core::ids::ClientId::opaque)
-                    .or_else(|| self.session.layout_owner_client_id().cloned())
+                    .or_else(|| {
+                        (!staged_config)
+                            .then(|| self.session.layout_owner_client_id().cloned())
+                            .flatten()
+                    })
                     .ok_or_else(|| {
                         MezError::invalid_state(
                             "approved action resumption requires an attached client identity",
@@ -749,6 +852,31 @@ impl RuntimeSessionService {
             .ok_or_else(|| {
                 MezError::invalid_state("blocked approval does not match an action result")
             })?;
+        if self.runtime_budget_assembly_enabled()
+            && (approval.action_kind == "config_change"
+                || approval_ref.config_action.is_some()
+                || action.action_type() == "config_change")
+        {
+            let result = &execution.action_results[result_index];
+            if approval.action_kind != "config_change"
+                || approval_ref.config_action.as_ref() != Some(&action)
+                || action.action_type() != "config_change"
+                || result.action_type != "config_change"
+                || result.turn_id != turn.turn_id
+                || result.agent_id != turn.agent_id
+                || batch.actions.iter().filter(|a| a.id == action.id).count() != 1
+                || execution
+                    .action_results
+                    .iter()
+                    .filter(|r| r.action_id == action.id)
+                    .count()
+                    != 1
+            {
+                return Err(MezError::conflict(
+                    "approved config does not match its original action and result",
+                ));
+            }
+        }
         if execution.action_results[result_index].status != ActionStatus::Blocked {
             return Ok(None);
         }
@@ -786,6 +914,18 @@ impl RuntimeSessionService {
             )?;
             self.start_ready_agent_turns()?;
             return Ok(Some(1));
+        }
+        if self.runtime_budget_assembly_enabled()
+            && matches!(action.payload, AgentActionPayload::ConfigChange { .. })
+        {
+            return self.stage_approved_budget_config(
+                turn,
+                execution,
+                approval,
+                approval_ref,
+                caller_client_id,
+                result_index,
+            );
         }
         let retained_permission_evaluation = execution.action_results[result_index]
             .permission_evaluation
@@ -1181,6 +1321,17 @@ impl RuntimeSessionService {
             }
             _ => return Ok(None),
         }
+        self.finish_approved_action_execution(&turn, execution, approval_id, result_index)
+    }
+
+    /// Common approval settlement, after the original effect has been issued.
+    pub(super) fn finish_approved_action_execution(
+        &mut self,
+        turn: &AgentTurnRecord,
+        mut execution: AgentTurnExecution,
+        approval_id: &str,
+        result_index: usize,
+    ) -> Result<Option<usize>> {
         self.agent.blocked_agent_approval_refs.remove(approval_id);
         execution.terminal_state = runtime_agent_turn_state_from_action_results(
             &execution.action_results,
@@ -1188,7 +1339,7 @@ impl RuntimeSessionService {
         );
         self.flush_ordered_provider_headers(&turn.pane_id, &execution)?;
         #[cfg(test)]
-        if matches!(action.payload, AgentActionPayload::SendMessage { .. })
+        if execution.action_results[result_index].action_type == "send_message"
             && std::mem::take(&mut self.agent.fail_next_approved_message_late_publication)
         {
             return Err(MezError::invalid_state(
@@ -1204,6 +1355,28 @@ impl RuntimeSessionService {
                 runtime_agent_turn_state_name(execution.terminal_state)
             ),
         )?;
+        if self.runtime_budget_assembly_enabled()
+            && execution.terminal_state == AgentTurnState::Blocked
+            && (execution.action_results[result_index].action_type == "config_change"
+                || execution.action_results.iter().any(|result| {
+                    result.status == ActionStatus::Blocked && result.action_type == "config_change"
+                }))
+        {
+            // Keep the other approval occurrences pending. Publish this
+            // result now; the next approval must not have to recover it.
+            self.append_action_result_context_if_absent(
+                &turn.turn_id,
+                &execution.action_results[result_index],
+            )?;
+            self.agent_turn_executions_mut()
+                .insert(turn.turn_id.clone(), execution);
+            self.agent.agent_scheduler.block_running(&turn.turn_id)?;
+            self.agent_turn_ledger_mut()
+                .finish_turn(&turn.turn_id, AgentTurnState::Blocked)?;
+            self.reconcile_active_turn_sleep_inhibition();
+            self.start_ready_agent_turns()?;
+            return Ok(Some(1));
+        }
         if execution.terminal_state == AgentTurnState::Running
             && runtime_execution_ready_for_provider_continuation(&execution)
         {
@@ -1225,10 +1398,10 @@ impl RuntimeSessionService {
         ) {
             let transcript_execution = execution.clone();
             let _ =
-                self.persist_runtime_agent_turn_execution_transcript(&turn, &transcript_execution)?;
-            self.emit_subagent_task_result_for_execution(&turn, &execution)?;
+                self.persist_runtime_agent_turn_execution_transcript(turn, &transcript_execution)?;
+            self.emit_subagent_task_result_for_execution(turn, &execution)?;
             self.complete_running_agent_turn_and_start_ready(
-                &turn,
+                turn,
                 execution.terminal_state,
                 "approval_resume_settled",
             )?;

@@ -1,7 +1,7 @@
 //! Accepted root observations wake original numeric holds, never grant effects.
 use super::*;
 
-async fn observe(service: &mut RuntimeSessionService, turn: &str) {
+pub(super) async fn observe(service: &mut RuntimeSessionService, turn: &str) {
     let work = service.prepare_budget_activity_read(turn).unwrap().unwrap();
     let read = tokio::task::spawn_blocking(move || work.execute())
         .await

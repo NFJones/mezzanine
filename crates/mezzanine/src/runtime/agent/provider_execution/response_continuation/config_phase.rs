@@ -6,12 +6,146 @@
 use super::{ConfigContinuation, ResponseContinuation};
 use crate::error::{MezError, Result};
 use crate::runtime::agent::RuntimeSessionService;
+use crate::runtime::agent::config_change::{ApprovedConfigEffect, RuntimeConfigEffectExecution};
 use crate::runtime::{
-    RuntimeAgentProviderPersistenceWork, RuntimeBudgetNativeClaim,
+    BlockedAgentApprovalRef, RuntimeAgentProviderPersistenceWork, RuntimeBudgetNativeClaim,
     RuntimeBudgetNativeClaimPreparation,
 };
 
 impl RuntimeSessionService {
+    /// Reacquisition owns the turn, not the write. Retain the exact approved
+    /// occurrence in the ordinary persistence lane without entering its suffix.
+    pub(in crate::runtime::agent) fn stage_approved_budget_config(
+        &mut self,
+        turn: mez_agent::AgentTurnRecord,
+        execution: mez_agent::AgentTurnExecution,
+        request: &mez_agent::permissions::BlockedApprovalRequest,
+        reference: BlockedAgentApprovalRef,
+        controller: &mez_core::ids::ClientId,
+        result_index: usize,
+    ) -> Result<Option<usize>> {
+        if let Some(source) = self.agent.retained_config_continuations.get(&turn.turn_id) {
+            if source
+                .config
+                .as_ref()
+                .and_then(|config| config.approval.as_ref())
+                .is_some_and(|approval| {
+                    std::sync::Arc::ptr_eq(&approval.occurrence, &reference.occurrence)
+                        && approval.request == *request
+                        && approval.controller == *controller
+                })
+            {
+                return Ok(Some(1));
+            }
+            return Err(MezError::conflict(
+                "another config continuation owns this turn",
+            ));
+        }
+        if !self.persistence_budget_subject_is_current(&turn)
+            || self
+                .agent_provider_persistence_generation(&turn.turn_id)
+                .is_some()
+        {
+            return Err(MezError::conflict(
+                "approved config turn is not available for issuance",
+            ));
+        }
+        let profile = self
+            .agent_turn_model_profile(&turn.turn_id)
+            .cloned()
+            .ok_or_else(|| {
+                MezError::invalid_state("approved config turn has no retained model profile")
+            })?;
+        let action = reference
+            .config_action
+            .ok_or_else(|| MezError::conflict("approved config has no original proposal"))?;
+        let target = reference
+            .config_target
+            .ok_or_else(|| MezError::conflict("approved config has no original destination"))?;
+        let config = RuntimeConfigEffectExecution::approved(
+            turn.clone(),
+            execution.clone(),
+            ApprovedConfigEffect {
+                request: request.clone(),
+                occurrence: reference.occurrence,
+                controller: controller.clone(),
+                action,
+                target,
+                result_index,
+                policy: reference.config_decision_policy.ok_or_else(|| {
+                    MezError::conflict("approved config has no decision-time policy")
+                })?,
+            },
+        );
+        let mut observations =
+            crate::runtime::agent::outcome::RuntimeTerminalActionObservations::default();
+        observations.observe(&execution);
+        let source = ConfigContinuation {
+            response: ResponseContinuation {
+                turn,
+                model_profile: profile,
+                provider_id: execution.response.provider.clone(),
+                execution,
+                observations,
+                defer_external_actions: true,
+            },
+            actions_before_config: 0,
+            config: Some(config),
+        };
+        self.validate_config_phase_source(&source)?;
+        self.validate_config_phase_approval(&source)?;
+        self.retain_budget_config_phase(source).map(|_| Some(1))
+    }
+
+    /// Live approval and policy remain independent of the writer's snapshot.
+    pub(in crate::runtime::agent::provider_execution) fn validate_config_phase_approval(
+        &self,
+        source: &ConfigContinuation,
+    ) -> Result<()> {
+        use mez_agent::permissions::{ApprovalDecision, BlockedApprovalState};
+        let Some(config) = &source.config else {
+            return Ok(());
+        };
+        let Some(approval) = &config.approval else {
+            return Ok(());
+        };
+        let turn = &config.turn;
+        let request = &approval.request;
+        let current = self.permission_policy_for_turn(turn);
+        let original = &approval.policy;
+        if request.state != BlockedApprovalState::Approved
+            || request.decision != Some(ApprovalDecision::Approve)
+            || request.action_kind != "config_change"
+            || request.requesting_agent_id != turn.agent_id
+            || request.pane_id != turn.pane_id
+            || request.decided_by_client_id.as_deref() != Some(approval.controller.as_str())
+            || !self.session.is_attached_primary(&approval.controller)
+            || self.agent_config_change_target()?.as_ref() != Some(&approval.target)
+            || self.blocked_approvals().get(&request.id) != Some(request)
+            || !self
+                .agent
+                .blocked_agent_approval_refs
+                .get(&request.id)
+                .is_some_and(|reference| {
+                    std::sync::Arc::ptr_eq(&reference.occurrence, &approval.occurrence)
+                        && reference.turn_id == turn.turn_id
+                        && reference.action_id == approval.action.id
+                        && reference.config_action.as_ref() == Some(&approval.action)
+                        && reference.config_target.as_ref() == Some(&approval.target)
+                })
+            || current.preset != original.preset
+            || current.approval_policy != original.approval_policy
+            || current.approval_bypass() != original.approval_bypass()
+            || current.rules() != original.rules()
+            || current.trusted_directories != original.trusted_directories
+        {
+            return Err(MezError::conflict(
+                "approved config no longer has its original authority",
+            ));
+        }
+        config.next_budget_effect().map(|_| ())
+    }
+
     /// Direct owner-port fixture: no response re-ingestion or cache-derived pass.
     #[cfg(test)]
     pub(crate) async fn apply_config_entry_for_tests(
@@ -291,25 +425,13 @@ impl RuntimeSessionService {
         offered: &RuntimeAgentProviderPersistenceWork,
     ) -> RuntimeBudgetNativeClaimPreparation {
         let id = &offered.turn.turn_id;
-        if self
-            .agent
-            .retained_config_continuations
-            .get(id)
-            .is_none_or(|source| self.validate_config_phase_source(source).is_err())
-        {
-            return RuntimeBudgetNativeClaimPreparation::Refused;
-        }
         if !self.persistence_budget_subject_is_current(&offered.turn)
             || self.session.layout_owner_client_id().is_none()
             || self.agent_provider_failure_is_refused(id)
         {
             return RuntimeBudgetNativeClaimPreparation::Refused;
         }
-        let Some(owner) = self
-            .agent
-            .agent_provider_persistence_generations
-            .get_mut(id)
-        else {
+        let Some(owner) = self.agent.agent_provider_persistence_generations.get(id) else {
             return RuntimeBudgetNativeClaimPreparation::Refused;
         };
         if owner.budget_work.as_deref() != Some(offered) || !owner.issuance.unclaimed() {
@@ -325,6 +447,32 @@ impl RuntimeSessionService {
         {
             return RuntimeBudgetNativeClaimPreparation::Refused;
         }
+        let Some(source) = self.agent.retained_config_continuations.get(id) else {
+            return RuntimeBudgetNativeClaimPreparation::Refused;
+        };
+        if source
+            .config
+            .as_ref()
+            .is_none_or(|config| owner.budget_claim.as_ref() != Some(&config.budget_claim))
+        {
+            return RuntimeBudgetNativeClaimPreparation::Refused;
+        }
+        if let Err(error) = self
+            .validate_config_phase_source(source)
+            .and_then(|()| self.validate_config_phase_approval(source))
+        {
+            if let Some(source) = self.agent.retained_config_continuations.remove(id) {
+                self.retain_config_phase_error(source, &error);
+            }
+            return RuntimeBudgetNativeClaimPreparation::Refused;
+        }
+        let Some(owner) = self
+            .agent
+            .agent_provider_persistence_generations
+            .get_mut(id)
+        else {
+            return RuntimeBudgetNativeClaimPreparation::Refused;
+        };
         owner.budget_reoffer_queued = false;
         owner.budget_retry_after =
             Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
@@ -380,13 +528,17 @@ impl RuntimeSessionService {
                     && owner.issuance.unclaimed()
                     && source.config.as_ref().is_some_and(|config| {
                         owner.budget_claim.as_ref() == Some(&config.budget_claim)
+                            && claim.matches_config_source(config)
                     })
             });
         if !original_phase {
             self.agent.retained_config_continuations.insert(id, source);
             return Ok(false);
         }
-        if let Err(error) = self.validate_config_phase_source(&source) {
+        if let Err(error) = self
+            .validate_config_phase_source(&source)
+            .and_then(|()| self.validate_config_phase_approval(&source))
+        {
             self.retain_config_phase_error(source, &error);
             return Err(error);
         }
@@ -433,6 +585,29 @@ impl RuntimeSessionService {
             }
             Ok(true) => {
                 self.clear_agent_provider_persistence_pending(&id);
+                if let Some(approval) = source
+                    .config
+                    .as_ref()
+                    .and_then(|config| config.approval.as_ref())
+                {
+                    let approval_id = approval.request.id.clone();
+                    let index = approval.result_index;
+                    // The actual config outcome is already canonical. Revoke
+                    // the approval before any fallible display or continuation.
+                    let settled = self.finish_approved_action_execution(
+                        &source.response.turn,
+                        source.response.execution.clone(),
+                        &approval_id,
+                        index,
+                    );
+                    return match settled {
+                        Ok(_) => Ok(true),
+                        Err(error) => {
+                            self.retain_config_phase_error(source, &error);
+                            Err(error)
+                        }
+                    };
+                }
                 let pending = source.config.as_ref().map_or_else(
                     || Err(MezError::invalid_state("config pass disappeared")),
                     |config| config.next_budget_effect(),
@@ -492,7 +667,11 @@ impl RuntimeSessionService {
 
     /// Install original custody before owner-aware refusal. The obsolete
     /// transport generation is not responsible for reporting suffix errors.
-    fn retain_config_phase_error(&mut self, source: ConfigContinuation, error: &MezError) {
+    pub(in crate::runtime::agent::provider_execution) fn retain_config_phase_error(
+        &mut self,
+        source: ConfigContinuation,
+        error: &MezError,
+    ) {
         let turn = source.response.turn.clone();
         let profile = source.response.model_profile.clone();
         let provider = source.response.provider_id.clone();

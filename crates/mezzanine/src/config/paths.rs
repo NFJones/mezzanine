@@ -148,19 +148,14 @@ impl ConfigPaths {
     /// the owning module so callers receive typed results instead of relying
     /// on duplicated control-flow logic.
     pub fn ensure_default_config(&self) -> Result<PathBuf> {
-        ensure_private_dir(&self.root)?;
-        ensure_private_dir(
-            &self
-                .root
-                .join(crate::integrations::macros::MACROS_DIRECTORY_NAME),
-        )?;
+        self.ensure_config_directories()?;
 
         if let Some(path) = self.select_primary_file()? {
             return Ok(path);
         }
 
         let path = self.default_primary_file();
-        let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+        let file = match OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                 return self.select_primary_file()?.ok_or_else(|| {
@@ -169,10 +164,43 @@ impl ConfigPaths {
             }
             Err(error) => return Err(error.into()),
         };
+        Self::write_new_default_config(file, &path)?;
+        Ok(path)
+    }
+
+    /// Ensure only the previously selected primary file. Concurrent creation
+    /// is not authority to look up and adopt another destination.
+    pub(crate) fn ensure_selected_primary_config(&self, expected: &Path) -> Result<()> {
+        let selected = self.select_primary_file()?;
+        if selected.as_deref().is_some_and(|path| path == expected) {
+            return Ok(());
+        }
+        if selected.is_some() || expected != self.default_primary_file() {
+            return Err(MezError::conflict(
+                "approved primary config destination changed",
+            ));
+        }
+        self.ensure_config_directories()?;
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(expected)?;
+        Self::write_new_default_config(file, expected)
+    }
+
+    fn ensure_config_directories(&self) -> Result<()> {
+        ensure_private_dir(&self.root)?;
+        ensure_private_dir(
+            &self
+                .root
+                .join(crate::integrations::macros::MACROS_DIRECTORY_NAME),
+        )
+    }
+
+    fn write_new_default_config(mut file: fs::File, path: &Path) -> Result<()> {
         let default_config = initial_config_toml()?;
         file.write_all(default_config.as_bytes())?;
-        set_private_file_permissions(&path)?;
-        Ok(path)
+        set_private_file_permissions(path)
     }
 
     /// Runs the ensure default config async operation for this subsystem.
