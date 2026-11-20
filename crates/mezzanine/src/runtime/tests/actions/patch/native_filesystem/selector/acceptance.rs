@@ -153,6 +153,105 @@ fn assert_no_shell(fixture: &mut Fixture) {
     );
 }
 
+/// A real ambiguous hunk may quote runtime-looking source text after an earlier
+/// operation committed. Exact transfer must queue correction, preserve those
+/// receipts, and allow only a fresh anchored patch to finish the remaining edit.
+#[tokio::test(flavor = "current_thread")]
+async fn native_filesystem_ambiguous_source_excerpt_recovers_partial_patch() {
+    let source = "fn first() {\n    error(\"pane process not found\");\n}\n\nfn second() {\n    error(\"pane process not found\");\n}\n";
+    let fixture = selected_with_setup(mez_agent::ApprovalPolicy::FullAccess, |_, root| {
+        fs::write(root.join("input_delivery.rs"), source).unwrap();
+    });
+    let (mut fixture, _) = settle(fixture).await;
+    let partial = mez_agent::AgentAction {
+        id: "partial-with-source-excerpt".into(),
+        payload: mez_agent::AgentActionPayload::ApplyPatch {
+            patch: format!(
+                "*** Begin Patch\n*** Update File: {}\n@@\n-selected native data\n+earlier committed edit\n*** Update File: {}\n@@\n-    error(\"pane process not found\");\n+    error(\"replacement\");\n*** End Patch",
+                fixture.root.join("file").display(),
+                fixture.root.join("input_delivery.rs").display(),
+            ),
+            strip: None,
+        },
+    };
+    next_response(&mut fixture, vec![partial]);
+    let (mut fixture, raw) = settle(fixture).await;
+    assert_eq!(raw.result.certainty, NativeEffectCertainty::Partial);
+    assert_eq!(raw.receipts.len(), 1);
+    assert_eq!(raw.completed_operations, vec![0]);
+    // Queuing correction removes the live execution. Its settled result must
+    // remain once in canonical context for the next provider request.
+    let context = fixture
+        .service
+        .agent_turn_contexts()
+        .get(&fixture.turn.turn_id)
+        .unwrap();
+    let results = context
+        .blocks()
+        .iter()
+        .filter(|block| {
+            block.source == ContextSourceKind::ActionResult
+                && block.label == "action result partial-with-source-excerpt"
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(results.len(), 1);
+    let result = &results[0].content;
+    assert!(result.contains("native_patch_partial"), "{result}");
+    assert!(result.contains("HUNK_CONTEXT_AMBIGUOUS"), "{result}");
+    assert!(result.contains("pane process not found"), "{result}");
+    assert!(
+        result.contains("\"automatic_replay_allowed\":false"),
+        "{result}"
+    );
+    assert!(result.contains("confirmed_endpoints"), "{result}");
+    assert!(
+        fixture
+            .service
+            .agent_provider_task_is_pending(&fixture.turn.turn_id)
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("file")).unwrap(),
+        "earlier committed edit\n"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("input_delivery.rs")).unwrap(),
+        source
+    );
+
+    let corrected = mez_agent::AgentAction {
+        id: "fresh-anchored-patch".into(),
+        payload: mez_agent::AgentActionPayload::ApplyPatch {
+            patch: format!(
+                "*** Begin Patch\n*** Update File: {}\n@@ fn second() {{\n-    error(\"pane process not found\");\n+    error(\"replacement\");\n*** End Patch",
+                fixture.root.join("input_delivery.rs").display(),
+            ),
+            strip: None,
+        },
+    };
+    next_response(&mut fixture, vec![corrected]);
+    let (mut fixture, corrected) = settle(fixture).await;
+    assert_eq!(corrected.result.certainty, NativeEffectCertainty::Confirmed);
+    assert_eq!(corrected.receipts.len(), 1);
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("file")).unwrap(),
+        "earlier committed edit\n"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("input_delivery.rs")).unwrap(),
+        source.replacen(
+            "fn second() {\n    error(\"pane process not found\");",
+            "fn second() {\n    error(\"replacement\");",
+            1
+        ),
+    );
+    assert!(
+        fixture
+            .service
+            .agent_provider_task_is_pending(&fixture.turn.turn_id)
+    );
+    assert_no_shell(&mut fixture);
+}
+
 /// Native execution stays descriptor based under explicit host access and each
 /// configured sandbox intent. A nonexistent Bubblewrap executable must never be
 /// resolved or probed; host access changes policy without claiming OS confinement.

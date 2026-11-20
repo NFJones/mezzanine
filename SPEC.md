@@ -14494,11 +14494,18 @@ continuation was queued. Malformed-MAAP repair counters MUST NOT be presented as
 the action-feedback admission reason; admission eligibility, abandoned
 not-started siblings and exhausted bounded correction attempts remain distinct
 facts.
-When the failed action is a filesystem mutation, the recovery prompt MUST tell
-the model that no successful mutation has occurred from the failed action
-result and MUST prohibit success claims until a later mutation action succeeds
-and is verified. It MUST state that file reads after a failed mutation prove
-only current file state, not that the attempted edit landed.
+Infrastructure-failure classification MUST use canonical error codes and
+top-level runtime diagnostics, not runtime-looking strings quoted in source
+excerpts or tool output. In particular, an `apply_patch` mismatch or ambiguity
+diagnostic containing `pane process not found` MUST remain eligible for model
+correction under the existing policy, ownership and sibling-safety gates.
+Correction MUST preserve confirmed partial effects and MUST NOT authorize
+automatic replay of the failed patch.
+When the failed action is a filesystem mutation, the recovery context MUST
+retain its failed status and any explicitly confirmed partial effects. A failed
+result does not establish whole-action success. File reads after a failed
+mutation prove only current file state, not that the attempted edit landed;
+unconfirmed edits require a successful, verified mutation result.
 When the failed action is `apply_patch` and the diagnostic indicates a hunk
 mismatch or patch-application failure, the recovery prompt SHOULD tell the
 model not to replay the same patch, SHOULD direct it to inspect the affected

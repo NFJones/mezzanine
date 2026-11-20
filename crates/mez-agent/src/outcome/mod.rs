@@ -640,13 +640,46 @@ pub fn runtime_action_result_is_feedback_candidate(result: &ActionResult) -> boo
 
 /// Returns true when the failure is runtime infrastructure state rather than
 /// model-correctable action input.
+///
+/// Require the canonical runtime error code and a top-level producer diagnostic.
+/// Patch diagnostics and tool output can quote these same strings as inert data;
+/// searching their full text would turn correctable input into a terminal error.
 pub fn runtime_action_result_is_runtime_infrastructure_failure(result: &ActionResult) -> bool {
     let Some(error) = result.error.as_ref() else {
         return false;
     };
     let message = error.message.to_ascii_lowercase();
-    message.contains("pane process not found")
-        || (error.code == "not_found" && message.starts_with("shell_dispatch:"))
+    // Sandbox producers may append this fixed remediation to the original
+    // diagnostic. Strip only that exact suffix, not arbitrary quoted text.
+    let message = message.strip_suffix(
+        ". run `mez sandbox status --verbose` to inspect the executable, authority, and configuration remedies.",
+    ).unwrap_or(&message);
+    match error.code.as_str() {
+        "not_found" => {
+            message == "pane process not found"
+                || message == "readiness_probe_dispatch: pane process not found"
+                || message == "sandbox_capability_probe: pane process not found"
+                || message == "bubblewrap_path_resolution: pane process not found"
+                || message.starts_with("shell_dispatch:")
+        }
+        // Live transactions retain their pane-write code rather than the
+        // original NotFound kind. Recognize only the complete producer wrapper,
+        // never an embedded source excerpt or an ordinary I/O write failure.
+        "pane_input_write_failed" => matches!(
+            message,
+            "pane input write failed while sending shell action: pane process not found"
+                | "pane input write failed while sending shell readiness probe: pane process not found"
+        ),
+        "bubblewrap_probe_write_failed" => {
+            message
+                == "pane input write failed while sending bubblewrap capability probe: pane process not found"
+        }
+        "seatbelt_probe_write_failed" => {
+            message
+                == "pane input write failed while sending seatbelt capability probe: pane process not found"
+        }
+        _ => false,
+    }
 }
 
 /// Returns true when one action type is authored by the model and can usually
@@ -1520,6 +1553,8 @@ pub fn runtime_truncate_to_utf8_boundary(value: &str, max_bytes: usize) -> Strin
 mod tests {
     use super::*;
 
+    mod infrastructure_tests;
+
     /// Builds one active turn fixture for completion validation.
     fn turn() -> AgentTurnRecord {
         AgentTurnRecord {
@@ -1750,7 +1785,7 @@ mod tests {
             (ActionStatus::TimedOut, "unavailable", "timeout", false),
             (
                 ActionStatus::Rejected,
-                "unavailable",
+                "not_found",
                 "pane process not found",
                 false,
             ),
