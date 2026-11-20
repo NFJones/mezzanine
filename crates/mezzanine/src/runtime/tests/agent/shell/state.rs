@@ -2023,6 +2023,71 @@ fn runtime_host_access_dispatches_unwrapped_without_consuming_fallback() {
     service.terminate_all_pane_processes().unwrap();
 }
 
+/// The wrapper belongs to the transaction just registered, not the first
+/// transaction found for this pane. Use an inert sink and never send the bytes.
+#[test]
+fn runtime_pane_shell_wrapper_retains_its_exact_transaction_marker() {
+    let mut service = bubblewrap_probe_service();
+    let turn = path_resolution_turn();
+    let mut action = sandbox_audit_action();
+    let mez_agent::AgentActionPayload::ShellCommand { command, .. } = &mut action.payload else {
+        unreachable!();
+    };
+    *command = "pwd".into();
+    service.permission_policy_mut().approval_policy = ApprovalPolicy::HostAccess;
+    let mut process = service.take_running_pane_process_for_adapter("%1").unwrap();
+    mark_test_pane_ready(&mut service, "%1");
+
+    // Seed only the lookup table, not a competing adapter lease. Its empty
+    // key sorts first regardless of the new transaction's random marker.
+    service.running_shell_transactions_mut_for_tests().insert(
+        String::new(),
+        RunningShellTransactionRef {
+            turn_id: "other-turn".into(),
+            kind: RunningShellTransactionKind::ReadinessProbe,
+            pane_id: "%1".into(),
+            command: "pwd".into(),
+            started_at_unix_ms: 0,
+            timeout_ms: None,
+            pending_input_payload: None,
+            observed_output_bytes: 0,
+            observed_output_preview: String::new(),
+            observed_output_truncated: false,
+        },
+    );
+    let dispatched = service.dispatch_shell_action_to_pane_for_tests(&turn, &action, "pwd", None);
+    let effects = service.drain_pane_io_transition().side_effects;
+    let expected = service
+        .running_shell_transactions_for_tests()
+        .iter()
+        .find_map(|(marker, transaction)| {
+            (transaction.turn_id == turn.turn_id
+                && matches!(&transaction.kind,
+            RunningShellTransactionKind::AgentAction { action_id } if action_id == &action.id))
+            .then(|| marker.clone())
+        });
+    process
+        .terminate(std::time::Duration::from_millis(100))
+        .unwrap();
+    service.terminate_all_pane_processes().unwrap();
+
+    assert!(dispatched.unwrap());
+    let [
+        RuntimeSideEffect::PaneProcessIo {
+            instance,
+            effect: crate::runtime::PaneProcessIoEffect::WriteShellInput { delivery },
+        },
+    ] = pane_input_effects(&effects).as_slice()
+    else {
+        panic!("expected one adapter-owned wrapper");
+    };
+    assert_eq!(instance.pane_id, turn.pane_id);
+    assert_eq!(
+        delivery.delivery_id.as_deref(),
+        Some(expected.as_deref().unwrap())
+    );
+}
+
 /// Verifies the final pane-transaction boundary reauthorizes the exact command
 /// against current policy instead of trusting a planning-time allow decision.
 #[test]

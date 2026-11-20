@@ -895,7 +895,11 @@ impl RuntimeSessionService {
         if let Some(lease) = seatbelt_workload_lease {
             self.register_seatbelt_workload_lease(&marker_id, lease);
         }
-        if let Err(error) = self.write_runtime_pane_shell_input(&turn.pane_id, wrapper.as_bytes()) {
+        let delivery = mez_mux::process::ShellInputDelivery::generated_source_for_transaction(
+            wrapper.into_bytes(),
+            marker_id.clone(),
+        );
+        if let Err(error) = self.write_runtime_pane_shell_delivery(&turn.pane_id, delivery) {
             self.remove_running_shell_transaction(&marker_id);
             self.clear_shell_transaction_protocol_state(&marker_id);
             self.set_pane_readiness(&turn.pane_id, PaneReadinessState::Degraded);
