@@ -1681,13 +1681,14 @@ impl RuntimeSessionService {
             let is_apply_patch = matches!(action.payload, AgentActionPayload::ApplyPatch { .. });
             let native_mode = self.effective_agent_shell_mode_for_pane(&turn.pane_id)
                 == crate::runtime::config::ShellMode::Native;
-            if is_apply_patch
-                && native_mode
+            if native_mode
+                && (is_apply_patch
+                    || matches!(action.payload, AgentActionPayload::ShellCommand { .. }))
                 && (self.agent_action_has_running_shell_transaction(&turn.turn_id, &action.id)
                     || self.agent_action_has_pending_pre_shell_hook(&turn.turn_id, &action.id))
             {
-                // An issued pane phase no longer has a pending plan. Its
-                // transaction or hook still owns the slot until settlement.
+                // The original pane transaction or hook still owns this slot,
+                // even when a sibling makes the batch eligible for redispatch.
                 break;
             }
             let apply_patch_state_key =

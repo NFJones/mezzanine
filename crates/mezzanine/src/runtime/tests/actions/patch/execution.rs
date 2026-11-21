@@ -260,11 +260,19 @@ fn runtime_apply_patch_issued_pane_read_keeps_owner_after_mode_change() {
     qualify_patch_readiness_resume(PatchModeChange::AfterReadDispatch);
 }
 
+/// Shell commands, like generated patch phases, must keep their original
+/// pane transaction until its result arrives, even if a sibling wakes dispatch.
+#[test]
+fn runtime_issued_pane_shell_command_keeps_owner_after_mode_change() {
+    qualify_patch_readiness_resume(PatchModeChange::AfterShellDispatch);
+}
+
 #[derive(PartialEq, Eq)]
 enum PatchModeChange {
     None,
     BeforeRead,
     AfterReadDispatch,
+    AfterShellDispatch,
 }
 
 fn qualify_patch_readiness_resume(mode_change: PatchModeChange) {
@@ -297,6 +305,25 @@ fn qualify_patch_readiness_resume(mode_change: PatchModeChange) {
             strip: None,
         },
     };
+    let issued_shell = mode_change == PatchModeChange::AfterShellDispatch;
+    let sibling_can_wake_dispatch =
+        issued_shell || mode_change == PatchModeChange::AfterReadDispatch;
+    let mut sibling = action.clone();
+    sibling.id = "pending-patch-sibling".into();
+    let action = if issued_shell {
+        mez_agent::AgentAction {
+            id: "shell-readiness".into(),
+            payload: mez_agent::AgentActionPayload::ShellCommand {
+                summary: "Inspect the working directory".into(),
+                command: "pwd".into(),
+                interactive: false,
+                stateful: false,
+                timeout_ms: None,
+            },
+        }
+    } else {
+        action
+    };
     let provider = RuntimeBatchProvider {
         response: mez_agent::ModelResponse {
             provider: "runtime-batch".into(),
@@ -307,9 +334,7 @@ fn qualify_patch_readiness_resume(mode_change: PatchModeChange) {
             quota_usage: Default::default(),
             action_batch: Some(mez_agent::MaapBatch {
                 rationale: "Create both notes".into(),
-                actions: if mode_change == PatchModeChange::AfterReadDispatch {
-                    let mut sibling = action.clone();
-                    sibling.id = "pending-patch-sibling".into();
+                actions: if sibling_can_wake_dispatch {
                     vec![action.clone(), sibling]
                 } else {
                     vec![action.clone()]
@@ -350,7 +375,7 @@ fn qualify_patch_readiness_resume(mode_change: PatchModeChange) {
     service
         .observe_agent_shell_transaction_end("%1", &probe, &turn.turn_id, &turn.agent_id, "%1", 0)
         .unwrap();
-    let original_marker = if mode_change == PatchModeChange::AfterReadDispatch {
+    let original_marker = if sibling_can_wake_dispatch {
         let marker = service
             .running_shell_transactions_for_tests()
             .iter()
@@ -419,12 +444,17 @@ fn qualify_patch_readiness_resume(mode_change: PatchModeChange) {
     assert!(original_still_owned, "the original marker must remain live");
     assert!(
         !native_owned,
-        "an issued pane patch acquired a native owner"
+        "an issued pane action acquired a native owner"
     );
     assert_eq!(reads.len(), 1);
+    let expected_command = if issued_shell {
+        "pwd"
+    } else {
+        &expected.command
+    };
     assert!(
-        reads[0] == expected.command,
-        "readiness changed the original first read plan"
+        reads[0] == expected_command,
+        "readiness changed the original pane command"
     );
 }
 
