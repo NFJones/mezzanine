@@ -2147,6 +2147,52 @@ fn runtime_pane_shell_refuses_a_competing_input_lease_before_enqueue() {
     assert_eq!(markers, [original_marker]);
 }
 
+/// Preparation does not convey authority to enqueue after the deadline or
+/// after readiness is lost. Hold the adapter so no command reaches the PTY.
+#[test]
+fn runtime_prepared_pane_shell_revalidates_deadline_and_readiness() {
+    for (readiness, remaining) in [
+        (PaneReadinessState::Ready, 0),
+        (PaneReadinessState::Degraded, 30_000),
+        (PaneReadinessState::Ready, 30_000),
+    ] {
+        let mut service = bubblewrap_probe_service();
+        let mut turn = path_resolution_turn();
+        let action = sandbox_audit_action();
+        let mut process = service.take_running_pane_process_for_adapter("%1").unwrap();
+        service.set_pane_readiness("%1", readiness);
+        turn.deadline_at_unix_millis = crate::runtime::current_unix_millis() + remaining;
+
+        let result = service.transfer_prepared_pane_shell_for_tests(&turn, &action);
+        let effects = service.drain_pane_io_transition().side_effects;
+        let after = service.pane_readiness_state("%1");
+        let transactions = service
+            .running_shell_transactions_for_tests()
+            .values()
+            .map(|tx| (tx.started_at_unix_ms, tx.timeout_ms.unwrap()))
+            .collect::<Vec<_>>();
+        process
+            .terminate(std::time::Duration::from_millis(100))
+            .unwrap();
+        service.terminate_all_pane_processes().unwrap();
+
+        if readiness == PaneReadinessState::Ready && remaining != 0 {
+            result.unwrap();
+            assert_eq!(after, PaneReadinessState::Busy);
+            assert_eq!(pane_input_effects(&effects).len(), 1);
+            let [(started, timeout)] = transactions.as_slice() else {
+                panic!("expected exactly one issued transaction");
+            };
+            assert_eq!(started + timeout, turn.deadline_at_unix_millis);
+        } else {
+            assert!(result.is_err());
+            assert_eq!(after, readiness);
+            assert!(transactions.is_empty());
+            assert!(effects.is_empty());
+        }
+    }
+}
+
 /// A fresh adapter handoff for the same live process is a new endpoint, even
 /// when its pane ID and PID did not change. Neither attempt writes to the PTY.
 #[test]

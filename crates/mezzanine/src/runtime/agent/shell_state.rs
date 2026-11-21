@@ -853,7 +853,20 @@ impl RuntimeSessionService {
                 "prepared pane shell transfer target changed",
             ));
         }
+        self.require_pane_ready_for_agent_command(&turn.pane_id)?;
         self.ensure_new_pane_shell_input_owner(&marker_id, adapter_instance.as_ref())?;
+        // Preparation can take time; its earlier timeout is only an upper
+        // bound. Use the same clock sample for the cap and transaction start.
+        let started_at_unix_ms = current_unix_millis();
+        let effective_timeout_ms = mez_agent::agent_shell_timeout_ms(
+            turn.started_at_unix_seconds,
+            turn.deadline_at_unix_millis,
+            started_at_unix_ms,
+            Some(effective_timeout_ms),
+        )
+        .ok_or_else(|| {
+            MezError::invalid_state("agent turn deadline expired before pane shell transfer")
+        })?;
         let wrapper_bytes = wrapper.len().saturating_add(payload_len);
         self.revoke_pane_readiness_override(
             &turn.pane_id,
@@ -879,7 +892,7 @@ impl RuntimeSessionService {
                 },
                 pane_id: turn.pane_id.clone(),
                 command: command.to_string(),
-                started_at_unix_ms: current_unix_millis(),
+                started_at_unix_ms,
                 timeout_ms: Some(effective_timeout_ms),
                 pending_input_payload: (!transaction_input.payload.is_empty()).then(|| {
                     mez_mux::process::ShellInputDelivery::receiver_acknowledged(
@@ -1238,6 +1251,46 @@ impl RuntimeSessionService {
             },
         )
         .map(|outcome| matches!(outcome, ShellActionDispatchOutcome::Dispatched))
+    }
+
+    /// Exercises the actual final transfer with an already prepared wrapper.
+    /// The caller owns the inert adapter and supplies the original turn clock.
+    #[cfg(test)]
+    pub(crate) fn transfer_prepared_pane_shell_for_tests(
+        &mut self,
+        turn: &AgentTurnRecord,
+        action: &AgentAction,
+    ) -> Result<()> {
+        let wrapper = "pwd\n".to_owned();
+        self.transfer_prepared_pane_shell_action(
+            turn,
+            action,
+            "pwd",
+            None,
+            PreparedPaneShellTransfer {
+                marker_id: runtime_marker_for_action(turn, &action.id)?
+                    .as_str()
+                    .to_owned(),
+                adapter_instance: self.adapter_owned_pane_process_instance(&turn.pane_id),
+                transaction_input: mez_agent::ShellTransactionInput {
+                    wrapper: wrapper.clone(),
+                    receiver_payload: String::new(),
+                    payload: String::new(),
+                    payload_receiver_acknowledgements: false,
+                },
+                wrapper,
+                receiver_payload: None,
+                payload_len: 0,
+                stateful: false,
+                classification: ShellClassification::Bash,
+                effective_timeout_ms: 60_000,
+                previous_readiness: PaneReadinessState::Ready,
+                sandbox_audit_summary: None,
+                managed_home_activity_lock: None,
+                seatbelt_workload_lease: None,
+            },
+        )
+        .map(|_| ())
     }
 
     /// Ensures complete filesystem effects have exact pane-shell path evidence
