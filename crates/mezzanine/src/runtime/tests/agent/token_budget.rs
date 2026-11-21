@@ -150,6 +150,95 @@ impl Scene {
     }
 }
 
+/// Missing pane authority must not trigger executable preparation. An exact
+/// cache hit needs no new pane input, even when the pane is not ready for it.
+#[tokio::test]
+async fn runtime_budget_provider_claim_does_not_issue_pane_preparation() {
+    for (readiness, cached) in [
+        (PaneReadinessState::PromptCandidate, false),
+        (PaneReadinessState::Ready, false),
+        (PaneReadinessState::PromptCandidate, true),
+    ] {
+        let mut scene = Scene::new();
+        let mut trust = ProjectTrustStore::default();
+        trust
+            .decide(scene._root.to_path_buf(), TrustDecision::Trusted, None)
+            .unwrap();
+        scene.service.set_project_trust_store(trust, None);
+        scene
+            .service
+            .set_pane_current_working_directory("%1", scene._root.to_path_buf());
+        let turn = scene.start();
+        let work = scene
+            .service
+            .prepare_agent_provider_work(&turn.turn_id)
+            .unwrap();
+        let outcome = RuntimeSessionService::execute_agent_provider_preparation(work).await;
+        scene
+            .service
+            .apply_agent_provider_preparation(outcome)
+            .unwrap();
+        let membership_ready = scene.service.runtime_budget_membership_is_ready(&turn);
+        let request = scene
+            .service
+            .primary_path_resolution_request("%1")
+            .unwrap()
+            .unwrap();
+        if cached {
+            let command = mez_agent::shell::pane_path_resolution_command(
+                &request,
+                mez_agent::ShellClassification::PosixSh,
+            )
+            .unwrap();
+            let output = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(command)
+                .current_dir(scene._root.as_path())
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            let key = scene
+                .service
+                .path_resolution_cache_key("%1", &request)
+                .unwrap();
+            scene
+                .service
+                .observe_path_resolution_transaction_end(
+                    "budget-cached-resolution",
+                    "%1",
+                    0,
+                    key,
+                    &String::from_utf8(output.stdout).unwrap(),
+                    false,
+                )
+                .unwrap();
+        }
+        scene.service.set_pane_readiness("%1", readiness);
+        let agent = AgentId::opaque(turn.agent_id.clone()).unwrap();
+        let dispatch = scene
+            .service
+            .claim_configured_agent_provider_task(&agent, &turn.turn_id)
+            .unwrap();
+        let transactions = scene.service.running_shell_transactions_for_tests().len();
+        let pane_readiness = scene.service.pane_readiness_state("%1");
+        let pending = scene.service.pending_agent_provider_tasks();
+        drop(scene);
+
+        assert!(membership_ready);
+        assert_eq!(
+            dispatch.is_some(),
+            cached,
+            "provider dispatch at {readiness:?}"
+        );
+        assert_eq!(transactions, 0, "ungranted probe at {readiness:?}");
+        assert_eq!(pane_readiness, readiness);
+        assert_eq!(
+            pending.iter().any(|task| task.turn_id == turn.turn_id),
+            !cached
+        );
+    }
+}
+
 /// Production assembly stays inactive while lifecycle wiring is unfinished;
 /// attached repositories alone must not alter existing prompt/claim behavior.
 #[tokio::test]

@@ -938,6 +938,10 @@ impl RuntimeSessionService {
         let path_resolution_required = !native_mode
             && (primary_path_resolution_request.is_some()
                 || subagent_path_resolution_request.is_some());
+        // Provider preparation and membership do not authorize executable
+        // input. In staged assembly, await existing pane work or cached
+        // authority, but do not start a probe without its own writer claim.
+        let pane_preparation_deferred = self.runtime_budget_assembly_enabled();
         if path_resolution_required {
             match self.pane_environment_authority(&turn.pane_id) {
                 crate::runtime::processes::RuntimePaneEnvironmentAuthority::Certified => {}
@@ -948,6 +952,9 @@ impl RuntimeSessionService {
                         PaneReadinessState::Ready | PaneReadinessState::PromptCandidate
                     )
                 {
+                    if pane_preparation_deferred {
+                        return Ok(None);
+                    }
                     self.dispatch_bootstrap_to_pane(&turn.pane_id)?;
                 }
                 if !self.pane_bootstrap_has_bounded_progress_owner(&turn.pane_id) {
@@ -976,6 +983,14 @@ impl RuntimeSessionService {
         if path_resolution_required {
             match self.pane_readiness_state(&turn.pane_id) {
                 PaneReadinessState::Ready => {}
+                // Readiness qualifies new pane input, not cached authority.
+                // The exact scope lookups below still reject a missing scope
+                // without launching either resolver in staged assembly.
+                PaneReadinessState::Unknown
+                | PaneReadinessState::PromptCandidate
+                | PaneReadinessState::Degraded
+                    if pane_preparation_deferred
+                        && !self.turn_has_running_readiness_probe(&turn.turn_id) => {}
                 PaneReadinessState::Unknown
                 | PaneReadinessState::PromptCandidate
                 | PaneReadinessState::Degraded => {
@@ -1018,6 +1033,9 @@ impl RuntimeSessionService {
             match self.path_scopes_for_pane_request(&turn.pane_id, &request)? {
                 Some(scopes) => Some(scopes),
                 None => {
+                    if pane_preparation_deferred {
+                        return Ok(None);
+                    }
                     let _ = self.dispatch_path_resolution_to_pane(&turn.pane_id, request)?;
                     return Ok(None);
                 }
@@ -1042,6 +1060,9 @@ impl RuntimeSessionService {
                         scopes
                     }),
                     None => {
+                        if pane_preparation_deferred {
+                            return Ok(None);
+                        }
                         let _ = self.dispatch_path_resolution_to_pane(&turn.pane_id, request)?;
                         return Ok(None);
                     }
