@@ -3446,6 +3446,65 @@ fn runtime_agent_subshell_bootstrap_waits_for_start_before_releasing_payload() {
     let _ = process.terminate(Duration::from_millis(10));
 }
 
+/// Managed frame admission must release the original readiness probe's source
+/// without restarting its clock, even before the transaction start receipt.
+#[test]
+fn runtime_readiness_probe_receiver_admission_keeps_registration_clock() {
+    let Some(bash_path) = find_test_shell("bash", &["/bin/bash", "/usr/bin/bash"]) else {
+        eprintln!("skipping readiness receiver clock regression because bash is unavailable");
+        return;
+    };
+    let mut service = test_runtime_service();
+    service.enable_legacy_managed_startup_for_tests();
+    service.session.shell = ResolvedShell::new(bash_path.clone(), ShellSource::ShellEnv).into();
+    service.start_initial_pane_process(None).unwrap();
+    let token = service.bash_receiver_token_for_pane("%1").unwrap().clone();
+    let mut process = service.take_running_pane_process_for_adapter("%1").unwrap();
+    service.set_pane_process_executable_for_tests("%1", bash_path);
+    service.set_pane_readiness("%1", PaneReadinessState::PromptCandidate);
+    // Exercise receiver admission with a real rendered probe and hold its
+    // adapter so the generated shell source never reaches the PTY.
+    let turn = mez_agent::AgentTurnRecord {
+        turn_id: "receiver-clock-turn".into(),
+        conversation_id: "receiver-clock".into(),
+        agent_id: "agent-%1".into(),
+        pane_id: "%1".into(),
+        trigger: mez_agent::AgentTurnTrigger::UserPrompt,
+        started_at_unix_seconds: crate::runtime::current_unix_seconds(),
+        deadline_at_unix_millis: crate::runtime::current_unix_millis() + 4_000,
+        policy_profile: "default".into(),
+        model_profile: "default".into(),
+        parent_turn_id: None,
+        state: mez_agent::AgentTurnState::Running,
+        cooperation_mode: None,
+        initial_capability: None,
+    };
+    service.dispatch_readiness_probe_to_pane(&turn).unwrap();
+    let (marker, before) = {
+        let (marker, tx) = service
+            .running_shell_transactions_mut_for_tests()
+            .iter_mut()
+            .next()
+            .unwrap();
+        tx.started_at_unix_ms -= 1_000;
+        *tx.timeout_ms.as_mut().unwrap() += 1_000;
+        (marker.clone(), (tx.started_at_unix_ms, tx.timeout_ms))
+    };
+    let _ = service.drain_pane_io_transition();
+    let accepted = service.observe_shell_receiver_ready("%1", token.as_str(), &marker);
+    let after = service
+        .running_shell_transactions_for_tests()
+        .get(&marker)
+        .map(|tx| (tx.started_at_unix_ms, tx.timeout_ms));
+    let effects = service.drain_pane_io_transition().side_effects;
+    process.terminate(Duration::from_millis(100)).unwrap();
+    service.terminate_all_pane_processes().unwrap();
+
+    assert_eq!(accepted.unwrap(), 1);
+    assert_eq!(pane_input_effects(&effects).len(), 1);
+    assert_eq!(after, Some(before));
+}
+
 /// Verifies authenticated receiver installation captures the persistent shell
 /// group before deferred bootstrap work can change the foreground process.
 #[test]

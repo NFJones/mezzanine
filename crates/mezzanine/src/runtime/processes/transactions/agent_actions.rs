@@ -1131,7 +1131,10 @@ impl RuntimeSessionService {
                 .shell_transaction_receiver_acknowledgements
                 .insert(marker.to_string(), acknowledgement_count);
         }
-        if let Some(transaction) = self.process.running_shell_transactions.get_mut(marker) {
+        // Managed frame admission also spends the original probe allowance.
+        if transaction.kind != RunningShellTransactionKind::ReadinessProbe
+            && let Some(transaction) = self.process.running_shell_transactions.get_mut(marker)
+        {
             transaction.started_at_unix_ms = current_unix_millis();
         }
         if let Err(error) = self.write_leased_shell_payload(marker, output_pane_id, payload) {
