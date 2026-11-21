@@ -20,6 +20,7 @@ use mez_mux::process::ShellInputDelivery;
 struct PreparedReadinessProbe {
     marker_id: String,
     adapter_instance: Option<crate::runtime::PaneProcessInstance>,
+    shell_identity: crate::runtime::processes::RuntimePaneShellExecutionIdentity,
     command: &'static str,
     wrapper: ShellInputDelivery,
     payload: Option<ShellInputDelivery>,
@@ -319,6 +320,7 @@ impl RuntimeSessionService {
         Ok(PreparedReadinessProbe {
             marker_id,
             adapter_instance,
+            shell_identity,
             command: probe_command,
             wrapper,
             payload,
@@ -329,6 +331,19 @@ impl RuntimeSessionService {
 
     /// Publish and enqueue only the rendered marker and endpoint captured by
     /// preparation. This synchronous caller still owns ordinary admission.
+    #[cfg(test)]
+    pub(crate) fn transfer_readiness_probe_after_for_tests(
+        &mut self,
+        turn: &AgentTurnRecord,
+        before_transfer: impl FnOnce(&mut Self, &mut AgentTurnRecord),
+    ) -> Result<()> {
+        let prepared = self.prepare_pane_readiness_probe(turn)?;
+        let mut current_turn = turn.clone();
+        before_transfer(self, &mut current_turn);
+        self.transfer_prepared_pane_readiness_probe(&current_turn, prepared)
+    }
+
+    /// Registers the probe before enqueueing its exact wrapper.
     fn transfer_prepared_pane_readiness_probe(
         &mut self,
         turn: &AgentTurnRecord,
@@ -337,6 +352,7 @@ impl RuntimeSessionService {
         let PreparedReadinessProbe {
             marker_id,
             adapter_instance,
+            shell_identity,
             command,
             wrapper,
             payload,
@@ -354,6 +370,33 @@ impl RuntimeSessionService {
         }
         self.ensure_new_pane_shell_input_owner(&marker_id, adapter_instance.as_ref())?;
         let previous_readiness = self.pane_readiness_state(&turn.pane_id);
+        if !matches!(
+            previous_readiness,
+            PaneReadinessState::Unknown
+                | PaneReadinessState::PromptCandidate
+                | PaneReadinessState::Degraded
+        ) || self.shell_execution_identity_for_pane(&turn.pane_id)? != shell_identity
+            || self
+                .process
+                .running_shell_transactions
+                .values()
+                .any(|transaction| transaction.pane_id == turn.pane_id)
+        {
+            return Err(MezError::conflict(
+                "prepared readiness probe is no longer eligible",
+            ));
+        }
+        // Use one clock sample for both registration and the remaining budget.
+        let started_at_unix_ms = current_unix_millis();
+        let timeout_ms = mez_agent::agent_shell_timeout_ms(
+            turn.started_at_unix_seconds,
+            turn.deadline_at_unix_millis,
+            started_at_unix_ms,
+            Some(RUNTIME_READINESS_PROBE_TIMEOUT_MS),
+        )
+        .ok_or_else(|| {
+            MezError::invalid_state("agent turn deadline expired before readiness probe")
+        })?;
         self.remember_mez_wrapper_filter_command(&turn.pane_id, command);
         self.process
             .pane_readiness_overrides
@@ -375,8 +418,8 @@ impl RuntimeSessionService {
                 kind: RunningShellTransactionKind::ReadinessProbe,
                 pane_id: turn.pane_id.clone(),
                 command: command.to_string(),
-                started_at_unix_ms: current_unix_millis(),
-                timeout_ms: Some(RUNTIME_READINESS_PROBE_TIMEOUT_MS),
+                started_at_unix_ms,
+                timeout_ms: Some(timeout_ms),
                 pending_input_payload: payload,
                 observed_output_bytes: 0,
                 observed_output_preview: String::new(),

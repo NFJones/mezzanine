@@ -2193,6 +2193,69 @@ fn runtime_prepared_pane_shell_revalidates_deadline_and_readiness() {
     }
 }
 
+/// No lease or input may be issued when a prepared probe loses readiness,
+/// runs out of turn time, or no longer matches the observed shell identity.
+#[test]
+fn runtime_prepared_readiness_probe_rechecks_pane_and_deadline() {
+    use PaneReadinessState::{InteractiveBlocked, Probing, PromptCandidate};
+
+    for (readiness, expired, shell_changed) in [
+        (InteractiveBlocked, false, false),
+        (PromptCandidate, true, false),
+        (PromptCandidate, false, true),
+        (PromptCandidate, false, false),
+    ] {
+        let mut service = bubblewrap_probe_service();
+        let mut process = service.take_running_pane_process_for_adapter("%1").unwrap();
+        service.set_pane_process_executable_for_tests("%1", "/bin/sh");
+        service.set_pane_readiness("%1", PromptCandidate);
+        let mut turn = path_resolution_turn();
+        turn.deadline_at_unix_millis = crate::runtime::current_unix_millis() + 4_000;
+
+        let mut prepared_effects = Vec::new();
+        let result = service.transfer_readiness_probe_after_for_tests(&turn, |service, current| {
+            prepared_effects = service.drain_pane_io_transition().side_effects;
+            service.set_pane_readiness("%1", readiness);
+            if shell_changed {
+                service.set_pane_process_executable_for_tests("%1", "/bin/bash");
+            }
+            if expired {
+                current.deadline_at_unix_millis = crate::runtime::current_unix_millis();
+            }
+        });
+        let effects = service.drain_pane_io_transition().side_effects;
+        let after = service.pane_readiness_state("%1");
+        let transactions = service.running_shell_transactions_for_tests().clone();
+        process
+            .terminate(std::time::Duration::from_millis(100))
+            .unwrap();
+        service.terminate_all_pane_processes().unwrap();
+
+        assert!(prepared_effects.is_empty());
+        if readiness == PromptCandidate && !expired && !shell_changed {
+            result.unwrap();
+            assert_eq!(after, Probing);
+            assert_eq!(transactions.len(), 1);
+            let (marker, tx) = transactions.iter().next().unwrap();
+            assert_eq!(
+                tx.started_at_unix_ms + tx.timeout_ms.unwrap(),
+                turn.deadline_at_unix_millis
+            );
+            assert_eq!(pane_input_effects(&effects).len(), 1);
+            assert!(effects.iter().any(|effect| matches!(effect,
+                RuntimeSideEffect::PaneProcessIo {
+                    effect: crate::runtime::PaneProcessIoEffect::AcquireShellInputLease { owner_id },
+                    ..
+                } if owner_id == marker)));
+        } else {
+            assert!(result.is_err());
+            assert_eq!(after, readiness);
+            assert!(transactions.is_empty());
+            assert!(effects.is_empty());
+        }
+    }
+}
+
 /// A fresh adapter handoff for the same live process is a new endpoint, even
 /// when its pane ID and PID did not change. Neither attempt writes to the PTY.
 #[test]
