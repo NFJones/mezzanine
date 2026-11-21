@@ -267,12 +267,20 @@ fn runtime_issued_pane_shell_command_keeps_owner_after_mode_change() {
     qualify_patch_readiness_resume(PatchModeChange::AfterShellDispatch);
 }
 
+/// A pending sibling cannot make the dispatcher revisit readiness or issue
+/// input while an earlier pane command still owns its transaction.
+#[test]
+fn runtime_issued_pane_shell_command_waits_for_receipt_before_redispatch() {
+    qualify_patch_readiness_resume(PatchModeChange::RedispatchInPane);
+}
+
 #[derive(PartialEq, Eq)]
 enum PatchModeChange {
     None,
     BeforeRead,
     AfterReadDispatch,
     AfterShellDispatch,
+    RedispatchInPane,
 }
 
 fn qualify_patch_readiness_resume(mode_change: PatchModeChange) {
@@ -305,7 +313,10 @@ fn qualify_patch_readiness_resume(mode_change: PatchModeChange) {
             strip: None,
         },
     };
-    let issued_shell = mode_change == PatchModeChange::AfterShellDispatch;
+    let issued_shell = matches!(
+        mode_change,
+        PatchModeChange::AfterShellDispatch | PatchModeChange::RedispatchInPane
+    );
     let sibling_can_wake_dispatch =
         issued_shell || mode_change == PatchModeChange::AfterReadDispatch;
     let mut sibling = action.clone();
@@ -384,9 +395,13 @@ fn qualify_patch_readiness_resume(mode_change: PatchModeChange) {
                 RunningShellTransactionKind::AgentAction { action_id } if action_id == &action.id)
             })
             .map(|(marker, _)| marker.clone())
-            .expect("the original pane read is outstanding");
-        service
-            .set_agent_shell_mode_override("%1", Some(crate::runtime::config::ShellMode::Native));
+            .expect("the original pane transaction is outstanding");
+        if mode_change != PatchModeChange::RedispatchInPane {
+            service.set_agent_shell_mode_override(
+                "%1",
+                Some(crate::runtime::config::ShellMode::Native),
+            );
+        }
         assert!(
             service
                 .dispatch_stored_running_shell_actions(&turn.turn_id)
@@ -403,6 +418,8 @@ fn qualify_patch_readiness_resume(mode_change: PatchModeChange) {
         .map(|tx| tx.command.clone()).collect::<Vec<_>>();
     let correction_queued = service.agent_provider_task_is_pending(&turn.turn_id);
     let native_owned = service.agent_action_has_native_owner(&turn.turn_id, &action.id);
+    let probe_active = service.turn_has_running_readiness_probe(&turn.turn_id);
+    let readiness = service.pane_readiness_state("%1");
     let original_still_owned = original_marker.as_ref().is_none_or(|marker| {
         service
             .running_shell_transactions_for_tests()
@@ -442,6 +459,13 @@ fn qualify_patch_readiness_resume(mode_change: PatchModeChange) {
         return;
     }
     assert!(original_still_owned, "the original marker must remain live");
+    if mode_change == PatchModeChange::RedispatchInPane {
+        assert!(
+            !probe_active,
+            "redispatch issued a probe over a live command"
+        );
+        assert_eq!(readiness, PaneReadinessState::Busy);
+    }
     assert!(
         !native_owned,
         "an issued pane action acquired a native owner"
