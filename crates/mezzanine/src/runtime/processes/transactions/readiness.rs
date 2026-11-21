@@ -13,6 +13,19 @@ use crate::runtime::processes::{
     RuntimeForeignShellBootstrapPhase, RuntimePaneEnvironmentAuthority,
 };
 use mez_agent::ShellClassification;
+use mez_mux::process::ShellInputDelivery;
+
+/// One rendered probe, not permission to transfer it. Preparing this value
+/// does not publish a marker, acquire an input lease, or write to a pane.
+struct PreparedReadinessProbe {
+    marker_id: String,
+    adapter_instance: Option<crate::runtime::PaneProcessInstance>,
+    command: &'static str,
+    wrapper: ShellInputDelivery,
+    payload: Option<ShellInputDelivery>,
+    receiver_payload: Option<ShellInputDelivery>,
+    requires_payload_receiver_ready: bool,
+}
 
 impl RuntimeSessionService {
     /// Runs the apply terminal osc events operation for this subsystem.
@@ -252,7 +265,15 @@ impl RuntimeSessionService {
             )?;
             return Ok(());
         }
-        let previous_readiness = self.pane_readiness_state(&turn.pane_id);
+        let prepared = self.prepare_pane_readiness_probe(turn)?;
+        self.transfer_prepared_pane_readiness_probe(turn, prepared)
+    }
+
+    fn prepare_pane_readiness_probe(
+        &self,
+        turn: &AgentTurnRecord,
+    ) -> Result<PreparedReadinessProbe> {
+        let adapter_instance = self.adapter_owned_pane_process_instance(&turn.pane_id);
         let marker = runtime_marker_for_action(turn, "readiness-probe")?;
         let marker_id = marker.as_str().to_string();
         let shell_identity = self.shell_execution_identity_for_pane(&turn.pane_id)?;
@@ -272,8 +293,8 @@ impl RuntimeSessionService {
         let transaction_input = transaction.render_for_classification_input(classification);
         self.require_generated_shell_input(&transaction_input)?;
         let receiver_payload = (!transaction_input.receiver_payload.is_empty()).then(|| {
-            mez_mux::process::ShellInputDelivery::receiver_acknowledged(
-                transaction_input.receiver_payload.clone().into_bytes(),
+            ShellInputDelivery::receiver_acknowledged(
+                transaction_input.receiver_payload.into_bytes(),
                 marker_id.clone(),
                 true,
             )
@@ -284,7 +305,56 @@ impl RuntimeSessionService {
         }
         let requires_payload_receiver_ready =
             classification == ShellClassification::Fish && !transaction_input.payload.is_empty();
-        self.remember_mez_wrapper_filter_command(&turn.pane_id, probe_command);
+        let payload = (!transaction_input.payload.is_empty()).then(|| {
+            ShellInputDelivery::receiver_acknowledged(
+                transaction_input.payload.into_bytes(),
+                marker_id.clone(),
+                transaction_input.payload_receiver_acknowledgements,
+            )
+        });
+        let wrapper = ShellInputDelivery::generated_source_for_transaction(
+            wrapper.into_bytes(),
+            marker_id.clone(),
+        );
+        Ok(PreparedReadinessProbe {
+            marker_id,
+            adapter_instance,
+            command: probe_command,
+            wrapper,
+            payload,
+            receiver_payload,
+            requires_payload_receiver_ready,
+        })
+    }
+
+    /// Publish and enqueue only the rendered marker and endpoint captured by
+    /// preparation. This synchronous caller still owns ordinary admission.
+    fn transfer_prepared_pane_readiness_probe(
+        &mut self,
+        turn: &AgentTurnRecord,
+        prepared: PreparedReadinessProbe,
+    ) -> Result<()> {
+        let PreparedReadinessProbe {
+            marker_id,
+            adapter_instance,
+            command,
+            wrapper,
+            payload,
+            receiver_payload,
+            requires_payload_receiver_ready,
+        } = prepared;
+        if self.adapter_owned_pane_process_instance(&turn.pane_id) != adapter_instance
+            || adapter_instance
+                .as_ref()
+                .is_some_and(|instance| !self.pane_process_instance_is_current(instance))
+        {
+            return Err(MezError::conflict(
+                "prepared readiness probe target changed",
+            ));
+        }
+        self.ensure_new_pane_shell_input_owner(&marker_id, adapter_instance.as_ref())?;
+        let previous_readiness = self.pane_readiness_state(&turn.pane_id);
+        self.remember_mez_wrapper_filter_command(&turn.pane_id, command);
         self.process
             .pane_readiness_overrides
             .record_pending_probe(&turn.pane_id, &marker_id)?;
@@ -304,16 +374,10 @@ impl RuntimeSessionService {
                 turn_id: turn.turn_id.clone(),
                 kind: RunningShellTransactionKind::ReadinessProbe,
                 pane_id: turn.pane_id.clone(),
-                command: probe_command.to_string(),
+                command: command.to_string(),
                 started_at_unix_ms: current_unix_millis(),
                 timeout_ms: Some(RUNTIME_READINESS_PROBE_TIMEOUT_MS),
-                pending_input_payload: (!transaction_input.payload.is_empty()).then(|| {
-                    mez_mux::process::ShellInputDelivery::receiver_acknowledged(
-                        transaction_input.payload.into_bytes(),
-                        marker_id.clone(),
-                        transaction_input.payload_receiver_acknowledgements,
-                    )
-                }),
+                pending_input_payload: payload,
                 observed_output_bytes: 0,
                 observed_output_preview: String::new(),
                 observed_output_truncated: false,
@@ -326,7 +390,11 @@ impl RuntimeSessionService {
         if let Some(receiver_payload) = receiver_payload {
             self.register_shell_receiver_payload(&marker_id, receiver_payload);
         }
-        if let Err(error) = self.write_runtime_pane_shell_input(&turn.pane_id, wrapper.as_bytes()) {
+        let write = match adapter_instance {
+            Some(instance) => self.write_pane_shell_delivery_to_instance(instance, wrapper),
+            None => self.write_runtime_pane_shell_delivery(&turn.pane_id, wrapper),
+        };
+        if let Err(error) = write {
             self.fail_shell_transactions_for_pane_write_failure(&turn.pane_id, error.message())?;
             return Err(error);
         }
