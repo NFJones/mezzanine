@@ -2256,6 +2256,46 @@ fn runtime_prepared_readiness_probe_rechecks_pane_and_deadline() {
     }
 }
 
+/// A delayed start receipt for a probe consumes no additional turn time.
+/// Deliver the receipt through the normal marker handler with the PTY held.
+#[test]
+fn runtime_readiness_probe_start_keeps_registration_clock() {
+    let mut service = bubblewrap_probe_service();
+    let mut process = service.take_running_pane_process_for_adapter("%1").unwrap();
+    service.set_pane_process_executable_for_tests("%1", "/bin/sh");
+    service.set_pane_readiness("%1", PaneReadinessState::PromptCandidate);
+    let mut turn = path_resolution_turn();
+    turn.deadline_at_unix_millis = crate::runtime::current_unix_millis() + 4_000;
+    service.dispatch_readiness_probe_to_pane(&turn).unwrap();
+    let (marker, before) = {
+        let (marker, tx) = service
+            .running_shell_transactions_mut_for_tests()
+            .iter_mut()
+            .next()
+            .unwrap();
+        // Age the queued probe without sleeping, retaining its original deadline.
+        tx.started_at_unix_ms -= 1_000;
+        *tx.timeout_ms.as_mut().unwrap() += 1_000;
+        (marker.clone(), (tx.started_at_unix_ms, tx.timeout_ms))
+    };
+    let accepted = service.observe_agent_shell_transaction_start(
+        "%1",
+        &marker,
+        &turn.turn_id,
+        &turn.agent_id,
+        "%1",
+    );
+    let tx = &service.running_shell_transactions_for_tests()[&marker];
+    let after = (tx.started_at_unix_ms, tx.timeout_ms);
+    process
+        .terminate(std::time::Duration::from_millis(100))
+        .unwrap();
+    service.terminate_all_pane_processes().unwrap();
+
+    assert_eq!(accepted.unwrap(), 1);
+    assert_eq!(after, before);
+}
+
 /// A fresh adapter handoff for the same live process is a new endpoint, even
 /// when its pane ID and PID did not change. Neither attempt writes to the PTY.
 #[test]

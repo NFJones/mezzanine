@@ -1914,7 +1914,11 @@ impl RuntimeSessionService {
             .running_shell_transactions
             .get_mut(marker)
             .and_then(|transaction| transaction.pending_input_payload.take());
-        if let Some(transaction) = self.process.running_shell_transactions.get_mut(marker) {
+        // A readiness probe's deadline includes receiver startup; acknowledging
+        // its original wrapper must not start a fresh probe window.
+        if transaction.kind != RunningShellTransactionKind::ReadinessProbe
+            && let Some(transaction) = self.process.running_shell_transactions.get_mut(marker)
+        {
             transaction.started_at_unix_ms = current_unix_millis();
         }
         let Some(payload) = payload else {
