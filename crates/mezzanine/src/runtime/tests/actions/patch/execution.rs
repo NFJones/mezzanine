@@ -238,6 +238,95 @@ fn runtime_semantic_mutation_logs_colored_diff_in_normal_mode() {
     let _ = fs::remove_dir_all(target.parent().unwrap());
 }
 
+/// A readiness probe must not consume the first path of a batched patch.
+/// Hold the adapter so this exercises dispatch and receipt ordering without
+/// running either generated command in the fixture's actual shell.
+#[test]
+fn runtime_apply_patch_keeps_first_read_across_readiness_probe() {
+    let mut service = test_runtime_service();
+    service.start_initial_pane_process(None).unwrap();
+    wait_until_primary_shell_foreground(&mut service, "%1");
+    service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap();
+    service.permission_policy_mut().set_approval_bypass(true);
+    let started = service
+        .start_agent_prompt_turn("%1", "create two notes")
+        .unwrap();
+    let turn = service
+        .agent_turn_ledger()
+        .turn(&started.turn_id)
+        .unwrap()
+        .clone();
+    service.remove_pending_agent_provider_task(&turn.turn_id);
+    let mut process = service.take_running_pane_process_for_adapter("%1").unwrap();
+    service.set_pane_readiness("%1", PaneReadinessState::PromptCandidate);
+    let action = mez_agent::AgentAction {
+        id: "patch-readiness".into(),
+        payload: mez_agent::AgentActionPayload::ApplyPatch {
+            patch: "*** Begin Patch\n*** Add File: target/first-note.txt\n+first\n*** Add File: target/second-note.txt\n+second\n*** End Patch".into(),
+            strip: None,
+        },
+    };
+    let provider = RuntimeBatchProvider {
+        response: mez_agent::ModelResponse {
+            provider: "runtime-batch".into(),
+            model: "test".into(),
+            raw_text: String::new(),
+            usage: Default::default(),
+            latest_request_usage: None,
+            quota_usage: Default::default(),
+            action_batch: Some(mez_agent::MaapBatch {
+                rationale: "Create both notes".into(),
+                actions: vec![action.clone()],
+            }),
+            provider_transcript_events: Vec::new(),
+        },
+    };
+    let execution = service
+        .execute_agent_turn_with_provider(
+            &turn.turn_id,
+            &provider,
+            runtime_model_profile("runtime-batch", "test"),
+        )
+        .unwrap();
+    assert_eq!(execution.action_results[0].status, ActionStatus::Running);
+    let probe = service
+        .running_shell_transactions_for_tests()
+        .iter()
+        .find(|(_, tx)| tx.kind == RunningShellTransactionKind::ReadinessProbe)
+        .map(|(marker, _)| marker.clone())
+        .unwrap();
+    let path_boundary = service
+        .apply_patch_path_boundary_for_action(&turn, &action.id)
+        .unwrap();
+    let expected =
+        mez_agent::semantic_patch_planning::apply_patch_read_plan_for_paths_with_boundary(
+            &std::collections::BTreeSet::from(["target/first-note.txt".into()]),
+            &path_boundary,
+        );
+    service
+        .observe_agent_shell_transaction_start("%1", &probe, &turn.turn_id, &turn.agent_id, "%1")
+        .unwrap();
+    service
+        .observe_agent_shell_transaction_end("%1", &probe, &turn.turn_id, &turn.agent_id, "%1", 0)
+        .unwrap();
+    let reads = service.running_shell_transactions_for_tests().values()
+        .filter(|tx| matches!(&tx.kind, RunningShellTransactionKind::AgentAction { action_id } if action_id == &action.id))
+        .map(|tx| tx.command.clone()).collect::<Vec<_>>();
+    process
+        .terminate(std::time::Duration::from_millis(100))
+        .unwrap();
+    service.terminate_all_pane_processes().unwrap();
+
+    assert_eq!(reads.len(), 1);
+    assert!(
+        reads[0] == expected.command,
+        "readiness changed the original first read plan"
+    );
+}
+
 /// Verifies incomplete `apply_patch` read transport retries once from a fresh
 /// snapshot before write planning.
 ///

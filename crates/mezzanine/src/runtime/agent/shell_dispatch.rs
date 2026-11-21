@@ -1012,6 +1012,26 @@ impl RuntimeSessionService {
         Ok(())
     }
 
+    /// Preserve the exact read/write plan when the pane is not ready. The
+    /// next readiness callback must not select another path or rebuild a read.
+    fn defer_apply_patch_for_pane_readiness(
+        &mut self,
+        is_apply_patch: bool,
+        key: String,
+        plan: mez_agent::LocalActionPlan,
+        path_boundary: ApplyPatchPathBoundary,
+    ) {
+        if is_apply_patch {
+            self.agent.pending_apply_patch_phases.insert(
+                key,
+                RuntimePendingApplyPatchPhase {
+                    plan,
+                    path_boundary,
+                },
+            );
+        }
+    }
+
     /// Runs the execution has pending shell dispatch operation for this subsystem.
     ///
     /// The function keeps parsing, state changes, and error propagation in
@@ -1358,6 +1378,9 @@ impl RuntimeSessionService {
             && self.effective_agent_shell_mode_for_pane(&turn.pane_id)
                 != crate::runtime::config::ShellMode::Native;
         while !pane_transfer_deferred
+            && (self.effective_agent_shell_mode_for_pane(&turn.pane_id)
+                == crate::runtime::config::ShellMode::Native
+                || self.pane_readiness_state(&turn.pane_id) == PaneReadinessState::Ready)
             && self
                 .agent
                 .pending_apply_patch_phases
@@ -1929,6 +1952,12 @@ impl RuntimeSessionService {
                             ),
                         )?;
                     }
+                    self.defer_apply_patch_for_pane_readiness(
+                        is_apply_patch,
+                        apply_patch_state_key,
+                        plan,
+                        path_boundary,
+                    );
                     self.integration
                         .runtime_metrics_mut()
                         .record_shell_action_batch(dispatched);
@@ -2080,6 +2109,12 @@ impl RuntimeSessionService {
                             )?;
                         }
                     }
+                    self.defer_apply_patch_for_pane_readiness(
+                        is_apply_patch,
+                        apply_patch_state_key,
+                        plan,
+                        path_boundary,
+                    );
                     self.integration
                         .runtime_metrics_mut()
                         .record_shell_action_batch(dispatched);
@@ -2097,6 +2132,12 @@ impl RuntimeSessionService {
                             )
                         ),
                     )?;
+                    self.defer_apply_patch_for_pane_readiness(
+                        is_apply_patch,
+                        apply_patch_state_key,
+                        plan,
+                        path_boundary,
+                    );
                     self.integration
                         .runtime_metrics_mut()
                         .record_shell_action_batch(dispatched);
@@ -2151,6 +2192,12 @@ impl RuntimeSessionService {
                             ),
                         )?;
                     }
+                    self.defer_apply_patch_for_pane_readiness(
+                        is_apply_patch,
+                        apply_patch_state_key,
+                        plan,
+                        path_boundary,
+                    );
                     self.integration
                         .runtime_metrics_mut()
                         .record_shell_action_batch(dispatched);
