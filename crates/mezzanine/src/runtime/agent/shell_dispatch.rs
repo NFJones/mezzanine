@@ -1014,6 +1014,18 @@ impl RuntimeSessionService {
 
     /// Preserve the exact read/write plan when the pane is not ready. The
     /// next readiness callback must not select another path or rebuild a read.
+    #[cfg(test)]
+    pub(crate) fn pane_patch_has_live_plan_for_tests(
+        &self,
+        turn_id: &str,
+        action_id: &str,
+    ) -> bool {
+        let key = Self::apply_patch_batch_state_key(turn_id, action_id);
+        self.agent.pending_apply_patch_phases.contains_key(&key)
+            || self.agent.apply_patch_batch_states.contains_key(&key)
+    }
+
+    /// Retains the exact generated phase until the pane is ready.
     fn defer_apply_patch_for_pane_readiness(
         &mut self,
         is_apply_patch: bool,
@@ -1382,17 +1394,22 @@ impl RuntimeSessionService {
                 == crate::runtime::config::ShellMode::Native
                 || self.pane_readiness_state(&turn.pane_id) == PaneReadinessState::Ready)
             && self
-                .agent
-                .pending_apply_patch_phases
-                .keys()
-                .any(|key| key.starts_with(&format!("{turn_id}/")))
-            && self.execution_has_pending_shell_dispatch(turn_id, &execution)
+                .next_pending_shell_dispatch(turn_id, &execution)
+                .is_some_and(|action| {
+                    self.agent
+                        .pending_apply_patch_phases
+                        .contains_key(&Self::apply_patch_batch_state_key(turn_id, &action.id))
+                })
         {
-            dispatched = dispatched.saturating_add(
-                self.dispatch_running_shell_actions_to_panes(&turn, &mut execution)?,
-            );
+            let advanced = self.dispatch_running_shell_actions_to_panes(&turn, &mut execution)?;
+            dispatched = dispatched.saturating_add(advanced);
             if self.agent_provider_failure_is_refused(turn_id) {
                 return Ok(Some(execution));
+            }
+            if advanced == 0 {
+                // Capacity/probe/hook waits are resumed by their owner, not
+                // by immediately retrying an unchanged dispatch candidate.
+                break;
             }
         }
         self.record_runtime_agent_patch_results_for_turn(&turn, &execution);
@@ -1664,6 +1681,44 @@ impl RuntimeSessionService {
             let is_apply_patch = matches!(action.payload, AgentActionPayload::ApplyPatch { .. });
             let native_mode = self.effective_agent_shell_mode_for_pane(&turn.pane_id)
                 == crate::runtime::config::ShellMode::Native;
+            if is_apply_patch
+                && native_mode
+                && (self.agent_action_has_running_shell_transaction(&turn.turn_id, &action.id)
+                    || self.agent_action_has_pending_pre_shell_hook(&turn.turn_id, &action.id))
+            {
+                // An issued pane phase no longer has a pending plan. Its
+                // transaction or hook still owns the slot until settlement.
+                break;
+            }
+            let apply_patch_state_key =
+                Self::apply_patch_batch_state_key(&turn.turn_id, &action.id);
+            if is_apply_patch
+                && native_mode
+                && self
+                    .agent
+                    .pending_apply_patch_phases
+                    .contains_key(&apply_patch_state_key)
+            {
+                // A retained plan belongs to the pane transport that selected
+                // it. A new mode does not authorize a fresh native patch.
+                execution.action_results[index] = self.shell_action_runtime_error_result(
+                    turn,
+                    action,
+                    "apply_patch",
+                    "apply_patch_authority_changed",
+                    &MezError::conflict("pane shell mode changed before apply_patch dispatch"),
+                )?;
+                // Only unissued plans reach this point; the failure result is
+                // the evidence carried into correction, not the old plan or
+                // temporary snapshots used to build a write.
+                self.agent
+                    .pending_apply_patch_phases
+                    .remove(&apply_patch_state_key);
+                self.agent
+                    .apply_patch_batch_states
+                    .remove(&apply_patch_state_key);
+                continue;
+            }
             if self.native_filesystem_action_requires_adapter(&turn.turn_id, &action.id)
                 || (is_apply_patch && native_mode)
             {
@@ -1800,8 +1855,6 @@ impl RuntimeSessionService {
             if is_apply_patch {
                 self.record_agent_loop_apply_patch_for_turn(&turn.turn_id);
             }
-            let apply_patch_state_key =
-                Self::apply_patch_batch_state_key(&turn.turn_id, &action.id);
             let pending_apply_patch_phase = self
                 .agent
                 .pending_apply_patch_phases

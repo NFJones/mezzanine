@@ -243,7 +243,35 @@ fn runtime_semantic_mutation_logs_colored_diff_in_normal_mode() {
 /// running either generated command in the fixture's actual shell.
 #[test]
 fn runtime_apply_patch_keeps_first_read_across_readiness_probe() {
+    qualify_patch_readiness_resume(PatchModeChange::None);
+}
+
+/// Switching modes while the first read is deferred must not replan the
+/// same patch as a native operation against a different filesystem.
+#[test]
+fn runtime_apply_patch_deferred_pane_read_refuses_native_mode() {
+    qualify_patch_readiness_resume(PatchModeChange::BeforeRead);
+}
+
+/// A pending sibling makes stored dispatch eligible even when the first
+/// action already owns a pane transaction. Do not offer that first action again.
+#[test]
+fn runtime_apply_patch_issued_pane_read_keeps_owner_after_mode_change() {
+    qualify_patch_readiness_resume(PatchModeChange::AfterReadDispatch);
+}
+
+#[derive(PartialEq, Eq)]
+enum PatchModeChange {
+    None,
+    BeforeRead,
+    AfterReadDispatch,
+}
+
+fn qualify_patch_readiness_resume(mode_change: PatchModeChange) {
     let mut service = test_runtime_service();
+    service
+        .attach_primary("primary", true, Size::new(160, 60).unwrap(), 120)
+        .unwrap();
     service.start_initial_pane_process(None).unwrap();
     wait_until_primary_shell_foreground(&mut service, "%1");
     service
@@ -279,7 +307,13 @@ fn runtime_apply_patch_keeps_first_read_across_readiness_probe() {
             quota_usage: Default::default(),
             action_batch: Some(mez_agent::MaapBatch {
                 rationale: "Create both notes".into(),
-                actions: vec![action.clone()],
+                actions: if mode_change == PatchModeChange::AfterReadDispatch {
+                    let mut sibling = action.clone();
+                    sibling.id = "pending-patch-sibling".into();
+                    vec![action.clone(), sibling]
+                } else {
+                    vec![action.clone()]
+                },
             }),
             provider_transcript_events: Vec::new(),
         },
@@ -309,17 +343,84 @@ fn runtime_apply_patch_keeps_first_read_across_readiness_probe() {
     service
         .observe_agent_shell_transaction_start("%1", &probe, &turn.turn_id, &turn.agent_id, "%1")
         .unwrap();
+    if mode_change == PatchModeChange::BeforeRead {
+        service
+            .set_agent_shell_mode_override("%1", Some(crate::runtime::config::ShellMode::Native));
+    }
     service
         .observe_agent_shell_transaction_end("%1", &probe, &turn.turn_id, &turn.agent_id, "%1", 0)
         .unwrap();
+    let original_marker = if mode_change == PatchModeChange::AfterReadDispatch {
+        let marker = service
+            .running_shell_transactions_for_tests()
+            .iter()
+            .find(|(_, tx)| {
+                matches!(&tx.kind,
+                RunningShellTransactionKind::AgentAction { action_id } if action_id == &action.id)
+            })
+            .map(|(marker, _)| marker.clone())
+            .expect("the original pane read is outstanding");
+        service
+            .set_agent_shell_mode_override("%1", Some(crate::runtime::config::ShellMode::Native));
+        assert!(
+            service
+                .dispatch_stored_running_shell_actions(&turn.turn_id)
+                .unwrap()
+                .is_some(),
+            "the pending sibling must make stored dispatch eligible"
+        );
+        Some(marker)
+    } else {
+        None
+    };
     let reads = service.running_shell_transactions_for_tests().values()
         .filter(|tx| matches!(&tx.kind, RunningShellTransactionKind::AgentAction { action_id } if action_id == &action.id))
         .map(|tx| tx.command.clone()).collect::<Vec<_>>();
+    let correction_queued = service.agent_provider_task_is_pending(&turn.turn_id);
+    let native_owned = service.agent_action_has_native_owner(&turn.turn_id, &action.id);
+    let original_still_owned = original_marker.as_ref().is_none_or(|marker| {
+        service
+            .running_shell_transactions_for_tests()
+            .contains_key(marker)
+    });
+    let live_pane_plan = service.pane_patch_has_live_plan_for_tests(&turn.turn_id, &action.id);
+    let refusal_retained = service
+        .agent_turn_contexts()
+        .get(&turn.turn_id)
+        .is_some_and(|context| {
+            context.blocks().iter().any(|block| {
+                block
+                    .content
+                    .contains("pane shell mode changed before apply_patch dispatch")
+            })
+        });
     process
         .terminate(std::time::Duration::from_millis(100))
         .unwrap();
     service.terminate_all_pane_processes().unwrap();
 
+    if mode_change == PatchModeChange::BeforeRead {
+        assert!(reads.is_empty());
+        assert!(
+            !native_owned,
+            "the pane patch was offered to a native worker"
+        );
+        assert!(!live_pane_plan, "the refused patch still owns a live plan");
+        assert!(
+            correction_queued,
+            "the refused patch did not reach failure feedback"
+        );
+        assert!(
+            refusal_retained,
+            "correction lacks the original mode refusal"
+        );
+        return;
+    }
+    assert!(original_still_owned, "the original marker must remain live");
+    assert!(
+        !native_owned,
+        "an issued pane patch acquired a native owner"
+    );
     assert_eq!(reads.len(), 1);
     assert!(
         reads[0] == expected.command,
