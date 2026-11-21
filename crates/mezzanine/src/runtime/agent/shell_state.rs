@@ -853,6 +853,7 @@ impl RuntimeSessionService {
                 "prepared pane shell transfer target changed",
             ));
         }
+        self.ensure_new_pane_shell_input_owner(&marker_id, adapter_instance.as_ref())?;
         let wrapper_bytes = wrapper.len().saturating_add(payload_len);
         self.revoke_pane_readiness_override(
             &turn.pane_id,

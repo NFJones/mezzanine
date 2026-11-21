@@ -115,6 +115,31 @@ impl RuntimeSessionService {
         Ok(())
     }
 
+    /// Checks registration before an agent wrapper marks the pane busy. An
+    /// adapter generation may have only one input owner, and a new wrapper
+    /// must never replace an existing transaction's marker or protocol state.
+    pub(in crate::runtime) fn ensure_new_pane_shell_input_owner(
+        &self,
+        marker: &str,
+        instance: Option<&PaneProcessInstance>,
+    ) -> Result<()> {
+        if self.process.running_shell_transactions.contains_key(marker)
+            || self
+                .process
+                .shell_transaction_input_leases
+                .contains_key(marker)
+            || instance.is_some_and(|instance| {
+                self.process
+                    .shell_transaction_input_leases
+                    .values()
+                    .any(|owner| owner == instance)
+            })
+        {
+            return Err(MezError::conflict("pane shell input already has an owner"));
+        }
+        Ok(())
+    }
+
     /// A callback for an adapter-leased transaction cannot consume protocol
     /// state after its original endpoint has been replaced. Manager-owned
     /// transactions have no adapter lease and keep their existing path.

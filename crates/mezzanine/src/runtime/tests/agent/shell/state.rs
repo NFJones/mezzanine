@@ -2089,6 +2089,64 @@ fn runtime_pane_shell_wrapper_retains_its_exact_transaction_marker() {
     );
 }
 
+/// A ready pane with an existing input lease cannot enqueue a second wrapper.
+/// The adapter is held by the fixture; no bytes reach the PTY.
+#[test]
+fn runtime_pane_shell_refuses_a_competing_input_lease_before_enqueue() {
+    let mut service = bubblewrap_probe_service();
+    let turn = path_resolution_turn();
+    let action = sandbox_audit_action();
+    service.permission_policy_mut().approval_policy = ApprovalPolicy::HostAccess;
+    let mut process = service.take_running_pane_process_for_adapter("%1").unwrap();
+    let original_marker = "original-input-lease";
+    service.register_running_shell_transaction(
+        original_marker.into(),
+        RunningShellTransactionRef {
+            turn_id: "original-turn".into(),
+            kind: RunningShellTransactionKind::ReadinessProbe,
+            pane_id: "%1".into(),
+            command: "pwd".into(),
+            started_at_unix_ms: 0,
+            timeout_ms: None,
+            pending_input_payload: None,
+            observed_output_bytes: 0,
+            observed_output_preview: String::new(),
+            observed_output_truncated: false,
+        },
+        true,
+    );
+    let prior_effects = service.drain_pane_io_transition().side_effects;
+    // Readiness alone does not convey exclusive input authority.
+    mark_test_pane_ready(&mut service, "%1");
+    let dispatch = service.dispatch_shell_action_to_pane_for_tests(&turn, &action, "pwd", None);
+    let effects = service.drain_pane_io_transition().side_effects;
+    let readiness = service.pane_readiness_state("%1");
+    let markers = service
+        .running_shell_transactions_for_tests()
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
+    process
+        .terminate(std::time::Duration::from_millis(100))
+        .unwrap();
+    service.terminate_all_pane_processes().unwrap();
+
+    assert!(prior_effects.iter().any(|effect| matches!(
+        effect,
+        RuntimeSideEffect::PaneProcessIo {
+            effect: crate::runtime::PaneProcessIoEffect::AcquireShellInputLease { owner_id },
+            ..
+        } if owner_id == original_marker
+    )));
+    assert_eq!(
+        dispatch.unwrap_err().kind(),
+        crate::error::MezErrorKind::Conflict
+    );
+    assert!(effects.is_empty());
+    assert_eq!(readiness, PaneReadinessState::Ready);
+    assert_eq!(markers, [original_marker]);
+}
+
 /// A fresh adapter handoff for the same live process is a new endpoint, even
 /// when its pane ID and PID did not change. Neither attempt writes to the PTY.
 #[test]
