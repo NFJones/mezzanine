@@ -1327,14 +1327,26 @@ impl RuntimeSessionService {
                 ));
             }
         }
+        let Some(request) = self.next_bubblewrap_path_resolution_request(turn, evaluation)? else {
+            return Ok(true);
+        };
+        let _ = self.dispatch_action_path_resolution_to_pane(turn, action_id, request)?;
+        Ok(false)
+    }
+
+    /// Selects the first missing path request in authority order: primary,
+    /// child, then complete action effects. This does not refresh trust,
+    /// bootstrap the environment, attach a waiter, or send any input. The
+    /// caller must independently qualify current policy and pane authority.
+    pub(in crate::runtime) fn next_bubblewrap_path_resolution_request(
+        &self,
+        turn: &AgentTurnRecord,
+        evaluation: &PermissionEvaluation,
+    ) -> Result<Option<mez_agent::shell::PanePathResolutionRequest>> {
         let primary = match self.primary_path_resolution_request(&turn.pane_id)? {
             Some(request) => match self.path_scopes_for_pane_request(&turn.pane_id, &request)? {
                 Some(scopes) => scopes,
-                None => {
-                    let _ =
-                        self.dispatch_action_path_resolution_to_pane(turn, action_id, request)?;
-                    return Ok(false);
-                }
+                None => return Ok(Some(request)),
             },
             None => self.path_scopes_for_pane(&turn.pane_id).ok_or_else(|| {
                 MezError::invalid_state(
@@ -1355,12 +1367,7 @@ impl RuntimeSessionService {
                 Some(request) => {
                     let child = match self.path_scopes_for_pane_request(&turn.pane_id, &request)? {
                         Some(scopes) => scopes,
-                        None => {
-                            let _ = self.dispatch_action_path_resolution_to_pane(
-                                turn, action_id, request,
-                            )?;
-                            return Ok(false);
-                        }
+                        None => return Ok(Some(request)),
                     };
                     primary
                         .intersection(&child)
@@ -1369,16 +1376,12 @@ impl RuntimeSessionService {
             },
         };
         let Some(request) = bubblewrap_action_path_resolution_request(&maximum, evaluation)? else {
-            return Ok(true);
+            return Ok(None);
         };
-        if self
+        Ok(self
             .path_scopes_for_pane_request(&turn.pane_id, &request)?
-            .is_some()
-        {
-            return Ok(true);
-        }
-        let _ = self.dispatch_action_path_resolution_to_pane(turn, action_id, request)?;
-        Ok(false)
+            .is_none()
+            .then_some(request))
     }
 
     /// Returns the exact pane-resolved authority and effect evidence used to

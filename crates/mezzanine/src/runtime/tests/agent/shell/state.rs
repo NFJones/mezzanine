@@ -5867,7 +5867,6 @@ fn runtime_complete_effects_request_action_specific_path_resolution() {
         .unwrap();
     configure_path_resolution_bubblewrap(&mut service);
     service.set_pane_environment_signature_for_tests("%1", path_resolution_environment(&root));
-    cache_path_resolution_maximum(&mut service, &root);
     mark_test_pane_ready(&mut service, "%1");
 
     let mut effects = path_resolution_effects();
@@ -5881,13 +5880,36 @@ fn runtime_complete_effects_request_action_specific_path_resolution() {
         effects,
     );
 
+    let turn = path_resolution_turn();
+    let primary_request = service
+        .primary_path_resolution_request("%1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        service
+            .next_bubblewrap_path_resolution_request(&turn, &evaluation)
+            .unwrap(),
+        Some(primary_request)
+    );
+    assert!(service.running_shell_transactions_for_tests().is_empty());
+    assert_eq!(
+        service.pane_readiness_state("%1"),
+        PaneReadinessState::Ready
+    );
+    cache_path_resolution_maximum(&mut service, &root);
+    let selected = service
+        .next_bubblewrap_path_resolution_request(&turn, &evaluation)
+        .unwrap()
+        .unwrap();
+    assert!(service.running_shell_transactions_for_tests().is_empty());
+    assert_eq!(
+        service.pane_readiness_state("%1"),
+        PaneReadinessState::Ready
+    );
+
     assert!(
         !service
-            .ensure_bubblewrap_path_resolution_for_action(
-                &path_resolution_turn(),
-                "action-1",
-                Some(&evaluation),
-            )
+            .ensure_bubblewrap_path_resolution_for_action(&turn, "action-1", Some(&evaluation),)
             .unwrap()
     );
     let transaction = service
@@ -5906,6 +5928,7 @@ fn runtime_complete_effects_request_action_specific_path_resolution() {
     let RunningShellTransactionKind::PathResolution { cache_key, .. } = &transaction.kind else {
         unreachable!();
     };
+    assert_eq!(cache_key.request, selected);
     assert_eq!(
         cache_key.request.additional_paths,
         vec![
