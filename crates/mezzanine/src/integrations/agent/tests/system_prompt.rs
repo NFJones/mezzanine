@@ -337,13 +337,30 @@ fn system_prompt_bounds_discovered_work_to_the_requested_outcome() {
                 ],
             ),
             (
-                "stop",
+                "scope expansion and stopping",
                 &[
-                    "in-scope work, related failures, or changed user input",
+                    "Sharing a file, subsystem, or failing suite is not evidence of scope",
+                    "name the blocking criterion or regression and take the smallest necessary step",
+                    "ask before materially changing the requested outcome",
                     "implemented and proportionately validated, stop",
                 ],
             ),
         ],
+    );
+}
+
+#[test]
+fn system_prompt_bounds_review_to_the_candidate_and_affected_contracts() {
+    assert_rules(
+        "5. Judgment",
+        &[(
+            "review scope",
+            &[
+                "Review the proposed diff against the requested behavior and affected contracts",
+                "follow adjacent code only to verify a specific interaction",
+                "Report incidental findings separately; they do not affect the verdict",
+            ],
+        )],
     );
 }
 

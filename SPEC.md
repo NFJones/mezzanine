@@ -15463,6 +15463,13 @@ skill catalog as filesystem skills. Built-in skills MUST have the lowest
 precedence: a user skill or trusted project skill with the same name overrides
 the built-in entry for the affected pane.
 
+The built-in `fix-issues` skill MUST keep implementation and review scoped to
+one active issue at a time. Review MUST evaluate the exact candidate against
+the issue's acceptance criteria and affected contracts; unrelated findings MUST
+NOT block the verdict. A pre-existing failure that prevents required verification
+MAY be tracked separately as an evidenced prerequisite. A single-issue request
+MUST NOT expand to backlog work without user confirmation.
+
 The built-in `fix-issues-parallel` skill MUST be discoverable and loadable through
 that catalog and participate in managed user-scope synchronization. Its workflow
 uses a coordinator, medium implementation agents in isolated worktrees, and a

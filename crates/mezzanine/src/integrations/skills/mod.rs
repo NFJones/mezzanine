@@ -889,7 +889,27 @@ mod tests {
         }
     }
 
-    /// Verifies managed synchronization delivers the discovery contract through
+    /// Checks the working and review boundaries in both representations.
+    fn assert_fix_issues_scope_contract(text: &str) {
+        for contract in [
+            "before expanding the plan",
+            "exact candidate diff or base/head reference",
+            "exclude unrelated dirty changes",
+            "they do not affect the verdict",
+            "Review must pass on the final candidate before resolution",
+            "one focused comparison against the base",
+            "only when material and supported by evidence already in hand",
+            "Creating an incidental issue does not interrupt the active issue",
+            "stop after resolving or deferring that issue",
+        ] {
+            assert!(
+                text.contains(contract),
+                "missing scope contract: {contract}"
+            );
+        }
+    }
+
+    /// Verifies managed synchronization delivers the discovery and scope contracts through
     /// normal catalog loading after replacing a stale managed fix-issues copy.
     /// A valid unmarked override must instead survive byte-for-byte; this uses
     /// temporary user roots and never touches installed user skill settings.
@@ -920,6 +940,7 @@ mod tests {
         assert_eq!(document.summary.source, SkillSource::User);
         assert_eq!(document.text, managed_builtin_skill_text("fix-issues"));
         assert_fix_issues_discovery_contract(&document.text);
+        assert_fix_issues_scope_contract(&document.text);
         write_skill(
             &user_root.join("skills"),
             "fix-issues",
@@ -1336,6 +1357,7 @@ mod tests {
             load_skill_document(catalog.get(BUILTIN_FIX_ISSUES_SKILL_NAME).unwrap()).unwrap();
         assert!(fix_issues_document.text.contains("name: fix-issues"));
         assert_fix_issues_discovery_contract(&fix_issues_document.text);
+        assert_fix_issues_scope_contract(&fix_issues_document.text);
         assert!(
             fix_issues_document
                 .text
@@ -1394,17 +1416,6 @@ mod tests {
                 .text
                 .contains("close the persistent review agent before producing the final report")
         );
-        assert!(
-            fix_issues_document
-                .text
-                .contains("fix it within the active issue plan if it is related to that issue")
-        );
-        assert!(
-            fix_issues_document
-                .text
-                .contains("If it is unrelated, create a new defect issue with the observed error")
-        );
-
         let reference_document =
             load_skill_document(catalog.get(BUILTIN_MEZ_REFERENCE_SKILL_NAME).unwrap()).unwrap();
         assert!(reference_document.text.contains("name: mez-reference"));
