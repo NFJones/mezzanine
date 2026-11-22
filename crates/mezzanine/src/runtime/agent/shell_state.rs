@@ -210,6 +210,14 @@ pub(super) enum ShellActionDispatchOutcome {
     NativeDispatched,
 }
 
+/// Cached workload evidence only. Selecting it grants no authority and
+/// neither creates a managed home nor holds a pane input lease.
+struct BubblewrapWorkloadEvidence {
+    cache_key: crate::security::sandbox::BubblewrapCapabilityCacheKey,
+    capability: crate::security::sandbox::BubblewrapCapability,
+    environment: mez_agent::shell::PaneEnvironmentEvidence,
+}
+
 /// Prepared input and resources for one pane transaction. Owning these bytes
 /// is not dispatch authority: registration and transfer remain actor-owned.
 struct PreparedPaneShellTransfer {
@@ -562,44 +570,18 @@ impl RuntimeSessionService {
                     ),
                 )?;
             }
-            let environment_request = mez_agent::shell::PaneEnvironmentRequest::new(
-                self.configured_permissions()
-                    .env_whitelist
-                    .requested_names
-                    .clone(),
-            )
-            .map_err(|error| MezError::invalid_args(error.message()))?;
-            let environment_profile =
-                if matches!(action.payload, AgentActionPayload::ApplyPatch { .. }) {
-                    crate::runtime::BubblewrapEnvironmentProfile::SemanticPatchNoForwarding
-                } else {
-                    crate::runtime::BubblewrapEnvironmentProfile::ConfiguredForwarding
-                };
-            let environment_evidence = self
-                .bubblewrap_environment_evidence_for_action(
-                    turn,
-                    &action.id,
-                    &environment_request,
-                    environment_profile,
-                )
-                .ok_or_else(|| {
-                    MezError::invalid_state(
-                        "pane environment evidence is unavailable for Bubblewrap dispatch",
-                    )
-                })?;
-            let (cache_key, _) = self.bubblewrap_plan_and_key_for_pane(
-                &turn.pane_id,
+            let BubblewrapWorkloadEvidence {
+                cache_key,
+                capability,
+                environment,
+            } = self.select_bubblewrap_workload_evidence(
+                turn,
+                action,
                 &config,
                 &signature,
                 &identity,
-                &environment_evidence,
                 program_dialect.interpreter_path(),
             )?;
-            let capability = self.bubblewrap_capability(&cache_key).ok_or_else(|| {
-                MezError::invalid_state(
-                    "Bubblewrap capability is unavailable for the active pane environment",
-                )
-            })?;
             let maximum_authority = self.bubblewrap_path_scopes_for_turn(turn, evaluation)?;
             let trusted_project_root = self.trusted_agent_project_root_for_pane(&turn.pane_id);
             let managed_home = match (
@@ -626,7 +608,7 @@ impl RuntimeSessionService {
                         identity,
                         capability,
                         pane_environment_signature: &cache_key.pane_environment_signature,
-                        environment_evidence: &environment_evidence,
+                        environment_evidence: &environment,
                         network_policy: self.configured_permissions().resources.network_policy,
                         maximum_authority: &maximum_authority,
                         permission_evaluation: evaluation,
@@ -810,6 +792,63 @@ impl RuntimeSessionService {
                 seatbelt_workload_lease,
             },
         )
+    }
+
+    /// Selects the exact cached capability for the workload's forwarding and
+    /// interpreter profile. The caller owns policy, diagnostics and all work
+    /// needed to use this evidence, including path qualification and transfer.
+    fn select_bubblewrap_workload_evidence(
+        &self,
+        turn: &AgentTurnRecord,
+        action: &AgentAction,
+        config: &crate::runtime::config::BubblewrapConfig,
+        signature: &mez_agent::EnvironmentSignature,
+        identity: &crate::security::sandbox::ResolvedSandboxIdentity,
+        child_shell_path: Option<&str>,
+    ) -> Result<BubblewrapWorkloadEvidence> {
+        let environment_request = mez_agent::shell::PaneEnvironmentRequest::new(
+            self.configured_permissions()
+                .env_whitelist
+                .requested_names
+                .clone(),
+        )
+        .map_err(|error| MezError::invalid_args(error.message()))?;
+        let environment_profile = if matches!(action.payload, AgentActionPayload::ApplyPatch { .. })
+        {
+            crate::runtime::BubblewrapEnvironmentProfile::SemanticPatchNoForwarding
+        } else {
+            crate::runtime::BubblewrapEnvironmentProfile::ConfiguredForwarding
+        };
+        let environment = self
+            .bubblewrap_environment_evidence_for_action(
+                turn,
+                &action.id,
+                &environment_request,
+                environment_profile,
+            )
+            .ok_or_else(|| {
+                MezError::invalid_state(
+                    "pane environment evidence is unavailable for Bubblewrap dispatch",
+                )
+            })?;
+        let (cache_key, _) = self.bubblewrap_plan_and_key_for_pane(
+            &turn.pane_id,
+            config,
+            signature,
+            identity,
+            &environment,
+            child_shell_path,
+        )?;
+        let capability = self.bubblewrap_capability(&cache_key).ok_or_else(|| {
+            MezError::invalid_state(
+                "Bubblewrap capability is unavailable for the active pane environment",
+            )
+        })?;
+        Ok(BubblewrapWorkloadEvidence {
+            cache_key,
+            capability,
+            environment,
+        })
     }
 
     /// Register the original transaction before writing its wrapper. Keep the
