@@ -20,6 +20,7 @@ mod reconsideration;
 mod remember_retirement;
 mod retirement;
 mod routing;
+mod scheduler_release;
 mod title_wait;
 mod transport;
 mod waiting;

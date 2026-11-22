@@ -134,9 +134,10 @@ impl RuntimeBudgetActivityWork {
 }
 
 impl RuntimeSessionService {
-    /// Captures one held provider source in stable rotation. This is the
-    /// missed-notice fallback; scope and revision come from the exact read,
-    /// never from a hint or the cursor. An in-flight root is skipped.
+    /// Captures one held turn in stable rotation, including queued turns that
+    /// cannot create a provider task until the scheduler lifts their hold.
+    /// Scope and revision come from the exact read, never from the cursor.
+    /// An in-flight root is skipped.
     pub(crate) fn prepare_held_provider_budget_activity(
         &mut self,
     ) -> Option<Box<RuntimeBudgetActivityWork>> {
@@ -152,6 +153,12 @@ impl RuntimeSessionService {
             .agent
             .pending_agent_provider_tasks
             .iter()
+            .chain(
+                self.agent
+                    .agent_scheduler
+                    .queued_turns()
+                    .map(|work| &work.turn_id),
+            )
             .filter(|id| {
                 self.budget_activity_inhibits_turn(id)
                     && !self.budget_activity_read_is_in_flight(id)
