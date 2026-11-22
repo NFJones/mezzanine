@@ -534,6 +534,20 @@ impl RuntimeSessionService {
             && !self.budget_activity_operationally_inhibits_turn(turn_id)
     }
 
+    /// A positive observed lift, not merely the absence of a numeric-only hold.
+    #[cfg(test)]
+    pub(crate) fn budget_activity_observed_unlimited_input_for_tests(&self, turn_id: &str) -> bool {
+        !self.budget_activity_inhibits_turn(turn_id)
+            && self
+                .budget_activity_key_for_turn(turn_id)
+                .and_then(|key| self.agent.budget_memberships.activity.get(&key))
+                .and_then(|state| state.observed.as_ref())
+                .and_then(|state| state.limits)
+                .is_some_and(|limits| {
+                    limits.input == mez_agent::token_budget::TokenLimit::Unlimited
+                })
+    }
+
     /// A live same-root read will coalesce another capture. This is not a
     /// policy observation, and a dropped token does not keep this gate closed.
     pub(in crate::runtime::agent) fn budget_activity_read_is_in_flight(

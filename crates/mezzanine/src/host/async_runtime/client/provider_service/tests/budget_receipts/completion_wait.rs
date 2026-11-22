@@ -1511,6 +1511,18 @@ async fn qualify(mode: CompletionCase) {
                     let snapshot = handle.pane_certification_snapshot("%1").await.unwrap();
                     assert_eq!(snapshot.readiness, readiness);
                     assert_eq!(snapshot.running_shell_transactions, 1);
+                    if pane_capability {
+                        Box::pin(async {
+                            // The joined read adopts the durable crossing, but is not a grant.
+                            set_input(TokenLimit::Limited(11)).await.unwrap().unwrap();
+                            assert!(Box::pin(handle.reconcile_budget_activity(&turn)).await.unwrap());
+                            assert!(handle.budget_activity_has_only_numeric_hold_for_tests(&turn).await.unwrap());
+                            assert!(handle.agent_turn_is_running(&turn).await.unwrap());
+                            let held = handle.pane_certification_snapshot("%1").await.unwrap();
+                            assert_eq!(held.readiness, readiness);
+                            assert_eq!(held.running_shell_transactions, 1);
+                        }).await;
+                    }
                     handle.refresh_held_provider_budget_activity().await.unwrap();
                     assert!(handle.drain_pane_process_io_side_effects(instance.clone(), 64).await.unwrap().is_empty());
                     if let Some(deadline) = active_resolver_deadline {
@@ -1522,10 +1534,28 @@ async fn qualify(mode: CompletionCase) {
                             }));
                             handle.submit_runtime_events(events).await.unwrap();
                             assert_eq!(handle.pane_certification_snapshot("%1").await.unwrap().running_shell_transactions, remaining);
+                            if pane_capability && remaining == 1 {
+                                Box::pin(async {
+                                    let rearmed = handle.drain_timer_side_effects(4096).await.unwrap();
+                                    let keys = rearmed.iter().filter_map(|effect| match effect {
+                                        RuntimeSideEffect::ScheduleTimer { key, .. } if key.kind == timer_kind => Some(key),
+                                        _ => None,
+                                    }).collect::<Vec<_>>();
+                                    assert_eq!(keys, vec![*timer], "recross must preserve the original probe timer key");
+                                }).await;
+                            }
                         }
                         if pane_capability {
                             assert!(!handle.agent_turn_is_running(&turn).await.unwrap(),
                                 "expired staged capability must retain failure and fence its original action");
+                            Box::pin(async {
+                                set_input(TokenLimit::Unlimited).await.unwrap().unwrap();
+                                assert!(Box::pin(handle.reconcile_budget_activity(&turn)).await.unwrap());
+                                assert_eq!(handle.budget_capability_lift_evidence_for_tests(&turn).await.unwrap(), (true, true),
+                                    "lift must be observed and the original probe timeout refusal retained");
+                                assert!(!handle.agent_turn_is_running(&turn).await.unwrap(),
+                                    "lifting the numeric hold must not reopen the failed probe's action");
+                            }).await;
                         }
                         handle.refresh_held_provider_budget_activity().await.unwrap();
                         let effects = handle.drain_pane_process_io_side_effects(instance.clone(), 64).await.unwrap();

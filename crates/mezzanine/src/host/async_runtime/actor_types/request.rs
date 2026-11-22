@@ -1049,6 +1049,11 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
         reply: oneshot::Sender<bool>,
     },
     #[cfg(test)]
+    BudgetCapabilityLiftEvidenceForTests {
+        turn_id: String,
+        reply: oneshot::Sender<(bool, bool)>,
+    },
+    #[cfg(test)]
     BudgetTurnDeadlineForTests {
         turn_id: String,
         reply: oneshot::Sender<Option<u64>>,
@@ -1951,6 +1956,7 @@ impl AsyncRuntimeRequest {
             #[cfg(test)]
             Self::PrepareBudgetActivityRead { .. }
             | Self::BudgetActivityHasOnlyNumericHoldForTests { .. }
+            | Self::BudgetCapabilityLiftEvidenceForTests { .. }
             | Self::BudgetTurnDeadlineForTests { .. }
             | Self::DeferBudgetPersistenceReofferForTests { .. }
             | Self::FillBudgetReadinessTimerLaneForTests { .. }

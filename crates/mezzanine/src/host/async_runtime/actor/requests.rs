@@ -3250,6 +3250,17 @@ impl AsyncRuntimeSessionActor {
                 false
             }
             #[cfg(test)]
+            AsyncRuntimeRequest::BudgetCapabilityLiftEvidenceForTests { turn_id, reply } => {
+                let _ = reply.send((
+                    self.service
+                        .budget_activity_observed_unlimited_input_for_tests(&turn_id),
+                    self.service
+                        .provider_failure_cause_for_tests(&turn_id)
+                        .is_some_and(|cause| cause.message() == "bubblewrap_probe_timeout"),
+                ));
+                false
+            }
+            #[cfg(test)]
             AsyncRuntimeRequest::BudgetTurnDeadlineForTests { turn_id, reply } => {
                 let _ = reply.send(
                     self.service

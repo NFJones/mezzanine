@@ -1391,6 +1391,20 @@ impl AsyncRuntimeSessionHandle {
         .await
     }
 
+    #[cfg(test)]
+    pub(crate) async fn budget_capability_lift_evidence_for_tests(
+        &self,
+        turn_id: &str,
+    ) -> Result<(bool, bool)> {
+        self.request(
+            |reply| AsyncRuntimeRequest::BudgetCapabilityLiftEvidenceForTests {
+                turn_id: turn_id.to_owned(),
+                reply,
+            },
+        )
+        .await
+    }
+
     async fn observe_budget_activity(
         &self,
         work: Box<crate::runtime::RuntimeBudgetActivityWork>,
