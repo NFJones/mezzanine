@@ -37,7 +37,7 @@ async fn budget_completed_response_lift_does_not_authorize_pane_transfer() {
 /// inference or a path resolver. The held adapter observes actor enqueue only.
 #[tokio::test]
 async fn runtime_budget_provider_readiness_writer_orders_exact_probe() {
-    for exhausted in [false, true] {
+    for (exhausted, supervised) in [(false, false), (true, false), (true, true)] {
         let (mut service, agent, turn) =
             super::super::incomplete::prepared_fixture("qualify a readiness probe").await;
         let path = service
@@ -183,39 +183,86 @@ async fn runtime_budget_provider_readiness_writer_orders_exact_probe() {
                     .drain_agent_provider_dispatch_side_effects(64)
                     .await
                     .unwrap();
-                publish(TokenLimit::Unlimited, TokenLimit::Unlimited)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                handle
-                    .refresh_held_provider_budget_activity()
-                    .await
-                    .unwrap();
-                let before_claim = handle
-                    .drain_pane_process_io_side_effects(instance.clone(), 64)
-                    .await
-                    .unwrap();
-                let offers = handle
-                    .drain_agent_provider_dispatch_side_effects(64)
-                    .await
-                    .unwrap();
-                let issued = if matches!(offers.as_slice(), [RuntimeSideEffect::DispatchAgentProvider { agent_id, turn_id }] if agent_id == &agent && turn_id == &turn)
-                {
-                    let dispatch = handle
-                        .claim_configured_agent_provider_task(agent.clone(), turn.clone())
+                if supervised {
+                    let retirement =
+                        super::super::service_retirement::AgentProviderServiceRetirement::new(
+                            handle.clone(),
+                        );
+                    let driver_handle = handle.clone();
+                    let work = retirement.work();
+                    retirement
+                        .start_driver(async move {
+                            super::super::run_async_agent_provider_service_owned(
+                                &driver_handle,
+                                Default::default(),
+                                |_, _| false,
+                                work,
+                            )
+                            .await
+                        })
                         .await
                         .unwrap();
-                    assert!(dispatch.is_none());
-                    handle
-                        .drain_pane_process_io_side_effects(instance.clone(), 64)
+                    publish(TokenLimit::Unlimited, TokenLimit::Unlimited)
                         .await
                         .unwrap()
+                        .unwrap();
+                    // Its own paced maintenance must discover the revision.
+                    // The held adapter records the driver-claimed write but
+                    // never delivers it or produces a readiness receipt.
+                    let issued = tokio::time::timeout(Duration::from_secs(5), async {
+                        loop {
+                            let effects = handle
+                                .drain_pane_process_io_side_effects(instance.clone(), 64)
+                                .await
+                                .unwrap();
+                            if !effects.is_empty() {
+                                break effects;
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await;
+                    let retired = retirement.retire().await;
+                    let duplicate = handle
+                        .drain_pane_process_io_side_effects(instance.clone(), 64)
+                        .await
+                        .unwrap();
+                    (None, Some((insufficient, issued, retired, duplicate)))
                 } else {
-                    Vec::new()
-                };
-                Some((insufficient, before_claim, offers, issued))
+                    publish(TokenLimit::Unlimited, TokenLimit::Unlimited)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    handle
+                        .refresh_held_provider_budget_activity()
+                        .await
+                        .unwrap();
+                    let before_claim = handle
+                        .drain_pane_process_io_side_effects(instance.clone(), 64)
+                        .await
+                        .unwrap();
+                    let offers = handle
+                        .drain_agent_provider_dispatch_side_effects(64)
+                        .await
+                        .unwrap();
+                    let issued = if matches!(offers.as_slice(), [RuntimeSideEffect::DispatchAgentProvider { agent_id, turn_id }] if agent_id == &agent && turn_id == &turn)
+                    {
+                        let dispatch = handle
+                            .claim_configured_agent_provider_task(agent.clone(), turn.clone())
+                            .await
+                            .unwrap();
+                        assert!(dispatch.is_none());
+                        handle
+                            .drain_pane_process_io_side_effects(instance.clone(), 64)
+                            .await
+                            .unwrap()
+                    } else {
+                        Vec::new()
+                    };
+                    (Some((insufficient, before_claim, offers, issued)), None)
+                }
             } else {
-                None
+                (None, None)
             };
             (
                 claim,
@@ -231,6 +278,10 @@ async fn runtime_budget_provider_readiness_writer_orders_exact_probe() {
             tokio::join!(control, actor.run());
         let pending = exit.service.agent_provider_task_is_pending(&turn);
         let claimed = exit.service.agent_provider_task_is_claimed(&turn);
+        let has_readiness_probe = exit.service.turn_has_running_readiness_probe(&turn);
+        let probe_targets = exit
+            .service
+            .running_shell_transaction_targets_for_turn(&turn);
         process.terminate(Duration::from_millis(100)).unwrap();
         exit.service.terminate_all_pane_processes().unwrap();
         drop((exit, handle));
@@ -263,11 +314,33 @@ async fn runtime_budget_provider_readiness_writer_orders_exact_probe() {
         );
         assert!(pane_effects(duplicate.unwrap()).is_empty());
         assert!(lane_while_held.unwrap().is_empty());
-        if let Some((insufficient, before_claim, offers, issued)) = release {
+        if let Some((insufficient, before_claim, offers, issued)) = release.0 {
             assert!(insufficient.is_empty());
             assert!(pane_effects(before_claim).is_empty());
             assert_eq!(offers.len(), 1, "lift must reoffer the original turn");
             assert_eq!(pane_effects(issued).len(), 1);
+        }
+        if let Some((insufficient, issued, retired, duplicate)) = release.1 {
+            assert!(insufficient.is_empty());
+            assert_eq!(retired.unwrap(), 0, "readiness must not execute inference");
+            let writes = pane_effects(issued.expect("supervised release must enqueue"));
+            let [
+                RuntimeSideEffect::PaneProcessIo {
+                    instance: target,
+                    effect: crate::runtime::PaneProcessIoEffect::WriteShellInput { delivery },
+                },
+            ] = writes.as_slice()
+            else {
+                panic!("supervised release must enqueue exactly one shell write");
+            };
+            assert!(has_readiness_probe);
+            let [(marker, pane)] = probe_targets.as_slice() else {
+                panic!("the original turn must retain exactly one readiness probe");
+            };
+            assert_eq!(pane, "%1");
+            assert_eq!(target, &instance);
+            assert_eq!(delivery.delivery_id.as_deref(), Some(marker.as_str()));
+            assert!(pane_effects(duplicate).is_empty());
         }
     }
 }
