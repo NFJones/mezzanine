@@ -95,6 +95,7 @@ impl AsyncRuntimeSessionActor {
             | RuntimeTimerKind::ReadinessProbe
             | RuntimeTimerKind::Bootstrap
             | RuntimeTimerKind::PathResolution
+            | RuntimeTimerKind::BudgetBubblewrapCapabilityProbe
             | RuntimeTimerKind::FocusedShellHook => {
                 if scheduled {
                     self.timers.shell_transactions.insert(key.clone());
@@ -950,7 +951,7 @@ impl AsyncRuntimeSessionActor {
             .into_iter()
             .filter(|effect| {
                 matches!(effect, RuntimeSideEffect::ScheduleTimer { key, .. }
-                if matches!(key.kind, RuntimeTimerKind::ReadinessProbe | RuntimeTimerKind::PathResolution))
+                if matches!(key.kind, RuntimeTimerKind::ReadinessProbe | RuntimeTimerKind::PathResolution | RuntimeTimerKind::BudgetBubblewrapCapabilityProbe))
             })
             .take(capacity)
             .collect();

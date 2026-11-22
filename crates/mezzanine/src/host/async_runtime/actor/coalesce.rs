@@ -513,6 +513,8 @@ pub(super) fn runtime_timer_kind_is_shell_transaction(kind: RuntimeTimerKind) ->
         RuntimeTimerKind::ShellTransaction
             | RuntimeTimerKind::ReadinessProbe
             | RuntimeTimerKind::Bootstrap
+            | RuntimeTimerKind::PathResolution
+            | RuntimeTimerKind::BudgetBubblewrapCapabilityProbe
             | RuntimeTimerKind::FocusedShellHook
     )
 }

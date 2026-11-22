@@ -17,6 +17,14 @@ use mez_mux::process::ShellInputDelivery;
 
 const RUNTIME_PATH_RESOLUTION_TIMEOUT_MS: u64 = 10_000;
 
+/// One cache entry retains both the legacy authority and whether resolution
+/// completed without omitting any requested paths.
+#[derive(Debug)]
+pub(in crate::runtime::processes) struct CachedPanePathResolution {
+    scopes: mez_agent::permissions::PathScopes,
+    complete: bool,
+}
+
 /// Rendered input for one resolver occurrence. Holding this value does not
 /// register a transaction, attach a waiter, or lease the pane input stream.
 struct PreparedPathResolution {
@@ -68,6 +76,29 @@ impl RuntimeSessionService {
         pane_id: &str,
         request: &mez_agent::shell::PanePathResolutionRequest,
     ) -> Result<Option<mez_agent::permissions::PathScopes>> {
+        self.cached_path_resolution(pane_id, request)
+            .map(|entry| entry.map(|entry| entry.scopes.clone()))
+    }
+
+    /// Selects only positive evidence for a staged prerequisite. A fresh
+    /// degraded cache hit still serves legacy callers, but is not complete.
+    pub(in crate::runtime) fn complete_path_scopes_for_pane_request(
+        &self,
+        pane_id: &str,
+        request: &mez_agent::shell::PanePathResolutionRequest,
+    ) -> Result<Option<mez_agent::permissions::PathScopes>> {
+        self.cached_path_resolution(pane_id, request).map(|entry| {
+            entry
+                .filter(|entry| entry.complete)
+                .map(|entry| entry.scopes.clone())
+        })
+    }
+
+    fn cached_path_resolution(
+        &self,
+        pane_id: &str,
+        request: &mez_agent::shell::PanePathResolutionRequest,
+    ) -> Result<Option<&CachedPanePathResolution>> {
         let key = self
             .path_resolution_cache_key(pane_id, request)
             .ok_or_else(|| {
@@ -78,7 +109,7 @@ impl RuntimeSessionService {
                 "pane path resolution failed: {reason}"
             )));
         }
-        Ok(self.process.pane_path_scopes.get(&key).cloned())
+        Ok(self.process.pane_path_scopes.get(&key))
     }
 
     /// Dispatches a bounded read-only resolver through the pane shell.
@@ -658,14 +689,15 @@ impl RuntimeSessionService {
                             )?;
                         }
                         self.process.pane_path_scope_failures.remove(&cache_key);
-                        self.process
-                            .pane_path_scopes
-                            .insert(cache_key.clone(), resolved.scopes);
-                        outcome = if resolved.unavailable_paths.is_empty() {
-                            "completed"
-                        } else {
-                            "degraded"
-                        };
+                        let complete = resolved.unavailable_paths.is_empty();
+                        self.process.pane_path_scopes.insert(
+                            cache_key.clone(),
+                            CachedPanePathResolution {
+                                scopes: resolved.scopes,
+                                complete,
+                            },
+                        );
+                        outcome = if complete { "completed" } else { "degraded" };
                     }
                     Err(reason) => failure_reason = Some(reason),
                 }
@@ -700,7 +732,13 @@ impl RuntimeSessionService {
                 Default::default(),
             )
             .map_err(|error| MezError::invalid_state(error.message()))?;
-            self.process.pane_path_scopes.insert(cache_key, scopes);
+            self.process.pane_path_scopes.insert(
+                cache_key,
+                CachedPanePathResolution {
+                    scopes,
+                    complete: false,
+                },
+            );
             self.append_sandbox_mapping_warning_once(
                 pane_id,
                 &format!("path-resolution:{reason}"),
@@ -754,9 +792,13 @@ impl RuntimeSessionService {
                 Default::default(),
             )
             .map_err(|error| MezError::invalid_state(error.message()))?;
-            self.process
-                .pane_path_scopes
-                .insert(cache_key.clone(), scopes);
+            self.process.pane_path_scopes.insert(
+                cache_key.clone(),
+                CachedPanePathResolution {
+                    scopes,
+                    complete: false,
+                },
+            );
             self.append_sandbox_mapping_warning_once(
                 &transaction.pane_id,
                 &format!("path-resolution:{reason}"),

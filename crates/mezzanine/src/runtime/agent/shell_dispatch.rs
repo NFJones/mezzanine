@@ -1141,6 +1141,39 @@ impl RuntimeSessionService {
         action: &AgentAction,
         slot: &ActionResult,
     ) -> Option<mez_agent::shell::PanePathResolutionRequest> {
+        let evaluation = self.budget_pane_scoped_shell_evaluation(turn, action, slot)?;
+        self.next_bubblewrap_path_resolution_request(turn, &evaluation)
+            .ok()
+            .flatten()
+    }
+
+    /// A capability grant needs positive evidence for the complete live scope,
+    /// not merely the absence of another resolver request.
+    pub(in crate::runtime::agent) fn budget_pane_capability_scopes(
+        &self,
+        turn: &AgentTurnRecord,
+        action: &AgentAction,
+        slot: &ActionResult,
+    ) -> Option<mez_agent::permissions::PathScopes> {
+        if !matches!(
+            self.sandbox_config_for_pane(&turn.pane_id),
+            crate::runtime::SandboxConfig::Bubblewrap(_)
+        ) {
+            return None;
+        }
+        let evaluation = self.budget_pane_scoped_shell_evaluation(turn, action, slot)?;
+        self.complete_bubblewrap_path_scopes_for_turn(turn, &evaluation)
+            .ok()
+    }
+
+    /// Recheck the scoped, hook-free lane without issuing any prerequisite.
+    /// A denied or unavailable evaluation is not proof of resolved paths.
+    pub(in crate::runtime::agent) fn budget_pane_scoped_shell_evaluation(
+        &self,
+        turn: &AgentTurnRecord,
+        action: &AgentAction,
+        slot: &ActionResult,
+    ) -> Option<mez_agent::permissions::PermissionEvaluation> {
         use mez_agent::permissions::RuleDecision;
         let pane = &turn.pane_id;
         let bypass = (turn.turn_id.clone(), action.id.clone());
@@ -1195,12 +1228,7 @@ impl RuntimeSessionService {
                 scopes.as_ref(),
                 classification,
             );
-        if current.decision != RuleDecision::Allow {
-            return None;
-        }
-        self.next_bubblewrap_path_resolution_request(turn, &current)
-            .ok()
-            .flatten()
+        (current.decision == RuleDecision::Allow).then_some(current)
     }
 
     /// A Running slot is necessary but not an approval receipt. For Prompt,

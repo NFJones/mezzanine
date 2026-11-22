@@ -192,6 +192,7 @@ enum ClaimSource {
 enum PreparedPaneActionPhase {
     Readiness(Box<crate::runtime::processes::PreparedReadinessProbe>),
     Resolution(Box<crate::runtime::processes::PreparedBudgetPathResolution>),
+    Capability(Box<crate::runtime::processes::PreparedBudgetBubblewrapCapability>),
 }
 
 impl ClaimSource {
@@ -480,6 +481,10 @@ impl RuntimeSessionService {
                                 || self
                                     .budget_pane_resolution_request(turn, action, slot)
                                     .is_some()
+                                || (self.budget_bubblewrap_capability_is_missing(turn, &action.id)
+                                    && self
+                                        .budget_pane_capability_scopes(turn, action, slot)
+                                        .is_some())
                         })
             })
             .min_by_key(|turn| {
@@ -502,10 +507,22 @@ impl RuntimeSessionService {
                 self.prepare_budget_path_resolution(&turn, &action.id, &request)
                     .ok()?,
             ))
-        } else {
-            self.budget_pane_readiness_slot(&turn)?;
+        } else if self.budget_pane_readiness_slot(&turn).is_some() {
             PreparedPaneActionPhase::Readiness(Box::new(
                 self.prepare_pane_readiness_probe(&turn).ok()?,
+            ))
+        } else {
+            let scopes = self.budget_pane_capability_scopes(&turn, action, &slot)?;
+            let owner = crate::runtime::service_state::BudgetCapabilityProbeOwner {
+                agent_id: turn.agent_id.clone(),
+                conversation_id: turn.conversation_id.clone(),
+                group: group.clone(),
+                action: action.clone(),
+                slot: slot.as_ref().clone(),
+            };
+            PreparedPaneActionPhase::Capability(Box::new(
+                self.prepare_budget_bubblewrap_capability(&turn, &action.id, scopes, owner)
+                    .ok()??,
             ))
         };
         let RuntimeBudgetActivityPreparation::Read(work) =
@@ -620,6 +637,26 @@ impl RuntimeSessionService {
                         &error,
                         MezError::invalid_state(
                             "pane path resolution transfer failed; original action retained without replay",
+                        ),
+                    );
+                }
+                Ok(())
+            }
+            PreparedPaneActionPhase::Capability(prepared) => {
+                let Some(scopes) =
+                    self.budget_pane_capability_scopes(&current, action, current_slot)
+                else {
+                    return Ok(());
+                };
+                if let Err(error) =
+                    self.transfer_claimed_budget_bubblewrap_capability(&current, &scopes, *prepared)
+                {
+                    let Some(source) = self.capture_provider_failure_source(turn_id) else {
+                        return Err(error);
+                    };
+                    self.retain_provider_failure_refusal(
+                        source, &error, MezError::invalid_state(
+                            "pane capability probe transfer failed; original action retained without replay",
                         ),
                     );
                 }

@@ -1391,11 +1391,39 @@ impl RuntimeSessionService {
         turn: &AgentTurnRecord,
         evaluation: &PermissionEvaluation,
     ) -> Result<PathScopes> {
-        let maximum = self.bubblewrap_maximum_path_scopes_for_turn(turn)?;
+        self.bubblewrap_path_scopes_with_evidence(turn, evaluation, false)
+    }
+
+    /// Requires complete primary, child, and concrete-effect evidence for the
+    /// staged lane. Reduced legacy authority cannot qualify a new claim.
+    pub(in crate::runtime) fn complete_bubblewrap_path_scopes_for_turn(
+        &self,
+        turn: &AgentTurnRecord,
+        evaluation: &PermissionEvaluation,
+    ) -> Result<PathScopes> {
+        if !self
+            .configured_permissions()
+            .resources
+            .has_user_path_scope_declarations()
+        {
+            return Err(MezError::invalid_state(
+                "Staged Bubblewrap dispatch requires explicitly configured path scopes",
+            ));
+        }
+        self.bubblewrap_path_scopes_with_evidence(turn, evaluation, true)
+    }
+
+    fn bubblewrap_path_scopes_with_evidence(
+        &self,
+        turn: &AgentTurnRecord,
+        evaluation: &PermissionEvaluation,
+        require_complete: bool,
+    ) -> Result<PathScopes> {
+        let maximum = self.bubblewrap_maximum_path_scopes_with_evidence(turn, require_complete)?;
         let Some(request) = bubblewrap_action_path_resolution_request(&maximum, evaluation)? else {
             return Ok(maximum);
         };
-        self.path_scopes_for_pane_request(&turn.pane_id, &request)?
+        self.bubblewrap_cached_path_scopes(&turn.pane_id, &request, require_complete)?
             .ok_or_else(|| {
                 MezError::invalid_state(
                     "Bubblewrap dispatch requires resolved action filesystem effects",
@@ -1408,14 +1436,40 @@ impl RuntimeSessionService {
         &self,
         turn: &AgentTurnRecord,
     ) -> Result<PathScopes> {
+        self.bubblewrap_maximum_path_scopes_with_evidence(turn, false)
+    }
+
+    fn bubblewrap_cached_path_scopes(
+        &self,
+        pane_id: &str,
+        request: &mez_agent::shell::PanePathResolutionRequest,
+        require_complete: bool,
+    ) -> Result<Option<PathScopes>> {
+        if require_complete {
+            self.complete_path_scopes_for_pane_request(pane_id, request)
+        } else {
+            self.path_scopes_for_pane_request(pane_id, request)
+        }
+    }
+
+    fn bubblewrap_maximum_path_scopes_with_evidence(
+        &self,
+        turn: &AgentTurnRecord,
+        require_complete: bool,
+    ) -> Result<PathScopes> {
         let primary = match self.primary_path_resolution_request(&turn.pane_id)? {
             Some(request) => self
-                .path_scopes_for_pane_request(&turn.pane_id, &request)?
+                .bubblewrap_cached_path_scopes(&turn.pane_id, &request, require_complete)?
                 .ok_or_else(|| {
                     MezError::invalid_state(
                         "Sandbox dispatch requires resolved primary path authority",
                     )
                 })?,
+            None if require_complete => {
+                return Err(MezError::invalid_state(
+                    "Staged Bubblewrap dispatch requires an explicit primary path request",
+                ));
+            }
             None => self.path_scopes_for_pane(&turn.pane_id).ok_or_else(|| {
                 MezError::invalid_state("Sandbox dispatch requires resolved primary path authority")
             })?,
@@ -1433,7 +1487,7 @@ impl RuntimeSessionService {
             .map_err(|error| MezError::invalid_state(error.message()));
         };
         let child = self
-            .path_scopes_for_pane_request(&turn.pane_id, &request)?
+            .bubblewrap_cached_path_scopes(&turn.pane_id, &request, require_complete)?
             .ok_or_else(|| {
                 MezError::invalid_state(
                     "Sandbox dispatch requires resolved subagent path authority",

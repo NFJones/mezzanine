@@ -42,6 +42,9 @@ fn is_budget_claimed_probe(kind: &RunningShellTransactionKind) -> bool {
         RunningShellTransactionKind::PathResolution {
             budget_claimed: true,
             ..
+        } | RunningShellTransactionKind::BubblewrapCapabilityProbe {
+            budget_owner: Some(_),
+            ..
         }
     )
 }
@@ -60,6 +63,21 @@ fn budget_receiver_deadline_elapsed(
 }
 
 impl RuntimeSessionService {
+    /// Foreign or late callbacks cannot consume staged protocol state or
+    /// report a violation against the original probe's pane.
+    fn staged_probe_ignores_callback(
+        &self,
+        transaction: &crate::runtime::RunningShellTransactionRef,
+        output_pane_id: &str,
+        marker: &str,
+        now: u64,
+    ) -> bool {
+        is_budget_claimed_probe(&transaction.kind)
+            && (transaction.pane_id != output_pane_id
+                || !self.shell_input_lease_is_current(marker)
+                || budget_receiver_deadline_elapsed(transaction, now))
+    }
+
     /// Applies one versioned shell-neutral adapter event.
     pub(crate) fn observe_managed_shell_protocol_event(
         &mut self,
@@ -181,14 +199,9 @@ impl RuntimeSessionService {
                 } if shell == mez_terminal::ManagedShellAdapter::Bash
                     && self.active_bash_receiver_token_matches(output_pane_id, token) =>
                 {
-                    let Some(transaction) =
-                        self.process.running_shell_transactions.get(marker).cloned()
-                    else {
-                        return Ok(0);
-                    };
-                    self.fail_shell_transaction_protocol_violation(
+                    self.observe_shell_receiver_rejected(
+                        output_pane_id,
                         marker,
-                        transaction,
                         "foreign-bash-receiver-rejected",
                         format!("managed foreign Bash receiver rejected admission ({reason})"),
                     )
@@ -476,19 +489,12 @@ impl RuntimeSessionService {
             mez_terminal::ManagedShellProtocolEvent::ReceiverRejected {
                 marker: Some(marker),
                 reason,
-            } => {
-                let Some(transaction) =
-                    self.process.running_shell_transactions.get(marker).cloned()
-                else {
-                    return Ok(0);
-                };
-                self.fail_shell_transaction_protocol_violation(
-                    marker,
-                    transaction,
-                    "managed-receiver-rejected",
-                    format!("managed {shell:?} receiver rejected admission ({reason})"),
-                )
-            }
+            } => self.observe_shell_receiver_rejected(
+                output_pane_id,
+                marker,
+                "managed-receiver-rejected",
+                format!("managed {shell:?} receiver rejected admission ({reason})"),
+            ),
             mez_terminal::ManagedShellProtocolEvent::EditorHeld { marker } => {
                 if matches!(
                     managed_shell,
@@ -1014,7 +1020,12 @@ impl RuntimeSessionService {
         let Some(transaction) = self.process.running_shell_transactions.get(marker).cloned() else {
             return Ok(0);
         };
-        if budget_receiver_deadline_elapsed(&transaction, current_unix_millis()) {
+        if self.staged_probe_ignores_callback(
+            &transaction,
+            output_pane_id,
+            marker,
+            current_unix_millis(),
+        ) {
             return Ok(0);
         }
         if transaction.turn_id != turn_id
@@ -1074,7 +1085,12 @@ impl RuntimeSessionService {
         let Some(transaction) = self.process.running_shell_transactions.get(marker).cloned() else {
             return Ok(0);
         };
-        if budget_receiver_deadline_elapsed(&transaction, current_unix_millis()) {
+        if self.staged_probe_ignores_callback(
+            &transaction,
+            output_pane_id,
+            marker,
+            current_unix_millis(),
+        ) {
             return Ok(0);
         }
         if transaction.turn_id != turn_id
@@ -1100,6 +1116,28 @@ impl RuntimeSessionService {
         Ok(1)
     }
 
+    /// Handles a rejection after the output pane's receiver token was checked.
+    fn observe_shell_receiver_rejected(
+        &mut self,
+        output_pane_id: &str,
+        marker: &str,
+        boundary_state: &'static str,
+        message: String,
+    ) -> Result<usize> {
+        let Some(transaction) = self.process.running_shell_transactions.get(marker).cloned() else {
+            return Ok(0);
+        };
+        if self.staged_probe_ignores_callback(
+            &transaction,
+            output_pane_id,
+            marker,
+            current_unix_millis(),
+        ) {
+            return Ok(0);
+        }
+        self.fail_shell_transaction_protocol_violation(marker, transaction, boundary_state, message)
+    }
+
     /// Releases authenticated managed-shell source frames after frame admission.
     pub(crate) fn observe_shell_receiver_ready(
         &mut self,
@@ -1114,7 +1152,7 @@ impl RuntimeSessionService {
             return Ok(0);
         };
         let now = current_unix_millis();
-        if budget_receiver_deadline_elapsed(&transaction, now) {
+        if self.staged_probe_ignores_callback(&transaction, output_pane_id, marker, now) {
             // Leave the marker and deferred records to the original timer's cleanup.
             return Ok(0);
         }
@@ -1537,6 +1575,14 @@ impl RuntimeSessionService {
         let Some(transaction) = self.process.running_shell_transactions.get(marker).cloned() else {
             return Ok(0);
         };
+        if self.staged_probe_ignores_callback(
+            &transaction,
+            output_pane_id,
+            marker,
+            current_unix_millis(),
+        ) {
+            return Ok(0);
+        }
         let receiver_token_matches = [
             mez_terminal::ManagedShellAdapter::Bash,
             mez_terminal::ManagedShellAdapter::Fish,
@@ -2068,6 +2114,14 @@ impl RuntimeSessionService {
         else {
             return Ok(0);
         };
+        if self.staged_probe_ignores_callback(
+            &transaction_ref,
+            output_pane_id,
+            marker,
+            current_unix_millis(),
+        ) {
+            return Ok(0);
+        }
         if defer_foreign_settlement
             && matches!(
                 &transaction_ref.kind,

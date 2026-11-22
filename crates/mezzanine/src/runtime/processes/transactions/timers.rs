@@ -376,6 +376,9 @@ impl RuntimeSessionService {
                         RuntimeShellTransactionTimerKind::BubblewrapCapabilityProbe => {
                             RuntimeTimerKind::ShellTransaction
                         }
+                        RuntimeShellTransactionTimerKind::BudgetBubblewrapCapabilityProbe => {
+                            RuntimeTimerKind::BudgetBubblewrapCapabilityProbe
+                        }
                         RuntimeShellTransactionTimerKind::SeatbeltCapabilityProbe => {
                             RuntimeTimerKind::ShellTransaction
                         }

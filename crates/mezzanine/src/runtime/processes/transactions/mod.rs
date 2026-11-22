@@ -312,7 +312,9 @@ mod seatbelt;
 mod timers;
 mod write_failures;
 
+pub(in crate::runtime) use bubblewrap::PreparedBudgetBubblewrapCapability;
 pub(crate) use environment_evidence::BubblewrapEnvironmentProfile;
+pub(super) use path_resolution::CachedPanePathResolution;
 pub(in crate::runtime) use path_resolution::PreparedBudgetPathResolution;
 pub(in crate::runtime) use readiness::PreparedReadinessProbe;
 
@@ -344,6 +346,10 @@ fn runtime_shell_transaction_timer_kind(
         RunningShellTransactionKind::EnvironmentEvidence { .. } => {
             RuntimeShellTransactionTimerKind::EnvironmentEvidence
         }
+        RunningShellTransactionKind::BubblewrapCapabilityProbe {
+            budget_owner: Some(_),
+            ..
+        } => RuntimeShellTransactionTimerKind::BudgetBubblewrapCapabilityProbe,
         RunningShellTransactionKind::BubblewrapCapabilityProbe { .. } => {
             RuntimeShellTransactionTimerKind::BubblewrapCapabilityProbe
         }

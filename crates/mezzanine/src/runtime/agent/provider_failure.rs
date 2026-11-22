@@ -64,6 +64,48 @@ impl std::fmt::Debug for ProviderFailureRefusal {
 }
 
 impl RuntimeSessionService {
+    /// Fence only the original action after a writer-granted capability probe
+    /// fails. A probe is not the shell action and cannot settle a replacement.
+    pub(in crate::runtime) fn retain_budget_capability_probe_failure(
+        &mut self,
+        turn_id: &str,
+        pane_id: &str,
+        owner: &crate::runtime::service_state::BudgetCapabilityProbeOwner,
+        reason: &str,
+    ) {
+        let Some(source) = self.capture_provider_failure_source(turn_id) else {
+            return;
+        };
+        let Some(execution) = source.execution.as_ref() else {
+            return;
+        };
+        if source.turn.pane_id != pane_id
+            || source.turn.agent_id != owner.agent_id
+            || source.turn.conversation_id != owner.conversation_id
+            || !self.completion_settlement_binding_current(turn_id)
+            || execution
+                .action_results
+                .iter()
+                .find(|slot| !slot.is_terminal())
+                != Some(&owner.slot)
+            || execution.response.action_batch.as_ref().and_then(|batch| {
+                batch
+                    .actions
+                    .iter()
+                    .find(|action| action.id == owner.action.id)
+            }) != Some(&owner.action)
+            || !super::provider_execution::provider_log_execution_group_id(execution)
+                .is_ok_and(|group| group == owner.group)
+        {
+            return;
+        }
+        self.retain_provider_failure_refusal(
+            source,
+            &MezError::invalid_state(reason),
+            MezError::invalid_state("issued pane capability probe failed; workload not issued"),
+        );
+    }
+
     /// Captures the actual pre-report owner without requesting another history
     /// read, fabricating a request, or mutating pending publication obligations.
     pub(in crate::runtime::agent) fn capture_provider_failure_source(

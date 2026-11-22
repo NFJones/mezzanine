@@ -45,6 +45,12 @@ async fn budget_completed_response_pane_resolver_waits_for_blocking_hook() {
     Box::pin(qualify(CompletionCase::PaneResolutionHook)).await;
 }
 
+/// Complete path evidence permits an independent capability claim, not the workload.
+#[tokio::test]
+async fn budget_completed_response_pane_capability_claims_only_generated_input() {
+    Box::pin(qualify(CompletionCase::PaneCapability)).await;
+}
+
 #[tokio::test]
 async fn budget_completed_response_approved_pane_action_can_claim_readiness_only() {
     Box::pin(qualify(CompletionCase::PaneApproval)).await;
@@ -733,6 +739,7 @@ enum CompletionCase {
     PaneContainment,
     PaneResolution,
     PaneResolutionHook,
+    PaneCapability,
     PaneApproval,
     PaneApprovalReplacement,
     ClaimRecross,
@@ -826,12 +833,15 @@ async fn qualify(mode: CompletionCase) {
     let pane_approval = mode == CompletionCase::PaneApproval || replace_approval;
     let resolver_hook = mode == CompletionCase::PaneResolutionHook;
     let pane_resolution = mode == CompletionCase::PaneResolution || resolver_hook;
+    let pane_capability = mode == CompletionCase::PaneCapability;
+    let pane_bubblewrap = pane_resolution || pane_capability;
     let adopt = matches!(
         mode,
         CompletionCase::Adopt
             | CompletionCase::PaneContainment
             | CompletionCase::PaneResolution
             | CompletionCase::PaneResolutionHook
+            | CompletionCase::PaneCapability
             | CompletionCase::PaneApproval
             | CompletionCase::PaneApprovalReplacement
             | CompletionCase::ClaimRecross
@@ -907,14 +917,14 @@ async fn qualify(mode: CompletionCase) {
     }
     // Keep the real disposable PTY under this test's ownership. The actor
     // must queue any transfer to this exact generation; never run its bytes.
-    let mut pane = if mode == CompletionCase::PaneContainment || pane_approval || pane_resolution {
+    let mut pane = if mode == CompletionCase::PaneContainment || pane_approval || pane_bubblewrap {
         let mut layers = service.config_layers().to_vec();
         assert_eq!(layers.len(), 1);
         assert!(layers[0].text.contains("shell_mode=\"native\""));
         layers[0].text = layers[0]
             .text
             .replace("shell_mode=\"native\"", "shell_mode=\"pane\"");
-        if pane_resolution {
+        if pane_bubblewrap {
             layers[0].text = layers[0].text.replace(
                 "sandbox=\"policy-only\"\n",
                 "sandbox=\"bubblewrap\"\nread_scopes=[\".\"]\nwrite_scopes=[\".\"]\nnetwork_policy=\"deny\"\n[permissions.bubblewrap]\nexecutable=\"/usr/bin/bwrap\"\nunavailable=\"fail\"\nnetwork=\"isolated\"\nenvironment=\"minimal\"\n",
@@ -929,36 +939,67 @@ async fn qualify(mode: CompletionCase) {
             service.permission_policy_mut().set_approval_bypass(false);
             service.set_pane_approval_policy_override("%1", Some(mez_agent::ApprovalPolicy::Ask));
         }
-        if pane_resolution {
+        if pane_bubblewrap {
             service.permission_policy_mut().set_approval_bypass(true);
             dispatch.permission_policy.set_approval_bypass(true);
         }
-        service.set_pane_environment_signature_for_tests(
-            "%1",
-            mez_agent::EnvironmentSignature::new(
-                "linux",
-                "x86_64",
-                None,
-                "fixture-host",
-                "fixture-user",
-                None,
-                "/bin/sh",
+        let mut signature = mez_agent::EnvironmentSignature::new(
+            "linux",
+            "x86_64",
+            None,
+            "fixture-host",
+            "fixture-user",
+            None,
+            "/bin/sh",
+            mez_agent::ShellClassification::PosixSh,
+            None,
+            Some("/usr/bin:/bin".into()),
+            root.0.as_ref().unwrap().to_string_lossy(),
+            None,
+            false,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        if pane_capability {
+            signature.user_id = Some(1000);
+            signature.primary_group_id = Some(1000);
+        }
+        service.set_pane_environment_signature_for_tests("%1", signature);
+        if pane_capability {
+            let request = service
+                .primary_path_resolution_request("%1")
+                .unwrap()
+                .unwrap();
+            let key = service.path_resolution_cache_key("%1", &request).unwrap();
+            let resolver = mez_agent::shell::pane_path_resolution_command(
+                &request,
                 mez_agent::ShellClassification::PosixSh,
-                None,
-                Some("/usr/bin:/bin".into()),
-                root.0.as_ref().unwrap().to_string_lossy(),
-                None,
-                false,
-                None,
-                Vec::new(),
             )
-            .unwrap(),
-        );
+            .unwrap();
+            let output = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(resolver)
+                .current_dir(root.0.as_ref().unwrap())
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            service
+                .observe_path_resolution_transaction_end(
+                    "fixture-primary-resolution",
+                    "%1",
+                    0,
+                    key,
+                    std::str::from_utf8(&output.stdout).unwrap(),
+                    false,
+                )
+                .unwrap();
+        }
         let mut processes = service
             .take_running_pane_process_instances_for_adapter(1)
             .unwrap();
         service.set_pane_process_executable_for_tests("%1", "/bin/sh");
-        let readiness = if pane_resolution {
+        let readiness = if pane_bubblewrap {
             mez_agent::PaneReadinessState::Ready
         } else {
             mez_agent::PaneReadinessState::PromptCandidate
@@ -970,7 +1011,7 @@ async fn qualify(mode: CompletionCase) {
         None
     };
     let counter = root.0.as_ref().unwrap().join("retained-candidate-count");
-    let command = if adopt {
+    let command = if adopt && !pane_capability {
         format!(
             "printf x >> '{}'; printf retained-native-candidate",
             counter.display()
@@ -987,7 +1028,7 @@ async fn qualify(mode: CompletionCase) {
         .id
         .clone();
     let turn = dispatch.turn.turn_id.clone();
-    let resolver_deadline = pane_resolution.then(|| {
+    let resolver_deadline = pane_bubblewrap.then(|| {
         let deadline = crate::runtime::current_unix_millis() + 9_000;
         service
             .agent_turn_ledger_mut()
@@ -1452,7 +1493,9 @@ async fn qualify(mode: CompletionCase) {
                         panic!("expected one generated prerequisite write, got {markers:?}");
                     };
                     // The pane drain consumes lease controls rather than returning them.
-                    let (timer_kind, readiness) = if pane_resolution {
+                    let (timer_kind, readiness) = if pane_capability {
+                        (crate::runtime::RuntimeTimerKind::BudgetBubblewrapCapabilityProbe, mez_agent::PaneReadinessState::Busy)
+                    } else if pane_resolution {
                         (crate::runtime::RuntimeTimerKind::PathResolution, mez_agent::PaneReadinessState::Busy)
                     } else {
                         (crate::runtime::RuntimeTimerKind::ReadinessProbe, mez_agent::PaneReadinessState::Probing)
@@ -1480,11 +1523,15 @@ async fn qualify(mode: CompletionCase) {
                             handle.submit_runtime_events(events).await.unwrap();
                             assert_eq!(handle.pane_certification_snapshot("%1").await.unwrap().running_shell_transactions, remaining);
                         }
+                        if pane_capability {
+                            assert!(!handle.agent_turn_is_running(&turn).await.unwrap(),
+                                "expired staged capability must retain failure and fence its original action");
+                        }
                         handle.refresh_held_provider_budget_activity().await.unwrap();
                         let effects = handle.drain_pane_process_io_side_effects(instance.clone(), 64).await.unwrap();
                         assert!(!effects.iter().any(|effect| matches!(effect, RuntimeSideEffect::PaneProcessIo {
                             effect: crate::runtime::PaneProcessIoEffect::WriteShellInput { .. }, ..
-                        })), "resolver expiry must not replay input or dispatch the payload");
+                        })), "probe expiry must not replay input or dispatch the payload");
                     }
                     assert!(handle.drain_agent_provider_dispatch_side_effects(64).await.unwrap().is_empty());
                     Ok(published)
@@ -1919,6 +1966,7 @@ async fn qualify(mode: CompletionCase) {
                     | CompletionCase::PaneContainment
                     | CompletionCase::PaneResolution
                     | CompletionCase::PaneResolutionHook
+                    | CompletionCase::PaneCapability
                     | CompletionCase::PaneApproval
                     | CompletionCase::PaneApprovalReplacement
                     | CompletionCase::MonitorError

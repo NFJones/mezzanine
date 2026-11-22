@@ -3505,6 +3505,233 @@ fn runtime_readiness_probe_receiver_admission_keeps_registration_clock() {
     assert_eq!(after, Some(before));
 }
 
+/// Authenticated rejection belongs to the marker's pane and original deadline.
+/// Hold both adapters so none of the generated probe source reaches a PTY.
+#[test]
+fn runtime_bubblewrap_staged_receiver_rejection_requires_live_owner() {
+    let Some(bash_path) = find_test_shell("bash", &["/bin/bash", "/usr/bin/bash"]) else {
+        eprintln!("skipping staged rejection regression because bash is unavailable");
+        return;
+    };
+    for expired in [false, true] {
+        let mut service = test_runtime_service();
+        service.enable_legacy_managed_startup_for_tests();
+        service.session.shell = ResolvedShell::new(bash_path.clone(), ShellSource::ShellEnv).into();
+        let primary = service
+            .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
+            .unwrap();
+        service.start_initial_pane_process(None).unwrap();
+        let other = service
+            .split_pane_with_process(&primary, SplitDirection::Vertical, None)
+            .unwrap()
+            .pane_id;
+        let tokens = ["%1", other.as_str()]
+            .map(|pane| service.bash_receiver_token_for_pane(pane).unwrap().clone());
+        let mut processes = service
+            .take_running_pane_process_instances_for_adapter(2)
+            .unwrap();
+        assert_eq!(processes.len(), 2);
+        let configured = crate::runtime::config::runtime_configured_permissions_from_config(&serde_json::json!({
+            "permissions": {
+                "sandbox": "bubblewrap", "read_scopes": ["."], "network_policy": "deny",
+                "bubblewrap": {"executable": "/usr/bin/bwrap", "unavailable": "fail", "network": "isolated", "environment": "minimal"}
+            }
+        })).unwrap();
+        service
+            .integration
+            .replace_configured_permissions(configured);
+        service.set_pane_process_executable_for_tests("%1", bash_path.clone());
+        let signature = mez_agent::EnvironmentSignature::new(
+            "linux",
+            "x86_64",
+            None,
+            "fixture-host",
+            "fixture-user",
+            None,
+            "/bin/sh",
+            mez_agent::ShellClassification::PosixSh,
+            None,
+            None,
+            "/tmp",
+            None,
+            false,
+            None,
+            Vec::new(),
+        )
+        .unwrap()
+        .with_process_identity(
+            1000,
+            1000,
+            vec![mez_agent::EnvironmentGroup {
+                id: 1000,
+                name: "fixture-user".into(),
+            }],
+        )
+        .unwrap();
+        service.set_pane_environment_signature_for_tests("%1", signature);
+        service.set_pane_readiness("%1", PaneReadinessState::Ready);
+        let turn = mez_agent::AgentTurnRecord {
+            turn_id: "rejection-turn".into(),
+            conversation_id: "rejection".into(),
+            agent_id: "agent-%1".into(),
+            pane_id: "%1".into(),
+            trigger: mez_agent::AgentTurnTrigger::UserPrompt,
+            started_at_unix_seconds: crate::runtime::current_unix_seconds(),
+            deadline_at_unix_millis: crate::runtime::current_unix_millis() + 10_000,
+            policy_profile: "default".into(),
+            model_profile: "default".into(),
+            parent_turn_id: None,
+            state: mez_agent::AgentTurnState::Running,
+            cooperation_mode: None,
+            initial_capability: None,
+        };
+        let action = mez_agent::AgentAction {
+            id: "fixture".into(),
+            payload: mez_agent::AgentActionPayload::ShellCommand {
+                summary: "Fixture".into(),
+                command: "printf fixture".into(),
+                interactive: false,
+                stateful: false,
+                timeout_ms: None,
+            },
+        };
+        let owner = crate::runtime::service_state::BudgetCapabilityProbeOwner {
+            agent_id: turn.agent_id.clone(),
+            conversation_id: turn.conversation_id.clone(),
+            group: mez_agent::context::ContextExecutionGroupId::new("fixture-group").unwrap(),
+            slot: mez_agent::ActionResult::running(&turn, &action, Vec::new(), None),
+            action,
+        };
+        let scopes = mez_agent::permissions::PathScopes::try_shell_resolved(
+            "/tmp",
+            Vec::new(),
+            Vec::new(),
+            Default::default(),
+        )
+        .unwrap();
+        let probe = service
+            .prepare_budget_bubblewrap_capability(&turn, "fixture", scopes.clone(), owner)
+            .unwrap()
+            .unwrap();
+        service
+            .transfer_claimed_budget_bubblewrap_capability(&turn, &scopes, probe)
+            .unwrap();
+        let marker = service
+            .running_shell_transactions_for_tests()
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        let event = mez_terminal::ManagedShellProtocolEvent::ReceiverRejected {
+            marker: Some(marker.clone()),
+            reason: "fixture-rejection".into(),
+        };
+        let _ = service.drain_pane_io_transition();
+        let other_readiness = service.pane_readiness_state(&other);
+        let wrong_pane = [
+            service
+                .observe_managed_shell_protocol_event(
+                    &other,
+                    mez_terminal::MANAGED_SHELL_PROTOCOL_VERSION,
+                    mez_terminal::ManagedShellAdapter::Bash,
+                    tokens[1].as_str(),
+                    &event,
+                )
+                .unwrap(),
+            service
+                .observe_managed_shell_protocol_event(
+                    &other,
+                    mez_terminal::MANAGED_SHELL_PROTOCOL_VERSION,
+                    mez_terminal::ManagedShellAdapter::Bash,
+                    tokens[1].as_str(),
+                    &mez_terminal::ManagedShellProtocolEvent::FrameAdmitted {
+                        marker: marker.clone(),
+                    },
+                )
+                .unwrap(),
+            service
+                .observe_shell_receiver_complete(&other, tokens[1].as_str(), &marker, 0)
+                .unwrap(),
+            service
+                .observe_agent_shell_transaction_start(
+                    &other,
+                    &marker,
+                    &turn.turn_id,
+                    &turn.agent_id,
+                    "%1",
+                )
+                .unwrap(),
+            service
+                .observe_shell_transaction_payload_receiver_ready(
+                    &other,
+                    &marker,
+                    &turn.turn_id,
+                    &turn.agent_id,
+                    "%1",
+                )
+                .unwrap(),
+            service
+                .observe_agent_shell_transaction_end(
+                    &other,
+                    &marker,
+                    &turn.turn_id,
+                    &turn.agent_id,
+                    "%1",
+                    0,
+                )
+                .unwrap(),
+        ];
+        let untouched = service
+            .running_shell_transactions_for_tests()
+            .contains_key(&marker)
+            && service.pane_readiness_state("%1") == PaneReadinessState::Busy
+            && service.pane_readiness_state(&other) == other_readiness
+            && service.drain_pane_io_transition().side_effects.is_empty();
+        let now = crate::runtime::current_unix_millis();
+        if expired {
+            let tx = service
+                .running_shell_transactions_mut_for_tests()
+                .get_mut(&marker)
+                .unwrap();
+            tx.started_at_unix_ms = now - tx.timeout_ms.unwrap();
+        }
+        let owner_result = service
+            .observe_managed_shell_protocol_event(
+                "%1",
+                mez_terminal::MANAGED_SHELL_PROTOCOL_VERSION,
+                mez_terminal::ManagedShellAdapter::Bash,
+                tokens[0].as_str(),
+                &event,
+            )
+            .unwrap();
+        let still_registered = service
+            .running_shell_transactions_for_tests()
+            .contains_key(&marker);
+        let effects = service.drain_pane_io_transition().side_effects;
+        let retired_by_timer = service.expire_timed_out_shell_transactions(now).unwrap();
+        let retired = !service
+            .running_shell_transactions_for_tests()
+            .contains_key(&marker);
+        for (_, process) in &mut processes {
+            process.terminate(Duration::from_millis(100)).unwrap();
+        }
+        service.terminate_all_pane_processes().unwrap();
+
+        assert_eq!(wrong_pane, [0; 6]);
+        assert!(untouched);
+        assert_eq!(owner_result, usize::from(!expired));
+        assert_eq!(still_registered, expired);
+        assert_eq!(retired_by_timer, usize::from(expired));
+        assert!(retired);
+        if expired {
+            assert!(
+                effects.is_empty(),
+                "late rejection offered pane I/O: {effects:?}"
+            );
+        }
+    }
+}
+
 /// The budget grant covers the generated resolver as a whole, including
 /// receiver admission and the later transaction start proof.
 #[test]

@@ -744,6 +744,7 @@ impl AsyncRuntimeSessionActor {
             | RuntimeTimerKind::ReadinessProbe
             | RuntimeTimerKind::Bootstrap
             | RuntimeTimerKind::PathResolution
+            | RuntimeTimerKind::BudgetBubblewrapCapabilityProbe
             | RuntimeTimerKind::FocusedShellHook => {
                 let mut transition = self
                     .service

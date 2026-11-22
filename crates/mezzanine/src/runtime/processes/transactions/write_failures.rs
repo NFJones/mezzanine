@@ -18,6 +18,16 @@ impl RuntimeSessionService {
         boundary_state: &'static str,
         message: impl Into<String>,
     ) -> Result<usize> {
+        if matches!(
+            transaction.kind,
+            RunningShellTransactionKind::BubblewrapCapabilityProbe {
+                budget_owner: Some(_),
+                ..
+            }
+        ) && !self.shell_input_lease_is_current(marker)
+        {
+            return Ok(0);
+        }
         let message = message.into();
         self.integration
             .runtime_metrics_mut()
@@ -190,7 +200,16 @@ impl RuntimeSessionService {
             .process
             .running_shell_transactions
             .iter()
-            .filter(|(_, transaction)| transaction.pane_id == pane_id)
+            .filter(|(marker, transaction)| {
+                transaction.pane_id == pane_id
+                    && (!matches!(
+                        transaction.kind,
+                        RunningShellTransactionKind::BubblewrapCapabilityProbe {
+                            budget_owner: Some(_),
+                            ..
+                        }
+                    ) || self.shell_input_lease_is_current(marker))
+            })
             .map(|(marker, transaction)| (marker.clone(), transaction.clone()))
             .collect::<Vec<_>>();
         let receiver_may_be_blocked = failed_transactions.iter().any(|(marker, _)| {

@@ -1739,6 +1739,9 @@ fn bubblewrap_probe_service() -> RuntimeSessionService {
         .unwrap();
     configure_path_resolution_bubblewrap(&mut service);
     service.set_pane_environment_signature_for_tests("%1", path_resolution_environment(&root));
+    // These fixtures test probe ownership, not the executable transition of
+    // the disposable shell as it starts the sink command.
+    service.set_pane_process_executable_for_tests("%1", "/bin/sh");
     mark_test_pane_ready(&mut service, "%1");
     service
 }
@@ -4547,6 +4550,129 @@ fn runtime_bubblewrap_prepared_probe_rechecks_transfer_authority() {
     }
 }
 
+/// Probe completion contributes only cached evidence; adapter rollover
+/// leaves the old occurrence to its timer and does not affect the new pane.
+#[test]
+fn runtime_bubblewrap_staged_probe_settlement_is_endpoint_bound() {
+    for replace_adapter in [false, true] {
+        let (mut service, turn_id, action_id) = sandbox_fallback_execution_service();
+        let root = temp_root("runtime-staged-probe-settlement");
+        fs::create_dir_all(&root).unwrap();
+        configure_path_resolution_bubblewrap(&mut service);
+        service.set_pane_environment_signature_for_tests("%1", path_resolution_environment(&root));
+        let mut process = service.take_running_pane_process_for_adapter("%1").unwrap();
+        let original = service.adapter_owned_pane_process_instance("%1").unwrap();
+        service.set_pane_process_executable_for_tests("%1", "/bin/sh");
+        mark_test_pane_ready(&mut service, "%1");
+        let turn = service.agent_turn_ledger().turn(&turn_id).unwrap().clone();
+        let execution = &service.agent_turn_executions()[&turn_id];
+        let slot = execution.action_results[0].clone();
+        let owner = crate::runtime::service_state::BudgetCapabilityProbeOwner {
+            agent_id: turn.agent_id.clone(),
+            conversation_id: turn.conversation_id.clone(),
+            group: mez_agent::context::ContextExecutionGroupId::new("fixture-group").unwrap(),
+            action: execution.response.action_batch.as_ref().unwrap().actions[0].clone(),
+            slot: slot.clone(),
+        };
+        cache_path_resolution_maximum(&mut service, &root);
+        let scopes = service
+            .complete_bubblewrap_path_scopes_for_turn(
+                &turn,
+                slot.permission_evaluation.as_deref().unwrap(),
+            )
+            .unwrap();
+        let prepared = service
+            .prepare_budget_bubblewrap_capability(&turn, &action_id, scopes.clone(), owner)
+            .unwrap()
+            .unwrap();
+        service
+            .transfer_claimed_budget_bubblewrap_capability(&turn, &scopes, prepared)
+            .unwrap();
+        let (marker, key, deadline) = {
+            let (marker, tx) = service
+                .running_shell_transactions_mut_for_tests()
+                .iter_mut()
+                .next()
+                .unwrap();
+            let RunningShellTransactionKind::BubblewrapCapabilityProbe {
+                cache_key,
+                probe_plan,
+                budget_owner: Some(_),
+                waiters,
+                ..
+            } = &tx.kind
+            else {
+                panic!("expected staged capability probe");
+            };
+            assert!(waiters.is_empty());
+            tx.observed_output_preview = probe_plan.expected_stdout.to_owned();
+            tx.observed_output_bytes = tx.observed_output_preview.len();
+            (
+                marker.clone(),
+                cache_key.clone(),
+                tx.started_at_unix_ms + tx.timeout_ms.unwrap(),
+            )
+        };
+        assert!(
+            service
+                .ensure_bubblewrap_capability_for_action(&turn, "legacy-waiter")
+                .is_err()
+        );
+        let _ = service.drain_pane_io_transition();
+        let started = service
+            .observe_agent_shell_transaction_start("%1", &marker, &turn_id, &turn.agent_id, "%1")
+            .unwrap();
+        assert_eq!(started, 1);
+        let _ = service.drain_pane_io_transition();
+        if replace_adapter {
+            service
+                .restore_running_pane_process_from_adapter("%1", process)
+                .unwrap();
+            process = service.take_running_pane_process_for_adapter("%1").unwrap();
+            service.set_pane_readiness("%1", PaneReadinessState::InteractiveBlocked);
+        }
+        let current = service.adapter_owned_pane_process_instance("%1").unwrap();
+        let _ = service.drain_pane_io_transition();
+        let observed = service
+            .observe_agent_shell_transaction_end("%1", &marker, &turn_id, &turn.agent_id, "%1", 0)
+            .unwrap();
+        let expired = service
+            .expire_timed_out_shell_transactions(deadline)
+            .unwrap();
+        let readiness = service.pane_readiness_state("%1");
+        let cached = service.bubblewrap_capability(&key).is_some();
+        let effects = service.drain_pane_io_transition().side_effects;
+        let slot_after = service.agent_turn_executions()[&turn_id].action_results[0].clone();
+        let retired = !service
+            .running_shell_transactions_for_tests()
+            .contains_key(&marker);
+        process
+            .terminate(std::time::Duration::from_millis(100))
+            .unwrap();
+        service.terminate_all_pane_processes().unwrap();
+        fs::remove_dir_all(root).unwrap();
+
+        assert!(retired);
+        assert_eq!(slot_after, slot);
+        assert!(pane_input_effects(&effects).is_empty());
+        assert_eq!(cached, !replace_adapter);
+        if replace_adapter {
+            assert_ne!(current, original);
+            assert_eq!(
+                (observed, expired, readiness),
+                (0, 1, PaneReadinessState::InteractiveBlocked)
+            );
+            assert!(!effects.iter().any(|effect| matches!(effect,
+                RuntimeSideEffect::PaneProcessIo { instance, .. } if instance == &current)));
+        } else {
+            assert_eq!(
+                (observed, expired, readiness),
+                (1, 0, PaneReadinessState::Ready)
+            );
+        }
+    }
+}
+
 /// Verifies concurrent waiters share one exact in-flight capability probe and
 /// may both continue once that probe has populated the capability cache.
 #[test]
@@ -5352,8 +5478,16 @@ fn cache_path_resolution_maximum(service: &mut RuntimeSessionService, root: &Pat
         .primary_path_resolution_request("%1")
         .unwrap()
         .expect("configured primary authority should require path resolution");
+    cache_path_resolution_request(service, root, &request);
+}
+
+fn cache_path_resolution_request(
+    service: &mut RuntimeSessionService,
+    root: &Path,
+    request: &mez_agent::shell::PanePathResolutionRequest,
+) {
     let command = mez_agent::shell::pane_path_resolution_command(
-        &request,
+        request,
         mez_agent::ShellClassification::PosixSh,
     )
     .unwrap();
@@ -5364,7 +5498,7 @@ fn cache_path_resolution_maximum(service: &mut RuntimeSessionService, root: &Pat
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
-    let cache_key = service.path_resolution_cache_key("%1", &request).unwrap();
+    let cache_key = service.path_resolution_cache_key("%1", request).unwrap();
     service
         .observe_path_resolution_transaction_end(
             "maximum-path-resolution",
@@ -5375,6 +5509,82 @@ fn cache_path_resolution_maximum(service: &mut RuntimeSessionService, root: &Pat
             false,
         )
         .unwrap();
+}
+
+/// A missing or degraded resolver result must not qualify a staged probe.
+#[test]
+fn runtime_staged_bubblewrap_requires_complete_path_resolution() {
+    let root = temp_root("runtime-staged-path-evidence");
+    fs::create_dir_all(root.join("src")).unwrap();
+    let mut service = test_runtime_service();
+    configure_path_resolution_bubblewrap(&mut service);
+    service.set_pane_environment_signature_for_tests("%1", path_resolution_environment(&root));
+    let turn = path_resolution_turn();
+    let mut effects = path_resolution_effects();
+    effects.reads = vec!["src".to_string()];
+    let evaluation = path_resolution_evaluation(
+        mez_agent::permissions::EffectCompleteness::Complete,
+        effects,
+    );
+
+    assert!(
+        service
+            .complete_bubblewrap_path_scopes_for_turn(&turn, &evaluation)
+            .is_err()
+    );
+    cache_path_resolution_maximum(&mut service, &root);
+    let request = service
+        .next_bubblewrap_path_resolution_request(&turn, &evaluation)
+        .unwrap()
+        .unwrap();
+    assert_eq!(request.additional_paths, ["src"]);
+    assert!(
+        service
+            .complete_bubblewrap_path_scopes_for_turn(&turn, &evaluation)
+            .is_err()
+    );
+
+    let key = service.path_resolution_cache_key("%1", &request).unwrap();
+    service
+        .observe_path_resolution_transaction_end("degraded-evidence", "%1", 1, key, "", false)
+        .unwrap();
+    assert!(
+        service
+            .next_bubblewrap_path_resolution_request(&turn, &evaluation)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        service
+            .bubblewrap_path_scopes_for_turn(&turn, &evaluation)
+            .unwrap()
+            .read_scopes
+            .is_empty()
+    );
+    assert!(
+        service
+            .complete_bubblewrap_path_scopes_for_turn(&turn, &evaluation)
+            .is_err()
+    );
+
+    cache_path_resolution_request(&mut service, &root, &request);
+    let strict = service
+        .complete_bubblewrap_path_scopes_for_turn(&turn, &evaluation)
+        .unwrap();
+    assert_eq!(
+        strict,
+        service
+            .bubblewrap_path_scopes_for_turn(&turn, &evaluation)
+            .unwrap()
+    );
+    assert!(strict.path_evidence.contains_key("src"));
+    service.session.advance_config_generation();
+    assert!(
+        service
+            .complete_bubblewrap_path_scopes_for_turn(&turn, &evaluation)
+            .is_err()
+    );
+    fs::remove_dir_all(root).unwrap();
 }
 
 /// Verifies a Bubblewrap action that reaches preflight before pane bootstrap

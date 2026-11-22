@@ -129,13 +129,22 @@ impl RuntimeSessionService {
                         "timeout",
                     )?;
                 }
-                RunningShellTransactionKind::BubblewrapCapabilityProbe { .. } => {
-                    self.expire_bubblewrap_capability_probe_transaction(
-                        &marker,
-                        transaction,
-                        timeout_ms,
-                        elapsed_ms,
-                    )?;
+                RunningShellTransactionKind::BubblewrapCapabilityProbe { budget_owner, .. } => {
+                    if let Some(owner) = budget_owner.as_deref().filter(|_| !endpoint_is_current) {
+                        self.retain_budget_capability_probe_failure(
+                            &transaction.turn_id,
+                            &transaction.pane_id,
+                            owner,
+                            "bubblewrap_probe_stale_endpoint",
+                        );
+                    } else {
+                        self.expire_bubblewrap_capability_probe_transaction(
+                            &marker,
+                            transaction,
+                            timeout_ms,
+                            elapsed_ms,
+                        )?;
+                    }
                 }
                 RunningShellTransactionKind::SeatbeltCapabilityProbe { .. } => {
                     self.expire_seatbelt_capability_probe_transaction(

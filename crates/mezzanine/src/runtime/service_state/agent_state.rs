@@ -454,6 +454,23 @@ pub(crate) struct RuntimePendingApplyPatchPhase {
     pub(crate) path_boundary: mez_agent::semantic_patch_planning::ApplyPatchPathBoundary,
 }
 
+/// Original typed slot retained by an issued budget capability probe.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct BudgetCapabilityProbeOwner {
+    pub(crate) agent_id: String,
+    pub(crate) conversation_id: String,
+    pub(crate) group: mez_agent::context::ContextExecutionGroupId,
+    pub(crate) action: mez_agent::AgentAction,
+    pub(crate) slot: mez_agent::ActionResult,
+}
+
+impl std::fmt::Debug for BudgetCapabilityProbeOwner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BudgetCapabilityProbeOwner")
+            .finish_non_exhaustive()
+    }
+}
+
 /// Carries Running Shell Transaction Kind state for this subsystem.
 ///
 /// The type keeps related data explicit so callers can inspect and move
@@ -515,6 +532,8 @@ pub(crate) enum RunningShellTransactionKind {
     BubblewrapCapabilityProbe {
         /// Pending action that initiated the probe.
         action_id: String,
+        /// A separate writer grant bounds this probe and forbids legacy continuations.
+        budget_owner: Option<Box<BudgetCapabilityProbeOwner>>,
         /// Every turn/action pair awaiting this exact probe, including the
         /// initiating action. Each terminal probe path settles every waiter.
         waiters: Vec<(String, String)>,
@@ -552,6 +571,8 @@ pub enum RuntimeShellTransactionTimerKind {
     EnvironmentEvidence,
     /// Bubblewrap runtime-profile capability probe timeout.
     BubblewrapCapabilityProbe,
+    /// Writer-granted Bubblewrap capability probe timeout.
+    BudgetBubblewrapCapabilityProbe,
     /// Seatbelt runtime-profile capability probe timeout.
     SeatbeltCapabilityProbe,
     /// Focused-shell hook marker timeout.
