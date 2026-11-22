@@ -938,6 +938,25 @@ impl AsyncRuntimeSessionActor {
         Ok(queued)
     }
 
+    /// A staged probe keeps its registered deadline even if its timer does not
+    /// fit yet. Refill from live transactions, never by replaying the claim.
+    pub(super) fn queue_fitting_budget_readiness_timers(&mut self) -> Result<()> {
+        let capacity = self.available_committed_side_effect_capacity();
+        if !self.service.runtime_budget_assembly_enabled() || capacity == 0 {
+            return Ok(());
+        }
+        let timers = self
+            .shell_transaction_timer_side_effects()
+            .into_iter()
+            .filter(|effect| {
+                matches!(effect, RuntimeSideEffect::ScheduleTimer { key, .. }
+                if key.kind == RuntimeTimerKind::ReadinessProbe)
+            })
+            .take(capacity)
+            .collect();
+        self.admit_committed_side_effects(timers)
+    }
+
     /// Reconciles shell lifecycle timers after a direct actor request mutates
     /// transaction or agent-subshell state outside runtime-event ingress.
     pub(super) fn queue_shell_lifecycle_timer_side_effects(&mut self) -> Result<usize> {

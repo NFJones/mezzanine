@@ -1052,6 +1052,22 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
     PrepareHeldProviderBudgetActivity {
         reply: oneshot::Sender<Option<Box<crate::runtime::RuntimeBudgetActivityWork>>>,
     },
+    /// One generated probe for a retained pane action, not a provider offer.
+    PrepareBudgetActionReadiness {
+        reply: oneshot::Sender<Option<Box<crate::runtime::RuntimeBudgetNativeClaimWork>>>,
+    },
+    FinishBudgetActionReadiness {
+        claim: Box<crate::runtime::RuntimeBudgetNativeClaim>,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    #[cfg(test)]
+    FillBudgetReadinessTimerLaneForTests { reply: oneshot::Sender<()> },
+    #[cfg(test)]
+    ReplaceBudgetReadinessCommandForTests {
+        turn_id: String,
+        command: String,
+        reply: oneshot::Sender<String>,
+    },
     /// Fixture-only binding loss; does not clear the original pending phase.
     #[cfg(test)]
     ReplacePersistenceBindingForTests {
@@ -1931,9 +1947,13 @@ impl AsyncRuntimeRequest {
             Self::PrepareBudgetActivityRead { .. }
             | Self::BudgetActivityHasOnlyNumericHoldForTests { .. }
             | Self::DeferBudgetPersistenceReofferForTests { .. }
+            | Self::FillBudgetReadinessTimerLaneForTests { .. }
+            | Self::ReplaceBudgetReadinessCommandForTests { .. }
             | Self::ReplacePersistenceBindingForTests { .. } => Family::Provider,
             Self::ApplyBudgetActivityRead { .. }
             | Self::PrepareHeldProviderBudgetActivity { .. }
+            | Self::PrepareBudgetActionReadiness { .. }
+            | Self::FinishBudgetActionReadiness { .. }
             | Self::RefreshProviderInfo { .. }
             | Self::CompleteProviderInfoRefresh { .. }
             | Self::ExecuteAgentShellCommand { .. }

@@ -172,6 +172,14 @@ enum ClaimSource {
         config_generation: u64,
         probe: Box<crate::runtime::processes::PreparedReadinessProbe>,
     },
+    ActionReadiness {
+        revoked: Arc<std::sync::atomic::AtomicBool>,
+        config_generation: u64,
+        group: mez_agent::context::ContextExecutionGroupId,
+        original_action: Box<mez_agent::AgentAction>,
+        slot: Box<mez_agent::ActionResult>,
+        probe: Box<crate::runtime::processes::PreparedReadinessProbe>,
+    },
     Filesystem {
         attempt: crate::runtime::agent::native_filesystem::NativeFilesystemAttempt,
         offer: Weak<crate::runtime::agent::native_filesystem::NativeFilesystemWork>,
@@ -191,6 +199,7 @@ impl ClaimSource {
             Self::ProviderReadiness {
                 observer, revoked, ..
             } => observer.strong_count() > 0 && !revoked.load(Ordering::SeqCst),
+            Self::ActionReadiness { revoked, .. } => !revoked.load(Ordering::SeqCst),
             Self::Filesystem {
                 offer,
                 cancellation,
@@ -423,6 +432,136 @@ impl RuntimeSessionService {
             return Ok(());
         };
         if !self.provider_needs_budget_readiness_probe(&current)?
+            || reservation
+                .intent
+                .0
+                .compare_exchange(2, 3, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+        {
+            return Ok(());
+        }
+        self.transfer_claimed_pane_readiness_probe(&current, *probe)
+    }
+
+    /// Select one retained pane action in stable rotation. There is no
+    /// provider offer, and the generated probe cannot authorize the payload.
+    pub(crate) fn prepare_budget_action_readiness_claim(
+        &mut self,
+    ) -> Option<Box<RuntimeBudgetNativeClaimWork>> {
+        if !self.runtime_budget_assembly_enabled() {
+            return None;
+        }
+        let budgets = &self.agent.budget_memberships;
+        let cursor = budgets.action_readiness_cursor.as_deref();
+        let turn = self
+            .agent_turn_ledger()
+            .turns()
+            .iter()
+            .filter(|turn| {
+                turn.state == mez_agent::AgentTurnState::Running
+                    && self.persistence_budget_subject_is_current(turn)
+                    && self.budget_activity_key_for_turn(&turn.turn_id).is_some()
+                    && !self.budget_activity_read_is_in_flight(&turn.turn_id)
+                    && !budgets
+                        .provider_readiness_revocations
+                        .get(&turn.pane_id)
+                        .is_some_and(|revoked| revoked.strong_count() > 0)
+                    && self.budget_pane_readiness_slot(turn).is_some()
+            })
+            .min_by_key(|turn| {
+                (
+                    cursor.is_some_and(|id| turn.turn_id.as_str() <= id),
+                    &turn.turn_id,
+                )
+            })?
+            .clone();
+        self.agent.budget_memberships.action_readiness_cursor = Some(turn.turn_id.clone());
+        let (execution, action, slot) = self.budget_pane_readiness_slot(&turn)?;
+        let group =
+            crate::runtime::agent::provider_execution::provider_log_execution_group_id(execution)
+                .ok()?;
+        let original_action = Box::new(action.clone());
+        let slot = Box::new(slot.clone());
+        let probe = Box::new(self.prepare_pane_readiness_probe(&turn).ok()?);
+        let RuntimeBudgetActivityPreparation::Read(work) =
+            self.prepare_budget_activity_claim(&turn.turn_id)
+        else {
+            return None;
+        };
+        let reservation = RuntimeBudgetEffectClaim::new().reserve()?;
+        let revoked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let revocations = &mut self.agent.budget_memberships.provider_readiness_revocations;
+        revocations.retain(|_, witness| witness.strong_count() > 0);
+        revocations.insert(turn.pane_id, Arc::downgrade(&revoked));
+        Some(Box::new(RuntimeBudgetNativeClaimWork {
+            work,
+            reservation,
+            action: slot.action_id.clone(),
+            source: ClaimSource::ActionReadiness {
+                revoked,
+                config_generation: self.session.config_generation,
+                group,
+                original_action,
+                slot,
+                probe,
+            },
+            #[cfg(test)]
+            writer_gate: None,
+        }))
+    }
+
+    /// Adopt accounting separately from dispatch. Only the original slot and
+    /// permit may transfer the prepared bytes; a fresh slot never inherits it.
+    pub(crate) fn finish_budget_action_readiness_claim(
+        &mut self,
+        claim: RuntimeBudgetNativeClaim,
+    ) -> Result<()> {
+        let RuntimeBudgetNativeClaim {
+            read,
+            reservation,
+            source,
+            ..
+        } = claim;
+        let ClaimSource::ActionReadiness {
+            revoked,
+            config_generation,
+            group,
+            original_action,
+            slot,
+            probe,
+        } = source
+        else {
+            return Ok(());
+        };
+        let original = read.work.turn.clone();
+        let turn_id = &original.turn_id;
+        if !self.apply_budget_activity_read(*read) {
+            return Ok(());
+        }
+        if revoked.load(Ordering::SeqCst) {
+            self.start_ready_agent_turns()?;
+            return Ok(());
+        }
+        if self.session.config_generation != config_generation
+            || self.budget_activity_operationally_inhibits_turn(turn_id)
+            || !self.persistence_budget_subject_is_current(&original)
+            || reservation.intent.0.load(Ordering::SeqCst) != 2
+        {
+            return Ok(());
+        }
+        let Some(current) = self.agent_turn_ledger().turn(turn_id).cloned() else {
+            return Ok(());
+        };
+        let Some((execution, action, current_slot)) = self.budget_pane_readiness_slot(&current)
+        else {
+            return Ok(());
+        };
+        if current_slot != slot.as_ref()
+            || action != original_action.as_ref()
+            || !crate::runtime::agent::provider_execution::provider_log_execution_group_id(
+                execution,
+            )
+            .is_ok_and(|current| current == group)
             || reservation
                 .intent
                 .0

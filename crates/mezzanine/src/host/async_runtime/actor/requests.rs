@@ -3253,6 +3253,68 @@ impl AsyncRuntimeSessionActor {
                 let _ = reply.send(self.service.prepare_held_provider_budget_activity());
                 false
             }
+            AsyncRuntimeRequest::PrepareBudgetActionReadiness { reply } => {
+                let _ = reply.send(self.service.prepare_budget_action_readiness_claim());
+                false
+            }
+            AsyncRuntimeRequest::FinishBudgetActionReadiness { claim, reply } => {
+                let turn = claim.subject().0.to_owned();
+                let result = self
+                    .service
+                    .finish_budget_action_readiness_claim(*claim)
+                    .or_else(|error| {
+                        self.service
+                            .fail_configured_agent_provider_task(&turn, &error)
+                    })
+                    .and_then(|_| {
+                        // Both sources remain owned by the actor when this
+                        // sweep cannot fit them; never resubmit the claim.
+                        self.queue_fitting_budget_readiness_timers()?;
+                        self.queue_fitting_deferred_service_side_effects()?;
+                        Ok(())
+                    });
+                let _ = reply.send(result);
+                false
+            }
+            #[cfg(test)]
+            AsyncRuntimeRequest::FillBudgetReadinessTimerLaneForTests { reply } => {
+                self.seed_budget_timer_pressure_for_tests(
+                    RuntimeTimerKey::new(RuntimeTimerKind::PanePipeHealth, "readiness-pressure", 1),
+                    0,
+                );
+                let _ = reply.send(());
+                false
+            }
+            #[cfg(test)]
+            AsyncRuntimeRequest::ReplaceBudgetReadinessCommandForTests {
+                turn_id,
+                command,
+                reply,
+            } => {
+                let execution = self
+                    .service
+                    .agent_turn_executions_mut()
+                    .get_mut(&turn_id)
+                    .unwrap();
+                let [action] = execution
+                    .response
+                    .action_batch
+                    .as_mut()
+                    .unwrap()
+                    .actions
+                    .as_mut_slice()
+                else {
+                    panic!("expected exactly one readiness fixture action");
+                };
+                let mez_agent::AgentActionPayload::ShellCommand {
+                    command: retained, ..
+                } = &mut action.payload
+                else {
+                    panic!("expected a retained shell fixture action");
+                };
+                let _ = reply.send(std::mem::replace(retained, command));
+                false
+            }
             #[cfg(test)]
             AsyncRuntimeRequest::ReplacePersistenceBindingForTests {
                 pane,

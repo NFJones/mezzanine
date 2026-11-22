@@ -1268,6 +1268,81 @@ impl AsyncRuntimeSessionHandle {
         {
             self.observe_budget_activity(work, true).await?;
         }
+        self.claim_budget_action_readiness().await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn fill_budget_readiness_timer_lane_for_tests(&self) -> Result<()> {
+        self.request(|reply| AsyncRuntimeRequest::FillBudgetReadinessTimerLaneForTests { reply })
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn replace_budget_readiness_command_for_tests(
+        &self,
+        turn_id: &str,
+        command: String,
+    ) -> Result<String> {
+        self.request(
+            |reply| AsyncRuntimeRequest::ReplaceBudgetReadinessCommandForTests {
+                turn_id: turn_id.to_owned(),
+                command,
+                reply,
+            },
+        )
+        .await
+    }
+
+    /// Hold the actual joined writer result while replacing just the typed
+    /// command, leaving its ID, summary, raw response and result intact.
+    #[cfg(test)]
+    pub(crate) async fn finish_changed_budget_readiness_action_for_tests(
+        &self,
+        turn_id: &str,
+    ) -> Result<()> {
+        let work = self
+            .request(|reply| AsyncRuntimeRequest::PrepareBudgetActionReadiness { reply })
+            .await?
+            .unwrap();
+        let claim = tokio::task::spawn_blocking(move || work.execute())
+            .await
+            .unwrap();
+        assert!(claim.writer_claimed_for_tests());
+        let original = self
+            .replace_budget_readiness_command_for_tests(turn_id, "printf replacement".into())
+            .await?;
+        let outcome = self
+            .request(|reply| AsyncRuntimeRequest::FinishBudgetActionReadiness { claim, reply })
+            .await;
+        self.replace_budget_readiness_command_for_tests(turn_id, original)
+            .await?;
+        outcome?
+    }
+
+    async fn claim_budget_action_readiness(&self) -> Result<()> {
+        let Some(work) = self
+            .request(|reply| AsyncRuntimeRequest::PrepareBudgetActionReadiness { reply })
+            .await?
+        else {
+            return Ok(());
+        };
+        let failure = work.failure_capture();
+        match tokio::task::spawn_blocking(move || work.execute()).await {
+            Ok(claim) => {
+                self.request(|reply| AsyncRuntimeRequest::FinishBudgetActionReadiness {
+                    claim,
+                    reply,
+                })
+                .await??;
+            }
+            Err(_) => {
+                self.request(|reply| AsyncRuntimeRequest::FailBudgetActivityRead {
+                    failure,
+                    reply,
+                })
+                .await?;
+            }
+        }
         Ok(())
     }
 

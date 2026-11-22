@@ -268,6 +268,8 @@ pub(crate) struct BlockedAgentApprovalRef {
     pub(crate) occurrence: std::sync::Arc<()>,
     /// Original config proposal, captured before any approval or reacquisition.
     pub(crate) config_action: Option<mez_agent::AgentAction>,
+    /// Original staged pane shell proposal, not the result of later resumption.
+    pub(crate) budget_pane_shell_action: Option<mez_agent::AgentAction>,
     /// Exact send proposal, including fields outside the public approval preview.
     pub(crate) message_action: Option<mez_agent::AgentAction>,
     /// Managed child selected at proposal time, if this send uses the macro route.

@@ -1076,6 +1076,99 @@ impl RuntimeSessionService {
             })
     }
 
+    /// Selects only the first unsettled slot. A generated readiness probe is
+    /// independent of the shell payload, but may not overtake its siblings.
+    pub(in crate::runtime::agent) fn budget_pane_readiness_slot(
+        &self,
+        turn: &AgentTurnRecord,
+    ) -> Option<(&AgentTurnExecution, &AgentAction, &ActionResult)> {
+        use crate::runtime::config::ShellMode;
+        use crate::runtime::processes::RuntimePaneEnvironmentAuthority;
+        let turn_id = &turn.turn_id;
+        let pane = &turn.pane_id;
+        if self.require_live().is_err()
+            || self.ensure_completion_admission_open().is_err()
+            || self.agent_turn_is_human_paused(turn_id)
+            || self.agent_provider_task_is_owned(turn_id)
+            || self.agent_is_compacting(pane)
+            || self.subagent_descendant_is_fenced(&turn.agent_id)
+            || !self.completion_settlement_binding_current(turn_id)
+            || self.effective_agent_shell_mode_for_pane(pane) != ShellMode::Pane
+            || self.adapter_owned_pane_process_instance(pane).is_none()
+            || self.pane_environment_authority(pane) != RuntimePaneEnvironmentAuthority::Certified
+            || self.pane_has_uncertified_foreign_shell_boundary(pane)
+            || !matches!(
+                self.pane_readiness_state(pane),
+                PaneReadinessState::Unknown | PaneReadinessState::PromptCandidate
+            )
+            || self.pane_has_running_shell_transaction(pane)
+        {
+            return None;
+        }
+        let execution = self.agent_turn_executions().get(turn_id)?;
+        let slot = execution
+            .action_results
+            .iter()
+            .find(|result| !result.is_terminal())?;
+        let action = self.next_pending_shell_dispatch(turn_id, execution)?;
+        if action.id != slot.action_id
+            || !matches!(action.payload, AgentActionPayload::ShellCommand { .. })
+            || !self.budget_pane_readiness_slot_is_authorized(turn, action, slot)
+            || self
+                .ensure_completion_settlement_source_current(turn, execution)
+                .is_err()
+        {
+            return None;
+        }
+        Some((execution, action, slot))
+    }
+
+    /// A Running slot is necessary but not an approval receipt. For Prompt,
+    /// the runtime's resumption result names the particular decided request;
+    /// model-authored text and other approval records cannot authorize it.
+    fn budget_pane_readiness_slot_is_authorized(
+        &self,
+        turn: &AgentTurnRecord,
+        action: &AgentAction,
+        slot: &ActionResult,
+    ) -> bool {
+        use mez_agent::permissions::{ApprovalDecision, BlockedApprovalState, RuleDecision};
+        match slot
+            .permission_evaluation
+            .as_ref()
+            .map(|evaluation| evaluation.decision)
+        {
+            Some(RuleDecision::Allow) => true,
+            Some(RuleDecision::Prompt) => {
+                let Some(result) = slot
+                    .structured_content_json
+                    .as_deref()
+                    .and_then(|source| serde_json::from_str::<serde_json::Value>(source).ok())
+                else {
+                    return false;
+                };
+                let approved = &result["approval"];
+                let AgentActionPayload::ShellCommand { command, .. } = &action.payload else {
+                    return false;
+                };
+                approved["state"].as_str() == Some("approved")
+                    && approved["action_id"].as_str() == Some(&action.id)
+                    && approved["command"].as_str() == Some(command.as_str())
+                    && approved["approval_id"]
+                        .as_str()
+                        .and_then(|id| self.blocked_approvals().get(id))
+                        .is_some_and(|receipt| {
+                            receipt.pane_id == turn.pane_id
+                                && receipt.requesting_agent_id == turn.agent_id
+                                && receipt.action_kind == action.action_type()
+                                && receipt.state == BlockedApprovalState::Approved
+                                && receipt.decision == Some(ApprovalDecision::Approve)
+                        })
+            }
+            _ => false,
+        }
+    }
+
     fn next_pending_shell_dispatch<'a>(
         &self,
         turn_id: &str,

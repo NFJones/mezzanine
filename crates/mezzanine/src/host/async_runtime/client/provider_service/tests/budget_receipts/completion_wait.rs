@@ -33,6 +33,16 @@ async fn budget_completed_response_lift_does_not_authorize_pane_transfer() {
     Box::pin(qualify(CompletionCase::PaneContainment)).await;
 }
 
+#[tokio::test]
+async fn budget_completed_response_approved_pane_action_can_claim_readiness_only() {
+    Box::pin(qualify(CompletionCase::PaneApproval)).await;
+}
+
+#[tokio::test]
+async fn budget_completed_response_pane_approval_rejects_replaced_proposal() {
+    Box::pin(qualify(CompletionCase::PaneApprovalReplacement)).await;
+}
+
 /// The provider preparation RPC may claim one exact readiness probe, not
 /// inference or a path resolver. The held adapter observes actor enqueue only.
 #[tokio::test]
@@ -709,6 +719,8 @@ enum CompletionCase {
     ReadFailure,
     Adopt,
     PaneContainment,
+    PaneApproval,
+    PaneApprovalReplacement,
     ClaimRecross,
     ClaimWriterContention,
     ExternalWriterContention,
@@ -796,10 +808,14 @@ async fn qualify(mode: CompletionCase) {
         );
     let stop = matches!(mode, CompletionCase::Stop | CompletionCase::StopAfterResume);
     let read_failure = mode == CompletionCase::ReadFailure;
+    let replace_approval = mode == CompletionCase::PaneApprovalReplacement;
+    let pane_approval = mode == CompletionCase::PaneApproval || replace_approval;
     let adopt = matches!(
         mode,
         CompletionCase::Adopt
             | CompletionCase::PaneContainment
+            | CompletionCase::PaneApproval
+            | CompletionCase::PaneApprovalReplacement
             | CompletionCase::ClaimRecross
             | CompletionCase::ClaimWriterContention
             | CompletionCase::ExternalWriterContention
@@ -865,12 +881,15 @@ async fn qualify(mode: CompletionCase) {
     };
     // Existing shell/fetch controls bypass interactive approval. MCP instead
     // exercises its configured allow policy without bypassing native checks.
-    if adopt && !mcp {
+    if adopt && !mcp && !pane_approval {
         service.permission_policy_mut().set_approval_bypass(true);
+    } else if pane_approval {
+        dispatch.permission_policy.set_approval_bypass(false);
+        dispatch.permission_policy.approval_policy = mez_agent::ApprovalPolicy::Ask;
     }
     // Keep the real disposable PTY under this test's ownership. The actor
     // must queue any transfer to this exact generation; never run its bytes.
-    let mut pane = if mode == CompletionCase::PaneContainment {
+    let mut pane = if mode == CompletionCase::PaneContainment || pane_approval {
         let mut layers = service.config_layers().to_vec();
         assert_eq!(layers.len(), 1);
         assert!(layers[0].text.contains("shell_mode=\"native\""));
@@ -878,10 +897,38 @@ async fn qualify(mode: CompletionCase) {
             .text
             .replace("shell_mode=\"native\"", "shell_mode=\"pane\"");
         service.replace_config_layers_async(layers).await.unwrap();
-        service.set_pane_readiness("%1", mez_agent::PaneReadinessState::Ready);
+        service.clear_agent_shell_mode_override("%1");
+        if pane_approval {
+            service.permission_policy_mut().set_approval_bypass(false);
+            service.set_pane_approval_policy_override("%1", Some(mez_agent::ApprovalPolicy::Ask));
+        }
+        service.set_pane_environment_signature_for_tests(
+            "%1",
+            mez_agent::EnvironmentSignature::new(
+                "linux",
+                "x86_64",
+                None,
+                "fixture-host",
+                "fixture-user",
+                None,
+                "/bin/sh",
+                mez_agent::ShellClassification::PosixSh,
+                None,
+                Some("/usr/bin:/bin".into()),
+                root.0.as_ref().unwrap().to_string_lossy(),
+                None,
+                false,
+                None,
+                Vec::new(),
+            )
+            .unwrap(),
+        );
         let mut processes = service
             .take_running_pane_process_instances_for_adapter(1)
             .unwrap();
+        service.set_pane_process_executable_for_tests("%1", "/bin/sh");
+        service.set_pane_readiness("%1", mez_agent::PaneReadinessState::PromptCandidate);
+        let _ = service.drain_pane_io_transition();
         Some(processes.pop().unwrap())
     } else {
         None
@@ -1228,6 +1275,47 @@ async fn qualify(mode: CompletionCase) {
                 let expected = mode != CompletionCase::StopBeforeAdoption;
                 if (adopted.applied > 0) != expected { return Err("original Completed adoption disposition changed".to_owned()); }
                 if let Some((instance, _)) = &pane {
+                    if pane_approval {
+                        Box::pin(settle_external_fixture_bookkeeping(&handle)).await.map_err(|error| error.to_string())?;
+                        handle.refresh_held_provider_budget_activity().await.unwrap();
+                        assert!(handle.drain_pane_process_io_side_effects(instance.clone(), 64).await.unwrap().is_empty());
+                        let control = |method: &'static str, params| {
+                            let handle = handle.clone();
+                            let primary = primary.clone();
+                            async move {
+                                let body = serde_json::json!({"jsonrpc":"2.0", "id":method, "method":method, "params":params}).to_string();
+                                let outcome = handle.handle_control_input_for_connection(
+                                    crate::control::encode_control_body(&body), 4096,
+                                    crate::control::ControlConnectionState::trusted_existing_client(primary),
+                                ).await.unwrap();
+                                let (reply, _) = crate::control::decode_control_frame(&outcome.output, 4096).unwrap();
+                                serde_json::from_str::<serde_json::Value>(&reply).unwrap()
+                            }
+                        };
+                        let pending = control("approval/list", serde_json::json!({"state":"pending"})).await;
+                        assert!(pending.get("error").is_none(), "{pending}");
+                        let [request] = pending["result"]["approvals"].as_array().expect("approval list envelope").as_slice() else {
+                            panic!("expected one pending shell approval: {pending}");
+                        };
+                        assert_eq!(request["action_kind"], "shell_command");
+                        if replace_approval {
+                            handle.replace_budget_readiness_command_for_tests(&turn, "printf replacement".into()).await.unwrap();
+                        }
+                        let decision = control("approval/decide", serde_json::json!({
+                            "approval_id":request["id"], "decision":"approve", "idempotency_key":"budget-pane-approval"
+                        })).await;
+                        if replace_approval {
+                            handle.refresh_held_provider_budget_activity().await.unwrap();
+                            assert!(handle.drain_pane_process_io_side_effects(instance.clone(), 64).await.unwrap().is_empty());
+                            assert!(!handle.drain_timer_side_effects(64).await.unwrap().iter().any(|effect| matches!(effect,
+                                RuntimeSideEffect::ScheduleTimer { key, .. }
+                                    if key.kind == crate::runtime::RuntimeTimerKind::ReadinessProbe
+                            )));
+                            assert!(decision["error"]["message"].as_str().is_some_and(|message| message.contains("original proposal or mode")), "{decision}");
+                            return Ok(published);
+                        }
+                        assert!(decision.get("error").is_none(), "{decision}");
+                    }
                     let effects = handle.drain_pane_process_io_side_effects(instance.clone(), 64).await.unwrap();
                     if effects.iter().any(|effect| matches!(effect,
                         crate::runtime::RuntimeSideEffect::PaneProcessIo {
@@ -1257,6 +1345,59 @@ async fn qualify(mode: CompletionCase) {
                     )) {
                         return Err("original pane action was offered to the native executor".to_owned());
                     }
+                    let set_input = |limit| {
+                        let store = store.clone();
+                        let operation = crate::storage::token_usage::budget::operations::BudgetPolicyOperation {
+                            id: crate::storage::token_usage::new_token_usage_event_id(),
+                            namespace: member.namespace.clone(),
+                            root: member.root.clone(),
+                            input: Some(mez_agent::token_budget::BudgetOverride::Explicit(limit)),
+                            output: None,
+                        };
+                        tokio::task::spawn_blocking(move || store.commit_budget_policy(&operation))
+                    };
+                    // Lower the durable ledger without notifying the actor: its
+                    // cached permissive view must not authorize an actual write.
+                    set_input(TokenLimit::Limited(11)).await.unwrap().unwrap();
+                    handle.refresh_held_provider_budget_activity().await.unwrap();
+                    let refused = handle.drain_pane_process_io_side_effects(instance.clone(), 64).await.unwrap();
+                    assert!(refused.is_empty(), "writer refusal transferred a probe");
+                    assert!(handle.budget_activity_has_only_numeric_hold_for_tests(&turn).await.unwrap());
+
+                    set_input(TokenLimit::Unlimited).await.unwrap().unwrap();
+                    handle.finish_changed_budget_readiness_action_for_tests(&turn).await.unwrap();
+                    assert!(handle.drain_pane_process_io_side_effects(instance.clone(), 64).await.unwrap().is_empty(),
+                        "a probe grant must not transfer for a same-ID replacement command");
+                    handle.fill_budget_readiness_timer_lane_for_tests().await.unwrap();
+                    handle.refresh_held_provider_budget_activity().await.unwrap();
+                    assert!(handle.drain_pane_process_io_side_effects(instance.clone(), 64).await.unwrap().is_empty());
+                    // A real drain makes space for the registered deadline and
+                    // the original input; no claim replay or unrelated event.
+                    let mut timers = handle.drain_timer_side_effects(4096).await.unwrap();
+                    timers.extend(handle.drain_timer_side_effects(4096).await.unwrap());
+                    let issued = handle.drain_pane_process_io_side_effects(instance.clone(), 64).await.unwrap();
+                    let markers: Vec<_> = issued.iter().filter_map(|effect| match effect {
+                        RuntimeSideEffect::PaneProcessIo {
+                            effect: crate::runtime::PaneProcessIoEffect::WriteShellInput { delivery }, ..
+                        } => delivery.delivery_id.as_deref(),
+                        _ => None,
+                    }).collect();
+                    let [marker] = markers.as_slice() else {
+                        panic!("expected one generated readiness write, got {markers:?}");
+                    };
+                    // The pane drain consumes lease controls rather than returning them.
+                    let matching_timers = timers.iter().filter(|effect| matches!(effect,
+                        RuntimeSideEffect::ScheduleTimer { key, .. }
+                            if key.kind == crate::runtime::RuntimeTimerKind::ReadinessProbe
+                                && key.owner_id == *marker
+                    )).count();
+                    assert_eq!(matching_timers, 1, "probe deadline must refill exactly once");
+                    let snapshot = handle.pane_certification_snapshot("%1").await.unwrap();
+                    assert_eq!(snapshot.readiness, mez_agent::PaneReadinessState::Probing);
+                    assert_eq!(snapshot.running_shell_transactions, 1);
+                    handle.refresh_held_provider_budget_activity().await.unwrap();
+                    assert!(handle.drain_pane_process_io_side_effects(instance.clone(), 64).await.unwrap().is_empty());
+                    assert!(handle.drain_agent_provider_dispatch_side_effects(64).await.unwrap().is_empty());
                     return Ok(published);
                 }
                 let offers = handle.drain_runtime_side_effects(256).await.unwrap().into_iter().filter_map(|effect| match effect {
@@ -1607,8 +1748,11 @@ async fn qualify(mode: CompletionCase) {
             retired_without_fallback,
         )
     };
-    let ((exercise, server_result, cleanup, retired_without_fallback), mut exit) =
-        tokio::join!(control, actor.run());
+    // Poll the actor independently rather than composing both large fixture
+    // futures in one stack frame. The control path still shuts it down first.
+    let actor = tokio::spawn(actor.run());
+    let (exercise, server_result, cleanup, retired_without_fallback) = control.await;
+    let mut exit = actor.await.unwrap();
     if let Some((_, process)) = &mut pane {
         process.terminate(Duration::from_millis(100)).unwrap();
     }
@@ -1683,6 +1827,8 @@ async fn qualify(mode: CompletionCase) {
                 mode,
                 CompletionCase::StopBeforeAdoption
                     | CompletionCase::PaneContainment
+                    | CompletionCase::PaneApproval
+                    | CompletionCase::PaneApprovalReplacement
                     | CompletionCase::MonitorError
                     | CompletionCase::NativeClaimPause
                     | CompletionCase::NativeClaimStop

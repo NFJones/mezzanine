@@ -143,6 +143,27 @@ impl RuntimeSessionService {
                     turn_id: turn.turn_id.clone(),
                     action_id: result.action_id.clone(),
                     occurrence: std::sync::Arc::new(()),
+                    budget_pane_shell_action: if self.runtime_budget_assembly_enabled()
+                        && self.effective_agent_shell_mode_for_pane(&turn.pane_id)
+                            == crate::runtime::config::ShellMode::Pane
+                        && result.action_type == "shell_command"
+                    {
+                        execution.response.action_batch.as_ref().and_then(|batch| {
+                            batch
+                                .actions
+                                .iter()
+                                .find(|action| {
+                                    action.id == result.action_id
+                                        && matches!(
+                                            action.payload,
+                                            AgentActionPayload::ShellCommand { .. }
+                                        )
+                                })
+                                .cloned()
+                        })
+                    } else {
+                        None
+                    },
                     message_action,
                     message_macro_target,
                     message_uses_stored_route,
@@ -893,6 +914,21 @@ impl RuntimeSessionService {
                 MezError::invalid_state("blocked approval does not match an action result")
             })?;
         if self.runtime_budget_assembly_enabled()
+            && (approval_ref.budget_pane_shell_action.is_some()
+                || (self.effective_agent_shell_mode_for_pane(&turn.pane_id)
+                    == crate::runtime::config::ShellMode::Pane
+                    && (approval.action_kind == "shell_command"
+                        || action.action_type() == "shell_command")))
+            && (approval_ref.budget_pane_shell_action.as_ref() != Some(&action)
+                || approval.action_kind != "shell_command"
+                || self.effective_agent_shell_mode_for_pane(&turn.pane_id)
+                    != crate::runtime::config::ShellMode::Pane)
+        {
+            return Err(MezError::conflict(
+                "approved pane shell action differs from its original proposal or mode",
+            ));
+        }
+        if self.runtime_budget_assembly_enabled()
             && (approval.action_kind == "config_change"
                 || approval_ref.config_action.is_some()
                 || action.action_type() == "config_change")
@@ -1080,6 +1116,7 @@ impl RuntimeSessionService {
                             "state": "approved",
                             "kind": action.action_type(),
                             "action_id": action.id.as_str(),
+                            "approval_id": approval_id,
                             "command": runtime_agent_context_command(&action, command)
                         }),
                         matched_rule_ids,

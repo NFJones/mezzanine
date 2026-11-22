@@ -86,6 +86,7 @@ impl AsyncRuntimeSessionActor {
         // owns those exact dispatches; retry after real drain progress without
         // requiring an unrelated runtime event.
         if drained > 0 {
+            self.queue_fitting_budget_readiness_timers()?;
             self.queue_fitting_compaction_budget_watchdogs()?;
             for offset in 0..4 {
                 match (self.source_refill_cursor + offset) % 4 {
