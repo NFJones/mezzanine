@@ -175,9 +175,7 @@ enum ClaimSource {
     PaneAction {
         revoked: Arc<std::sync::atomic::AtomicBool>,
         config_generation: u64,
-        group: mez_agent::context::ContextExecutionGroupId,
-        original_action: Box<mez_agent::AgentAction>,
-        slot: Box<mez_agent::ActionResult>,
+        owner: Box<crate::runtime::service_state::BudgetCapabilityProbeOwner>,
         phase: PreparedPaneActionPhase,
     },
     Filesystem {
@@ -499,9 +497,14 @@ impl RuntimeSessionService {
         let group =
             crate::runtime::agent::provider_execution::provider_log_execution_group_id(execution)
                 .ok()?;
-        let original_action = Box::new(action.clone());
-        let slot = Box::new(slot.clone());
-        let phase = if let Some(request) = self.budget_pane_resolution_request(&turn, action, &slot)
+        let owner = Box::new(crate::runtime::service_state::BudgetCapabilityProbeOwner {
+            agent_id: turn.agent_id.clone(),
+            conversation_id: turn.conversation_id.clone(),
+            group,
+            action: action.clone(),
+            slot: slot.clone(),
+        });
+        let phase = if let Some(request) = self.budget_pane_resolution_request(&turn, action, slot)
         {
             PreparedPaneActionPhase::Resolution(Box::new(
                 self.prepare_budget_path_resolution(&turn, &action.id, &request)
@@ -512,17 +515,15 @@ impl RuntimeSessionService {
                 self.prepare_pane_readiness_probe(&turn).ok()?,
             ))
         } else {
-            let scopes = self.budget_pane_capability_scopes(&turn, action, &slot)?;
-            let owner = crate::runtime::service_state::BudgetCapabilityProbeOwner {
-                agent_id: turn.agent_id.clone(),
-                conversation_id: turn.conversation_id.clone(),
-                group: group.clone(),
-                action: action.clone(),
-                slot: slot.as_ref().clone(),
-            };
+            let scopes = self.budget_pane_capability_scopes(&turn, action, slot)?;
             PreparedPaneActionPhase::Capability(Box::new(
-                self.prepare_budget_bubblewrap_capability(&turn, &action.id, scopes, owner)
-                    .ok()??,
+                self.prepare_budget_bubblewrap_capability(
+                    &turn,
+                    &action.id,
+                    scopes,
+                    *owner.clone(),
+                )
+                .ok()??,
             ))
         };
         let RuntimeBudgetActivityPreparation::Read(work) =
@@ -538,13 +539,11 @@ impl RuntimeSessionService {
         Some(Box::new(RuntimeBudgetNativeClaimWork {
             work,
             reservation,
-            action: slot.action_id.clone(),
+            action: owner.slot.action_id.clone(),
             source: ClaimSource::PaneAction {
                 revoked,
                 config_generation: self.session.config_generation,
-                group,
-                original_action,
-                slot,
+                owner,
                 phase,
             },
             #[cfg(test)]
@@ -567,9 +566,7 @@ impl RuntimeSessionService {
         let ClaimSource::PaneAction {
             revoked,
             config_generation,
-            group,
-            original_action,
-            slot,
+            owner,
             phase,
         } = source
         else {
@@ -597,12 +594,7 @@ impl RuntimeSessionService {
         let Some((execution, action, current_slot)) = self.budget_pane_shell_slot(&current) else {
             return Ok(());
         };
-        if current_slot != slot.as_ref()
-            || action != original_action.as_ref()
-            || !crate::runtime::agent::provider_execution::provider_log_execution_group_id(
-                execution,
-            )
-            .is_ok_and(|current| current == group)
+        if !owner.matches_occurrence(&current, execution, action, current_slot)
             || reservation
                 .intent
                 .0

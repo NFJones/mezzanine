@@ -63,6 +63,25 @@ impl std::fmt::Debug for ProviderFailureRefusal {
     }
 }
 
+impl crate::runtime::service_state::BudgetCapabilityProbeOwner {
+    /// Compares the full typed action and result; the group identity alone may
+    /// summarize a command. Callers separately validate the live pane binding.
+    pub(super) fn matches_occurrence(
+        &self,
+        turn: &AgentTurnRecord,
+        execution: &AgentTurnExecution,
+        action: &AgentAction,
+        slot: &ActionResult,
+    ) -> bool {
+        turn.agent_id == self.agent_id
+            && turn.conversation_id == self.conversation_id
+            && action == &self.action
+            && slot == &self.slot
+            && super::provider_execution::provider_log_execution_group_id(execution)
+                .is_ok_and(|group| group == self.group)
+    }
+}
+
 impl RuntimeSessionService {
     /// Fence only the original action after a writer-granted capability probe
     /// fails. A probe is not the shell action and cannot settle a replacement.
@@ -79,23 +98,24 @@ impl RuntimeSessionService {
         let Some(execution) = source.execution.as_ref() else {
             return;
         };
-        if source.turn.pane_id != pane_id
-            || source.turn.agent_id != owner.agent_id
-            || source.turn.conversation_id != owner.conversation_id
-            || !self.completion_settlement_binding_current(turn_id)
-            || execution
-                .action_results
+        let Some(slot) = execution
+            .action_results
+            .iter()
+            .find(|slot| !slot.is_terminal())
+        else {
+            return;
+        };
+        let Some(action) = execution.response.action_batch.as_ref().and_then(|batch| {
+            batch
+                .actions
                 .iter()
-                .find(|slot| !slot.is_terminal())
-                != Some(&owner.slot)
-            || execution.response.action_batch.as_ref().and_then(|batch| {
-                batch
-                    .actions
-                    .iter()
-                    .find(|action| action.id == owner.action.id)
-            }) != Some(&owner.action)
-            || !super::provider_execution::provider_log_execution_group_id(execution)
-                .is_ok_and(|group| group == owner.group)
+                .find(|action| action.id == owner.action.id)
+        }) else {
+            return;
+        };
+        if source.turn.pane_id != pane_id
+            || !self.completion_settlement_binding_current(turn_id)
+            || !owner.matches_occurrence(&source.turn, execution, action, slot)
         {
             return;
         }
