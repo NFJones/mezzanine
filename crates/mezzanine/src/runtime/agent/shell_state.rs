@@ -226,9 +226,40 @@ struct RenderedPaneShellInput {
     payload_len: usize,
 }
 
+/// Identity attached to the marker at render time, not reconstructed from the
+/// transfer caller. Exact typed-slot authorization is a separate boundary.
+struct PaneShellTransferOwner {
+    turn_id: String,
+    agent_id: String,
+    pane_id: String,
+    conversation_id: String,
+    action_id: String,
+}
+
+impl PaneShellTransferOwner {
+    fn capture(turn: &AgentTurnRecord, action: &AgentAction) -> Self {
+        Self {
+            turn_id: turn.turn_id.clone(),
+            agent_id: turn.agent_id.clone(),
+            pane_id: turn.pane_id.clone(),
+            conversation_id: turn.conversation_id.clone(),
+            action_id: action.id.clone(),
+        }
+    }
+
+    fn matches(&self, turn: &AgentTurnRecord, action: &AgentAction) -> bool {
+        self.turn_id == turn.turn_id
+            && self.agent_id == turn.agent_id
+            && self.pane_id == turn.pane_id
+            && self.conversation_id == turn.conversation_id
+            && self.action_id == action.id
+    }
+}
+
 /// Prepared input and resources for one pane transaction. Owning these bytes
 /// is not dispatch authority: registration and transfer remain actor-owned.
 struct PreparedPaneShellTransfer {
+    owner: PaneShellTransferOwner,
     marker_id: String,
     adapter_instance: Option<crate::runtime::PaneProcessInstance>,
     shell_identity: crate::runtime::processes::RuntimePaneShellExecutionIdentity,
@@ -394,6 +425,7 @@ impl RuntimeSessionService {
         self.require_pane_ready_for_agent_command(&turn.pane_id)?;
         let adapter_instance = self.adapter_owned_pane_process_instance(&turn.pane_id);
         let previous_readiness = self.pane_readiness_state(&turn.pane_id);
+        let transfer_owner = PaneShellTransferOwner::capture(turn, action);
         let marker = runtime_marker_for_action(turn, &action.id)?;
         let marker_id = marker.as_str().to_string();
         let mut transaction = ShellTransaction::new(
@@ -760,6 +792,7 @@ impl RuntimeSessionService {
             command,
             permission_evaluation,
             PreparedPaneShellTransfer {
+                owner: transfer_owner,
                 marker_id,
                 adapter_instance,
                 shell_identity,
@@ -889,6 +922,7 @@ impl RuntimeSessionService {
         prepared: PreparedPaneShellTransfer,
     ) -> Result<ShellActionDispatchOutcome> {
         let PreparedPaneShellTransfer {
+            owner,
             marker_id,
             adapter_instance,
             shell_identity,
@@ -907,6 +941,11 @@ impl RuntimeSessionService {
             managed_home_activity_lock,
             seatbelt_workload_lease,
         } = prepared;
+        if !owner.matches(turn, action) {
+            return Err(MezError::conflict(
+                "prepared pane shell transfer owner changed",
+            ));
+        }
         if self.adapter_owned_pane_process_instance(&turn.pane_id) != adapter_instance
             || adapter_instance
                 .as_ref()
@@ -1328,11 +1367,12 @@ impl RuntimeSessionService {
         &mut self,
         turn: &AgentTurnRecord,
         action: &AgentAction,
-        before_transfer: impl FnOnce(&mut Self),
+        before_transfer: impl FnOnce(&mut Self, &mut AgentTurnRecord, &mut AgentAction),
     ) -> Result<()> {
         let wrapper = "pwd\n".to_owned();
         let shell_identity = self.shell_execution_identity_for_pane(&turn.pane_id)?;
         let prepared = PreparedPaneShellTransfer {
+            owner: PaneShellTransferOwner::capture(turn, action),
             marker_id: runtime_marker_for_action(turn, &action.id)?
                 .as_str()
                 .to_owned(),
@@ -1357,9 +1397,17 @@ impl RuntimeSessionService {
             managed_home_activity_lock: None,
             seatbelt_workload_lease: None,
         };
-        before_transfer(self);
-        self.transfer_prepared_pane_shell_action(turn, action, "pwd", None, prepared)
-            .map(|_| ())
+        let mut transfer_turn = turn.clone();
+        let mut transfer_action = action.clone();
+        before_transfer(self, &mut transfer_turn, &mut transfer_action);
+        self.transfer_prepared_pane_shell_action(
+            &transfer_turn,
+            &transfer_action,
+            "pwd",
+            None,
+            prepared,
+        )
+        .map(|_| ())
     }
 
     /// Ensures complete filesystem effects have exact pane-shell path evidence

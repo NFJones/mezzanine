@@ -2154,11 +2154,16 @@ fn runtime_pane_shell_refuses_a_competing_input_lease_before_enqueue() {
 /// after readiness or shell identity changes. Hold the adapter so no command reaches the PTY.
 #[test]
 fn runtime_prepared_pane_shell_revalidates_transfer_authority() {
-    for (readiness, remaining, shell_changed) in [
-        (PaneReadinessState::Ready, 0, false),
-        (PaneReadinessState::Degraded, 30_000, false),
-        (PaneReadinessState::Ready, 30_000, true),
-        (PaneReadinessState::Ready, 30_000, false),
+    for (readiness, remaining, change) in [
+        (PaneReadinessState::Ready, 0, None),
+        (PaneReadinessState::Degraded, 30_000, None),
+        (PaneReadinessState::Ready, 30_000, Some("shell")),
+        (PaneReadinessState::Ready, 30_000, Some("turn")),
+        (PaneReadinessState::Ready, 30_000, Some("conversation")),
+        (PaneReadinessState::Ready, 30_000, Some("agent")),
+        (PaneReadinessState::Ready, 30_000, Some("pane")),
+        (PaneReadinessState::Ready, 30_000, Some("action")),
+        (PaneReadinessState::Ready, 30_000, None),
     ] {
         let mut service = bubblewrap_probe_service();
         let mut turn = path_resolution_turn();
@@ -2167,11 +2172,20 @@ fn runtime_prepared_pane_shell_revalidates_transfer_authority() {
         service.set_pane_readiness("%1", readiness);
         turn.deadline_at_unix_millis = crate::runtime::current_unix_millis() + remaining;
 
-        let result = service.transfer_prepared_pane_shell_for_tests(&turn, &action, |service| {
-            if shell_changed {
-                service.set_pane_process_executable_for_tests("%1", "/bin/bash");
-            }
-        });
+        let result = service.transfer_prepared_pane_shell_for_tests(
+            &turn,
+            &action,
+            |service, current, action| match change {
+                Some("shell") => service.set_pane_process_executable_for_tests("%1", "/bin/bash"),
+                Some("turn") => current.turn_id.push_str("-replacement"),
+                Some("conversation") => current.conversation_id.push_str("-replacement"),
+                Some("agent") => current.agent_id.push_str("-replacement"),
+                Some("pane") => current.pane_id.push_str("-replacement"),
+                Some("action") => action.id.push_str("-replacement"),
+                None => {}
+                other => unreachable!("unknown fixture change {other:?}"),
+            },
+        );
         let effects = service.drain_pane_io_transition().side_effects;
         let after = service.pane_readiness_state("%1");
         let transactions = service
@@ -2184,7 +2198,7 @@ fn runtime_prepared_pane_shell_revalidates_transfer_authority() {
             .unwrap();
         service.terminate_all_pane_processes().unwrap();
 
-        if readiness == PaneReadinessState::Ready && remaining != 0 && !shell_changed {
+        if readiness == PaneReadinessState::Ready && remaining != 0 && change.is_none() {
             result.unwrap();
             assert_eq!(after, PaneReadinessState::Busy);
             assert_eq!(pane_input_effects(&effects).len(), 1);
@@ -2193,7 +2207,13 @@ fn runtime_prepared_pane_shell_revalidates_transfer_authority() {
             };
             assert_eq!(started + timeout, turn.deadline_at_unix_millis);
         } else {
-            assert!(result.is_err());
+            let error = result.unwrap_err();
+            if change.is_some_and(|change| change != "shell") {
+                assert_eq!(
+                    error.message(),
+                    "prepared pane shell transfer owner changed"
+                );
+            }
             assert_eq!(after, readiness);
             assert!(transactions.is_empty());
             assert!(effects.is_empty());
