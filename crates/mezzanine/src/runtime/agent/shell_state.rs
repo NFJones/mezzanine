@@ -587,23 +587,14 @@ impl RuntimeSessionService {
                         "pane environment evidence is unavailable for Bubblewrap dispatch",
                     )
                 })?;
-            let probe_plan =
-                crate::security::sandbox::bubblewrap_capability_probe_plan_for_identity(
-                    &config,
-                    program_dialect
-                        .interpreter_path()
-                        .unwrap_or(&signature.shell_path),
-                    &identity,
-                    &environment_evidence,
-                )
-                .map_err(|error| MezError::invalid_state(error.message()))?;
-            let cache_key = crate::security::sandbox::bubblewrap_capability_cache_key(
+            let (cache_key, _) = self.bubblewrap_plan_and_key_for_pane(
                 &turn.pane_id,
-                &signature.stable_hash(),
-                self.session.config_generation,
-                &probe_plan,
-            )
-            .map_err(|error| MezError::invalid_state(error.message()))?;
+                &config,
+                &signature,
+                &identity,
+                &environment_evidence,
+                program_dialect.interpreter_path(),
+            )?;
             let capability = self.bubblewrap_capability(&cache_key).ok_or_else(|| {
                 MezError::invalid_state(
                     "Bubblewrap capability is unavailable for the active pane environment",

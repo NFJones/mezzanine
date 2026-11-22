@@ -423,15 +423,36 @@ impl RuntimeSessionService {
                     "pane environment evidence is unavailable for Bubblewrap capability probing",
                 )
             })?;
+        self.bubblewrap_plan_and_key_for_pane(
+            &turn.pane_id,
+            config,
+            signature,
+            identity,
+            &environment_evidence,
+            child_shell_path,
+        )
+    }
+
+    /// Derives capability identity from already selected workload inputs. It
+    /// neither resolves path authority nor acquires a managed-home lease.
+    pub(in crate::runtime) fn bubblewrap_plan_and_key_for_pane(
+        &self,
+        pane_id: &str,
+        config: &crate::runtime::config::BubblewrapConfig,
+        signature: &mez_agent::EnvironmentSignature,
+        identity: &ResolvedSandboxIdentity,
+        environment_evidence: &mez_agent::shell::PaneEnvironmentEvidence,
+        child_shell_path: Option<&str>,
+    ) -> Result<(BubblewrapCapabilityCacheKey, BubblewrapCapabilityProbePlan)> {
         let probe_plan = crate::security::sandbox::bubblewrap_capability_probe_plan_for_identity(
             config,
             child_shell_path.unwrap_or(&signature.shell_path),
             identity,
-            &environment_evidence,
+            environment_evidence,
         )
         .map_err(|error| crate::MezError::invalid_state(error.message()))?;
         let cache_key = crate::security::sandbox::bubblewrap_capability_cache_key(
-            &turn.pane_id,
+            pane_id,
             &signature.stable_hash(),
             self.session.config_generation,
             &probe_plan,
