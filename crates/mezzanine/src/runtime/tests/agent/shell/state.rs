@@ -4422,6 +4422,131 @@ fn runtime_bubblewrap_probe_registers_before_pane_delivery() {
     assert!(service.shell_transaction_requires_start_marker_for_tests(marker));
 }
 
+/// An unmapped group is reported once even if the selected child cannot be probed.
+#[test]
+fn runtime_bubblewrap_mapping_warning_survives_probe_plan_error() {
+    let mut service = bubblewrap_probe_service();
+    let root = service
+        .pane_environment_signature("%1")
+        .unwrap()
+        .working_directory
+        .clone();
+    service
+        .agent_shell_store_mut()
+        .ensure_session("%1")
+        .unwrap();
+    let crate::runtime::SandboxConfig::Bubblewrap(mut config) =
+        service.sandbox_config_for_pane("%1")
+    else {
+        panic!("expected Bubblewrap fixture");
+    };
+    config.group_whitelist.requested_names = vec!["fixture-unmapped-group".into()];
+    service.integration.set_pane_sandbox_override(
+        "%1",
+        Some(crate::runtime::SandboxConfig::Bubblewrap(config)),
+    );
+    let mut errors = Vec::new();
+    for _ in 0..2 {
+        errors.push(
+            service
+                .ensure_bubblewrap_capability_for_action_with_environment_profile_and_child_shell(
+                    &path_resolution_turn(),
+                    "action-1",
+                    crate::runtime::BubblewrapEnvironmentProfile::ConfiguredForwarding,
+                    Some("/opt/fixture/sh"),
+                ),
+        );
+    }
+    let pane_text = service
+        .agent_pane_screen("%1")
+        .map(|screen| screen.normal_content_lines().join("\n"))
+        .unwrap_or_default();
+    let no_transaction = service.running_shell_transactions_for_tests().is_empty();
+    service.terminate_all_pane_processes().unwrap();
+    fs::remove_dir_all(root).unwrap();
+    for error in errors {
+        assert!(
+            error
+                .unwrap_err()
+                .message()
+                .contains("supports child shells under /bin or /usr only")
+        );
+    }
+    assert!(no_transaction);
+    assert_eq!(
+        pane_text.matches("agent warning:").count(),
+        1,
+        "{pane_text}"
+    );
+    assert!(pane_text.contains("fixture-unmapped-group"), "{pane_text}");
+}
+
+/// Rendering leaves no input or lease behind; transfer requires the exact
+/// prepared shell and configuration and queues only the original marker.
+#[test]
+fn runtime_bubblewrap_prepared_probe_rechecks_transfer_authority() {
+    for drift in ["configuration", "pane sandbox", "shell", "none"] {
+        let mut service = bubblewrap_probe_service();
+        let root = service
+            .pane_environment_signature("%1")
+            .unwrap()
+            .working_directory
+            .clone();
+        let mut process = service.take_running_pane_process_for_adapter("%1").unwrap();
+        let expected = service.adapter_owned_pane_process_instance("%1").unwrap();
+        service.set_pane_process_executable_for_tests("%1", "/bin/sh");
+        let _ = service.drain_pane_io_transition();
+        let mut inert = false;
+        let result = service.transfer_bubblewrap_capability_after_for_tests(
+            &path_resolution_turn(),
+            |service| {
+                inert = service.running_shell_transactions_for_tests().is_empty()
+                    && service.pane_readiness_state("%1") == PaneReadinessState::Ready
+                    && service.drain_pane_io_transition().side_effects.is_empty();
+                match drift {
+                    "configuration" => {
+                        service.session.advance_config_generation();
+                    }
+                    "pane sandbox" => service.integration.set_pane_sandbox_override(
+                        "%1",
+                        Some(crate::runtime::SandboxConfig::PolicyOnly),
+                    ),
+                    "shell" => service.set_pane_process_executable_for_tests("%1", "/bin/bash"),
+                    _ => {}
+                }
+            },
+        );
+        let effects = service.drain_pane_io_transition().side_effects;
+        let transactions = service.running_shell_transactions_for_tests().clone();
+        process
+            .terminate(std::time::Duration::from_millis(100))
+            .unwrap();
+        service.terminate_all_pane_processes().unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(inert, "{drift}");
+        if drift == "none" {
+            assert!(!result.unwrap());
+            assert_eq!(transactions.len(), 1);
+            let (marker, transaction) = transactions.iter().next().unwrap();
+            assert!(matches!(
+                transaction.kind,
+                RunningShellTransactionKind::BubblewrapCapabilityProbe { .. }
+            ));
+            assert_eq!(pane_input_effects(&effects).len(), 1);
+            assert!(effects.iter().any(|effect| matches!(effect,
+                RuntimeSideEffect::PaneProcessIo {
+                    instance,
+                    effect: crate::runtime::PaneProcessIoEffect::WriteShellInput { delivery },
+                } if instance == &expected && delivery.delivery_id.as_deref() == Some(marker.as_str())
+            )));
+        } else {
+            assert!(result.is_err(), "{drift}");
+            assert!(transactions.is_empty(), "{drift}");
+            assert!(effects.is_empty(), "{drift}");
+        }
+    }
+}
+
 /// Verifies concurrent waiters share one exact in-flight capability probe and
 /// may both continue once that probe has populated the capability cache.
 #[test]
@@ -5132,6 +5257,9 @@ fn runtime_bubblewrap_probe_truncation_fails_closed_with_typed_evidence() {
 #[test]
 fn runtime_bubblewrap_probe_timeout_allows_reprobe_after_readiness_recovery() {
     let mut service = bubblewrap_probe_service();
+    // The test supplies pane environment evidence directly. Match its shell
+    // identity rather than racing the placeholder process's startup exec.
+    service.set_pane_process_executable_for_tests("%1", "/bin/sh");
     let turn = path_resolution_turn();
     assert!(
         !service

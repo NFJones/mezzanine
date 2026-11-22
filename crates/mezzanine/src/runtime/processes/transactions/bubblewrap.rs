@@ -12,10 +12,33 @@ use super::{
     runtime_marker_for_action, runtime_pane_readiness_state_name,
 };
 use crate::runtime::SandboxConfig;
+use crate::security::sandbox::{
+    BubblewrapCapabilityCacheKey, BubblewrapCapabilityProbePlan, ResolvedSandboxIdentity,
+};
 use mez_agent::{ShellChildArgument, ShellChildLaunch, ShellClassification};
 
 const RUNTIME_BUBBLEWRAP_CAPABILITY_PROBE_TIMEOUT_MS: u64 = 15_000;
 const RUNTIME_BUBBLEWRAP_CAPABILITY_PREVIEW_BYTES: usize = 512;
+
+/// Rendered capability input. Preparation does not publish a marker, acquire
+/// the pane input lease, or attach an action waiter to a live transaction.
+struct PreparedBubblewrapCapabilityProbe {
+    marker: String,
+    transaction: RunningShellTransactionRef,
+    adapter_instance: Option<crate::runtime::PaneProcessInstance>,
+    shell_identity: crate::runtime::processes::RuntimePaneShellExecutionIdentity,
+    wrapper: mez_mux::process::ShellInputDelivery,
+    receiver_payload: Option<mez_mux::process::ShellInputDelivery>,
+    requires_payload_receiver_ready: bool,
+}
+
+/// Inputs resolved before fallible probe construction. Only the legacy caller
+/// publishes mapping warnings, even if probe construction then fails.
+struct BubblewrapCapabilityInputs {
+    config: crate::runtime::config::BubblewrapConfig,
+    signature: mez_agent::EnvironmentSignature,
+    identity: ResolvedSandboxIdentity,
+}
 
 /// Typed completion evidence retained for one failed capability probe.
 #[derive(Debug, Clone, Copy)]
@@ -119,26 +142,44 @@ impl RuntimeSessionService {
         environment_profile: BubblewrapEnvironmentProfile,
         child_shell_path: Option<&str>,
     ) -> Result<bool> {
-        let permission_policy = self.permission_policy_for_turn(turn);
-        let sandbox_config = self.sandbox_config_for_pane(&turn.pane_id);
-        if !crate::runtime::config::sandbox_applies_to_policy(&sandbox_config, &permission_policy) {
-            return Ok(true);
-        }
-        let SandboxConfig::Bubblewrap(config) = sandbox_config else {
+        self.ensure_bubblewrap_capability_with_transfer_check(
+            turn,
+            action_id,
+            environment_profile,
+            child_shell_path,
+            |_| {},
+        )
+    }
+
+    /// Exercises the ordinary preparation and dispatch path while changing
+    /// the fixture's live state between rendering and acquiring a lease.
+    #[cfg(test)]
+    pub(crate) fn transfer_bubblewrap_capability_after_for_tests(
+        &mut self,
+        turn: &mez_agent::AgentTurnRecord,
+        before_transfer: impl FnOnce(&mut Self),
+    ) -> Result<bool> {
+        self.ensure_bubblewrap_capability_with_transfer_check(
+            turn,
+            "action-1",
+            BubblewrapEnvironmentProfile::ConfiguredForwarding,
+            None,
+            before_transfer,
+        )
+    }
+
+    fn ensure_bubblewrap_capability_with_transfer_check(
+        &mut self,
+        turn: &mez_agent::AgentTurnRecord,
+        action_id: &str,
+        environment_profile: BubblewrapEnvironmentProfile,
+        child_shell_path: Option<&str>,
+        before_transfer: impl FnOnce(&mut Self),
+    ) -> Result<bool> {
+        let Some(inputs) = self.bubblewrap_capability_inputs(turn)? else {
             return Ok(true);
         };
-        let signature = self
-            .pane_environment_signature(&turn.pane_id)
-            .cloned()
-            .ok_or_else(|| {
-                crate::MezError::invalid_state(
-                    "pane environment is unavailable for Bubblewrap capability probing",
-                )
-            })?;
-        let identity =
-            crate::security::sandbox::resolve_sandbox_identity(&config.group_whitelist, &signature)
-                .map_err(|error| crate::MezError::invalid_state(error.message()))?;
-        for warning in &identity.mapping_warnings {
+        for warning in &inputs.identity.mapping_warnings {
             self.append_sandbox_mapping_warning_once(
                 &turn.pane_id,
                 &format!(
@@ -151,6 +192,96 @@ impl RuntimeSessionService {
                 ),
             )?;
         }
+        let (cache_key, probe_plan) = self.build_bubblewrap_capability_selection(
+            turn,
+            action_id,
+            environment_profile,
+            child_shell_path,
+            &inputs,
+        )?;
+        if self
+            .process
+            .pane_bubblewrap_capabilities
+            .contains_key(&cache_key)
+        {
+            return Ok(true);
+        }
+        if let Some(transaction) = self.process.running_shell_transactions.values_mut().find(
+            |transaction| {
+                matches!(&transaction.kind, RunningShellTransactionKind::BubblewrapCapabilityProbe {
+                cache_key: pending, ..
+            } if pending.as_ref() == &cache_key)
+            },
+        ) {
+            let RunningShellTransactionKind::BubblewrapCapabilityProbe { waiters, .. } =
+                &mut transaction.kind
+            else {
+                return Ok(false);
+            };
+            let waiter = (turn.turn_id.clone(), action_id.to_string());
+            if !waiters.contains(&waiter) {
+                waiters.push(waiter);
+            }
+            return Ok(false);
+        }
+
+        let prepared =
+            self.prepare_bubblewrap_capability_probe(turn, action_id, cache_key, probe_plan)?;
+        before_transfer(self);
+        self.dispatch_prepared_bubblewrap_capability_probe(
+            turn,
+            environment_profile,
+            child_shell_path,
+            prepared,
+        )?;
+        Ok(false)
+    }
+
+    /// Resolves current pane policy and identity without publishing warnings.
+    fn bubblewrap_capability_inputs(
+        &self,
+        turn: &mez_agent::AgentTurnRecord,
+    ) -> Result<Option<BubblewrapCapabilityInputs>> {
+        let permission_policy = self.permission_policy_for_turn(turn);
+        let sandbox_config = self.sandbox_config_for_pane(&turn.pane_id);
+        if !crate::runtime::config::sandbox_applies_to_policy(&sandbox_config, &permission_policy) {
+            return Ok(None);
+        }
+        let SandboxConfig::Bubblewrap(config) = sandbox_config else {
+            return Ok(None);
+        };
+        let signature = self
+            .pane_environment_signature(&turn.pane_id)
+            .cloned()
+            .ok_or_else(|| {
+                crate::MezError::invalid_state(
+                    "pane environment is unavailable for Bubblewrap capability probing",
+                )
+            })?;
+        let identity =
+            crate::security::sandbox::resolve_sandbox_identity(&config.group_whitelist, &signature)
+                .map_err(|error| crate::MezError::invalid_state(error.message()))?;
+        Ok(Some(BubblewrapCapabilityInputs {
+            config,
+            signature,
+            identity,
+        }))
+    }
+
+    /// Derives the exact plan and key without registering or sending input.
+    fn build_bubblewrap_capability_selection(
+        &self,
+        turn: &mez_agent::AgentTurnRecord,
+        action_id: &str,
+        environment_profile: BubblewrapEnvironmentProfile,
+        child_shell_path: Option<&str>,
+        inputs: &BubblewrapCapabilityInputs,
+    ) -> Result<(BubblewrapCapabilityCacheKey, BubblewrapCapabilityProbePlan)> {
+        let BubblewrapCapabilityInputs {
+            config,
+            signature,
+            identity,
+        } = inputs;
         let environment_request = mez_agent::shell::PaneEnvironmentRequest::new(
             config.env_whitelist.requested_names.clone(),
         )
@@ -168,9 +299,9 @@ impl RuntimeSessionService {
                 )
             })?;
         let probe_plan = crate::security::sandbox::bubblewrap_capability_probe_plan_for_identity(
-            &config,
+            config,
             child_shell_path.unwrap_or(&signature.shell_path),
-            &identity,
+            identity,
             &environment_evidence,
         )
         .map_err(|error| crate::MezError::invalid_state(error.message()))?;
@@ -181,39 +312,16 @@ impl RuntimeSessionService {
             &probe_plan,
         )
         .map_err(|error| crate::MezError::invalid_state(error.message()))?;
-        if self
-            .process
-            .pane_bubblewrap_capabilities
-            .contains_key(&cache_key)
-        {
-            return Ok(true);
-        }
-        if let Some(transaction) =
-            self.process
-                .running_shell_transactions
-                .values_mut()
-                .find(|transaction| {
-                    matches!(
-                        &transaction.kind,
-                        RunningShellTransactionKind::BubblewrapCapabilityProbe {
-                            cache_key: pending,
-                            ..
-                        } if pending.as_ref() == &cache_key
-                    )
-                })
-        {
-            let RunningShellTransactionKind::BubblewrapCapabilityProbe { waiters, .. } =
-                &mut transaction.kind
-            else {
-                return Ok(false);
-            };
-            let waiter = (turn.turn_id.clone(), action_id.to_string());
-            if !waiters.contains(&waiter) {
-                waiters.push(waiter);
-            }
-            return Ok(false);
-        }
+        Ok((cache_key, probe_plan))
+    }
 
+    fn prepare_bubblewrap_capability_probe(
+        &self,
+        turn: &mez_agent::AgentTurnRecord,
+        action_id: &str,
+        cache_key: crate::security::sandbox::BubblewrapCapabilityCacheKey,
+        probe_plan: crate::security::sandbox::BubblewrapCapabilityProbePlan,
+    ) -> Result<PreparedBubblewrapCapabilityProbe> {
         self.require_pane_ready_for_agent_command(&turn.pane_id)?;
         let marker =
             runtime_marker_for_action(turn, &format!("bubblewrap-capability-probe-{action_id}"))?;
@@ -257,11 +365,17 @@ impl RuntimeSessionService {
         }
         let requires_payload_receiver_ready =
             classification == ShellClassification::Fish && !transaction_input.payload.is_empty();
-        let previous = self.pane_readiness_state(&turn.pane_id);
-        self.set_pane_readiness(&turn.pane_id, PaneReadinessState::Busy);
-        self.register_running_shell_transaction(
-            marker_id.clone(),
-            RunningShellTransactionRef {
+        Ok(PreparedBubblewrapCapabilityProbe {
+            marker: marker_id.clone(),
+            adapter_instance: self.adapter_owned_pane_process_instance(&turn.pane_id),
+            shell_identity,
+            wrapper: mez_mux::process::ShellInputDelivery::generated_source_for_transaction(
+                wrapper.into_bytes(),
+                marker_id.clone(),
+            ),
+            receiver_payload,
+            requires_payload_receiver_ready,
+            transaction: RunningShellTransactionRef {
                 turn_id: turn.turn_id.clone(),
                 kind: RunningShellTransactionKind::BubblewrapCapabilityProbe {
                     action_id: action_id.to_string(),
@@ -271,7 +385,7 @@ impl RuntimeSessionService {
                 },
                 pane_id: turn.pane_id.clone(),
                 command: "Bubblewrap capability probe".to_string(),
-                started_at_unix_ms: current_unix_millis(),
+                started_at_unix_ms: 0,
                 timeout_ms: Some(RUNTIME_BUBBLEWRAP_CAPABILITY_PROBE_TIMEOUT_MS),
                 pending_input_payload: (!transaction_input.payload.is_empty()).then(|| {
                     mez_mux::process::ShellInputDelivery::receiver_acknowledged(
@@ -284,21 +398,106 @@ impl RuntimeSessionService {
                 observed_output_preview: String::new(),
                 observed_output_truncated: false,
             },
-            true,
-        );
+        })
+    }
+
+    /// The legacy caller transfers immediately. The captured endpoint and
+    /// cache miss are still checked before registering the original marker.
+    fn dispatch_prepared_bubblewrap_capability_probe(
+        &mut self,
+        turn: &mez_agent::AgentTurnRecord,
+        environment_profile: BubblewrapEnvironmentProfile,
+        child_shell_path: Option<&str>,
+        prepared: PreparedBubblewrapCapabilityProbe,
+    ) -> Result<()> {
+        let PreparedBubblewrapCapabilityProbe {
+            marker: marker_id,
+            mut transaction,
+            adapter_instance,
+            shell_identity,
+            wrapper,
+            receiver_payload,
+            requires_payload_receiver_ready,
+        } = prepared;
+        let RunningShellTransactionKind::BubblewrapCapabilityProbe {
+            action_id,
+            cache_key,
+            probe_plan,
+            ..
+        } = &transaction.kind
+        else {
+            return Err(crate::MezError::invalid_state(
+                "expected prepared Bubblewrap capability probe",
+            ));
+        };
+        let action_id = action_id.clone();
+        let pane_id = transaction.pane_id.clone();
+        let turn_id = transaction.turn_id.clone();
+        self.require_pane_ready_for_agent_command(&pane_id)?;
+        if turn.pane_id != pane_id
+            || turn.turn_id != turn_id
+            || cache_key.pane_id != pane_id
+            || cache_key.config_generation != self.session.config_generation
+            || self
+                .pane_environment_signature(&pane_id)
+                .map(|signature| signature.stable_hash())
+                .as_deref()
+                != Some(cache_key.pane_environment_signature.as_str())
+            || self.adapter_owned_pane_process_instance(&pane_id) != adapter_instance
+            || adapter_instance
+                .as_ref()
+                .is_some_and(|instance| !self.pane_process_instance_is_current(instance))
+            || self.shell_execution_identity_for_pane(&pane_id)? != shell_identity
+            || self.pane_has_running_shell_transaction(&pane_id)
+            || self
+                .process
+                .pane_bubblewrap_capabilities
+                .contains_key(cache_key)
+        {
+            return Err(crate::MezError::conflict(
+                "prepared Bubblewrap capability probe is no longer eligible",
+            ));
+        }
+        let stale_policy = || {
+            crate::MezError::conflict(
+                "prepared Bubblewrap capability probe no longer matches pane policy",
+            )
+        };
+        let inputs = self
+            .bubblewrap_capability_inputs(turn)?
+            .ok_or_else(stale_policy)?;
+        let (current_key, current_plan) = self.build_bubblewrap_capability_selection(
+            turn,
+            &action_id,
+            environment_profile,
+            child_shell_path,
+            &inputs,
+        )?;
+        if current_key != **cache_key || current_plan != *probe_plan {
+            return Err(stale_policy());
+        }
+        self.ensure_new_pane_shell_input_owner(&marker_id, adapter_instance.as_ref())?;
+        let previous = self.pane_readiness_state(&pane_id);
+        self.set_pane_readiness(&pane_id, PaneReadinessState::Busy);
+        transaction.started_at_unix_ms = current_unix_millis();
+        self.register_running_shell_transaction(marker_id.clone(), transaction, true);
         if requires_payload_receiver_ready {
             self.require_shell_transaction_payload_receiver_ready(&marker_id);
         }
         if let Some(receiver_payload) = receiver_payload {
             self.register_shell_receiver_payload(&marker_id, receiver_payload);
         }
-        if let Err(error) = self.write_runtime_pane_shell_input(&turn.pane_id, wrapper.as_bytes()) {
-            self.fail_shell_transactions_for_pane_write_failure(&turn.pane_id, error.message())?;
+        let write = match adapter_instance {
+            Some(instance) => self.write_pane_shell_delivery_to_instance(instance, wrapper),
+            None => self.write_runtime_pane_shell_delivery(&pane_id, wrapper),
+        };
+        if let Err(error) = write {
+            self.fail_shell_transactions_for_pane_write_failure(&pane_id, error.message())?;
             return Err(error);
         }
         self.append_agent_trace_turn_event(
-            &turn.pane_id,
-            &turn.turn_id,
+            &pane_id,
+            &turn_id,
             &format!(
                 "pane_readiness {} -> busy reason=bubblewrap_capability_probe_sent marker={marker_id}",
                 runtime_pane_readiness_state_name(previous)
@@ -308,13 +507,13 @@ impl RuntimeSessionService {
             EventKind::AgentStatus,
             format!(
                 r#"{{"pane_id":"{}","turn_id":"{}","action_id":"{}","bubblewrap_probe":"sent","marker":"{}"}}"#,
-                json_escape(&turn.pane_id),
-                json_escape(&turn.turn_id),
-                json_escape(action_id),
+                json_escape(&pane_id),
+                json_escape(&turn_id),
+                json_escape(&action_id),
                 json_escape(&marker_id)
             ),
         )?;
-        Ok(false)
+        Ok(())
     }
 
     /// Settles a completed Bubblewrap capability probe and resumes the pending
