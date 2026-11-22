@@ -13,8 +13,21 @@ use super::{
 };
 use crate::runtime::RuntimePathResolutionCacheKey;
 use mez_agent::ShellClassification;
+use mez_mux::process::ShellInputDelivery;
 
 const RUNTIME_PATH_RESOLUTION_TIMEOUT_MS: u64 = 10_000;
+
+/// Rendered input for one resolver occurrence. Holding this value does not
+/// register a transaction, attach a waiter, or lease the pane input stream.
+struct PreparedPathResolution {
+    marker: String,
+    adapter_instance: Option<crate::runtime::PaneProcessInstance>,
+    shell_identity: crate::runtime::processes::RuntimePaneShellExecutionIdentity,
+    transaction: RunningShellTransactionRef,
+    wrapper: ShellInputDelivery,
+    receiver_payload: Option<ShellInputDelivery>,
+    requires_payload_receiver_ready: bool,
+}
 
 impl RuntimeSessionService {
     /// Builds the exact cache identity for one pane path-resolution request.
@@ -126,12 +139,24 @@ impl RuntimeSessionService {
             }
             return Ok(false);
         }
+        let prepared = self.prepare_path_resolution(cache_key, continuation)?;
+        self.transfer_prepared_path_resolution(prepared)
+    }
+
+    fn prepare_path_resolution(
+        &self,
+        cache_key: RuntimePathResolutionCacheKey,
+        continuation: Option<(&mez_agent::AgentTurnRecord, &str)>,
+    ) -> Result<PreparedPathResolution> {
+        let pane_id = cache_key.pane_id.as_str();
         self.require_pane_ready_for_agent_command(pane_id)?;
 
+        let adapter_instance = self.adapter_owned_pane_process_instance(pane_id);
         let shell_identity = self.shell_execution_identity_for_pane(pane_id)?;
         let classification = shell_identity.classification();
-        let command = mez_agent::shell::pane_path_resolution_command(&request, classification)
-            .map_err(|error| MezError::invalid_args(error.message()))?;
+        let command =
+            mez_agent::shell::pane_path_resolution_command(&cache_key.request, classification)
+                .map_err(|error| MezError::invalid_args(error.message()))?;
         let (turn_id, agent_id, waiters) = continuation.map_or_else(
             || {
                 (
@@ -179,17 +204,23 @@ impl RuntimeSessionService {
         }
         let requires_payload_receiver_ready =
             classification == ShellClassification::Fish && !transaction_input.payload.is_empty();
-        self.remember_mez_wrapper_filter_command(pane_id, &command);
-        let previous = self.pane_readiness_state(pane_id);
-        self.set_pane_readiness(pane_id, PaneReadinessState::Busy);
-        self.register_running_shell_transaction(
-            marker_id.clone(),
-            RunningShellTransactionRef {
+        Ok(PreparedPathResolution {
+            wrapper: ShellInputDelivery::generated_source_for_transaction(
+                wrapper.into_bytes(),
+                marker_id.clone(),
+            ),
+            marker: marker_id.clone(),
+            adapter_instance,
+            shell_identity,
+            receiver_payload,
+            requires_payload_receiver_ready,
+            transaction: RunningShellTransactionRef {
                 turn_id,
-                kind: RunningShellTransactionKind::PathResolution { cache_key, waiters },
                 pane_id: pane_id.to_string(),
+                kind: RunningShellTransactionKind::PathResolution { cache_key, waiters },
                 command,
-                started_at_unix_ms: current_unix_millis(),
+                // The timeout starts only at registration, not at rendering.
+                started_at_unix_ms: 0,
                 timeout_ms: Some(RUNTIME_PATH_RESOLUTION_TIMEOUT_MS),
                 pending_input_payload: (!transaction_input.payload.is_empty()).then(|| {
                     mez_mux::process::ShellInputDelivery::receiver_acknowledged(
@@ -202,15 +233,72 @@ impl RuntimeSessionService {
                 observed_output_preview: String::new(),
                 observed_output_truncated: false,
             },
-            true,
-        );
+        })
+    }
+
+    /// Revalidate captured environment, cache and endpoint before installing
+    /// the original marker. A stale prepared occurrence cannot attach itself
+    /// as a waiter to a newer resolver or acquire a replacement pane lease.
+    fn transfer_prepared_path_resolution(
+        &mut self,
+        prepared: PreparedPathResolution,
+    ) -> Result<bool> {
+        let PreparedPathResolution {
+            marker: marker_id,
+            adapter_instance,
+            shell_identity,
+            mut transaction,
+            wrapper,
+            receiver_payload,
+            requires_payload_receiver_ready,
+        } = prepared;
+        let pane = transaction.pane_id.clone();
+        let pane_id = pane.as_str();
+        let RunningShellTransactionKind::PathResolution { cache_key, .. } = &transaction.kind
+        else {
+            return Err(MezError::invalid_state(
+                "prepared path resolution has the wrong kind",
+            ));
+        };
+        self.require_pane_ready_for_agent_command(pane_id)?;
+        if self
+            .path_resolution_cache_key(pane_id, &cache_key.request)
+            .as_ref()
+            != Some(cache_key)
+            || self.adapter_owned_pane_process_instance(pane_id) != adapter_instance
+            || adapter_instance
+                .as_ref()
+                .is_some_and(|instance| !self.pane_process_instance_is_current(instance))
+            || self.shell_execution_identity_for_pane(pane_id)? != shell_identity
+            || self.pane_has_running_shell_transaction(pane_id)
+        {
+            return Err(MezError::conflict(
+                "prepared path resolution is no longer eligible",
+            ));
+        }
+        if self
+            .path_scopes_for_pane_request(pane_id, &cache_key.request)?
+            .is_some()
+        {
+            return Ok(false);
+        }
+        self.ensure_new_pane_shell_input_owner(&marker_id, adapter_instance.as_ref())?;
+        self.remember_mez_wrapper_filter_command(pane_id, &transaction.command);
+        let previous = self.pane_readiness_state(pane_id);
+        self.set_pane_readiness(pane_id, PaneReadinessState::Busy);
+        transaction.started_at_unix_ms = current_unix_millis();
+        self.register_running_shell_transaction(marker_id.clone(), transaction, true);
         if requires_payload_receiver_ready {
             self.require_shell_transaction_payload_receiver_ready(&marker_id);
         }
         if let Some(receiver_payload) = receiver_payload {
             self.register_shell_receiver_payload(&marker_id, receiver_payload);
         }
-        if let Err(error) = self.write_runtime_pane_shell_input(pane_id, wrapper.as_bytes()) {
+        let write = match adapter_instance {
+            Some(instance) => self.write_pane_shell_delivery_to_instance(instance, wrapper),
+            None => self.write_runtime_pane_shell_delivery(pane_id, wrapper),
+        };
+        if let Err(error) = write {
             self.fail_shell_transactions_for_pane_write_failure(pane_id, error.message())?;
             return Err(error);
         }
@@ -224,6 +312,25 @@ impl RuntimeSessionService {
             ),
         )?;
         Ok(true)
+    }
+
+    /// Allows a test to change the original transfer preconditions after
+    /// rendering without changing the normal dispatch path or injecting bytes.
+    #[cfg(test)]
+    pub(crate) fn transfer_path_resolution_after_for_tests(
+        &mut self,
+        pane_id: &str,
+        request: &mez_agent::shell::PanePathResolutionRequest,
+        before_transfer: impl FnOnce(&mut Self),
+    ) -> Result<bool> {
+        let key = self
+            .path_resolution_cache_key(pane_id, request)
+            .ok_or_else(|| {
+                MezError::invalid_state("fixture path resolution cache key unavailable")
+            })?;
+        let prepared = self.prepare_path_resolution(key, None)?;
+        before_transfer(self);
+        self.transfer_prepared_path_resolution(prepared)
     }
 
     /// Resumes every waiting action after successful or restrictive resolution.

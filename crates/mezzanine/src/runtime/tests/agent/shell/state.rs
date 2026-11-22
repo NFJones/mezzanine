@@ -6005,6 +6005,66 @@ fn runtime_user_home_authority_does_not_resolve_credential_paths() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// Rendering does not reserve pane input. Only a still-current prepared
+/// resolver can register its original marker and queue a write.
+#[test]
+fn runtime_prepared_path_resolution_rechecks_transfer_authority() {
+    let root = temp_root("prepared-path-resolution");
+    fs::create_dir_all(&root).unwrap();
+    let request =
+        mez_agent::shell::PanePathResolutionRequest::new(vec![".".into()], Vec::new(), Vec::new())
+            .unwrap();
+    for drift in ["configuration", "shell", "readiness", "none"] {
+        let mut service = bubblewrap_probe_service();
+        let mut process = service.take_running_pane_process_for_adapter("%1").unwrap();
+        service.set_pane_environment_signature_for_tests("%1", path_resolution_environment(&root));
+        service.set_pane_process_executable_for_tests("%1", "/bin/sh");
+        mark_test_pane_ready(&mut service, "%1");
+        let _ = service.drain_pane_io_transition();
+        let mut preparation_was_inert = false;
+        let result = service.transfer_path_resolution_after_for_tests("%1", &request, |service| {
+            preparation_was_inert = service.running_shell_transactions_for_tests().is_empty()
+                && service.drain_pane_io_transition().side_effects.is_empty();
+            match drift {
+                "configuration" => {
+                    service.session.advance_config_generation();
+                }
+                "shell" => service.set_pane_process_executable_for_tests("%1", "/bin/bash"),
+                "readiness" => {
+                    service.set_pane_readiness("%1", PaneReadinessState::InteractiveBlocked)
+                }
+                _ => {}
+            }
+        });
+        let effects = service.drain_pane_io_transition().side_effects;
+        let transactions = service.running_shell_transactions_for_tests().clone();
+        process
+            .terminate(std::time::Duration::from_millis(100))
+            .unwrap();
+        service.terminate_all_pane_processes().unwrap();
+        assert!(preparation_was_inert, "{drift}");
+        if drift == "none" {
+            assert!(result.unwrap());
+            assert_eq!(transactions.len(), 1);
+            let (marker, transaction) = transactions.iter().next().unwrap();
+            assert!(
+                matches!(&transaction.kind, RunningShellTransactionKind::PathResolution { cache_key, .. }
+                if cache_key.request == request)
+            );
+            assert_eq!(pane_input_effects(&effects).len(), 1);
+            assert!(effects.iter().any(|effect| matches!(effect,
+                RuntimeSideEffect::PaneProcessIo {
+                    effect: crate::runtime::PaneProcessIoEffect::WriteShellInput { delivery }, ..
+                } if delivery.delivery_id.as_deref() == Some(marker))));
+        } else {
+            assert!(result.is_err(), "{drift}");
+            assert!(transactions.is_empty(), "{drift}");
+            assert!(effects.is_empty(), "{drift}");
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// Verifies resolved authority is cached only for the exact pane environment,
 /// configuration generation, and bounded request that produced it.
 #[test]
