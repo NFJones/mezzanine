@@ -2151,13 +2151,14 @@ fn runtime_pane_shell_refuses_a_competing_input_lease_before_enqueue() {
 }
 
 /// Preparation does not convey authority to enqueue after the deadline or
-/// after readiness is lost. Hold the adapter so no command reaches the PTY.
+/// after readiness or shell identity changes. Hold the adapter so no command reaches the PTY.
 #[test]
-fn runtime_prepared_pane_shell_revalidates_deadline_and_readiness() {
-    for (readiness, remaining) in [
-        (PaneReadinessState::Ready, 0),
-        (PaneReadinessState::Degraded, 30_000),
-        (PaneReadinessState::Ready, 30_000),
+fn runtime_prepared_pane_shell_revalidates_transfer_authority() {
+    for (readiness, remaining, shell_changed) in [
+        (PaneReadinessState::Ready, 0, false),
+        (PaneReadinessState::Degraded, 30_000, false),
+        (PaneReadinessState::Ready, 30_000, true),
+        (PaneReadinessState::Ready, 30_000, false),
     ] {
         let mut service = bubblewrap_probe_service();
         let mut turn = path_resolution_turn();
@@ -2166,7 +2167,11 @@ fn runtime_prepared_pane_shell_revalidates_deadline_and_readiness() {
         service.set_pane_readiness("%1", readiness);
         turn.deadline_at_unix_millis = crate::runtime::current_unix_millis() + remaining;
 
-        let result = service.transfer_prepared_pane_shell_for_tests(&turn, &action);
+        let result = service.transfer_prepared_pane_shell_for_tests(&turn, &action, |service| {
+            if shell_changed {
+                service.set_pane_process_executable_for_tests("%1", "/bin/bash");
+            }
+        });
         let effects = service.drain_pane_io_transition().side_effects;
         let after = service.pane_readiness_state("%1");
         let transactions = service
@@ -2179,7 +2184,7 @@ fn runtime_prepared_pane_shell_revalidates_deadline_and_readiness() {
             .unwrap();
         service.terminate_all_pane_processes().unwrap();
 
-        if readiness == PaneReadinessState::Ready && remaining != 0 {
+        if readiness == PaneReadinessState::Ready && remaining != 0 && !shell_changed {
             result.unwrap();
             assert_eq!(after, PaneReadinessState::Busy);
             assert_eq!(pane_input_effects(&effects).len(), 1);

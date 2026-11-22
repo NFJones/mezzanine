@@ -215,6 +215,7 @@ pub(super) enum ShellActionDispatchOutcome {
 struct PreparedPaneShellTransfer {
     marker_id: String,
     adapter_instance: Option<crate::runtime::PaneProcessInstance>,
+    shell_identity: crate::runtime::processes::RuntimePaneShellExecutionIdentity,
     wrapper: String,
     transaction_input: mez_agent::ShellTransactionInput,
     receiver_payload: Option<mez_mux::process::ShellInputDelivery>,
@@ -804,6 +805,7 @@ impl RuntimeSessionService {
             PreparedPaneShellTransfer {
                 marker_id,
                 adapter_instance,
+                shell_identity,
                 wrapper,
                 transaction_input,
                 receiver_payload,
@@ -832,6 +834,7 @@ impl RuntimeSessionService {
         let PreparedPaneShellTransfer {
             marker_id,
             adapter_instance,
+            shell_identity,
             wrapper,
             transaction_input,
             receiver_payload,
@@ -854,6 +857,11 @@ impl RuntimeSessionService {
             ));
         }
         self.require_pane_ready_for_agent_command(&turn.pane_id)?;
+        if self.shell_execution_identity_for_pane(&turn.pane_id)? != shell_identity {
+            return Err(MezError::conflict(
+                "prepared pane shell transfer identity changed",
+            ));
+        }
         self.ensure_new_pane_shell_input_owner(&marker_id, adapter_instance.as_ref())?;
         // Preparation can take time; its earlier timeout is only an upper
         // bound. Use the same clock sample for the cap and transaction start.
@@ -1260,37 +1268,36 @@ impl RuntimeSessionService {
         &mut self,
         turn: &AgentTurnRecord,
         action: &AgentAction,
+        before_transfer: impl FnOnce(&mut Self),
     ) -> Result<()> {
         let wrapper = "pwd\n".to_owned();
-        self.transfer_prepared_pane_shell_action(
-            turn,
-            action,
-            "pwd",
-            None,
-            PreparedPaneShellTransfer {
-                marker_id: runtime_marker_for_action(turn, &action.id)?
-                    .as_str()
-                    .to_owned(),
-                adapter_instance: self.adapter_owned_pane_process_instance(&turn.pane_id),
-                transaction_input: mez_agent::ShellTransactionInput {
-                    wrapper: wrapper.clone(),
-                    receiver_payload: String::new(),
-                    payload: String::new(),
-                    payload_receiver_acknowledgements: false,
-                },
-                wrapper,
-                receiver_payload: None,
-                payload_len: 0,
-                stateful: false,
-                classification: ShellClassification::Bash,
-                effective_timeout_ms: 60_000,
-                previous_readiness: PaneReadinessState::Ready,
-                sandbox_audit_summary: None,
-                managed_home_activity_lock: None,
-                seatbelt_workload_lease: None,
+        let shell_identity = self.shell_execution_identity_for_pane(&turn.pane_id)?;
+        let prepared = PreparedPaneShellTransfer {
+            marker_id: runtime_marker_for_action(turn, &action.id)?
+                .as_str()
+                .to_owned(),
+            adapter_instance: self.adapter_owned_pane_process_instance(&turn.pane_id),
+            classification: shell_identity.classification(),
+            shell_identity,
+            transaction_input: mez_agent::ShellTransactionInput {
+                wrapper: wrapper.clone(),
+                receiver_payload: String::new(),
+                payload: String::new(),
+                payload_receiver_acknowledgements: false,
             },
-        )
-        .map(|_| ())
+            wrapper,
+            receiver_payload: None,
+            payload_len: 0,
+            stateful: false,
+            effective_timeout_ms: 60_000,
+            previous_readiness: PaneReadinessState::Ready,
+            sandbox_audit_summary: None,
+            managed_home_activity_lock: None,
+            seatbelt_workload_lease: None,
+        };
+        before_transfer(self);
+        self.transfer_prepared_pane_shell_action(turn, action, "pwd", None, prepared)
+            .map(|_| ())
     }
 
     /// Ensures complete filesystem effects have exact pane-shell path evidence
