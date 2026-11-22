@@ -747,6 +747,25 @@ impl RuntimeSessionService {
         agent_id: &AgentId,
         turn_id: &str,
     ) -> Result<Option<AgentTurnRecord>> {
+        self.ready_agent_provider_turn_inner(agent_id, turn_id, false)
+    }
+
+    /// A prior writer claim can survive numeric recrossing only for its probe.
+    /// Operational inhibition and the ordinary provider lifecycle gates remain.
+    pub(super) fn ready_agent_provider_turn_after_readiness_grant(
+        &mut self,
+        agent_id: &AgentId,
+        turn_id: &str,
+    ) -> Result<Option<AgentTurnRecord>> {
+        self.ready_agent_provider_turn_inner(agent_id, turn_id, true)
+    }
+
+    fn ready_agent_provider_turn_inner(
+        &mut self,
+        agent_id: &AgentId,
+        turn_id: &str,
+        claimed_readiness_only: bool,
+    ) -> Result<Option<AgentTurnRecord>> {
         if self.agent_provider_failure_is_refused(turn_id) {
             return Ok(None);
         }
@@ -758,7 +777,16 @@ impl RuntimeSessionService {
         if self.completion_finalization_holds_new_work() {
             return Ok(None);
         }
-        if self.agent_turn_is_human_paused(turn_id) || self.budget_activity_inhibits_turn(turn_id) {
+        let budget_inhibited = if claimed_readiness_only {
+            self.budget_activity_operationally_inhibits_turn(turn_id)
+        } else {
+            self.budget_activity_inhibits_turn(turn_id)
+        };
+        if self.agent_turn_is_human_paused(turn_id) || budget_inhibited {
+            return Ok(None);
+        }
+        if self.runtime_budget_assembly_enabled() && self.turn_has_running_readiness_probe(turn_id)
+        {
             return Ok(None);
         }
         let Some(turn) = self
@@ -817,6 +845,11 @@ impl RuntimeSessionService {
             .get(turn_id)
             .is_some_and(|execution| self.execution_has_pending_shell_dispatch(turn_id, execution))
         {
+            // A probe-only grant cannot wake a different effect, even if the
+            // provider offer became stale while the writer was running.
+            if claimed_readiness_only {
+                return Ok(None);
+            }
             self.agent.pending_agent_provider_tasks.remove(turn_id);
             let _ = self.dispatch_stored_running_shell_actions(turn_id)?;
             return Ok(None);
@@ -852,6 +885,46 @@ impl RuntimeSessionService {
             }
         }
         Ok(Some(turn))
+    }
+
+    /// A certified cache hit needs no probe. Do not acquire any pane ownership
+    /// here; the returned decision only selects the accounting claim path.
+    pub(in crate::runtime) fn provider_needs_budget_readiness_probe(
+        &mut self,
+        turn: &AgentTurnRecord,
+    ) -> Result<bool> {
+        use crate::runtime::config::ShellMode;
+        use crate::runtime::processes::RuntimePaneEnvironmentAuthority;
+        let pane = &turn.pane_id;
+        if !self.runtime_budget_assembly_enabled()
+            || !self.runtime_budget_membership_is_ready(turn)
+            || self.effective_agent_shell_mode_for_pane(pane) != ShellMode::Pane
+            || self.adapter_owned_pane_process_instance(pane).is_none()
+            || self.pane_environment_authority(pane) != RuntimePaneEnvironmentAuthority::Certified
+            || !matches!(
+                self.pane_readiness_state(pane),
+                PaneReadinessState::Unknown
+                    | PaneReadinessState::PromptCandidate
+                    | PaneReadinessState::Degraded
+            )
+            || self.pane_has_uncertified_foreign_shell_boundary(pane)
+            || self.turn_has_running_readiness_probe(&turn.turn_id)
+        {
+            return Ok(false);
+        }
+        self.refresh_project_trust_store_from_disk_if_changed()?;
+        let primary = self.primary_path_resolution_request(pane)?;
+        let scope = self.subagent_scope_declaration_for_turn(turn);
+        let child = scope
+            .as_ref()
+            .map(Self::subagent_path_resolution_request)
+            .transpose()?
+            .flatten();
+        let mut missing = false;
+        for request in primary.iter().chain(child.iter()) {
+            missing |= self.path_scopes_for_pane_request(pane, request)?.is_none();
+        }
+        Ok(missing)
     }
 
     /// An existing native worker or healthy publication pump, not an inferred
@@ -1974,6 +2047,13 @@ impl RuntimeSessionService {
         self.agent
             .pending_agent_provider_tasks
             .iter()
+            .filter(|turn_id| {
+                // Keep the source, but do not refill the provider lane while
+                // completion or budget reconciliation owns its next wake.
+                !self.runtime_budget_assembly_enabled()
+                    || (!self.turn_has_running_readiness_probe(turn_id)
+                        && !self.budget_activity_inhibits_turn(turn_id))
+            })
             .filter_map(|turn_id| self.runtime_agent_provider_task(turn_id))
             .filter(|task| !self.agent_is_compacting(&task.pane_id))
             .filter(|task| {

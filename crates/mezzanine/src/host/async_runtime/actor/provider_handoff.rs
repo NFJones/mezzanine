@@ -164,6 +164,36 @@ impl AsyncRuntimeSessionActor {
         self.settle_source_offer(SourceDispatch::Provider(turn_id.to_string()));
     }
 
+    /// A no-work Prepare must not settle another caller's live preparation.
+    pub(super) fn provider_preparation_is_retained(&self, turn_id: &str) -> bool {
+        self.budget_preparations
+            .contains_key(&SourceDispatch::Provider(turn_id.to_owned()))
+    }
+
+    /// A returned result must carry the original caller allocation. A failed
+    /// worker join has no physical result to match, but still has that caller
+    /// witness and can settle only the original preparation.
+    pub(super) fn provider_preparation_result_is_current(
+        &self,
+        turn_id: &str,
+        preparation: &crate::runtime::RuntimeAgentProviderPreparationOutcome,
+    ) -> bool {
+        let retained = self
+            .budget_preparations
+            .get(&SourceDispatch::Provider(turn_id.to_owned()));
+        match (retained, &preparation._budget_preparation_observer) {
+            (Some(owner), Some(observer)) => {
+                owner.observer.ptr_eq(&std::sync::Arc::downgrade(observer))
+                    && preparation._budget_preparation_worker.as_ref().map_or_else(
+                        || owner.worker.strong_count() == 0,
+                        |worker| owner.worker.ptr_eq(&std::sync::Arc::downgrade(worker)),
+                    )
+            }
+            (None, None) => preparation.budget_readiness.is_none(),
+            _ => false,
+        }
+    }
+
     /// Releases offered native phases after the service's actual claim attempt.
     /// A successful claim excludes its marker; a no-work claim may retain the
     /// same unclaimed phase. Retired/replaced markers cannot follow a new phase.
@@ -203,9 +233,8 @@ impl AsyncRuntimeSessionActor {
         else {
             return Ok(None);
         };
-        // Disabled assembly preserves the established non-budget preparation
-        // contract. The witness follows actual membership work, not MCP/auth.
-        if work.budget_membership.is_some() {
+        // The witness follows actual accounting work, not MCP/auth.
+        if work.budget_membership.is_some() || work.budget_readiness.is_some() {
             self.retain_budget_preparation_source(key, &mut work)?;
         }
         Ok(Some(work))
@@ -257,7 +286,10 @@ impl AsyncRuntimeSessionActor {
                 "original budget preparation is still retained or at capacity",
             ));
         }
-        let observer = std::sync::Arc::new(());
+        let observer = work
+            .budget_preparation_observer
+            .take()
+            .unwrap_or_else(|| std::sync::Arc::new(()));
         let worker = std::sync::Arc::new(());
         self.budget_preparations.insert(
             key.clone(),

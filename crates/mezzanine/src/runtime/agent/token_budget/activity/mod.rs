@@ -116,7 +116,6 @@ impl RuntimeBudgetActivityWork {
 
     /// Blocking-worker only. No policy mutation, receipt, attempt or effect is
     /// created. The original kernel lease remains owned through the read.
-    #[cfg(test)]
     pub(crate) fn execute(self: Box<Self>) -> Box<RuntimeBudgetActivityRead> {
         #[cfg(test)]
         if self.panic_reader {
@@ -135,6 +134,39 @@ impl RuntimeBudgetActivityWork {
 }
 
 impl RuntimeSessionService {
+    /// Captures one held provider source in stable rotation. This is the
+    /// missed-notice fallback; scope and revision come from the exact read,
+    /// never from a hint or the cursor. An in-flight root is skipped.
+    pub(crate) fn prepare_held_provider_budget_activity(
+        &mut self,
+    ) -> Option<Box<RuntimeBudgetActivityWork>> {
+        if !self.agent.budget_memberships.enabled {
+            return None;
+        }
+        let cursor = self
+            .agent
+            .budget_memberships
+            .provider_activity_cursor
+            .as_deref();
+        let turn = self
+            .agent
+            .pending_agent_provider_tasks
+            .iter()
+            .filter(|id| {
+                self.budget_activity_inhibits_turn(id)
+                    && !self.budget_activity_read_is_in_flight(id)
+                    && !self.agent_turn_is_human_paused(id)
+                    && self.budget_activity_key_for_turn(id).is_some()
+            })
+            .min_by_key(|id| (cursor.is_some_and(|cursor| id.as_str() <= cursor), *id))?
+            .clone();
+        self.agent.budget_memberships.provider_activity_cursor = Some(turn.clone());
+        match self.prepare_budget_activity_claim(&turn) {
+            RuntimeBudgetActivityPreparation::Read(work) => Some(work),
+            _ => None,
+        }
+    }
+
     /// Synthetic projection pressure only, never accounts, bindings or grants.
     /// Optional query tokens test metadata liveness, not physical reader custody.
     #[cfg(test)]

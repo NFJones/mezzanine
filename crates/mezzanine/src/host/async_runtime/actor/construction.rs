@@ -278,6 +278,7 @@ impl AsyncRuntimeSessionActor {
         );
         let handle = AsyncRuntimeSessionHandle {
             native_pane_retirement: service.native_pane_retirement_owner(),
+            budget_activity_maintenance_enabled: service.runtime_budget_assembly_enabled(),
             sender: sender.clone(),
             client_clipboard_route_cleanup_tx: client_clipboard_route_cleanup_tx.clone(),
             message_delivery_notify: message_delivery_notify.clone(),

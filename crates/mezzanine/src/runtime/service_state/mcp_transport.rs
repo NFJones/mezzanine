@@ -18,6 +18,8 @@ pub(crate) struct RuntimeAgentProviderPreparationWork {
     /// Original membership publication in the existing external preparation lane.
     pub(crate) budget_membership:
         Option<crate::runtime::agent::token_budget::RuntimeBudgetMembershipWork>,
+    /// Exclusive writer work for one provider-side readiness probe.
+    pub(crate) budget_readiness: Option<Box<crate::runtime::RuntimeBudgetNativeClaimWork>>,
     /// Registered project snapshot to qualify on the blocking worker, not the actor.
     pub(crate) accounting_projects: Option<(
         crate::storage::token_usage::TokenUsageStore,
@@ -54,8 +56,26 @@ impl RuntimeAgentProviderPreparationWork {
     pub(crate) fn budget_only(
         membership: crate::runtime::agent::token_budget::RuntimeBudgetMembershipWork,
     ) -> Self {
+        let mut work = Self::without_external_io();
+        work.budget_membership = Some(membership);
+        work
+    }
+
+    /// A readiness claim is not permission to start credential or MCP work.
+    pub(crate) fn readiness_only(
+        claim: Box<crate::runtime::RuntimeBudgetNativeClaimWork>,
+        observer: std::sync::Arc<()>,
+    ) -> Self {
+        let mut work = Self::without_external_io();
+        work.budget_readiness = Some(claim);
+        work.budget_preparation_observer = Some(observer);
+        work
+    }
+
+    fn without_external_io() -> Self {
         Self {
-            budget_membership: Some(membership),
+            budget_membership: None,
+            budget_readiness: None,
             accounting_projects: None,
             mcp_plans: Vec::new(),
             allow_stdio: false,
@@ -78,6 +98,13 @@ pub(crate) struct RuntimeAgentProviderPreparationOutcome {
     /// Exact returned accounting publication owner and outcome.
     pub(crate) budget_membership:
         Option<crate::runtime::agent::token_budget::RuntimeBudgetMembershipOutcome>,
+    /// A probe-only outcome must never fall through to inference admission.
+    pub(crate) budget_readiness: Option<
+        std::result::Result<
+            Box<crate::runtime::RuntimeBudgetNativeClaim>,
+            crate::runtime::RuntimeBudgetActivityFailure,
+        >,
+    >,
     /// Mapping result retains exact repository ownership; failure means unavailable.
     pub(crate) accounting_projects: Option<(
         crate::storage::token_usage::TokenUsageStore,

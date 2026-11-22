@@ -33,6 +33,343 @@ async fn budget_completed_response_lift_does_not_authorize_pane_transfer() {
     Box::pin(qualify(CompletionCase::PaneContainment)).await;
 }
 
+/// The provider preparation RPC may claim one exact readiness probe, not
+/// inference or a path resolver. The held adapter observes actor enqueue only.
+#[tokio::test]
+async fn runtime_budget_provider_readiness_writer_orders_exact_probe() {
+    for exhausted in [false, true] {
+        let (mut service, agent, turn) =
+            super::super::incomplete::prepared_fixture("qualify a readiness probe").await;
+        let path = service
+            .agent_transcript_store()
+            .unwrap()
+            .root()
+            .parent()
+            .unwrap()
+            .to_owned();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut root = super::super::budget_custody::FixtureRoot(Some(path.clone()));
+        let store = TokenUsageStore::new(path.join("usage.sqlite"));
+        let mut layers = service.config_layers().to_vec();
+        layers[0].text = layers[0]
+            .text
+            .replace("shell_mode=\"native\"", "shell_mode=\"pane\"")
+            .replace(
+                "sandbox=\"policy-only\"",
+                "sandbox=\"policy-only\"\nread_scopes=[\".\"]",
+            );
+        service.replace_config_layers_async(layers).await.unwrap();
+        service.clear_agent_shell_mode_override("%1");
+        let mut trust = crate::security::project::ProjectTrustStore::default();
+        trust
+            .decide(
+                path.clone(),
+                crate::security::project::TrustDecision::Trusted,
+                None,
+            )
+            .unwrap();
+        service.set_project_trust_store(trust, None);
+        service.set_pane_current_working_directory("%1", path.clone());
+        service.set_pane_environment_signature_for_tests(
+            "%1",
+            mez_agent::EnvironmentSignature::new(
+                "linux",
+                "x86_64",
+                None,
+                "fixture-host",
+                "fixture-user",
+                None,
+                "/bin/sh",
+                mez_agent::ShellClassification::PosixSh,
+                None,
+                Some("/usr/bin:/bin".into()),
+                path.to_string_lossy(),
+                None,
+                false,
+                None,
+                Vec::new(),
+            )
+            .unwrap(),
+        );
+        service.enable_runtime_budget_membership_for_tests();
+        let preparation = service.prepare_agent_provider_work(&turn).unwrap();
+        let prepared = RuntimeSessionService::execute_agent_provider_preparation(preparation).await;
+        service.apply_agent_provider_preparation(prepared).unwrap();
+        let original = service.agent_turn_ledger().turn(&turn).unwrap().clone();
+        let (member, _) = store
+            .budget_membership(&original.conversation_id)
+            .unwrap()
+            .unwrap();
+        let operation = BudgetPolicyPublication {
+            namespace: member.namespace.clone(),
+            id: BudgetReceiptId::new("readiness-probe-policy").unwrap(),
+            expected_revision: 0,
+            previous_digest: "a".repeat(64),
+            proposed: BudgetConfigPolicy {
+                source: "primary".into(),
+                digest: "b".repeat(64),
+                limits: BudgetLimits {
+                    input: if exhausted {
+                        TokenLimit::limited(0).unwrap()
+                    } else {
+                        TokenLimit::Unlimited
+                    },
+                    output: TokenLimit::Unlimited,
+                },
+            },
+            supersedes: None,
+        };
+        store.begin_budget_policy_publication(&operation).unwrap();
+        store
+            .reconcile_budget_policy_publication(&operation, &operation.proposed.digest)
+            .unwrap();
+        let (instance, mut process) = service
+            .take_running_pane_process_instances_for_adapter(1)
+            .unwrap()
+            .pop()
+            .unwrap();
+        service.set_pane_process_executable_for_tests("%1", "/bin/sh");
+        service.set_pane_readiness("%1", mez_agent::PaneReadinessState::PromptCandidate);
+        let _ = service.drain_pane_io_transition();
+        let request = service.primary_path_resolution_request("%1").unwrap();
+        let needs_probe = request.as_ref().is_some_and(|request| {
+            service
+                .path_scopes_for_pane_request("%1", request)
+                .unwrap()
+                .is_none()
+        });
+        qualify_readiness_pause(&mut service, &agent, &turn, exhausted).await;
+        let (handle, actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+        let control = async {
+            let claim = handle
+                .claim_configured_agent_provider_task(agent.clone(), turn.clone())
+                .await;
+            let effects = handle
+                .drain_pane_process_io_side_effects(instance.clone(), 64)
+                .await;
+            let again = handle
+                .claim_configured_agent_provider_task(agent.clone(), turn.clone())
+                .await;
+            let duplicate = handle
+                .drain_pane_process_io_side_effects(instance.clone(), 64)
+                .await;
+            let lane_while_held = handle.drain_agent_provider_dispatch_side_effects(64).await;
+            let release = if exhausted {
+                // Publish an insufficient edit first, then a sufficient one.
+                // Exercise the same no-notice maintenance RPC as the driver;
+                // neither observation is allowed to send bytes itself.
+                let publish = |input, output| {
+                    let operation =
+                        crate::storage::token_usage::budget::operations::BudgetPolicyOperation {
+                            id: crate::storage::token_usage::new_token_usage_event_id(),
+                            namespace: member.namespace.clone(),
+                            root: member.root.clone(),
+                            input: Some(mez_agent::token_budget::BudgetOverride::Explicit(input)),
+                            output: Some(mez_agent::token_budget::BudgetOverride::Explicit(output)),
+                        };
+                    let store = store.clone();
+                    tokio::task::spawn_blocking(move || store.commit_budget_policy(&operation))
+                };
+                publish(TokenLimit::Unlimited, TokenLimit::limited(0).unwrap())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                handle
+                    .refresh_held_provider_budget_activity()
+                    .await
+                    .unwrap();
+                let insufficient = handle
+                    .drain_agent_provider_dispatch_side_effects(64)
+                    .await
+                    .unwrap();
+                publish(TokenLimit::Unlimited, TokenLimit::Unlimited)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                handle
+                    .refresh_held_provider_budget_activity()
+                    .await
+                    .unwrap();
+                let before_claim = handle
+                    .drain_pane_process_io_side_effects(instance.clone(), 64)
+                    .await
+                    .unwrap();
+                let offers = handle
+                    .drain_agent_provider_dispatch_side_effects(64)
+                    .await
+                    .unwrap();
+                let issued = if matches!(offers.as_slice(), [RuntimeSideEffect::DispatchAgentProvider { agent_id, turn_id }] if agent_id == &agent && turn_id == &turn)
+                {
+                    let dispatch = handle
+                        .claim_configured_agent_provider_task(agent.clone(), turn.clone())
+                        .await
+                        .unwrap();
+                    assert!(dispatch.is_none());
+                    handle
+                        .drain_pane_process_io_side_effects(instance.clone(), 64)
+                        .await
+                        .unwrap()
+                } else {
+                    Vec::new()
+                };
+                Some((insufficient, before_claim, offers, issued))
+            } else {
+                None
+            };
+            (
+                claim,
+                effects,
+                again,
+                duplicate,
+                lane_while_held,
+                release,
+                handle.shutdown().await,
+            )
+        };
+        let ((claim, effects, again, duplicate, lane_while_held, release, shutdown), mut exit) =
+            tokio::join!(control, actor.run());
+        let pending = exit.service.agent_provider_task_is_pending(&turn);
+        let claimed = exit.service.agent_provider_task_is_claimed(&turn);
+        process.terminate(Duration::from_millis(100)).unwrap();
+        exit.service.terminate_all_pane_processes().unwrap();
+        drop((exit, handle));
+        root.cleanup();
+
+        shutdown.unwrap();
+        assert!(
+            needs_probe,
+            "fixture must require uncached scope resolution"
+        );
+        assert!(claim.unwrap().is_none() && again.unwrap().is_none());
+        assert!(pending && !claimed);
+        let pane_effects = |effects: Vec<RuntimeSideEffect>| {
+            effects
+                .into_iter()
+                .filter(|effect| {
+                    matches!(
+                        effect,
+                        RuntimeSideEffect::PaneProcessIo {
+                            effect: crate::runtime::PaneProcessIoEffect::WriteShellInput { .. },
+                            ..
+                        }
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            pane_effects(effects.unwrap()).len(),
+            usize::from(!exhausted)
+        );
+        assert!(pane_effects(duplicate.unwrap()).is_empty());
+        assert!(lane_while_held.unwrap().is_empty());
+        if let Some((insufficient, before_claim, offers, issued)) = release {
+            assert!(insufficient.is_empty());
+            assert!(pane_effects(before_claim).is_empty());
+            assert_eq!(offers.len(), 1, "lift must reoffer the original turn");
+            assert_eq!(pane_effects(issued).len(), 1);
+        }
+    }
+}
+
+/// Exercise the same writer and adoption methods used by the actor RPC, but
+/// retain the work or result across a full human Pause/Resume cycle.
+async fn qualify_readiness_pause(
+    service: &mut RuntimeSessionService,
+    agent: &AgentId,
+    turn: &str,
+    exhausted: bool,
+) {
+    let primary = service
+        .session()
+        .clients()
+        .iter()
+        .find(|client| service.session().is_attached_primary(&client.id))
+        .unwrap()
+        .id
+        .clone();
+    let cases: &[bool] = if exhausted { &[false] } else { &[true, false] };
+    for &pause_before_writer in cases {
+        let work = service
+            .prepare_pending_agent_provider_work(agent, turn)
+            .unwrap()
+            .unwrap();
+        assert!(work.budget_readiness.is_some());
+        let (work, result) = if pause_before_writer {
+            (Some(work), None)
+        } else {
+            (
+                None,
+                Some(RuntimeSessionService::execute_agent_provider_preparation(work).await),
+            )
+        };
+        let target = service
+            .capture_agent_lifecycle_target(&primary, "%1")
+            .unwrap();
+        let generation = service
+            .pause_agent_lifecycle_target(&primary, &target)
+            .unwrap();
+        assert_eq!(service.agent_human_pause_status("%1"), Some("paused"));
+        let target = service
+            .capture_agent_lifecycle_target(&primary, "%1")
+            .unwrap();
+        assert!(
+            service
+                .resume_agent_lifecycle_target(&primary, &target, generation)
+                .unwrap()
+        );
+        // The outstanding root observation still fences reacquisition even
+        // after Resume has removed the independent human pause.
+        assert_eq!(
+            service.agent_turn_ledger().turn(turn).unwrap().state,
+            AgentTurnState::Blocked
+        );
+        let mut result = match (work, result) {
+            (Some(work), None) => {
+                RuntimeSessionService::execute_agent_provider_preparation(work).await
+            }
+            (None, Some(result)) => result,
+            _ => unreachable!("exactly one readiness work stage is held"),
+        };
+        let claim = result.budget_readiness.take().unwrap().unwrap();
+        assert_eq!(
+            claim.writer_claimed_for_tests(),
+            !pause_before_writer && !exhausted
+        );
+        assert_eq!(claim.writer_numerically_denied_for_tests(), exhausted);
+        service
+            .finish_budget_provider_readiness_claim(agent, turn, *claim)
+            .unwrap();
+        assert_eq!(
+            service.agent_turn_ledger().turn(turn).unwrap().state,
+            if exhausted {
+                AgentTurnState::Blocked
+            } else {
+                AgentTurnState::Running
+            }
+        );
+        assert!(service.agent_provider_task_is_pending(turn));
+        assert!(!service.pane_readiness_override_has_pending_probe("%1"));
+        assert_eq!(
+            service.pane_readiness_state("%1"),
+            mez_agent::PaneReadinessState::PromptCandidate
+        );
+        assert!(
+            !service
+                .drain_pane_io_transition()
+                .side_effects
+                .iter()
+                .any(|effect| matches!(
+                    effect,
+                    RuntimeSideEffect::PaneProcessIo {
+                        effect: crate::runtime::PaneProcessIoEffect::WriteShellInput { .. },
+                        ..
+                    }
+                ))
+        );
+    }
+}
+
 /// A previously offered action is not an issued effect. Lowering after response
 /// adoption must fence the real native claim, retaining it for a sufficient edit.
 #[tokio::test]

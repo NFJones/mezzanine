@@ -1043,6 +1043,10 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
         turn_id: String,
         reply: oneshot::Sender<crate::runtime::RuntimeBudgetActivityPreparation>,
     },
+    /// One paced observation of an existing budget-held provider source.
+    PrepareHeldProviderBudgetActivity {
+        reply: oneshot::Sender<Option<Box<crate::runtime::RuntimeBudgetActivityWork>>>,
+    },
     /// Fixture-only binding loss; does not clear the original pending phase.
     #[cfg(test)]
     ReplacePersistenceBindingForTests {
@@ -1050,11 +1054,11 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
         conversation: String,
         reply: oneshot::Sender<Result<()>>,
     },
-    /// Adopts only the original live read; never grants an effect or requeues work.
-    #[cfg(test)]
+    /// Adopts only the original live read; never grants an effect.
     ApplyBudgetActivityRead {
         read: Box<crate::runtime::RuntimeBudgetActivityRead>,
-        reply: oneshot::Sender<bool>,
+        wake_provider: bool,
+        reply: oneshot::Sender<Result<bool>>,
     },
     /// Deny-only policy hint; actual authorization remains writer-ordered.
     NoticeBudgetPolicyChange {
@@ -1920,10 +1924,11 @@ impl AsyncRuntimeRequest {
             | Self::TakeRunningPaneProcessesForAdapter { .. } => Family::Terminal,
             #[cfg(test)]
             Self::PrepareBudgetActivityRead { .. }
-            | Self::ApplyBudgetActivityRead { .. }
             | Self::DeferBudgetPersistenceReofferForTests { .. }
             | Self::ReplacePersistenceBindingForTests { .. } => Family::Provider,
-            Self::RefreshProviderInfo { .. }
+            Self::ApplyBudgetActivityRead { .. }
+            | Self::PrepareHeldProviderBudgetActivity { .. }
+            | Self::RefreshProviderInfo { .. }
             | Self::CompleteProviderInfoRefresh { .. }
             | Self::ExecuteAgentShellCommand { .. }
             | Self::CompleteAgentShellMcpDiscovery { .. }

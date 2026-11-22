@@ -469,9 +469,19 @@ where
         workers,
         owners,
         drains,
+        budget_activity,
         service_failure,
         cleanup_failures,
     } = &mut *state;
+    // Recovery does not depend on the publisher's notice or provider queue space.
+    let activity_interval = Duration::from_millis(250);
+    let activity_enabled = handle.budget_activity_maintenance_enabled;
+    let idle_interval = if activity_enabled {
+        config.idle_interval.min(activity_interval)
+    } else {
+        config.idle_interval
+    };
+    let mut next_activity = Instant::now() + activity_interval;
     let mut report = AsyncAgentProviderPollReport {
         polls: 0,
         executions: 0,
@@ -488,6 +498,20 @@ where
                 .await?;
             if retirement.stopping() || should_stop(report.polls, state) {
                 return Ok(report);
+            }
+
+            if budget_activity
+                .as_ref()
+                .is_some_and(|task| task.is_finished())
+            {
+                service_retirement::join_budget_activity(budget_activity).await?;
+                next_activity = Instant::now() + activity_interval;
+            }
+            if activity_enabled && budget_activity.is_none() && Instant::now() >= next_activity {
+                let handle = handle.clone();
+                *budget_activity = Some(tokio::spawn(async move {
+                    handle.refresh_held_provider_budget_activity().await
+                }));
             }
 
             let dispatches = handle
@@ -525,7 +549,7 @@ where
                     workers,
                     &mut lifecycle,
                     &mut side_effect_watcher,
-                    config.idle_interval,
+                    idle_interval,
                 )
                 .await
                 {
@@ -551,13 +575,15 @@ where
     if let Err(error) = &result {
         *service_failure = Some(error.clone());
     }
-    let cleanup = retire_agent_provider_workers(workers, handle, drains, owners, cleanup_failures)
-        .await
-        .map(|executions| {
-            if let Ok(report) = &mut result {
-                report.executions = report.executions.saturating_add(executions);
-            }
-        });
+    let (workers, budget) = tokio::join!(
+        retire_agent_provider_workers(workers, handle, drains, owners, cleanup_failures),
+        service_retirement::join_budget_activity(budget_activity),
+    );
+    let cleanup = finish_provider_service_result(workers, budget).map(|executions| {
+        if let Ok(report) = &mut result {
+            report.executions = report.executions.saturating_add(executions);
+        }
+    });
     let result = finish_provider_service_result(result, cleanup);
     // The returned result now owns the error; no await can lose it between
     // this transfer and the wrapper's observed completion.

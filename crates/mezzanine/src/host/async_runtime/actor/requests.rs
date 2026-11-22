@@ -3241,6 +3241,10 @@ impl AsyncRuntimeSessionActor {
                 let _ = reply.send(self.service.prepare_budget_activity_claim(&turn_id));
                 false
             }
+            AsyncRuntimeRequest::PrepareHeldProviderBudgetActivity { reply } => {
+                let _ = reply.send(self.service.prepare_held_provider_budget_activity());
+                false
+            }
             #[cfg(test)]
             AsyncRuntimeRequest::ReplacePersistenceBindingForTests {
                 pane,
@@ -3269,9 +3273,25 @@ impl AsyncRuntimeSessionActor {
                 let _ = reply.send(result);
                 false
             }
-            #[cfg(test)]
-            AsyncRuntimeRequest::ApplyBudgetActivityRead { read, reply } => {
-                let _ = reply.send(self.service.apply_budget_activity_read(*read));
+            AsyncRuntimeRequest::ApplyBudgetActivityRead {
+                read,
+                wake_provider,
+                reply,
+            } => {
+                let previous = wake_provider.then(|| self.ready_dispatch_sources());
+                let adopted = self.service.apply_budget_activity_read(*read);
+                let result = if let Some(previous) = previous.filter(|_| adopted) {
+                    // Refill does not consume the source under queue pressure.
+                    // The next drain can still admit the same retained offer.
+                    self.service.start_ready_agent_turns().map(|_| {
+                        self.queue_newly_ready_dispatch_sources(previous);
+                        self.notify_event_delivery();
+                        true
+                    })
+                } else {
+                    Ok(adopted)
+                };
+                let _ = reply.send(result);
                 false
             }
             AsyncRuntimeRequest::FailBudgetActivityRead { failure, reply } => {
@@ -3614,7 +3634,9 @@ impl AsyncRuntimeSessionActor {
                 // A no-work/failed preparation returns the descriptor to its
                 // original source. A real preparation keeps its offer fenced
                 // through the later actor-validated claim request.
-                if !matches!(&result, Ok(Some(_))) {
+                if !matches!(&result, Ok(Some(_)))
+                    && !self.provider_preparation_is_retained(&turn_id)
+                {
                     self.settle_provider_offer(&turn_id);
                 }
                 let should_notify = result.is_ok();
@@ -3627,16 +3649,30 @@ impl AsyncRuntimeSessionActor {
             AsyncRuntimeRequest::ClaimConfiguredAgentProviderTask {
                 agent_id,
                 turn_id,
-                preparation,
+                mut preparation,
                 reply,
             } => {
-                let result = self
-                    .service
-                    .apply_agent_provider_preparation(preparation)
-                    .and_then(|_| {
-                        self.service
-                            .claim_configured_agent_provider_task(&agent_id, &turn_id)
-                    });
+                if !self.provider_preparation_result_is_current(&turn_id, &preparation) {
+                    let _ = reply.send(Ok(None));
+                    return false;
+                }
+                let result = match preparation.budget_readiness.take() {
+                    Some(Ok(claim)) => self
+                        .service
+                        .finish_budget_provider_readiness_claim(&agent_id, &turn_id, *claim)
+                        .map(|_| None),
+                    Some(Err(failure)) => {
+                        self.service.fail_budget_activity_read(failure);
+                        Ok(None)
+                    }
+                    None => self
+                        .service
+                        .apply_agent_provider_preparation(preparation)
+                        .and_then(|_| {
+                            self.service
+                                .claim_configured_agent_provider_task(&agent_id, &turn_id)
+                        }),
+                };
                 // Preparation failures belong to the turn, just like claim
                 // failures. Letting them escape stops the supervised provider
                 // service and can tear down an otherwise usable attachment.

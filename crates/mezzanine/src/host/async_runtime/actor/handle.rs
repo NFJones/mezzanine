@@ -1260,6 +1260,17 @@ impl AsyncRuntimeSessionHandle {
         .await
     }
 
+    /// Observes one retained budget-held provider source without preparing inference.
+    pub(crate) async fn refresh_held_provider_budget_activity(&self) -> Result<()> {
+        if let Some(work) = self
+            .request(|reply| AsyncRuntimeRequest::PrepareHeldProviderBudgetActivity { reply })
+            .await?
+        {
+            self.observe_budget_activity(work, true).await?;
+        }
+        Ok(())
+    }
+
     /// Reobserves coherent known expense/policy through the original binding.
     /// This read is not a permit: the actor still validates the current effect
     /// owner, and another same-root outstanding query keeps claims inhibited.
@@ -1276,11 +1287,23 @@ impl AsyncRuntimeSessionHandle {
             crate::runtime::RuntimeBudgetActivityPreparation::Refused => return Ok(false),
             crate::runtime::RuntimeBudgetActivityPreparation::Read(work) => work,
         };
+        self.observe_budget_activity(work, false).await
+    }
+
+    async fn observe_budget_activity(
+        &self,
+        work: Box<crate::runtime::RuntimeBudgetActivityWork>,
+        wake_provider: bool,
+    ) -> Result<bool> {
         let failure = work.failure_capture();
         match tokio::task::spawn_blocking(move || work.execute()).await {
             Ok(read) => {
-                self.request(|reply| AsyncRuntimeRequest::ApplyBudgetActivityRead { read, reply })
-                    .await
+                self.request(|reply| AsyncRuntimeRequest::ApplyBudgetActivityRead {
+                    read,
+                    wake_provider,
+                    reply,
+                })
+                .await?
             }
             Err(_) => {
                 self.request(|reply| AsyncRuntimeRequest::FailBudgetActivityRead {

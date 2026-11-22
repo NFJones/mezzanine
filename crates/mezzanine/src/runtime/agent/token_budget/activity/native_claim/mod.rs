@@ -166,6 +166,12 @@ enum ClaimSource {
     StoredMessage {
         offer: Weak<()>,
     },
+    ProviderReadiness {
+        observer: Weak<()>,
+        revoked: Arc<std::sync::atomic::AtomicBool>,
+        config_generation: u64,
+        probe: Box<crate::runtime::processes::PreparedReadinessProbe>,
+    },
     Filesystem {
         attempt: crate::runtime::agent::native_filesystem::NativeFilesystemAttempt,
         offer: Weak<crate::runtime::agent::native_filesystem::NativeFilesystemWork>,
@@ -182,6 +188,9 @@ impl ClaimSource {
             Self::Shell { cancellation, .. } => !cancellation.flag().load(Ordering::SeqCst),
             Self::External { offer } => offer.strong_count() > 0,
             Self::StoredMessage { offer } => offer.strong_count() > 0,
+            Self::ProviderReadiness {
+                observer, revoked, ..
+            } => observer.strong_count() > 0 && !revoked.load(Ordering::SeqCst),
             Self::Filesystem {
                 offer,
                 cancellation,
@@ -309,6 +318,122 @@ impl RuntimeBudgetNativeClaimWork {
 }
 
 impl RuntimeSessionService {
+    /// Pause supersedes unissued probes even if the same turn later resumes.
+    pub(in crate::runtime::agent) fn revoke_budget_provider_readiness_claim(&mut self, pane: &str) {
+        if let Some(revoked) = self
+            .agent
+            .budget_memberships
+            .provider_readiness_revocations
+            .remove(pane)
+            .and_then(|revoked| revoked.upgrade())
+        {
+            revoked.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// The preparation worker carries one rendered occurrence and no PTY
+    /// authority. Its caller witness can withdraw before the writer grants it.
+    pub(in crate::runtime) fn prepare_budget_provider_readiness_claim(
+        &mut self,
+        turn: &mez_agent::AgentTurnRecord,
+        observer: &Arc<()>,
+    ) -> Result<Option<Box<RuntimeBudgetNativeClaimWork>>> {
+        let revocations = &mut self.agent.budget_memberships.provider_readiness_revocations;
+        revocations.retain(|_, revoked| revoked.strong_count() > 0);
+        if revocations.contains_key(&turn.pane_id) {
+            return Ok(None);
+        }
+        let RuntimeBudgetActivityPreparation::Read(work) =
+            self.prepare_budget_activity_claim(&turn.turn_id)
+        else {
+            return Ok(None);
+        };
+        let probe = self.prepare_pane_readiness_probe(turn)?;
+        let reservation = RuntimeBudgetEffectClaim::new()
+            .reserve()
+            .ok_or_else(|| MezError::invalid_state("new readiness claim is already reserved"))?;
+        let revoked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.agent
+            .budget_memberships
+            .provider_readiness_revocations
+            .insert(turn.pane_id.clone(), Arc::downgrade(&revoked));
+        Ok(Some(Box::new(RuntimeBudgetNativeClaimWork {
+            work,
+            reservation,
+            action: String::new(),
+            source: ClaimSource::ProviderReadiness {
+                observer: Arc::downgrade(observer),
+                revoked,
+                config_generation: self.session.config_generation,
+                probe: Box::new(probe),
+            },
+            #[cfg(test)]
+            writer_gate: None,
+        })))
+    }
+
+    /// Adopt the original writer observation even if transfer is withdrawn.
+    /// The grant is consumed here, never reused to seed a provider or resolver.
+    pub(crate) fn finish_budget_provider_readiness_claim(
+        &mut self,
+        agent: &mez_core::ids::AgentId,
+        turn_id: &str,
+        claim: RuntimeBudgetNativeClaim,
+    ) -> Result<()> {
+        let RuntimeBudgetNativeClaim {
+            read,
+            reservation,
+            source,
+            ..
+        } = claim;
+        let ClaimSource::ProviderReadiness {
+            observer,
+            revoked,
+            config_generation,
+            probe,
+        } = source
+        else {
+            return Ok(());
+        };
+        let original = read.work.turn.clone();
+        let transaction_ok = read.observed.is_ok();
+        if !self.apply_budget_activity_read(*read) {
+            return Ok(());
+        }
+        if revoked.load(Ordering::SeqCst) {
+            // Resume may have queued this turn while the original read still
+            // held root admission. Pump normal fair selection after settlement;
+            // the retired occurrence never gets another chance to transfer.
+            self.start_ready_agent_turns()?;
+            return Ok(());
+        }
+        if !transaction_ok
+            || original.turn_id != turn_id
+            || original.agent_id != agent.as_str()
+            || observer.strong_count() == 0
+            || self.session.config_generation != config_generation
+            || self.budget_activity_operationally_inhibits_turn(turn_id)
+            || !self.persistence_budget_subject_is_current(&original)
+            || reservation.intent.0.load(Ordering::SeqCst) != 2
+        {
+            return Ok(());
+        }
+        let Some(current) = self.ready_agent_provider_turn_after_readiness_grant(agent, turn_id)?
+        else {
+            return Ok(());
+        };
+        if !self.provider_needs_budget_readiness_probe(&current)?
+            || reservation
+                .intent
+                .0
+                .compare_exchange(2, 3, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+        {
+            return Ok(());
+        }
+        self.transfer_claimed_pane_readiness_probe(&current, *probe)
+    }
+
     /// Reserves the exact actor-retained action phase, never a caller-created
     /// replacement. Refusal leaves that original unissued work in actor custody
     /// and returns the serialized persistence lane immediately.

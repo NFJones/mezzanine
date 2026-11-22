@@ -228,14 +228,14 @@ pub struct RuntimeSessionService {
 /// declaration makes the boundary available to the crate.
 mod agent;
 pub(crate) use agent::token_budget::activity::{
-    RuntimeBudgetActivityFailure, RuntimeBudgetEffectClaim,
-    RuntimeBudgetFilesystemClaimPreparation, RuntimeBudgetNativeClaim,
+    RuntimeBudgetActivityFailure, RuntimeBudgetActivityRead, RuntimeBudgetActivityWork,
+    RuntimeBudgetEffectClaim, RuntimeBudgetFilesystemClaimPreparation, RuntimeBudgetNativeClaim,
     RuntimeBudgetNativeClaimPreparation, RuntimeBudgetNativeClaimWork, RuntimeBudgetPolicyNotice,
     RuntimeBudgetStoredMessagePermit,
 };
 #[cfg(test)]
 pub(crate) use agent::token_budget::activity::{
-    RuntimeBudgetActivityPreparation, RuntimeBudgetActivityRead, RuntimeBudgetPolicyRevision,
+    RuntimeBudgetActivityPreparation, RuntimeBudgetPolicyRevision,
 };
 pub(crate) use agent::token_budget::admission_work::{
     RuntimeBudgetAdmissionWork, RuntimeBudgetHeldAttempt,

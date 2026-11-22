@@ -313,6 +313,7 @@ mod timers;
 mod write_failures;
 
 pub(crate) use environment_evidence::BubblewrapEnvironmentProfile;
+pub(in crate::runtime) use readiness::PreparedReadinessProbe;
 
 /// Runs the runtime shell transaction timer kind operation for this subsystem.
 ///

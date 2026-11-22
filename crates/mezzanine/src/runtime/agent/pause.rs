@@ -381,6 +381,7 @@ impl RuntimeSessionService {
             .checked_add(1)
             .ok_or_else(|| MezError::invalid_state("human pause generation exhausted"))?;
         self.agent.next_human_pause_generation = generation;
+        self.revoke_budget_provider_readiness_claim(&target.pane_id);
         self.agent.human_pauses.insert(
             target.pane_id.clone(),
             HumanPause {

@@ -134,6 +134,11 @@ pub(crate) struct RuntimeBudgetMemberships {
     activity: BTreeMap<activity::RootKey, activity::RootActivity>,
     /// At most one diagnosed capture refusal per existing membership entry.
     activity_capture_failures: BTreeMap<String, activity::CaptureFailure>,
+    /// Non-owning cancellation witnesses for live provider readiness claims.
+    provider_readiness_revocations:
+        BTreeMap<String, std::sync::Weak<std::sync::atomic::AtomicBool>>,
+    /// Rotation only; pending provider tasks remain the source of work.
+    provider_activity_cursor: Option<String>,
     provider_waits: BTreeMap<String, provider_wait::ProviderWait>,
     #[cfg(test)]
     activity_fault: Option<(String, bool)>,
@@ -340,7 +345,7 @@ impl RuntimeBudgetMembershipWork {
 
 impl RuntimeSessionService {
     /// Assembly state only, never a policy decision or effect authorization.
-    pub(in crate::runtime::agent) fn runtime_budget_assembly_enabled(&self) -> bool {
+    pub(crate) fn runtime_budget_assembly_enabled(&self) -> bool {
         self.agent.budget_memberships.enabled
     }
 

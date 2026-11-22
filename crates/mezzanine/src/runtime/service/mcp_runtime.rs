@@ -35,10 +35,41 @@ impl RuntimeSessionService {
     /// the actor can restore exclusive transport ownership before claiming the
     /// provider task. Discovery failures are isolated to their server.
     pub(crate) async fn execute_agent_provider_preparation(
+        mut work: RuntimeAgentProviderPreparationWork,
+    ) -> RuntimeAgentProviderPreparationOutcome {
+        if let Some(claim) = work.budget_readiness.take() {
+            let budget_preparation_worker = work.budget_preparation_worker.take();
+            let failure = claim.failure_capture();
+            let (result, worker) = match tokio::task::spawn_blocking(move || {
+                (claim.execute(), budget_preparation_worker)
+            })
+            .await
+            {
+                Ok((claim, worker)) => (Ok(claim), worker),
+                Err(_) => (Err(failure), None),
+            };
+            return RuntimeAgentProviderPreparationOutcome {
+                budget_membership: None,
+                budget_readiness: Some(result),
+                accounting_projects: None,
+                mcp: Vec::new(),
+                provider_refresh_error: None,
+                attempted_mcp_servers: 0,
+                _budget_preparation_observer: work.budget_preparation_observer.take(),
+                _budget_preparation_worker: worker,
+            };
+        }
+        // MCP and auth have large adapter futures. Do not embed them in the
+        // readiness writer future or in its callers' retained state.
+        Box::pin(Self::execute_ordinary_agent_provider_preparation(work)).await
+    }
+
+    async fn execute_ordinary_agent_provider_preparation(
         work: RuntimeAgentProviderPreparationWork,
     ) -> RuntimeAgentProviderPreparationOutcome {
         let RuntimeAgentProviderPreparationWork {
             budget_membership,
+            budget_readiness: _,
             accounting_projects,
             mcp_plans,
             allow_stdio,
@@ -259,6 +290,7 @@ impl RuntimeSessionService {
         };
         RuntimeAgentProviderPreparationOutcome {
             budget_membership,
+            budget_readiness: None,
             accounting_projects,
             mcp,
             provider_refresh_error: if budget_join_failed {
@@ -285,8 +317,16 @@ impl RuntimeSessionService {
         agent_id: &mez_core::ids::AgentId,
         turn_id: &str,
     ) -> Result<Option<RuntimeAgentProviderPreparationWork>> {
-        if self.ready_agent_provider_turn(agent_id, turn_id)?.is_none() {
+        let Some(turn) = self.ready_agent_provider_turn(agent_id, turn_id)? else {
             return Ok(None);
+        };
+        if self.provider_needs_budget_readiness_probe(&turn)? {
+            let observer = std::sync::Arc::new(());
+            return Ok(self
+                .prepare_budget_provider_readiness_claim(&turn, &observer)?
+                .map(|claim| {
+                    RuntimeAgentProviderPreparationWork::readiness_only(claim, observer)
+                }));
         }
         self.prepare_agent_provider_work(turn_id).map(Some)
     }
@@ -399,6 +439,7 @@ impl RuntimeSessionService {
             }
             Ok(RuntimeAgentProviderPreparationWork {
                 budget_membership: None,
+                budget_readiness: None,
                 accounting_projects: self.persistence.cloned_token_usage_store().zip(
                     self.integration
                         .project_trust_store()

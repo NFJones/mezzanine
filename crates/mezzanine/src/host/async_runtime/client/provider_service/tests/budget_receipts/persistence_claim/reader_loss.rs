@@ -8,9 +8,10 @@ use crate::host::async_runtime::persistence_retirement::PersistenceServiceRetire
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn budget_persistence_phase_loss_must_join_original_reader() {
-    qualify(false, false).await;
+    // Keep the joined actor and control futures out of the test wrapper's frame.
+    Box::pin(qualify(false, false)).await;
     for lose_actor in [false, true] {
-        qualify(lose_actor, true).await;
+        Box::pin(qualify(lose_actor, true)).await;
     }
 }
 

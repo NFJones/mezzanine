@@ -17,7 +17,7 @@ use mez_mux::process::ShellInputDelivery;
 
 /// One rendered probe, not permission to transfer it. Preparing this value
 /// does not publish a marker, acquire an input lease, or write to a pane.
-struct PreparedReadinessProbe {
+pub(in crate::runtime) struct PreparedReadinessProbe {
     marker_id: String,
     adapter_instance: Option<crate::runtime::PaneProcessInstance>,
     shell_identity: crate::runtime::processes::RuntimePaneShellExecutionIdentity,
@@ -26,6 +26,14 @@ struct PreparedReadinessProbe {
     payload: Option<ShellInputDelivery>,
     receiver_payload: Option<ShellInputDelivery>,
     requires_payload_receiver_ready: bool,
+}
+
+impl std::fmt::Debug for PreparedReadinessProbe {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Rendered receiver frames can include managed-shell authentication.
+        out.debug_struct("PreparedReadinessProbe")
+            .finish_non_exhaustive()
+    }
 }
 
 impl RuntimeSessionService {
@@ -270,7 +278,7 @@ impl RuntimeSessionService {
         self.transfer_prepared_pane_readiness_probe(turn, prepared)
     }
 
-    fn prepare_pane_readiness_probe(
+    pub(in crate::runtime) fn prepare_pane_readiness_probe(
         &self,
         turn: &AgentTurnRecord,
     ) -> Result<PreparedReadinessProbe> {
@@ -349,18 +357,31 @@ impl RuntimeSessionService {
         turn: &AgentTurnRecord,
         prepared: PreparedReadinessProbe,
     ) -> Result<()> {
-        let PreparedReadinessProbe {
-            marker_id,
-            adapter_instance,
-            shell_identity,
-            command,
-            wrapper,
-            payload,
-            receiver_payload,
-            requires_payload_receiver_ready,
-        } = prepared;
-        if self.adapter_owned_pane_process_instance(&turn.pane_id) != adapter_instance
-            || adapter_instance
+        let timing = self.qualify_prepared_readiness_probe(turn, &prepared)?;
+        self.enqueue_prepared_readiness_probe(turn, prepared, timing)
+    }
+
+    /// The writer can grant the original probe, not the current pane state.
+    /// Only pre-enqueue qualification can defer this unissued occurrence.
+    pub(in crate::runtime) fn transfer_claimed_pane_readiness_probe(
+        &mut self,
+        turn: &AgentTurnRecord,
+        prepared: PreparedReadinessProbe,
+    ) -> Result<()> {
+        let Ok(timing) = self.qualify_prepared_readiness_probe(turn, &prepared) else {
+            return Ok(());
+        };
+        self.enqueue_prepared_readiness_probe(turn, prepared, timing)
+    }
+
+    fn qualify_prepared_readiness_probe(
+        &self,
+        turn: &AgentTurnRecord,
+        prepared: &PreparedReadinessProbe,
+    ) -> Result<(PaneReadinessState, u64, u64)> {
+        if self.adapter_owned_pane_process_instance(&turn.pane_id) != prepared.adapter_instance
+            || prepared
+                .adapter_instance
                 .as_ref()
                 .is_some_and(|instance| !self.pane_process_instance_is_current(instance))
         {
@@ -368,14 +389,17 @@ impl RuntimeSessionService {
                 "prepared readiness probe target changed",
             ));
         }
-        self.ensure_new_pane_shell_input_owner(&marker_id, adapter_instance.as_ref())?;
+        self.ensure_new_pane_shell_input_owner(
+            &prepared.marker_id,
+            prepared.adapter_instance.as_ref(),
+        )?;
         let previous_readiness = self.pane_readiness_state(&turn.pane_id);
         if !matches!(
             previous_readiness,
             PaneReadinessState::Unknown
                 | PaneReadinessState::PromptCandidate
                 | PaneReadinessState::Degraded
-        ) || self.shell_execution_identity_for_pane(&turn.pane_id)? != shell_identity
+        ) || self.shell_execution_identity_for_pane(&turn.pane_id)? != prepared.shell_identity
             || self
                 .process
                 .running_shell_transactions
@@ -397,6 +421,26 @@ impl RuntimeSessionService {
         .ok_or_else(|| {
             MezError::invalid_state("agent turn deadline expired before readiness probe")
         })?;
+        Ok((previous_readiness, started_at_unix_ms, timeout_ms))
+    }
+
+    /// Consumes the prepared delivery immediately after actor qualification.
+    fn enqueue_prepared_readiness_probe(
+        &mut self,
+        turn: &AgentTurnRecord,
+        prepared: PreparedReadinessProbe,
+        (previous_readiness, started_at_unix_ms, timeout_ms): (PaneReadinessState, u64, u64),
+    ) -> Result<()> {
+        let PreparedReadinessProbe {
+            marker_id,
+            adapter_instance,
+            command,
+            wrapper,
+            payload,
+            receiver_payload,
+            requires_payload_receiver_ready,
+            ..
+        } = prepared;
         self.remember_mez_wrapper_filter_command(&turn.pane_id, command);
         self.process
             .pane_readiness_overrides

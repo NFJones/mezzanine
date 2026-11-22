@@ -991,6 +991,8 @@ pub(crate) enum ShutdownEventAdmission {
 pub struct AsyncRuntimeSessionHandle {
     /// Native cleanup survives actor closure and abortable worker lifetimes.
     pub(crate) native_pane_retirement: mez_mux::process::PaneProcessRetirementOwner,
+    /// Assembly snapshot for maintenance scheduling; not a policy or grant.
+    pub(super) budget_activity_maintenance_enabled: bool,
     /// Stores the sender value for this data structure.
     ///
     /// The field is part of the structured state exchanged across this module

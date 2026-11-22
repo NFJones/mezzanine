@@ -38,6 +38,8 @@ pub(super) struct ProviderServiceState {
     pub(super) owners: AgentProviderWorkerOwners,
     /// Producer destruction and reported expense ownership for model requests.
     pub(super) drains: ProviderObservationDrains,
+    /// One descriptive budget reader, joined without aborting its blocking work.
+    pub(super) budget_activity: Option<tokio::task::JoinHandle<Result<()>>>,
     /// Primary service cause captured before cancellable cleanup begins.
     pub(super) service_failure: Option<MezError>,
     /// Cleanup failures survive cancellation between sibling joins.
@@ -97,11 +99,29 @@ impl AgentProviderWorkRetirement {
             workers,
             owners,
             drains,
+            budget_activity,
             cleanup_failures,
             ..
         } = &mut *state;
-        retire_agent_provider_workers(workers, &self.handle, drains, owners, cleanup_failures).await
+        let (workers, budget) = tokio::join!(
+            retire_agent_provider_workers(workers, &self.handle, drains, owners, cleanup_failures),
+            join_budget_activity(budget_activity),
+        );
+        finish_provider_service_result(workers, budget)
     }
+}
+
+/// Borrow the actual handle across the await so supervisor takeover can still
+/// join an unfinished read if the driver itself fails.
+pub(super) async fn join_budget_activity(
+    reader: &mut Option<tokio::task::JoinHandle<Result<()>>>,
+) -> Result<()> {
+    let Some(task) = reader.as_mut() else {
+        return Ok(());
+    };
+    let result = task.await;
+    *reader = None;
+    result.map_err(|_| MezError::invalid_state("budget activity maintenance task failed"))?
 }
 
 /// Sole actual driver handle; None after its result has been reported once.
