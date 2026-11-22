@@ -1053,6 +1053,12 @@ registration, availability and audience checks still apply; missing, retired
 and audience-ineligible targets remain indistinguishably unavailable. Pane/window
 selector grammar, sender binding and framing limits are unchanged.
 
+For model actions, copy the `recipient` string returned by `list_agents` into
+`send_message` (for example, `agent:agent-%1`). In that string, `agent:` is the
+selector prefix and `agent-%1` is the full agent ID. `agent:%1` instead selects
+an agent whose literal ID is `%1`. A discovery result is not a delivery grant;
+the same availability and scope checks still apply when sending.
+
 For a raw client registered by `hello`, project discovery shows only self
 when no additional discovery filters exclude self, until the trusted runtime
 supplies membership. Default/project sends fail

@@ -1035,6 +1035,7 @@ impl RuntimeSessionService {
         terminal_observations.observe(&execution);
         self.observe_retained_config_suffix(turn_id, &execution, &terminal_observations);
         let memory_actions_executed = memory_result?;
+        self.publish_skipped_issue_actions(turn, &mut execution)?;
         let issue_result = self.execute_running_issue_actions_for_turn(turn, &mut execution);
         terminal_observations.observe(&execution);
         self.observe_retained_config_suffix(turn_id, &execution, &terminal_observations);

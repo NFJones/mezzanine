@@ -531,6 +531,12 @@ mod tests {
                 let prefix = service.agent_turn_executions()[&turn.turn_id].clone();
                 assert!(service.completion_group_publication_ready(&turn.turn_id));
                 assert_recovery_inert(&mut service, &turn.turn_id, generation, &prefix);
+                // Before the worker returns, an owned issue sibling must not
+                // be relabeled as skipped by a failure continuation.
+                if !memory {
+                    assert_skipped_issue_settlement_inert(&service, &turn, &prefix);
+                }
+                let retired_fixture = (!memory).then(|| (*remaining).clone());
                 let outcome = tokio::task::spawn_blocking(move || {
                     execute_agent_provider_persistence_work(*remaining)
                 })
@@ -550,6 +556,10 @@ mod tests {
                     ActionStatus::Succeeded
                 );
                 assert_recovery_inert(&mut service, &turn.turn_id, generation, &prefix);
+                if !memory {
+                    assert!(outcome.issuance.claimed());
+                    assert_skipped_issue_settlement_inert(&service, &turn, &prefix);
+                }
                 service
                     .apply_agent_provider_persistence_settled_transition(outcome.clone())
                     .await
@@ -611,6 +621,26 @@ mod tests {
                         .is_empty()
                 );
                 assert!(!service.completion_admission_is_inhibited());
+                if let Some(mut work) = retired_fixture {
+                    // Model an issued delivery whose outcome has not returned
+                    // after removal of the live owner. Only custody remains.
+                    let (generation, issuance) =
+                        service.mark_agent_provider_persistence_phase(&turn.turn_id);
+                    work.generation = generation;
+                    work.issuance = issuance;
+                    service.agent.persistence_custody.reserve(&work).unwrap();
+                    assert!(work.issuance.claim());
+                    assert!(service.clear_agent_provider_persistence_pending(&turn.turn_id));
+                    assert_eq!(
+                        service.agent_provider_persistence_generation(&turn.turn_id),
+                        None
+                    );
+                    assert_skipped_issue_settlement_inert(&service, &turn, &prefix);
+                    service
+                        .agent
+                        .persistence_custody
+                        .release(&turn.turn_id, generation);
+                }
                 drop(service);
                 let (file, table) = if memory {
                     ("memory.sqlite", "memory_records")
@@ -635,6 +665,20 @@ mod tests {
             assert!(!root.exists());
             result.unwrap();
         }
+    }
+
+    fn assert_skipped_issue_settlement_inert(
+        service: &RuntimeSessionService,
+        turn: &mez_agent::AgentTurnRecord,
+        execution: &AgentTurnExecution,
+    ) {
+        assert_eq!(execution.terminal_state, AgentTurnState::Failed);
+        assert!(execution.action_results.iter().any(|result| {
+            result.action_type == "issue_add" && result.status == ActionStatus::Running
+        }));
+        let mut proposed = execution.clone();
+        assert!(!service.settle_skipped_issue_actions(turn, &mut proposed));
+        assert_eq!(&proposed, execution);
     }
 
     fn next_work(service: &mut RuntimeSessionService) -> Box<RuntimeAgentProviderPersistenceWork> {

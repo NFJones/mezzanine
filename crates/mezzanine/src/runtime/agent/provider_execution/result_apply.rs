@@ -183,6 +183,7 @@ impl RuntimeSessionService {
         let memory_actions_executed =
             self.execute_running_memory_actions_for_turn(turn, &mut execution)?;
         terminal_observations.observe(&execution);
+        self.publish_skipped_issue_actions(turn, &mut execution)?;
         let _issue_actions_executed =
             self.execute_running_issue_actions_for_turn(turn, &mut execution)?;
         terminal_observations.observe(&execution);

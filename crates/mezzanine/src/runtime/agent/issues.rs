@@ -21,6 +21,64 @@ use mez_agent::issues::{
 use std::path::Path;
 
 impl RuntimeSessionService {
+    /// Publish the skipped issue disposition at the pre-dispatch boundary.
+    /// Keep the temporary execution off the async continuation's stored frame.
+    pub(super) fn publish_skipped_issue_actions(
+        &mut self,
+        turn: &AgentTurnRecord,
+        execution: &mut AgentTurnExecution,
+    ) -> Result<()> {
+        if execution.terminal_state == AgentTurnState::Failed {
+            let mut proposed = execution.clone();
+            if self.settle_skipped_issue_actions(turn, &mut proposed) {
+                self.adopt_completion_canonical_transition(turn, execution, &proposed)?;
+                *execution = proposed;
+            }
+        }
+        Ok(())
+    }
+
+    /// The issue executor is being bypassed after a correctable batch failure.
+    /// Call only before offering issue work (or starting the inline executor).
+    /// A live reservation or retained original worker prevents this path from
+    /// asserting that an action did not start, even after owner retirement.
+    pub(super) fn settle_skipped_issue_actions(
+        &self,
+        turn: &AgentTurnRecord,
+        execution: &mut AgentTurnExecution,
+    ) -> bool {
+        if execution.terminal_state != AgentTurnState::Failed
+            || self
+                .agent
+                .pending_agent_provider_persistence
+                .contains(&turn.turn_id)
+            || self
+                .agent
+                .persistence_custody
+                .has_unwithdrawn_phase(&turn.turn_id)
+            || !execution
+                .action_results
+                .iter()
+                .any(super::runtime_action_result_is_feedback_candidate)
+        {
+            return false;
+        }
+        let mut changed = false;
+        for result in &mut execution.action_results {
+            if result.status == ActionStatus::Running
+                && !result.is_error
+                && matches!(
+                    result.action_type,
+                    "issue_add" | "issue_update" | "issue_query" | "issue_delete"
+                )
+            {
+                *result = Self::unstarted_sibling_result(result);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Executes provider-produced issue actions for one running turn.
     pub(crate) fn execute_running_issue_actions_for_turn(
         &mut self,

@@ -198,7 +198,7 @@ fn runtime_list_agents_defaults_to_requester_project_and_session_widens() {
         .rebind_agent_project_scope(&requester.agent_id, Some(project_scope.clone()))
         .unwrap();
     let same_project = mez_agent::messaging::SenderIdentity {
-        agent_id: AgentId::opaque("agent-same-project").unwrap(),
+        agent_id: AgentId::opaque("agent-%16").unwrap(),
         project_scope: Some(project_scope),
         pane_id: None,
         window_id: None,
@@ -230,15 +230,44 @@ fn runtime_list_agents_defaults_to_requester_project_and_session_widens() {
 
     let project = execute_list_agents_action(&mut service, &turn, Some("all"), None);
     assert_eq!(project["scope"], "project");
-    let project_ids = project["agents"]
-        .as_array()
-        .unwrap()
+    let rows = project["agents"].as_array().unwrap();
+    let project_ids = rows
         .iter()
         .map(|row| row["agent_id"].as_str().unwrap())
         .collect::<Vec<_>>();
     assert!(project_ids.contains(&turn.agent_id.as_str()));
     assert!(project_ids.contains(&same_project.agent_id.as_str()));
     assert!(!project_ids.contains(&other_project.agent_id.as_str()));
+    let selector = rows
+        .iter()
+        .find(|row| row["agent_id"] == same_project.agent_id.as_str())
+        .unwrap()["recipient"]
+        .as_str()
+        .unwrap();
+    assert_eq!(selector, "agent:agent-%16");
+    service.permission_policy_mut().set_approval_bypass(true);
+    let send = mez_agent::AgentAction {
+        id: "send-discovered".into(),
+        payload: mez_agent::AgentActionPayload::SendMessage {
+            recipient: selector.into(),
+            scope: None,
+            expect_reply: false,
+            content_type: "text/plain; charset=utf-8".into(),
+            payload: "copied directly from discovery".into(),
+            correlation_id: None,
+        },
+    };
+    let planned = mez_agent::ActionResult::running(&turn, &send, Vec::new(), None);
+    let mut execution = messaging_test_execution(&turn, &send, planned, AgentTurnState::Running);
+    service
+        .execute_running_message_actions_for_turn(&turn, &mut execution)
+        .unwrap();
+    assert_eq!(execution.action_results[0].status, ActionStatus::Succeeded);
+    let messages = service
+        .message_service()
+        .receive_for(&same_project.agent_id, u64::MAX);
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].payload, "copied directly from discovery");
 
     let session = execute_list_agents_action(&mut service, &turn, Some("all"), Some("session"));
     assert_eq!(session["scope"], "session");

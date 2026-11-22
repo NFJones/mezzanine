@@ -816,7 +816,7 @@ fn maap_send_message_action_schema() -> serde_json::Value {
                 "recipient",
                 serde_json::json!({
                     "type": "string",
-                    "description": "Recipient: session, group:session, agent:<id>, pane:<id>, window:<id>, role:<name>, capability:<name>, or group:<name>. Discover peers with list_agents before sending."
+                    "description": "Recipient: session, group:session, agent:<id>, pane:<id>, window:<id>, role:<name>, capability:<name>, or group:<name>. Discover peers with list_agents before sending and copy the row's recipient verbatim."
                 }),
             ),
             (

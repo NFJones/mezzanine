@@ -113,6 +113,14 @@ impl PersistenceCustody {
         self.slots.retain(|_, slot| !slot.issuance.withdrawn());
     }
 
+    /// An outstanding original phase still owns its source even if its live
+    /// generation has been removed. Only a withdrawn phase cannot start.
+    pub(super) fn has_unwithdrawn_phase(&self, turn_id: &str) -> bool {
+        self.slots
+            .iter()
+            .any(|((id, _), slot)| id == turn_id && !slot.issuance.withdrawn())
+    }
+
     #[cfg(test)]
     pub(super) fn matches(&self, outcome: &RuntimeAgentProviderPersistenceOutcome) -> bool {
         self.slots

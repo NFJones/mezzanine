@@ -509,34 +509,7 @@ impl RuntimeSessionService {
             if result.status != ActionStatus::Running || result.is_error || !unstarted[index] {
                 continue;
             }
-            let mut settled = result.clone();
-            settled.status = ActionStatus::Cancelled;
-            settled.is_error = true;
-            settled.content = vec![mez_agent::ActionContentBlock::text(
-                "action was not started because an earlier action in the same batch failed",
-            )];
-            settled.error = Some(mez_agent::ActionError {
-                code: runtime_action_abandoned_not_started_code.to_string(),
-                message:
-                    "action was not started because an earlier action in the same batch failed"
-                        .to_string(),
-                data_json: Some(
-                    serde_json::json!({
-                        "state": "not_started",
-                        "automatic_replay": false
-                    })
-                    .to_string(),
-                ),
-            });
-            settled.structured_content_json = Some(
-                serde_json::json!({
-                    "state": "not_started",
-                    "code": runtime_action_abandoned_not_started_code,
-                    "automatic_replay": false
-                })
-                .to_string(),
-            );
-            abandoned.push((index, settled));
+            abandoned.push((index, Self::unstarted_sibling_result(result)));
         }
         if abandoned.is_empty() {
             return Ok(0);
@@ -554,6 +527,32 @@ impl RuntimeSessionService {
             execution.action_results[index] = result;
         }
         Ok(count)
+    }
+
+    /// Construct a terminal disposition only after the calling owner proves
+    /// this action cannot start. The batch can fail out of array order.
+    pub(super) fn unstarted_sibling_result(result: &ActionResult) -> ActionResult {
+        let message = "action was not started because another action in the same batch failed";
+        let mut settled = result.clone();
+        settled.status = ActionStatus::Cancelled;
+        settled.is_error = true;
+        settled.content = vec![mez_agent::ActionContentBlock::text(message)];
+        settled.error = Some(mez_agent::ActionError {
+            code: runtime_action_abandoned_not_started_code.to_string(),
+            message: message.to_string(),
+            data_json: Some(
+                serde_json::json!({"state": "not_started", "automatic_replay": false}).to_string(),
+            ),
+        });
+        settled.structured_content_json = Some(
+            serde_json::json!({
+                "state": "not_started",
+                "code": runtime_action_abandoned_not_started_code,
+                "automatic_replay": false
+            })
+            .to_string(),
+        );
+        settled
     }
 
     /// Returns true when a running shell-backed sibling has not reached the

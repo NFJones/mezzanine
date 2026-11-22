@@ -180,8 +180,11 @@ impl RuntimeSessionService {
                 .capabilities
                 .iter()
                 .any(|capability| agent_list_text_is_truncated(capability));
+            let recipient = format!("agent:{agent_id}");
+            let recipient = (!agent_list_text_is_truncated(&recipient)).then_some(recipient);
             let mut row = serde_json::json!({
                 "agent_id": agent_list_bounded_text(&agent_id),
+                "recipient": recipient,
                 "kind": self.runtime_agent_kind(&agent_id).as_str(),
                 "is_self": agent_id == turn.agent_id,
                 "role": identity.role.as_deref().map(agent_list_bounded_text),

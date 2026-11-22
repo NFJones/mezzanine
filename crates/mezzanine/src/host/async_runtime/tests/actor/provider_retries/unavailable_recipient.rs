@@ -20,6 +20,7 @@ async fn async_actor_unavailable_recipient_mixed_batch_dispatches_correction_imm
         false,
         false,
         mez_agent::ProviderApiCompatibility::OpenAiResponses,
+        false,
     ))
     .await;
 }
@@ -36,7 +37,13 @@ async fn async_actor_unavailable_recipient_single_action_final_and_nonfinal_corr
         mez_agent::ProviderApiCompatibility::OpenAiChatCompletions,
     ] {
         for final_planned in [false, true] {
-            Box::pin(qualify_unavailable_recipient(true, final_planned, api)).await;
+            Box::pin(qualify_unavailable_recipient(
+                true,
+                final_planned,
+                api,
+                false,
+            ))
+            .await;
         }
     }
 }
@@ -49,6 +56,19 @@ async fn async_actor_unavailable_recipient_native_responses_pairs_correction() {
         true,
         true,
         mez_agent::ProviderApiCompatibility::OpenAiResponses,
+        false,
+    ))
+    .await;
+}
+
+/// A planned issue write in the same native call must not suppress correction.
+#[tokio::test(flavor = "current_thread")]
+async fn async_actor_unavailable_recipient_native_responses_settles_skipped_issue() {
+    Box::pin(qualify_unavailable_recipient(
+        false,
+        true,
+        mez_agent::ProviderApiCompatibility::OpenAiResponses,
+        true,
     ))
     .await;
 }
@@ -61,14 +81,33 @@ async fn qualify_unavailable_recipient(
     single: bool,
     final_planned: bool,
     api: mez_agent::ProviderApiCompatibility,
+    with_issue: bool,
 ) {
-    let native = single && api == mez_agent::ProviderApiCompatibility::OpenAiResponses;
+    let native =
+        (single || with_issue) && api == mez_agent::ProviderApiCompatibility::OpenAiResponses;
     let config = if native {
         "[agents]\nrouting=false\nshell_mode=\"native\"\ndefault_provider=\"openai\"\ndefault_model_profile=\"default\"\n[permissions]\nsandbox=\"policy-only\"\n[providers.openai]\nkind=\"openai\"\nbase_url=\"http://127.0.0.1:1/v1/responses\"\nmodels=[\"gpt-test\"]\ndefault_model=\"gpt-test\"\n[model_profiles.default]\nprovider=\"openai\"\nmodel=\"gpt-test\"\n"
     } else {
         "[agents]\nshell_mode=\"native\"\n[permissions]\nsandbox=\"policy-only\"\n"
     };
     let mut service = test_service();
+    let issue_root = with_issue.then(|| {
+        let root = std::env::temp_dir().join(format!(
+            "mez-recipient-issue-{}",
+            crate::storage::token_usage::new_token_usage_event_id()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        root
+    });
+    struct IssueRoot(Option<std::path::PathBuf>);
+    impl Drop for IssueRoot {
+        fn drop(&mut self) {
+            if let Some(root) = &self.0 {
+                let _ = std::fs::remove_dir_all(root);
+            }
+        }
+    }
+    let issue_root = IssueRoot(issue_root);
     if native {
         service.set_auth_store(crate::security::auth::AuthStore::new(
             crate::security::auth::AuthPaths::under_config_root(&std::env::temp_dir().join(
@@ -86,6 +125,11 @@ async fn qualify_unavailable_recipient(
             text: config.into(),
         }])
         .unwrap();
+    // Supply the issue database root without initializing unrelated configured
+    // writers that this offline provider fixture does not drive.
+    if let Some(root) = &issue_root.0 {
+        service.set_config_root(root.clone());
+    }
     let primary = service
         .attach_primary("primary", true, Size::new(80, 24).unwrap(), 10)
         .unwrap();
@@ -104,6 +148,24 @@ async fn qualify_unavailable_recipient(
         .turn(&task.turn_id)
         .unwrap()
         .clone();
+    let issue_fixture = issue_root.0.as_ref().map(|root| {
+        let cwd = service
+            .agent_effective_working_directory(&turn.pane_id)
+            .unwrap_or_else(|| root.clone());
+        let project = crate::storage::issues::project_key_for_working_directory(cwd);
+        let store = crate::storage::issues::IssueStore::under_config_root(root);
+        let issue = store
+            .add_issue(
+                project.clone(),
+                mez_agent::issues::IssueKind::Task,
+                "Keep the original issue unchanged".into(),
+                None,
+                Some("original notes".into()),
+                1,
+            )
+            .unwrap();
+        (store, project, issue)
+    });
     if native {
         let preparation = service.prepare_agent_provider_work(&turn.turn_id).unwrap();
         let outcome = Box::pin(RuntimeSessionService::execute_agent_provider_preparation(
@@ -121,7 +183,7 @@ async fn qualify_unavailable_recipient(
     )
     .unwrap();
     let (batch, raw_text, provider_transcript_events) = if native {
-        let arguments = serde_json::json!({
+        let mut arguments = serde_json::json!({
             "rationale": "request independent review",
             "objective": null,
             "actions": [{
@@ -130,6 +192,17 @@ async fn qualify_unavailable_recipient(
                 "payload": "handoff", "correlation_id": null
             }]
         });
+        if let Some((_, _, issue)) = &issue_fixture {
+            arguments["actions"].as_array_mut().unwrap().insert(
+                0,
+                serde_json::json!({
+                    "type": "issue_update", "id": issue.id,
+                    "kind": null, "state": "in-progress", "priority": null, "title": null,
+                    "body": null, "clear_body": false, "notes": "must not be written",
+                    "clear_notes": false, "depends_on": null, "clear_depends_on": false
+                }),
+            );
+        }
         let body = serde_json::json!({
             "status": "completed", "model": task.model_profile.model,
             "output": [{"type": "function_call", "id": "fc_unavailable_recipient",
@@ -153,7 +226,7 @@ async fn qualify_unavailable_recipient(
     };
     let send = batch
         .as_ref()
-        .map(|batch| batch.actions[0].clone())
+        .map(|batch| batch.actions.last().unwrap().clone())
         .unwrap_or_else(|| mez_agent::AgentAction {
             id: "msg-unavailable".into(),
             payload: mez_agent::AgentActionPayload::SendMessage {
@@ -189,7 +262,7 @@ async fn qualify_unavailable_recipient(
             usage: Default::default(),
             latest_request_usage: None,
             quota_usage: Default::default(),
-            action_batch: Some(batch.unwrap_or_else(|| mez_agent::MaapBatch {
+            action_batch: Some(batch.clone().unwrap_or_else(|| mez_agent::MaapBatch {
                 rationale: "send or continue locally".into(),
                 actions: if single {
                     vec![send.clone()]
@@ -201,7 +274,13 @@ async fn qualify_unavailable_recipient(
         },
         latest_response_usage: Default::default(),
         routing_token_usage_by_model: Default::default(),
-        action_results: if single {
+        action_results: if let Some(batch) = batch {
+            batch
+                .actions
+                .iter()
+                .map(|action| mez_agent::ActionResult::running(&turn, action, Vec::new(), None))
+                .collect()
+        } else if single {
             vec![mez_agent::ActionResult::running(
                 &turn,
                 &send,
@@ -266,7 +345,7 @@ async fn qualify_unavailable_recipient(
         let correction = if native {
             let (generation, request) = Box::pin(claim_native_request(&handle, &turn)).await;
             assert!(generation > claim_generation);
-            assert_native_recipient_feedback(&request);
+            assert_native_recipient_feedback(&request, with_issue);
             Some((generation, request))
         } else {
             None
@@ -342,6 +421,12 @@ async fn qualify_unavailable_recipient(
         mez_agent::AgentTurnState::Completed
     );
     assert_eq!(exit.service.session().windows().len(), 1);
+    if let Some((store, project, issue)) = issue_fixture {
+        assert_eq!(
+            store.get_issue(project, issue.id.clone()).unwrap(),
+            Some(issue)
+        );
+    }
 }
 
 /// Keep the configured claim's large preparation future out of the shared fixture.
@@ -368,7 +453,7 @@ async fn claim_native_request(
 }
 
 /// The exact original call must precede one result in the corrective wire input.
-fn assert_native_recipient_feedback(request: &mez_agent::ModelRequest) {
+fn assert_native_recipient_feedback(request: &mez_agent::ModelRequest, with_issue: bool) {
     let body = mez_agent::openai_request::openai_responses_request_body(request).unwrap();
     let body: serde_json::Value = serde_json::from_str(&body).unwrap();
     let paired = body["input"]
@@ -384,4 +469,13 @@ fn assert_native_recipient_feedback(request: &mez_agent::ModelRequest) {
     assert!(output.contains("message_recipient_unavailable"), "{output}");
     assert!(output.contains(r#""accepted":false"#), "{output}");
     assert!(output.contains(r#""delivery_applied":false"#), "{output}");
+    if with_issue {
+        assert_eq!(
+            output.matches("issue_update cancelled").count(),
+            1,
+            "{output}"
+        );
+        assert!(output.contains("action_abandoned_not_started"), "{output}");
+        assert!(!output.contains("issue_update running"), "{output}");
+    }
 }

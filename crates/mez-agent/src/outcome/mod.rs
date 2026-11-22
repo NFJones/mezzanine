@@ -754,7 +754,10 @@ pub fn runtime_action_type_can_be_abandoned_unstarted(action_type: &str) -> bool
 pub fn runtime_action_result_is_abandoned_unstarted(result: &ActionResult) -> bool {
     result.status == ActionStatus::Cancelled
         && result.is_error
-        && runtime_action_type_can_be_abandoned_unstarted(result.action_type)
+        && (runtime_action_type_can_be_abandoned_unstarted(result.action_type)
+            // The persistence boundary, not generic sibling discovery, can
+            // produce this disposition after proving that no issue work began.
+            || matches!(result.action_type, "issue_add" | "issue_update" | "issue_query" | "issue_delete"))
         && result
             .error
             .as_ref()

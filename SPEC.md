@@ -12985,7 +12985,11 @@ The baseline action types are:
   `project`, while explicit `session` MAY widen discovery to otherwise matching
   session identities. Results MUST NOT expose project roots or project-scope
   identifiers. Each row carries agent id, kind, `is_self`, role, pane, window,
-  capabilities, presence status, and the published `objective`. One result MUST
+  capabilities, presence status, and the published `objective`. Each row MUST
+  carry a `recipient` containing `agent:` followed by the exact agent ID, or
+  null if that selector exceeds the string bound. Model-facing guidance MUST
+  direct the model to copy that selector verbatim for `send_message`.
+  Discovery does not grant send authority or bypass send-time checks. One result MUST
   be bounded to 64 rows, 512 bytes per string, and 16 capabilities per row, and
   MUST report truncation when the matching set is larger. Each row MUST also
   report whether it shortened a string or omitted capabilities.
@@ -14477,7 +14481,10 @@ persistent child, persistence phase, or other runtime boundary MAY still block
 correction until that work settles or is explicitly cancelled. Memory, issue,
 validated-configuration and other mutation or persistence-owning families MUST
 NOT be treated as unstarted from status alone until their owner proves no
-generation-owned work began. A shell-backed action is likewise NOT unstarted
+generation-owned work began. If the issue executor skips the issue family
+because of a model-correctable batch failure before any of those actions can
+start, it MUST settle the skipped issue actions as not started before evaluating
+correction. A shell-backed action is likewise NOT unstarted
 while it retains a started semantic patch batch or a generated follow-up phase:
 that ownership outlives its live shell worker, so abandoning it would fabricate
 not-started evidence for work that already ran.
