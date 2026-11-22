@@ -19,6 +19,10 @@ use mez_mux::process::ShellInputDelivery;
 /// does not publish a marker, acquire an input lease, or write to a pane.
 pub(in crate::runtime) struct PreparedReadinessProbe {
     marker_id: String,
+    turn_id: String,
+    agent_id: String,
+    pane_id: String,
+    conversation_id: String,
     adapter_instance: Option<crate::runtime::PaneProcessInstance>,
     shell_identity: crate::runtime::processes::RuntimePaneShellExecutionIdentity,
     command: &'static str,
@@ -327,6 +331,10 @@ impl RuntimeSessionService {
         );
         Ok(PreparedReadinessProbe {
             marker_id,
+            turn_id: turn.turn_id.clone(),
+            agent_id: turn.agent_id.clone(),
+            pane_id: turn.pane_id.clone(),
+            conversation_id: turn.conversation_id.clone(),
             adapter_instance,
             shell_identity,
             command: probe_command,
@@ -379,6 +387,15 @@ impl RuntimeSessionService {
         turn: &AgentTurnRecord,
         prepared: &PreparedReadinessProbe,
     ) -> Result<(PaneReadinessState, u64, u64)> {
+        // The marker encodes the original owner. Even a still-ready pane with
+        // the same shell instance cannot transfer it for a replacement turn.
+        if turn.turn_id != prepared.turn_id
+            || turn.agent_id != prepared.agent_id
+            || turn.pane_id != prepared.pane_id
+            || turn.conversation_id != prepared.conversation_id
+        {
+            return Err(MezError::conflict("prepared readiness probe owner changed"));
+        }
         if self.adapter_owned_pane_process_instance(&turn.pane_id) != prepared.adapter_instance
             || prepared
                 .adapter_instance

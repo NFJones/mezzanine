@@ -2199,11 +2199,13 @@ fn runtime_prepared_pane_shell_revalidates_deadline_and_readiness() {
 fn runtime_prepared_readiness_probe_rechecks_pane_and_deadline() {
     use PaneReadinessState::{InteractiveBlocked, Probing, PromptCandidate};
 
-    for (readiness, expired, shell_changed) in [
-        (InteractiveBlocked, false, false),
-        (PromptCandidate, true, false),
-        (PromptCandidate, false, true),
-        (PromptCandidate, false, false),
+    for (readiness, expired, shell_changed, replacement) in [
+        (InteractiveBlocked, false, false, None),
+        (PromptCandidate, true, false, None),
+        (PromptCandidate, false, true, None),
+        (PromptCandidate, false, false, Some("turn")),
+        (PromptCandidate, false, false, Some("conversation")),
+        (PromptCandidate, false, false, None),
     ] {
         let mut service = bubblewrap_probe_service();
         let mut process = service.take_running_pane_process_for_adapter("%1").unwrap();
@@ -2222,6 +2224,11 @@ fn runtime_prepared_readiness_probe_rechecks_pane_and_deadline() {
             if expired {
                 current.deadline_at_unix_millis = crate::runtime::current_unix_millis();
             }
+            match replacement {
+                Some("turn") => current.turn_id.push_str("-replacement"),
+                Some("conversation") => current.conversation_id.push_str("-replacement"),
+                _ => {}
+            }
         });
         let effects = service.drain_pane_io_transition().side_effects;
         let after = service.pane_readiness_state("%1");
@@ -2232,7 +2239,7 @@ fn runtime_prepared_readiness_probe_rechecks_pane_and_deadline() {
         service.terminate_all_pane_processes().unwrap();
 
         assert!(prepared_effects.is_empty());
-        if readiness == PromptCandidate && !expired && !shell_changed {
+        if readiness == PromptCandidate && !expired && !shell_changed && replacement.is_none() {
             result.unwrap();
             assert_eq!(after, Probing);
             assert_eq!(transactions.len(), 1);
