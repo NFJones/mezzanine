@@ -27,7 +27,10 @@ use mez_agent::{
 /// requiring it classified an identical malformed output as terminal whenever the
 /// boundary withheld the text.
 pub(crate) fn maap_provider_error_is_repairable(error: &MezError) -> bool {
-    if error.kind() == crate::error::MezErrorKind::BudgetSuspended {
+    if error.kind() == crate::error::MezErrorKind::BudgetSuspended
+        || safety_stop(error).is_some()
+        || untyped_safety_warning(error)
+    {
         return false;
     }
     mez_agent::provider_error_is_malformed_maap_output(error.message())
@@ -71,6 +74,114 @@ fn provider_error_raw_text(error: &MezError) -> String {
     match error.provider_raw_text() {
         Some(raw_text) => format!("{raw_text}\nprovider_error: {error}"),
         None => format!("provider_error: {error}"),
+    }
+}
+
+use mez_agent::provider_error::ProviderSafetyStop;
+
+fn safety_stop(error: &MezError) -> Option<ProviderSafetyStop> {
+    ProviderSafetyStop::from_failure_json(error.provider_failure_json())
+}
+
+// The legacy provider diagnostic is enough to withhold a history-bearing
+// summary, but never enough to authorize a checkpoint inference.
+fn untyped_safety_warning(error: &MezError) -> bool {
+    mez_agent::provider_error::provider_error_has_legacy_safety_warning(error.message())
+}
+
+fn safety_checkpoint_request(original: &ModelRequest, stop: ProviderSafetyStop) -> ModelRequest {
+    let mut request = original.clone();
+    request.interaction_kind = ModelInteractionKind::SafetyCheckpoint;
+    request.allowed_actions = mez_agent::AllowedActionSet::from_actions([]);
+    request.available_mcp_tools.clear();
+    request.memory_actions_enabled = false;
+    request.issue_actions_enabled = false;
+    request.prompt_cache_session_id = None;
+    request.prompt_cache_lineage_id = None;
+    request.prompt_cache_retention = None;
+    request.stop = None;
+    // No original messages, native continuity, or contents of prior actions.
+    request.messages = vec![ModelMessage {
+        role: ModelMessageRole::User,
+        source: ContextSourceKind::RuntimeHint,
+        placement: mez_agent::ContextPlacement::ConversationAppend,
+        content: format!(
+            "A provider safety stop ({}) ended the last request. Earlier recorded work is not undone. No details about the declined work are supplied. Choose one response: REVIEW_CHECKPOINT to suggest inspecting prior recorded results without rerunning work, or ASK_USER to request a separate safe task. Return only the chosen label. Do not reconstruct or retry the declined request.",
+            stop.as_str()
+        ),
+    }].into();
+    request
+}
+
+// The model may select a presentation, never author executable instructions
+// or determine which work is settled. The original cause remains terminal.
+fn safety_checkpoint_execution(
+    turn: &AgentTurnRecord,
+    original: &ModelRequest,
+    provider_id: &str,
+    input: &FailureSummaryInput<'_>,
+    stop: Option<ProviderSafetyStop>,
+    response: Option<crate::Result<ModelResponse>>,
+) -> AgentTurnExecution {
+    let mut progress = mez_agent::ProviderResponseProgress::default();
+    progress.observe(
+        input.failed_response.usage,
+        input.failed_response.latest_request_usage,
+        &[],
+    );
+    let review = match response {
+        Some(Ok(response)) => {
+            progress.observe(response.usage, response.latest_request_usage, &[]);
+            response.provider == provider_id
+                && response.action_batch.is_none()
+                && response.raw_text.trim() == "REVIEW_CHECKPOINT"
+        }
+        Some(Err(error)) => {
+            progress.observe(error.provider_incurred_usage(), None, &[]);
+            false
+        }
+        None => false,
+    };
+    let mut request = original.clone();
+    if let Some(stop) = stop {
+        request.messages.set_provider_safety_stop(stop);
+    }
+    let text = if review {
+        "The provider stopped the request for safety. Review the recorded results before deciding on a separate next step. No work was replayed."
+    } else {
+        "The provider stopped the request for safety. Earlier recorded results remain available. Specify a separate safe task to continue."
+    };
+    let action = mez_agent::AgentAction {
+        id: format!("{}:provider-safety-checkpoint", turn.turn_id),
+        payload: mez_agent::AgentActionPayload::Say {
+            status: mez_agent::SayStatus::Final,
+            content_type: mez_agent::AGENT_OUTPUT_TEXT_PLAIN_CONTENT_TYPE.into(),
+            text: text.into(),
+        },
+    };
+    let result = mez_agent::ActionResult::succeeded(turn, &action, vec![text.into()], None);
+    AgentTurnExecution {
+        request,
+        response: ModelResponse {
+            provider: provider_id.into(),
+            model: original.model.clone(),
+            raw_text: format!(
+                "provider_error: Provider stopped the request for safety.\ncontroller_failure_summary:\n{text}"
+            ),
+            usage: progress.cumulative_usage(),
+            latest_request_usage: None,
+            quota_usage: Default::default(),
+            action_batch: Some(mez_agent::MaapBatch {
+                rationale: "Present the terminal provider safety checkpoint".into(),
+                actions: vec![action],
+            }),
+            provider_transcript_events: Vec::new(),
+        },
+        latest_response_usage: progress.latest_response_usage(),
+        routing_token_usage_by_model: Default::default(),
+        action_results: vec![result],
+        final_turn: true,
+        terminal_state: AgentTurnState::Failed,
     }
 }
 
@@ -328,6 +439,19 @@ pub(super) fn summarize_controller_failure_execution<P: ModelProvider>(
     if input.error.kind() == crate::error::MezErrorKind::BudgetSuspended {
         return None;
     }
+    let stop = safety_stop(input.error);
+    if stop.is_some() || untyped_safety_warning(input.error) {
+        let response = stop
+            .map(|stop| provider.send_request(&safety_checkpoint_request(previous_request, stop)));
+        return Some(safety_checkpoint_execution(
+            turn,
+            previous_request,
+            provider.provider_id(),
+            &input,
+            stop,
+            response,
+        ));
+    }
     let mut negotiation = AgentFailureSummaryNegotiation::new(
         failure_summary_request(
             previous_request,
@@ -423,6 +547,24 @@ pub(super) async fn summarize_controller_failure_execution_async<P: AsyncModelPr
     if input.error.kind() == crate::error::MezErrorKind::BudgetSuspended {
         return None;
     }
+    let stop = safety_stop(input.error);
+    if stop.is_some() || untyped_safety_warning(input.error) {
+        let response = if let Some(stop) = stop {
+            let request = safety_checkpoint_request(previous_request, stop);
+            Some(provider.send_request_async_for_purpose(&request,
+                crate::integrations::agent::provider::ProviderRequestPurpose::FailureSummary).await)
+        } else {
+            None
+        };
+        return Some(safety_checkpoint_execution(
+            turn,
+            previous_request,
+            provider.provider_id(),
+            &input,
+            stop,
+            response,
+        ));
+    }
     let mut negotiation = AgentFailureSummaryNegotiation::new(
         failure_summary_request(
             previous_request,
@@ -515,9 +657,7 @@ mod tests {
         }
     }
 
-    /// Direct callers outside the ordinary runner must honor the same fence.
-    #[tokio::test]
-    async fn budget_suspension_summary_entry_never_invokes_provider() {
+    fn summary_fixture() -> (ModelRequest, AgentTurnRecord) {
         let request = ModelRequest {
             provider: "fixture".into(),
             model: "fixture".into(),
@@ -556,6 +696,13 @@ mod tests {
             initial_capability: None,
             state: AgentTurnState::Running,
         };
+        (request, turn)
+    }
+
+    /// Direct callers outside the ordinary runner must honor the same fence.
+    #[tokio::test]
+    async fn budget_suspension_summary_entry_never_invokes_provider() {
+        let (request, turn) = summary_fixture();
         let error = MezError::new(
             crate::error::MezErrorKind::BudgetSuspended,
             "provider MAAP output is malformed: retry context limit",
@@ -581,6 +728,142 @@ mod tests {
             .await
             .is_none()
         );
+    }
+
+    struct CheckpointProvider {
+        calls: std::sync::atomic::AtomicUsize,
+        output: Option<&'static str>,
+    }
+
+    impl AsyncModelProvider for CheckpointProvider {
+        fn provider_id(&self) -> &str {
+            "fixture"
+        }
+
+        fn api_compatibility(&self) -> mez_agent::ProviderApiCompatibility {
+            mez_agent::ProviderApiCompatibility::OpenAiResponses
+        }
+
+        fn send_request_async<'a>(
+            &'a self,
+            request: &'a ModelRequest,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = crate::Result<ModelResponse>> + Send + 'a>,
+        > {
+            Box::pin(async move {
+                use std::sync::atomic::Ordering;
+                assert_eq!(self.calls.fetch_add(1, Ordering::Relaxed), 0);
+                assert_eq!(
+                    request.interaction_kind,
+                    ModelInteractionKind::SafetyCheckpoint
+                );
+                assert!(request.allowed_actions.actions.is_empty());
+                assert_eq!(request.messages.len(), 1);
+                let wire = mez_agent::openai_request::openai_responses_request_body(request)?;
+                let body: serde_json::Value = serde_json::from_str(&wire).unwrap();
+                assert!(body.get("tools").is_none());
+                assert!(body.get("previous_response_id").is_none());
+                assert!(!wire.contains("fixture-withheld"));
+                assert!(request.prompt_cache_session_id.is_none());
+                assert!(request.prompt_cache_lineage_id.is_none());
+                if let Some(output) = self.output {
+                    Ok(ModelResponse {
+                        provider: "fixture".into(),
+                        model: "fixture".into(),
+                        raw_text: output.into(),
+                        usage: Default::default(),
+                        latest_request_usage: None,
+                        quota_usage: Default::default(),
+                        action_batch: None,
+                        provider_transcript_events: Vec::new(),
+                    })
+                } else {
+                    Err(
+                        MezError::invalid_state("checkpoint refused").with_provider_failure_json(
+                            r#"{"type":"provider_safety_stop","reason":"refusal"}"#,
+                        ),
+                    )
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn safety_checkpoint_isolated_once_and_remains_terminal() {
+        use std::sync::atomic::Ordering;
+        let (mut request, turn) = summary_fixture();
+        request.prompt_cache_session_id = Some("fixture-withheld".into());
+        request.prompt_cache_lineage_id = Some("fixture-withheld".into());
+        request.messages.push(ModelMessage {
+            role: ModelMessageRole::User,
+            source: ContextSourceKind::RuntimeHint,
+            placement: mez_agent::ContextPlacement::ConversationAppend,
+            content: "fixture-withheld request".into(),
+        });
+        let error = MezError::invalid_state("fixture-withheld display")
+            .with_provider_raw_text("fixture-withheld output")
+            .with_provider_failure_json(
+                r#"{"error":{"code":"content_policy_violation"},"status_code":503}"#,
+            );
+        assert_eq!(
+            provider_error_retry_class(&error),
+            mez_agent::ProviderErrorRetryClass::NonRetryable
+        );
+        for output in [Some("REVIEW_CHECKPOINT"), Some("[loop goal: met]"), None] {
+            let provider = CheckpointProvider {
+                calls: 0.into(),
+                output,
+            };
+            let execution = summarize_provider_failure_execution_async(
+                &provider,
+                &turn,
+                &request,
+                &error,
+                Default::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(provider.calls.load(Ordering::Relaxed), 1);
+            assert_eq!(execution.terminal_state, AgentTurnState::Failed);
+            assert_eq!(
+                execution.request.messages.provider_safety_stop(),
+                Some(ProviderSafetyStop::ContentFilter)
+            );
+            assert!(execution.response.provider_transcript_events.is_empty());
+            assert!(!execution.response.raw_text.contains("fixture-withheld"));
+            assert!(!execution.response.raw_text.contains("[loop goal: met]"));
+            assert!(
+                execution
+                    .action_results
+                    .iter()
+                    .all(|result| result.action_type == "say")
+            );
+            assert_eq!(
+                execution
+                    .response
+                    .raw_text
+                    .contains("Review the recorded results"),
+                output == Some("REVIEW_CHECKPOINT")
+            );
+        }
+        let legacy = MezError::invalid_state(
+            "OpenAI Responses API returned status 503: This content was flagged for possible cybersecurity risk."
+        ).with_provider_failure_json(r#"{"status_code":503}"#);
+        assert_eq!(
+            provider_error_retry_class(&legacy),
+            mez_agent::ProviderErrorRetryClass::NonRetryable
+        );
+        let execution = summarize_provider_failure_execution_async(
+            &NoSummary,
+            &turn,
+            &request,
+            &legacy,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(execution.terminal_state, AgentTurnState::Failed);
+        assert_eq!(execution.request.messages.provider_safety_stop(), None);
     }
 
     /// Verifies failure summaries retain the originating session catalog while

@@ -19,11 +19,42 @@ use crate::provider_diagnostics::{
     provider_failure_event_json as openai_provider_failure_event_json,
     sanitize_provider_primary_error_text,
 };
+use crate::provider_error::ProviderSafetyStop;
 use crate::schema::OpenAiMaapToolSurface;
 use std::collections::BTreeMap;
 
 /// Maximum native function-call argument bytes accepted from OpenAI responses.
 const OPENAI_FUNCTION_CALL_ARGUMENT_LIMIT_BYTES: usize = DEFAULT_PROVIDER_MAX_RESPONSE_BYTES;
+
+/// Use only protocol stop fields and refusal item types; never keep refused
+/// text, tool arguments, or output-limit continuation state in this error.
+fn openai_safety_stop(value: &serde_json::Value) -> Option<ProviderResponseError> {
+    let stop = ProviderSafetyStop::from_failure_value(value).or_else(|| {
+        let response = value.get("response").unwrap_or(value);
+        let refused = response
+            .get("output")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .chain(value.get("item"))
+            .any(|item| {
+                item.get("type").and_then(serde_json::Value::as_str) == Some("message")
+                    && item
+                        .get("content")
+                        .and_then(serde_json::Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .any(|part| {
+                            part.get("type").and_then(serde_json::Value::as_str) == Some("refusal")
+                        })
+            });
+        refused.then_some(ProviderSafetyStop::Refusal)
+    })?;
+    Some(
+        ProviderResponseError::invalid_state("Provider stopped the request for safety.")
+            .with_provider_failure_json(stop.diagnostic_json()),
+    )
+}
 
 /// Selects the OpenAI response parser that matches the transport mode.
 pub fn parse_openai_responses_provider_body(
@@ -57,6 +88,9 @@ pub fn parse_openai_responses_http_body(
         ProviderResponseError::invalid_state(format!("OpenAI response was not JSON: {error}"))
     })?;
     let reported_usage = reported_openai_usage(&value);
+    if let Some(error) = openai_safety_stop(&value) {
+        return Err(with_observed_usage(error, reported_usage));
+    }
     if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
         let message = error
             .get("message")
@@ -170,6 +204,7 @@ pub struct OpenAiResponsesStreamDecoder {
     terminal_usage: Option<(ModelTokenUsage, crate::ModelTokenUsagePresence)>,
     terminal_usage_conflicted: bool,
     terminal_usage_regressed: bool,
+    safety_stop: Option<ProviderResponseError>,
     function_calls: BTreeMap<u64, OpenAiFunctionCallAccumulator>,
     completed_output_items: BTreeMap<u64, serde_json::Value>,
     completed_response_output: Option<Vec<serde_json::Value>>,
@@ -178,6 +213,14 @@ pub struct OpenAiResponsesStreamDecoder {
 }
 
 impl OpenAiResponsesStreamDecoder {
+    /// The first structured safety stop remains authoritative if the stream
+    /// later fails or emits more output. Expense is observed separately.
+    pub fn safety_stop_error(&self) -> Option<ProviderResponseError> {
+        self.safety_stop
+            .clone()
+            .map(|error| with_observed_usage(error, self.reported_usage))
+    }
+
     /// Returns the last numeric receipt actually observed while streaming,
     /// independently of text completion. Transports use it when I/O fails
     /// before a body or parser finish result can carry the expense forward.
@@ -210,8 +253,11 @@ impl OpenAiResponsesStreamDecoder {
         &mut self,
         event: &crate::SseEvent,
     ) -> ProviderResponseResult<Option<String>> {
-        self.push_event_inner(event)
-            .map_err(|error| with_observed_usage(error, self.reported_usage))
+        let result = self.push_event_inner(event);
+        if let Some(error) = self.safety_stop_error() {
+            return Err(error);
+        }
+        result.map_err(|error| with_observed_usage(error, self.reported_usage))
     }
 
     /// Accumulates one event; the public boundary attaches previously observed
@@ -241,6 +287,9 @@ impl OpenAiResponsesStreamDecoder {
         }
         self.usage_presence
             .merge(openai_responses_usage_presence(&value));
+        if self.safety_stop.is_none() {
+            self.safety_stop = openai_safety_stop(&value);
+        }
         if matches!(
             event_type,
             "response.completed" | "response.incomplete" | "response.failed"
@@ -264,6 +313,9 @@ impl OpenAiResponsesStreamDecoder {
             return Err(ProviderResponseError::invalid_state(
                 "OpenAI terminal usage regressed",
             ));
+        }
+        if self.safety_stop.is_some() {
+            return Ok(None);
         }
         if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
             let message = error
@@ -426,6 +478,9 @@ impl OpenAiResponsesStreamDecoder {
         Vec<ProviderTranscriptEvent>,
     )> {
         let reported_usage = self.reported_usage;
+        if let Some(error) = self.safety_stop_error() {
+            return Err(error);
+        }
         self.finish_inner(fallback_model)
             .map_err(|error| with_observed_usage(error, reported_usage))
     }
@@ -532,6 +587,12 @@ pub fn parse_openai_responses_stream_body(
                 .and_then(serde_json::Value::as_str)
                 .or(event_name)
                 .unwrap_or_default();
+            if let Some(error) = openai_safety_stop(&value) {
+                return Err(with_observed_usage(
+                    error,
+                    overlay_openai_reported_usage(reported_usage, &value),
+                ));
+            }
             if terminal_usage_regresses(reported_usage, &value, event_type) {
                 return Err(ProviderResponseError::invalid_state(
                     "OpenAI terminal usage regressed",
@@ -1149,6 +1210,62 @@ fn openai_output_index(value: &serde_json::Value) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn safety_stops_never_expose_partial_output_or_continuation_state() {
+        for (event, body, stop) in [
+            (
+                "response.incomplete",
+                serde_json::json!({"status":"incomplete", "usage":{"input_tokens":9},
+                    "incomplete_details":{"reason":"content_filter"}, "output_text":"withheld"}),
+                ProviderSafetyStop::ContentFilter,
+            ),
+            (
+                "response.completed",
+                serde_json::json!({"status":"completed", "usage":{"input_tokens":9},
+                    "output":[{"type":"message","content":[{"type":"refusal","refusal":"withheld"}]}]}),
+                ProviderSafetyStop::Refusal,
+            ),
+        ] {
+            let frame = serde_json::json!({"type":event,"response":body});
+            let mut decoder = OpenAiResponsesStreamDecoder::default();
+            for error in [
+                parse_openai_responses_http_body(&body.to_string(), "test").unwrap_err(),
+                parse_openai_responses_stream_body(&format!("data: {frame}\n\n"), "test")
+                    .unwrap_err(),
+                decoder
+                    .push_event(&crate::SseEvent {
+                        name: None,
+                        data: frame.to_string(),
+                    })
+                    .unwrap_err(),
+            ] {
+                assert_eq!(
+                    ProviderSafetyStop::from_failure_json(error.provider_failure_json()),
+                    Some(stop)
+                );
+                assert!(!error.provider_failure_json().unwrap().contains("withheld"));
+                assert!(error.output_limit_state().is_none());
+                assert!(error.provider_raw_text().is_none());
+                assert_eq!(error.incurred_usage().unwrap().input_tokens, 9);
+            }
+            let late = crate::SseEvent {
+                name: None,
+                data: r#"{"type":"response.completed","response":{"output_text":"late output"}}"#
+                    .into(),
+            };
+            for error in [
+                decoder.push_event(&late).unwrap_err(),
+                decoder.finish("test").unwrap_err(),
+            ] {
+                assert_eq!(
+                    ProviderSafetyStop::from_failure_json(error.provider_failure_json()),
+                    Some(stop)
+                );
+                assert!(error.provider_raw_text().is_none());
+            }
+        }
+    }
 
     /// Cumulative frames may omit an unchanged dimension. Explicit zero is a
     /// new observation, not permission to retain a prior positive value.

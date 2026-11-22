@@ -348,6 +348,10 @@ fn openai_prompt_cache_key_partition(
             OpenAiPromptCacheKeyPurpose::InternalWorkflow,
             request.agent_id.clone(),
         ),
+        ModelInteractionKind::SafetyCheckpoint => (
+            OpenAiPromptCacheKeyPurpose::InternalWorkflow,
+            format!("safety-checkpoint:{}:{}", request.agent_id, request.turn_id),
+        ),
         _ if request.prompt_cache_session_id.is_some() => (
             OpenAiPromptCacheKeyPurpose::Session,
             "session-boundary".to_string(),

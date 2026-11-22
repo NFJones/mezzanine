@@ -45,6 +45,7 @@ pub struct ModelMessages {
     items: std::sync::Arc<Vec<std::sync::Arc<ModelMessage>>>,
     provider_request_epoch: Option<ProviderRequestEpoch>,
     recovery_facts: Option<crate::recovery_attribution::RecoveryFacts>,
+    provider_safety_stop: Option<crate::provider_error::ProviderSafetyStop>,
 }
 
 /// One typed cache-affecting component that begins a new model-context epoch.
@@ -199,6 +200,7 @@ impl ModelMessages {
     pub fn push(&mut self, message: ModelMessage) {
         self.provider_request_epoch = None;
         self.recovery_facts = None;
+        self.provider_safety_stop = None;
         std::sync::Arc::make_mut(&mut self.items).push(std::sync::Arc::new(message));
     }
 
@@ -206,6 +208,7 @@ impl ModelMessages {
     pub fn insert(&mut self, index: usize, message: ModelMessage) {
         self.provider_request_epoch = None;
         self.recovery_facts = None;
+        self.provider_safety_stop = None;
         std::sync::Arc::make_mut(&mut self.items).insert(index, std::sync::Arc::new(message));
     }
 
@@ -213,7 +216,18 @@ impl ModelMessages {
     pub fn retain(&mut self, mut predicate: impl FnMut(&ModelMessage) -> bool) {
         self.provider_request_epoch = None;
         self.recovery_facts = None;
+        self.provider_safety_stop = None;
         std::sync::Arc::make_mut(&mut self.items).retain(|message| predicate(message.as_ref()));
+    }
+
+    /// Records the provider boundary's terminal stop category, not prompt text.
+    pub fn set_provider_safety_stop(&mut self, stop: crate::provider_error::ProviderSafetyStop) {
+        self.provider_safety_stop = Some(stop);
+    }
+
+    /// Returns the terminal category for diagnostics only; never grants a retry.
+    pub fn provider_safety_stop(&self) -> Option<crate::provider_error::ProviderSafetyStop> {
+        self.provider_safety_stop
     }
 
     /// Returns sealed canonical recovery observations for this result request.
@@ -257,6 +271,7 @@ impl From<Vec<ModelMessage>> for ModelMessages {
             items: std::sync::Arc::new(messages.into_iter().map(std::sync::Arc::new).collect()),
             provider_request_epoch: None,
             recovery_facts: None,
+            provider_safety_stop: None,
         }
     }
 }

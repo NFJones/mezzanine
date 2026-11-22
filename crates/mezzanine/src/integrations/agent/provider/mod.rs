@@ -2285,6 +2285,9 @@ impl<T> OpenAiResponsesProvider<T> {
         }
 
         headers.retain(|name, _| !name.eq_ignore_ascii_case(CHATGPT_TURN_STATE_HEADER));
+        if request.interaction_kind == mez_agent::ModelInteractionKind::SafetyCheckpoint {
+            return headers;
+        }
         let account_id = headers
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(CHATGPT_ACCOUNT_ID_HEADER))
@@ -2309,6 +2312,9 @@ impl<T> OpenAiResponsesProvider<T> {
         request: &ModelRequest,
         response_headers: &BTreeMap<String, String>,
     ) {
+        if request.interaction_kind == mez_agent::ModelInteractionKind::SafetyCheckpoint {
+            return;
+        }
         if !self
             .extra_headers
             .keys()
@@ -2906,7 +2912,15 @@ impl<T: AsyncProviderHttpTransport> OpenAiResponsesProvider<T> {
                 .await
             };
             let response = response.map_err(|error| {
-                openai_error_with_incurred_usage(error.into(), stream_decoder.incurred_usage())
+                stream_decoder.safety_stop_error().map_or_else(
+                    || {
+                        openai_error_with_incurred_usage(
+                            error.into(),
+                            stream_decoder.incurred_usage(),
+                        )
+                    },
+                    MezError::from,
+                )
             })?;
             // Only the terminal event's own report qualifies final dimensions.
             // HTTP refusal or interrupted transport conservatively retains a
@@ -2957,6 +2971,9 @@ impl<T: AsyncProviderHttpTransport> OpenAiResponsesProvider<T> {
                 .map(|(usage, _, _)| usage)
                 .or_else(|| stream_decoder.incurred_usage());
             let response_diagnostics = openai_response_diagnostics(&response);
+            if let Some(error) = stream_decoder.safety_stop_error() {
+                return Ok((Err(error.into()), response_diagnostics));
+            }
             if !(200..300).contains(&response.status_code) {
                 return Err(openai_error_with_incurred_usage(
                     MezError::invalid_state(format!(

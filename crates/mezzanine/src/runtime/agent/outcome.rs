@@ -857,6 +857,9 @@ pub(super) fn runtime_agent_execution_failure_json(
                 .count()
         }
     });
+    if let Some(stop) = execution.request.messages.provider_safety_stop() {
+        value["provider_safety_stop"] = serde_json::json!(stop.as_str());
+    }
     if let Some(action) = failure.action() {
         value["action"] = serde_json::json!({
             "action_id": action.action_id(),

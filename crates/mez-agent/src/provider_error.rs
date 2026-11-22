@@ -4,6 +4,78 @@
 //! diagnostics. Product error envelopes and async transport channels adapt
 //! their error kinds into these dependency-neutral contracts.
 
+/// A provider-declared safety stop. Only structured protocol fields establish
+/// this classification; display text and model-generated excerpts do not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderSafetyStop {
+    ContentFilter,
+    Refusal,
+}
+
+impl ProviderSafetyStop {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ContentFilter => "content_filter",
+            Self::Refusal => "refusal",
+        }
+    }
+
+    /// Decode only the bounded category or exact protocol stop fields retained
+    /// by the provider diagnostic adapter, never a quoted error message.
+    pub fn from_failure_json(payload: Option<&str>) -> Option<Self> {
+        let value = serde_json::from_str::<serde_json::Value>(payload?).ok()?;
+        Self::from_failure_value(&value)
+    }
+
+    pub(crate) fn from_failure_value(value: &serde_json::Value) -> Option<Self> {
+        for root in [
+            Some(value),
+            value.get("body"),
+            value.get("response"),
+            value.pointer("/body/response"),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if root.get("type").and_then(serde_json::Value::as_str) == Some("provider_safety_stop")
+            {
+                match root.get("reason").and_then(serde_json::Value::as_str) {
+                    Some("content_filter") => return Some(Self::ContentFilter),
+                    Some("refusal") => return Some(Self::Refusal),
+                    _ => {}
+                }
+            }
+            if root
+                .pointer("/incomplete_details/reason")
+                .and_then(serde_json::Value::as_str)
+                == Some("content_filter")
+                || matches!(
+                    root.pointer("/error/code")
+                        .and_then(serde_json::Value::as_str),
+                    Some("content_filter" | "content_policy_violation")
+                )
+            {
+                return Some(Self::ContentFilter);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn diagnostic_json(self) -> String {
+        serde_json::json!({"type": "provider_safety_stop", "reason": self.as_str()}).to_string()
+    }
+}
+
+/// A legacy warning can suppress replay, but cannot establish a typed stop.
+pub fn provider_error_has_legacy_safety_warning(message: &str) -> bool {
+    let message = message
+        .strip_prefix("OpenAI Responses API returned status ")
+        .and_then(|rest| rest.split_once(": "))
+        .filter(|(status, _)| status.len() == 3 && status.bytes().all(|byte| byte.is_ascii_digit()))
+        .map_or(message, |(_, detail)| detail);
+    message.starts_with("This content was flagged for possible cybersecurity risk.")
+}
+
 /// Stable provider error categories needed by retry classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderErrorKind {
@@ -254,6 +326,11 @@ pub fn classify_provider_error_retry(
 ) -> ProviderErrorRetryClass {
     if kind == ProviderErrorKind::BudgetSuspended {
         return ProviderErrorRetryClass::BudgetSuspended;
+    }
+    if ProviderSafetyStop::from_failure_json(provider_failure_json).is_some()
+        || provider_error_has_legacy_safety_warning(message)
+    {
+        return ProviderErrorRetryClass::NonRetryable;
     }
     if provider_error_is_malformed_maap_output(message) {
         return ProviderErrorRetryClass::NonRetryable;

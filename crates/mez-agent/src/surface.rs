@@ -62,6 +62,8 @@ pub enum ModelInteractionKind {
     /// The model is producing a bounded user-facing summary of a terminal
     /// provider or controller failure.
     FailureSummary,
+    /// A tool-free assessment after a terminal provider safety stop.
+    SafetyCheckpoint,
     /// The model is producing a bounded single-line display title for one
     /// conversation from already-published, bounded inputs.
     ///
@@ -90,6 +92,7 @@ impl ModelInteractionKind {
             ModelInteractionKind::RoutedPresentation => "routed_presentation",
             ModelInteractionKind::RoutedFailureExplanation => "routed_failure_explanation",
             ModelInteractionKind::FailureSummary => "failure_summary",
+            ModelInteractionKind::SafetyCheckpoint => "safety_checkpoint",
             ModelInteractionKind::SessionTitle => "session_title",
         }
     }
@@ -159,6 +162,7 @@ impl ModelInteractionKind {
             | ModelInteractionKind::SandboxFailureAssessment
             | ModelInteractionKind::Compaction
             | ModelInteractionKind::Memory
+            | ModelInteractionKind::SafetyCheckpoint
             | ModelInteractionKind::SessionTitle => None,
         }
     }
@@ -182,6 +186,7 @@ impl ModelInteractionKind {
             | ModelInteractionKind::RoutedPresentation
             | ModelInteractionKind::RoutedFailureExplanation
             | ModelInteractionKind::FailureSummary
+            | ModelInteractionKind::SafetyCheckpoint
             | ModelInteractionKind::SessionTitle => Some(self.as_str()),
         }
     }

@@ -147,6 +147,86 @@ fn runtime_agent_loop_goal_unmet_continues_without_apply_patch() {
     service.terminate_all_pane_processes().unwrap();
 }
 
+/// Drive a provider safety stop through the turn runner and the actual loop
+/// settlement owner. Even a purported goal marker in the isolated response
+/// cannot turn the stopped request into success or start another iteration.
+#[test]
+fn runtime_agent_loop_safety_checkpoint_does_not_continue() {
+    use std::cell::Cell;
+
+    struct SafetyStopProvider(Cell<usize>);
+
+    impl ModelProvider for SafetyStopProvider {
+        fn provider_id(&self) -> &str {
+            "runtime-batch"
+        }
+
+        fn send_request(
+            &self,
+            request: &mez_agent::ModelRequest,
+        ) -> Result<mez_agent::ModelResponse> {
+            let call = self.0.get();
+            self.0.set(call + 1);
+            match call {
+                0 => mez_agent::openai_response::parse_openai_responses_http_body(
+                    r#"{"status":"incomplete","incomplete_details":{"reason":"content_filter"},"output_text":"discard-this-fixture"}"#,
+                    &request.model,
+                )
+                .map(|_| unreachable!("safety stop must not produce a response"))
+                .map_err(Into::into),
+                1 => {
+                    assert_eq!(request.interaction_kind, mez_agent::ModelInteractionKind::SafetyCheckpoint);
+                    assert_eq!(request.messages.len(), 1);
+                    assert!(!request.messages[0].content.contains("original-fixture-goal"));
+                    let mut response = runtime_say_response(&request.turn_id, "[loop goal: met]", true);
+                    response.action_batch = None;
+                    Ok(response)
+                }
+                _ => panic!("safety checkpoint must not retry"),
+            }
+        }
+    }
+
+    let mut service = test_runtime_service();
+    let primary = service
+        .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
+        .unwrap();
+    service.start_initial_pane_process(None).unwrap();
+    service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap();
+    mark_test_pane_ready(&mut service, "%1");
+    let start = service.dispatch_runtime_control_body(
+        r#"{"jsonrpc":"2.0","id":"agent-loop-safety","method":"agent/shell/command","params":{"idempotency_key":"agent-loop-safety","input":"/loop --limit 3 --goal 'original-fixture-goal' inspect reports"}}"#,
+        &primary,
+    );
+    assert!(start.contains(r#""kind":"mutated""#), "{start}");
+    let provider = SafetyStopProvider(Cell::new(0));
+    let execution = service
+        .execute_agent_turn_with_provider(
+            "turn-1",
+            &provider,
+            runtime_model_profile("runtime-batch", "test"),
+        )
+        .unwrap();
+    assert_eq!(provider.0.get(), 2);
+    assert_eq!(execution.terminal_state, AgentTurnState::Failed);
+    assert!(execution.request.messages.provider_safety_stop().is_some());
+    assert!(!execution.response.raw_text.contains("discard-this-fixture"));
+    assert!(!execution.response.raw_text.contains("[loop goal: met]"));
+    assert!(
+        execution
+            .action_results
+            .iter()
+            .all(|result| result.action_type == "say")
+    );
+    assert!(!service.agent_loop_is_active("%1"));
+    assert!(service.agent_loop_turn("turn-2").is_none());
+    assert!(service.pending_agent_provider_tasks().is_empty());
+    service.terminate_all_pane_processes().unwrap();
+}
+
 /// Verifies a goal-mode `/loop` keeps its current iteration parked when MAAP
 /// `wait` is awaiting peer mail instead of settling into a fresh iteration.
 #[test]

@@ -14732,6 +14732,16 @@ The harness MAY retry provider requests according to provider policy and local
 configuration. Retries MUST NOT repeat shell actions unless the user or policy
 explicitly permits repetition.
 
+A provider-declared safety stop MUST NOT enter transport, output-limit, or
+MAAP repair. The runtime MUST retain only bounded stop evidence and MUST NOT
+adopt partial output or tool calls from the refused response. It MAY make one
+tool-free, response-only checkpoint request through ordinary admission and
+accounting, without transmitting the declined request, partial response, or
+original provider conversation state. A legacy warning without structured
+evidence MUST NOT authorize that request. The checkpoint is presentation only:
+it MUST NOT retry the declined operation, queue work, mark a loop goal met,
+or start another iteration. Failed or invalid checkpoints use a local notice.
+
 Retryable provider transport failures, provider/controller errors that
 explicitly instruct retry, rate limits, and 5xx responses MUST reach the
 runtime retry scheduler before Mezzanine asks the provider to characterize the
