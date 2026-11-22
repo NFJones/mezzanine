@@ -2047,7 +2047,11 @@ fn runtime_routed_parent_continuation_reacquires_trusted_project_authority() {
             )
         })
         .unwrap();
-    let RunningShellTransactionKind::PathResolution { cache_key, waiters } = &transaction.kind
+    let RunningShellTransactionKind::PathResolution {
+        cache_key,
+        waiters,
+        budget_claimed: false,
+    } = &transaction.kind
     else {
         unreachable!();
     };

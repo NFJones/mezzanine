@@ -3505,6 +3505,176 @@ fn runtime_readiness_probe_receiver_admission_keeps_registration_clock() {
     assert_eq!(after, Some(before));
 }
 
+/// The budget grant covers the generated resolver as a whole, including
+/// receiver admission and the later transaction start proof.
+#[test]
+fn runtime_budget_path_resolution_receiver_keeps_registration_clock() {
+    exercise_budget_path_resolution_receiver_clock(false);
+}
+
+/// An expired grant cannot offer either deferred delivery, even if the
+/// authenticated receiver events are processed before the timeout event.
+#[test]
+fn runtime_budget_path_resolution_receiver_refuses_expired_grant() {
+    exercise_budget_path_resolution_receiver_clock(true);
+}
+
+fn exercise_budget_path_resolution_receiver_clock(expired: bool) {
+    let Some(bash_path) = find_test_shell("bash", &["/bin/bash", "/usr/bin/bash"]) else {
+        eprintln!("skipping resolver receiver clock regression because bash is unavailable");
+        return;
+    };
+    let mut service = test_runtime_service();
+    service.enable_legacy_managed_startup_for_tests();
+    service.session.shell = ResolvedShell::new(bash_path.clone(), ShellSource::ShellEnv).into();
+    service.start_initial_pane_process(None).unwrap();
+    let token = service.bash_receiver_token_for_pane("%1").unwrap().clone();
+    let mut process = service.take_running_pane_process_for_adapter("%1").unwrap();
+    service.set_pane_process_executable_for_tests("%1", bash_path);
+    service.set_pane_readiness("%1", PaneReadinessState::Ready);
+    let mut turn = mez_agent::AgentTurnRecord {
+        turn_id: "resolver-clock-turn".into(),
+        conversation_id: "resolver-clock".into(),
+        agent_id: "agent-%1".into(),
+        pane_id: "%1".into(),
+        trigger: mez_agent::AgentTurnTrigger::UserPrompt,
+        started_at_unix_seconds: crate::runtime::current_unix_seconds(),
+        deadline_at_unix_millis: crate::runtime::current_unix_millis() + 8_000,
+        policy_profile: "default".into(),
+        model_profile: "default".into(),
+        parent_turn_id: None,
+        state: mez_agent::AgentTurnState::Running,
+        cooperation_mode: None,
+        initial_capability: None,
+    };
+    let environment = mez_agent::EnvironmentSignature::new(
+        "linux",
+        "x86_64",
+        None,
+        "fixture-host",
+        "fixture-user",
+        None,
+        "/bin/bash",
+        mez_agent::ShellClassification::Bash,
+        None,
+        None,
+        "/tmp",
+        None,
+        false,
+        None,
+        Vec::new(),
+    )
+    .unwrap();
+    service.set_pane_environment_signature_for_tests("%1", environment);
+    // Keep the deadline shorter than the resolver's default timeout.
+    turn.deadline_at_unix_millis = crate::runtime::current_unix_millis() + 8_000;
+    let request =
+        mez_agent::shell::PanePathResolutionRequest::new(vec![".".into()], Vec::new(), Vec::new())
+            .unwrap();
+    let prepared = service
+        .prepare_budget_path_resolution(&turn, "fixture", &request)
+        .unwrap();
+    service
+        .transfer_claimed_budget_path_resolution(&turn, &request, prepared)
+        .unwrap();
+    let legacy_join = service.dispatch_action_path_resolution_to_pane(&turn, "other", request);
+    let (marker, before) = {
+        let (marker, tx) = service
+            .running_shell_transactions_mut_for_tests()
+            .iter_mut()
+            .next()
+            .unwrap();
+        // Move the registration sample back without changing its deadline.
+        tx.started_at_unix_ms -= 1_000;
+        *tx.timeout_ms.as_mut().unwrap() += 1_000;
+        if expired {
+            tx.started_at_unix_ms = crate::runtime::current_unix_millis() - tx.timeout_ms.unwrap();
+        }
+        assert!(tx.pending_input_payload.is_some());
+        assert!(matches!(
+            &tx.kind,
+            RunningShellTransactionKind::PathResolution { budget_claimed: true, waiters, .. }
+                if waiters.is_empty()
+        ));
+        (marker.clone(), (tx.started_at_unix_ms, tx.timeout_ms))
+    };
+    let _ = service.drain_pane_io_transition();
+    let admitted = service.observe_shell_receiver_ready("%1", token.as_str(), &marker);
+    let after_admission = service
+        .running_shell_transactions_for_tests()
+        .get(&marker)
+        .map(|tx| (tx.started_at_unix_ms, tx.timeout_ms));
+    let receiver_effects = service.drain_pane_io_transition().side_effects;
+    let started = service.observe_agent_shell_transaction_start(
+        "%1",
+        &marker,
+        &turn.turn_id,
+        &turn.agent_id,
+        "%1",
+    );
+    let repeated_late_events = expired.then(|| {
+        (
+            service.observe_shell_receiver_ready("%1", token.as_str(), &marker),
+            service.observe_agent_shell_transaction_start(
+                "%1",
+                &marker,
+                &turn.turn_id,
+                &turn.agent_id,
+                "%1",
+            ),
+            service.observe_shell_transaction_payload_receiver_ready(
+                "%1",
+                &marker,
+                &turn.turn_id,
+                &turn.agent_id,
+                "%1",
+            ),
+        )
+    });
+    let after_start = service
+        .running_shell_transactions_for_tests()
+        .get(&marker)
+        .map(|tx| {
+            (
+                (tx.started_at_unix_ms, tx.timeout_ms),
+                tx.pending_input_payload.is_some(),
+            )
+        });
+    let start_effects = service.drain_pane_io_transition().side_effects;
+    let expiration = expired.then(|| {
+        service.expire_timed_out_shell_transactions(crate::runtime::current_unix_millis())
+    });
+    let marker_survived_expiration = service
+        .running_shell_transactions_for_tests()
+        .contains_key(&marker);
+    process.terminate(Duration::from_millis(100)).unwrap();
+    service.terminate_all_pane_processes().unwrap();
+
+    assert_eq!(
+        legacy_join.unwrap_err().message(),
+        "path resolution is owned by a staged budget claim"
+    );
+    let expected_writes = usize::from(!expired);
+    assert_eq!(admitted.unwrap(), expected_writes);
+    assert_eq!(pane_input_effects(&receiver_effects).len(), expected_writes);
+    assert_eq!(started.unwrap(), expected_writes);
+    if let Some((late_frame, late_start, late_ready)) = repeated_late_events {
+        assert_eq!(late_frame.unwrap(), 0);
+        assert_eq!(late_start.unwrap(), 0);
+        assert_eq!(late_ready.unwrap(), 0);
+        assert!(start_effects.is_empty());
+    }
+    assert_eq!(pane_input_effects(&start_effects).len(), expected_writes);
+    assert_eq!(after_admission, Some(before));
+    assert_eq!(after_start, Some((before, expired)));
+    if let Some(expiration) = expiration {
+        assert_eq!(expiration.unwrap(), 1);
+        assert!(!marker_survived_expiration);
+    } else {
+        assert_eq!(before.0 + before.1.unwrap(), turn.deadline_at_unix_millis);
+    }
+}
+
 /// Verifies authenticated receiver installation captures the persistent shell
 /// group before deferred bootstrap work can change the foreground process.
 #[test]

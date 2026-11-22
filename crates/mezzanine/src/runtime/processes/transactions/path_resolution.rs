@@ -142,13 +142,21 @@ impl RuntimeSessionService {
                 })
         {
             if let Some((turn, action_id)) = continuation {
-                let RunningShellTransactionKind::PathResolution { waiters, .. } =
-                    &mut transaction.kind
+                let RunningShellTransactionKind::PathResolution {
+                    waiters,
+                    budget_claimed,
+                    ..
+                } = &mut transaction.kind
                 else {
                     return Err(MezError::invalid_state(
                         "matching path-resolution transaction has the wrong kind",
                     ));
                 };
+                if *budget_claimed {
+                    return Err(MezError::conflict(
+                        "path resolution is owned by a staged budget claim",
+                    ));
+                }
                 let waiter = (turn.turn_id.clone(), action_id.to_string());
                 if !waiters.contains(&waiter) {
                     waiters.push(waiter);
@@ -174,12 +182,16 @@ impl RuntimeSessionService {
                 MezError::invalid_state("pane environment is unavailable for path resolution")
             })?;
         let mut prepared = self.prepare_path_resolution(key, Some((turn, action_id)))?;
-        let RunningShellTransactionKind::PathResolution { waiters, .. } =
-            &mut prepared.transaction.kind
+        let RunningShellTransactionKind::PathResolution {
+            waiters,
+            budget_claimed,
+            ..
+        } = &mut prepared.transaction.kind
         else {
             return Err(MezError::invalid_state("expected prepared path resolution"));
         };
         waiters.clear();
+        *budget_claimed = true;
         if prepared.adapter_instance.is_none()
             || !self.qualify_prepared_path_resolution(&prepared)?
         {
@@ -305,7 +317,11 @@ impl RuntimeSessionService {
             transaction: RunningShellTransactionRef {
                 turn_id,
                 pane_id: pane_id.to_string(),
-                kind: RunningShellTransactionKind::PathResolution { cache_key, waiters },
+                kind: RunningShellTransactionKind::PathResolution {
+                    cache_key,
+                    budget_claimed: false,
+                    waiters,
+                },
                 command,
                 // The timeout starts only at registration, not at rendering.
                 started_at_unix_ms: 0,

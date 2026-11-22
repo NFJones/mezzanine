@@ -36,6 +36,29 @@ struct ShellTransactionSettlement<'a> {
     defer_foreign_settlement: bool,
 }
 
+fn is_budget_claimed_probe(kind: &RunningShellTransactionKind) -> bool {
+    matches!(
+        kind,
+        RunningShellTransactionKind::PathResolution {
+            budget_claimed: true,
+            ..
+        }
+    )
+}
+
+fn receiver_rebases_timeout(kind: &RunningShellTransactionKind) -> bool {
+    *kind != RunningShellTransactionKind::ReadinessProbe && !is_budget_claimed_probe(kind)
+}
+
+fn budget_receiver_deadline_elapsed(
+    transaction: &crate::runtime::RunningShellTransactionRef,
+    now: u64,
+) -> bool {
+    is_budget_claimed_probe(&transaction.kind)
+        && super::runtime_shell_transaction_effective_timeout_ms(transaction)
+            .is_none_or(|timeout| now.saturating_sub(transaction.started_at_unix_ms) >= timeout)
+}
+
 impl RuntimeSessionService {
     /// Applies one versioned shell-neutral adapter event.
     pub(crate) fn observe_managed_shell_protocol_event(
@@ -991,6 +1014,9 @@ impl RuntimeSessionService {
         let Some(transaction) = self.process.running_shell_transactions.get(marker).cloned() else {
             return Ok(0);
         };
+        if budget_receiver_deadline_elapsed(&transaction, current_unix_millis()) {
+            return Ok(0);
+        }
         if transaction.turn_id != turn_id
             || transaction.pane_id != pane_id
             || output_pane_id != pane_id
@@ -1048,6 +1074,9 @@ impl RuntimeSessionService {
         let Some(transaction) = self.process.running_shell_transactions.get(marker).cloned() else {
             return Ok(0);
         };
+        if budget_receiver_deadline_elapsed(&transaction, current_unix_millis()) {
+            return Ok(0);
+        }
         if transaction.turn_id != turn_id
             || transaction.pane_id != pane_id
             || output_pane_id != pane_id
@@ -1084,6 +1113,11 @@ impl RuntimeSessionService {
         let Some(transaction) = self.process.running_shell_transactions.get(marker).cloned() else {
             return Ok(0);
         };
+        let now = current_unix_millis();
+        if budget_receiver_deadline_elapsed(&transaction, now) {
+            // Leave the marker and deferred records to the original timer's cleanup.
+            return Ok(0);
+        }
         let receiver_token_matches = [
             mez_terminal::ManagedShellAdapter::Bash,
             mez_terminal::ManagedShellAdapter::Fish,
@@ -1131,11 +1165,10 @@ impl RuntimeSessionService {
                 .shell_transaction_receiver_acknowledgements
                 .insert(marker.to_string(), acknowledgement_count);
         }
-        // Managed frame admission also spends the original probe allowance.
-        if transaction.kind != RunningShellTransactionKind::ReadinessProbe
+        if receiver_rebases_timeout(&transaction.kind)
             && let Some(transaction) = self.process.running_shell_transactions.get_mut(marker)
         {
-            transaction.started_at_unix_ms = current_unix_millis();
+            transaction.started_at_unix_ms = now;
         }
         if let Err(error) = self.write_leased_shell_payload(marker, output_pane_id, payload) {
             self.fail_shell_transactions_for_pane_write_failure(output_pane_id, error.message())?;
@@ -1911,18 +1944,20 @@ impl RuntimeSessionService {
         let Some(transaction) = self.process.running_shell_transactions.get(marker).cloned() else {
             return Ok(());
         };
+        let now = current_unix_millis();
+        if budget_receiver_deadline_elapsed(&transaction, now) {
+            return Ok(());
+        }
         let kind_name = runtime_running_shell_transaction_kind_name(&transaction.kind).to_string();
         let payload = self
             .process
             .running_shell_transactions
             .get_mut(marker)
             .and_then(|transaction| transaction.pending_input_payload.take());
-        // A readiness probe's deadline includes receiver startup; acknowledging
-        // its original wrapper must not start a fresh probe window.
-        if transaction.kind != RunningShellTransactionKind::ReadinessProbe
+        if receiver_rebases_timeout(&transaction.kind)
             && let Some(transaction) = self.process.running_shell_transactions.get_mut(marker)
         {
-            transaction.started_at_unix_ms = current_unix_millis();
+            transaction.started_at_unix_ms = now;
         }
         let Some(payload) = payload else {
             return Ok(());
@@ -2219,8 +2254,9 @@ impl RuntimeSessionService {
                 &transaction_ref,
             );
         }
-        if let RunningShellTransactionKind::PathResolution { cache_key, waiters } =
-            transaction_ref.kind.clone()
+        if let RunningShellTransactionKind::PathResolution {
+            cache_key, waiters, ..
+        } = transaction_ref.kind.clone()
         {
             let observed = self.observe_path_resolution_transaction_end(
                 marker,

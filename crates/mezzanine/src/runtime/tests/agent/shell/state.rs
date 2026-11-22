@@ -5828,7 +5828,11 @@ fn runtime_path_resolution_success_resumes_all_waiters() {
         })
         .map(|(marker, transaction)| (marker.clone(), transaction.clone()))
         .unwrap();
-    let RunningShellTransactionKind::PathResolution { cache_key, waiters } = &transaction.kind
+    let RunningShellTransactionKind::PathResolution {
+        cache_key,
+        waiters,
+        budget_claimed: false,
+    } = &transaction.kind
     else {
         unreachable!();
     };
@@ -6440,6 +6444,7 @@ fn runtime_path_resolution_failure_degrades_for_exact_identity() {
         turn_id: "path-resolution-turn".to_string(),
         kind: RunningShellTransactionKind::PathResolution {
             cache_key: cache_key.clone(),
+            budget_claimed: false,
             waiters: Vec::new(),
         },
         pane_id: "%1".to_string(),

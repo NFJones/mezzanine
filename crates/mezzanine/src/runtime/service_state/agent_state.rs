@@ -495,6 +495,8 @@ pub(crate) enum RunningShellTransactionKind {
     PathResolution {
         /// Cache identity captured before the transaction was dispatched.
         cache_key: RuntimePathResolutionCacheKey,
+        /// A separate writer grant bounds the full receiver and transaction lifetime.
+        budget_claimed: bool,
         /// Every turn/action pair awaiting this exact resolved authority.
         /// Provider-only resolutions retain an empty collection.
         waiters: Vec<(String, String)>,
