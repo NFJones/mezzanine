@@ -264,6 +264,93 @@ async fn runtime_budget_provider_readiness_writer_orders_exact_probe() {
             } else {
                 (None, None)
             };
+            let after_receipt = if !exhausted {
+                let operation =
+                    crate::storage::token_usage::budget::operations::BudgetPolicyOperation {
+                        id: crate::storage::token_usage::new_token_usage_event_id(),
+                        namespace: member.namespace.clone(),
+                        root: member.root.clone(),
+                        input: Some(mez_agent::token_budget::BudgetOverride::Explicit(
+                            TokenLimit::limited(0).unwrap(),
+                        )),
+                        output: None,
+                    };
+                let store = store.clone();
+                tokio::task::spawn_blocking(move || store.commit_budget_policy(&operation))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(handle.reconcile_budget_activity(&turn).await.unwrap());
+                let held_before = handle
+                    .budget_activity_has_only_numeric_hold_for_tests(&turn)
+                    .await
+                    .unwrap();
+                let marker = effects
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .find_map(|effect| match effect {
+                        RuntimeSideEffect::PaneProcessIo {
+                            effect:
+                                crate::runtime::PaneProcessIoEffect::WriteShellInput { delivery },
+                            ..
+                        } => delivery.delivery_id.as_deref(),
+                        _ => None,
+                    })
+                    .expect("original probe delivery marker");
+                // These are simulated receipts from the held adapter, not
+                // evidence that a shell received or executed the wrapper.
+                let identity =
+                    format!("mez_marker={marker};mez_turn={turn};mez_agent={agent};mez_pane=%1");
+                let mut start_effects = Vec::new();
+                let mut after_first_end = None;
+                for (index, phase) in ["C", "D;0", "D;0"].into_iter().enumerate() {
+                    let mut batch = RuntimeEventBatch::new();
+                    batch.push(RuntimeEvent::PaneProcess {
+                        instance: instance.clone(),
+                        event: crate::runtime::PaneProcessEvent::Pane(
+                            crate::runtime::PaneEvent::Output {
+                                pane_id: "%1".into(),
+                                bytes: format!("\x1b]133;{phase};{identity}\x1b\\").into_bytes(),
+                            },
+                        ),
+                    });
+                    handle.submit_runtime_events(batch).await.unwrap();
+                    if index == 0 {
+                        start_effects = handle
+                            .drain_pane_process_io_side_effects(instance.clone(), 64)
+                            .await
+                            .unwrap();
+                    } else if index == 1 {
+                        let snapshot = handle.pane_certification_snapshot("%1").await.unwrap();
+                        after_first_end =
+                            Some((snapshot.readiness, snapshot.running_shell_transactions));
+                    }
+                }
+                let next = handle
+                    .claim_configured_agent_provider_task(agent.clone(), turn.clone())
+                    .await
+                    .unwrap();
+                let lane = handle
+                    .drain_agent_provider_dispatch_side_effects(64)
+                    .await
+                    .unwrap();
+                let pane = handle
+                    .drain_pane_process_io_side_effects(instance.clone(), 64)
+                    .await
+                    .unwrap();
+                Some((
+                    marker.to_owned(),
+                    start_effects,
+                    next.is_none(),
+                    lane,
+                    pane,
+                    held_before,
+                    after_first_end,
+                ))
+            } else {
+                None
+            };
             (
                 claim,
                 effects,
@@ -271,17 +358,24 @@ async fn runtime_budget_provider_readiness_writer_orders_exact_probe() {
                 duplicate,
                 lane_while_held,
                 release,
+                after_receipt,
                 handle.shutdown().await,
             )
         };
-        let ((claim, effects, again, duplicate, lane_while_held, release, shutdown), mut exit) =
-            tokio::join!(control, actor.run());
+        let (
+            (claim, effects, again, duplicate, lane_while_held, release, after_receipt, shutdown),
+            mut exit,
+        ) = tokio::join!(control, actor.run());
         let pending = exit.service.agent_provider_task_is_pending(&turn);
         let claimed = exit.service.agent_provider_task_is_claimed(&turn);
         let has_readiness_probe = exit.service.turn_has_running_readiness_probe(&turn);
         let probe_targets = exit
             .service
             .running_shell_transaction_targets_for_turn(&turn);
+        let readiness = exit.service.pane_readiness_state("%1");
+        let budget_held = exit
+            .service
+            .budget_activity_has_only_numeric_hold_for_tests(&turn);
         process.terminate(Duration::from_millis(100)).unwrap();
         exit.service.terminate_all_pane_processes().unwrap();
         drop((exit, handle));
@@ -314,6 +408,49 @@ async fn runtime_budget_provider_readiness_writer_orders_exact_probe() {
         );
         assert!(pane_effects(duplicate.unwrap()).is_empty());
         assert!(lane_while_held.unwrap().is_empty());
+        if let Some((marker, start_effects, no_claim, lane, pane, held_before, after_first_end)) =
+            after_receipt
+        {
+            assert!(
+                held_before && budget_held,
+                "the numeric hold must be observed without an operational failure before and after receipts"
+            );
+            assert_eq!(
+                after_first_end,
+                Some((mez_agent::PaneReadinessState::Ready, 0))
+            );
+            // Start releases the original paced payload even though the root
+            // now denies new work. End must not release any further writes.
+            let payloads = pane_effects(start_effects);
+            let [
+                RuntimeSideEffect::PaneProcessIo {
+                    instance: target,
+                    effect: crate::runtime::PaneProcessIoEffect::WriteShellInput { delivery },
+                },
+            ] = payloads.as_slice()
+            else {
+                panic!("start must release exactly one original probe payload");
+            };
+            assert_eq!(target, &instance);
+            assert_eq!(delivery.delivery_id.as_deref(), Some(marker.as_str()));
+            assert_eq!(
+                delivery.pacing,
+                mez_mux::process::ShellInputPacing::ReceiverAcknowledged
+            );
+            assert!(no_claim, "the receipt must not admit inference");
+            assert!(
+                !lane.iter().any(|effect| matches!(effect,
+                    RuntimeSideEffect::DispatchAgentProvider { turn_id, .. } if turn_id == &turn
+                )),
+                "the exhausted turn must not be offered for inference"
+            );
+            assert!(
+                pane_effects(pane).is_empty(),
+                "the receipt must not authorize another pane write"
+            );
+            assert!(!has_readiness_probe && probe_targets.is_empty());
+            assert_eq!(readiness, mez_agent::PaneReadinessState::Ready);
+        }
         if let Some((insufficient, before_claim, offers, issued)) = release.0 {
             assert!(insufficient.is_empty());
             assert!(pane_effects(before_claim).is_empty());

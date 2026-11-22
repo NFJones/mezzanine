@@ -527,6 +527,13 @@ impl RuntimeSessionService {
                 .is_some_and(RootActivity::exhausted)
     }
 
+    /// Distinguishes an observed numeric hold from a read or integrity failure.
+    #[cfg(test)]
+    pub(crate) fn budget_activity_has_only_numeric_hold_for_tests(&self, turn_id: &str) -> bool {
+        self.budget_activity_inhibits_turn(turn_id)
+            && !self.budget_activity_operationally_inhibits_turn(turn_id)
+    }
+
     /// A live same-root read will coalesce another capture. This is not a
     /// policy observation, and a dropped token does not keep this gate closed.
     pub(in crate::runtime::agent) fn budget_activity_read_is_in_flight(

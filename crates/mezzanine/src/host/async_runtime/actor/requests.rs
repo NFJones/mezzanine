@@ -3241,6 +3241,14 @@ impl AsyncRuntimeSessionActor {
                 let _ = reply.send(self.service.prepare_budget_activity_claim(&turn_id));
                 false
             }
+            #[cfg(test)]
+            AsyncRuntimeRequest::BudgetActivityHasOnlyNumericHoldForTests { turn_id, reply } => {
+                let _ = reply.send(
+                    self.service
+                        .budget_activity_has_only_numeric_hold_for_tests(&turn_id),
+                );
+                false
+            }
             AsyncRuntimeRequest::PrepareHeldProviderBudgetActivity { reply } => {
                 let _ = reply.send(self.service.prepare_held_provider_budget_activity());
                 false

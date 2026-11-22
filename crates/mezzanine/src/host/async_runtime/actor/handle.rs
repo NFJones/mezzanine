@@ -1290,6 +1290,20 @@ impl AsyncRuntimeSessionHandle {
         self.observe_budget_activity(work, false).await
     }
 
+    #[cfg(test)]
+    pub(crate) async fn budget_activity_has_only_numeric_hold_for_tests(
+        &self,
+        turn_id: &str,
+    ) -> Result<bool> {
+        self.request(
+            |reply| AsyncRuntimeRequest::BudgetActivityHasOnlyNumericHoldForTests {
+                turn_id: turn_id.to_owned(),
+                reply,
+            },
+        )
+        .await
+    }
+
     async fn observe_budget_activity(
         &self,
         work: Box<crate::runtime::RuntimeBudgetActivityWork>,

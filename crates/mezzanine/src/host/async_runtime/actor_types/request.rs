@@ -1043,6 +1043,11 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
         turn_id: String,
         reply: oneshot::Sender<crate::runtime::RuntimeBudgetActivityPreparation>,
     },
+    #[cfg(test)]
+    BudgetActivityHasOnlyNumericHoldForTests {
+        turn_id: String,
+        reply: oneshot::Sender<bool>,
+    },
     /// One paced observation of an existing budget-held provider source.
     PrepareHeldProviderBudgetActivity {
         reply: oneshot::Sender<Option<Box<crate::runtime::RuntimeBudgetActivityWork>>>,
@@ -1924,6 +1929,7 @@ impl AsyncRuntimeRequest {
             | Self::TakeRunningPaneProcessesForAdapter { .. } => Family::Terminal,
             #[cfg(test)]
             Self::PrepareBudgetActivityRead { .. }
+            | Self::BudgetActivityHasOnlyNumericHoldForTests { .. }
             | Self::DeferBudgetPersistenceReofferForTests { .. }
             | Self::ReplacePersistenceBindingForTests { .. } => Family::Provider,
             Self::ApplyBudgetActivityRead { .. }
