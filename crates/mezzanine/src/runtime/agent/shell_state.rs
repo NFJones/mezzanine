@@ -218,16 +218,21 @@ struct BubblewrapWorkloadEvidence {
     environment: mez_agent::shell::PaneEnvironmentEvidence,
 }
 
+/// Rendered bytes only; registration, resource custody and delivery are separate.
+struct RenderedPaneShellInput {
+    wrapper: String,
+    transaction_input: mez_agent::ShellTransactionInput,
+    receiver_payload: Option<mez_mux::process::ShellInputDelivery>,
+    payload_len: usize,
+}
+
 /// Prepared input and resources for one pane transaction. Owning these bytes
 /// is not dispatch authority: registration and transfer remain actor-owned.
 struct PreparedPaneShellTransfer {
     marker_id: String,
     adapter_instance: Option<crate::runtime::PaneProcessInstance>,
     shell_identity: crate::runtime::processes::RuntimePaneShellExecutionIdentity,
-    wrapper: String,
-    transaction_input: mez_agent::ShellTransactionInput,
-    receiver_payload: Option<mez_mux::process::ShellInputDelivery>,
-    payload_len: usize,
+    input: RenderedPaneShellInput,
     stateful: bool,
     classification: ShellClassification,
     effective_timeout_ms: u64,
@@ -659,34 +664,13 @@ impl RuntimeSessionService {
                 .with_status_fd(crate::security::sandbox::BUBBLEWRAP_STATUS_FD)?;
             transaction = transaction.with_child_launch(child_launch);
         }
-        let transaction = transaction.with_output_transport(if stateful {
-            ShellTransactionOutputTransport::Raw
-        } else {
-            ShellTransactionOutputTransport::Base64
-        });
-        let transaction =
-            transaction.with_output_max_raw_bytes(shell_transaction_output_max_raw_bytes(command));
-        let transaction_input = if stateful {
-            transaction.render_stateful_for_classification_input(classification)
-        } else {
-            transaction.render_for_classification_input(classification)
-        };
-        self.require_generated_shell_input(&transaction_input)?;
-        let mut wrapper = transaction_input.wrapper.clone();
-        if !wrapper.ends_with('\n') {
-            wrapper.push('\n');
-        }
-        let payload_len = transaction_input
-            .receiver_payload
-            .len()
-            .saturating_add(transaction_input.payload.len());
-        let receiver_payload = (!transaction_input.receiver_payload.is_empty()).then(|| {
-            mez_mux::process::ShellInputDelivery::receiver_acknowledged(
-                transaction_input.receiver_payload.clone().into_bytes(),
-                marker_id.clone(),
-                true,
-            )
-        });
+        let input = self.render_pane_shell_input(
+            transaction,
+            &marker_id,
+            command,
+            classification,
+            stateful,
+        )?;
         let is_internal_apply_patch_write_phase =
             matches!(action.payload, AgentActionPayload::ApplyPatch { .. })
                 && apply_patch_transaction_phase(command)
@@ -779,10 +763,7 @@ impl RuntimeSessionService {
                 marker_id,
                 adapter_instance,
                 shell_identity,
-                wrapper,
-                transaction_input,
-                receiver_payload,
-                payload_len,
+                input,
                 stateful,
                 classification,
                 effective_timeout_ms,
@@ -792,6 +773,52 @@ impl RuntimeSessionService {
                 seatbelt_workload_lease,
             },
         )
+    }
+
+    /// Renders the caller's configured transaction without acquiring a resource,
+    /// publishing a preview, registering the marker or sending the bytes.
+    fn render_pane_shell_input(
+        &self,
+        transaction: ShellTransaction,
+        marker_id: &str,
+        command: &str,
+        classification: ShellClassification,
+        stateful: bool,
+    ) -> Result<RenderedPaneShellInput> {
+        let transaction = transaction
+            .with_output_transport(if stateful {
+                ShellTransactionOutputTransport::Raw
+            } else {
+                ShellTransactionOutputTransport::Base64
+            })
+            .with_output_max_raw_bytes(shell_transaction_output_max_raw_bytes(command));
+        let transaction_input = if stateful {
+            transaction.render_stateful_for_classification_input(classification)
+        } else {
+            transaction.render_for_classification_input(classification)
+        };
+        self.require_generated_shell_input(&transaction_input)?;
+        let mut wrapper = transaction_input.wrapper.clone();
+        if !wrapper.ends_with('\n') {
+            wrapper.push('\n');
+        }
+        let payload_len = transaction_input
+            .receiver_payload
+            .len()
+            .saturating_add(transaction_input.payload.len());
+        let receiver_payload = (!transaction_input.receiver_payload.is_empty()).then(|| {
+            mez_mux::process::ShellInputDelivery::receiver_acknowledged(
+                transaction_input.receiver_payload.clone().into_bytes(),
+                marker_id.to_owned(),
+                true,
+            )
+        });
+        Ok(RenderedPaneShellInput {
+            wrapper,
+            transaction_input,
+            receiver_payload,
+            payload_len,
+        })
     }
 
     /// Selects the exact cached capability for the workload's forwarding and
@@ -865,10 +892,13 @@ impl RuntimeSessionService {
             marker_id,
             adapter_instance,
             shell_identity,
-            wrapper,
-            transaction_input,
-            receiver_payload,
-            payload_len,
+            input:
+                RenderedPaneShellInput {
+                    wrapper,
+                    transaction_input,
+                    receiver_payload,
+                    payload_len,
+                },
             stateful,
             classification,
             effective_timeout_ms,
@@ -1309,15 +1339,17 @@ impl RuntimeSessionService {
             adapter_instance: self.adapter_owned_pane_process_instance(&turn.pane_id),
             classification: shell_identity.classification(),
             shell_identity,
-            transaction_input: mez_agent::ShellTransactionInput {
-                wrapper: wrapper.clone(),
-                receiver_payload: String::new(),
-                payload: String::new(),
-                payload_receiver_acknowledgements: false,
+            input: RenderedPaneShellInput {
+                transaction_input: mez_agent::ShellTransactionInput {
+                    wrapper: wrapper.clone(),
+                    receiver_payload: String::new(),
+                    payload: String::new(),
+                    payload_receiver_acknowledgements: false,
+                },
+                wrapper,
+                receiver_payload: None,
+                payload_len: 0,
             },
-            wrapper,
-            receiver_payload: None,
-            payload_len: 0,
             stateful: false,
             effective_timeout_ms: 60_000,
             previous_readiness: PaneReadinessState::Ready,
