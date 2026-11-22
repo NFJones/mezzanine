@@ -33,6 +33,18 @@ async fn budget_completed_response_lift_does_not_authorize_pane_transfer() {
     Box::pin(qualify(CompletionCase::PaneContainment)).await;
 }
 
+/// A ready pane can get its own resolver grant, not a payload grant.
+#[tokio::test]
+async fn budget_completed_response_pane_resolver_claims_only_generated_input() {
+    Box::pin(qualify(CompletionCase::PaneResolution)).await;
+}
+
+/// An unresolved pre-shell gate cannot be treated as permission to inspect paths.
+#[tokio::test]
+async fn budget_completed_response_pane_resolver_waits_for_blocking_hook() {
+    Box::pin(qualify(CompletionCase::PaneResolutionHook)).await;
+}
+
 #[tokio::test]
 async fn budget_completed_response_approved_pane_action_can_claim_readiness_only() {
     Box::pin(qualify(CompletionCase::PaneApproval)).await;
@@ -719,6 +731,8 @@ enum CompletionCase {
     ReadFailure,
     Adopt,
     PaneContainment,
+    PaneResolution,
+    PaneResolutionHook,
     PaneApproval,
     PaneApprovalReplacement,
     ClaimRecross,
@@ -810,10 +824,14 @@ async fn qualify(mode: CompletionCase) {
     let read_failure = mode == CompletionCase::ReadFailure;
     let replace_approval = mode == CompletionCase::PaneApprovalReplacement;
     let pane_approval = mode == CompletionCase::PaneApproval || replace_approval;
+    let resolver_hook = mode == CompletionCase::PaneResolutionHook;
+    let pane_resolution = mode == CompletionCase::PaneResolution || resolver_hook;
     let adopt = matches!(
         mode,
         CompletionCase::Adopt
             | CompletionCase::PaneContainment
+            | CompletionCase::PaneResolution
+            | CompletionCase::PaneResolutionHook
             | CompletionCase::PaneApproval
             | CompletionCase::PaneApprovalReplacement
             | CompletionCase::ClaimRecross
@@ -889,18 +907,31 @@ async fn qualify(mode: CompletionCase) {
     }
     // Keep the real disposable PTY under this test's ownership. The actor
     // must queue any transfer to this exact generation; never run its bytes.
-    let mut pane = if mode == CompletionCase::PaneContainment || pane_approval {
+    let mut pane = if mode == CompletionCase::PaneContainment || pane_approval || pane_resolution {
         let mut layers = service.config_layers().to_vec();
         assert_eq!(layers.len(), 1);
         assert!(layers[0].text.contains("shell_mode=\"native\""));
         layers[0].text = layers[0]
             .text
             .replace("shell_mode=\"native\"", "shell_mode=\"pane\"");
+        if pane_resolution {
+            layers[0].text = layers[0].text.replace(
+                "sandbox=\"policy-only\"\n",
+                "sandbox=\"bubblewrap\"\nread_scopes=[\".\"]\nwrite_scopes=[\".\"]\nnetwork_policy=\"deny\"\n[permissions.bubblewrap]\nexecutable=\"/usr/bin/bwrap\"\nunavailable=\"fail\"\nnetwork=\"isolated\"\nenvironment=\"minimal\"\n",
+            );
+        }
+        if resolver_hook {
+            layers[0].text.push_str("\n[hooks.resolver_gate]\nevent=\"pre_shell_command\"\nprogram=\"/bin/false\"\non_failure=\"block\"\n");
+        }
         service.replace_config_layers_async(layers).await.unwrap();
         service.clear_agent_shell_mode_override("%1");
         if pane_approval {
             service.permission_policy_mut().set_approval_bypass(false);
             service.set_pane_approval_policy_override("%1", Some(mez_agent::ApprovalPolicy::Ask));
+        }
+        if pane_resolution {
+            service.permission_policy_mut().set_approval_bypass(true);
+            dispatch.permission_policy.set_approval_bypass(true);
         }
         service.set_pane_environment_signature_for_tests(
             "%1",
@@ -927,7 +958,12 @@ async fn qualify(mode: CompletionCase) {
             .take_running_pane_process_instances_for_adapter(1)
             .unwrap();
         service.set_pane_process_executable_for_tests("%1", "/bin/sh");
-        service.set_pane_readiness("%1", mez_agent::PaneReadinessState::PromptCandidate);
+        let readiness = if pane_resolution {
+            mez_agent::PaneReadinessState::Ready
+        } else {
+            mez_agent::PaneReadinessState::PromptCandidate
+        };
+        service.set_pane_readiness("%1", readiness);
         let _ = service.drain_pane_io_transition();
         Some(processes.pop().unwrap())
     } else {
@@ -951,6 +987,15 @@ async fn qualify(mode: CompletionCase) {
         .id
         .clone();
     let turn = dispatch.turn.turn_id.clone();
+    let resolver_deadline = pane_resolution.then(|| {
+        let deadline = crate::runtime::current_unix_millis() + 9_000;
+        service
+            .agent_turn_ledger_mut()
+            .set_turn_deadline(&turn, deadline)
+            .unwrap();
+        dispatch.turn.deadline_at_unix_millis = deadline;
+        deadline
+    });
     let agent = AgentId::opaque(dispatch.turn.agent_id.clone()).unwrap();
     let external_count = mcp_fixture
         .as_ref()
@@ -1031,7 +1076,7 @@ async fn qualify(mode: CompletionCase) {
     let (handle, actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
     let drains = ProviderObservationDrains::default();
     let native_finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let control = async {
+    let control = Box::pin(async {
         let mut native_workers = JoinSet::new();
         let mut native_owners = AgentProviderWorkerOwners::default();
         let mut fault_owner = None;
@@ -1049,7 +1094,7 @@ async fn qualify(mode: CompletionCase) {
             drains.clone(),
         ));
         let mut joined = false;
-        let exercise = std::panic::AssertUnwindSafe(async {
+        let exercise = Box::pin(std::panic::AssertUnwindSafe(async {
             tokio::time::timeout(Duration::from_secs(8), async {
                 loop {
                     if worker.is_finished() { return Err("completion escaped before equality hold".to_owned()); }
@@ -1275,6 +1320,9 @@ async fn qualify(mode: CompletionCase) {
                 let expected = mode != CompletionCase::StopBeforeAdoption;
                 if (adopted.applied > 0) != expected { return Err("original Completed adoption disposition changed".to_owned()); }
                 if let Some((instance, _)) = &pane {
+                    // Keep the pane-only approval and resolver checks out of
+                    // the shared completion fixture's inline polling state.
+                    return Box::pin(async {
                     if pane_approval {
                         Box::pin(settle_external_fixture_bookkeeping(&handle)).await.map_err(|error| error.to_string())?;
                         handle.refresh_held_provider_budget_activity().await.unwrap();
@@ -1358,6 +1406,17 @@ async fn qualify(mode: CompletionCase) {
                     };
                     // Lower the durable ledger without notifying the actor: its
                     // cached permissive view must not authorize an actual write.
+                    if resolver_hook {
+                        handle.refresh_held_provider_budget_activity().await.unwrap();
+                        assert!(handle.drain_pane_process_io_side_effects(instance.clone(), 64).await.unwrap().is_empty(),
+                            "resolver wrote before the configured pre-shell gate passed");
+                        assert!(!handle.drain_timer_side_effects(64).await.unwrap().iter().any(|effect| matches!(effect,
+                            RuntimeSideEffect::ScheduleTimer { key, .. }
+                                if key.kind == crate::runtime::RuntimeTimerKind::PathResolution
+                        )));
+                        assert_eq!(handle.pane_certification_snapshot("%1").await.unwrap().running_shell_transactions, 0);
+                        return Ok(published);
+                    }
                     set_input(TokenLimit::Limited(11)).await.unwrap().unwrap();
                     handle.refresh_held_provider_budget_activity().await.unwrap();
                     let refused = handle.drain_pane_process_io_side_effects(instance.clone(), 64).await.unwrap();
@@ -1368,6 +1427,13 @@ async fn qualify(mode: CompletionCase) {
                     handle.finish_changed_budget_readiness_action_for_tests(&turn).await.unwrap();
                     assert!(handle.drain_pane_process_io_side_effects(instance.clone(), 64).await.unwrap().is_empty(),
                         "a probe grant must not transfer for a same-ID replacement command");
+                    let active_resolver_deadline = if let Some(before_provider_hold) = resolver_deadline {
+                        let active = handle.budget_turn_deadline_for_tests(&turn).await.unwrap().unwrap();
+                        assert!(active >= before_provider_hold);
+                        Some(active)
+                    } else {
+                        None
+                    };
                     handle.fill_budget_readiness_timer_lane_for_tests().await.unwrap();
                     handle.refresh_held_provider_budget_activity().await.unwrap();
                     assert!(handle.drain_pane_process_io_side_effects(instance.clone(), 64).await.unwrap().is_empty());
@@ -1383,22 +1449,46 @@ async fn qualify(mode: CompletionCase) {
                         _ => None,
                     }).collect();
                     let [marker] = markers.as_slice() else {
-                        panic!("expected one generated readiness write, got {markers:?}");
+                        panic!("expected one generated prerequisite write, got {markers:?}");
                     };
                     // The pane drain consumes lease controls rather than returning them.
-                    let matching_timers = timers.iter().filter(|effect| matches!(effect,
+                    let (timer_kind, readiness) = if pane_resolution {
+                        (crate::runtime::RuntimeTimerKind::PathResolution, mez_agent::PaneReadinessState::Busy)
+                    } else {
+                        (crate::runtime::RuntimeTimerKind::ReadinessProbe, mez_agent::PaneReadinessState::Probing)
+                    };
+                    let matching_timers: Vec<_> = timers.iter().filter_map(|effect| match effect {
                         RuntimeSideEffect::ScheduleTimer { key, .. }
-                            if key.kind == crate::runtime::RuntimeTimerKind::ReadinessProbe
-                                && key.owner_id == *marker
-                    )).count();
-                    assert_eq!(matching_timers, 1, "probe deadline must refill exactly once");
+                            if key.kind == timer_kind && key.owner_id == *marker => Some(key),
+                        _ => None,
+                    }).collect();
+                    let [timer] = matching_timers.as_slice() else {
+                        panic!("prerequisite deadline must refill exactly once: {matching_timers:?}");
+                    };
                     let snapshot = handle.pane_certification_snapshot("%1").await.unwrap();
-                    assert_eq!(snapshot.readiness, mez_agent::PaneReadinessState::Probing);
+                    assert_eq!(snapshot.readiness, readiness);
                     assert_eq!(snapshot.running_shell_transactions, 1);
                     handle.refresh_held_provider_budget_activity().await.unwrap();
                     assert!(handle.drain_pane_process_io_side_effects(instance.clone(), 64).await.unwrap().is_empty());
+                    if let Some(deadline) = active_resolver_deadline {
+                        assert_eq!(handle.budget_turn_deadline_for_tests(&turn).await.unwrap(), Some(deadline));
+                        for (now_ms, remaining) in [(deadline - 1, 1), (deadline, 0)] {
+                            let mut events = RuntimeEventBatch::new();
+                            events.push(RuntimeEvent::Timer(crate::runtime::TimerEvent {
+                                key: (*timer).clone(), now_ms,
+                            }));
+                            handle.submit_runtime_events(events).await.unwrap();
+                            assert_eq!(handle.pane_certification_snapshot("%1").await.unwrap().running_shell_transactions, remaining);
+                        }
+                        handle.refresh_held_provider_budget_activity().await.unwrap();
+                        let effects = handle.drain_pane_process_io_side_effects(instance.clone(), 64).await.unwrap();
+                        assert!(!effects.iter().any(|effect| matches!(effect, RuntimeSideEffect::PaneProcessIo {
+                            effect: crate::runtime::PaneProcessIoEffect::WriteShellInput { .. }, ..
+                        })), "resolver expiry must not replay input or dispatch the payload");
+                    }
                     assert!(handle.drain_agent_provider_dispatch_side_effects(64).await.unwrap().is_empty());
-                    return Ok(published);
+                    Ok(published)
+                    }).await;
                 }
                 let offers = handle.drain_runtime_side_effects(256).await.unwrap().into_iter().filter_map(|effect| match effect {
                     crate::runtime::RuntimeSideEffect::DispatchNativeShellAction { turn_id, action_id } if turn_id == turn => Some(action_id),
@@ -1673,7 +1763,7 @@ async fn qualify(mode: CompletionCase) {
                 }
             }
             Ok(published)
-        }).catch_unwind().await;
+        }).catch_unwind()).await;
         // Own and join the actual monitor before collecting producer drains.
         if !joined {
             if !worker.is_finished() {
@@ -1747,7 +1837,7 @@ async fn qualify(mode: CompletionCase) {
             cleanup.and(native_cleanup_error.map_or(Ok(()), Err)),
             retired_without_fallback,
         )
-    };
+    });
     // Poll the actor independently rather than composing both large fixture
     // futures in one stack frame. The control path still shuts it down first.
     let actor = tokio::spawn(actor.run());
@@ -1827,6 +1917,8 @@ async fn qualify(mode: CompletionCase) {
                 mode,
                 CompletionCase::StopBeforeAdoption
                     | CompletionCase::PaneContainment
+                    | CompletionCase::PaneResolution
+                    | CompletionCase::PaneResolutionHook
                     | CompletionCase::PaneApproval
                     | CompletionCase::PaneApprovalReplacement
                     | CompletionCase::MonitorError

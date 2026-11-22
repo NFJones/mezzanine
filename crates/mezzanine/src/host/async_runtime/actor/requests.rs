@@ -3249,6 +3249,16 @@ impl AsyncRuntimeSessionActor {
                 );
                 false
             }
+            #[cfg(test)]
+            AsyncRuntimeRequest::BudgetTurnDeadlineForTests { turn_id, reply } => {
+                let _ = reply.send(
+                    self.service
+                        .agent_turn_ledger()
+                        .turn(&turn_id)
+                        .map(|turn| turn.deadline_at_unix_millis),
+                );
+                false
+            }
             AsyncRuntimeRequest::PrepareHeldProviderBudgetActivity { reply } => {
                 let _ = reply.send(self.service.prepare_held_provider_budget_activity());
                 false

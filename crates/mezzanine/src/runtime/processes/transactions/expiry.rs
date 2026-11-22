@@ -107,13 +107,19 @@ impl RuntimeSessionService {
                         elapsed_ms,
                     )?;
                 }
-                RunningShellTransactionKind::PathResolution { .. } => {
-                    self.expire_path_resolution_transaction(
-                        &marker,
-                        transaction,
-                        timeout_ms,
-                        elapsed_ms,
-                    )?;
+                RunningShellTransactionKind::PathResolution { waiters, .. } => {
+                    // A stale adapter lease has no authority to interrupt or
+                    // install degraded path evidence in a replacement pane.
+                    if endpoint_is_current {
+                        self.expire_path_resolution_transaction(
+                            &marker,
+                            transaction,
+                            timeout_ms,
+                            elapsed_ms,
+                        )?;
+                    } else {
+                        self.settle_stale_path_resolution_waiters(&marker, &transaction, &waiters)?;
+                    }
                 }
                 RunningShellTransactionKind::EnvironmentEvidence { .. } => {
                     self.interrupt_shell_transaction_pane(&transaction.pane_id)?;

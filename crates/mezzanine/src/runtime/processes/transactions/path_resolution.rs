@@ -29,6 +29,23 @@ struct PreparedPathResolution {
     requires_payload_receiver_ready: bool,
 }
 
+/// Action-owned resolver input. Completion contributes cache evidence only;
+/// it cannot resume legacy dispatch or confer authority for another phase.
+pub(in crate::runtime) struct PreparedBudgetPathResolution {
+    prepared: PreparedPathResolution,
+    agent_id: String,
+    conversation_id: String,
+    started_at_unix_seconds: u64,
+    deadline_at_unix_millis: u64,
+}
+
+impl std::fmt::Debug for PreparedBudgetPathResolution {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.debug_struct("PreparedBudgetPathResolution")
+            .finish_non_exhaustive()
+    }
+}
+
 impl RuntimeSessionService {
     /// Builds the exact cache identity for one pane path-resolution request.
     pub(crate) fn path_resolution_cache_key(
@@ -143,6 +160,77 @@ impl RuntimeSessionService {
         self.transfer_prepared_path_resolution(prepared)
     }
 
+    /// Render the exact missing request for an adapter-owned pane. The caller
+    /// must acquire a separate writer grant before consuming this preparation.
+    pub(in crate::runtime) fn prepare_budget_path_resolution(
+        &self,
+        turn: &mez_agent::AgentTurnRecord,
+        action_id: &str,
+        request: &mez_agent::shell::PanePathResolutionRequest,
+    ) -> Result<PreparedBudgetPathResolution> {
+        let key = self
+            .path_resolution_cache_key(&turn.pane_id, request)
+            .ok_or_else(|| {
+                MezError::invalid_state("pane environment is unavailable for path resolution")
+            })?;
+        let mut prepared = self.prepare_path_resolution(key, Some((turn, action_id)))?;
+        let RunningShellTransactionKind::PathResolution { waiters, .. } =
+            &mut prepared.transaction.kind
+        else {
+            return Err(MezError::invalid_state("expected prepared path resolution"));
+        };
+        waiters.clear();
+        if prepared.adapter_instance.is_none()
+            || !self.qualify_prepared_path_resolution(&prepared)?
+        {
+            return Err(MezError::conflict(
+                "path resolution is not pending for this pane adapter",
+            ));
+        }
+        Ok(PreparedBudgetPathResolution {
+            prepared,
+            agent_id: turn.agent_id.clone(),
+            conversation_id: turn.conversation_id.clone(),
+            started_at_unix_seconds: turn.started_at_unix_seconds,
+            deadline_at_unix_millis: turn.deadline_at_unix_millis,
+        })
+    }
+
+    /// Consume only the originally rendered request before the original turn
+    /// deadline. Staleness means no transaction, lease, or input was admitted.
+    pub(in crate::runtime) fn transfer_claimed_budget_path_resolution(
+        &mut self,
+        turn: &mez_agent::AgentTurnRecord,
+        request: &mez_agent::shell::PanePathResolutionRequest,
+        claim: PreparedBudgetPathResolution,
+    ) -> Result<()> {
+        let prepared = claim.prepared;
+        if prepared.transaction.turn_id != turn.turn_id
+            || prepared.transaction.pane_id != turn.pane_id
+            || claim.agent_id != turn.agent_id
+            || claim.conversation_id != turn.conversation_id
+            || claim.started_at_unix_seconds != turn.started_at_unix_seconds
+            || claim.deadline_at_unix_millis != turn.deadline_at_unix_millis
+            || !matches!(&prepared.transaction.kind,
+                RunningShellTransactionKind::PathResolution { cache_key, .. } if &cache_key.request == request)
+            || !self
+                .qualify_prepared_path_resolution(&prepared)
+                .unwrap_or(false)
+        {
+            return Ok(());
+        }
+        let now = current_unix_millis();
+        let Some(timeout_ms) = mez_agent::agent_shell_timeout_ms(
+            claim.started_at_unix_seconds,
+            claim.deadline_at_unix_millis,
+            now,
+            Some(RUNTIME_PATH_RESOLUTION_TIMEOUT_MS),
+        ) else {
+            return Ok(());
+        };
+        self.enqueue_prepared_path_resolution(prepared, now, timeout_ms)
+    }
+
     fn prepare_path_resolution(
         &self,
         cache_key: RuntimePathResolutionCacheKey,
@@ -243,18 +331,23 @@ impl RuntimeSessionService {
         &mut self,
         prepared: PreparedPathResolution,
     ) -> Result<bool> {
-        let PreparedPathResolution {
-            marker: marker_id,
-            adapter_instance,
-            shell_identity,
-            mut transaction,
-            wrapper,
-            receiver_payload,
-            requires_payload_receiver_ready,
-        } = prepared;
-        let pane = transaction.pane_id.clone();
-        let pane_id = pane.as_str();
-        let RunningShellTransactionKind::PathResolution { cache_key, .. } = &transaction.kind
+        if !self.qualify_prepared_path_resolution(&prepared)? {
+            return Ok(false);
+        }
+        self.enqueue_prepared_path_resolution(
+            prepared,
+            current_unix_millis(),
+            RUNTIME_PATH_RESOLUTION_TIMEOUT_MS,
+        )?;
+        Ok(true)
+    }
+
+    /// A satisfied cache miss returns false; a changed endpoint or authority
+    /// returns an error. Neither case registers a transaction or sends input.
+    fn qualify_prepared_path_resolution(&self, prepared: &PreparedPathResolution) -> Result<bool> {
+        let pane_id = prepared.transaction.pane_id.as_str();
+        let RunningShellTransactionKind::PathResolution { cache_key, .. } =
+            &prepared.transaction.kind
         else {
             return Err(MezError::invalid_state(
                 "prepared path resolution has the wrong kind",
@@ -265,11 +358,12 @@ impl RuntimeSessionService {
             .path_resolution_cache_key(pane_id, &cache_key.request)
             .as_ref()
             != Some(cache_key)
-            || self.adapter_owned_pane_process_instance(pane_id) != adapter_instance
-            || adapter_instance
+            || self.adapter_owned_pane_process_instance(pane_id) != prepared.adapter_instance
+            || prepared
+                .adapter_instance
                 .as_ref()
                 .is_some_and(|instance| !self.pane_process_instance_is_current(instance))
-            || self.shell_execution_identity_for_pane(pane_id)? != shell_identity
+            || self.shell_execution_identity_for_pane(pane_id)? != prepared.shell_identity
             || self.pane_has_running_shell_transaction(pane_id)
         {
             return Err(MezError::conflict(
@@ -282,11 +376,37 @@ impl RuntimeSessionService {
         {
             return Ok(false);
         }
-        self.ensure_new_pane_shell_input_owner(&marker_id, adapter_instance.as_ref())?;
+        self.ensure_new_pane_shell_input_owner(
+            &prepared.marker,
+            prepared.adapter_instance.as_ref(),
+        )?;
+        Ok(true)
+    }
+
+    /// Runs immediately after qualification. Any failure from here may have
+    /// crossed the registration or input boundary and is not a retry signal.
+    fn enqueue_prepared_path_resolution(
+        &mut self,
+        prepared: PreparedPathResolution,
+        started_at_unix_ms: u64,
+        timeout_ms: u64,
+    ) -> Result<()> {
+        let PreparedPathResolution {
+            marker: marker_id,
+            adapter_instance,
+            shell_identity: _,
+            mut transaction,
+            wrapper,
+            receiver_payload,
+            requires_payload_receiver_ready,
+        } = prepared;
+        let pane = transaction.pane_id.clone();
+        let pane_id = pane.as_str();
         self.remember_mez_wrapper_filter_command(pane_id, &transaction.command);
         let previous = self.pane_readiness_state(pane_id);
         self.set_pane_readiness(pane_id, PaneReadinessState::Busy);
-        transaction.started_at_unix_ms = current_unix_millis();
+        transaction.started_at_unix_ms = started_at_unix_ms;
+        transaction.timeout_ms = Some(timeout_ms);
         self.register_running_shell_transaction(marker_id.clone(), transaction, true);
         if requires_payload_receiver_ready {
             self.require_shell_transaction_payload_receiver_ready(&marker_id);
@@ -311,7 +431,7 @@ impl RuntimeSessionService {
                 runtime_pane_readiness_state_name(previous)
             ),
         )?;
-        Ok(true)
+        Ok(())
     }
 
     /// Allows a test to change the original transfer preconditions after
@@ -372,6 +492,52 @@ impl RuntimeSessionService {
                 error.message(),
             ),
         }
+    }
+
+    /// Settles still-bound legacy waiters without touching the replacement adapter.
+    pub(super) fn settle_stale_path_resolution_waiters(
+        &mut self,
+        marker: &str,
+        transaction: &RunningShellTransactionRef,
+        waiters: &[(String, String)],
+    ) -> Result<()> {
+        // Only a still-bound original turn may receive the unissued action
+        // failure. Never retry the resolver or change the new endpoint.
+        let live_waiters = waiters
+            .iter()
+            .filter(|(turn_id, action_id)| {
+                self.agent_turn_ledger().turn(turn_id).is_some_and(|turn| {
+                    turn.pane_id == transaction.pane_id
+                        && turn.state == mez_agent::AgentTurnState::Running
+                        && self
+                            .agent_shell_store()
+                            .get(&turn.pane_id)
+                            .is_some_and(|session| {
+                                session.session_id == turn.conversation_id
+                                    && session.running_turn_id.as_deref() == Some(turn_id.as_str())
+                            })
+                        && self
+                            .agent_turn_executions()
+                            .get(turn_id)
+                            .is_some_and(|execution| {
+                                execution.action_results.iter().any(|result| {
+                                    result.action_id == *action_id
+                                        && result.status == ActionStatus::Running
+                                })
+                            })
+                })
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        self.fail_action_path_resolution_waiters(
+            marker,
+            transaction,
+            &live_waiters,
+            ActionStatus::Failed,
+            "bubblewrap_path_resolution_stale",
+            "Bubblewrap path resolution lost its original pane adapter before completion",
+        )?;
+        Ok(())
     }
 
     /// Resumes actions after a resolver safely degraded to reduced authority.

@@ -305,6 +305,17 @@ impl RuntimeSessionService {
         }
     }
 
+    /// Checks whether this staged phase would precede an applicable pre-shell
+    /// hook. No hook has run and a planning error is not admission evidence.
+    pub(super) fn has_unqualified_pre_shell_hooks(&self, payload: &str) -> bool {
+        plan_event(
+            self.integration.hook_definitions(),
+            HookEvent::PreShellCommand,
+            payload,
+        )
+        .map_or(true, |plan| !plan.plans.is_empty())
+    }
+
     /// Shares existing hook planning and failure policy while keeping the
     /// caller's immutable native execution domain ahead of every launch path.
     fn run_pre_action_hooks_in_domain(

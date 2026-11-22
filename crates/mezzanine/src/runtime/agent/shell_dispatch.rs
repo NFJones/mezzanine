@@ -1082,6 +1082,19 @@ impl RuntimeSessionService {
         &self,
         turn: &AgentTurnRecord,
     ) -> Option<(&AgentTurnExecution, &AgentAction, &ActionResult)> {
+        matches!(
+            self.pane_readiness_state(&turn.pane_id),
+            PaneReadinessState::Unknown | PaneReadinessState::PromptCandidate
+        )
+        .then(|| self.budget_pane_shell_slot(turn))?
+    }
+
+    /// Common original-slot fence; selecting it grants neither probe input
+    /// nor action dispatch. Each phase checks its own pane prerequisites.
+    pub(in crate::runtime::agent) fn budget_pane_shell_slot(
+        &self,
+        turn: &AgentTurnRecord,
+    ) -> Option<(&AgentTurnExecution, &AgentAction, &ActionResult)> {
         use crate::runtime::config::ShellMode;
         use crate::runtime::processes::RuntimePaneEnvironmentAuthority;
         let turn_id = &turn.turn_id;
@@ -1097,10 +1110,6 @@ impl RuntimeSessionService {
             || self.adapter_owned_pane_process_instance(pane).is_none()
             || self.pane_environment_authority(pane) != RuntimePaneEnvironmentAuthority::Certified
             || self.pane_has_uncertified_foreign_shell_boundary(pane)
-            || !matches!(
-                self.pane_readiness_state(pane),
-                PaneReadinessState::Unknown | PaneReadinessState::PromptCandidate
-            )
             || self.pane_has_running_shell_transaction(pane)
         {
             return None;
@@ -1121,6 +1130,77 @@ impl RuntimeSessionService {
             return None;
         }
         Some((execution, action, slot))
+    }
+
+    /// Select only a missing request under explicit configured authority and
+    /// current unconditional authorization. Implicit project trust and
+    /// prompt resumption need their own fresh, exact authority evidence.
+    pub(in crate::runtime::agent) fn budget_pane_resolution_request(
+        &self,
+        turn: &AgentTurnRecord,
+        action: &AgentAction,
+        slot: &ActionResult,
+    ) -> Option<mez_agent::shell::PanePathResolutionRequest> {
+        use mez_agent::permissions::RuleDecision;
+        let pane = &turn.pane_id;
+        let bypass = (turn.turn_id.clone(), action.id.clone());
+        let policy = self.permission_policy_for_turn(turn);
+        if self.pane_readiness_state(pane) != PaneReadinessState::Ready
+            || !self
+                .configured_permissions()
+                .resources
+                .has_user_path_scope_declarations()
+            || self.agent.sandbox_bypass_after_approval.contains(&bypass)
+            || self.agent.active_sandbox_bypasses.contains(&bypass)
+            || !crate::runtime::config::sandbox_applies_to_policy(
+                &self.sandbox_config_for_pane(pane),
+                &policy,
+            )
+        {
+            return None;
+        }
+        let retained = slot.permission_evaluation.as_deref()?;
+        if retained.decision != RuleDecision::Allow {
+            return None;
+        }
+        let AgentActionPayload::ShellCommand { command, .. } = &action.payload else {
+            return None;
+        };
+        if self
+            .has_unqualified_pre_shell_hooks(&runtime_pre_shell_hook_payload(turn, action, command))
+        {
+            return None;
+        }
+        let identity = self.shell_execution_identity_for_pane(pane).ok()?;
+        let classification = identity.classification().as_str();
+        let scope = self.subagent_scope_declaration_for_turn(turn);
+        if let Some(scope) = &scope
+            && !matches!(mez_agent::SubagentScopeEnforcement::shell_command_violation_for_shell_classification(
+                &mez_agent::DEFAULT_SUBAGENT_SCOPE_ENFORCEMENT,
+                scope,
+                command,
+                classification,
+            ), Ok(None))
+        {
+            return None;
+        }
+        let scopes = scope
+            .is_none()
+            .then(|| self.path_scopes_for_pane(pane))
+            .flatten();
+        let current = policy
+            .evaluate_shell_command_structured_with_approvals_scoped_for_shell_classification(
+                command,
+                self.session_approvals(),
+                scopes.as_ref(),
+                classification,
+            );
+        if current.decision != RuleDecision::Allow {
+            return None;
+        }
+        self.next_bubblewrap_path_resolution_request(turn, &current)
+            .ok()
+            .flatten()
     }
 
     /// A Running slot is necessary but not an approval receipt. For Prompt,

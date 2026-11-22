@@ -1000,6 +1000,18 @@ impl AsyncRuntimeSessionHandle {
     }
 
     #[cfg(test)]
+    pub(crate) async fn budget_turn_deadline_for_tests(
+        &self,
+        turn_id: &str,
+    ) -> Result<Option<u64>> {
+        self.request(|reply| AsyncRuntimeRequest::BudgetTurnDeadlineForTests {
+            turn_id: turn_id.to_owned(),
+            reply,
+        })
+        .await
+    }
+
+    #[cfg(test)]
     pub(crate) async fn retains_pane_action_for_tests(
         &self,
         turn_id: String,

@@ -172,19 +172,26 @@ enum ClaimSource {
         config_generation: u64,
         probe: Box<crate::runtime::processes::PreparedReadinessProbe>,
     },
-    ActionReadiness {
+    PaneAction {
         revoked: Arc<std::sync::atomic::AtomicBool>,
         config_generation: u64,
         group: mez_agent::context::ContextExecutionGroupId,
         original_action: Box<mez_agent::AgentAction>,
         slot: Box<mez_agent::ActionResult>,
-        probe: Box<crate::runtime::processes::PreparedReadinessProbe>,
+        phase: PreparedPaneActionPhase,
     },
     Filesystem {
         attempt: crate::runtime::agent::native_filesystem::NativeFilesystemAttempt,
         offer: Weak<crate::runtime::agent::native_filesystem::NativeFilesystemWork>,
         cancellation: crate::runtime::processes::native_cancellation::NativeActionCancellation,
     },
+}
+
+/// A single generated prerequisite, never permission for the next phase.
+#[derive(Debug)]
+enum PreparedPaneActionPhase {
+    Readiness(Box<crate::runtime::processes::PreparedReadinessProbe>),
+    Resolution(Box<crate::runtime::processes::PreparedBudgetPathResolution>),
 }
 
 impl ClaimSource {
@@ -199,7 +206,7 @@ impl ClaimSource {
             Self::ProviderReadiness {
                 observer, revoked, ..
             } => observer.strong_count() > 0 && !revoked.load(Ordering::SeqCst),
-            Self::ActionReadiness { revoked, .. } => !revoked.load(Ordering::SeqCst),
+            Self::PaneAction { revoked, .. } => !revoked.load(Ordering::SeqCst),
             Self::Filesystem {
                 offer,
                 cancellation,
@@ -443,8 +450,8 @@ impl RuntimeSessionService {
         self.transfer_claimed_pane_readiness_probe(&current, *probe)
     }
 
-    /// Select one retained pane action in stable rotation. There is no
-    /// provider offer, and the generated probe cannot authorize the payload.
+    /// Select one generated prerequisite of a retained pane action in stable
+    /// rotation. The writer grant belongs to that phase, not the payload.
     pub(crate) fn prepare_budget_action_readiness_claim(
         &mut self,
     ) -> Option<Box<RuntimeBudgetNativeClaimWork>> {
@@ -466,7 +473,14 @@ impl RuntimeSessionService {
                         .provider_readiness_revocations
                         .get(&turn.pane_id)
                         .is_some_and(|revoked| revoked.strong_count() > 0)
-                    && self.budget_pane_readiness_slot(turn).is_some()
+                    && self
+                        .budget_pane_shell_slot(turn)
+                        .is_some_and(|(_, action, slot)| {
+                            self.budget_pane_readiness_slot(turn).is_some()
+                                || self
+                                    .budget_pane_resolution_request(turn, action, slot)
+                                    .is_some()
+                        })
             })
             .min_by_key(|turn| {
                 (
@@ -476,13 +490,24 @@ impl RuntimeSessionService {
             })?
             .clone();
         self.agent.budget_memberships.action_readiness_cursor = Some(turn.turn_id.clone());
-        let (execution, action, slot) = self.budget_pane_readiness_slot(&turn)?;
+        let (execution, action, slot) = self.budget_pane_shell_slot(&turn)?;
         let group =
             crate::runtime::agent::provider_execution::provider_log_execution_group_id(execution)
                 .ok()?;
         let original_action = Box::new(action.clone());
         let slot = Box::new(slot.clone());
-        let probe = Box::new(self.prepare_pane_readiness_probe(&turn).ok()?);
+        let phase = if let Some(request) = self.budget_pane_resolution_request(&turn, action, &slot)
+        {
+            PreparedPaneActionPhase::Resolution(Box::new(
+                self.prepare_budget_path_resolution(&turn, &action.id, &request)
+                    .ok()?,
+            ))
+        } else {
+            self.budget_pane_readiness_slot(&turn)?;
+            PreparedPaneActionPhase::Readiness(Box::new(
+                self.prepare_pane_readiness_probe(&turn).ok()?,
+            ))
+        };
         let RuntimeBudgetActivityPreparation::Read(work) =
             self.prepare_budget_activity_claim(&turn.turn_id)
         else {
@@ -497,13 +522,13 @@ impl RuntimeSessionService {
             work,
             reservation,
             action: slot.action_id.clone(),
-            source: ClaimSource::ActionReadiness {
+            source: ClaimSource::PaneAction {
                 revoked,
                 config_generation: self.session.config_generation,
                 group,
                 original_action,
                 slot,
-                probe,
+                phase,
             },
             #[cfg(test)]
             writer_gate: None,
@@ -522,13 +547,13 @@ impl RuntimeSessionService {
             source,
             ..
         } = claim;
-        let ClaimSource::ActionReadiness {
+        let ClaimSource::PaneAction {
             revoked,
             config_generation,
             group,
             original_action,
             slot,
-            probe,
+            phase,
         } = source
         else {
             return Ok(());
@@ -552,8 +577,7 @@ impl RuntimeSessionService {
         let Some(current) = self.agent_turn_ledger().turn(turn_id).cloned() else {
             return Ok(());
         };
-        let Some((execution, action, current_slot)) = self.budget_pane_readiness_slot(&current)
-        else {
+        let Some((execution, action, current_slot)) = self.budget_pane_shell_slot(&current) else {
             return Ok(());
         };
         if current_slot != slot.as_ref()
@@ -570,7 +594,38 @@ impl RuntimeSessionService {
         {
             return Ok(());
         }
-        self.transfer_claimed_pane_readiness_probe(&current, *probe)
+        match phase {
+            PreparedPaneActionPhase::Readiness(probe) => {
+                if self.budget_pane_readiness_slot(&current).is_none() {
+                    return Ok(());
+                }
+                self.transfer_claimed_pane_readiness_probe(&current, *probe)
+            }
+            PreparedPaneActionPhase::Resolution(prepared) => {
+                let Some(request) =
+                    self.budget_pane_resolution_request(&current, action, current_slot)
+                else {
+                    return Ok(());
+                };
+                if let Err(error) =
+                    self.transfer_claimed_budget_path_resolution(&current, &request, *prepared)
+                {
+                    // A transfer error can follow registration or enqueue. There
+                    // is no provider offer to fail and no permission to replay.
+                    let Some(source) = self.capture_provider_failure_source(turn_id) else {
+                        return Err(error);
+                    };
+                    self.retain_provider_failure_refusal(
+                        source,
+                        &error,
+                        MezError::invalid_state(
+                            "pane path resolution transfer failed; original action retained without replay",
+                        ),
+                    );
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Reserves the exact actor-retained action phase, never a caller-created

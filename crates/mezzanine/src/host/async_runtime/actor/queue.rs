@@ -950,7 +950,7 @@ impl AsyncRuntimeSessionActor {
             .into_iter()
             .filter(|effect| {
                 matches!(effect, RuntimeSideEffect::ScheduleTimer { key, .. }
-                if key.kind == RuntimeTimerKind::ReadinessProbe)
+                if matches!(key.kind, RuntimeTimerKind::ReadinessProbe | RuntimeTimerKind::PathResolution))
             })
             .take(capacity)
             .collect();

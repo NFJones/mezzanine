@@ -114,10 +114,10 @@ use mez_agent::{
 use mez_mux::process::PaneProcess;
 use mez_terminal::TerminalStyledLine;
 
-pub(in crate::runtime) use transactions::PreparedReadinessProbe;
 pub(crate) use transactions::{
     BubblewrapEnvironmentProfile, RUNTIME_APPLY_PATCH_SNAPSHOT_OBSERVATION_LIMIT_BYTES,
 };
+pub(in crate::runtime) use transactions::{PreparedBudgetPathResolution, PreparedReadinessProbe};
 use transactions::{
     RUNTIME_HIDDEN_SHELL_RENDER_RETENTION_POLLS,
     RUNTIME_SHELL_WRAPPER_FILTER_COMMAND_LINE_LIMIT_BYTES,

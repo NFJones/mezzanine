@@ -5537,6 +5537,9 @@ fn runtime_missing_primary_authority_requests_path_resolution() {
         .start_initial_pane_process(Some("cat >/dev/null"))
         .unwrap();
     configure_path_resolution_bubblewrap(&mut service);
+    // This fixture supplies the environment directly; bind its matching shell
+    // identity too, independently of the live startup executable transition.
+    service.set_pane_process_executable_for_tests("%1", "/bin/sh");
     service.set_pane_environment_signature_for_tests("%1", path_resolution_environment(&root));
     mark_test_pane_ready(&mut service, "%1");
 
@@ -5848,6 +5851,84 @@ fn runtime_path_resolution_failure_resumes_all_live_waiters() {
 
     service.terminate_all_pane_processes().unwrap();
     fs::remove_dir_all(root).unwrap();
+}
+
+/// An expired lease cannot affect the replacement endpoint, but the original
+/// action still needs an explicit failure instead of an orphaned Running slot.
+#[test]
+fn runtime_path_resolution_stale_lease_settles_live_waiter() {
+    let root = temp_root("runtime-stale-resolver-lease");
+    fs::create_dir_all(&root).unwrap();
+    let (mut service, turn_id, action_id) = sandbox_fallback_execution_service();
+    configure_path_resolution_bubblewrap(&mut service);
+    service.set_pane_environment_signature_for_tests("%1", path_resolution_environment(&root));
+    let process = service.take_running_pane_process_for_adapter("%1").unwrap();
+    let original = service.adapter_owned_pane_process_instance("%1").unwrap();
+    service.set_pane_process_executable_for_tests("%1", "/bin/sh");
+    mark_test_pane_ready(&mut service, "%1");
+    let turn = service.agent_turn_ledger().turn(&turn_id).unwrap().clone();
+    assert!(
+        service
+            .dispatch_action_path_resolution_to_pane(
+                &turn,
+                &action_id,
+                service
+                    .primary_path_resolution_request("%1")
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap()
+    );
+    let (marker, transaction) = service
+        .running_shell_transactions_for_tests()
+        .iter()
+        .find(|(_, transaction)| {
+            matches!(
+                transaction.kind,
+                RunningShellTransactionKind::PathResolution { .. }
+            )
+        })
+        .map(|(marker, transaction)| (marker.clone(), transaction.clone()))
+        .unwrap();
+    let RunningShellTransactionKind::PathResolution { cache_key, .. } = &transaction.kind else {
+        unreachable!();
+    };
+    let _ = service.drain_pane_io_transition();
+    service
+        .restore_running_pane_process_from_adapter("%1", process)
+        .unwrap();
+    let mut process = service.take_running_pane_process_for_adapter("%1").unwrap();
+    let replacement = service.adapter_owned_pane_process_instance("%1").unwrap();
+    assert_ne!(original, replacement);
+    service.set_pane_readiness("%1", PaneReadinessState::InteractiveBlocked);
+    let _ = service.drain_pane_io_transition();
+
+    let expired = service.expire_timed_out_shell_transactions(
+        transaction.started_at_unix_ms + transaction.timeout_ms.unwrap(),
+    );
+    let effects = service.drain_pane_io_transition().side_effects;
+    let trace = service.agent_pane_trace_log_text("%1").unwrap();
+    let readiness = service.pane_readiness_state("%1");
+    let scopes = service.path_scopes_for_pane_request("%1", &cache_key.request);
+    let removed = !service
+        .running_shell_transactions_for_tests()
+        .contains_key(&marker);
+    process
+        .terminate(std::time::Duration::from_millis(100))
+        .unwrap();
+    service.terminate_all_pane_processes().unwrap();
+    fs::remove_dir_all(root).unwrap();
+
+    assert_eq!(expired.unwrap(), 1);
+    assert!(removed);
+    assert_eq!(readiness, PaneReadinessState::InteractiveBlocked);
+    assert!(scopes.unwrap().is_none());
+    assert!(!effects.iter().any(|effect| matches!(effect,
+        RuntimeSideEffect::PaneProcessIo { instance, .. } if instance == &replacement)));
+    assert!(
+        trace.contains("bubblewrap_path_resolution_stale"),
+        "{trace}"
+    );
 }
 
 /// Verifies complete read, write, create, delete, and touch effects are
