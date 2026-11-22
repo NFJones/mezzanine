@@ -211,13 +211,13 @@ pub(crate) fn prepare_bubblewrap_managed_home_for_workload(
     prepare_bubblewrap_managed_home_for_workload_with_identity(config_root, project_root, &identity)
 }
 
-/// Prepares one managed home with immutable account records for an exact
-/// resolved sandbox identity and retains its shared workload lock.
-pub(crate) fn prepare_bubblewrap_managed_home_for_workload_with_identity(
+/// Computes the paths and numeric identity for one managed home without
+/// creating directories, opening locks, or writing account records.
+fn describe_bubblewrap_managed_home(
     config_root: &Path,
     project_root: &Path,
     identity: &ResolvedSandboxIdentity,
-) -> Result<(BubblewrapManagedHome, BubblewrapManagedHomeActivityLock), SandboxCompileError> {
+) -> Result<BubblewrapManagedHome, SandboxCompileError> {
     if !config_root.is_absolute() || !project_root.is_absolute() {
         return Err(SandboxCompileError::new(
             SandboxCompileErrorKind::InvalidInput,
@@ -225,10 +225,37 @@ pub(crate) fn prepare_bubblewrap_managed_home_for_workload_with_identity(
         ));
     }
     let project_key = bubblewrap_managed_home_project_key(project_root);
+    let directory = managed_home_project_directory(config_root, &project_key);
+    let identity_directory = directory
+        .join(MANAGED_HOME_IDENTITIES_DIRECTORY)
+        .join(&identity.identity_sha256);
+    Ok(BubblewrapManagedHome {
+        host_path: directory.join("home"),
+        passwd_path: identity_directory.join(MANAGED_HOME_PASSWD_FILE),
+        group_path: identity_directory.join(MANAGED_HOME_GROUP_FILE),
+        user_id: identity.user_id,
+        group_id: identity.primary_group_id,
+        supplementary_group_ids: identity
+            .supplementary_groups
+            .iter()
+            .map(|group| group.group_id)
+            .collect(),
+        project_key,
+    })
+}
+
+/// Prepares one managed home with immutable account records for an exact
+/// resolved sandbox identity and retains its shared workload lock.
+pub(crate) fn prepare_bubblewrap_managed_home_for_workload_with_identity(
+    config_root: &Path,
+    project_root: &Path,
+    identity: &ResolvedSandboxIdentity,
+) -> Result<(BubblewrapManagedHome, BubblewrapManagedHomeActivityLock), SandboxCompileError> {
+    let layout = describe_bubblewrap_managed_home(config_root, project_root, identity)?;
     ensure_managed_homes_root(config_root)?;
-    let project_directory = managed_home_project_directory(config_root, &project_key);
+    let project_directory = managed_home_project_directory(config_root, &layout.project_key);
     ensure_private_managed_directory(&project_directory)?;
-    let activity = lock_bubblewrap_managed_home(config_root, &project_key)?;
+    let activity = lock_bubblewrap_managed_home(config_root, &layout.project_key)?;
     let preparation = open_managed_home_preparation_lock(&project_directory)?;
     flock(&preparation, FlockOperation::LockExclusive).map_err(|error| {
         managed_home_error(format!(
@@ -236,7 +263,7 @@ pub(crate) fn prepare_bubblewrap_managed_home_for_workload_with_identity(
         ))
     })?;
     let _preparation = ManagedHomeExclusiveLock { _file: preparation };
-    let home = project_directory.join("home");
+    let home = &layout.host_path;
     for directory in [
         home.clone(),
         home.join(".cache"),
@@ -251,17 +278,10 @@ pub(crate) fn prepare_bubblewrap_managed_home_for_workload_with_identity(
     ensure_private_managed_directory(&identities)?;
     let identity_directory = identities.join(&identity.identity_sha256);
     ensure_private_managed_directory(&identity_directory)?;
-    let passwd_path = identity_directory.join(MANAGED_HOME_PASSWD_FILE);
-    let group_path = identity_directory.join(MANAGED_HOME_GROUP_FILE);
-    let user_id = identity.user_id;
-    let group_id = identity.primary_group_id;
-    let supplementary_group_ids = identity
-        .supplementary_groups
-        .iter()
-        .map(|group| group.group_id)
-        .collect::<Vec<_>>();
+    let user_id = layout.user_id;
+    let group_id = layout.group_id;
     write_private_managed_file(
-        &passwd_path,
+        &layout.passwd_path,
         format!(
             "{}:x:{user_id}:{group_id}:Mezzanine sandbox user:/home/{}/bin/sh\n",
             identity.user_name, identity.user_name
@@ -275,20 +295,9 @@ pub(crate) fn prepare_bubblewrap_managed_home_for_workload_with_identity(
             group.canonical_name, group.group_id, identity.user_name
         ));
     }
-    write_private_managed_file(&group_path, group_records.as_bytes())?;
-    write_managed_home_metadata(&project_directory, &project_key)?;
-    Ok((
-        BubblewrapManagedHome {
-            host_path: home,
-            passwd_path,
-            group_path,
-            user_id,
-            group_id,
-            supplementary_group_ids,
-            project_key,
-        },
-        activity,
-    ))
+    write_private_managed_file(&layout.group_path, group_records.as_bytes())?;
+    write_managed_home_metadata(&project_directory, &layout.project_key)?;
+    Ok((layout, activity))
 }
 
 /// Creates or reuses a private persistent Seatbelt home and retains its
@@ -1206,7 +1215,14 @@ mod tests {
             crate::security::sandbox::identity::current_process_environment_signature().unwrap();
         let identity =
             resolve_sandbox_identity(&ConfiguredSandboxGroups::default(), &environment).unwrap();
+        let planned =
+            describe_bubblewrap_managed_home(&config_root, &first_project, &identity).unwrap();
+        assert!(
+            !config_root.exists(),
+            "planning must not materialize a home"
+        );
         let first = prepare_bubblewrap_managed_home(&config_root, &first_project).unwrap();
+        assert_eq!(planned, first);
         fs::write(first.host_path.join(".cache/persisted"), "cache").unwrap();
         let reused = prepare_bubblewrap_managed_home(&config_root, &first_project).unwrap();
         let second = prepare_bubblewrap_managed_home(&config_root, &second_project).unwrap();
