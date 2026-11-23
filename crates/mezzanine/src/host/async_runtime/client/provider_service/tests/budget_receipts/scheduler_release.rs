@@ -43,6 +43,12 @@ enum ReleaseMode {
     ExplicitUnderPressure,
     PeriodicUnderPressure,
     PartialLift { input_first: bool },
+    Stopped,
+}
+
+#[tokio::test]
+async fn budget_maintenance_does_not_restart_a_stopped_scheduler_turn() {
+    Box::pin(qualify_scheduler_release(ReleaseMode::Stopped)).await;
 }
 
 #[tokio::test]
@@ -97,6 +103,20 @@ async fn qualify_scheduler_release(mode: ReleaseMode) {
     service.cancel_agent_session_title_task(&conversation);
     assert!(service.budget_activity_has_only_numeric_hold_for_tests(&turn));
     assert!(service.pending_agent_provider_tasks().is_empty());
+
+    if mode == ReleaseMode::Stopped {
+        let target = service
+            .capture_agent_lifecycle_target(&primary, &original.pane_id)
+            .unwrap();
+        assert_eq!(target.turn_id.as_deref(), Some(turn.as_str()));
+        let stopped = service
+            .interrupt_agent_lifecycle_target(&primary, &target)
+            .unwrap();
+        assert_eq!(stopped.turn_id, turn);
+        assert!(stopped.scheduler_cancelled);
+        assert_eq!(stopped.interrupted_shell_transactions, 0);
+        assert!(!service.agent_work_is_scheduled(&turn));
+    }
 
     qualify_single_scheduler_release(service, store, member, root, turn, mode, saturated).await;
 }
@@ -348,6 +368,18 @@ async fn qualify_single_scheduler_release(
             if mode == ReleaseMode::PeriodicUnderPressure {
                 drive_periodic_release(&handle, &turn).await?;
             } else {
+                if mode == ReleaseMode::Stopped {
+                    // Maintenance cannot select a retired turn. Read its
+                    // root explicitly, then use the normal adoption wake.
+                    if !handle
+                        .reconcile_budget_activity_for_tests(&turn, true)
+                        .await?
+                    {
+                        return Err(crate::error::MezError::invalid_state(
+                            "post-Stop policy read was not adopted",
+                        ));
+                    }
+                }
                 handle.refresh_held_provider_budget_activity().await?;
             }
             let running = handle.agent_turn_is_running(&turn).await?;
@@ -379,12 +411,26 @@ async fn qualify_single_scheduler_release(
     let observed_lift = exit
         .service
         .budget_activity_observed_unlimited_input_for_tests(&turn);
+    let remains_interrupted = exit
+        .service
+        .agent_turn_ledger()
+        .turn(&turn)
+        .is_some_and(|record| record.state == AgentTurnState::Interrupted)
+        && !exit.service.agent_work_is_scheduled(&turn)
+        && exit.service.pending_agent_provider_tasks().is_empty();
     exit.service.terminate_all_pane_processes().unwrap();
     drop(exit);
     root.cleanup();
     let (held, running, before_drain, released, repeated) = outcome.unwrap();
     assert!(held.is_empty());
-    assert!(observed_lift, "maintenance must observe the committed lift");
+    assert!(observed_lift, "the actor must observe the committed lift");
+    if mode == ReleaseMode::Stopped {
+        assert!(remains_interrupted);
+        assert!(!running);
+        assert!(released.is_empty());
+        assert!(repeated.is_empty());
+        return;
+    }
     assert!(
         running,
         "the ordinary scheduler must start the original prompt"

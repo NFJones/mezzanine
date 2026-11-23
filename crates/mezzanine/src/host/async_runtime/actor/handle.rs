@@ -1386,6 +1386,17 @@ impl AsyncRuntimeSessionHandle {
     /// owner, and another same-root outstanding query keeps claims inhibited.
     #[cfg(test)]
     pub(crate) async fn reconcile_budget_activity(&self, turn_id: &str) -> Result<bool> {
+        self.reconcile_budget_activity_for_tests(turn_id, false)
+            .await
+    }
+
+    /// Uses the production adoption path, optionally waking the live scheduler.
+    #[cfg(test)]
+    pub(crate) async fn reconcile_budget_activity_for_tests(
+        &self,
+        turn_id: &str,
+        wake_provider: bool,
+    ) -> Result<bool> {
         let preparation = self
             .request(|reply| AsyncRuntimeRequest::PrepareBudgetActivityRead {
                 turn_id: turn_id.to_owned(),
@@ -1397,7 +1408,7 @@ impl AsyncRuntimeSessionHandle {
             crate::runtime::RuntimeBudgetActivityPreparation::Refused => return Ok(false),
             crate::runtime::RuntimeBudgetActivityPreparation::Read(work) => work,
         };
-        self.observe_budget_activity(work, false).await
+        self.observe_budget_activity(work, wake_provider).await
     }
 
     #[cfg(test)]
