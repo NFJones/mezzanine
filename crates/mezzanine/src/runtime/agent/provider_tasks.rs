@@ -1304,9 +1304,10 @@ impl RuntimeSessionService {
         } else {
             None
         };
-        if let Some(block) = self.run_configured_pre_action_hooks(
+        if let Some(block) = self.admit_autonomous_pre_action_hooks(
             HookEvent::AgentTurnStart,
             &runtime_agent_turn_start_hook_payload(&turn, &model_profile),
+            self.runtime_budget_assembly_enabled(),
         )? {
             self.fail_agent_turn_for_hook_block(&turn, &model_profile, &block)?;
             return Err(MezError::forbidden(format!(

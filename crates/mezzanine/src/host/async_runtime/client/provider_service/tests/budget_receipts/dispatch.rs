@@ -8,6 +8,68 @@ use futures_util::FutureExt;
 use mez_agent::token_budget::TokenLimit;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+/// A configured provider claim does not authorize an independent executable
+/// start hook. Inspect offers without starting a hook or sending inference.
+#[tokio::test]
+async fn budget_provider_claim_cannot_offer_unclaimed_start_hook() {
+    for (staged, required) in [(true, false), (true, true), (false, false)] {
+        let (mut service, agent, turn) =
+            super::super::incomplete::prepared_fixture("inspect provider claim").await;
+        let root = service
+            .agent_transcript_store()
+            .unwrap()
+            .root()
+            .parent()
+            .unwrap()
+            .to_owned();
+        let mut root = super::super::budget_custody::FixtureRoot(Some(root));
+        let mut layers = service.config_layers().to_vec();
+        assert!(layers[0].text.contains("shell_mode=\"native\""));
+        layers[0].text = layers[0]
+            .text
+            .replace("shell_mode=\"native\"", "shell_mode=\"pane\"");
+        layers[0].text.push_str(&format!(
+            "\n[hooks.start_observer]\nevent='agent_turn_start'\nprogram='/missing/start-observer'\non_failure='warn'\nrequired={required}\n",
+        ));
+        service.replace_config_layers_async(layers).await.unwrap();
+        service.clear_agent_shell_mode_override("%1");
+        service.use_hook_effect_adapter();
+        if staged {
+            service.enable_runtime_budget_membership_for_tests();
+        }
+        let preparation = service.prepare_agent_provider_work(&turn).unwrap();
+        let outcome = RuntimeSessionService::execute_agent_provider_preparation(preparation).await;
+        service.apply_agent_provider_preparation(outcome).unwrap();
+        let dispatch = service
+            .claim_configured_agent_provider_task(&agent, &turn)
+            .unwrap();
+        let effects = service.drain_program_hook_transition().side_effects;
+        let state = service.agent_turn_ledger().turn(&turn).unwrap().state;
+        service.terminate_all_pane_processes().unwrap();
+        drop((dispatch.as_ref(), service));
+        root.cleanup();
+
+        assert_eq!(
+            effects.len(),
+            usize::from(!staged),
+            "staged={staged}, required={required}"
+        );
+        assert_eq!(
+            dispatch.is_some(),
+            !required,
+            "staged={staged}, required={required}"
+        );
+        assert_eq!(
+            state,
+            if required {
+                mez_agent::AgentTurnState::Failed
+            } else {
+                mez_agent::AgentTurnState::Running
+            }
+        );
+    }
+}
+
 #[tokio::test]
 async fn budget_production_dispatch_fences_zero_before_physical_send() {
     for case in [
