@@ -633,7 +633,12 @@ impl RuntimeSessionService {
             self.discard_issued_external_completion(turn_id, action_id, &attempt);
             return Ok(None);
         }
-        match self.prepare_approved_external_action_dispatch(turn_id, action_id, &attempt) {
+        match self.prepare_approved_external_action_dispatch(
+            turn_id,
+            action_id,
+            &attempt,
+            budget_claimed,
+        ) {
             Ok(Some(dispatch)) => Ok(Some(dispatch)),
             Ok(None) => {
                 self.discard_issued_external_completion(turn_id, action_id, &attempt);
@@ -661,6 +666,7 @@ impl RuntimeSessionService {
         turn_id: &str,
         action_id: &str,
         attempt: &str,
+        budget_claimed: bool,
     ) -> Result<Option<RuntimeApprovedExternalActionDispatch>> {
         if !self.approved_external_action_turn_is_current(turn_id, action_id) {
             self.agent
@@ -793,9 +799,10 @@ impl RuntimeSessionService {
                     })?;
                     return Ok(None);
                 }
-                if let Some(block) = self.run_configured_pre_action_hooks(
+                if let Some(block) = self.admit_autonomous_pre_action_hooks(
                     HookEvent::PreMcpToolUse,
                     &runtime_pre_mcp_hook_payload(&turn, &action, server, tool, arguments_json),
+                    budget_claimed,
                 )? {
                     let mut result = ActionResult::failed(
                         &turn,

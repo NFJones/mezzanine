@@ -124,7 +124,7 @@ async fn prepared_case_with_mcp(
                 .text
                 .replace("shell_mode=\"native\"", "shell_mode=\"pane\"");
             layers[0].text.push_str(
-                "\n[hooks.post_mcp_observer]\nevent=\"post_mcp_tool_use\"\nprogram=\"/missing/post-mcp-observer\"\n",
+                "\n[hooks.pre_mcp_observer]\nevent=\"pre_mcp_tool_use\"\nprogram=\"/missing/pre-mcp-observer\"\non_failure=\"warn\"\n\n[hooks.post_mcp_observer]\nevent=\"post_mcp_tool_use\"\nprogram=\"/missing/post-mcp-observer\"\n",
             );
         }
         service.replace_config_layers_async(layers).await.unwrap();

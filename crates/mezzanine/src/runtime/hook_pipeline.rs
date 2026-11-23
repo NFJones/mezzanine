@@ -25,8 +25,8 @@ enum HookAdmissionDomain {
     CurrentPane,
     /// An actual filesystem attempt cannot admit executable integrations.
     NativeFilesystem,
-    /// Autonomous permission requests do not yet have a staged hook claim.
-    StagedPermissionRequest,
+    /// This autonomous phase has no separate executable hook claim.
+    StagedUnclaimed,
 }
 
 // Configured pre-action and completion hook execution.
@@ -286,16 +286,27 @@ impl RuntimeSessionService {
         &mut self,
         event_payload_json: &str,
     ) -> Result<Option<RuntimeHookPipelineBlock>> {
-        let domain = if self.runtime_budget_assembly_enabled() {
-            HookAdmissionDomain::StagedPermissionRequest
+        self.admit_autonomous_pre_action_hooks(
+            HookEvent::PermissionRequest,
+            event_payload_json,
+            self.runtime_budget_assembly_enabled(),
+        )
+    }
+
+    /// A staged action claim is not a grant for its executable hooks. The
+    /// caller supplies the staged domain from runtime ownership.
+    pub(super) fn admit_autonomous_pre_action_hooks(
+        &mut self,
+        event: HookEvent,
+        event_payload_json: &str,
+        staged: bool,
+    ) -> Result<Option<RuntimeHookPipelineBlock>> {
+        let domain = if staged {
+            HookAdmissionDomain::StagedUnclaimed
         } else {
             HookAdmissionDomain::CurrentPane
         };
-        self.admit_nondeferring_pre_action_hooks(
-            HookEvent::PermissionRequest,
-            event_payload_json,
-            domain,
-        )
+        self.admit_nondeferring_pre_action_hooks(event, event_payload_json, domain)
     }
 
     fn admit_nondeferring_pre_action_hooks(
@@ -386,8 +397,8 @@ impl RuntimeSessionService {
             plan.target_pane_id = runtime_hook_target_pane_id(event_payload_json);
             let native_incompatible = matches!(domain, HookAdmissionDomain::NativeFilesystem)
                 || self.native_basic_hook_path(event, event_payload_json);
-            let staged_request = matches!(domain, HookAdmissionDomain::StagedPermissionRequest);
-            if native_incompatible || staged_request {
+            let staged_unclaimed = matches!(domain, HookAdmissionDomain::StagedUnclaimed);
+            if native_incompatible || staged_unclaimed {
                 let required = self
                     .integration
                     .hook_definitions()
@@ -395,12 +406,12 @@ impl RuntimeSessionService {
                     .any(|definition| definition.id == plan.hook_id && definition.required);
                 if !native_incompatible {
                     // No audit-start record, queued handler, or completion
-                    // witness: a proposal cannot authorize its own hooks.
-                    let message = "permission-request hooks are unsupported in staged session-budget execution; no handler ran";
+                    // witness: the action cannot authorize its own hooks.
+                    let message = "executable pre-action hooks are unsupported for this staged budget action; no handler ran";
                     self.append_lifecycle_event(
                         EventKind::HookFailed,
                         serde_json::json!({
-                            "hook_event": "permission_request", "failure_kind": "policy_denied",
+                            "hook_event": runtime_hook_event_name(event), "failure_kind": "policy_denied",
                             "retryable": false, "message": message,
                         })
                         .to_string(),

@@ -1736,7 +1736,7 @@ async fn qualify(mode: CompletionCase) {
                         if mode == CompletionCase::McpBeforeRecross
                             && !Box::pin(handle.drain_hook_side_effects(64)).await.unwrap().is_empty()
                         {
-                            return Err("issued MCP claim admitted a new post-MCP hook after recross".to_owned());
+                            return Err("issued MCP claim admitted a new pre- or post-MCP hook after recross".to_owned());
                         }
                         if handle.claim_approved_external_action(turn.clone(), action.clone()).await.unwrap().is_some() {
                             return Err("external offer was claimable twice".to_owned());
