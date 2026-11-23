@@ -259,8 +259,23 @@ impl RuntimeSessionService {
         Ok(false)
     }
 
-    /// Selects the exact missing capability profile used by legacy pane shell commands.
-    fn budget_bubblewrap_capability_selection(
+    /// Staged ShellCommand uses the pane-native interpreter. Read its current
+    /// execution identity rather than reconstructing it from the bootstrap path.
+    pub(in crate::runtime) fn budget_bubblewrap_child_shell_path(
+        &self,
+        pane_id: &str,
+    ) -> Result<String> {
+        self.shell_execution_identity_for_pane(pane_id)?
+            .shell_path()
+            .to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                crate::MezError::invalid_state("staged pane workload shell path is not UTF-8")
+            })
+    }
+
+    /// Rebuilds the exact staged capability request independently of cache state.
+    fn budget_bubblewrap_capability_request(
         &self,
         turn: &mez_agent::AgentTurnRecord,
         action_id: &str,
@@ -268,14 +283,15 @@ impl RuntimeSessionService {
         let Some(inputs) = self.bubblewrap_capability_inputs(turn)? else {
             return Ok(None);
         };
+        let child_shell_path = self.budget_bubblewrap_child_shell_path(&turn.pane_id)?;
         let (key, plan) = self.build_bubblewrap_capability_selection(
             turn,
             action_id,
             BubblewrapEnvironmentProfile::ConfiguredForwarding,
-            None,
+            Some(&child_shell_path),
             &inputs,
         )?;
-        Ok((!self.process.pane_bubblewrap_capabilities.contains_key(&key)).then_some((key, plan)))
+        Ok(Some((key, plan)))
     }
 
     pub(in crate::runtime) fn budget_bubblewrap_capability_is_missing(
@@ -283,8 +299,12 @@ impl RuntimeSessionService {
         turn: &mez_agent::AgentTurnRecord,
         action_id: &str,
     ) -> bool {
-        self.budget_bubblewrap_capability_selection(turn, action_id)
-            .is_ok_and(|selection| selection.is_some())
+        self.budget_bubblewrap_capability_request(turn, action_id)
+            .is_ok_and(|request| {
+                request.is_some_and(|(key, _)| {
+                    !self.process.pane_bubblewrap_capabilities.contains_key(&key)
+                })
+            })
     }
 
     pub(in crate::runtime) fn prepare_budget_bubblewrap_capability(
@@ -294,10 +314,12 @@ impl RuntimeSessionService {
         scopes: mez_agent::permissions::PathScopes,
         owner: crate::runtime::service_state::BudgetCapabilityProbeOwner,
     ) -> Result<Option<PreparedBudgetBubblewrapCapability>> {
-        let Some((key, plan)) = self.budget_bubblewrap_capability_selection(turn, action_id)?
-        else {
+        let Some((key, plan)) = self.budget_bubblewrap_capability_request(turn, action_id)? else {
             return Ok(None);
         };
+        if self.process.pane_bubblewrap_capabilities.contains_key(&key) {
+            return Ok(None);
+        }
         let mut probe = self.prepare_bubblewrap_capability_probe(turn, action_id, key, plan)?;
         let RunningShellTransactionKind::BubblewrapCapabilityProbe {
             waiters,
@@ -314,10 +336,11 @@ impl RuntimeSessionService {
         if probe.adapter_instance.is_none() {
             return Ok(None);
         }
+        let child_shell_path = self.budget_bubblewrap_child_shell_path(&turn.pane_id)?;
         self.qualify_prepared_bubblewrap_capability_probe(
             turn,
             BubblewrapEnvironmentProfile::ConfiguredForwarding,
-            None,
+            Some(&child_shell_path),
             &probe,
         )?;
         Ok(Some(PreparedBudgetBubblewrapCapability {
@@ -334,6 +357,9 @@ impl RuntimeSessionService {
         scopes: &mez_agent::permissions::PathScopes,
         claim: PreparedBudgetBubblewrapCapability,
     ) -> Result<()> {
+        let Ok(child_shell_path) = self.budget_bubblewrap_child_shell_path(&turn.pane_id) else {
+            return Ok(());
+        };
         if claim.owner.agent_id != turn.agent_id
             || claim.owner.conversation_id != turn.conversation_id
             || claim.owner.started_at_unix_seconds != turn.started_at_unix_seconds
@@ -343,7 +369,7 @@ impl RuntimeSessionService {
                 .qualify_prepared_bubblewrap_capability_probe(
                     turn,
                     BubblewrapEnvironmentProfile::ConfiguredForwarding,
-                    None,
+                    Some(&child_shell_path),
                     &claim.probe,
                 )
                 .is_err()
@@ -736,20 +762,11 @@ impl RuntimeSessionService {
                     .is_some_and(|turn| {
                         turn.pane_id == transaction.pane_id
                             && self
-                                .bubblewrap_capability_inputs(turn)
-                                .ok()
-                                .flatten()
-                                .is_some_and(|inputs| {
-                                    self.build_bubblewrap_capability_selection(
-                                        turn,
-                                        &action_id,
-                                        BubblewrapEnvironmentProfile::ConfiguredForwarding,
-                                        None,
-                                        &inputs,
-                                    )
-                                    .is_ok_and(
-                                        |(key, plan)| key == *cache_key && plan == probe_plan,
-                                    )
+                                .budget_bubblewrap_capability_request(turn, &action_id)
+                                .is_ok_and(|request| {
+                                    request.is_some_and(|(key, plan)| {
+                                        key == *cache_key && plan == probe_plan
+                                    })
                                 })
                     }));
         let probe_output = transaction

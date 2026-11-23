@@ -4617,10 +4617,25 @@ fn runtime_bubblewrap_staged_probe_settlement_is_endpoint_bound() {
         let root = temp_root("runtime-staged-probe-settlement");
         fs::create_dir_all(&root).unwrap();
         configure_path_resolution_bubblewrap(&mut service);
+        // A fixture under /tmp cannot be writable inside Bubblewrap's fixed
+        // runtime projection. Keep its explicit read authority for planning.
+        let mut configured = service.configured_permissions().clone();
+        configured.resources.write_scopes.clear();
+        service
+            .integration
+            .replace_configured_permissions(configured);
+        service.permission_policy_mut().set_approval_bypass(true);
+        let config_root = root.join("not-acquired");
+        service
+            .integration
+            .set_config_root(Some(config_root.clone()));
+        service.set_pane_current_working_directory("%1", root.clone());
         service.set_pane_environment_signature_for_tests("%1", path_resolution_environment(&root));
         let mut process = service.take_running_pane_process_for_adapter("%1").unwrap();
         let original = service.adapter_owned_pane_process_instance("%1").unwrap();
-        service.set_pane_process_executable_for_tests("%1", "/bin/sh");
+        // The bootstrap signature reports /bin/sh. The staged probe and
+        // workload must key the same live interpreter even when it differs.
+        service.set_pane_process_executable_for_tests("%1", "/usr/bin/sh");
         mark_test_pane_ready(&mut service, "%1");
         let turn = service.agent_turn_ledger().turn(&turn_id).unwrap().clone();
         let execution = &service.agent_turn_executions()[&turn_id];
@@ -4639,6 +4654,7 @@ fn runtime_bubblewrap_staged_probe_settlement_is_endpoint_bound() {
                 slot.permission_evaluation.as_deref().unwrap(),
             )
             .unwrap();
+        let candidate_before_probe = service.select_budget_bubblewrap_workload_plan(&turn);
         let prepared = service
             .prepare_budget_bubblewrap_capability(&turn, &action_id, scopes.clone(), owner)
             .unwrap()
@@ -4699,6 +4715,14 @@ fn runtime_bubblewrap_staged_probe_settlement_is_endpoint_bound() {
             .unwrap();
         let readiness = service.pane_readiness_state("%1");
         let cached = service.bubblewrap_capability(&key).is_some();
+        let candidate_after_probe = service.select_budget_bubblewrap_workload_plan(&turn);
+        let mut trust = ProjectTrustStore::default();
+        trust
+            .decide_at(root.clone(), TrustDecision::Trusted, None, 1)
+            .unwrap();
+        service.set_project_trust_store(trust, None);
+        let candidate_with_trust = service.select_budget_bubblewrap_workload_plan(&turn);
+        let config_created = config_root.exists();
         let effects = service.drain_pane_io_transition().side_effects;
         let slot_after = service.agent_turn_executions()[&turn_id].action_results[0].clone();
         let retired = !service
@@ -4714,6 +4738,13 @@ fn runtime_bubblewrap_staged_probe_settlement_is_endpoint_bound() {
         assert_eq!(slot_after, slot);
         assert!(pane_input_effects(&effects).is_empty());
         assert_eq!(cached, !replace_adapter);
+        assert!(candidate_before_probe.is_err());
+        assert!(!config_created, "planning must not acquire a managed home");
+        assert_eq!(
+            candidate_after_probe.is_ok(),
+            !replace_adapter,
+            "{candidate_after_probe:?}"
+        );
         if replace_adapter {
             assert_ne!(current, original);
             assert_eq!(
@@ -4726,6 +4757,18 @@ fn runtime_bubblewrap_staged_probe_settlement_is_endpoint_bound() {
             assert_eq!(
                 (observed, expired, readiness),
                 (1, 0, PaneReadinessState::Ready)
+            );
+            let plan = candidate_after_probe.unwrap();
+            assert!(
+                plan.arguments
+                    .iter()
+                    .any(|argument| argument == "/usr/bin/sh")
+            );
+            let error = candidate_with_trust.unwrap_err();
+            assert!(
+                error
+                    .message()
+                    .contains("separately qualified managed-home evidence")
             );
         }
     }

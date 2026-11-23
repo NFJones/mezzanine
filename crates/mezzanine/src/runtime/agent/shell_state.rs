@@ -950,6 +950,96 @@ impl RuntimeSessionService {
         })
     }
 
+    /// Compiles a candidate for the current retained slot without acquiring a
+    /// home, publishing diagnostics, reserving a writer grant, or sending input.
+    /// Missing or unsupported evidence leaves the action retained and unissued.
+    #[allow(
+        dead_code,
+        reason = "staged workload writer admission is not wired yet"
+    )]
+    pub(crate) fn select_budget_bubblewrap_workload_plan(
+        &self,
+        turn: &AgentTurnRecord,
+    ) -> Result<crate::security::sandbox::SandboxLaunchPlan> {
+        let (_, action, slot) = self
+            .budget_pane_shell_slot(turn)
+            .ok_or_else(|| MezError::conflict("staged pane workload slot is no longer eligible"))?;
+        let SandboxConfig::Bubblewrap(config) = self.sandbox_config_for_pane(&turn.pane_id) else {
+            return Err(MezError::conflict(
+                "staged pane workload requires Bubblewrap",
+            ));
+        };
+        let evaluation = self
+            .budget_pane_scoped_shell_evaluation(turn, action, slot)
+            .ok_or_else(|| {
+                MezError::forbidden("staged pane workload requires current scoped permission")
+            })?;
+        let maximum_authority = self.complete_bubblewrap_path_scopes_for_turn(turn, &evaluation)?;
+        let plan = local_action_plan(action)?.ok_or_else(|| {
+            MezError::invalid_state("staged pane workload requires a local shell plan")
+        })?;
+        let endpoint = self
+            .adapter_owned_pane_process_instance(&turn.pane_id)
+            .ok_or_else(|| {
+                MezError::conflict("staged pane workload requires an exact process adapter")
+            })?;
+        if !self.pane_process_instance_is_current(&endpoint) {
+            return Err(MezError::conflict(
+                "staged pane workload process adapter changed",
+            ));
+        }
+        if plan.program_dialect != LocalProgramDialect::PaneNative {
+            return Err(MezError::conflict(
+                "staged pane workload requires the pane-native dialect",
+            ));
+        }
+        let signature = self
+            .pane_environment_signature(&turn.pane_id)
+            .ok_or_else(|| {
+                MezError::conflict("staged pane workload requires a certified environment")
+            })?;
+        let shell_path = self.budget_bubblewrap_child_shell_path(&turn.pane_id)?;
+        let identity =
+            crate::security::sandbox::resolve_sandbox_identity(&config.group_whitelist, signature)
+                .map_err(|error| MezError::invalid_state(error.message()))?;
+        let evidence = self.select_bubblewrap_workload_evidence(
+            turn,
+            action,
+            &config,
+            signature,
+            identity,
+            Some(&shell_path),
+        )?;
+        // Do not canonicalize project paths here or use the reporting cache
+        // as authority. A configured home with any stored trust decision needs
+        // separate qualification; do not silently compile without that home.
+        if self.integration.config_root().is_some()
+            && self
+                .integration
+                .project_trust_store()
+                .is_some_and(|store| store.records().next().is_some())
+        {
+            return Err(MezError::conflict(
+                "staged pane workload requires separately qualified managed-home evidence",
+            ));
+        }
+        evidence
+            .compile(
+                BubblewrapPaneWorkloadPolicy {
+                    config: &config,
+                    network_policy: self.configured_permissions().resources.network_policy,
+                    maximum_authority: &maximum_authority,
+                    evaluation: &evaluation,
+                    preserve_maximum_authority: false,
+                    pane_home_directory: signature.home_directory.as_deref().map(Path::new),
+                    stateful: plan.stateful,
+                    interactive: plan.interactive,
+                },
+                None,
+            )
+            .map_err(|error| MezError::invalid_state(error.message()))
+    }
+
     /// Register the original transaction before writing its wrapper. Keep the
     /// existing audit and teardown ordering on both transfer outcomes.
     fn transfer_prepared_pane_shell_action(
