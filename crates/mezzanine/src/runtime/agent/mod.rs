@@ -299,6 +299,8 @@ mod subagents;
 mod trace;
 mod turn_state;
 
+#[cfg(test)]
+pub(crate) use shell_state::BudgetPaneWorkloadTransfer;
 pub(crate) use shell_state::RuntimePrimaryPathScopeStatus;
 #[cfg(test)]
 pub(crate) use shell_state::shell_transaction_output_max_raw_bytes;

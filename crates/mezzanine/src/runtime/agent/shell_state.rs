@@ -210,6 +210,18 @@ pub(super) enum ShellActionDispatchOutcome {
     NativeDispatched,
 }
 
+/// Staged handoff disposition. Issued variants retain the original transaction
+/// as the sole owner of settlement and must never be dispatched again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BudgetPaneWorkloadTransfer {
+    /// The permit no longer qualifies; no work was handed off.
+    Deferred,
+    /// The wrapper was queued and required dispatch audit did not refuse it.
+    Issued,
+    /// The wrapper was queued before required dispatch audit refused it.
+    IssuedAuditRefused,
+}
+
 /// Cached workload evidence only. Selecting it grants no authority and
 /// neither creates a managed home nor holds a pane input lease.
 struct BubblewrapWorkloadEvidence {
@@ -1129,9 +1141,9 @@ impl RuntimeSessionService {
     pub(crate) fn transfer_budget_pane_workload(
         &mut self,
         permit: super::token_budget::activity::RuntimeBudgetPaneWorkloadPermit,
-    ) -> Result<bool> {
+    ) -> Result<BudgetPaneWorkloadTransfer> {
         let Some((candidate, marker)) = self.budget_pane_workload_render_source(&permit) else {
-            return Ok(false);
+            return Ok(BudgetPaneWorkloadTransfer::Deferred);
         };
         let turn = candidate.turn.clone();
         let action = candidate.occurrence.action.clone();
@@ -1188,8 +1200,10 @@ impl RuntimeSessionService {
             Some(&evaluation),
             prepared,
         )? {
-            ShellActionDispatchOutcome::Dispatched => Ok(true),
-            ShellActionDispatchOutcome::BudgetPaneTransferDeferred => Ok(false),
+            ShellActionDispatchOutcome::Dispatched => Ok(BudgetPaneWorkloadTransfer::Issued),
+            ShellActionDispatchOutcome::BudgetPaneTransferDeferred => {
+                Ok(BudgetPaneWorkloadTransfer::Deferred)
+            }
             ShellActionDispatchOutcome::PaneTransferAuditRefused(error) => {
                 if let Some(source) = self.capture_provider_failure_source(&turn.turn_id) {
                     self.retain_provider_failure_refusal(
@@ -1200,7 +1214,7 @@ impl RuntimeSessionService {
                         ),
                     );
                 }
-                Ok(true)
+                Ok(BudgetPaneWorkloadTransfer::IssuedAuditRefused)
             }
             _ => Err(MezError::invalid_state(
                 "staged pane workload returned an unexpected transfer outcome",

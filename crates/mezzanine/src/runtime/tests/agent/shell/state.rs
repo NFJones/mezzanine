@@ -4924,7 +4924,7 @@ fn runtime_bubblewrap_prepared_probe_rechecks_transfer_authority() {
 /// leaves the old occurrence to its timer and does not affect the new pane.
 #[test]
 fn runtime_bubblewrap_staged_probe_settlement_is_endpoint_bound() {
-    for replace_adapter in [false, true] {
+    for (replace_adapter, refuse_audit) in [(false, false), (true, false), (false, true)] {
         let (mut service, turn_id, action_id) = sandbox_fallback_execution_service();
         let root = temp_root("runtime-staged-probe-settlement");
         fs::create_dir_all(&root).unwrap();
@@ -5034,9 +5034,10 @@ fn runtime_bubblewrap_staged_probe_settlement_is_endpoint_bound() {
         let readiness = service.pane_readiness_state("%1");
         let cached = service.bubblewrap_capability(&key).is_some();
         let candidate_after_probe = service.select_budget_bubblewrap_workload_plan(&turn);
+        let slot_after_probe = service.agent_turn_executions()[&turn_id].action_results[0].clone();
         let workload_claims = (!replace_adapter)
-            .then(|| exercise_staged_pane_workload_claim(&mut service, &turn, &root));
-        let replacement_candidate = if !replace_adapter {
+            .then(|| exercise_staged_pane_workload_claim(&mut service, &turn, &root, refuse_audit));
+        let replacement_candidate = if !replace_adapter && !refuse_audit {
             let execution = service
                 .agent_turn_executions_mut()
                 .get_mut(&turn_id)
@@ -5082,7 +5083,7 @@ fn runtime_bubblewrap_staged_probe_settlement_is_endpoint_bound() {
         fs::remove_dir_all(root).unwrap();
 
         assert!(retired);
-        assert_eq!(slot_after, slot);
+        assert_eq!(slot_after_probe, slot);
         assert!(pane_input_effects(&effects).is_empty());
         assert_eq!(cached, !replace_adapter);
         assert!(candidate_before_probe.is_err());
@@ -5106,6 +5107,11 @@ fn runtime_bubblewrap_staged_probe_settlement_is_endpoint_bound() {
                 (1, 0, PaneReadinessState::Ready)
             );
             assert_eq!(workload_claims, Some([true; 10]));
+            if refuse_audit {
+                assert_eq!(slot_after.status, ActionStatus::TimedOut);
+                continue;
+            }
+            assert_eq!(slot_after, slot);
             let candidate = candidate_after_probe.unwrap();
             let plan = candidate.launch_plan_for_tests();
             assert!(
@@ -5129,13 +5135,15 @@ fn runtime_bubblewrap_staged_probe_settlement_is_endpoint_bound() {
     }
 }
 
-/// Exercises the real writer against a private account. The positive result
-/// qualifies only the staged grant; it cannot send the workload to the pane.
+/// Exercises the real writer and staged transfer against a private account.
+/// The adapter stays held: no generated wrapper is delivered to the PTY.
 fn exercise_staged_pane_workload_claim(
     service: &mut RuntimeSessionService,
     turn: &mez_agent::AgentTurnRecord,
     root: &Path,
+    refuse_audit: bool,
 ) -> [bool; 10] {
+    use crate::runtime::agent::BudgetPaneWorkloadTransfer;
     use crate::storage::token_usage::budget::{
         operations::BudgetPolicyOperation,
         policy_projection::{BudgetConfigPolicy, BudgetPolicyPublication},
@@ -5249,7 +5257,10 @@ fn exercise_staged_pane_workload_claim(
         .execute();
     let permit = service.finish_budget_pane_workload_claim(*claim).unwrap();
     let original = swap_command(service, &turn.turn_id, "env ".into());
-    let adopted_replacement_refused = !service.transfer_budget_pane_workload(permit).unwrap();
+    let adopted_replacement_refused = matches!(
+        service.transfer_budget_pane_workload(permit),
+        Ok(BudgetPaneWorkloadTransfer::Deferred)
+    );
     swap_command(service, &turn.turn_id, original);
 
     let claim = service
@@ -5341,6 +5352,14 @@ fn exercise_staged_pane_workload_claim(
         .execute();
     let permit = service.finish_budget_pane_workload_claim(*claim).unwrap();
     let expected_owner = service.capture_budget_pane_occurrence_for_tests(&turn.turn_id);
+    if refuse_audit {
+        service.set_audit_log(AuditLog::new(crate::security::audit::AuditConfig {
+            enabled: false,
+            path: std::path::PathBuf::new(),
+            hash_chain: false,
+            required: true,
+        }));
+    }
     service
         .agent_shell_store_mut()
         .set_log_level(&turn.pane_id, mez_agent::AgentLogLevel::Trace)
@@ -5412,12 +5431,62 @@ fn exercise_staged_pane_workload_claim(
                     tx.started_at_unix_ms.saturating_add(timeout) <= turn.deadline_at_unix_millis
                 })
         });
-    let issued_marker = transactions.keys().next().cloned();
-    if let Some(marker) = issued_marker {
-        service.remove_running_shell_transaction(&marker);
-        service.clear_shell_transaction_protocol_state(&marker);
-    }
-    service.set_pane_readiness(&turn.pane_id, PaneReadinessState::Ready);
+    let issued = transactions.iter().next().map(|(marker, tx)| {
+        (
+            marker.clone(),
+            tx.started_at_unix_ms + tx.timeout_ms.unwrap(),
+        )
+    });
+    let expected_disposition = if refuse_audit {
+        BudgetPaneWorkloadTransfer::IssuedAuditRefused
+    } else {
+        BudgetPaneWorkloadTransfer::Issued
+    };
+    let settled = issued.is_some_and(|(marker, deadline)| {
+        if !refuse_audit {
+            service.remove_running_shell_transaction(&marker);
+            service.clear_shell_transaction_protocol_state(&marker);
+            service.set_pane_readiness(&turn.pane_id, PaneReadinessState::Ready);
+            return !service.agent_provider_failure_is_refused(&turn.turn_id);
+        }
+        let retained = service
+            .provider_failure_cause_for_tests(&turn.turn_id)
+            .is_some_and(|error| error.message().contains("audit logging is required but disabled"));
+        let still_running = service.agent_turn_executions()[&turn.turn_id].action_results[0].status
+            == ActionStatus::Running;
+        let expired = service.expire_timed_out_shell_transactions(deadline);
+        let settlement = service.drain_pane_io_transition().side_effects;
+        let repeat = service.expire_timed_out_shell_transactions(deadline);
+        let redispatch = service.dispatch_stored_running_shell_actions(&turn.turn_id);
+        let followup = service.drain_pane_io_transition().side_effects;
+        let releases = settlement
+            .iter()
+            .filter(|effect| {
+                matches!(effect,
+                    RuntimeSideEffect::PaneProcessIo {
+                        instance,
+                        effect: crate::runtime::PaneProcessIoEffect::ReleaseShellInputLease { owner_id },
+                    } if instance == &endpoint && owner_id == &marker
+                )
+            })
+            .count();
+        retained
+            && still_running
+            && matches!(expired, Ok(1))
+            && matches!(repeat, Ok(0))
+            && matches!(redispatch, Ok(None))
+            && releases == 1
+            && service.running_shell_transaction(&marker).is_none()
+            && service.agent_provider_failure_is_refused(&turn.turn_id)
+            && !pane_input_effects(&settlement).iter().any(|effect| {
+                matches!(effect, RuntimeSideEffect::WritePaneShellInput { .. }
+                    | RuntimeSideEffect::PaneProcessIo {
+                        effect: crate::runtime::PaneProcessIoEffect::WriteShellInput { .. },
+                        ..
+                    })
+            })
+            && pane_input_effects(&followup).is_empty()
+    });
     [
         numeric_denial,
         duplicate_refused && held_refuses_overlap,
@@ -5429,9 +5498,10 @@ fn exercise_staged_pane_workload_claim(
         writer_claimed && capability_refused,
         slot_refused && preparation_refused,
         pane_input_effects(&before).is_empty()
-            && transferred.unwrap_or(false)
+            && transferred.is_ok_and(|outcome| outcome == expected_disposition)
             && presentation_fault_consumed
-            && exact_transfer,
+            && exact_transfer
+            && settled,
     ]
 }
 
