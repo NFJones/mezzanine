@@ -1482,6 +1482,15 @@ async fn qualify(mode: CompletionCase) {
                     // the original input; no claim replay or unrelated event.
                     let mut timers = handle.drain_timer_side_effects(4096).await.unwrap();
                     timers.extend(handle.drain_timer_side_effects(4096).await.unwrap());
+                    if pane_capability {
+                        assert!(Box::pin(handle.drain_pane_io_side_effects(instance.pane_id.clone(), 64))
+                            .await.unwrap().iter().all(|effect| !matches!(effect,
+                                RuntimeSideEffect::WritePaneShellInput { .. }
+                                | RuntimeSideEffect::PaneProcessIo {
+                                    effect: crate::runtime::PaneProcessIoEffect::WriteShellInput { .. }, ..
+                                }
+                            )), "a pane-only worker must not consume generation-bound shell input");
+                    }
                     let issued = handle.drain_pane_process_io_side_effects(instance.clone(), 64).await.unwrap();
                     let markers: Vec<_> = issued.iter().filter_map(|effect| match effect {
                         RuntimeSideEffect::PaneProcessIo {
@@ -1513,6 +1522,35 @@ async fn qualify(mode: CompletionCase) {
                     assert_eq!(snapshot.running_shell_transactions, 1);
                     if pane_capability {
                         Box::pin(async {
+                            assert!(issued.iter().any(|effect| matches!(effect,
+                                RuntimeSideEffect::PaneProcessIo {
+                                    effect: crate::runtime::PaneProcessIoEffect::WriteShellInput { delivery }, ..
+                                } if delivery.write_failure_marker() == Some(*marker)
+                            )), "the actor must hand the worker the original failure marker");
+                            let mut failed = RuntimeEventBatch::new();
+                            failed.push(RuntimeEvent::PaneProcess {
+                                instance: instance.clone(),
+                                event: crate::runtime::PaneProcessEvent::ShellTransactionWriteFailed {
+                                    marker: format!("retired-{marker}"),
+                                    error: "fixture delayed write failure".into(),
+                                },
+                            });
+                            let report = handle.submit_runtime_events(failed).await.unwrap();
+                            assert_eq!((report.accepted, report.applied), (1, 0));
+                            let mut unmarked = RuntimeEventBatch::new();
+                            unmarked.push(RuntimeEvent::PaneProcess {
+                                instance: instance.clone(),
+                                event: crate::runtime::PaneProcessEvent::Pane(crate::runtime::PaneEvent::WriteFailed {
+                                    pane_id: instance.pane_id.clone(),
+                                    error: "fixture ordinary input failure".into(),
+                                }),
+                            });
+                            let report = handle.submit_runtime_events(unmarked).await.unwrap();
+                            assert_eq!((report.accepted, report.applied), (1, 1), "ordinary diagnostics still apply");
+                            let still_live = handle.pane_certification_snapshot("%1").await.unwrap();
+                            assert_eq!(still_live.readiness, readiness);
+                            assert_eq!(still_live.running_shell_transactions, 1);
+                            assert!(handle.drain_pane_process_io_side_effects(instance.clone(), 64).await.unwrap().is_empty());
                             // The joined read adopts the durable crossing, but is not a grant.
                             set_input(TokenLimit::Limited(11)).await.unwrap().unwrap();
                             assert!(Box::pin(handle.reconcile_budget_activity(&turn)).await.unwrap());
@@ -1549,6 +1587,21 @@ async fn qualify(mode: CompletionCase) {
                             assert!(!handle.agent_turn_is_running(&turn).await.unwrap(),
                                 "expired staged capability must retain failure and fence its original action");
                             Box::pin(async {
+                                let compatibility = handle.drain_pane_io_side_effects(instance.pane_id.clone(), 64).await.unwrap();
+                                assert!(!compatibility.iter().any(|effect| matches!(effect,
+                                    RuntimeSideEffect::PaneProcessIo {
+                                        effect: crate::runtime::PaneProcessIoEffect::CancelShellInput { delivery_id, .. }, ..
+                                    } if delivery_id == *marker
+                                )), "the compatibility worker must not take the exact cancellation");
+                                let exact = handle.drain_pane_process_io_side_effects(instance.clone(), 64).await.unwrap();
+                                let cancellations = exact.iter().filter_map(|effect| match effect {
+                                    RuntimeSideEffect::PaneProcessIo {
+                                        instance: target,
+                                        effect: crate::runtime::PaneProcessIoEffect::CancelShellInput { delivery_id, exact_process },
+                                    } => Some((target, delivery_id.as_str(), *exact_process)),
+                                    _ => None,
+                                }).collect::<Vec<_>>();
+                                assert_eq!(cancellations, vec![(instance, *marker, true)]);
                                 set_input(TokenLimit::Unlimited).await.unwrap().unwrap();
                                 assert!(Box::pin(handle.reconcile_budget_activity(&turn)).await.unwrap());
                                 assert_eq!(handle.budget_capability_lift_evidence_for_tests(&turn).await.unwrap(), (true, true),

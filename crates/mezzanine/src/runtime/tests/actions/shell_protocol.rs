@@ -1316,7 +1316,7 @@ fn runtime_agent_shell_exit_after_shell_transaction_uses_command_exit() {
         &exit_inputs[0],
         RuntimeSideEffect::PaneProcessIo {
             instance,
-            effect: crate::runtime::PaneProcessIoEffect::CancelShellInput { delivery_id },
+            effect: crate::runtime::PaneProcessIoEffect::CancelShellInput { delivery_id, .. },
         } if instance.pane_id == pane_id && delivery_id == "marker-grep"
     ));
     assert_eq!(exit_inputs[1].pane_input_parts().0, pane_id);
@@ -3148,7 +3148,7 @@ fn runtime_shell_transaction_write_failure_interrupts_started_receiver() {
         &recovery[0],
         RuntimeSideEffect::PaneProcessIo {
             instance,
-            effect: crate::runtime::PaneProcessIoEffect::CancelShellInput { delivery_id },
+            effect: crate::runtime::PaneProcessIoEffect::CancelShellInput { delivery_id, .. },
         } if instance.pane_id == pane_id && delivery_id == &marker
     ));
     assert_eq!(recovery[1].pane_input_parts().0, pane_id);
@@ -3192,7 +3192,7 @@ fn runtime_shell_transaction_write_failure_does_not_interrupt_before_start() {
         &recovery[0],
         RuntimeSideEffect::PaneProcessIo {
             instance,
-            effect: crate::runtime::PaneProcessIoEffect::CancelShellInput { delivery_id },
+            effect: crate::runtime::PaneProcessIoEffect::CancelShellInput { delivery_id, .. },
         } if instance.pane_id == pane_id && delivery_id == &marker
     ));
     assert!(
@@ -3513,7 +3513,7 @@ fn runtime_bubblewrap_staged_receiver_rejection_requires_live_owner() {
         eprintln!("skipping staged rejection regression because bash is unavailable");
         return;
     };
-    for expired in [false, true] {
+    for (expired, write_failure) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut service = test_runtime_service();
         service.enable_legacy_managed_startup_for_tests();
         service.session.shell = ResolvedShell::new(bash_path.clone(), ShellSource::ShellEnv).into();
@@ -3681,6 +3681,25 @@ fn runtime_bubblewrap_staged_receiver_rejection_requires_live_owner() {
                 )
                 .unwrap(),
         ];
+        let owner_instance = processes
+            .iter()
+            .find(|(instance, _)| instance.pane_id == "%1")
+            .unwrap()
+            .0
+            .clone();
+        let other_instance = processes
+            .iter()
+            .find(|(instance, _)| instance.pane_id == other)
+            .unwrap()
+            .0
+            .clone();
+        let wrong_write = service
+            .settle_budget_capability_write_failure(
+                &other_instance,
+                &marker,
+                "fixture write failure",
+            )
+            .unwrap();
         let untouched = service
             .running_shell_transactions_for_tests()
             .contains_key(&marker)
@@ -3695,15 +3714,27 @@ fn runtime_bubblewrap_staged_receiver_rejection_requires_live_owner() {
                 .unwrap();
             tx.started_at_unix_ms = now - tx.timeout_ms.unwrap();
         }
-        let owner_result = service
-            .observe_managed_shell_protocol_event(
-                "%1",
-                mez_terminal::MANAGED_SHELL_PROTOCOL_VERSION,
-                mez_terminal::ManagedShellAdapter::Bash,
-                tokens[0].as_str(),
-                &event,
+        let owner_result = if write_failure {
+            usize::from(
+                service
+                    .settle_budget_capability_write_failure(
+                        &owner_instance,
+                        &marker,
+                        "fixture write failure",
+                    )
+                    .unwrap(),
             )
-            .unwrap();
+        } else {
+            service
+                .observe_managed_shell_protocol_event(
+                    "%1",
+                    mez_terminal::MANAGED_SHELL_PROTOCOL_VERSION,
+                    mez_terminal::ManagedShellAdapter::Bash,
+                    tokens[0].as_str(),
+                    &event,
+                )
+                .unwrap()
+        };
         let still_registered = service
             .running_shell_transactions_for_tests()
             .contains_key(&marker);
@@ -3718,6 +3749,7 @@ fn runtime_bubblewrap_staged_receiver_rejection_requires_live_owner() {
         service.terminate_all_pane_processes().unwrap();
 
         assert_eq!(wrong_pane, [0; 6]);
+        assert!(!wrong_write);
         assert!(untouched);
         assert_eq!(owner_result, usize::from(!expired));
         assert_eq!(still_registered, expired);

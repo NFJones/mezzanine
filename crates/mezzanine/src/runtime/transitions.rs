@@ -100,6 +100,8 @@ pub enum PaneProcessIoEffect {
     CancelShellInput {
         /// Transaction-scoped delivery identity to discard.
         delivery_id: String,
+        /// Only the generation-bound worker may consume this cancellation.
+        exact_process: bool,
     },
     /// Write input bytes ahead of already queued input for this instance.
     WriteInputPriority { bytes: Vec<u8> },
@@ -139,7 +141,7 @@ impl PaneProcessIoEffect {
             | Self::Terminate { .. }
             | Self::ObserveForegroundProcess { .. } => true,
             Self::WriteShellInput { delivery } => delivery.delivery_id.as_deref() == Some(owner),
-            Self::CancelShellInput { delivery_id } => delivery_id == owner,
+            Self::CancelShellInput { delivery_id, .. } => delivery_id == owner,
             Self::WriteInput { .. } | Self::Resize { .. } => false,
         }
     }
@@ -167,6 +169,13 @@ pub enum PaneProcessEvent {
     Pane(PaneEvent),
     /// Lifecycle output from one pane worker.
     Process(ProcessEvent),
+    /// A generated shell write failed for one explicitly bound transaction.
+    ShellTransactionWriteFailed {
+        /// Original input-lease marker, not the pane's current owner.
+        marker: String,
+        /// Bounded I/O or framing diagnostic, without input bytes.
+        error: String,
+    },
     /// Correlated foreground metadata requested by serialized runtime state.
     ForegroundProcessObservation(PaneForegroundProcessObservation),
 }

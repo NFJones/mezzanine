@@ -379,6 +379,20 @@ impl AsyncRuntimeSessionActor {
                         Box::pin(self.apply_runtime_event(RuntimeEvent::Process(process_event)))
                             .await
                     }
+                    PaneProcessEvent::ShellTransactionWriteFailed { marker, error } => {
+                        let applied = self
+                            .service
+                            .settle_budget_capability_write_failure(&instance, &marker, &error)?;
+                        let side_effects = if applied {
+                            self.cancel_stale_shell_transaction_timer_side_effects()
+                        } else {
+                            Vec::new()
+                        };
+                        Ok(RuntimeTransition {
+                            applied,
+                            side_effects,
+                        })
+                    }
                     PaneProcessEvent::ForegroundProcessObservation(observation) => {
                         let mut transition = self
                             .service

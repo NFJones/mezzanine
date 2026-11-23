@@ -319,19 +319,30 @@ impl RuntimeSideEffectRouter {
         self.pane_processes.remove(instance).unwrap_or_default()
     }
 
-    /// Takes every exact-process queue for one legacy pane adapter.
-    ///
-    /// The legacy adapter has no process generation, so its compatibility
-    /// drain must still observe all generations for the requested pane.
+    /// Takes queues for the pane-ID compatibility adapter. A queue carrying
+    /// an exact shell write or cancel stays intact for its generation-bound worker;
+    /// the compatibility drain cannot consume its lease controls either.
     pub(super) fn take_pane_processes_for_pane(
         &mut self,
         pane_id: &str,
     ) -> VecDeque<RuntimeSideEffect> {
         let instances = self
             .pane_processes
-            .keys()
-            .filter(|instance| instance.pane_id == pane_id)
-            .cloned()
+            .iter()
+            .filter(|(instance, queue)| {
+                instance.pane_id == pane_id
+                    && !queue.iter().any(|effect| {
+                        matches!(effect, RuntimeSideEffect::PaneProcessIo {
+                            effect: crate::runtime::PaneProcessIoEffect::WriteShellInput { delivery },
+                            ..
+                        } if delivery.exact_write_failure)
+                            || matches!(effect, RuntimeSideEffect::PaneProcessIo {
+                                effect: crate::runtime::PaneProcessIoEffect::CancelShellInput { exact_process: true, .. },
+                                ..
+                            })
+                    })
+            })
+            .map(|(instance, _)| instance.clone())
             .collect::<Vec<_>>();
         let mut effects = VecDeque::new();
         for instance in instances {

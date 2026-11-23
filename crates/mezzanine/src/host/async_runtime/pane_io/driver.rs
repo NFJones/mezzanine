@@ -319,21 +319,53 @@ where
 
     /// Writes input and returns the resulting pane I/O event.
     pub async fn write_input_event(&mut self, bytes: &[u8]) -> RuntimeEvent {
-        let event = match self.backend.write_input(bytes).await {
-            Ok(0) => RuntimeEvent::Pane(PaneEvent::WriteFailed {
-                pane_id: self.pane_id.clone(),
-                error: "InvalidState: pane PTY write accepted zero bytes".to_string(),
-            }),
-            Ok(written) => RuntimeEvent::Pane(PaneEvent::InputWritten {
+        self.write_shell_input_event(bytes, None).await
+    }
+
+    /// Reports a write error under the worker's original generation and the
+    /// delivery's captured marker, when the runtime supplied one.
+    pub(super) async fn write_shell_input_event(
+        &mut self,
+        bytes: &[u8],
+        failure_marker: Option<&str>,
+    ) -> RuntimeEvent {
+        match self.backend.write_input(bytes).await {
+            Ok(0) => self.shell_input_write_failure_event(
+                &self.pane_id,
+                failure_marker,
+                "InvalidState: pane PTY write accepted zero bytes".to_string(),
+            ),
+            Ok(written) => self.scope_event(RuntimeEvent::Pane(PaneEvent::InputWritten {
                 pane_id: self.pane_id.clone(),
                 bytes: written,
-            }),
-            Err(error) => RuntimeEvent::Pane(PaneEvent::WriteFailed {
-                pane_id: self.pane_id.clone(),
-                error: error.to_string(),
-            }),
-        };
-        self.scope_event(event)
+            })),
+            Err(error) => self.shell_input_write_failure_event(
+                &self.pane_id,
+                failure_marker,
+                error.to_string(),
+            ),
+        }
+    }
+
+    pub(super) fn shell_input_write_failure_event(
+        &self,
+        pane_id: &str,
+        failure_marker: Option<&str>,
+        error: String,
+    ) -> RuntimeEvent {
+        if let (Some(instance), Some(marker)) = (&self.process_instance, failure_marker) {
+            return RuntimeEvent::PaneProcess {
+                instance: instance.clone(),
+                event: PaneProcessEvent::ShellTransactionWriteFailed {
+                    marker: marker.to_owned(),
+                    error,
+                },
+            };
+        }
+        self.scope_event(RuntimeEvent::Pane(PaneEvent::WriteFailed {
+            pane_id: pane_id.to_owned(),
+            error,
+        }))
     }
 
     /// Resizes the pane PTY and returns the resulting pane I/O event.

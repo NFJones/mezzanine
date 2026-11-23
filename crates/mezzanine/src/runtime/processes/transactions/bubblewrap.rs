@@ -679,7 +679,7 @@ impl RuntimeSessionService {
             None => self.write_runtime_pane_shell_delivery(&pane_id, wrapper),
         };
         if let Err(error) = write {
-            self.fail_shell_transactions_for_pane_write_failure(&pane_id, error.message())?;
+            self.settle_shell_delivery_enqueue_failure(&pane_id, &marker_id, error.message())?;
             return Err(error);
         }
         self.append_agent_trace_turn_event(

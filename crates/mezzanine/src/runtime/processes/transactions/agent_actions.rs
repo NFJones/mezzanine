@@ -709,7 +709,11 @@ impl RuntimeSessionService {
         if let Err(error) =
             self.write_leased_shell_payload(&expected_marker, output_pane_id, confirmation)
         {
-            self.fail_shell_transactions_for_pane_write_failure(output_pane_id, error.message())?;
+            self.settle_shell_delivery_enqueue_failure(
+                output_pane_id,
+                &expected_marker,
+                error.message(),
+            )?;
             return Err(error);
         }
         self.append_agent_trace_turn_event(
@@ -866,7 +870,7 @@ impl RuntimeSessionService {
         }
         let admission_len = admission.bytes.len();
         if let Err(error) = self.write_leased_shell_payload(marker, output_pane_id, admission) {
-            self.fail_shell_transactions_for_pane_write_failure(output_pane_id, error.message())?;
+            self.settle_shell_delivery_enqueue_failure(output_pane_id, marker, error.message())?;
             return Ok(0);
         }
         self.append_agent_trace_turn_event(
@@ -1209,7 +1213,7 @@ impl RuntimeSessionService {
             transaction.started_at_unix_ms = now;
         }
         if let Err(error) = self.write_leased_shell_payload(marker, output_pane_id, payload) {
-            self.fail_shell_transactions_for_pane_write_failure(output_pane_id, error.message())?;
+            self.settle_shell_delivery_enqueue_failure(output_pane_id, marker, error.message())?;
             return Ok(0);
         }
         if self
@@ -1377,7 +1381,7 @@ impl RuntimeSessionService {
         }
         let payload_len = payload.bytes.len();
         if let Err(error) = self.write_leased_shell_payload(&marker, output_pane_id, payload) {
-            self.fail_shell_transactions_for_pane_write_failure(output_pane_id, error.message())?;
+            self.settle_shell_delivery_enqueue_failure(output_pane_id, &marker, error.message())?;
             return Err(error);
         }
         self.append_agent_trace_turn_event(
@@ -2020,7 +2024,7 @@ impl RuntimeSessionService {
                 .insert(marker.to_string(), acknowledgement_count);
         }
         if let Err(error) = self.write_leased_shell_payload(marker, pane_id, payload) {
-            self.fail_shell_transactions_for_pane_write_failure(pane_id, error.message())?;
+            self.settle_shell_delivery_enqueue_failure(pane_id, marker, error.message())?;
             return Ok(());
         }
         self.append_agent_trace_turn_event(

@@ -1024,6 +1024,7 @@ async fn async_actor_cancels_only_matching_shell_delivery_generation() {
                     instance: current.clone(),
                     effect: PaneProcessIoEffect::CancelShellInput {
                         delivery_id: "delivery-1".to_string(),
+                        exact_process: false,
                     },
                 },
             ])
@@ -1040,6 +1041,7 @@ async fn async_actor_cancels_only_matching_shell_delivery_generation() {
                     instance: current.clone(),
                     effect: PaneProcessIoEffect::CancelShellInput {
                         delivery_id: "delivery-1".to_string(),
+                        exact_process: false,
                     },
                 },
                 RuntimeSideEffect::PaneProcessIo {

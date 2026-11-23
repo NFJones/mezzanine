@@ -555,12 +555,11 @@ where
                 effect: PaneProcessIoEffect::WriteShellInput { delivery },
             } => {
                 if let Err(error) = delivery.validate_logical_records() {
-                    events.push(
-                        driver.scope_event(RuntimeEvent::Pane(PaneEvent::WriteFailed {
-                            pane_id: instance.pane_id,
-                            error: format!("InvalidState: {error}"),
-                        })),
-                    );
+                    events.push(driver.shell_input_write_failure_event(
+                        &instance.pane_id,
+                        delivery.write_failure_marker(),
+                        format!("InvalidState: {error}"),
+                    ));
                     continue;
                 }
                 #[cfg(target_os = "macos")]
@@ -575,7 +574,9 @@ where
                 let chunk_len = pane_input_chunk_len(bytes);
                 #[cfg(target_os = "macos")]
                 let supports_acknowledgements = driver.supports_shell_input_acknowledgements();
-                let event = driver.write_input_event(&bytes[..chunk_len]).await;
+                let event = driver
+                    .write_shell_input_event(&bytes[..chunk_len], delivery.write_failure_marker())
+                    .await;
                 if let Some(written) = pane_input_written_bytes(&event)
                     && written > 0
                     && written < bytes.len()
@@ -683,12 +684,11 @@ where
             }
             RuntimeSideEffect::WritePaneShellInput { pane_id, delivery } => {
                 if let Err(error) = delivery.validate_logical_records() {
-                    events.push(
-                        driver.scope_event(RuntimeEvent::Pane(PaneEvent::WriteFailed {
-                            pane_id,
-                            error: format!("InvalidState: {error}"),
-                        })),
-                    );
+                    events.push(driver.shell_input_write_failure_event(
+                        &pane_id,
+                        delivery.write_failure_marker(),
+                        format!("InvalidState: {error}"),
+                    ));
                     continue;
                 }
                 let bytes = &delivery.bytes;
@@ -696,7 +696,9 @@ where
                     continue;
                 }
                 let chunk_len = pane_input_chunk_len(bytes);
-                let event = driver.write_input_event(&bytes[..chunk_len]).await;
+                let event = driver
+                    .write_shell_input_event(&bytes[..chunk_len], delivery.write_failure_marker())
+                    .await;
                 if let RuntimeEvent::Pane(PaneEvent::InputWritten { bytes: written, .. }) = &event
                     && *written > 0
                     && *written < bytes.len()
@@ -927,6 +929,47 @@ mod tests {
         );
         assert_eq!(report.completed_workers, 1);
         assert!(active.is_empty());
+    }
+
+    /// A backend failure must carry the original delivery marker through the
+    /// adapter, not rediscover whichever shell transaction now owns the pane.
+    #[tokio::test(flavor = "current_thread")]
+    async fn leased_shell_write_failure_preserves_original_marker() {
+        let instance = crate::runtime::PaneProcessInstance {
+            pane_id: "%1".into(),
+            generation: 7,
+        };
+        let mut backend = AsyncFakePaneProcessIo::default();
+        backend.push_write_result(Err(crate::MezError::invalid_state("fixture write failure")));
+        let mut driver = AsyncPaneProcessDriver::new_for_instance(
+            instance.clone(),
+            backend,
+            AsyncPaneProcessDriverConfig::default(),
+        )
+        .unwrap();
+        let mut delivery = mez_mux::process::ShellInputDelivery::generated_source_for_transaction(
+            b"fixture\n".to_vec(),
+            "original-marker",
+        );
+        delivery.exact_write_failure = true;
+        let mut pending = VecDeque::new();
+        let events = pane_io_events_for_side_effects(
+            &mut driver,
+            vec![RuntimeSideEffect::PaneProcessIo {
+                instance: instance.clone(),
+                effect: PaneProcessIoEffect::WriteShellInput { delivery },
+            }],
+            &mut pending,
+            &mut false,
+            &mut false,
+        )
+        .await;
+        assert!(matches!(events.as_slice(), [RuntimeEvent::PaneProcess {
+            instance: failed_instance,
+            event: PaneProcessEvent::ShellTransactionWriteFailed { marker, error },
+        }] if failed_instance == &instance && marker == "original-marker" && error.contains("fixture write failure")));
+        assert!(pending.is_empty());
+        assert_eq!(driver.into_backend().writes, vec![b"fixture\n".to_vec()]);
     }
 
     /// Verifies the compatibility pane-I/O owner rejects an oversized shell

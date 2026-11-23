@@ -487,13 +487,8 @@ impl AsyncRuntimeSessionActor {
                             delivery,
                         }
                     }
-                    crate::runtime::PaneProcessIoEffect::CancelShellInput { delivery_id } => {
-                        RuntimeSideEffect::PaneProcessIo {
-                            instance,
-                            effect: crate::runtime::PaneProcessIoEffect::CancelShellInput {
-                                delivery_id,
-                            },
-                        }
+                    effect @ crate::runtime::PaneProcessIoEffect::CancelShellInput { .. } => {
+                        RuntimeSideEffect::PaneProcessIo { instance, effect }
                     }
                     crate::runtime::PaneProcessIoEffect::WriteInputPriority { bytes } => {
                         RuntimeSideEffect::WritePaneInputPriority {

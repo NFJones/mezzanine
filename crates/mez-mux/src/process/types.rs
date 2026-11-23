@@ -42,6 +42,9 @@ pub struct ShellInputDelivery {
     pub delivery_id: Option<String>,
     /// Whether the rendered receiver negotiated per-record acknowledgements.
     pub receiver_acknowledgements: bool,
+    /// Whether write failure must settle only the exact adapter/marker pair.
+    /// Set by the runtime after validating its transaction input lease.
+    pub exact_write_failure: bool,
 }
 
 /// Describes one oversized logical shell-input record without retaining its payload.
@@ -97,6 +100,7 @@ impl ShellInputDelivery {
             pacing: ShellInputPacing::GeneratedSource,
             delivery_id: None,
             receiver_acknowledgements: false,
+            exact_write_failure: false,
         }
     }
 
@@ -114,6 +118,7 @@ impl ShellInputDelivery {
             pacing: ShellInputPacing::GeneratedSource,
             delivery_id: Some(delivery_id.into()),
             receiver_acknowledgements: false,
+            exact_write_failure: false,
         }
     }
 
@@ -129,6 +134,7 @@ impl ShellInputDelivery {
             pacing: ShellInputPacing::ReceiverAcknowledged,
             delivery_id: Some(delivery_id.into()),
             receiver_acknowledgements,
+            exact_write_failure: false,
         }
     }
 
@@ -140,7 +146,15 @@ impl ShellInputDelivery {
             pacing: ShellInputPacing::LoaderAcknowledged,
             delivery_id: Some(delivery_id.into()),
             receiver_acknowledgements: true,
+            exact_write_failure: false,
         }
+    }
+
+    /// Returns the marker for failure reporting, not for authorization.
+    pub fn write_failure_marker(&self) -> Option<&str> {
+        self.exact_write_failure
+            .then_some(self.delivery_id.as_deref())
+            .flatten()
     }
 
     /// Validates newline-delimited logical records before any payload bytes are written.

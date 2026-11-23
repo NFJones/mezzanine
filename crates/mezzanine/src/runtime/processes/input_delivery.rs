@@ -89,7 +89,7 @@ impl RuntimeSessionService {
     pub(in crate::runtime) fn write_pane_shell_delivery_to_instance(
         &mut self,
         instance: PaneProcessInstance,
-        delivery: mez_mux::process::ShellInputDelivery,
+        mut delivery: mez_mux::process::ShellInputDelivery,
     ) -> Result<()> {
         if self
             .adapter_owned_pane_process_instance(&instance.pane_id)
@@ -107,6 +107,22 @@ impl RuntimeSessionService {
         delivery
             .validate_logical_records()
             .map_err(|error| MezError::invalid_args(error.to_string()))?;
+        delivery.exact_write_failure = delivery.delivery_id.as_deref().is_some_and(|marker| {
+            self.process.shell_transaction_input_leases.get(marker) == Some(&instance)
+                && self
+                    .process
+                    .running_shell_transactions
+                    .get(marker)
+                    .is_some_and(|transaction| {
+                        matches!(
+                            transaction.kind,
+                            RunningShellTransactionKind::BubblewrapCapabilityProbe {
+                                budget_owner: Some(_),
+                                ..
+                            }
+                        )
+                    })
+        });
         self.persistence
             .queue_pane_input(RuntimeSideEffect::PaneProcessIo {
                 instance,
@@ -188,8 +204,29 @@ impl RuntimeSessionService {
         let Some(instance) = self.adapter_owned_pane_process_instance(pane_id) else {
             return;
         };
-        self.persistence
-            .queue_shell_input_cancellation(instance, delivery_id.to_string());
+        let exact_process = self
+            .process
+            .running_shell_transactions
+            .get(delivery_id)
+            .is_some_and(|tx| {
+                matches!(
+                    tx.kind,
+                    RunningShellTransactionKind::BubblewrapCapabilityProbe {
+                        budget_owner: Some(_),
+                        ..
+                    }
+                )
+            });
+        if exact_process
+            && self.process.shell_transaction_input_leases.get(delivery_id) != Some(&instance)
+        {
+            return;
+        }
+        self.persistence.queue_shell_input_cancellation(
+            instance,
+            delivery_id.to_string(),
+            exact_process,
+        );
     }
 
     /// Writes pane input with optional async queue priority.

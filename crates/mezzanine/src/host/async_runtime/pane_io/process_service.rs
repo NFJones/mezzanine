@@ -139,13 +139,14 @@ where
                 .take()
                 .expect("timed out delivery exists");
             let delivery_id = delivery.delivery_id().unwrap_or("unidentified");
-            let event = driver.scope_event(RuntimeEvent::Pane(PaneEvent::WriteFailed {
-                pane_id: delivery.pane_id().to_string(),
-                error: format!(
+            let event = driver.shell_input_write_failure_event(
+                delivery.pane_id(),
+                delivery.delivery.write_failure_marker(),
+                format!(
                     "InvalidState: shell delivery {delivery_id} record progress timed out after {} ms",
                     super::delivery::SHELL_INPUT_RECORD_PROGRESS_TIMEOUT.as_millis()
                 ),
-            }));
+            );
             submit_pane_runtime_event(
                 handle,
                 event,
@@ -210,7 +211,7 @@ where
         let mut ordinary_effects = Vec::new();
         while let Some(effect) = effects.pop_front() {
             if let RuntimeSideEffect::PaneProcessIo {
-                effect: super::PaneProcessIoEffect::CancelShellInput { delivery_id },
+                effect: super::PaneProcessIoEffect::CancelShellInput { delivery_id, .. },
                 ..
             } = &effect
             {
@@ -276,20 +277,21 @@ where
                         }
                     }
                     Err(error) => {
-                        let pane_id = match &effect {
-                            RuntimeSideEffect::PaneProcessIo { instance, .. } => {
-                                instance.pane_id.clone()
+                        let (pane_id, failure_marker) = match &effect {
+                            RuntimeSideEffect::PaneProcessIo {
+                                instance,
+                                effect: super::PaneProcessIoEffect::WriteShellInput { delivery },
+                            } => (instance.pane_id.as_str(), delivery.write_failure_marker()),
+                            RuntimeSideEffect::WritePaneShellInput { pane_id, delivery } => {
+                                (pane_id.as_str(), delivery.write_failure_marker())
                             }
-                            RuntimeSideEffect::WritePaneShellInput { pane_id, .. } => {
-                                pane_id.clone()
-                            }
-                            _ => driver.pane_id().to_string(),
+                            _ => (driver.pane_id(), None),
                         };
-                        let event =
-                            driver.scope_event(RuntimeEvent::Pane(PaneEvent::WriteFailed {
-                                pane_id,
-                                error: format!("InvalidState: {error}"),
-                            }));
+                        let event = driver.shell_input_write_failure_event(
+                            pane_id,
+                            failure_marker,
+                            format!("InvalidState: {error}"),
+                        );
                         submit_pane_runtime_event(
                             handle,
                             event,
@@ -338,7 +340,10 @@ where
                     .as_mut()
                     .expect("active delivery exists");
                 driver
-                    .write_input_event(delivery.pending_record_suffix())
+                    .write_shell_input_event(
+                        delivery.pending_record_suffix(),
+                        delivery.delivery.write_failure_marker(),
+                    )
                     .await
             };
             let written = pane_input_written_bytes(&event);
@@ -392,16 +397,12 @@ where
                     )
                     .await?;
                 }
-                let pane_id = pending_shell_input
-                    .as_ref()
-                    .expect("invalid delivery exists")
-                    .pane_id()
-                    .to_string();
-                pending_shell_input = None;
-                let event = driver.scope_event(RuntimeEvent::Pane(PaneEvent::WriteFailed {
-                    pane_id,
-                    error: format!("InvalidState: {error}"),
-                }));
+                let delivery = pending_shell_input.take().expect("invalid delivery exists");
+                let event = driver.shell_input_write_failure_event(
+                    delivery.pane_id(),
+                    delivery.delivery.write_failure_marker(),
+                    format!("InvalidState: {error}"),
+                );
                 submit_pane_runtime_event(
                     handle,
                     event,

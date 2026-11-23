@@ -16,6 +16,7 @@ impl RuntimePersistenceComponent {
         &mut self,
         instance: crate::runtime::PaneProcessInstance,
         delivery_id: String,
+        exact_process: bool,
     ) {
         self.queued_pane_input_effects.retain(|effect| {
             !matches!(
@@ -31,7 +32,10 @@ impl RuntimePersistenceComponent {
             0,
             RuntimeSideEffect::PaneProcessIo {
                 instance,
-                effect: crate::runtime::PaneProcessIoEffect::CancelShellInput { delivery_id },
+                effect: crate::runtime::PaneProcessIoEffect::CancelShellInput {
+                    delivery_id,
+                    exact_process,
+                },
             },
         );
     }

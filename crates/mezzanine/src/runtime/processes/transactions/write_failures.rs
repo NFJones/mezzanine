@@ -190,6 +190,90 @@ impl RuntimeSessionService {
         }
     }
 
+    /// Settles a staged capability write only under its exact adapter lease.
+    /// A retired or foreign marker must never fall back to pane-wide failure.
+    pub(crate) fn settle_budget_capability_write_failure(
+        &mut self,
+        instance: &crate::runtime::PaneProcessInstance,
+        marker: &str,
+        error: &str,
+    ) -> Result<bool> {
+        self.require_pane_settlement_admissible()?;
+        let Some(transaction) = self.process.running_shell_transactions.get(marker) else {
+            return Ok(false);
+        };
+        if transaction.pane_id != instance.pane_id
+            || !matches!(
+                transaction.kind,
+                RunningShellTransactionKind::BubblewrapCapabilityProbe {
+                    budget_owner: Some(_),
+                    ..
+                }
+            )
+            || self.process.shell_transaction_input_leases.get(marker) != Some(instance)
+            || !self.shell_input_lease_is_current(marker)
+            || super::runtime_shell_transaction_effective_timeout_ms(transaction).is_none_or(
+                |timeout| {
+                    current_unix_millis().saturating_sub(transaction.started_at_unix_ms) >= timeout
+                },
+            )
+        {
+            return Ok(false);
+        }
+        self.cancel_runtime_pane_shell_delivery(&instance.pane_id, marker);
+        if self
+            .process
+            .shell_transaction_started_markers
+            .contains(marker)
+        {
+            self.interrupt_shell_transaction_pane_if_live(&instance.pane_id)?;
+        }
+        let Some(transaction) = self.remove_running_shell_transaction(marker) else {
+            return Ok(false);
+        };
+        self.clear_shell_transaction_protocol_state(marker);
+        self.fail_bubblewrap_capability_probe_transaction(
+            marker,
+            transaction,
+            "bubblewrap_probe_write_failed",
+            error,
+            true,
+            false,
+        )?;
+        Ok(true)
+    }
+
+    /// An enqueue caller knows the original marker. Use it for staged probes;
+    /// keep the existing compatibility path for other shell deliveries.
+    pub(super) fn settle_shell_delivery_enqueue_failure(
+        &mut self,
+        pane_id: &str,
+        marker: &str,
+        error: &str,
+    ) -> Result<()> {
+        if self
+            .process
+            .running_shell_transactions
+            .get(marker)
+            .is_some_and(|tx| {
+                matches!(
+                    tx.kind,
+                    RunningShellTransactionKind::BubblewrapCapabilityProbe {
+                        budget_owner: Some(_),
+                        ..
+                    }
+                )
+            })
+        {
+            if let Some(instance) = self.adapter_owned_pane_process_instance(pane_id) {
+                self.settle_budget_capability_write_failure(&instance, marker, error)?;
+            }
+        } else {
+            self.fail_shell_transactions_for_pane_write_failure(pane_id, error)?;
+        }
+        Ok(())
+    }
+
     /// Fails live shell transactions for a pane whose PTY input write failed.
     pub(crate) fn fail_shell_transactions_for_pane_write_failure(
         &mut self,
@@ -200,15 +284,15 @@ impl RuntimeSessionService {
             .process
             .running_shell_transactions
             .iter()
-            .filter(|(marker, transaction)| {
+            .filter(|(_, transaction)| {
                 transaction.pane_id == pane_id
-                    && (!matches!(
+                    && !matches!(
                         transaction.kind,
                         RunningShellTransactionKind::BubblewrapCapabilityProbe {
                             budget_owner: Some(_),
                             ..
                         }
-                    ) || self.shell_input_lease_is_current(marker))
+                    )
             })
             .map(|(marker, transaction)| (marker.clone(), transaction.clone()))
             .collect::<Vec<_>>();

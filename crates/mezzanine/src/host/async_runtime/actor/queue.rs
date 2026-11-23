@@ -799,7 +799,7 @@ impl AsyncRuntimeSessionActor {
     pub(super) fn enqueue_runtime_side_effect(&mut self, effect: RuntimeSideEffect) {
         if let RuntimeSideEffect::PaneProcessIo {
             instance,
-            effect: crate::runtime::PaneProcessIoEffect::CancelShellInput { delivery_id },
+            effect: crate::runtime::PaneProcessIoEffect::CancelShellInput { delivery_id, .. },
         } = &effect
         {
             self.side_effects.retain(|queued| {

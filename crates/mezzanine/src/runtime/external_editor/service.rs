@@ -465,6 +465,7 @@ impl RuntimeSessionService {
             PaneProcessEvent::Pane(crate::runtime::PaneEvent::InputWritten { .. })
             | PaneProcessEvent::Pane(crate::runtime::PaneEvent::ForegroundProcess { .. })
             | PaneProcessEvent::Process(ProcessEvent::Spawned { .. })
+            | PaneProcessEvent::ShellTransactionWriteFailed { .. }
             | PaneProcessEvent::ForegroundProcessObservation(_) => Ok(RuntimeTransition::default()),
         }
     }
