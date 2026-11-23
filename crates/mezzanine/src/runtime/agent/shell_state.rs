@@ -216,6 +216,8 @@ struct BubblewrapWorkloadEvidence {
     cache_key: crate::security::sandbox::BubblewrapCapabilityCacheKey,
     capability: crate::security::sandbox::BubblewrapCapability,
     environment: mez_agent::shell::PaneEnvironmentEvidence,
+    identity: crate::security::sandbox::ResolvedSandboxIdentity,
+    child_shell_path: String,
 }
 
 /// Rendered bytes only; registration, resource custody and delivery are separate.
@@ -611,12 +613,14 @@ impl RuntimeSessionService {
                 cache_key,
                 capability,
                 environment,
+                identity,
+                child_shell_path,
             } = self.select_bubblewrap_workload_evidence(
                 turn,
                 action,
                 &config,
                 &signature,
-                &identity,
+                identity,
                 program_dialect.interpreter_path(),
             )?;
             let maximum_authority = self.bubblewrap_path_scopes_for_turn(turn, evaluation)?;
@@ -653,9 +657,7 @@ impl RuntimeSessionService {
                             action.payload,
                             AgentActionPayload::ApplyPatch { .. }
                         ),
-                        child_shell_path: program_dialect
-                            .interpreter_path()
-                            .unwrap_or(&signature.shell_path),
+                        child_shell_path: &child_shell_path,
                         command_file_host_path:
                             crate::security::sandbox::BUBBLEWRAP_COMMAND_FILE_HOST_PLACEHOLDER,
                         managed_home: managed_home.as_ref(),
@@ -863,7 +865,7 @@ impl RuntimeSessionService {
         action: &AgentAction,
         config: &crate::runtime::config::BubblewrapConfig,
         signature: &mez_agent::EnvironmentSignature,
-        identity: &crate::security::sandbox::ResolvedSandboxIdentity,
+        identity: crate::security::sandbox::ResolvedSandboxIdentity,
         child_shell_path: Option<&str>,
     ) -> Result<BubblewrapWorkloadEvidence> {
         let environment_request = mez_agent::shell::PaneEnvironmentRequest::new(
@@ -891,13 +893,14 @@ impl RuntimeSessionService {
                     "pane environment evidence is unavailable for Bubblewrap dispatch",
                 )
             })?;
+        let child_shell_path = child_shell_path.unwrap_or(&signature.shell_path);
         let (cache_key, _) = self.bubblewrap_plan_and_key_for_pane(
             &turn.pane_id,
             config,
             signature,
-            identity,
+            &identity,
             &environment,
-            child_shell_path,
+            Some(child_shell_path),
         )?;
         let capability = self.bubblewrap_capability(&cache_key).ok_or_else(|| {
             MezError::invalid_state(
@@ -908,6 +911,8 @@ impl RuntimeSessionService {
             cache_key,
             capability,
             environment,
+            identity,
+            child_shell_path: child_shell_path.to_owned(),
         })
     }
 
