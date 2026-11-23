@@ -25,6 +25,11 @@ async fn budget_maintenance_periodic_driver_releases_scheduler_only_turn() {
     .await;
 }
 
+#[tokio::test]
+async fn budget_maintenance_rotates_past_an_independent_exhausted_root() {
+    Box::pin(qualify_independent_scheduler_release()).await;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReleaseMode {
     Explicit,
@@ -39,7 +44,7 @@ async fn qualify_scheduler_release(mode: ReleaseMode) {
         dispatch,
         store,
         member,
-        mut root,
+        root,
     } = prepared_case(BudgetLimits {
         input: TokenLimit::limited(0).unwrap(),
         output: TokenLimit::Unlimited,
@@ -53,20 +58,39 @@ async fn qualify_scheduler_release(mode: ReleaseMode) {
         .unwrap()
         .id
         .clone();
-    let original = dispatch.turn.turn_id.clone();
+    let original = dispatch.turn.clone();
+    drop(dispatch);
+    observe_hold_and_retire_fixture_turn(&mut service, &original).await;
+    service
+        .execute_agent_shell_command(&primary, "retain a scheduler-only prompt")
+        .unwrap();
+    let [queued] = service.agent_scheduler().queued_turns().collect::<Vec<_>>()[..] else {
+        panic!("expected exactly one scheduler-only prompt");
+    };
+    let turn = queued.turn_id.clone();
+    let conversation = queued.conversation_id.clone();
+    service.cancel_agent_session_title_task(&conversation);
+    assert!(service.budget_activity_has_only_numeric_hold_for_tests(&turn));
+    assert!(service.pending_agent_provider_tasks().is_empty());
+
+    qualify_single_scheduler_release(service, store, member, root, turn, mode, saturated).await;
+}
+
+async fn observe_hold_and_retire_fixture_turn(
+    service: &mut RuntimeSessionService,
+    original: &mez_agent::AgentTurnRecord,
+) {
     let work = service
-        .prepare_budget_activity_read(&original)
+        .prepare_budget_activity_read(&original.turn_id)
         .unwrap()
         .unwrap();
     let read = tokio::task::spawn_blocking(move || work.execute())
         .await
         .unwrap();
     assert!(service.apply_budget_activity_read(*read));
-    let original = dispatch.turn.clone();
-    drop(dispatch);
     service
         .complete_running_agent_turn_and_start_ready(
-            &original,
+            original,
             AgentTurnState::Interrupted,
             "fixture retirement before budget lift",
         )
@@ -88,18 +112,17 @@ async fn qualify_scheduler_release(mode: ReleaseMode) {
         );
     }
     assert!(service.runtime_agent_surface_blocked_panes().is_empty());
-    service
-        .execute_agent_shell_command(&primary, "retain a scheduler-only prompt")
-        .unwrap();
-    let [queued] = service.agent_scheduler().queued_turns().collect::<Vec<_>>()[..] else {
-        panic!("expected exactly one scheduler-only prompt");
-    };
-    let turn = queued.turn_id.clone();
-    let conversation = queued.conversation_id.clone();
-    service.cancel_agent_session_title_task(&conversation);
-    assert!(service.budget_activity_has_only_numeric_hold_for_tests(&turn));
-    assert!(service.pending_agent_provider_tasks().is_empty());
+}
 
+async fn qualify_single_scheduler_release(
+    service: RuntimeSessionService,
+    store: TokenUsageStore,
+    member: BudgetMembership,
+    mut root: super::super::budget_custody::FixtureRoot,
+    turn: String,
+    mode: ReleaseMode,
+    saturated: bool,
+) {
     let (handle, actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
     let control = async {
         let outcome = async {
@@ -191,6 +214,150 @@ async fn qualify_scheduler_release(mode: ReleaseMode) {
         repeated.is_empty(),
         "maintenance must not duplicate the offer"
     );
+}
+
+/// The first candidate remains exhausted, so a scan that always starts at the
+/// first turn can never release the independently lifted second root.
+async fn qualify_independent_scheduler_release() {
+    use crate::storage::token_usage::budget::operations::BudgetPolicyOperation;
+    use crate::storage::token_usage::new_token_usage_event_id;
+    use mez_agent::token_budget::BudgetOverride;
+
+    let Prepared {
+        mut service,
+        dispatch,
+        store,
+        member,
+        mut root,
+    } = prepared_case(BudgetLimits {
+        input: TokenLimit::Limited(0),
+        output: TokenLimit::Unlimited,
+    })
+    .await;
+    let primary = service
+        .session()
+        .clients()
+        .iter()
+        .find(|client| service.session().is_attached_primary(&client.id))
+        .unwrap()
+        .id
+        .clone();
+    let original = dispatch.turn.clone();
+    drop(dispatch);
+    observe_hold_and_retire_fixture_turn(&mut service, &original).await;
+    service
+        .execute_agent_shell_command(&primary, "retain first root prompt")
+        .unwrap();
+    let pane = service
+        .session_mut_for_tests()
+        .split_active_pane(&primary, mez_mux::layout::SplitDirection::Vertical)
+        .unwrap();
+    let second_conversation = service
+        .agent_shell_store_mut()
+        .enter_or_resume(pane.as_str())
+        .unwrap()
+        .session_id
+        .clone();
+    service
+        .execute_agent_shell_command(&primary, "enroll second root")
+        .unwrap();
+    let second = service
+        .agent_turn_ledger()
+        .turns()
+        .iter()
+        .find(|turn| turn.conversation_id == second_conversation)
+        .unwrap()
+        .clone();
+    let membership = service
+        .prepare_runtime_budget_membership(&second.turn_id)
+        .unwrap()
+        .unwrap();
+    let enrolled = tokio::task::spawn_blocking(move || membership.execute())
+        .await
+        .unwrap();
+    service.apply_runtime_budget_membership(enrolled).unwrap();
+    let (second_member, _) = store
+        .budget_membership(&second_conversation)
+        .unwrap()
+        .unwrap();
+    assert_ne!(member.root, second_member.root);
+    observe_hold_and_retire_fixture_turn(&mut service, &second).await;
+    service
+        .execute_agent_shell_command(&primary, "retain second root prompt")
+        .unwrap();
+    service.cancel_agent_session_title_task(&member.conversation);
+    service.cancel_agent_session_title_task(&second_conversation);
+    let mut queued = service.agent_scheduler().queued_turns().collect::<Vec<_>>();
+    queued.sort_by_key(|turn| turn.turn_id.as_str());
+    let [first, later] = queued.as_slice() else {
+        panic!("expected exactly two scheduler-only prompts");
+    };
+    let first_turn = first.turn_id.clone();
+    let later_turn = later.turn_id.clone();
+    let lifted = if later.conversation_id == member.conversation {
+        member
+    } else {
+        assert_eq!(later.conversation_id, second_conversation);
+        second_member
+    };
+    assert!(service.budget_activity_has_only_numeric_hold_for_tests(&first_turn));
+    assert!(service.budget_activity_has_only_numeric_hold_for_tests(&later_turn));
+    assert!(service.pending_agent_provider_tasks().is_empty());
+    tokio::task::spawn_blocking(move || {
+        store.commit_budget_policy(&BudgetPolicyOperation {
+            id: new_token_usage_event_id(),
+            namespace: lifted.namespace,
+            root: lifted.root,
+            input: Some(BudgetOverride::Explicit(TokenLimit::Unlimited)),
+            output: None,
+        })
+    })
+    .await
+    .unwrap()
+    .unwrap();
+
+    let (handle, actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+    let control = async {
+        let outcome = async {
+            handle.refresh_held_provider_budget_activity().await?;
+            let first_sweep = handle
+                .drain_agent_provider_dispatch_side_effects(64)
+                .await?;
+            handle.refresh_held_provider_budget_activity().await?;
+            let second_sweep = handle
+                .drain_agent_provider_dispatch_side_effects(64)
+                .await?;
+            handle.refresh_held_provider_budget_activity().await?;
+            let third_sweep = handle
+                .drain_agent_provider_dispatch_side_effects(64)
+                .await?;
+            Ok::<_, crate::error::MezError>((first_sweep, second_sweep, third_sweep))
+        }
+        .await;
+        (outcome, handle.shutdown().await)
+    };
+    let ((outcome, shutdown), mut exit) = tokio::join!(control, actor.run());
+    let first_held = exit
+        .service
+        .budget_activity_has_only_numeric_hold_for_tests(&first_turn);
+    let later_lifted = exit
+        .service
+        .budget_activity_observed_unlimited_input_for_tests(&later_turn);
+    exit.service.terminate_all_pane_processes().unwrap();
+    drop(exit);
+    root.cleanup();
+
+    shutdown.unwrap();
+    let (first, second, third) = outcome.unwrap();
+    assert!(first_held, "the untouched root must stay exhausted");
+    assert!(
+        later_lifted,
+        "the original later root must observe its lift"
+    );
+    assert!(first.is_empty());
+    assert!(matches!(second.as_slice(),
+        [RuntimeSideEffect::DispatchAgentProvider { turn_id, .. }] if turn_id == &later_turn));
+    assert!(third.is_empty(), "rotation must not duplicate the offer");
 }
 
 /// Keep committed capacity full throughout the actual provider driver run.
