@@ -49,16 +49,15 @@ pub(crate) use identity::{
     ResolvedSandboxIdentity, resolve_group_name, resolve_sandbox_identity, resolve_user_name,
 };
 pub(crate) use lifecycle_failure::{SandboxLifecycleFailure, SandboxLifecycleFailureClass};
-#[cfg(test)]
 pub(crate) use managed_home::{
-    BubblewrapManagedHome, prepare_bubblewrap_managed_home,
-    prepare_bubblewrap_managed_home_for_workload,
-};
-pub(crate) use managed_home::{
-    BubblewrapManagedHomeActivityLock, BubblewrapManagedHomeMaintenance,
+    BubblewrapManagedHome, BubblewrapManagedHomeActivityLock, BubblewrapManagedHomeMaintenance,
     clear_bubblewrap_managed_home, inspect_bubblewrap_managed_home,
     prepare_bubblewrap_managed_home_for_workload_with_identity, prune_bubblewrap_managed_homes,
     remove_bubblewrap_managed_home,
+};
+#[cfg(test)]
+pub(crate) use managed_home::{
+    prepare_bubblewrap_managed_home, prepare_bubblewrap_managed_home_for_workload,
 };
 pub(crate) use seatbelt::SEATBELT_RUNTIME_PROFILE_VERSION;
 pub(crate) use seatbelt_probe::{

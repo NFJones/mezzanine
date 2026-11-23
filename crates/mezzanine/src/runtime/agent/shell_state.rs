@@ -220,6 +220,55 @@ struct BubblewrapWorkloadEvidence {
     child_shell_path: String,
 }
 
+/// Policy and launch shape supplied to the compiler independently of resource custody.
+struct BubblewrapPaneWorkloadPolicy<'a> {
+    config: &'a crate::runtime::config::BubblewrapConfig,
+    network_policy: crate::runtime::config::NetworkPolicy,
+    maximum_authority: &'a PathScopes,
+    evaluation: &'a PermissionEvaluation,
+    preserve_maximum_authority: bool,
+    pane_home_directory: Option<&'a Path>,
+    stateful: bool,
+    interactive: bool,
+}
+
+impl BubblewrapWorkloadEvidence {
+    /// Compiles captured evidence and a home layout without acquiring a home,
+    /// validating mounts on disk, or granting any input transfer authority.
+    fn compile(
+        self,
+        policy: BubblewrapPaneWorkloadPolicy<'_>,
+        managed_home: Option<&crate::security::sandbox::BubblewrapManagedHome>,
+    ) -> std::result::Result<
+        crate::security::sandbox::SandboxLaunchPlan,
+        crate::security::sandbox::SandboxCompileError,
+    > {
+        use crate::security::sandbox::{
+            BUBBLEWRAP_COMMAND_FILE_HOST_PLACEHOLDER, BubblewrapCompileRequest,
+            SandboxCompileRequest, compile_sandbox_launch_plan,
+        };
+        compile_sandbox_launch_plan(SandboxCompileRequest::Bubblewrap(
+            BubblewrapCompileRequest {
+                config: policy.config,
+                identity: self.identity,
+                capability: self.capability,
+                pane_environment_signature: &self.cache_key.pane_environment_signature,
+                environment_evidence: &self.environment,
+                network_policy: policy.network_policy,
+                maximum_authority: policy.maximum_authority,
+                permission_evaluation: policy.evaluation,
+                preserve_maximum_authority: policy.preserve_maximum_authority,
+                child_shell_path: &self.child_shell_path,
+                command_file_host_path: BUBBLEWRAP_COMMAND_FILE_HOST_PLACEHOLDER,
+                managed_home,
+                pane_home_directory: policy.pane_home_directory,
+                stateful: policy.stateful,
+                interactive: policy.interactive,
+            },
+        ))
+    }
+}
+
 /// Rendered bytes only; registration, resource custody and delivery are separate.
 struct RenderedPaneShellInput {
     wrapper: String,
@@ -609,13 +658,7 @@ impl RuntimeSessionService {
                     ),
                 )?;
             }
-            let BubblewrapWorkloadEvidence {
-                cache_key,
-                capability,
-                environment,
-                identity,
-                child_shell_path,
-            } = self.select_bubblewrap_workload_evidence(
+            let evidence = self.select_bubblewrap_workload_evidence(
                 turn,
                 action,
                 &config,
@@ -634,7 +677,7 @@ impl RuntimeSessionService {
                         crate::security::sandbox::prepare_bubblewrap_managed_home_for_workload_with_identity(
                             config_root,
                             project_root,
-                            &identity,
+                            &evidence.identity,
                         )
                         .map_err(|error| MezError::invalid_state(error.message()))?;
                     managed_home_activity_lock = Some(activity_lock);
@@ -642,30 +685,21 @@ impl RuntimeSessionService {
                 }
                 _ => None,
             };
-            let launch_plan = match crate::security::sandbox::compile_sandbox_launch_plan(
-                crate::security::sandbox::SandboxCompileRequest::Bubblewrap(
-                    crate::security::sandbox::BubblewrapCompileRequest {
-                        config: &config,
-                        identity,
-                        capability,
-                        pane_environment_signature: &cache_key.pane_environment_signature,
-                        environment_evidence: &environment,
-                        network_policy: self.configured_permissions().resources.network_policy,
-                        maximum_authority: &maximum_authority,
-                        permission_evaluation: evaluation,
-                        preserve_maximum_authority: matches!(
-                            action.payload,
-                            AgentActionPayload::ApplyPatch { .. }
-                        ),
-                        child_shell_path: &child_shell_path,
-                        command_file_host_path:
-                            crate::security::sandbox::BUBBLEWRAP_COMMAND_FILE_HOST_PLACEHOLDER,
-                        managed_home: managed_home.as_ref(),
-                        pane_home_directory: signature.home_directory.as_deref().map(Path::new),
-                        stateful,
-                        interactive,
-                    },
-                ),
+            let launch_plan = match evidence.compile(
+                BubblewrapPaneWorkloadPolicy {
+                    config: &config,
+                    network_policy: self.configured_permissions().resources.network_policy,
+                    maximum_authority: &maximum_authority,
+                    evaluation,
+                    preserve_maximum_authority: matches!(
+                        action.payload,
+                        AgentActionPayload::ApplyPatch { .. }
+                    ),
+                    pane_home_directory: signature.home_directory.as_deref().map(Path::new),
+                    stateful,
+                    interactive,
+                },
+                managed_home.as_ref(),
             ) {
                 Ok(launch_plan) => launch_plan,
                 Err(error)
