@@ -1,6 +1,8 @@
-//! An issued child can settle while the original sibling claim is held.
+//! Shared-root admission across a parent’s original offers and its enrolled child.
 
 use super::*;
+use crate::host::async_runtime::client::provider_service::budget_admission::BudgetRequestAdmission;
+use crate::storage::token_usage::budget::receipts::BudgetSettlementState;
 
 /// A parent observation applies to the enrolled child without consuming its
 /// pending provider task. A durable lift observed by the parent releases it.
@@ -148,6 +150,205 @@ async fn budget_parent_observation_holds_and_releases_original_child_claim() {
     if let Err(panic) = exercise {
         std::panic::resume_unwind(panic);
     }
+}
+
+/// The child crosses the unchanged limit through its original provider receipt.
+/// The parent metadata offer reaches the durable writer while the join is live;
+/// this does not rely on a local actor observation or qualify provider scheduling.
+#[tokio::test]
+async fn budget_child_terminal_expense_refuses_original_parent_metadata_writer() {
+    let limits = BudgetLimits {
+        input: TokenLimit::Limited(11),
+        output: TokenLimit::Limited(20),
+    };
+    let Prepared {
+        mut service,
+        dispatch,
+        store,
+        member,
+        mut root,
+    } = prepared_case(limits).await;
+    service.use_provider_settlement_effect_adapter();
+    service.permission_policy_mut().set_approval_bypass(true);
+    let exercise = Box::pin(
+        std::panic::AssertUnwindSafe(async {
+            let parent = &dispatch.turn;
+            service.remove_claimed_agent_provider_task(&parent.turn_id);
+            let execution = parsed_execution(
+                &dispatch,
+                serde_json::json!([
+                    {"type":"spawn_agent","role":"default","task_prompt":"Finish the child fixture"},
+                    {"type":"spawn_agent","role":"default","lifetime":"persistent","objective":"Idle sibling fixture","task_prompt":""}
+                ]),
+                None,
+            )
+            .await;
+            Box::pin(service.apply_agent_provider_execution_async_for_tests(
+                parent,
+                &dispatch.model_profile,
+                execution,
+            ))
+            .await
+            .unwrap();
+            let take_offer = |service: &mut RuntimeSessionService| {
+                let mut offers = service
+                    .drain_provider_settlement_transition()
+                    .side_effects
+                    .into_iter()
+                    .filter_map(|effect| match effect {
+                        RuntimeSideEffect::SettleAgentProviderPersistence { work }
+                            if work.turn.turn_id == parent.turn_id && work.is_actor_phase() =>
+                        {
+                            Some(work)
+                        }
+                        _ => None,
+                    });
+                let work = offers.next().expect("original parent metadata offer");
+                assert!(offers.next().is_none());
+                work
+            };
+            let spawn = take_offer(&mut service);
+            let RuntimeBudgetNativeClaimPreparation::Work(work) =
+                service.prepare_budget_metadata_phase(&spawn)
+            else {
+                panic!("expected an original spawn writer");
+            };
+            let grant = tokio::task::spawn_blocking(move || work.execute()).await.unwrap();
+            assert!(grant.writer_claimed_for_tests());
+            assert!(Box::pin(service.finish_budget_inline_phase(*grant)).await.unwrap());
+            let sibling = take_offer(&mut service);
+            let child = service
+                .agent_turn_ledger()
+                .turns()
+                .iter()
+                .find(|turn| service.has_joined_subagent_dependency(&turn.turn_id))
+                .expect("original joined child")
+                .clone();
+            let preparation = service.prepare_agent_provider_work(&child.turn_id).unwrap();
+            let prepared = Box::pin(RuntimeSessionService::execute_agent_provider_preparation(
+                preparation,
+            ))
+            .await;
+            service.apply_agent_provider_preparation(prepared).unwrap();
+            assert!(service.runtime_budget_membership_is_ready(&child));
+            let agent = AgentId::opaque(child.agent_id.clone()).unwrap();
+            let child_dispatch = service
+                .claim_configured_agent_provider_task(&agent, &child.turn_id)
+                .unwrap()
+                .expect("original child provider claim");
+            service.record_claimed_agent_provider_task(&child_dispatch, 7, 30_000).unwrap();
+            let owner = child_dispatch.budget_owner.as_ref().unwrap();
+            assert_eq!(owner.member.conversation, child.conversation_id);
+            assert_ne!(owner.member.conversation, member.conversation);
+            assert_eq!(owner.member.root, member.root);
+            assert_eq!(owner.member.namespace, member.namespace);
+            assert_eq!(store.budget_membership(&child.conversation_id).unwrap().unwrap().0, owner.member);
+            assert_eq!(store.budget_account(&member.root).unwrap().known, UsageTotals::default());
+            let settled = settle_child_expense(&child_dispatch).await;
+            assert_eq!(settled.known, UsageTotals { input: 11, output: 3 });
+            assert_eq!(settled.limits, Some(limits));
+            assert_eq!(settled.state(), BudgetSettlementState::Exhausted { input: true, output: false });
+            assert_eq!(store.budget_account(&member.root).unwrap().known, settled.known);
+            assert_eq!(rows(&store, "budget_receipts"), 2);
+            assert!(service.has_joined_subagent_dependency(&child.turn_id));
+            assert!(!service.budget_activity_has_only_numeric_hold_for_tests(&parent.turn_id));
+
+            let RuntimeBudgetNativeClaimPreparation::Work(work) = service.prepare_budget_metadata_phase(&sibling) else {
+                panic!("the live join must not prevent the original sibling writer from running");
+            };
+            let denied = tokio::task::spawn_blocking(move || work.execute()).await.unwrap();
+            assert!(denied.writer_numerically_denied_for_tests());
+            assert!(!Box::pin(service.finish_budget_inline_phase(*denied)).await.unwrap());
+            assert_eq!(service.agent_turn_executions()[&parent.turn_id].action_results, sibling.execution.action_results);
+            assert!(service.budget_activity_has_only_numeric_hold_for_tests(&parent.turn_id));
+            assert!(service.has_joined_subagent_dependency(&child.turn_id));
+
+            policy(&store, &member, TokenLimit::Limited(12), limits.output).await;
+            let RuntimeBudgetNativeClaimPreparation::Work(work) = service.prepare_budget_metadata_phase(&sibling) else {
+                panic!("the original sibling offer must survive refusal");
+            };
+            let grant = tokio::task::spawn_blocking(move || work.execute()).await.unwrap();
+            assert!(grant.writer_claimed_for_tests());
+            assert!(Box::pin(service.finish_budget_inline_phase(*grant)).await.unwrap());
+            let actual = &service.agent_turn_executions()[&parent.turn_id].action_results;
+            assert_eq!(actual[0], sibling.execution.action_results[0]);
+            assert_eq!(actual[1].action_id, sibling.execution.action_results[1].action_id);
+            assert_eq!(actual[1].status, mez_agent::ActionStatus::Succeeded);
+            assert!(service.has_joined_subagent_dependency(&child.turn_id));
+            assert!(matches!(service.prepare_budget_metadata_phase(&sibling), RuntimeBudgetNativeClaimPreparation::Refused));
+            assert_eq!(store.budget_account(&member.root).unwrap().known, settled.known);
+            assert_eq!(rows(&store, "budget_receipts"), 2);
+        })
+        .catch_unwind(),
+    )
+    .await;
+    service.terminate_all_pane_processes().unwrap();
+    drop((service, dispatch, store));
+    root.cleanup();
+    if let Err(panic) = exercise {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+async fn settle_child_expense(
+    dispatch: &RuntimeAgentProviderDispatch,
+) -> crate::storage::token_usage::budget::receipts::BudgetReceiptSettlement {
+    let owner = dispatch.budget_owner.as_ref().unwrap();
+    let source = Arc::new(BudgetRequestAdmission::new(owner.clone()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let provider = OpenAiCompatibleChatCompletionsProvider::without_auth(Transport {
+        usage: serde_json::json!({"prompt_tokens":11,"completion_tokens":3,"total_tokens":14}),
+        calls: calls.clone(),
+    })
+    .unwrap()
+    .with_provider_id("local-chat")
+    .unwrap()
+    .with_streaming_options_for_test(false)
+    .unwrap();
+    let request = crate::integrations::agent::context::assemble_model_request(
+        &dispatch.model_profile,
+        provider.api_compatibility(),
+        &dispatch.turn,
+        dispatch.context.durable(),
+    )
+    .unwrap();
+    let pending = PendingProviderWireObservations::default();
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+    let observer = ProviderWireRequestObserver::new(
+        &dispatch.turn.conversation_id,
+        &dispatch.turn.pane_id,
+        sender,
+    )
+    .with_claim_generation(7)
+    .with_pending_observations(pending.clone())
+    .with_budget_receipt_source(source.clone())
+    .unwrap();
+    let observed =
+        ObservedAsyncModelProvider::new(&provider, &observer, ProviderRequestPurpose::Execution);
+    let mut call = Box::pin(tokio::task::unconstrained(
+        observed.send_request_async(&request),
+    ));
+    let observation = tokio::select! {
+        biased;
+        result = &mut call => panic!("exchange returned before checkpoint: {result:?}"),
+        observation = receiver.recv() => observation.unwrap(),
+    };
+    assert!(source.completed_receipt().unwrap().is_none());
+    // Drive the real checkpoint but leave actor response delivery out of scope:
+    // the parent must be refused by the writer even before a local hold exists.
+    pending.checkpoint(&observation).await.unwrap();
+    pending.acknowledge(&observation.request_id);
+    call.await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    source
+        .completed_receipt()
+        .unwrap()
+        .expect("child terminal retirement")
+        .commit_owner()
+        .observe_settlement()
+        .await
+        .unwrap()
+        .unwrap()
 }
 
 #[tokio::test]
