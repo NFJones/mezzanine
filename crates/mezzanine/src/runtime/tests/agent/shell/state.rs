@@ -4986,7 +4986,7 @@ fn runtime_bubblewrap_staged_probe_settlement_is_endpoint_bound() {
                 (observed, expired, readiness),
                 (1, 0, PaneReadinessState::Ready)
             );
-            assert_eq!(workload_claims, Some([true; 8]));
+            assert_eq!(workload_claims, Some([true; 9]));
             let candidate = candidate_after_probe.unwrap();
             let plan = candidate.launch_plan_for_tests();
             assert!(
@@ -5016,7 +5016,7 @@ fn exercise_staged_pane_workload_claim(
     service: &mut RuntimeSessionService,
     turn: &mez_agent::AgentTurnRecord,
     root: &Path,
-) -> [bool; 8] {
+) -> [bool; 9] {
     use crate::storage::token_usage::budget::{
         operations::BudgetPolicyOperation,
         policy_projection::{BudgetConfigPolicy, BudgetPolicyPublication},
@@ -5070,7 +5070,7 @@ fn exercise_staged_pane_workload_claim(
         .unwrap()
         .execute();
     let numeric_denial = denied.writer_numerically_denied_for_tests()
-        && !service.finish_budget_pane_workload_claim(*denied)
+        && service.finish_budget_pane_workload_claim(*denied).is_none()
         && service.budget_activity_has_only_numeric_hold_for_tests(&turn.turn_id);
     store
         .commit_budget_policy(&BudgetPolicyOperation {
@@ -5106,8 +5106,8 @@ fn exercise_staged_pane_workload_claim(
         replacement
     }
     let original = swap_command(service, &turn.turn_id, "env ".into());
-    let replacement_refused =
-        claim.writer_claimed_for_tests() && !service.finish_budget_pane_workload_claim(*claim);
+    let replacement_refused = claim.writer_claimed_for_tests()
+        && service.finish_budget_pane_workload_claim(*claim).is_none();
     swap_command(service, &turn.turn_id, original);
 
     let claim = service
@@ -5115,8 +5115,39 @@ fn exercise_staged_pane_workload_claim(
         .unwrap()
         .unwrap()
         .execute();
-    let unchanged_qualified =
-        claim.writer_claimed_for_tests() && service.finish_budget_pane_workload_claim(*claim);
+    let writer_claimed = claim.writer_claimed_for_tests();
+    let permit = service.finish_budget_pane_workload_claim(*claim).unwrap();
+    let held_refuses_overlap = service
+        .prepare_budget_pane_workload_claim(&turn.turn_id)
+        .unwrap()
+        .is_none();
+    let unchanged_qualified = writer_claimed && service.consume_budget_pane_workload_permit(permit);
+
+    let claim = service
+        .prepare_budget_pane_workload_claim(&turn.turn_id)
+        .unwrap()
+        .unwrap()
+        .execute();
+    let permit = service.finish_budget_pane_workload_claim(*claim).unwrap();
+    let original = swap_command(service, &turn.turn_id, "env ".into());
+    let adopted_replacement_refused = !service.consume_budget_pane_workload_permit(permit);
+    swap_command(service, &turn.turn_id, original);
+
+    let claim = service
+        .prepare_budget_pane_workload_claim(&turn.turn_id)
+        .unwrap()
+        .unwrap()
+        .execute();
+    let permit = service.finish_budget_pane_workload_claim(*claim).unwrap();
+    let membership = service
+        .prepare_runtime_budget_membership(&turn.turn_id)
+        .unwrap()
+        .unwrap();
+    let membership_not_ready = !service.runtime_budget_membership_is_ready(turn);
+    let unready_membership_refused = !service.consume_budget_pane_workload_permit(permit);
+    service
+        .apply_runtime_budget_membership(membership.execute())
+        .unwrap();
 
     let claim = service
         .prepare_budget_pane_workload_claim(&turn.turn_id)
@@ -5127,8 +5158,8 @@ fn exercise_staged_pane_workload_claim(
         &turn.pane_id,
         Some(crate::runtime::SandboxConfig::PolicyOnly),
     );
-    let sandbox_refused =
-        claim.writer_claimed_for_tests() && !service.finish_budget_pane_workload_claim(*claim);
+    let sandbox_refused = claim.writer_claimed_for_tests()
+        && service.finish_budget_pane_workload_claim(*claim).is_none();
     service
         .integration
         .set_pane_sandbox_override(&turn.pane_id, None);
@@ -5147,8 +5178,8 @@ fn exercise_staged_pane_workload_claim(
         .agent_turn_ledger_mut()
         .set_turn_deadline(&turn.turn_id, 1)
         .unwrap();
-    let expired_refused =
-        claim.writer_claimed_for_tests() && !service.finish_budget_pane_workload_claim(*claim);
+    let expired_refused = claim.writer_claimed_for_tests()
+        && service.finish_budget_pane_workload_claim(*claim).is_none();
     service
         .agent_turn_ledger_mut()
         .set_turn_deadline(&turn.turn_id, original_deadline)
@@ -5168,7 +5199,7 @@ fn exercise_staged_pane_workload_claim(
         .set_turn_capability(&turn.turn_id, mez_agent::AgentCapability::RespondOnly)
         .unwrap();
     let writer_claimed = claim.writer_claimed_for_tests();
-    let capability_refused = !service.finish_budget_pane_workload_claim(*claim);
+    let capability_refused = service.finish_budget_pane_workload_claim(*claim).is_none();
 
     // The cached capability and original action remain intact. Neither the
     // old caller snapshot nor a fresh writer preparation can reopen the slot.
@@ -5182,8 +5213,9 @@ fn exercise_staged_pane_workload_claim(
         .unwrap();
     [
         numeric_denial,
-        duplicate_refused,
-        replacement_refused,
+        duplicate_refused && held_refuses_overlap,
+        replacement_refused && adopted_replacement_refused,
+        membership_not_ready && unready_membership_refused,
         unchanged_qualified,
         sandbox_refused,
         expired_refused,

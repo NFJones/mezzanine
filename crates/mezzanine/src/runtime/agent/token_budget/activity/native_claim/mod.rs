@@ -140,6 +140,17 @@ pub(crate) struct RuntimeBudgetNativeClaim {
     source: ClaimSource,
 }
 
+/// One adopted writer result for the original workload. Holding it prevents
+/// another staged claim on the pane; dropping it cannot issue input.
+pub(crate) struct RuntimeBudgetPaneWorkloadPermit {
+    reservation: ClaimReservation,
+    revoked: Arc<std::sync::atomic::AtomicBool>,
+    identity: Weak<()>,
+    turn: mez_agent::AgentTurnRecord,
+    candidate: Box<crate::runtime::agent::shell_state::BudgetBubblewrapWorkloadCandidate>,
+    marker: String,
+}
+
 /// Native budget authority binds either the exact shell marker/cancellation or
 /// the original external approval allocation, never just action identifier text.
 #[derive(Debug)]
@@ -715,17 +726,16 @@ impl RuntimeSessionService {
         })))
     }
 
-    /// Consumes only the joined workload result, after adopting accounting and
-    /// rechecking the complete live candidate. The staged checkpoint discards
-    /// a qualified grant rather than acquiring resources or transferring input.
+    /// Adopts accounting and retains the joined writer reservation for one
+    /// final actor-side check. No resources or pane input are acquired here.
     #[allow(dead_code, reason = "workload grant transport remains staged")]
     pub(crate) fn finish_budget_pane_workload_claim(
         &mut self,
         claim: RuntimeBudgetNativeClaim,
-    ) -> bool {
+    ) -> Option<RuntimeBudgetPaneWorkloadPermit> {
         let RuntimeBudgetNativeClaim {
             read,
-            mut reservation,
+            reservation,
             source,
             ..
         } = claim;
@@ -735,34 +745,76 @@ impl RuntimeSessionService {
             marker,
         } = source
         else {
-            return false;
+            return None;
         };
-        let original = read.work.turn.clone();
-        if !self.apply_budget_activity_read(*read)
-            || revoked.load(Ordering::SeqCst)
-            || self.budget_activity_inhibits_turn(&original.turn_id)
-            || reservation.intent.0.load(Ordering::SeqCst) != 2
+        let permit = RuntimeBudgetPaneWorkloadPermit {
+            reservation,
+            revoked,
+            identity: read.work.identity.clone(),
+            turn: read.work.turn.clone(),
+            candidate,
+            marker,
+        };
+        (self.apply_budget_activity_read(*read)
+            && self.budget_pane_workload_permit_is_current(&permit))
+        .then_some(permit)
+    }
+
+    fn budget_pane_workload_permit_is_current(
+        &self,
+        permit: &RuntimeBudgetPaneWorkloadPermit,
+    ) -> bool {
+        let turn_id = &permit.turn.turn_id;
+        let budgets = &self.agent.budget_memberships;
+        if !self.runtime_budget_assembly_enabled()
+            || permit.revoked.load(Ordering::SeqCst)
+            || permit.reservation.intent.0.load(Ordering::SeqCst) != 2
+            || budgets
+                .provider_readiness_revocations
+                .get(&permit.turn.pane_id)
+                .is_none_or(|current| !current.ptr_eq(&Arc::downgrade(&permit.revoked)))
+            || budgets
+                .entries
+                .get(&permit.turn.conversation_id)
+                .is_none_or(|entry| !permit.identity.ptr_eq(&Arc::downgrade(&entry.identity)))
+            || self.budget_activity_inhibits_turn(turn_id)
         {
             return false;
         }
-        let Some(live_turn) = self.agent_turn_ledger().turn(&original.turn_id) else {
+        let Some(live_turn) = self.agent_turn_ledger().turn(turn_id) else {
             return false;
         };
-        if !self
-            .select_budget_bubblewrap_workload_plan(live_turn)
-            .is_ok_and(|current| current == *candidate)
-            || self
-                .ensure_new_pane_shell_input_owner(&marker, Some(candidate.endpoint()))
-                .is_err()
-        {
+        // Revalidation can revoke readiness without replacing the entry.
+        if !self.runtime_budget_membership_is_ready(live_turn) {
             return false;
         }
-        let consumed = reservation
+        self.select_budget_bubblewrap_workload_plan(live_turn)
+            .is_ok_and(|current| current == *permit.candidate)
+            && self
+                .ensure_new_pane_shell_input_owner(
+                    &permit.marker,
+                    Some(permit.candidate.endpoint()),
+                )
+                .is_ok()
+    }
+
+    /// Requalifies and consumes this permit by value. Until transfer is wired,
+    /// this is an inert checkpoint; it cannot register a transaction or send.
+    #[allow(dead_code, reason = "workload grant transport remains staged")]
+    pub(crate) fn consume_budget_pane_workload_permit(
+        &self,
+        mut permit: RuntimeBudgetPaneWorkloadPermit,
+    ) -> bool {
+        if !self.budget_pane_workload_permit_is_current(&permit) {
+            return false;
+        }
+        let consumed = permit
+            .reservation
             .intent
             .0
             .compare_exchange(2, 3, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok();
-        reservation.handed_off = consumed;
+        permit.reservation.handed_off = consumed;
         consumed
     }
 
