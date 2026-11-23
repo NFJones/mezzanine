@@ -30,6 +30,13 @@ async fn budget_maintenance_rotates_past_an_independent_exhausted_root() {
     Box::pin(qualify_independent_scheduler_release()).await;
 }
 
+#[tokio::test]
+async fn budget_scheduler_release_preserves_authenticated_pause_in_both_orders() {
+    for budget_first in [true, false] {
+        Box::pin(qualify_scheduler_pause_release(budget_first)).await;
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReleaseMode {
     Explicit,
@@ -112,6 +119,117 @@ async fn observe_hold_and_retire_fixture_turn(
         );
     }
     assert!(service.runtime_agent_surface_blocked_panes().is_empty());
+}
+
+/// Observe a real policy lift without relying on the maintenance scan, which
+/// deliberately skips human-paused turns. The scheduler must still honor Pause.
+async fn qualify_scheduler_pause_release(budget_first: bool) {
+    use crate::storage::token_usage::budget::operations::BudgetPolicyOperation;
+    use crate::storage::token_usage::new_token_usage_event_id;
+    use mez_agent::token_budget::BudgetOverride;
+
+    let Prepared {
+        mut service,
+        dispatch,
+        store,
+        member,
+        mut root,
+    } = prepared_case(BudgetLimits {
+        input: TokenLimit::Limited(0),
+        output: TokenLimit::Unlimited,
+    })
+    .await;
+    let primary = service
+        .session()
+        .clients()
+        .iter()
+        .find(|client| service.session().is_attached_primary(&client.id))
+        .unwrap()
+        .id
+        .clone();
+    let original = dispatch.turn.clone();
+    drop(dispatch);
+    observe_hold_and_retire_fixture_turn(&mut service, &original).await;
+    service
+        .execute_agent_shell_command(&primary, "retain a paused scheduler prompt")
+        .unwrap();
+    let [queued] = service.agent_scheduler().queued_turns().collect::<Vec<_>>()[..] else {
+        panic!("expected one scheduler-held prompt");
+    };
+    let turn = queued.turn_id.clone();
+    service.cancel_agent_session_title_task(&member.conversation);
+    let target = service
+        .capture_agent_lifecycle_target(&primary, &original.pane_id)
+        .unwrap();
+    assert_eq!(target.turn_id.as_deref(), Some(turn.as_str()));
+    let generation = service
+        .pause_agent_lifecycle_target(&primary, &target)
+        .unwrap();
+    assert!(service.agent_turn_is_human_paused(&turn));
+    assert!(service.budget_activity_has_only_numeric_hold_for_tests(&turn));
+
+    let resume = |service: &mut RuntimeSessionService| {
+        assert!(
+            service
+                .resume_agent_lifecycle_target(&primary, &target, generation)
+                .unwrap()
+        );
+    };
+    if !budget_first {
+        resume(&mut service);
+        assert!(!service.agent_turn_is_human_paused(&turn));
+        assert!(service.budget_activity_has_only_numeric_hold_for_tests(&turn));
+        assert_eq!(
+            service.agent_turn_ledger().turn(&turn).unwrap().state,
+            AgentTurnState::Queued
+        );
+        assert!(service.pending_agent_provider_tasks().is_empty());
+    }
+
+    tokio::task::spawn_blocking(move || {
+        store.commit_budget_policy(&BudgetPolicyOperation {
+            id: new_token_usage_event_id(),
+            namespace: member.namespace,
+            root: member.root,
+            input: Some(BudgetOverride::Explicit(TokenLimit::Unlimited)),
+            output: None,
+        })
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let work = service
+        .prepare_budget_activity_read(&turn)
+        .unwrap()
+        .unwrap();
+    let read = tokio::task::spawn_blocking(move || work.execute())
+        .await
+        .unwrap();
+    assert!(service.apply_budget_activity_read(*read));
+    assert!(service.budget_activity_observed_unlimited_input_for_tests(&turn));
+    let started = service.start_ready_agent_turns().unwrap();
+    if budget_first {
+        assert_eq!(started, 0);
+        assert!(service.agent_turn_is_human_paused(&turn));
+        assert_eq!(
+            service.agent_turn_ledger().turn(&turn).unwrap().state,
+            AgentTurnState::Queued
+        );
+        assert!(service.pending_agent_provider_tasks().is_empty());
+        resume(&mut service);
+    } else {
+        assert_eq!(started, 1);
+    }
+    assert!(!service.agent_turn_is_human_paused(&turn));
+    assert_eq!(service.start_ready_agent_turns().unwrap(), 0);
+    let pending = service.pending_agent_provider_tasks();
+    let [offer] = pending.as_slice() else {
+        panic!("expected one provider task for the released prompt");
+    };
+    assert_eq!(offer.turn_id, turn);
+    service.terminate_all_pane_processes().unwrap();
+    drop(service);
+    root.cleanup();
 }
 
 async fn qualify_single_scheduler_release(
