@@ -701,12 +701,18 @@ impl RuntimeSessionService {
         );
 
         self.retain_native_canonical_context(key, &turn, &mut execution, &settled_results)?;
-        self.native_completion_phase(key, NativeCompletionPhase::HooksEntered)?;
-        self.run_configured_completed_hooks(
-            HookEvent::PostShellCommand,
-            &runtime_post_shell_hook_payload(&turn, &action, &result, exit_code.unwrap_or(0)),
-        )?;
-        self.native_completion_phase(key, NativeCompletionPhase::HooksAccepted)?;
+        let hook_payload =
+            runtime_post_shell_hook_payload(&turn, &action, &result, exit_code.unwrap_or(0));
+        if self.native_completion_has_staged_budget_claim(key)? {
+            // The original shell grant does not authorize new subprocess or
+            // pane work. Skipping unclaimed observers is not hook acceptance.
+            let diagnostic = self.diagnose_unclaimed_staged_post_shell_hooks(&hook_payload);
+            self.note_native_publication_error(key, diagnostic);
+        } else {
+            self.native_completion_phase(key, NativeCompletionPhase::HooksEntered)?;
+            self.run_configured_completed_hooks(HookEvent::PostShellCommand, &hook_payload)?;
+            self.native_completion_phase(key, NativeCompletionPhase::HooksAccepted)?;
+        }
         let shell_view = self.agent_shell_view_enabled(&turn.pane_id);
         if shell_view && !combined_output.trim().is_empty() {
             let publication = self.queue_ordered_provider_result_source(

@@ -55,6 +55,8 @@ pub(super) struct NativeCompletionReceipt {
     expected_command: Option<String>,
     started_at_unix_ms: u64,
     probe_only: bool,
+    /// Captured from the actor-issued dispatch, not from its worker reply.
+    staged_budget_claim: bool,
     pub(super) phase: NativeCompletionPhase,
     pub(super) raw: Option<Box<RuntimeNativeShellOutcome>>,
     pub(super) failure: Option<Box<MezError>>,
@@ -210,6 +212,10 @@ impl RuntimeSessionService {
                 expected_command: Some(dispatch.request.transaction.command.clone()),
                 started_at_unix_ms: dispatch.started_at_unix_ms,
                 probe_only: dispatch.capability_probe_only,
+                staged_budget_claim: dispatch
+                    .budget_claim
+                    .as_ref()
+                    .is_some_and(|claim| claim.transferred()),
                 phase: NativeCompletionPhase::Issued,
                 raw: None,
                 failure: None,
@@ -307,6 +313,19 @@ impl RuntimeSessionService {
             .get(key)
             .and_then(|receipt| receipt.raw.as_deref())
             .ok_or_else(|| MezError::invalid_state("retained native outcome is unavailable"))
+    }
+
+    /// Reads the issuance domain even after canonical transfer drops raw output.
+    pub(in crate::runtime::agent) fn native_completion_has_staged_budget_claim(
+        &self,
+        key: &NativeCompletionKey,
+    ) -> Result<bool> {
+        self.agent
+            .completion_settlements
+            .native
+            .get(key)
+            .map(|receipt| receipt.staged_budget_claim)
+            .ok_or_else(|| MezError::invalid_state("native completion owner is unavailable"))
     }
 
     /// Records one native phase transfer; only actual canonical/context or
@@ -504,6 +523,7 @@ mod tests {
                 expected_command: Some(command.into()),
                 started_at_unix_ms: 7,
                 probe_only: false,
+                staged_budget_claim: false,
                 phase: NativeCompletionPhase::Issued,
                 raw: None,
                 failure: None,

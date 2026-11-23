@@ -222,6 +222,28 @@ impl RuntimeSessionService {
         Ok(())
     }
 
+    /// A staged native shell receipt can settle, but it carries no grant for
+    /// new post-shell handlers. Planning is only for a bounded diagnostic;
+    /// neither planning nor publication can be used as a handler witness.
+    pub(super) fn diagnose_unclaimed_staged_post_shell_hooks(
+        &mut self,
+        payload: &str,
+    ) -> Result<()> {
+        let plan = plan_event(
+            self.integration.hook_definitions(),
+            HookEvent::PostShellCommand,
+            payload,
+        )?;
+        if !plan.plans.is_empty() {
+            self.append_lifecycle_event(EventKind::HookFailed, serde_json::json!({
+                "hook_event": "post_shell_command", "failure_kind": "policy_denied",
+                "retryable": false,
+                "message": "post-shell hooks are unsupported for staged native shell completion; no handler ran",
+            }).to_string())?;
+        }
+        Ok(())
+    }
+
     /// Diagnoses frozen original filesystem completion plans without entering
     /// executable paths. Completion incompatibility never rolls back effects.
     /// Original ownership remains in each plan's semantic payload; stale pane

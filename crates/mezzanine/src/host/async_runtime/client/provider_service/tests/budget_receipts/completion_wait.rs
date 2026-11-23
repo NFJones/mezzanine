@@ -915,6 +915,13 @@ async fn qualify(mode: CompletionCase) {
         dispatch.permission_policy.set_approval_bypass(false);
         dispatch.permission_policy.approval_policy = mez_agent::ApprovalPolicy::Ask;
     }
+    if mode == CompletionCase::NativeClaimBeforeRecross {
+        let mut layers = service.config_layers().to_vec();
+        layers[0].text.push_str(
+            "\n[hooks.post_shell_observer]\nevent=\"post_shell_command\"\nprogram=\"/missing/post-shell-observer\"\n",
+        );
+        service.replace_config_layers_async(layers).await.unwrap();
+    }
     // Keep the real disposable PTY under this test's ownership. The actor
     // must queue any transfer to this exact generation; never run its bytes.
     let mut pane = if mode == CompletionCase::PaneContainment || pane_approval || pane_bubblewrap {
@@ -1882,6 +1889,11 @@ async fn qualify(mode: CompletionCase) {
                         return Err("fault did not retain outstanding native custody".to_owned());
                     }
                     recorded.map_err(|error| error.to_string())?;
+                    if mode == CompletionCase::NativeClaimBeforeRecross
+                        && !handle.drain_hook_side_effects(64).await.unwrap().is_empty()
+                    {
+                        return Err("issued native shell claim admitted a new post-shell hook after recross".to_owned());
+                    }
                     if handle.claim_native_shell_action(turn.clone(), action.clone()).await.unwrap().is_some() {
                         return Err("native candidate was claimable twice".to_owned());
                     }
