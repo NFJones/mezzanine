@@ -3,8 +3,8 @@
 use super::super::completion::CompletionSettlementDisposition;
 use super::super::outcome::RuntimeTerminalActionObservations;
 use super::super::{
-    AgentTurnExecution, AgentTurnRecord, AgentTurnState, EventKind, ModelProfile,
-    ModelTokenUsageKey, Result, RuntimeSessionService, TaskState, current_unix_millis, json_escape,
+    AgentTurnExecution, AgentTurnRecord, AgentTurnState, ModelProfile, ModelTokenUsageKey, Result,
+    RuntimeSessionService, TaskState, current_unix_millis, json_escape,
     runtime_agent_execution_failure_error, runtime_agent_execution_prompt_display_lines,
     runtime_agent_turn_state_from_action_results, runtime_agent_turn_state_name,
     runtime_execution_ready_for_provider_continuation,
@@ -1688,8 +1688,9 @@ impl RuntimeSessionService {
         } else {
             execution.terminal_state
         };
-        self.append_lifecycle_event(
-            EventKind::AgentStatus,
+        self.append_provider_outcome_status(
+            turn_id,
+            reported_state,
             format!(
                 r#"{{"pane_id":"{}","agent_prompt_turn":"{}","state":"{}","provider":"{}","action_results":{},"shell_actions_dispatched":{},"transcript_entries":{}}}"#,
                 json_escape(&turn.pane_id),

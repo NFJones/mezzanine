@@ -269,6 +269,102 @@ fn budget_permission_request_hooks_do_not_admit_unclaimed_work() {
     }
 }
 
+/// Terminal result reporting is not authority for a new executable observer.
+#[tokio::test]
+async fn budget_provider_terminal_report_does_not_offer_unclaimed_stop_hook() {
+    for (staged, colliding_name) in [(true, false), (true, true), (false, false)] {
+        let mut service = test_runtime_service();
+        service.use_hook_effect_adapter();
+        service.set_agent_shell_mode_override("%1", Some(crate::runtime::config::ShellMode::Pane));
+        service
+            .agent_shell_store_mut()
+            .enter_or_resume("%1")
+            .unwrap();
+        let started = service
+            .start_agent_prompt_turn("%1", "inspect terminal reporting")
+            .unwrap();
+        service.remove_pending_agent_provider_task(&started.turn_id);
+        let turn = service
+            .agent_turn_ledger()
+            .turn(&started.turn_id)
+            .unwrap()
+            .clone();
+        let mut profile = service
+            .agent_turn_model_profile(&turn.turn_id)
+            .unwrap()
+            .clone();
+        if colliding_name {
+            profile.provider = "turn_started".into();
+        }
+        // Install the start observer only after the turn has actually started.
+        service.replace_config_layers(vec![ConfigLayer {
+            name: "primary".into(), path: None, format: ConfigFormat::Toml,
+            scope: ConfigScope::Primary, trusted: true,
+            text: "[hooks.stop_observer]\nevent='agent_turn_stop'\nprogram='/missing/stop-observer'\n[hooks.start_observer]\nevent='agent_turn_start'\nprogram='/missing/start-observer'\n".into(),
+        }]).unwrap();
+        service.control.replace_event_log(Some(
+            crate::protocol::event::EventLog::new(100, 8192).unwrap(),
+        ));
+        if staged {
+            service.enable_runtime_budget_membership_for_tests();
+        }
+        let response = runtime_say_response(&turn.turn_id, "fixture complete", true);
+        let action = &response.action_batch.as_ref().unwrap().actions[0];
+        let result = mez_agent::ActionResult::succeeded(
+            &turn,
+            action,
+            vec!["fixture complete".into()],
+            None,
+        );
+        let execution = mez_agent::AgentTurnExecution {
+            request: runtime_model_request_fixture_for_agent(&turn.turn_id, &turn.agent_id),
+            response,
+            latest_response_usage: Default::default(),
+            routing_token_usage_by_model: Default::default(),
+            action_results: vec![result],
+            final_turn: true,
+            terminal_state: AgentTurnState::Completed,
+        };
+        let settled = service
+            .apply_agent_provider_execution_async_for_tests(&turn, &profile, execution)
+            .await
+            .unwrap();
+        assert_eq!(settled.terminal_state, AgentTurnState::Completed);
+        assert_eq!(
+            service
+                .agent_turn_ledger()
+                .turn(&turn.turn_id)
+                .unwrap()
+                .state,
+            AgentTurnState::Completed
+        );
+        let records = service
+            .control
+            .event_log()
+            .unwrap()
+            .replay_for(&EventAudience::SessionView);
+        let completed = records
+            .iter()
+            .filter(|event| event.kind == EventKind::AgentStatus)
+            .filter_map(|event| serde_json::from_str::<serde_json::Value>(&event.payload).ok())
+            .filter(|payload| {
+                payload["agent_prompt_turn"] == turn.turn_id.as_str()
+                    && payload["state"] == "completed"
+                    && payload["provider"] == profile.provider.as_str()
+            })
+            .count();
+        assert_eq!(
+            completed, 1,
+            "staged={staged}, colliding_name={colliding_name}"
+        );
+        assert_eq!(
+            service.drain_program_hook_transition().side_effects.len(),
+            usize::from(!staged),
+            "staged={staged}, colliding_name={colliding_name}"
+        );
+    }
+}
+
 /// Legacy shell-shaped patch payloads still identify semantic ownership before
 /// dispatch; prompt/start/stop handlers cannot become hidden process prerequisites.
 #[test]

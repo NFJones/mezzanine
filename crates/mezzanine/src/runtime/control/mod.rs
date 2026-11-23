@@ -1717,16 +1717,46 @@ impl RuntimeSessionService {
         kind: EventKind,
         payload: String,
     ) -> Result<()> {
+        self.append_session_lifecycle_record(kind, &payload)?;
+        if let Some(hook_event) = runtime_hook_event_for_lifecycle(kind, &payload) {
+            self.run_configured_completed_hooks(hook_event, &payload)?;
+        }
+        Ok(())
+    }
+
+    /// Publishes the autonomous provider outcome independently of executable
+    /// stop observers. The human Stop path uses ordinary lifecycle publication.
+    pub(super) fn append_provider_outcome_status(
+        &mut self,
+        turn_id: &str,
+        state: mez_agent::AgentTurnState,
+        payload: String,
+    ) -> Result<()> {
+        if !self.runtime_budget_assembly_enabled() {
+            return self.append_lifecycle_event(EventKind::AgentStatus, payload);
+        }
+        self.append_session_lifecycle_record(EventKind::AgentStatus, &payload)?;
+        // A provider name (or another JSON value) cannot select a hook. Only
+        // the typed outcome determines whether a staged stop diagnostic applies.
+        if matches!(
+            state,
+            mez_agent::AgentTurnState::Completed | mez_agent::AgentTurnState::Failed
+        ) {
+            let diagnostic =
+                self.diagnose_unclaimed_staged_completed_hooks(HookEvent::AgentTurnStop, &payload);
+            self.note_completion_optional_error(turn_id, diagnostic);
+        }
+        Ok(())
+    }
+
+    fn append_session_lifecycle_record(&mut self, kind: EventKind, payload: &str) -> Result<()> {
         if let Some(event_log) = self.control.event_log_mut() {
             event_log.append(
                 kind,
                 Some(self.session.id.to_string()),
                 EventVisibility::SessionView,
-                payload.clone(),
+                payload.to_owned(),
             )?;
-        }
-        if let Some(hook_event) = runtime_hook_event_for_lifecycle(kind, &payload) {
-            self.run_configured_completed_hooks(hook_event, &payload)?;
         }
         Ok(())
     }
