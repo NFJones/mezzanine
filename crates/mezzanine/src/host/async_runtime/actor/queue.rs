@@ -96,6 +96,7 @@ impl AsyncRuntimeSessionActor {
             | RuntimeTimerKind::Bootstrap
             | RuntimeTimerKind::PathResolution
             | RuntimeTimerKind::BudgetBubblewrapCapabilityProbe
+            | RuntimeTimerKind::BudgetPaneWorkload
             | RuntimeTimerKind::FocusedShellHook => {
                 if scheduled {
                     self.timers.shell_transactions.insert(key.clone());
@@ -946,7 +947,7 @@ impl AsyncRuntimeSessionActor {
         Ok(queued)
     }
 
-    /// A staged probe keeps its registered deadline even if its timer does not
+    /// A staged transaction keeps its registered deadline even if its timer does not
     /// fit yet. Refill from live transactions, never by replaying the claim.
     pub(super) fn queue_fitting_budget_readiness_timers(&mut self) -> Result<()> {
         let capacity = self.available_committed_side_effect_capacity();
@@ -958,7 +959,12 @@ impl AsyncRuntimeSessionActor {
             .into_iter()
             .filter(|effect| {
                 matches!(effect, RuntimeSideEffect::ScheduleTimer { key, .. }
-                if matches!(key.kind, RuntimeTimerKind::ReadinessProbe | RuntimeTimerKind::PathResolution | RuntimeTimerKind::BudgetBubblewrapCapabilityProbe))
+                    | RuntimeSideEffect::ScheduleTimerAt { key, .. }
+                if matches!(key.kind,
+                    RuntimeTimerKind::ReadinessProbe
+                        | RuntimeTimerKind::PathResolution
+                        | RuntimeTimerKind::BudgetBubblewrapCapabilityProbe
+                        | RuntimeTimerKind::BudgetPaneWorkload))
             })
             .take(capacity)
             .collect();
@@ -1148,7 +1154,13 @@ impl AsyncRuntimeSessionActor {
             )
             .side_effects
             .into_iter()
-            .filter(|effect| matches!(effect, RuntimeSideEffect::ScheduleTimer { .. }))
+            .filter(|effect| {
+                matches!(
+                    effect,
+                    RuntimeSideEffect::ScheduleTimer { .. }
+                        | RuntimeSideEffect::ScheduleTimerAt { .. }
+                )
+            })
             .collect()
     }
 

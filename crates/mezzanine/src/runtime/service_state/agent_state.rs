@@ -601,6 +601,8 @@ pub enum RuntimeShellTransactionTimerKind {
     BubblewrapCapabilityProbe,
     /// Writer-granted Bubblewrap capability probe timeout.
     BudgetBubblewrapCapabilityProbe,
+    /// Writer-granted pane workload timeout.
+    BudgetPaneWorkload,
     /// Seatbelt runtime-profile capability probe timeout.
     SeatbeltCapabilityProbe,
     /// Focused-shell hook marker timeout.

@@ -15,11 +15,30 @@ impl RuntimeSessionService {
         &mut self,
         now_unix_ms: u64,
     ) -> Result<usize> {
+        self.expire_shell_transactions(now_unix_ms, None)
+    }
+
+    /// Expires only the staged workload registration named by a timer worker.
+    pub(super) fn expire_shell_transactions(
+        &mut self,
+        now_unix_ms: u64,
+        workload: Option<&super::RuntimeTimerKey>,
+    ) -> Result<usize> {
         let expired = self
             .process
             .running_shell_transactions
             .iter()
             .filter_map(|(marker, transaction)| {
+                if let Some(key) = workload
+                    && (marker != &key.owner_id
+                        || transaction.started_at_unix_ms != key.generation
+                        || !matches!(
+                            transaction.kind,
+                            RunningShellTransactionKind::BudgetAgentAction { .. }
+                        ))
+                {
+                    return None;
+                }
                 if self.agent_turn_is_human_paused(&transaction.turn_id)
                     && self.native_shell_marker_has_worker_owner(marker)
                     && !self

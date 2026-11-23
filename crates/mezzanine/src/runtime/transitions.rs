@@ -926,6 +926,8 @@ pub enum RuntimeTimerKind {
     PathResolution,
     /// Writer-granted Bubblewrap capability probe timeout.
     BudgetBubblewrapCapabilityProbe,
+    /// Writer-granted pane workload timeout.
+    BudgetPaneWorkload,
     /// Focused-shell hook timeout.
     FocusedShellHook,
     /// Attached terminal resize debounce.

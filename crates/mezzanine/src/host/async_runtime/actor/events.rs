@@ -750,9 +750,8 @@ impl AsyncRuntimeSessionActor {
         &mut self,
         timer: TimerEvent,
     ) -> Result<RuntimeTransition> {
-        if runtime_timer_kind_is_shell_transaction(timer.key.kind) {
-            self.timers.shell_transactions.remove(&timer.key);
-        }
+        let tracked = runtime_timer_kind_is_shell_transaction(timer.key.kind)
+            && self.timers.shell_transactions.remove(&timer.key);
         match timer.key.kind {
             RuntimeTimerKind::ShellTransaction
             | RuntimeTimerKind::ReadinessProbe
@@ -763,6 +762,21 @@ impl AsyncRuntimeSessionActor {
                 let mut transition = self
                     .service
                     .apply_shell_transaction_timer_transition(timer.now_ms)?;
+                if !transition.applied {
+                    transition
+                        .side_effects
+                        .extend(self.shell_transaction_timer_side_effects());
+                }
+                Ok(transition)
+            }
+            RuntimeTimerKind::BudgetPaneWorkload => {
+                if !tracked {
+                    self.record_ignored_timer_event();
+                    return Ok(RuntimeTransition::default());
+                }
+                let mut transition = self
+                    .service
+                    .apply_budget_pane_workload_timer_transition(&timer.key, timer.now_ms)?;
                 if !transition.applied {
                     transition
                         .side_effects

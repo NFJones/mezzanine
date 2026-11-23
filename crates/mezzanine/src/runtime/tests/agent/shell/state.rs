@@ -3488,6 +3488,119 @@ fn runtime_budget_pane_terminal_output_uses_original_adapter() {
     )).count(), 1);
 }
 
+/// An issued workload's deadline is recovered from its live registration,
+/// not by requesting another writer grant or reissuing pane input.
+#[tokio::test(start_paused = true)]
+async fn runtime_budget_pane_terminal_timer_recovers_after_actor_drain() {
+    use crate::host::async_runtime::{
+        AsyncRuntimeActorConfig, AsyncRuntimeSessionActor, AsyncRuntimeSideEffectServiceConfig,
+        run_async_runtime_timer_side_effect_service,
+    };
+    use crate::runtime::{
+        RuntimeEvent, RuntimeEventBatch, RuntimeTimerKey, RuntimeTimerKind, TimerEvent,
+    };
+    use std::time::Duration;
+
+    let (mut service, turn_id, action_id) = sandbox_fallback_execution_service();
+    register_dispatch_fixture_chronology(&mut service, &turn_id);
+    service.enable_runtime_budget_membership_for_tests();
+    let mut process = service.take_running_pane_process_for_adapter("%1").unwrap();
+    let marker = "budget-pane-timer-pressure";
+    let mut transaction = sandbox_bypass_settlement_transaction(&turn_id, &action_id);
+    transaction.kind = RunningShellTransactionKind::BudgetAgentAction {
+        owner: Box::new(service.capture_budget_pane_occurrence_for_tests(&turn_id)),
+    };
+    transaction.started_at_unix_ms = crate::runtime::current_unix_millis();
+    transaction.timeout_ms = Some(30_000);
+    let deadline = transaction.started_at_unix_ms + 30_000;
+    let key = RuntimeTimerKey::new(
+        RuntimeTimerKind::BudgetPaneWorkload,
+        marker,
+        transaction.started_at_unix_ms,
+    );
+    service.register_running_shell_transaction(marker.into(), transaction, false);
+    service.retain_issued_pane_audit_refusal_for_tests(&turn_id);
+    let _ = service.drain_pane_io_transition();
+    let (handle, mut actor) = AsyncRuntimeSessionActor::new(
+        service,
+        AsyncRuntimeActorConfig {
+            side_effect_buffer: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    actor.seed_budget_timer_pressure_for_tests(
+        RuntimeTimerKey::new(RuntimeTimerKind::PanePipeHealth, "workload-pressure", 1),
+        0,
+    );
+    let control = async {
+        let first = handle.drain_timer_side_effects(1).await.unwrap();
+        let filler = handle.drain_timer_side_effects(1).await.unwrap();
+        // The first drain admits the workload timer. Hold it in the actor
+        // queue past the entire original allowance before offering it.
+        tokio::time::advance(Duration::from_secs(31)).await;
+        let mut stale = RuntimeEventBatch::new();
+        stale.push(RuntimeEvent::Timer(TimerEvent {
+            key: RuntimeTimerKey::new(key.kind, marker, key.generation - 1),
+            now_ms: deadline,
+        }));
+        let stale = handle.submit_runtime_events(stale).await.unwrap();
+        // Tokio time is paused but scheduling sampled real wall time. Start
+        // the worker's Unix epoch at the already-due point in this fixture.
+        // One poll cannot wait for any newly restarted relative delay.
+        let worker = run_async_runtime_timer_side_effect_service(
+            &handle,
+            AsyncRuntimeSideEffectServiceConfig {
+                max_polls: 1,
+                ..Default::default()
+            },
+            deadline + 1_000,
+            |_, _| false,
+        )
+        .await;
+        let mut duplicate = RuntimeEventBatch::new();
+        duplicate.push(RuntimeEvent::Timer(TimerEvent {
+            key: key.clone(),
+            now_ms: deadline + 1_000,
+        }));
+        let duplicate = handle.submit_runtime_events(duplicate).await.unwrap();
+        let remaining = handle.drain_timer_side_effects(8).await.unwrap();
+        handle.shutdown().await.unwrap();
+        (first, filler, stale, worker, duplicate, remaining)
+    };
+    let ((first, filler, stale, worker, duplicate, remaining), exit) =
+        tokio::join!(control, actor.run());
+    let retired = exit.service.running_shell_transaction(marker).is_none();
+    let status = exit
+        .service
+        .agent_turn_executions()
+        .get(&turn_id)
+        .map(|execution| execution.action_results[0].status);
+    process
+        .terminate(std::time::Duration::from_millis(100))
+        .unwrap();
+
+    let is_workload_timer = |effect: &RuntimeSideEffect| {
+        matches!(effect, RuntimeSideEffect::ScheduleTimer { key, .. }
+            | RuntimeSideEffect::ScheduleTimerAt { key, .. }
+            if key.kind == RuntimeTimerKind::BudgetPaneWorkload)
+    };
+    assert_eq!(first.len(), 1);
+    assert_eq!(filler.len(), 1);
+    assert!(!first.iter().chain(&filler).any(is_workload_timer));
+    assert_eq!(stale.applied, 0);
+    let worker = worker.unwrap();
+    // The committed queue can also contain reserve-capacity fillers. These
+    // relative timers start at worker receipt and cannot fire in this poll.
+    assert_eq!(worker.drained, worker.scheduled);
+    assert_eq!(worker.fired, 1, "queue residence must not renew the timer");
+    assert_eq!(worker.applied_events, 1);
+    assert_eq!(duplicate.applied, 0);
+    assert!(!remaining.iter().any(is_workload_timer));
+    assert!(retired);
+    assert_eq!(status, Some(ActionStatus::TimedOut));
+}
+
 /// Offers, grants, and activates one approved one-shot unsandboxed retry.
 fn arm_sandbox_bypass_for_action(
     service: &mut RuntimeSessionService,

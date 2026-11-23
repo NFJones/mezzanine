@@ -204,6 +204,29 @@ impl RuntimeSessionService {
         })
     }
 
+    /// Applies a staged workload firing only to its original registration.
+    /// Current admission and endpoint readiness are not settlement authority.
+    pub(crate) fn apply_budget_pane_workload_timer_transition(
+        &mut self,
+        key: &RuntimeTimerKey,
+        now_unix_ms: u64,
+    ) -> Result<RuntimeTransition> {
+        let Some(transaction) = self.running_shell_transaction(&key.owner_id) else {
+            return Ok(RuntimeTransition::default());
+        };
+        let pane_ids = [transaction.pane_id.clone()];
+        if self.expire_shell_transactions(now_unix_ms, Some(key))? == 0 {
+            return Ok(RuntimeTransition::default());
+        }
+        Ok(RuntimeTransition {
+            applied: true,
+            side_effects: self.render_effects_for_clients_projecting_panes(
+                &pane_ids,
+                RenderInvalidationReason::FullRedraw,
+            ),
+        })
+    }
+
     /// Returns the panes whose currently retained timer-owned state is due.
     ///
     /// The snapshot is taken before expiry mutates the owner maps so targeted
@@ -354,6 +377,7 @@ impl RuntimeSessionService {
         active_keys: &HashSet<RuntimeTimerKey>,
         now_ms: u64,
     ) -> RuntimeTransition {
+        let monotonic_now = tokio::time::Instant::now();
         let desired = self
             .running_shell_transaction_timers()
             .into_iter()
@@ -378,6 +402,9 @@ impl RuntimeSessionService {
                         }
                         RuntimeShellTransactionTimerKind::BudgetBubblewrapCapabilityProbe => {
                             RuntimeTimerKind::BudgetBubblewrapCapabilityProbe
+                        }
+                        RuntimeShellTransactionTimerKind::BudgetPaneWorkload => {
+                            RuntimeTimerKind::BudgetPaneWorkload
                         }
                         RuntimeShellTransactionTimerKind::SeatbeltCapabilityProbe => {
                             RuntimeTimerKind::ShellTransaction
@@ -432,7 +459,17 @@ impl RuntimeSessionService {
                 .filter(|(key, _)| {
                     !active_keys.contains(key) && !retained_bootstrap_timers.contains_key(key)
                 })
-                .map(|(key, delay_ms)| RuntimeSideEffect::ScheduleTimer { key, delay_ms }),
+                .map(|(key, delay_ms)| {
+                    if key.kind == RuntimeTimerKind::BudgetPaneWorkload {
+                        // The timer worker must not restart this delay after a queue wait.
+                        RuntimeSideEffect::ScheduleTimerAt {
+                            key,
+                            deadline: monotonic_now + std::time::Duration::from_millis(delay_ms),
+                        }
+                    } else {
+                        RuntimeSideEffect::ScheduleTimer { key, delay_ms }
+                    }
+                }),
         );
         RuntimeTransition {
             applied: false,

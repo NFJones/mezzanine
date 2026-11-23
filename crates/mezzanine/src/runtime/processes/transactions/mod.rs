@@ -325,9 +325,11 @@ fn runtime_shell_transaction_timer_kind(
     kind: &RunningShellTransactionKind,
 ) -> RuntimeShellTransactionTimerKind {
     match kind {
-        RunningShellTransactionKind::AgentAction { .. }
-        | RunningShellTransactionKind::BudgetAgentAction { .. } => {
+        RunningShellTransactionKind::AgentAction { .. } => {
             RuntimeShellTransactionTimerKind::AgentAction
+        }
+        RunningShellTransactionKind::BudgetAgentAction { .. } => {
+            RuntimeShellTransactionTimerKind::BudgetPaneWorkload
         }
         RunningShellTransactionKind::FocusedShellHook => {
             RuntimeShellTransactionTimerKind::FocusedShellHook
