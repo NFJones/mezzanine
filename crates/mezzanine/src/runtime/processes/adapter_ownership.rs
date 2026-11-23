@@ -188,6 +188,16 @@ impl RuntimeSessionService {
             .take_leased_pane_io_effect(instance, owner, allow_dispatch)
     }
 
+    /// Takes a source-owned cancellation without advancing ordinary input.
+    pub(crate) fn take_exact_shell_input_cancellation(
+        &mut self,
+        instance: &PaneProcessInstance,
+        marker: &str,
+    ) -> bool {
+        self.persistence
+            .take_exact_shell_input_cancellation(instance, marker)
+    }
+
     /// Seeds deferred dispatch custody without starting a process in actor tests.
     ///
     /// The supplied effect is never execution or process-identity evidence; tests

@@ -7,7 +7,7 @@
 //! return; this borrowing service itself leaves the driver with its caller.
 
 use super::delivery::{
-    PendingShellInputDelivery, filter_shell_input_acknowledgements,
+    PendingShellInputDelivery, ShellInputDeliveryTarget, filter_shell_input_acknowledgements,
     shell_input_acknowledgement_count,
 };
 use super::helpers::{
@@ -16,9 +16,9 @@ use super::helpers::{
 };
 use super::{
     AsyncPaneProcessDriver, AsyncPaneProcessIo, AsyncPaneProcessServiceConfig,
-    AsyncPaneProcessServiceReport, AsyncRuntimeSessionHandle, Duration, Instant, PaneEvent, Result,
-    RuntimeEvent, RuntimeEventBatch, RuntimeLifecycleState, RuntimeSideEffect, VecDeque,
-    is_terminal_runtime_lifecycle_state, sleep,
+    AsyncPaneProcessServiceReport, AsyncRuntimeSessionHandle, Duration, Instant, PaneEvent,
+    PaneProcessInstance, PaneProcessIoEffect, Result, RuntimeEvent, RuntimeEventBatch,
+    RuntimeLifecycleState, RuntimeSideEffect, VecDeque, is_terminal_runtime_lifecycle_state, sleep,
 };
 
 /// Runs one combined pane process worker until stopped.
@@ -127,6 +127,26 @@ where
             }
         }
 
+        // An ACK-paced delivery may remain here without making another write.
+        // Observe its exact cancellation even if ordinary drain capacity or a
+        // later lease keeps the cancellation in its original queue.
+        let cancelled_waiting_delivery = if pending_shell_input
+            .as_ref()
+            .is_some_and(|delivery| delivery.is_waiting())
+        {
+            poll_exact_shell_input_cancellation(
+                handle,
+                driver,
+                &mut pending_shell_input,
+                &mut pending_pane_io_side_effects,
+                &mut report,
+            )
+            .await?
+        } else {
+            false
+        };
+        made_progress |= cancelled_waiting_delivery;
+
         if pending_shell_input
             .as_ref()
             .is_some_and(|delivery| delivery.timed_out(Instant::now()))
@@ -173,7 +193,8 @@ where
             }
         }
 
-        let effects = if pending_shell_input.is_some() {
+        let mut from_actor = false;
+        let effects = if pending_shell_input.is_some() || cancelled_waiting_delivery {
             let actor_effects = if let Some(instance) = driver.process_instance().cloned() {
                 handle
                     .drain_pane_process_io_side_effects(instance, config.drain_limit)
@@ -189,9 +210,11 @@ where
                     config.drain_limit,
                 )
             } else {
+                from_actor = true;
                 actor_effects
             }
         } else if pending_pane_io_side_effects.is_empty() {
+            from_actor = true;
             if let Some(instance) = driver.process_instance().cloned() {
                 handle
                     .drain_pane_process_io_side_effects(instance, config.drain_limit)
@@ -208,6 +231,52 @@ where
             )
         };
         let mut effects = VecDeque::from(effects);
+        let had_active_delivery = pending_shell_input.is_some() || cancelled_waiting_delivery;
+        // A drain can include a cancellation behind priority input or a lease
+        // control. Consume exact cancels before buffering or writing any of
+        // this batch; preserve the relative order of all surviving effects.
+        let mut cancellations = Vec::new();
+        effects.retain(|effect| {
+            if let RuntimeSideEffect::PaneProcessIo {
+                instance,
+                effect:
+                    PaneProcessIoEffect::CancelShellInput {
+                        delivery_id,
+                        exact_process: true,
+                    },
+            } = effect
+            {
+                if process_instance.as_ref() == Some(instance) {
+                    cancellations.push(delivery_id.clone());
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if let Some(instance) = &process_instance {
+            for marker in cancellations {
+                effects.retain(|effect| !is_exact_shell_write(effect, instance, &marker));
+                retract_local_shell_input(
+                    handle,
+                    driver,
+                    instance,
+                    &marker,
+                    &mut pending_shell_input,
+                    &mut pending_pane_io_side_effects,
+                    &mut report,
+                )
+                .await?;
+                made_progress = true;
+            }
+        }
+        // The actor drain was taken while a delivery was active. If an exact
+        // control just retired it, ordinary input in that drain must still
+        // follow older local remainders. Urgent process effects keep their path.
+        let defer_ordinary_after_cancel = from_actor
+            && had_active_delivery
+            && pending_shell_input.is_none()
+            && !pending_pane_io_side_effects.is_empty();
         let mut ordinary_effects = Vec::new();
         while let Some(effect) = effects.pop_front() {
             if let RuntimeSideEffect::PaneProcessIo {
@@ -248,12 +317,17 @@ where
                     ..
                 } | RuntimeSideEffect::WritePaneInputPriority { .. }
             );
+            if defer_ordinary_after_cancel && !terminates_process && !is_priority_terminal_response
+            {
+                pending_pane_io_side_effects.push_back(effect);
+                continue;
+            }
             if pending_shell_input.is_some()
                 && !terminates_process
                 && !is_priority_terminal_response
             {
-                pending_pane_io_side_effects.push_back(effect);
-                pending_pane_io_side_effects.extend(effects);
+                effects.push_front(effect);
+                restore_pane_io_remainder(&mut pending_pane_io_side_effects, effects, from_actor);
                 break;
             }
             if terminates_process {
@@ -301,7 +375,7 @@ where
                         .await?;
                     }
                 }
-                pending_pane_io_side_effects.extend(effects);
+                restore_pane_io_remainder(&mut pending_pane_io_side_effects, effects, from_actor);
                 break;
             }
             ordinary_effects.push(effect);
@@ -335,6 +409,18 @@ where
             .as_ref()
             .is_some_and(|delivery| !delivery.is_waiting())
         {
+            if poll_exact_shell_input_cancellation(
+                handle,
+                driver,
+                &mut pending_shell_input,
+                &mut pending_pane_io_side_effects,
+                &mut report,
+            )
+            .await?
+            {
+                made_progress = true;
+                break;
+            }
             let event = {
                 let delivery = pending_shell_input
                     .as_mut()
@@ -499,6 +585,86 @@ where
     }
     report.terminal_state = *lifecycle_watcher.borrow();
     Ok(report)
+}
+
+/// Restores the unprocessed part of a bounded drain in custody order: actor
+/// effects are newer, but a locally drained prefix precedes the undrained tail.
+fn restore_pane_io_remainder(
+    pending: &mut VecDeque<RuntimeSideEffect>,
+    mut remainder: VecDeque<RuntimeSideEffect>,
+    from_actor: bool,
+) {
+    if from_actor {
+        pending.append(&mut remainder);
+    } else if !remainder.is_empty() {
+        remainder.append(pending);
+        *pending = remainder;
+    }
+}
+
+/// Checks the actor boundary immediately before another bounded physical write.
+/// A cancellation after this check cannot revoke the write already authorized
+/// at this boundary; it is checked again before any subsequent marked write.
+async fn poll_exact_shell_input_cancellation<B: AsyncPaneProcessIo>(
+    handle: &AsyncRuntimeSessionHandle,
+    driver: &mut AsyncPaneProcessDriver<B>,
+    active: &mut Option<PendingShellInputDelivery>,
+    pending: &mut VecDeque<RuntimeSideEffect>,
+    report: &mut AsyncPaneProcessServiceReport,
+) -> Result<bool> {
+    let Some(delivery) = active.as_ref() else {
+        return Ok(false);
+    };
+    let ShellInputDeliveryTarget::Instance(instance) = &delivery.target else {
+        return Ok(false);
+    };
+    let Some(marker) = delivery.delivery.write_failure_marker() else {
+        return Ok(false);
+    };
+    let (instance, marker) = (instance.clone(), marker.to_owned());
+    if !handle
+        .take_exact_shell_input_cancellation(instance.clone(), marker.clone())
+        .await?
+    {
+        return Ok(false);
+    }
+    retract_local_shell_input(handle, driver, &instance, &marker, active, pending, report).await?;
+    Ok(true)
+}
+
+/// Drops only unsent marked work for the original worker and marker. A backend
+/// write that already returned is accounted for before its delivery is dropped.
+async fn retract_local_shell_input<B: AsyncPaneProcessIo>(
+    handle: &AsyncRuntimeSessionHandle,
+    driver: &mut AsyncPaneProcessDriver<B>,
+    instance: &PaneProcessInstance,
+    marker: &str,
+    active: &mut Option<PendingShellInputDelivery>,
+    pending: &mut VecDeque<RuntimeSideEffect>,
+    report: &mut AsyncPaneProcessServiceReport,
+) -> Result<()> {
+    if let Some(delivery) = active.as_mut()
+        && matches!(&delivery.target, ShellInputDeliveryTarget::Instance(target) if target == instance)
+        && delivery.delivery.write_failure_marker() == Some(marker)
+    {
+        submit_shell_input_progress_checkpoint(handle, driver, delivery, true, report).await?;
+        *active = None;
+    }
+    pending.retain(|effect| !is_exact_shell_write(effect, instance, marker));
+    Ok(())
+}
+
+/// Identifies buffered input owned by an exact cancellation, not loader or
+/// other unmarked deliveries that happen to carry a transport identifier.
+fn is_exact_shell_write(
+    effect: &RuntimeSideEffect,
+    instance: &PaneProcessInstance,
+    marker: &str,
+) -> bool {
+    matches!(effect, RuntimeSideEffect::PaneProcessIo {
+        instance: target,
+        effect: PaneProcessIoEffect::WriteShellInput { delivery },
+    } if target == instance && delivery.write_failure_marker() == Some(marker))
 }
 
 /// Wakes only the idle loop; cancellation cannot interrupt an owned wait/reap.

@@ -295,6 +295,7 @@ impl RuntimeSideEffectRouter {
         &mut self,
         instance: &PaneProcessInstance,
         delivery_id: &str,
+        exact_process: bool,
         effect: RuntimeSideEffect,
     ) {
         let queue = self.pane_processes.entry(instance.clone()).or_default();
@@ -306,9 +307,47 @@ impl RuntimeSideEffectRouter {
                     effect: crate::runtime::PaneProcessIoEffect::WriteShellInput { delivery },
                 } if queued_instance == instance
                     && delivery.delivery_id.as_deref() == Some(delivery_id)
+                    && (!exact_process || delivery.write_failure_marker().is_some())
             )
         });
         queue.push_front(effect);
+    }
+
+    /// Retracts a matching control and any still-queued marked writes, leaving
+    /// ordinary input and all lease controls in their existing order. A cancel
+    /// still at the service source must retract actor-owned writes as well.
+    pub(super) fn take_exact_shell_input_cancellation(
+        &mut self,
+        instance: &PaneProcessInstance,
+        marker: &str,
+        source_cancelled: bool,
+    ) -> (bool, usize) {
+        use crate::runtime::PaneProcessIoEffect::{CancelShellInput, WriteShellInput};
+        let Some(queue) = self.pane_processes.get_mut(instance) else {
+            return (source_cancelled, 0);
+        };
+        let is_cancel = |queued: &RuntimeSideEffect| {
+            matches!(queued, RuntimeSideEffect::PaneProcessIo {
+                instance: target,
+                effect: CancelShellInput { delivery_id, exact_process: true },
+            } if target == instance && delivery_id == marker)
+        };
+        if !source_cancelled && !queue.iter().any(is_cancel) {
+            return (false, 0);
+        }
+        let before = queue.len();
+        queue.retain(|queued| {
+            !is_cancel(queued)
+                && !matches!(queued, RuntimeSideEffect::PaneProcessIo {
+                instance: target,
+                effect: WriteShellInput { delivery },
+            } if target == instance && delivery.write_failure_marker() == Some(marker))
+        });
+        let removed = before - queue.len();
+        if queue.is_empty() {
+            self.pane_processes.remove(instance);
+        }
+        (true, removed)
     }
 
     /// Takes one exact-process FIFO for actor-owned lease arbitration.

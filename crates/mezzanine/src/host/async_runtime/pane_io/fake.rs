@@ -29,6 +29,10 @@ pub struct AsyncFakePaneProcessIo {
     /// The field is part of structured state exchanged across this module
     /// boundary and should remain aligned with the owning type invariant.
     write_results: VecDeque<Result<usize>>,
+    first_write_gate: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
     /// Whether the fake shell emits receiver record acknowledgements.
     supports_shell_input_acknowledgements: bool,
     /// Stores the resize results value for this data structure.
@@ -89,6 +93,15 @@ impl AsyncFakePaneProcessIo {
         self.write_results.push_back(result);
     }
 
+    /// Pauses the first write after observing its bytes but before returning.
+    pub fn gate_first_write(
+        &mut self,
+        entered: tokio::sync::oneshot::Sender<()>,
+        release: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        self.first_write_gate = Some((entered, release));
+    }
+
     /// Configures receiver acknowledgement support for delivery tests.
     pub fn set_supports_shell_input_acknowledgements(&mut self, supported: bool) {
         self.supports_shell_input_acknowledgements = supported;
@@ -135,6 +148,10 @@ impl AsyncPaneProcessIo for AsyncFakePaneProcessIo {
     fn write_input<'a>(&'a mut self, bytes: &'a [u8]) -> AsyncPaneIoFuture<'a, usize> {
         Box::pin(async move {
             self.writes.push(bytes.to_vec());
+            if let Some((entered, release)) = self.first_write_gate.take() {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
             self.write_results.pop_front().unwrap_or(Ok(bytes.len()))
         })
     }

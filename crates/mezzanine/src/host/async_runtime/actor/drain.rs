@@ -524,6 +524,28 @@ impl AsyncRuntimeSessionActor {
             .collect())
     }
 
+    /// Checks only the about-to-write occurrence, without extracting input or
+    /// moving a release past buffered writes. Cancellation retracts input; it
+    /// does not grant authority under whichever lease is now active.
+    pub(super) fn take_exact_shell_input_cancellation(
+        &mut self,
+        instance: &crate::runtime::PaneProcessInstance,
+        marker: &str,
+    ) -> Result<bool> {
+        let source_cancelled = self
+            .service
+            .take_exact_shell_input_cancellation(instance, marker);
+        let (cancelled, removed) = self.side_effect_routes.take_exact_shell_input_cancellation(
+            instance,
+            marker,
+            source_cancelled,
+        );
+        if removed > 0 {
+            self.record_side_effect_drain(removed)?;
+        }
+        Ok(cancelled)
+    }
+
     /// Drains pane I/O side effects for one exact adapter-owned process.
     pub(super) fn drain_pane_process_io_side_effects(
         &mut self,

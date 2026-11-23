@@ -2470,6 +2470,22 @@ impl AsyncRuntimeSessionHandle {
         .await?
     }
 
+    /// Checks for an exact cancellation before the worker starts another write.
+    pub(in crate::host::async_runtime) async fn take_exact_shell_input_cancellation(
+        &self,
+        instance: crate::runtime::PaneProcessInstance,
+        marker: String,
+    ) -> Result<bool> {
+        self.request(
+            |reply| AsyncRuntimeRequest::TakeExactShellInputCancellation {
+                instance,
+                marker,
+                reply,
+            },
+        )
+        .await?
+    }
+
     /// Moves running pane process handles out of the serialized runtime owner
     /// so external pane process adapters can own PTY I/O.
     pub async fn take_running_pane_process_instances_for_adapter(

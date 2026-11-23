@@ -4646,6 +4646,14 @@ impl AsyncRuntimeSessionActor {
                 let _ = reply.send(self.drain_pane_process_io_side_effects(&instance, limit));
                 false
             }
+            AsyncRuntimeRequest::TakeExactShellInputCancellation {
+                instance,
+                marker,
+                reply,
+            } => {
+                let _ = reply.send(self.take_exact_shell_input_cancellation(&instance, &marker));
+                false
+            }
             AsyncRuntimeRequest::TakeRunningPaneProcessesForAdapter { limit, reply } => {
                 let result = self
                     .service

@@ -7,6 +7,194 @@ mod zsh_teardown;
 
 use zsh_teardown::settle_zsh_supervisor;
 
+/// The second write is already in the worker's buffer when the actor receives
+/// cancellation. Preserve the write in flight and unrelated later input.
+#[tokio::test(flavor = "current_thread")]
+async fn async_pane_process_service_cancels_buffered_exact_shell_write() {
+    assert_exact_shell_write_cancellation(ExactCancellationCase::Buffered).await;
+}
+
+/// Cancellation between partial backend writes must publish the accepted
+/// prefix once, without submitting the rest of the receiver record.
+#[tokio::test(flavor = "current_thread")]
+async fn async_pane_process_service_cancels_partial_exact_shell_write() {
+    assert_exact_shell_write_cancellation(ExactCancellationCase::Partial).await;
+}
+
+/// The first drain takes only the marked writes. An exact cancel must not
+/// delete the same-ID unmarked delivery that still belongs to the actor.
+#[tokio::test(flavor = "current_thread")]
+async fn async_pane_process_service_cancels_exact_write_without_dropping_queued_unmarked_write() {
+    assert_exact_shell_write_cancellation(ExactCancellationCase::Queued).await;
+}
+
+/// Cancellation of an ACK wait must still service an already-queued priority
+/// response before attempting any buffered ordinary input.
+#[tokio::test(flavor = "current_thread")]
+async fn async_pane_process_service_cancels_ack_wait_without_hiding_priority_input() {
+    assert_exact_shell_write_cancellation(ExactCancellationCase::AckWait).await;
+}
+
+enum ExactCancellationCase {
+    Buffered,
+    Partial,
+    Queued,
+    AckWait,
+}
+
+async fn assert_exact_shell_write_cancellation(case: ExactCancellationCase) {
+    const FISH_TRIGGER: &[u8] =
+        b"__mez_agent_wrapper_receive '__MEZ_WRAPPER_SOURCE_END_fixture__'\n";
+    let partial = matches!(case, ExactCancellationCase::Partial);
+    let ack_wait = matches!(case, ExactCancellationCase::AckWait);
+    let first = if ack_wait { FISH_TRIGGER } else { b"first\n" };
+    let mut first_delivery = first.to_vec();
+    if ack_wait {
+        first_delivery.extend_from_slice(b"unsent-fish-source\n");
+    }
+    let (handle, actor) = AsyncRuntimeActorFixture::from_service(test_service())
+        .build()
+        .unwrap();
+    let instance = PaneProcessInstance {
+        pane_id: "%1".into(),
+        generation: 1,
+    };
+    let marker = "buffered-exact-write";
+    let write = |bytes: &[u8], marker: &str, exact: bool, receiver: bool| {
+        let mut delivery = if receiver {
+            mez_mux::process::ShellInputDelivery::receiver_acknowledged(
+                bytes.to_vec(),
+                marker,
+                true,
+            )
+        } else {
+            mez_mux::process::ShellInputDelivery::generated_source_for_transaction(
+                bytes.to_vec(),
+                marker,
+            )
+        };
+        delivery.exact_write_failure = exact;
+        RuntimeSideEffect::PaneProcessIo {
+            instance: instance.clone(),
+            effect: PaneProcessIoEffect::WriteShellInput { delivery },
+        }
+    };
+    let input = |bytes: &[u8]| RuntimeSideEffect::PaneProcessIo {
+        instance: instance.clone(),
+        effect: PaneProcessIoEffect::WriteInput {
+            bytes: bytes.to_vec(),
+        },
+    };
+    let cancellation = |instance, delivery_id: &str| RuntimeSideEffect::PaneProcessIo {
+        instance,
+        effect: PaneProcessIoEffect::CancelShellInput {
+            delivery_id: delivery_id.into(),
+            exact_process: true,
+        },
+    };
+    let (entered, entered_rx) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel();
+    let mut backend = AsyncFakePaneProcessIo::default();
+    backend.gate_first_write(entered, release_rx);
+    if partial {
+        backend.set_supports_shell_input_acknowledgements(true);
+        backend.push_write_result(Ok(2));
+    }
+    let mut driver = AsyncPaneProcessDriver::new_for_instance(
+        instance.clone(),
+        backend,
+        AsyncPaneProcessDriverConfig::default(),
+    )
+    .unwrap();
+    let client = async {
+        let mut initial = vec![write(&first_delivery, marker, true, partial)];
+        if !ack_wait {
+            initial.push(write(b"cancelled\n", marker, true, false));
+        }
+        initial.extend([
+            write(b"unmarked\n", marker, false, false),
+            write(b"other-marker\n", "other-marker", true, false),
+        ]);
+        if !ack_wait {
+            initial.push(input(b"older-input"));
+        }
+        handle.queue_runtime_side_effects(initial).await.unwrap();
+        let worker = run_async_pane_process_service(
+            &handle,
+            &mut driver,
+            AsyncPaneProcessServiceConfig {
+                max_polls: 8,
+                output_drain_limit: 1,
+                drain_limit: match case {
+                    ExactCancellationCase::Queued => 2,
+                    ExactCancellationCase::AckWait => 3,
+                    _ => 8,
+                },
+                idle_interval: Duration::from_millis(1),
+                foreground_metadata_interval: Duration::from_millis(1),
+            },
+            |_, _| false,
+        );
+        let cancel = async {
+            entered_rx.await.unwrap();
+            let mut effects = vec![
+                cancellation(
+                    PaneProcessInstance {
+                        generation: 2,
+                        ..instance.clone()
+                    },
+                    "other-marker",
+                ),
+                cancellation(instance.clone(), marker),
+            ];
+            if ack_wait {
+                // Two older local effects plus two new ordinary effects exceed
+                // one local drain. The newly drained priority write still goes first.
+                effects.push(input(b"older-input"));
+                effects.push(input(b"later-input"));
+                effects.push(RuntimeSideEffect::PaneProcessIo {
+                    instance: instance.clone(),
+                    effect: PaneProcessIoEffect::WriteInputPriority {
+                        bytes: b"priority".to_vec(),
+                    },
+                });
+            } else {
+                effects.push(cancellation(instance.clone(), "unknown-marker"));
+                effects.push(input(b"later-input"));
+            }
+            let result = handle.queue_runtime_side_effects(effects).await;
+            let _ = release.send(());
+            result.unwrap();
+        };
+        let (report, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(worker, cancel)
+        })
+        .await
+        .unwrap();
+        handle.shutdown().await.unwrap();
+        (report, driver.into_backend().writes)
+    };
+    let ((report, writes), mut exit) = tokio::join!(client, actor.run());
+    exit.service.terminate_all_pane_processes().unwrap();
+    let report = report.unwrap();
+    assert_eq!(report.shell_input_progress_events, usize::from(partial));
+    assert_eq!(
+        report.shell_input_progress_bytes,
+        if partial { 2 } else { 0 }
+    );
+    let mut expected = vec![first];
+    if ack_wait {
+        expected.push(b"priority");
+    }
+    expected.extend([
+        b"unmarked\n".as_slice(),
+        b"other-marker\n",
+        b"older-input",
+        b"later-input",
+    ]);
+    assert_eq!(writes, expected);
+}
+
 /// Verifies that the combined pane process service defers large input
 /// remainders after one bounded write.
 ///

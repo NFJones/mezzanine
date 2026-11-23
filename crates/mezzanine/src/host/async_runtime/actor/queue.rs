@@ -799,7 +799,11 @@ impl AsyncRuntimeSessionActor {
     pub(super) fn enqueue_runtime_side_effect(&mut self, effect: RuntimeSideEffect) {
         if let RuntimeSideEffect::PaneProcessIo {
             instance,
-            effect: crate::runtime::PaneProcessIoEffect::CancelShellInput { delivery_id, .. },
+            effect:
+                crate::runtime::PaneProcessIoEffect::CancelShellInput {
+                    delivery_id,
+                    exact_process,
+                },
         } = &effect
         {
             self.side_effects.retain(|queued| {
@@ -810,13 +814,16 @@ impl AsyncRuntimeSessionActor {
                         effect: crate::runtime::PaneProcessIoEffect::WriteShellInput { delivery },
                     } if queued_instance == instance
                         && delivery.delivery_id.as_deref() == Some(delivery_id.as_str())
+                        && (!exact_process || delivery.write_failure_marker().is_some())
                 )
             });
             let instance = instance.clone();
             let delivery_id = delivery_id.clone();
+            let exact_process = *exact_process;
             self.side_effect_routes.cancel_pane_process_shell_input(
                 &instance,
                 &delivery_id,
+                exact_process,
                 effect,
             );
             return;

@@ -26,6 +26,7 @@ impl RuntimePersistenceComponent {
                     effect: crate::runtime::PaneProcessIoEffect::WriteShellInput { delivery },
                 } if queued_instance == &instance
                     && delivery.delivery_id.as_deref() == Some(delivery_id.as_str())
+                    && (!exact_process || delivery.write_failure_marker().is_some())
             )
         });
         self.queued_pane_input_effects.insert(
@@ -38,6 +39,24 @@ impl RuntimePersistenceComponent {
                 },
             },
         );
+    }
+
+    /// Takes a matching cancellation that has not yet fit the actor queue.
+    pub(crate) fn take_exact_shell_input_cancellation(
+        &mut self,
+        instance: &crate::runtime::PaneProcessInstance,
+        marker: &str,
+    ) -> bool {
+        let before = self.queued_pane_input_effects.len();
+        self.queued_pane_input_effects.retain(|queued| {
+            !matches!(queued, RuntimeSideEffect::PaneProcessIo {
+                instance: target,
+                effect: crate::runtime::PaneProcessIoEffect::CancelShellInput {
+                    delivery_id, exact_process: true,
+                },
+            } if target == instance && delivery_id == marker)
+        });
+        self.queued_pane_input_effects.len() != before
     }
 
     /// Queues one pane-input effect in dispatch order.

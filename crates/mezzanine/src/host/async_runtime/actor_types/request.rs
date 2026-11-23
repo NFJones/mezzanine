@@ -1834,6 +1834,15 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
         /// Completion channel for the drained effects.
         reply: oneshot::Sender<Result<Vec<RuntimeSideEffect>>>,
     },
+    /// Consumes only cancellation for one marked exact-process delivery.
+    TakeExactShellInputCancellation {
+        /// Original worker target, including its generation.
+        instance: PaneProcessInstance,
+        /// Exact marked delivery being checked before a bounded write.
+        marker: String,
+        /// Whether the matching cancellation was taken.
+        reply: oneshot::Sender<Result<bool>>,
+    },
     /// Represents the Take Running Pane Processes For Async Owner case for this enumeration.
     ///
     /// Callers use this variant to describe one explicit state or command path
@@ -2065,7 +2074,8 @@ impl AsyncRuntimeRequest {
             | Self::DrainHostClipboardSideEffects { .. }
             | Self::DrainStatusPillSideEffects { .. }
             | Self::DrainPaneIoSideEffects { .. }
-            | Self::DrainPaneProcessIoSideEffects { .. } => Family::SideEffect,
+            | Self::DrainPaneProcessIoSideEffects { .. }
+            | Self::TakeExactShellInputCancellation { .. } => Family::SideEffect,
         }
     }
 }
