@@ -4787,7 +4787,7 @@ fn runtime_bubblewrap_staged_probe_settlement_is_endpoint_bound() {
                 (observed, expired, readiness),
                 (1, 0, PaneReadinessState::Ready)
             );
-            assert_eq!(workload_claims, Some([true; 7]));
+            assert_eq!(workload_claims, Some([true; 8]));
             let candidate = candidate_after_probe.unwrap();
             let plan = candidate.launch_plan_for_tests();
             assert!(
@@ -4817,7 +4817,7 @@ fn exercise_staged_pane_workload_claim(
     service: &mut RuntimeSessionService,
     turn: &mez_agent::AgentTurnRecord,
     root: &Path,
-) -> [bool; 7] {
+) -> [bool; 8] {
     use crate::storage::token_usage::budget::{
         operations::BudgetPolicyOperation,
         policy_projection::{BudgetConfigPolicy, BudgetPolicyPublication},
@@ -4970,6 +4970,17 @@ fn exercise_staged_pane_workload_claim(
         .unwrap();
     let writer_claimed = claim.writer_claimed_for_tests();
     let capability_refused = !service.finish_budget_pane_workload_claim(*claim);
+
+    // The cached capability and original action remain intact. Neither the
+    // old caller snapshot nor a fresh writer preparation can reopen the slot.
+    let slot_refused = !service.has_budget_pane_shell_slot_for_tests(turn);
+    let preparation_refused = service
+        .prepare_budget_pane_workload_claim(&turn.turn_id)
+        .is_err_and(|error| error.message() == "staged pane workload slot is no longer eligible");
+    service
+        .agent_turn_ledger_mut()
+        .set_turn_capability(&turn.turn_id, mez_agent::AgentCapability::Shell)
+        .unwrap();
     [
         numeric_denial,
         duplicate_refused,
@@ -4978,6 +4989,7 @@ fn exercise_staged_pane_workload_claim(
         sandbox_refused,
         expired_refused,
         writer_claimed && capability_refused,
+        slot_refused && preparation_refused,
     ]
 }
 

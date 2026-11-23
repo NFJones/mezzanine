@@ -1103,6 +1103,12 @@ impl RuntimeSessionService {
         if self.require_live().is_err()
             || self.ensure_completion_admission_open().is_err()
             || !self.persistence_budget_subject_is_current(turn)
+            // An explicit live capability can narrow an already retained
+            // batch; the caller's older record cannot reopen staged work.
+            || current.initial_capability.is_some_and(|capability| {
+                !mez_agent::AllowedActionSet::for_capability(capability)
+                    .contains(mez_agent::AllowedAction::ShellCommand)
+            })
             || current.started_at_unix_seconds != turn.started_at_unix_seconds
             || current.deadline_at_unix_millis != turn.deadline_at_unix_millis
             || mez_agent::agent_shell_timeout_ms(
