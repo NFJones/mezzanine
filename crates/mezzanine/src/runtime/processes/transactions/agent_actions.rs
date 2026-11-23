@@ -3124,7 +3124,31 @@ impl RuntimeSessionService {
             self.retain_human_paused_execution(&turn, execution, &observed_results)?;
             return Ok(1);
         }
-        self.run_configured_completed_hooks(HookEvent::PostShellCommand, &post_shell_hook_payload)?;
+        if staged_workload {
+            // The issued transaction owns its settlement, not new observer work.
+            if self
+                .diagnose_unclaimed_staged_completed_hooks(
+                    HookEvent::PostShellCommand,
+                    &post_shell_hook_payload,
+                )
+                .is_err()
+            {
+                // This marker has no dedicated completion receipt. Never
+                // attribute its optional error to another action in the turn.
+                let _ = self.append_agent_trace_turn_event(
+                    pane_id,
+                    turn_id,
+                    &format!(
+                        "shell_transaction marker={marker} post-shell hook diagnostic unavailable"
+                    ),
+                );
+            }
+        } else {
+            self.run_configured_completed_hooks(
+                HookEvent::PostShellCommand,
+                &post_shell_hook_payload,
+            )?;
+        }
 
         let mut transcript_entries = 0usize;
         // A failed sibling can make the batch state Failed before an external

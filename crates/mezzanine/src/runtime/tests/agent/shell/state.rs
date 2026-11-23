@@ -3394,6 +3394,156 @@ fn runtime_budget_pane_terminal_settlement_is_occurrence_bound() {
     }
 }
 
+/// A completion owns the original action and lease, not a new executable
+/// observer. Inject a registration and drive the real pane end reducer.
+#[test]
+fn runtime_budget_pane_end_does_not_offer_unclaimed_post_shell_hooks() {
+    for (staged, reject_diagnostic) in [(false, false), (true, false), (true, true)] {
+        let (mut service, turn_id, action_id) = sandbox_fallback_execution_service();
+        let sibling = (
+            turn_id.clone(),
+            "web-sibling".to_string(),
+            "fixture-attempt".to_string(),
+        );
+        let sibling_error = MezError::invalid_state("original sibling publication error");
+        if reject_diagnostic {
+            let turn = service.agent_turn_ledger().turn(&turn_id).unwrap().clone();
+            let action = mez_agent::AgentAction {
+                id: sibling.1.clone(),
+                payload: mez_agent::AgentActionPayload::WebSearch {
+                    query: "offline fixture".into(),
+                    domains: vec![],
+                    recency_days: None,
+                    max_results: None,
+                },
+            };
+            let execution = service
+                .agent_turn_executions_mut()
+                .get_mut(&turn_id)
+                .unwrap();
+            execution
+                .action_results
+                .push(mez_agent::ActionResult::running(
+                    &turn,
+                    &action,
+                    vec![],
+                    None,
+                ));
+            execution
+                .response
+                .action_batch
+                .as_mut()
+                .unwrap()
+                .actions
+                .push(action);
+        }
+        register_dispatch_fixture_chronology(&mut service, &turn_id);
+        if reject_diagnostic {
+            service
+                .seed_external_completion_diagnostic_for_tests(&sibling, sibling_error.clone())
+                .unwrap();
+        }
+        service.use_hook_effect_adapter();
+        service
+            .replace_config_layers(vec![ConfigLayer {
+                name: "primary".into(),
+                path: None,
+                format: ConfigFormat::Toml,
+                scope: ConfigScope::Primary,
+                trusted: true,
+                text: "[agents]\nshell_mode='pane'\n\
+                       [hooks.post_program]\nevent='post_shell_command'\nprogram='/missing/observer'\n\
+                       [hooks.post_shell]\nevent='post_shell_command'\ncommand='printf observer'\n"
+                    .into(),
+            }])
+            .unwrap();
+        let mut process = service.take_running_pane_process_for_adapter("%1").unwrap();
+        let endpoint = service.adapter_owned_pane_process_instance("%1").unwrap();
+        let marker = "post";
+        let mut transaction = sandbox_bypass_settlement_transaction(&turn_id, &action_id);
+        if staged {
+            transaction.kind = RunningShellTransactionKind::BudgetAgentAction {
+                owner: Box::new(service.capture_budget_pane_occurrence_for_tests(&turn_id)),
+            };
+        }
+        transaction.started_at_unix_ms = crate::runtime::current_unix_millis();
+        transaction.timeout_ms = Some(30_000);
+        service.register_running_shell_transaction(marker.into(), transaction, false);
+        service.set_pane_readiness("%1", PaneReadinessState::Busy);
+        let _ = service.drain_pane_io_transition();
+        // The matched-hook diagnostic is larger than the ordinary shell
+        // status record. Reject only the optional publication in this case.
+        if reject_diagnostic {
+            service.control.replace_event_log(Some(
+                crate::protocol::event::EventLog::new(100, 180).unwrap(),
+            ));
+        }
+        let applied = service
+            .observe_agent_shell_transaction_end("%1", marker, &turn_id, "agent-%1", "%1", 0);
+        let pane_effects = service.drain_pane_io_transition().side_effects;
+        let program_offers = service.drain_program_hook_transition().side_effects.len();
+        let shell_offers = service.focused_shell_hook_queue_len();
+        let readiness = service.pane_readiness_state("%1");
+        let retired = service.running_shell_transaction(marker).is_none();
+        let status = service
+            .agent_turn_executions()
+            .get(&turn_id)
+            .map(|execution| {
+                let result = &execution.action_results[0];
+                (result.action_id.clone(), result.status)
+            });
+        let diagnostic_unavailable = service
+            .agent_pane_trace_log_text("%1")
+            .is_some_and(|trace| {
+                trace.contains(
+                    "shell transaction marker: post post-shell hook diagnostic unavailable",
+                )
+            });
+        let sibling_diagnostic = service
+            .external_completion_diagnostic_for_tests(&sibling)
+            .cloned();
+        let duplicate = service
+            .observe_agent_shell_transaction_end("%1", marker, &turn_id, "agent-%1", "%1", 0);
+        process
+            .terminate(std::time::Duration::from_millis(100))
+            .unwrap();
+        service.terminate_all_pane_processes().unwrap();
+
+        assert_eq!(applied.unwrap(), 1, "staged={staged}");
+        assert_eq!(diagnostic_unavailable, reject_diagnostic);
+        assert_eq!(
+            sibling_diagnostic
+                .as_ref()
+                .map(|error| (error.kind(), error.message())),
+            reject_diagnostic.then(|| (sibling_error.kind(), sibling_error.message()))
+        );
+        assert_eq!(duplicate.unwrap(), 0, "staged={staged}");
+        assert!(retired, "staged={staged}");
+        assert_eq!(readiness, PaneReadinessState::Ready, "staged={staged}");
+        assert_eq!(
+            status,
+            Some((action_id, ActionStatus::Succeeded)),
+            "staged={staged}"
+        );
+        assert_eq!(pane_effects.iter().filter(|effect| matches!(effect,
+            RuntimeSideEffect::PaneProcessIo {
+                instance,
+                effect: crate::runtime::PaneProcessIoEffect::ReleaseShellInputLease { owner_id },
+            } if instance == &endpoint && owner_id == marker
+        )).count(), 1, "staged={staged}");
+        assert_eq!(
+            program_offers,
+            usize::from(!staged),
+            "program hooks: staged={staged}"
+        );
+        assert_eq!(
+            shell_offers,
+            usize::from(!staged),
+            "focused-shell hooks: staged={staged}"
+        );
+    }
+}
+
 /// A retired adapter's marker may time out, but the next adapter's output
 /// is not evidence for that result or its live preview.
 #[test]

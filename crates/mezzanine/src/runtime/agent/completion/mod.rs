@@ -326,6 +326,30 @@ impl RuntimeSessionService {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn seed_external_completion_diagnostic_for_tests(
+        &mut self,
+        key: &ExternalCompletionKey,
+        error: MezError,
+    ) -> Result<()> {
+        self.reserve_external_completion(&key.0, &key.1, &key.2, true)?;
+        self.note_external_completion_diagnostic_error(key, Err(error));
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn external_completion_diagnostic_for_tests(
+        &self,
+        key: &ExternalCompletionKey,
+    ) -> Option<&MezError> {
+        self.agent
+            .completion_settlements
+            .external
+            .get(key)?
+            .publication_failure
+            .as_deref()
+    }
+
     /// Builds a frozen owner from canonical actor state, never worker labels.
     fn external_completion_owner(
         &self,
