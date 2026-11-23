@@ -3250,6 +3250,14 @@ impl AsyncRuntimeSessionActor {
                 false
             }
             #[cfg(test)]
+            AsyncRuntimeRequest::BudgetActivityObservedLimitsForTests { turn_id, reply } => {
+                let _ = reply.send(
+                    self.service
+                        .budget_activity_observed_limits_for_tests(&turn_id),
+                );
+                false
+            }
+            #[cfg(test)]
             AsyncRuntimeRequest::BudgetCapabilityLiftEvidenceForTests { turn_id, reply } => {
                 let _ = reply.send((
                     self.service

@@ -1049,6 +1049,11 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
         reply: oneshot::Sender<bool>,
     },
     #[cfg(test)]
+    BudgetActivityObservedLimitsForTests {
+        turn_id: String,
+        reply: oneshot::Sender<Option<mez_agent::token_budget::BudgetLimits>>,
+    },
+    #[cfg(test)]
     BudgetCapabilityLiftEvidenceForTests {
         turn_id: String,
         reply: oneshot::Sender<(bool, bool)>,
@@ -1975,6 +1980,7 @@ impl AsyncRuntimeRequest {
             #[cfg(test)]
             Self::PrepareBudgetActivityRead { .. }
             | Self::BudgetActivityHasOnlyNumericHoldForTests { .. }
+            | Self::BudgetActivityObservedLimitsForTests { .. }
             | Self::BudgetCapabilityLiftEvidenceForTests { .. }
             | Self::BudgetTurnDeadlineForTests { .. }
             | Self::DeferBudgetPersistenceReofferForTests { .. }

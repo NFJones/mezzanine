@@ -42,10 +42,24 @@ enum ReleaseMode {
     Explicit,
     ExplicitUnderPressure,
     PeriodicUnderPressure,
+    PartialLift { input_first: bool },
+}
+
+#[tokio::test]
+async fn budget_maintenance_requires_both_exhausted_dimensions_to_be_lifted() {
+    for input_first in [true, false] {
+        Box::pin(qualify_scheduler_release(ReleaseMode::PartialLift {
+            input_first,
+        }))
+        .await;
+    }
 }
 
 async fn qualify_scheduler_release(mode: ReleaseMode) {
-    let saturated = mode != ReleaseMode::Explicit;
+    let saturated = matches!(
+        mode,
+        ReleaseMode::ExplicitUnderPressure | ReleaseMode::PeriodicUnderPressure
+    );
     let Prepared {
         mut service,
         dispatch,
@@ -54,7 +68,11 @@ async fn qualify_scheduler_release(mode: ReleaseMode) {
         root,
     } = prepared_case(BudgetLimits {
         input: TokenLimit::limited(0).unwrap(),
-        output: TokenLimit::Unlimited,
+        output: if matches!(mode, ReleaseMode::PartialLift { .. }) {
+            TokenLimit::Limited(0)
+        } else {
+            TokenLimit::Unlimited
+        },
     })
     .await;
     let primary = service
@@ -250,6 +268,59 @@ async fn qualify_single_scheduler_release(
             let held = handle
                 .drain_agent_provider_dispatch_side_effects(64)
                 .await?;
+            if let ReleaseMode::PartialLift { input_first } = mode {
+                use crate::storage::token_usage::budget::operations::BudgetPolicyOperation;
+                use crate::storage::token_usage::new_token_usage_event_id;
+                use mez_agent::token_budget::BudgetOverride;
+
+                let writer = store.clone();
+                let namespace = member.namespace.clone();
+                let root_id = member.root.clone();
+                tokio::task::spawn_blocking(move || {
+                    let unlimited = BudgetOverride::Explicit(TokenLimit::Unlimited);
+                    writer.commit_budget_policy(&BudgetPolicyOperation {
+                        id: new_token_usage_event_id(),
+                        namespace,
+                        root: root_id,
+                        input: input_first.then_some(unlimited),
+                        output: (!input_first).then_some(unlimited),
+                    })
+                })
+                .await
+                .map_err(|error| crate::error::MezError::invalid_state(error.to_string()))??;
+                // Exercise the same scheduler wake used for a full lift.
+                handle.refresh_held_provider_budget_activity().await?;
+                let (lifted, held_limit) = (TokenLimit::Unlimited, TokenLimit::Limited(0));
+                let expected = if input_first {
+                    BudgetLimits {
+                        input: lifted,
+                        output: held_limit,
+                    }
+                } else {
+                    BudgetLimits {
+                        input: held_limit,
+                        output: lifted,
+                    }
+                };
+                let observed = handle
+                    .budget_activity_observed_limits_for_tests(&turn)
+                    .await?;
+                let still_held = handle
+                    .budget_activity_has_only_numeric_hold_for_tests(&turn)
+                    .await?;
+                let offers = handle
+                    .drain_agent_provider_dispatch_side_effects(64)
+                    .await?;
+                if observed != Some(expected)
+                    || !still_held
+                    || !offers.is_empty()
+                    || handle.agent_turn_is_running(&turn).await?
+                {
+                    return Err(crate::error::MezError::invalid_state(
+                        "lifting one exhausted dimension must leave the original turn held",
+                    ));
+                }
+            }
             tokio::task::spawn_blocking(move || -> Result<()> {
                 let projection = store.budget_policy_projection()?;
                 let lift = BudgetPolicyPublication {

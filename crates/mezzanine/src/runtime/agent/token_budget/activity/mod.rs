@@ -547,13 +547,22 @@ impl RuntimeSessionService {
     pub(crate) fn budget_activity_observed_unlimited_input_for_tests(&self, turn_id: &str) -> bool {
         !self.budget_activity_inhibits_turn(turn_id)
             && self
-                .budget_activity_key_for_turn(turn_id)
-                .and_then(|key| self.agent.budget_memberships.activity.get(&key))
-                .and_then(|state| state.observed.as_ref())
-                .and_then(|state| state.limits)
+                .budget_activity_observed_limits_for_tests(turn_id)
                 .is_some_and(|limits| {
                     limits.input == mez_agent::token_budget::TokenLimit::Unlimited
                 })
+    }
+
+    /// Returns the actor's actual adopted limits, including while exhausted.
+    #[cfg(test)]
+    pub(crate) fn budget_activity_observed_limits_for_tests(
+        &self,
+        turn_id: &str,
+    ) -> Option<mez_agent::token_budget::BudgetLimits> {
+        self.budget_activity_key_for_turn(turn_id)
+            .and_then(|key| self.agent.budget_memberships.activity.get(&key))
+            .and_then(|state| state.observed.as_ref())
+            .and_then(|state| state.limits)
     }
 
     /// A live same-root read will coalesce another capture. This is not a

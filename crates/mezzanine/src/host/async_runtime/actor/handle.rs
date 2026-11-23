@@ -1415,6 +1415,20 @@ impl AsyncRuntimeSessionHandle {
     }
 
     #[cfg(test)]
+    pub(crate) async fn budget_activity_observed_limits_for_tests(
+        &self,
+        turn_id: &str,
+    ) -> Result<Option<mez_agent::token_budget::BudgetLimits>> {
+        self.request(
+            |reply| AsyncRuntimeRequest::BudgetActivityObservedLimitsForTests {
+                turn_id: turn_id.to_owned(),
+                reply,
+            },
+        )
+        .await
+    }
+
+    #[cfg(test)]
     pub(crate) async fn budget_capability_lift_evidence_for_tests(
         &self,
         turn_id: &str,
