@@ -185,6 +185,7 @@ pub(super) fn runtime_running_shell_transaction_kind_name(
 ) -> &'static str {
     match kind {
         RunningShellTransactionKind::AgentAction { .. } => "agent_action",
+        RunningShellTransactionKind::BudgetAgentAction { .. } => "budget_agent_action",
         RunningShellTransactionKind::FocusedShellHook => "focused_shell_hook",
         RunningShellTransactionKind::ReadinessProbe => "readiness_probe",
         RunningShellTransactionKind::Bootstrap => "bootstrap",
@@ -279,10 +280,7 @@ fn runtime_shell_transaction_observation_limit(
     } else {
         RUNTIME_SHELL_TRANSACTION_OBSERVATION_LIMIT_BYTES
     };
-    if !matches!(
-        transaction.kind,
-        RunningShellTransactionKind::AgentAction { .. }
-    ) {
+    if transaction.kind.agent_action_id().is_none() {
         return raw_limit;
     }
     let encoded_bytes = raw_limit.div_ceil(3).saturating_mul(4);
@@ -327,7 +325,8 @@ fn runtime_shell_transaction_timer_kind(
     kind: &RunningShellTransactionKind,
 ) -> RuntimeShellTransactionTimerKind {
     match kind {
-        RunningShellTransactionKind::AgentAction { .. } => {
+        RunningShellTransactionKind::AgentAction { .. }
+        | RunningShellTransactionKind::BudgetAgentAction { .. } => {
             RuntimeShellTransactionTimerKind::AgentAction
         }
         RunningShellTransactionKind::FocusedShellHook => {

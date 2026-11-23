@@ -113,15 +113,7 @@ impl RuntimeSessionService {
                     .process
                     .running_shell_transactions
                     .get(marker)
-                    .is_some_and(|transaction| {
-                        matches!(
-                            transaction.kind,
-                            RunningShellTransactionKind::BubblewrapCapabilityProbe {
-                                budget_owner: Some(_),
-                                ..
-                            }
-                        )
-                    })
+                    .is_some_and(|transaction| transaction.kind.requires_exact_pane_delivery())
         });
         self.persistence
             .queue_pane_input(RuntimeSideEffect::PaneProcessIo {
@@ -208,15 +200,7 @@ impl RuntimeSessionService {
             .process
             .running_shell_transactions
             .get(delivery_id)
-            .is_some_and(|tx| {
-                matches!(
-                    tx.kind,
-                    RunningShellTransactionKind::BubblewrapCapabilityProbe {
-                        budget_owner: Some(_),
-                        ..
-                    }
-                )
-            });
+            .is_some_and(|tx| tx.kind.requires_exact_pane_delivery());
         if exact_process
             && self.process.shell_transaction_input_leases.get(delivery_id) != Some(&instance)
         {

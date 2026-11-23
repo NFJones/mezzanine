@@ -488,6 +488,11 @@ pub(crate) enum RunningShellTransactionKind {
         /// boundary and should remain aligned with the owning type invariant.
         action_id: String,
     },
+    /// An adapter-owned budget workload retains its exact issued occurrence.
+    #[allow(dead_code, reason = "workload transfer is not yet wired")]
+    BudgetAgentAction {
+        owner: Box<BudgetCapabilityProbeOwner>,
+    },
     /// Stateful configured hook executed in the focused pane shell.
     FocusedShellHook,
     /// Represents the Readiness Probe case for this enumeration.
@@ -554,6 +559,29 @@ pub(crate) enum RunningShellTransactionKind {
         /// Exact deterministic probe plan whose output must be validated.
         probe_plan: crate::security::sandbox::SeatbeltCapabilityProbePlan,
     },
+}
+
+impl RunningShellTransactionKind {
+    /// Whether delivery and cancellation require exact adapter attribution.
+    pub(crate) fn requires_exact_pane_delivery(&self) -> bool {
+        matches!(
+            self,
+            Self::BudgetAgentAction { .. }
+                | Self::BubblewrapCapabilityProbe {
+                    budget_owner: Some(_),
+                    ..
+                }
+        )
+    }
+
+    /// Returns the action named by a workload transaction, not by a probe.
+    pub(crate) fn agent_action_id(&self) -> Option<&String> {
+        match self {
+            Self::AgentAction { action_id } => Some(action_id),
+            Self::BudgetAgentAction { owner } => Some(&owner.action.id),
+            _ => None,
+        }
+    }
 }
 
 /// Timer-visible kind for a live shell transaction.

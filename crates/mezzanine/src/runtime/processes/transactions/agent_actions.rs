@@ -36,35 +36,33 @@ struct ShellTransactionSettlement<'a> {
     defer_foreign_settlement: bool,
 }
 
-fn is_budget_claimed_probe(kind: &RunningShellTransactionKind) -> bool {
+fn is_budget_claimed_pane_transaction(kind: &RunningShellTransactionKind) -> bool {
     matches!(
         kind,
         RunningShellTransactionKind::PathResolution {
             budget_claimed: true,
             ..
-        } | RunningShellTransactionKind::BubblewrapCapabilityProbe {
-            budget_owner: Some(_),
-            ..
         }
-    )
+    ) || kind.requires_exact_pane_delivery()
 }
 
 fn receiver_rebases_timeout(kind: &RunningShellTransactionKind) -> bool {
-    *kind != RunningShellTransactionKind::ReadinessProbe && !is_budget_claimed_probe(kind)
+    *kind != RunningShellTransactionKind::ReadinessProbe
+        && !is_budget_claimed_pane_transaction(kind)
 }
 
 fn budget_receiver_deadline_elapsed(
     transaction: &crate::runtime::RunningShellTransactionRef,
     now: u64,
 ) -> bool {
-    is_budget_claimed_probe(&transaction.kind)
+    is_budget_claimed_pane_transaction(&transaction.kind)
         && super::runtime_shell_transaction_effective_timeout_ms(transaction)
             .is_none_or(|timeout| now.saturating_sub(transaction.started_at_unix_ms) >= timeout)
 }
 
 impl RuntimeSessionService {
     /// Foreign or late callbacks cannot consume staged protocol state or
-    /// report a violation against the original probe's pane.
+    /// report a violation against the original transaction's pane.
     fn staged_probe_ignores_callback(
         &self,
         transaction: &crate::runtime::RunningShellTransactionRef,
@@ -72,9 +70,16 @@ impl RuntimeSessionService {
         marker: &str,
         now: u64,
     ) -> bool {
-        is_budget_claimed_probe(&transaction.kind)
+        is_budget_claimed_pane_transaction(&transaction.kind)
             && (transaction.pane_id != output_pane_id
                 || !self.shell_input_lease_is_current(marker)
+                || (matches!(
+                    transaction.kind,
+                    RunningShellTransactionKind::BudgetAgentAction { .. }
+                ) && !self
+                    .process
+                    .shell_transaction_input_leases
+                    .contains_key(marker))
                 || budget_receiver_deadline_elapsed(transaction, now))
     }
 
@@ -1175,6 +1180,13 @@ impl RuntimeSessionService {
                 "managed-shell frame admission metadata does not match runtime dispatch state",
             );
         }
+        if transaction.kind.agent_action_id().is_some_and(|action_id| {
+            !self.shell_action_occurrence_is_current(&transaction, action_id)
+        }) {
+            // The original marker still owns retirement, but a replaced
+            // action cannot receive another frame from it.
+            return Ok(0);
+        }
         let payload = self
             .process
             .shell_receiver_pending_payloads
@@ -1620,13 +1632,17 @@ impl RuntimeSessionService {
                 "managed receiver completed before the evaluated transaction emitted its end marker",
             );
         }
-        self.append_agent_trace_turn_event(
-            output_pane_id,
-            &transaction.turn_id,
-            &format!(
-                "shell_receiver completed marker={marker} receiver_exit_code={receiver_exit_code}"
-            ),
-        )?;
+        if transaction.kind.agent_action_id().is_none_or(|action_id| {
+            self.shell_action_occurrence_is_current(&transaction, action_id)
+        }) {
+            self.append_agent_trace_turn_event(
+                output_pane_id,
+                &transaction.turn_id,
+                &format!(
+                    "shell_receiver completed marker={marker} receiver_exit_code={receiver_exit_code}"
+                ),
+            )?;
+        }
         // The inner end marker stays pending here; the reconciliation pump
         // settles the transaction off this deep observation stack.
         Ok(1)
@@ -1995,7 +2011,11 @@ impl RuntimeSessionService {
             return Ok(());
         };
         let now = current_unix_millis();
-        if budget_receiver_deadline_elapsed(&transaction, now) {
+        if self.staged_probe_ignores_callback(&transaction, pane_id, marker, now)
+            || transaction.kind.agent_action_id().is_some_and(|action_id| {
+                !self.shell_action_occurrence_is_current(&transaction, action_id)
+            })
+        {
             return Ok(());
         }
         let kind_name = runtime_running_shell_transaction_kind_name(&transaction.kind).to_string();
@@ -2193,16 +2213,22 @@ impl RuntimeSessionService {
                 );
             return Ok(1);
         }
-        self.append_agent_trace_turn_event(
-            pane_id,
-            turn_id,
-            &format!(
-                "shell_transaction observed marker={} kind={} exit_code={}",
-                marker,
-                runtime_running_shell_transaction_kind_name(&transaction_ref.kind),
-                exit_code
-            ),
-        )?;
+        let staged_workload = matches!(
+            transaction_ref.kind,
+            RunningShellTransactionKind::BudgetAgentAction { .. }
+        );
+        if !staged_workload {
+            self.append_agent_trace_turn_event(
+                pane_id,
+                turn_id,
+                &format!(
+                    "shell_transaction observed marker={} kind={} exit_code={}",
+                    marker,
+                    runtime_running_shell_transaction_kind_name(&transaction_ref.kind),
+                    exit_code
+                ),
+            )?;
+        }
         if transaction_ref.turn_id != turn_id
             || transaction_ref.pane_id != pane_id
             || output_pane_id != pane_id
@@ -2365,12 +2391,14 @@ impl RuntimeSessionService {
                 exit_code,
             );
         }
-        let RunningShellTransactionKind::AgentAction { ref action_id } = transaction_ref.kind
-        else {
+        let Some(action_id) = transaction_ref.kind.agent_action_id() else {
             return Err(MezError::invalid_state(
                 "shell transaction kind was not handled",
             ));
         };
+        if !self.shell_action_occurrence_is_current(&transaction_ref, action_id) {
+            return Ok(0);
+        }
         let turn = self
             .agent_turn_ledger()
             .turns()
@@ -2383,12 +2411,26 @@ impl RuntimeSessionService {
                 "shell transaction marker identity does not match agent turn",
             ));
         }
+        if staged_workload {
+            self.append_agent_trace_turn_event(
+                pane_id,
+                turn_id,
+                &format!("shell_transaction observed marker={marker} kind=budget_agent_action exit_code={exit_code}"),
+            )?;
+        }
         let preview_owner = RuntimeAgentShellPreviewOwner {
             turn_id: turn_id.to_string(),
             action_id: action_id.clone(),
             marker: marker.to_string(),
         };
         let dispatch_refused = self.agent_provider_failure_is_refused(turn_id);
+        // An issued staged workload can settle, but its writer claim cannot
+        // authorize a legacy unsandboxed retry or a new assessment request.
+        let sandbox_recovery_allowed = !dispatch_refused
+            && !matches!(
+                transaction_ref.kind,
+                RunningShellTransactionKind::BudgetAgentAction { .. }
+            );
         if let Some(sandbox_backend) = sandbox_backend {
             let backend_name = sandbox_backend.as_str();
             let status = if transaction_ref.observed_output_truncated {
@@ -2433,7 +2475,7 @@ impl RuntimeSessionService {
                 }
                 Ok(status) if status.exit_code().is_none() => {
                     self.set_pane_readiness(pane_id, PaneReadinessState::Ready);
-                    if !dispatch_refused
+                    if sandbox_recovery_allowed
                         && self.offer_sandbox_pre_payload_fallback_approval(
                             sandbox_backend,
                             marker,
@@ -2546,7 +2588,7 @@ impl RuntimeSessionService {
                     );
                 }
                 Ok(_) => {
-                    if !dispatch_refused
+                    if sandbox_recovery_allowed
                         && exit_code != 0
                         && self.queue_sandbox_failure_assessment(
                             sandbox_backend,

@@ -3289,6 +3289,205 @@ fn sandbox_bypass_settlement_transaction(
     }
 }
 
+/// Inject an already-issued marker into the real retirement reducers. No
+/// wrapper is sent to the held adapter, and no workload grant is activated.
+#[test]
+fn runtime_budget_pane_terminal_settlement_is_occurrence_bound() {
+    for terminal in ["end", "write-failure", "expiry", "protocol-violation"] {
+        for replace_action in [false, true] {
+            let (mut service, turn_id, action_id) = sandbox_fallback_execution_service();
+            register_dispatch_fixture_chronology(&mut service, &turn_id);
+            let mut process = service.take_running_pane_process_for_adapter("%1").unwrap();
+            let endpoint = service.adapter_owned_pane_process_instance("%1").unwrap();
+            let marker = "budget-pane-terminal-fixture";
+            let mut transaction = sandbox_bypass_settlement_transaction(&turn_id, &action_id);
+            transaction.kind = RunningShellTransactionKind::BudgetAgentAction {
+                owner: Box::new(service.capture_budget_pane_occurrence_for_tests(&turn_id)),
+            };
+            transaction.started_at_unix_ms = crate::runtime::current_unix_millis();
+            transaction.timeout_ms = Some(30_000);
+            let deadline = transaction.started_at_unix_ms + 30_000;
+            service.register_running_shell_transaction(marker.into(), transaction.clone(), false);
+            service.retain_issued_pane_audit_refusal_for_tests(&turn_id);
+            service.set_pane_readiness("%1", PaneReadinessState::Busy);
+            let _ = service.drain_pane_io_transition();
+            if replace_action {
+                let execution = service
+                    .agent_turn_executions_mut()
+                    .get_mut(&turn_id)
+                    .unwrap();
+                let action = &mut execution.response.action_batch.as_mut().unwrap().actions[0];
+                let mez_agent::AgentActionPayload::ShellCommand { command, .. } =
+                    &mut action.payload
+                else {
+                    unreachable!("fixture contains a shell command");
+                };
+                command.push(' ');
+            }
+            let prior_result = service.agent_turn_executions()[&turn_id].action_results[0].clone();
+            let applied = match terminal {
+                "end" => service
+                    .observe_agent_shell_transaction_end(
+                        "%1", marker, &turn_id, "agent-%1", "%1", 0,
+                    )
+                    .map(|value| value != 0),
+                "write-failure" => service.settle_budget_capability_write_failure(
+                    &endpoint,
+                    marker,
+                    "fixture write failure",
+                ),
+                "expiry" => service
+                    .expire_timed_out_shell_transactions(deadline)
+                    .map(|value| value == 1),
+                "protocol-violation" => service
+                    .fail_shell_transaction_protocol_violation(
+                        marker,
+                        transaction,
+                        "fixture-protocol-failure",
+                        "fixture protocol failure",
+                    )
+                    .map(|value| value != 0),
+                _ => unreachable!(),
+            };
+            let effects = service.drain_pane_io_transition().side_effects;
+            let retired = service.running_shell_transaction(marker).is_none();
+            let readiness = service.pane_readiness_state("%1");
+            let result = service
+                .agent_turn_executions()
+                .get(&turn_id)
+                .map(|execution| execution.action_results[0].clone());
+            let late_end = service
+                .observe_agent_shell_transaction_end("%1", marker, &turn_id, "agent-%1", "%1", 1);
+            process
+                .terminate(std::time::Duration::from_millis(100))
+                .unwrap();
+            service.terminate_all_pane_processes().unwrap();
+
+            let label = format!("{terminal}, replacement={replace_action}");
+            assert!(retired, "{label}");
+            assert_eq!(late_end.unwrap(), 0, "{label}");
+            assert_eq!(effects.iter().filter(|effect| matches!(effect,
+                RuntimeSideEffect::PaneProcessIo {
+                    instance,
+                    effect: crate::runtime::PaneProcessIoEffect::ReleaseShellInputLease { owner_id },
+                } if instance == &endpoint && owner_id == marker
+            )).count(), 1, "{label}");
+            assert_eq!(
+                applied.unwrap(),
+                !replace_action || matches!(terminal, "expiry" | "write-failure"),
+                "{label}"
+            );
+            let result = result.unwrap_or_else(|| panic!("missing retained result: {label}"));
+            if replace_action {
+                assert_eq!(result, prior_result, "{label}");
+                assert_eq!(readiness, PaneReadinessState::Busy, "{label}");
+                assert!(pane_input_effects(&effects).is_empty(), "{label}");
+            } else {
+                let expected = match terminal {
+                    "end" => ActionStatus::Succeeded,
+                    "expiry" => ActionStatus::TimedOut,
+                    _ => ActionStatus::Failed,
+                };
+                assert_eq!(result.status, expected, "{label}");
+            }
+        }
+    }
+}
+
+/// A retired adapter's marker may time out, but the next adapter's output
+/// is not evidence for that result or its live preview.
+#[test]
+fn runtime_budget_pane_terminal_output_uses_original_adapter() {
+    let (mut service, turn_id, action_id) = sandbox_fallback_execution_service();
+    register_dispatch_fixture_chronology(&mut service, &turn_id);
+    let pane_id = "%1";
+    let marker = "budget-pane-output-fixture";
+    let process = service
+        .take_running_pane_process_for_adapter(pane_id)
+        .unwrap();
+    let original = service
+        .adapter_owned_pane_process_instance(pane_id)
+        .unwrap();
+    let mut transaction = sandbox_bypass_settlement_transaction(&turn_id, &action_id);
+    transaction.kind = RunningShellTransactionKind::BudgetAgentAction {
+        owner: Box::new(service.capture_budget_pane_occurrence_for_tests(&turn_id)),
+    };
+    transaction.started_at_unix_ms = crate::runtime::current_unix_millis();
+    transaction.timeout_ms = Some(30_000);
+    let deadline = transaction.started_at_unix_ms + 30_000;
+    service.register_running_shell_transaction(marker.into(), transaction, true);
+    service.retain_issued_pane_audit_refusal_for_tests(&turn_id);
+    let started = service
+        .observe_agent_shell_transaction_start(pane_id, marker, &turn_id, "agent-%1", pane_id);
+    let trace_before = service.agent_pane_trace_log_text(pane_id);
+    let write_report = service.apply_pane_input_written_event(pane_id, 19);
+    let trace_after = service.agent_pane_trace_log_text(pane_id);
+    service.record_running_shell_transaction_output(pane_id, b"original-fixture-output\n");
+    let captured = service.running_shell_transaction(marker).unwrap().clone();
+    let previews = service.agent_shell_output_previews_for_tests(pane_id);
+    let _ = service.drain_pane_io_transition();
+    service
+        .restore_running_pane_process_from_adapter(pane_id, process)
+        .unwrap();
+    let mut process = service
+        .take_running_pane_process_for_adapter(pane_id)
+        .unwrap();
+    let replacement = service
+        .adapter_owned_pane_process_instance(pane_id)
+        .unwrap();
+    mark_test_pane_ready(&mut service, pane_id);
+    let before = service.pane_readiness_state(pane_id);
+    service.record_running_shell_transaction_output(pane_id, b"replacement-fixture-output\n");
+    let after_output = service.running_shell_transaction(marker).unwrap().clone();
+    let after_previews = service.agent_shell_output_previews_for_tests(pane_id);
+    let expired = service.expire_timed_out_shell_transactions(deadline);
+    let duplicate = service.expire_timed_out_shell_transactions(deadline);
+    let effects = service.drain_pane_io_transition().side_effects;
+    let after = service.pane_readiness_state(pane_id);
+    let retired = service.running_shell_transaction(marker).is_none();
+    let result = service.agent_turn_executions()[&turn_id].action_results[0].clone();
+    process
+        .terminate(std::time::Duration::from_millis(100))
+        .unwrap();
+    service.terminate_all_pane_processes().unwrap();
+
+    assert_eq!(started.unwrap(), 1);
+    assert!(write_report.unwrap());
+    assert_eq!(
+        trace_after, trace_before,
+        "pane-wide writes do not identify the workload"
+    );
+    assert_ne!(original, replacement);
+    assert!(captured.observed_output_bytes > 0);
+    assert!(
+        captured
+            .observed_output_preview
+            .contains("original-fixture-output")
+    );
+    assert_eq!(after_output, captured);
+    assert_eq!(after_previews, previews);
+    assert_eq!(expired.unwrap(), 1);
+    assert_eq!(duplicate.unwrap(), 0);
+    assert!(retired);
+    assert_eq!(before, after);
+    assert_eq!(result.status, ActionStatus::TimedOut);
+    let evidence = result.structured_content_json.unwrap();
+    assert!(evidence.contains("original-fixture-output"), "{evidence}");
+    assert!(
+        !evidence.contains("replacement-fixture-output"),
+        "{evidence}"
+    );
+    assert!(!effects.iter().any(|effect| matches!(effect,
+        RuntimeSideEffect::PaneProcessIo { instance, .. } if instance == &replacement
+    )));
+    assert_eq!(effects.iter().filter(|effect| matches!(effect,
+        RuntimeSideEffect::PaneProcessIo {
+            instance,
+            effect: crate::runtime::PaneProcessIoEffect::ReleaseShellInputLease { owner_id },
+        } if instance == &original && owner_id == marker
+    )).count(), 1);
+}
+
 /// Offers, grants, and activates one approved one-shot unsandboxed retry.
 fn arm_sandbox_bypass_for_action(
     service: &mut RuntimeSessionService,

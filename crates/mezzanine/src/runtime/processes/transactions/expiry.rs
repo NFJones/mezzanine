@@ -75,6 +75,16 @@ impl RuntimeSessionService {
                         endpoint_is_current,
                     )?;
                 }
+                RunningShellTransactionKind::BudgetAgentAction { owner } => {
+                    self.expire_agent_action_shell_transaction(
+                        &marker,
+                        transaction,
+                        &owner.action.id,
+                        timeout_ms,
+                        elapsed_ms,
+                        endpoint_is_current,
+                    )?;
+                }
                 RunningShellTransactionKind::FocusedShellHook => {
                     let _ = self.observe_focused_shell_hook_transaction_end(
                         &transaction.pane_id,
@@ -242,6 +252,9 @@ impl RuntimeSessionService {
         elapsed_ms: u64,
         endpoint_is_current: bool,
     ) -> Result<()> {
+        if !self.shell_action_occurrence_is_current(&transaction, action_id) {
+            return Ok(());
+        }
         // The action still times out if its adapter was replaced. The current
         // pane, however, is not evidence of a receiver we can interrupt.
         if endpoint_is_current {

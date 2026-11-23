@@ -252,6 +252,9 @@ impl RuntimeSessionService {
         marker: &str,
         failure: RuntimeShellTransactionActionFailure,
     ) -> Result<usize> {
+        if !self.shell_action_occurrence_is_current(transaction_ref, &failure.action_id) {
+            return Ok(0);
+        }
         let turn = self
             .agent_turn_ledger()
             .turns()

@@ -18,13 +18,8 @@ impl RuntimeSessionService {
         boundary_state: &'static str,
         message: impl Into<String>,
     ) -> Result<usize> {
-        if matches!(
-            transaction.kind,
-            RunningShellTransactionKind::BubblewrapCapabilityProbe {
-                budget_owner: Some(_),
-                ..
-            }
-        ) && !self.shell_input_lease_is_current(marker)
+        if transaction.kind.requires_exact_pane_delivery()
+            && !self.shell_input_lease_is_current(marker)
         {
             return Ok(0);
         }
@@ -35,6 +30,11 @@ impl RuntimeSessionService {
         self.cancel_runtime_pane_shell_delivery(&transaction.pane_id, marker);
         self.remove_running_shell_transaction(marker);
         self.clear_shell_transaction_protocol_state(marker);
+        if let Some(action_id) = transaction.kind.agent_action_id()
+            && !self.shell_action_occurrence_is_current(&transaction, action_id)
+        {
+            return Ok(0);
+        }
         self.interrupt_shell_transaction_pane_if_live(&transaction.pane_id)?;
         let previous = self.pane_readiness_state(&transaction.pane_id);
         self.set_pane_readiness(&transaction.pane_id, PaneReadinessState::Degraded);
@@ -48,7 +48,11 @@ impl RuntimeSessionService {
             ),
         )?;
         match transaction.kind.clone() {
-            RunningShellTransactionKind::AgentAction { action_id } => {
+            RunningShellTransactionKind::AgentAction { .. }
+            | RunningShellTransactionKind::BudgetAgentAction { .. } => {
+                let Some(action_id) = transaction.kind.agent_action_id().cloned() else {
+                    return Ok(0);
+                };
                 let terminal_observation = shell_transaction_protocol_violation_observation(
                     marker,
                     &transaction,
@@ -203,13 +207,7 @@ impl RuntimeSessionService {
             return Ok(false);
         };
         if transaction.pane_id != instance.pane_id
-            || !matches!(
-                transaction.kind,
-                RunningShellTransactionKind::BubblewrapCapabilityProbe {
-                    budget_owner: Some(_),
-                    ..
-                }
-            )
+            || !transaction.kind.requires_exact_pane_delivery()
             || self.process.shell_transaction_input_leases.get(marker) != Some(instance)
             || !self.shell_input_lease_is_current(marker)
             || super::runtime_shell_transaction_effective_timeout_ms(transaction).is_none_or(
@@ -220,11 +218,16 @@ impl RuntimeSessionService {
         {
             return Ok(false);
         }
+        let action_id = transaction.kind.agent_action_id().cloned();
+        let may_update_pane = action_id
+            .as_ref()
+            .is_none_or(|id| self.shell_action_occurrence_is_current(transaction, id));
         self.cancel_runtime_pane_shell_delivery(&instance.pane_id, marker);
-        if self
-            .process
-            .shell_transaction_started_markers
-            .contains(marker)
+        if may_update_pane
+            && self
+                .process
+                .shell_transaction_started_markers
+                .contains(marker)
         {
             self.interrupt_shell_transaction_pane_if_live(&instance.pane_id)?;
         }
@@ -232,6 +235,17 @@ impl RuntimeSessionService {
             return Ok(false);
         };
         self.clear_shell_transaction_protocol_state(marker);
+        if let Some(action_id) = action_id {
+            if may_update_pane {
+                self.fail_agent_action_for_pane_write_failure(
+                    marker,
+                    transaction,
+                    &action_id,
+                    error,
+                )?;
+            }
+            return Ok(true);
+        }
         self.fail_bubblewrap_capability_probe_transaction(
             marker,
             transaction,
@@ -255,15 +269,7 @@ impl RuntimeSessionService {
             .process
             .running_shell_transactions
             .get(marker)
-            .is_some_and(|tx| {
-                matches!(
-                    tx.kind,
-                    RunningShellTransactionKind::BubblewrapCapabilityProbe {
-                        budget_owner: Some(_),
-                        ..
-                    }
-                )
-            })
+            .is_some_and(|tx| tx.kind.requires_exact_pane_delivery())
         {
             if let Some(instance) = self.adapter_owned_pane_process_instance(pane_id) {
                 self.settle_budget_capability_write_failure(&instance, marker, error)?;
@@ -285,14 +291,7 @@ impl RuntimeSessionService {
             .running_shell_transactions
             .iter()
             .filter(|(_, transaction)| {
-                transaction.pane_id == pane_id
-                    && !matches!(
-                        transaction.kind,
-                        RunningShellTransactionKind::BubblewrapCapabilityProbe {
-                            budget_owner: Some(_),
-                            ..
-                        }
-                    )
+                transaction.pane_id == pane_id && !transaction.kind.requires_exact_pane_delivery()
             })
             .map(|(marker, transaction)| (marker.clone(), transaction.clone()))
             .collect::<Vec<_>>();
@@ -338,6 +337,9 @@ impl RuntimeSessionService {
                         &action_id,
                         error,
                     )?;
+                }
+                RunningShellTransactionKind::BudgetAgentAction { .. } => {
+                    // Exact deliveries were excluded before retirement.
                 }
                 RunningShellTransactionKind::FocusedShellHook => {
                     let _ = self

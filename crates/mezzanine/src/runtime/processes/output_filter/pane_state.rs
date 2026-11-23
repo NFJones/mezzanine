@@ -532,7 +532,8 @@ impl RuntimeSessionService {
             .filter(|transaction| transaction.pane_id == pane_id)
         {
             match &transaction.kind {
-                RunningShellTransactionKind::AgentAction { .. } => {
+                RunningShellTransactionKind::AgentAction { .. }
+                | RunningShellTransactionKind::BudgetAgentAction { .. } => {
                     has_agent_action = true;
                 }
                 RunningShellTransactionKind::FocusedShellHook

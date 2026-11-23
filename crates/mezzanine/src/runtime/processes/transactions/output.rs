@@ -268,11 +268,24 @@ fn shell_transaction_bytes_without_control_osc(
 impl RuntimeSessionService {
     pub(crate) fn record_running_shell_transaction_output(&mut self, pane_id: &str, bytes: &[u8]) {
         let output_preview_lines = self.process.settings.terminal_shell_output_preview_lines;
+        let endpoint = self
+            .adapter_owned_pane_process_instance(pane_id)
+            .filter(|instance| self.pane_process_instance_is_current(instance));
         let mut apply_patch_transport_updates = Vec::new();
         let mut confirmed_patch_sections = Vec::new();
         let mut status_line_updates = Vec::new();
         for (marker, transaction) in self.process.running_shell_transactions.iter_mut() {
             if transaction.pane_id == pane_id {
+                // A pane can retain an issued marker after its adapter rolls
+                // over. New bytes must never enter the old marker's buffers.
+                if matches!(
+                    transaction.kind,
+                    RunningShellTransactionKind::BudgetAgentAction { .. }
+                ) && (endpoint.is_none()
+                    || self.process.shell_transaction_input_leases.get(marker) != endpoint.as_ref())
+                {
+                    continue;
+                }
                 // A managed-Bash inner end marker closes command output even
                 // though callback completion defers transaction settlement.
                 if self
@@ -347,7 +360,8 @@ impl RuntimeSessionService {
                     &output_bytes,
                 );
                 let observed_bytes = match transaction.kind {
-                    RunningShellTransactionKind::AgentAction { .. } => {
+                    RunningShellTransactionKind::AgentAction { .. }
+                    | RunningShellTransactionKind::BudgetAgentAction { .. } => {
                         agent_shell_transaction_observation_bytes(
                             &complete_bytes,
                             &transaction.command,
@@ -426,7 +440,7 @@ impl RuntimeSessionService {
                 if appended < text.len() {
                     transaction.observed_output_truncated = true;
                 }
-                if let RunningShellTransactionKind::AgentAction { action_id } = &transaction.kind
+                if let Some(action_id) = transaction.kind.agent_action_id()
                     && apply_patch_transaction_phase(&transaction.command)
                         != Some(ApplyPatchTransactionPhase::Read)
                 {
@@ -482,7 +496,13 @@ impl RuntimeSessionService {
         for (turn_id, action_id, marker, pane_id, revision, lines, starts_at_entry) in
             status_line_updates
         {
-            if self.agent_shell_transaction_action_shows_live_output(&turn_id, &action_id) {
+            if self
+                .running_shell_transaction(&marker)
+                .is_some_and(|transaction| {
+                    self.shell_action_occurrence_is_current(transaction, &action_id)
+                })
+                && self.agent_shell_transaction_action_shows_live_output(&turn_id, &action_id)
+            {
                 let _ = self.update_agent_shell_output_preview_with_boundary(
                     &pane_id,
                     RuntimeAgentShellPreviewOwner {

@@ -1897,12 +1897,10 @@ impl RuntimeSessionService {
             .values()
             .any(|transaction| {
                 transaction.turn_id == turn_id
-                    && matches!(
-                        &transaction.kind,
-                        RunningShellTransactionKind::AgentAction {
-                            action_id: running_action_id
-                        } if running_action_id == action_id
-                    )
+                    && transaction
+                        .kind
+                        .agent_action_id()
+                        .is_some_and(|id| id == action_id)
             })
     }
 
@@ -1920,11 +1918,7 @@ impl RuntimeSessionService {
             .running_shell_transactions
             .values()
             .any(|transaction| {
-                transaction.turn_id == turn_id
-                    && matches!(
-                        transaction.kind,
-                        RunningShellTransactionKind::AgentAction { .. }
-                    )
+                transaction.turn_id == turn_id && transaction.kind.agent_action_id().is_some()
             })
     }
 
@@ -4265,19 +4259,18 @@ impl RuntimeSessionService {
             .map(|(marker, transaction)| (marker.clone(), transaction.clone()))
             .collect::<Vec<_>>();
         for (marker, transaction) in &active_transactions {
-            let action_fragment = match &transaction.kind {
-                RunningShellTransactionKind::AgentAction { action_id } => {
-                    format!(" action={action_id}")
-                }
-                RunningShellTransactionKind::FocusedShellHook
-                | RunningShellTransactionKind::ReadinessProbe
-                | RunningShellTransactionKind::Bootstrap
-                | RunningShellTransactionKind::ShellIdentityProbe { .. }
-                | RunningShellTransactionKind::PathResolution { .. }
-                | RunningShellTransactionKind::EnvironmentEvidence { .. }
-                | RunningShellTransactionKind::BubblewrapCapabilityProbe { .. }
-                | RunningShellTransactionKind::SeatbeltCapabilityProbe { .. } => String::new(),
-            };
+            // Pane-wide write receipts do not carry the staged marker, even
+            // when the pane still has the same leased adapter.
+            if matches!(
+                transaction.kind,
+                RunningShellTransactionKind::BudgetAgentAction { .. }
+            ) {
+                continue;
+            }
+            let action_fragment = transaction
+                .kind
+                .agent_action_id()
+                .map_or_else(String::new, |action_id| format!(" action={action_id}"));
             self.append_agent_trace_turn_event(
                 &pane_id,
                 &transaction.turn_id,

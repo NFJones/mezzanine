@@ -83,6 +83,87 @@ impl crate::runtime::service_state::BudgetCapabilityProbeOwner {
 }
 
 impl RuntimeSessionService {
+    /// Models a required audit refusal after a fixture has registered an
+    /// issued pane transaction. Its normal result must still be retained.
+    #[cfg(test)]
+    pub(crate) fn retain_issued_pane_audit_refusal_for_tests(&mut self, turn_id: &str) {
+        let source = self.capture_provider_failure_source(turn_id).unwrap();
+        self.retain_provider_failure_refusal(
+            source,
+            &MezError::forbidden("fixture refused the required dispatch audit"),
+            MezError::invalid_state(
+                "pane shell transfer already handed off; automatic replay disabled",
+            ),
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capture_budget_pane_occurrence_for_tests(
+        &self,
+        turn_id: &str,
+    ) -> crate::runtime::service_state::BudgetCapabilityProbeOwner {
+        let turn = self.agent_turn_ledger().turn(turn_id).unwrap();
+        let execution = &self.agent_turn_executions()[turn_id];
+        crate::runtime::service_state::BudgetCapabilityProbeOwner {
+            agent_id: turn.agent_id.clone(),
+            conversation_id: turn.conversation_id.clone(),
+            group: super::provider_execution::provider_log_execution_group_id(execution).unwrap(),
+            action: execution.response.action_batch.as_ref().unwrap().actions[0].clone(),
+            slot: execution.action_results[0].clone(),
+        }
+    }
+
+    /// Qualifies result adoption, not retirement of the original marker or
+    /// admission of new work. An issued result can settle during a budget hold.
+    pub(in crate::runtime) fn shell_action_occurrence_is_current(
+        &self,
+        transaction: &crate::runtime::RunningShellTransactionRef,
+        action_id: &str,
+    ) -> bool {
+        let crate::runtime::RunningShellTransactionKind::BudgetAgentAction { owner } =
+            &transaction.kind
+        else {
+            return true;
+        };
+        let turn_id = &transaction.turn_id;
+        let Some(turn) = self.agent_turn_ledger().turn(turn_id) else {
+            return false;
+        };
+        if action_id != owner.action.id
+            || turn.pane_id != transaction.pane_id
+            || !matches!(
+                turn.state,
+                AgentTurnState::Running | AgentTurnState::Blocked
+            )
+            || !self.completion_settlement_binding_current(turn_id)
+            || !self
+                .agent_shell_store()
+                .get(&turn.pane_id)
+                .is_some_and(|session| {
+                    session.session_id == turn.conversation_id
+                        && session.running_turn_id.as_ref() == Some(turn_id)
+                })
+        {
+            return false;
+        }
+        let Some(execution) = self.agent_turn_executions().get(turn_id) else {
+            return false;
+        };
+        let slot = execution
+            .action_results
+            .iter()
+            .find(|slot| slot.action_id == action_id);
+        let action = execution
+            .response
+            .action_batch
+            .as_ref()
+            .and_then(|batch| batch.actions.iter().find(|action| action.id == action_id));
+        slot.zip(action).is_some_and(|(slot, action)| {
+            slot.status == mez_agent::ActionStatus::Running
+                && owner.matches_occurrence(turn, execution, action, slot)
+        })
+    }
+
     /// Fence only the original action after a writer-granted capability probe
     /// fails. A probe is not the shell action and cannot settle a replacement.
     pub(in crate::runtime) fn retain_budget_capability_probe_failure(
