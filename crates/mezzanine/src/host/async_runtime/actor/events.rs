@@ -1596,7 +1596,10 @@ impl AsyncRuntimeSessionActor {
             delay_ms,
         );
         let queued = !transition.side_effects.is_empty();
-        self.queue_runtime_side_effects(transition.side_effects)?;
+        // A refused poll schedule has not claimed or drained provider work.
+        // The provider driver's idle wake can safely try another poll timer.
+        self.queue_runtime_side_effects(transition.side_effects)
+            .map_err(|error| runtime_event_queue_error_with_applied(error, 0))?;
         Ok(queued)
     }
 

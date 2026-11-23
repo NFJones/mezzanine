@@ -6,15 +6,34 @@ use mez_agent::token_budget::TokenLimit;
 
 #[tokio::test]
 async fn budget_maintenance_releases_scheduler_only_turn_after_durable_lift() {
-    Box::pin(qualify_scheduler_release(false)).await;
+    Box::pin(qualify_scheduler_release(ReleaseMode::Explicit)).await;
 }
 
 #[tokio::test]
 async fn budget_maintenance_releases_scheduler_only_turn_after_durable_lift_under_pressure() {
-    Box::pin(qualify_scheduler_release(true)).await;
+    Box::pin(qualify_scheduler_release(
+        ReleaseMode::ExplicitUnderPressure,
+    ))
+    .await;
 }
 
-async fn qualify_scheduler_release(saturated: bool) {
+#[tokio::test]
+async fn budget_maintenance_periodic_driver_releases_scheduler_only_turn() {
+    Box::pin(qualify_scheduler_release(
+        ReleaseMode::PeriodicUnderPressure,
+    ))
+    .await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReleaseMode {
+    Explicit,
+    ExplicitUnderPressure,
+    PeriodicUnderPressure,
+}
+
+async fn qualify_scheduler_release(mode: ReleaseMode) {
+    let saturated = mode != ReleaseMode::Explicit;
     let Prepared {
         mut service,
         dispatch,
@@ -84,7 +103,9 @@ async fn qualify_scheduler_release(saturated: bool) {
     let (handle, actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
     let control = async {
         let outcome = async {
-            handle.refresh_held_provider_budget_activity().await?;
+            if mode != ReleaseMode::PeriodicUnderPressure {
+                handle.refresh_held_provider_budget_activity().await?;
+            }
             let held = handle
                 .drain_agent_provider_dispatch_side_effects(64)
                 .await?;
@@ -112,7 +133,11 @@ async fn qualify_scheduler_release(saturated: bool) {
                 handle.fill_budget_readiness_timer_lane_for_tests().await?;
             }
             // No notice, explicit read of this turn, prompt, or provider claim.
-            handle.refresh_held_provider_budget_activity().await?;
+            if mode == ReleaseMode::PeriodicUnderPressure {
+                drive_periodic_release(&handle, &turn).await?;
+            } else {
+                handle.refresh_held_provider_budget_activity().await?;
+            }
             let running = handle.agent_turn_is_running(&turn).await?;
             let before_drain = if saturated {
                 let blocked = handle
@@ -126,7 +151,9 @@ async fn qualify_scheduler_release(saturated: bool) {
             let released = handle
                 .drain_agent_provider_dispatch_side_effects(64)
                 .await?;
-            handle.refresh_held_provider_budget_activity().await?;
+            if mode != ReleaseMode::PeriodicUnderPressure {
+                handle.refresh_held_provider_budget_activity().await?;
+            }
             let repeated = handle
                 .drain_agent_provider_dispatch_side_effects(64)
                 .await?;
@@ -164,4 +191,38 @@ async fn qualify_scheduler_release(saturated: bool) {
         repeated.is_empty(),
         "maintenance must not duplicate the offer"
     );
+}
+
+/// Keep committed capacity full throughout the actual provider driver run.
+/// Stop and join the driver before draining any timers, so even the released
+/// prompt cannot reach provider preparation or transport in this fixture.
+async fn drive_periodic_release(
+    handle: &crate::host::async_runtime::AsyncRuntimeSessionHandle,
+    turn: &str,
+) -> Result<()> {
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let driver = super::super::super::run_async_agent_provider_service(
+        handle,
+        AsyncAgentProviderServiceConfig::new(1)?,
+        |_, _| stop.load(Ordering::Acquire),
+    );
+    let observe = async {
+        let released = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !handle.agent_turn_is_running(turn).await? {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            Ok::<_, crate::error::MezError>(())
+        })
+        .await;
+        stop.store(true, Ordering::Release);
+        released.map_err(|_| {
+            crate::error::MezError::invalid_state(
+                "periodic budget maintenance did not release the turn",
+            )
+        })?
+    };
+    let (report, released) = tokio::join!(driver, observe);
+    let report = report?;
+    assert_eq!(report.executions, 0);
+    released
 }
