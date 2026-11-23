@@ -4815,7 +4815,13 @@ fn runtime_bubblewrap_staged_probe_settlement_is_endpoint_bound() {
         let (mut service, turn_id, action_id) = sandbox_fallback_execution_service();
         let root = temp_root("runtime-staged-probe-settlement");
         fs::create_dir_all(&root).unwrap();
-        configure_path_resolution_bubblewrap(&mut service);
+        configure_path_resolution_bubblewrap_with_environment(&mut service);
+        service.set_server_environment_for_tests(vec![mez_mux::process::RawEnvironmentEntry {
+            key: b"CI".to_vec(),
+            value: crate::security::sandbox::BUBBLEWRAP_COMMAND_FILE_HOST_PLACEHOLDER
+                .as_bytes()
+                .to_vec(),
+        }]);
         // A fixture under /tmp cannot be writable inside Bubblewrap's fixed
         // runtime projection. Keep its explicit read authority for planning.
         let mut configured = service.configured_permissions().clone();
@@ -4986,7 +4992,7 @@ fn runtime_bubblewrap_staged_probe_settlement_is_endpoint_bound() {
                 (observed, expired, readiness),
                 (1, 0, PaneReadinessState::Ready)
             );
-            assert_eq!(workload_claims, Some([true; 9]));
+            assert_eq!(workload_claims, Some([true; 10]));
             let candidate = candidate_after_probe.unwrap();
             let plan = candidate.launch_plan_for_tests();
             assert!(
@@ -5016,7 +5022,7 @@ fn exercise_staged_pane_workload_claim(
     service: &mut RuntimeSessionService,
     turn: &mez_agent::AgentTurnRecord,
     root: &Path,
-) -> [bool; 9] {
+) -> [bool; 10] {
     use crate::storage::token_usage::budget::{
         operations::BudgetPolicyOperation,
         policy_projection::{BudgetConfigPolicy, BudgetPolicyPublication},
@@ -5130,7 +5136,7 @@ fn exercise_staged_pane_workload_claim(
         .execute();
     let permit = service.finish_budget_pane_workload_claim(*claim).unwrap();
     let original = swap_command(service, &turn.turn_id, "env ".into());
-    let adopted_replacement_refused = !service.consume_budget_pane_workload_permit(permit);
+    let adopted_replacement_refused = !service.transfer_budget_pane_workload(permit).unwrap();
     swap_command(service, &turn.turn_id, original);
 
     let claim = service
@@ -5211,6 +5217,94 @@ fn exercise_staged_pane_workload_claim(
         .agent_turn_ledger_mut()
         .set_turn_capability(&turn.turn_id, mez_agent::AgentCapability::Shell)
         .unwrap();
+
+    // The adapter is held by the fixture. Inspect the actual transfer's
+    // queue and lease without delivering any generated command to the PTY.
+    let before = service.drain_pane_io_transition().side_effects;
+    let claim = service
+        .prepare_budget_pane_workload_claim(&turn.turn_id)
+        .unwrap()
+        .unwrap()
+        .execute();
+    let permit = service.finish_budget_pane_workload_claim(*claim).unwrap();
+    let expected_owner = service.capture_budget_pane_occurrence_for_tests(&turn.turn_id);
+    service
+        .agent_shell_store_mut()
+        .set_log_level(&turn.pane_id, mez_agent::AgentLogLevel::Trace)
+        .unwrap();
+    service.fail_agent_presentation_install_for_tests(0);
+    let transferred = service.transfer_budget_pane_workload(permit);
+    let presentation_fault_consumed = service
+        .presentation
+        .agent_install_failure_countdown
+        .is_none();
+    service
+        .agent_shell_store_mut()
+        .set_log_level(&turn.pane_id, mez_agent::AgentLogLevel::Normal)
+        .unwrap();
+    let effects = service.drain_pane_io_transition().side_effects;
+    let endpoint = service
+        .adapter_owned_pane_process_instance(&turn.pane_id)
+        .unwrap();
+    let transactions = service.running_shell_transactions_for_tests();
+    let exact_transfer = transactions.len() == 1
+        && transactions.iter().next().is_some_and(|(marker, tx)| {
+            let owns_original_action = matches!(&tx.kind,
+            RunningShellTransactionKind::BudgetAgentAction { owner }
+                if owner.as_ref() == &expected_owner);
+            let initial_write_matches = match pane_input_effects(&effects).as_slice() {
+                [
+                    RuntimeSideEffect::PaneProcessIo {
+                        instance,
+                        effect: crate::runtime::PaneProcessIoEffect::WriteShellInput { delivery },
+                    },
+                ] if instance == &endpoint
+                    && delivery.write_failure_marker() == Some(marker.as_str()) =>
+                {
+                    let source = decoded_posix_shell_wrapper_sources(
+                        std::str::from_utf8(&delivery.bytes).unwrap(),
+                    );
+                    let placeholder =
+                        crate::security::sandbox::BUBBLEWRAP_COMMAND_FILE_HOST_PLACEHOLDER;
+                    let literal = format!("'--setenv' 'CI' '{placeholder}'");
+                    let bind = "'--ro-bind' \"$MEZ_COMMAND_FILE\" '/run/mez/command'";
+                    let mut invocations = source
+                        .lines()
+                        .filter(|line| line.contains("'/usr/bin/bwrap'"));
+                    let preserves_operands = |line: &str| {
+                        line.contains(&literal)
+                            && line.contains(bind)
+                            && line.matches(placeholder).count() == 1
+                    };
+                    invocations.next().is_some_and(preserves_operands)
+                        && invocations.all(preserves_operands)
+                }
+                _ => false,
+            };
+            let lease_matches = effects
+                .iter()
+                .filter(|effect| {
+                    matches!(effect,
+            RuntimeSideEffect::PaneProcessIo {
+                instance,
+                effect: crate::runtime::PaneProcessIoEffect::AcquireShellInputLease { owner_id },
+            } if instance == &endpoint && owner_id == marker)
+                })
+                .count()
+                == 1;
+            owns_original_action
+                && initial_write_matches
+                && lease_matches
+                && tx.timeout_ms.is_some_and(|timeout| {
+                    tx.started_at_unix_ms.saturating_add(timeout) <= turn.deadline_at_unix_millis
+                })
+        });
+    let issued_marker = transactions.keys().next().cloned();
+    if let Some(marker) = issued_marker {
+        service.remove_running_shell_transaction(&marker);
+        service.clear_shell_transaction_protocol_state(&marker);
+    }
+    service.set_pane_readiness(&turn.pane_id, PaneReadinessState::Ready);
     [
         numeric_denial,
         duplicate_refused && held_refuses_overlap,
@@ -5221,6 +5315,10 @@ fn exercise_staged_pane_workload_claim(
         expired_refused,
         writer_claimed && capability_refused,
         slot_refused && preparation_refused,
+        pane_input_effects(&before).is_empty()
+            && transferred.unwrap_or(false)
+            && presentation_fault_consumed
+            && exact_transfer,
     ]
 }
 

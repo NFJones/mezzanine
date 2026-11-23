@@ -316,6 +316,37 @@ struct RenderedPaneShellInput {
     payload_len: usize,
 }
 
+/// Preserve the compiled arguments and materialize only the command-file slot.
+fn bubblewrap_pane_child_launch(
+    launch_plan: crate::security::sandbox::SandboxLaunchPlan,
+) -> Result<ShellChildLaunch> {
+    let command_file_index = launch_plan.command_file_argument_index;
+    if launch_plan
+        .arguments
+        .get(command_file_index)
+        .map(String::as_str)
+        != Some(crate::security::sandbox::BUBBLEWRAP_COMMAND_FILE_HOST_PLACEHOLDER)
+    {
+        return Err(MezError::invalid_state(
+            "pane launch plan has no command-file placeholder at its bind source",
+        ));
+    }
+    let arguments = launch_plan
+        .arguments
+        .into_iter()
+        .enumerate()
+        .map(|(index, argument)| {
+            if index == command_file_index {
+                ShellChildArgument::MaterializedCommandFile
+            } else {
+                ShellChildArgument::Literal(argument)
+            }
+        })
+        .collect();
+    Ok(ShellChildLaunch::new(launch_plan.executable, arguments)?
+        .with_status_fd(crate::security::sandbox::BUBBLEWRAP_STATUS_FD)?)
+}
+
 /// Identity attached to the marker at render time, not reconstructed from the
 /// transfer caller. Exact typed-slot authorization is a separate boundary.
 struct PaneShellTransferOwner {
@@ -350,6 +381,7 @@ impl PaneShellTransferOwner {
 /// is not dispatch authority: registration and transfer remain actor-owned.
 struct PreparedPaneShellTransfer {
     owner: PaneShellTransferOwner,
+    budget_permit: Option<super::token_budget::activity::RuntimeBudgetPaneWorkloadPermit>,
     marker_id: String,
     adapter_instance: Option<crate::runtime::PaneProcessInstance>,
     shell_identity: crate::runtime::processes::RuntimePaneShellExecutionIdentity,
@@ -754,22 +786,7 @@ impl RuntimeSessionService {
                 Err(error) => return Err(MezError::invalid_state(error.message())),
             };
             sandbox_audit_summary = Some(launch_plan.audit_summary.clone());
-            let arguments = launch_plan
-                .arguments
-                .into_iter()
-                .map(|argument| {
-                    if argument
-                        == crate::security::sandbox::BUBBLEWRAP_COMMAND_FILE_HOST_PLACEHOLDER
-                    {
-                        ShellChildArgument::MaterializedCommandFile
-                    } else {
-                        ShellChildArgument::Literal(argument)
-                    }
-                })
-                .collect();
-            let child_launch = ShellChildLaunch::new(launch_plan.executable, arguments)?
-                .with_status_fd(crate::security::sandbox::BUBBLEWRAP_STATUS_FD)?;
-            transaction = transaction.with_child_launch(child_launch);
+            transaction = transaction.with_child_launch(bubblewrap_pane_child_launch(launch_plan)?);
         }
         let input = self.render_pane_shell_input(
             transaction,
@@ -868,6 +885,7 @@ impl RuntimeSessionService {
             permission_evaluation,
             PreparedPaneShellTransfer {
                 owner: transfer_owner,
+                budget_permit: None,
                 marker_id,
                 adapter_instance,
                 shell_identity,
@@ -1102,6 +1120,94 @@ impl RuntimeSessionService {
         })
     }
 
+    /// Render the exact admitted sandbox plan, then hand its original permit
+    /// to the shared registration boundary. This is not a production offer.
+    #[allow(
+        dead_code,
+        reason = "staged workload transfer is not offered in production"
+    )]
+    pub(crate) fn transfer_budget_pane_workload(
+        &mut self,
+        permit: super::token_budget::activity::RuntimeBudgetPaneWorkloadPermit,
+    ) -> Result<bool> {
+        let Some((candidate, marker)) = self.budget_pane_workload_render_source(&permit) else {
+            return Ok(false);
+        };
+        let turn = candidate.turn.clone();
+        let action = candidate.occurrence.action.clone();
+        let evaluation = candidate.evaluation.clone();
+        let plan = local_action_plan(&action)?.ok_or_else(|| {
+            MezError::invalid_state("staged pane workload requires a local shell plan")
+        })?;
+        let marker_id = marker.as_str().to_owned();
+        let shell_identity = candidate.shell_identity.clone();
+        let classification = shell_identity.classification();
+        let transaction = ShellTransaction::new(
+            marker.clone(),
+            &turn.turn_id,
+            &turn.agent_id,
+            &turn.pane_id,
+            shell_identity.shell_path(),
+            &plan.command,
+        )?;
+        let transaction = self
+            .configure_shell_transaction_for_pane(&turn.pane_id, transaction)
+            .with_child_launch(bubblewrap_pane_child_launch(candidate.launch_plan.clone())?);
+        let input = self.render_pane_shell_input(
+            transaction,
+            &marker_id,
+            &plan.command,
+            classification,
+            plan.stateful,
+        )?;
+        let prepared = PreparedPaneShellTransfer {
+            owner: PaneShellTransferOwner::capture(&turn, &action),
+            marker_id,
+            adapter_instance: Some(candidate.endpoint.clone()),
+            shell_identity,
+            input,
+            stateful: plan.stateful,
+            classification,
+            effective_timeout_ms: mez_agent::agent_shell_timeout_ms(
+                turn.started_at_unix_seconds,
+                turn.deadline_at_unix_millis,
+                current_unix_millis(),
+                plan.timeout_ms,
+            )
+            .ok_or_else(|| MezError::conflict("staged pane workload deadline elapsed"))?,
+            previous_readiness: self.pane_readiness_state(&turn.pane_id),
+            sandbox_audit_summary: Some(candidate.launch_plan.audit_summary.clone()),
+            managed_home_activity_lock: None,
+            seatbelt_workload_lease: None,
+            budget_permit: Some(permit),
+        };
+        match self.transfer_prepared_pane_shell_action(
+            &turn,
+            &action,
+            &plan.command,
+            Some(&evaluation),
+            prepared,
+        )? {
+            ShellActionDispatchOutcome::Dispatched => Ok(true),
+            ShellActionDispatchOutcome::BudgetPaneTransferDeferred => Ok(false),
+            ShellActionDispatchOutcome::PaneTransferAuditRefused(error) => {
+                if let Some(source) = self.capture_provider_failure_source(&turn.turn_id) {
+                    self.retain_provider_failure_refusal(
+                        source,
+                        &error,
+                        MezError::invalid_state(
+                            "pane shell transfer already handed off; automatic replay disabled",
+                        ),
+                    );
+                }
+                Ok(true)
+            }
+            _ => Err(MezError::invalid_state(
+                "staged pane workload returned an unexpected transfer outcome",
+            )),
+        }
+    }
+
     /// Register the original transaction before writing its wrapper. Keep the
     /// existing audit and teardown ordering on both transfer outcomes.
     fn transfer_prepared_pane_shell_action(
@@ -1114,6 +1220,7 @@ impl RuntimeSessionService {
     ) -> Result<ShellActionDispatchOutcome> {
         let PreparedPaneShellTransfer {
             owner,
+            budget_permit,
             marker_id,
             adapter_instance,
             shell_identity,
@@ -1153,6 +1260,28 @@ impl RuntimeSessionService {
             ));
         }
         self.ensure_new_pane_shell_input_owner(&marker_id, adapter_instance.as_ref())?;
+        let kind = if let Some(permit) = budget_permit {
+            let Some((candidate, marker)) = self.budget_pane_workload_render_source(&permit) else {
+                return Ok(ShellActionDispatchOutcome::BudgetPaneTransferDeferred);
+            };
+            if &candidate.turn != turn
+                || &candidate.occurrence.action != action
+                || marker.as_str() != marker_id
+                || adapter_instance.as_ref() != Some(&candidate.endpoint)
+                || candidate.shell_identity != shell_identity
+            {
+                return Ok(ShellActionDispatchOutcome::BudgetPaneTransferDeferred);
+            }
+            let owner = Box::new(candidate.occurrence.clone());
+            if !self.consume_budget_pane_workload_permit(permit) {
+                return Ok(ShellActionDispatchOutcome::BudgetPaneTransferDeferred);
+            }
+            RunningShellTransactionKind::BudgetAgentAction { owner }
+        } else {
+            RunningShellTransactionKind::AgentAction {
+                action_id: action.id.clone(),
+            }
+        };
         // Preparation can take time; its earlier timeout is only an upper
         // bound. Use the same clock sample for the cap and transaction start.
         let started_at_unix_ms = current_unix_millis();
@@ -1171,7 +1300,7 @@ impl RuntimeSessionService {
             ReadinessOverrideRevocation::HarnessOwnedCommand,
         );
         self.set_pane_readiness(&turn.pane_id, PaneReadinessState::Busy);
-        self.append_agent_trace_turn_event(
+        let readiness_trace = self.append_agent_trace_turn_event(
             &turn.pane_id,
             &turn.turn_id,
             &format!(
@@ -1180,14 +1309,18 @@ impl RuntimeSessionService {
                 action.id,
                 marker_id
             ),
-        )?;
+        );
+        if matches!(kind, RunningShellTransactionKind::BudgetAgentAction { .. }) {
+            // An optional diagnostic cannot strand a staged pane in Busy.
+            self.note_completion_optional_error(&turn.turn_id, readiness_trace);
+        } else {
+            readiness_trace?;
+        }
         self.register_running_shell_transaction(
             marker_id.clone(),
             RunningShellTransactionRef {
                 turn_id: turn.turn_id.clone(),
-                kind: RunningShellTransactionKind::AgentAction {
-                    action_id: action.id.clone(),
-                },
+                kind,
                 pane_id: turn.pane_id.clone(),
                 command: command.to_string(),
                 started_at_unix_ms,
@@ -1564,6 +1697,7 @@ impl RuntimeSessionService {
         let shell_identity = self.shell_execution_identity_for_pane(&turn.pane_id)?;
         let prepared = PreparedPaneShellTransfer {
             owner: PaneShellTransferOwner::capture(turn, action),
+            budget_permit: None,
             marker_id: runtime_marker_for_action(turn, &action.id)?
                 .as_str()
                 .to_owned(),

@@ -410,6 +410,8 @@ pub(crate) struct SandboxLaunchPlan {
     pub(crate) executable: String,
     /// Deterministic backend argv excluding argv[0].
     pub(crate) arguments: Vec<String>,
+    /// Host operand of the read-only command-file bind in `arguments`.
+    pub(crate) command_file_argument_index: usize,
     /// Fixed command-file path visible to the child shell.
     pub(crate) sandbox_command_path: String,
     /// Canonical working directory visible to the child shell.
@@ -966,7 +968,7 @@ pub(crate) fn compile_bubblewrap_launch_plan(
         request.pane_home_directory,
         &sandbox_home,
     );
-    let arguments = bubblewrap_arguments(&request, &policy);
+    let (arguments, command_file_argument_index) = bubblewrap_arguments(&request, &policy);
     let plan_sha256 = launch_plan_sha256(&request.config.executable, &arguments);
     let read_only_grant_count = policy
         .grants
@@ -982,6 +984,7 @@ pub(crate) fn compile_bubblewrap_launch_plan(
         backend: SandboxBackend::Bubblewrap,
         executable: request.config.executable.clone(),
         arguments,
+        command_file_argument_index,
         sandbox_command_path: SANDBOX_COMMAND_PATH.to_string(),
         sandbox_working_directory: policy.working_directory.clone(),
         audit_summary: SandboxAuditSummary {
@@ -1694,7 +1697,7 @@ fn rehome_managed_path(path: &str, sandbox_home: &str) -> String {
 fn bubblewrap_arguments(
     request: &BubblewrapCompileRequest<'_>,
     policy: &EffectiveSandboxPolicy,
-) -> Vec<String> {
+) -> (Vec<String>, usize) {
     let user_id = request.identity.user_id;
     let group_id = request.identity.primary_group_id;
     let sandbox_home = sandbox_home_path(&request.identity.user_name);
@@ -1773,9 +1776,6 @@ fn bubblewrap_arguments(
         "/var/run",
         "--dir",
         "/run/mez",
-        "--ro-bind",
-        request.command_file_host_path,
-        SANDBOX_COMMAND_PATH,
     ]
     .into_iter()
     .map(str::to_string)
@@ -1783,6 +1783,16 @@ fn bubblewrap_arguments(
     if policy.network == SandboxNetworkMode::Isolated {
         arguments.insert(7, "--unshare-net".to_string());
     }
+    let command_file_argument_index = arguments.len() + 1;
+    arguments.extend(
+        [
+            "--ro-bind",
+            request.command_file_host_path,
+            SANDBOX_COMMAND_PATH,
+        ]
+        .into_iter()
+        .map(str::to_string),
+    );
     if let Some(managed_home) = request.managed_home {
         arguments.push("--bind".to_string());
         arguments.push(managed_home.host_path.to_string_lossy().into_owned());
@@ -1912,7 +1922,7 @@ fn bubblewrap_arguments(
         .into_iter()
         .map(str::to_string),
     );
-    arguments
+    (arguments, command_file_argument_index)
 }
 
 /// Selects the verified pane command-search path or the minimal fallback when

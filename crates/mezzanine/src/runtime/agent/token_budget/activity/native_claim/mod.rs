@@ -148,7 +148,7 @@ pub(crate) struct RuntimeBudgetPaneWorkloadPermit {
     identity: Weak<()>,
     turn: mez_agent::AgentTurnRecord,
     candidate: Box<crate::runtime::agent::shell_state::BudgetBubblewrapWorkloadCandidate>,
-    marker: String,
+    marker: mez_agent::MarkerToken,
 }
 
 /// Native budget authority binds either the exact shell marker/cancellation or
@@ -193,7 +193,7 @@ enum ClaimSource {
     PaneWorkload {
         revoked: Arc<std::sync::atomic::AtomicBool>,
         candidate: Box<crate::runtime::agent::shell_state::BudgetBubblewrapWorkloadCandidate>,
-        marker: String,
+        marker: mez_agent::MarkerToken,
     },
     Filesystem {
         attempt: crate::runtime::agent::native_filesystem::NativeFilesystemAttempt,
@@ -695,10 +695,8 @@ impl RuntimeSessionService {
         }
         let candidate = self.select_budget_bubblewrap_workload_plan(&turn)?;
         let action = candidate.action_id().to_owned();
-        let marker = crate::runtime::config::runtime_marker_for_action(&turn, &action)?
-            .as_str()
-            .to_owned();
-        self.ensure_new_pane_shell_input_owner(&marker, Some(candidate.endpoint()))?;
+        let marker = crate::runtime::config::runtime_marker_for_action(&turn, &action)?;
+        self.ensure_new_pane_shell_input_owner(marker.as_str(), Some(candidate.endpoint()))?;
         let RuntimeBudgetActivityPreparation::Read(work) =
             self.prepare_budget_activity_claim(turn_id)
         else {
@@ -792,10 +790,23 @@ impl RuntimeSessionService {
             .is_ok_and(|current| current == *permit.candidate)
             && self
                 .ensure_new_pane_shell_input_owner(
-                    &permit.marker,
+                    permit.marker.as_str(),
                     Some(permit.candidate.endpoint()),
                 )
                 .is_ok()
+    }
+
+    /// Borrow only the original render inputs and only while the permit is
+    /// current. The caller must still consume the permit at transfer.
+    pub(in crate::runtime::agent) fn budget_pane_workload_render_source<'a>(
+        &self,
+        permit: &'a RuntimeBudgetPaneWorkloadPermit,
+    ) -> Option<(
+        &'a crate::runtime::agent::shell_state::BudgetBubblewrapWorkloadCandidate,
+        &'a mez_agent::MarkerToken,
+    )> {
+        self.budget_pane_workload_permit_is_current(permit)
+            .then_some((&permit.candidate, &permit.marker))
     }
 
     /// Requalifies and consumes this permit by value. Until transfer is wired,

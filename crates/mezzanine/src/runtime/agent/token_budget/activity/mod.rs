@@ -17,6 +17,7 @@ mod native_claim;
 mod policy_notice;
 pub(in crate::runtime::agent) use native_claim::RuntimeBudgetConfigEffectPermit;
 pub(in crate::runtime::agent) use native_claim::RuntimeBudgetMetadataEffectPermit;
+pub(in crate::runtime::agent) use native_claim::RuntimeBudgetPaneWorkloadPermit;
 pub(crate) use native_claim::{
     RuntimeBudgetEffectClaim, RuntimeBudgetFilesystemClaimPreparation, RuntimeBudgetNativeClaim,
     RuntimeBudgetNativeClaimPreparation, RuntimeBudgetNativeClaimWork,
