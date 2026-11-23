@@ -244,8 +244,16 @@ impl std::fmt::Debug for BudgetBubblewrapWorkloadCandidate {
     }
 }
 
-#[cfg(test)]
 impl BudgetBubblewrapWorkloadCandidate {
+    pub(super) fn action_id(&self) -> &str {
+        &self.occurrence.action.id
+    }
+
+    pub(super) fn endpoint(&self) -> &crate::runtime::PaneProcessInstance {
+        &self.endpoint
+    }
+
+    #[cfg(test)]
     pub(crate) fn launch_plan_for_tests(&self) -> &crate::security::sandbox::SandboxLaunchPlan {
         &self.launch_plan
     }

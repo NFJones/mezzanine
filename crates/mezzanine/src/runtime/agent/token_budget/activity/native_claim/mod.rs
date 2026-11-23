@@ -178,6 +178,12 @@ enum ClaimSource {
         owner: Box<crate::runtime::service_state::BudgetCapabilityProbeOwner>,
         phase: PreparedPaneActionPhase,
     },
+    #[allow(dead_code, reason = "workload grant transport remains staged")]
+    PaneWorkload {
+        revoked: Arc<std::sync::atomic::AtomicBool>,
+        candidate: Box<crate::runtime::agent::shell_state::BudgetBubblewrapWorkloadCandidate>,
+        marker: String,
+    },
     Filesystem {
         attempt: crate::runtime::agent::native_filesystem::NativeFilesystemAttempt,
         offer: Weak<crate::runtime::agent::native_filesystem::NativeFilesystemWork>,
@@ -206,6 +212,7 @@ impl ClaimSource {
                 observer, revoked, ..
             } => observer.strong_count() > 0 && !revoked.load(Ordering::SeqCst),
             Self::PaneAction { revoked, .. } => !revoked.load(Ordering::SeqCst),
+            Self::PaneWorkload { revoked, .. } => !revoked.load(Ordering::SeqCst),
             Self::Filesystem {
                 offer,
                 cancellation,
@@ -655,6 +662,108 @@ impl RuntimeSessionService {
                 Ok(())
             }
         }
+    }
+
+    /// Captures the current workload separately from any generated prerequisite.
+    /// The marker identifies the proposed transaction but is not registered here.
+    #[allow(dead_code, reason = "workload grant transport remains staged")]
+    pub(crate) fn prepare_budget_pane_workload_claim(
+        &mut self,
+        turn_id: &str,
+    ) -> Result<Option<Box<RuntimeBudgetNativeClaimWork>>> {
+        if !self.runtime_budget_assembly_enabled() {
+            return Ok(None);
+        }
+        let Some(turn) = self.agent_turn_ledger().turn(turn_id).cloned() else {
+            return Ok(None);
+        };
+        let revocations = &mut self.agent.budget_memberships.provider_readiness_revocations;
+        revocations.retain(|_, witness| witness.strong_count() > 0);
+        if revocations.contains_key(&turn.pane_id) {
+            return Ok(None);
+        }
+        let candidate = self.select_budget_bubblewrap_workload_plan(&turn)?;
+        let action = candidate.action_id().to_owned();
+        let marker = crate::runtime::config::runtime_marker_for_action(&turn, &action)?
+            .as_str()
+            .to_owned();
+        self.ensure_new_pane_shell_input_owner(&marker, Some(candidate.endpoint()))?;
+        let RuntimeBudgetActivityPreparation::Read(work) =
+            self.prepare_budget_activity_claim(turn_id)
+        else {
+            return Ok(None);
+        };
+        let reservation = RuntimeBudgetEffectClaim::new()
+            .reserve()
+            .ok_or_else(|| MezError::invalid_state("new workload claim is already reserved"))?;
+        let revoked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.agent
+            .budget_memberships
+            .provider_readiness_revocations
+            .insert(turn.pane_id, Arc::downgrade(&revoked));
+        Ok(Some(Box::new(RuntimeBudgetNativeClaimWork {
+            work,
+            reservation,
+            action,
+            source: ClaimSource::PaneWorkload {
+                revoked,
+                candidate: Box::new(candidate),
+                marker,
+            },
+            #[cfg(test)]
+            writer_gate: None,
+        })))
+    }
+
+    /// Consumes only the joined workload result, after adopting accounting and
+    /// rechecking the complete live candidate. The staged checkpoint discards
+    /// a qualified grant rather than acquiring resources or transferring input.
+    #[allow(dead_code, reason = "workload grant transport remains staged")]
+    pub(crate) fn finish_budget_pane_workload_claim(
+        &mut self,
+        claim: RuntimeBudgetNativeClaim,
+    ) -> bool {
+        let RuntimeBudgetNativeClaim {
+            read,
+            mut reservation,
+            source,
+            ..
+        } = claim;
+        let ClaimSource::PaneWorkload {
+            revoked,
+            candidate,
+            marker,
+        } = source
+        else {
+            return false;
+        };
+        let original = read.work.turn.clone();
+        if !self.apply_budget_activity_read(*read)
+            || revoked.load(Ordering::SeqCst)
+            || self.budget_activity_inhibits_turn(&original.turn_id)
+            || reservation.intent.0.load(Ordering::SeqCst) != 2
+        {
+            return false;
+        }
+        let Some(live_turn) = self.agent_turn_ledger().turn(&original.turn_id) else {
+            return false;
+        };
+        if !self
+            .select_budget_bubblewrap_workload_plan(live_turn)
+            .is_ok_and(|current| current == *candidate)
+            || self
+                .ensure_new_pane_shell_input_owner(&marker, Some(candidate.endpoint()))
+                .is_err()
+        {
+            return false;
+        }
+        let consumed = reservation
+            .intent
+            .0
+            .compare_exchange(2, 3, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok();
+        reservation.handed_off = consumed;
+        consumed
     }
 
     /// Reserves the exact actor-retained action phase, never a caller-created

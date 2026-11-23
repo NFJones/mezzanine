@@ -4716,6 +4716,8 @@ fn runtime_bubblewrap_staged_probe_settlement_is_endpoint_bound() {
         let readiness = service.pane_readiness_state("%1");
         let cached = service.bubblewrap_capability(&key).is_some();
         let candidate_after_probe = service.select_budget_bubblewrap_workload_plan(&turn);
+        let workload_claims = (!replace_adapter)
+            .then(|| exercise_staged_pane_workload_claim(&mut service, &turn, &root));
         let replacement_candidate = if !replace_adapter {
             let execution = service
                 .agent_turn_executions_mut()
@@ -4785,6 +4787,7 @@ fn runtime_bubblewrap_staged_probe_settlement_is_endpoint_bound() {
                 (observed, expired, readiness),
                 (1, 0, PaneReadinessState::Ready)
             );
+            assert_eq!(workload_claims, Some([true; 7]));
             let candidate = candidate_after_probe.unwrap();
             let plan = candidate.launch_plan_for_tests();
             assert!(
@@ -4806,6 +4809,176 @@ fn runtime_bubblewrap_staged_probe_settlement_is_endpoint_bound() {
             );
         }
     }
+}
+
+/// Exercises the real writer against a private account. The positive result
+/// qualifies only the staged grant; it cannot send the workload to the pane.
+fn exercise_staged_pane_workload_claim(
+    service: &mut RuntimeSessionService,
+    turn: &mez_agent::AgentTurnRecord,
+    root: &Path,
+) -> [bool; 7] {
+    use crate::storage::token_usage::budget::{
+        operations::BudgetPolicyOperation,
+        policy_projection::{BudgetConfigPolicy, BudgetPolicyPublication},
+    };
+    use crate::storage::token_usage::{TokenUsageStore, new_token_usage_event_id};
+    use mez_agent::token_budget::{BudgetLimits, BudgetOverride, BudgetReceiptId, TokenLimit};
+
+    let store = TokenUsageStore::new(root.join("workload-budget.sqlite"));
+    store
+        .initialize(crate::runtime::current_unix_seconds())
+        .unwrap();
+    service.set_token_usage_store(store.clone());
+    service.set_agent_transcript_store(AgentTranscriptStore::new(root.join("transcripts")));
+    service.enable_runtime_budget_membership_for_tests();
+    let membership = service
+        .prepare_runtime_budget_membership(&turn.turn_id)
+        .unwrap()
+        .unwrap();
+    service
+        .apply_runtime_budget_membership(membership.execute())
+        .unwrap();
+    let (member, _) = store
+        .budget_membership(&turn.conversation_id)
+        .unwrap()
+        .unwrap();
+    let projection = store.budget_policy_projection().unwrap();
+    let publication = BudgetPolicyPublication {
+        namespace: projection.namespace,
+        id: BudgetReceiptId::new(new_token_usage_event_id()).unwrap(),
+        expected_revision: projection.revision,
+        previous_digest: projection
+            .committed
+            .map_or_else(|| "a".repeat(64), |p| p.digest),
+        proposed: BudgetConfigPolicy {
+            source: "primary".into(),
+            digest: "b".repeat(64),
+            limits: BudgetLimits {
+                input: TokenLimit::Limited(0),
+                output: TokenLimit::Unlimited,
+            },
+        },
+        supersedes: None,
+    };
+    store.begin_budget_policy_publication(&publication).unwrap();
+    store
+        .reconcile_budget_policy_publication(&publication, &publication.proposed.digest)
+        .unwrap();
+    let denied = service
+        .prepare_budget_pane_workload_claim(&turn.turn_id)
+        .unwrap()
+        .unwrap()
+        .execute();
+    let numeric_denial = denied.writer_numerically_denied_for_tests()
+        && !service.finish_budget_pane_workload_claim(*denied)
+        && service.budget_activity_has_only_numeric_hold_for_tests(&turn.turn_id);
+    store
+        .commit_budget_policy(&BudgetPolicyOperation {
+            id: new_token_usage_event_id(),
+            namespace: member.namespace,
+            root: member.root,
+            input: Some(BudgetOverride::Explicit(TokenLimit::Unlimited)),
+            output: None,
+        })
+        .unwrap();
+
+    let work = service
+        .prepare_budget_pane_workload_claim(&turn.turn_id)
+        .unwrap()
+        .unwrap();
+    let duplicate_refused = service
+        .prepare_budget_pane_workload_claim(&turn.turn_id)
+        .unwrap()
+        .is_none();
+    let claim = work.execute();
+    fn swap_command(
+        service: &mut RuntimeSessionService,
+        turn: &str,
+        mut replacement: String,
+    ) -> String {
+        let execution = service.agent_turn_executions_mut().get_mut(turn).unwrap();
+        let action = &mut execution.response.action_batch.as_mut().unwrap().actions[0];
+        let mez_agent::AgentActionPayload::ShellCommand { command, .. } = &mut action.payload
+        else {
+            unreachable!("fixture retains a shell command");
+        };
+        std::mem::swap(command, &mut replacement);
+        replacement
+    }
+    let original = swap_command(service, &turn.turn_id, "env ".into());
+    let replacement_refused =
+        claim.writer_claimed_for_tests() && !service.finish_budget_pane_workload_claim(*claim);
+    swap_command(service, &turn.turn_id, original);
+
+    let claim = service
+        .prepare_budget_pane_workload_claim(&turn.turn_id)
+        .unwrap()
+        .unwrap()
+        .execute();
+    let unchanged_qualified =
+        claim.writer_claimed_for_tests() && service.finish_budget_pane_workload_claim(*claim);
+
+    let claim = service
+        .prepare_budget_pane_workload_claim(&turn.turn_id)
+        .unwrap()
+        .unwrap()
+        .execute();
+    service.integration.set_pane_sandbox_override(
+        &turn.pane_id,
+        Some(crate::runtime::SandboxConfig::PolicyOnly),
+    );
+    let sandbox_refused =
+        claim.writer_claimed_for_tests() && !service.finish_budget_pane_workload_claim(*claim);
+    service
+        .integration
+        .set_pane_sandbox_override(&turn.pane_id, None);
+
+    let claim = service
+        .prepare_budget_pane_workload_claim(&turn.turn_id)
+        .unwrap()
+        .unwrap()
+        .execute();
+    let original_deadline = service
+        .agent_turn_ledger()
+        .turn(&turn.turn_id)
+        .unwrap()
+        .deadline_at_unix_millis;
+    service
+        .agent_turn_ledger_mut()
+        .set_turn_deadline(&turn.turn_id, 1)
+        .unwrap();
+    let expired_refused =
+        claim.writer_claimed_for_tests() && !service.finish_budget_pane_workload_claim(*claim);
+    service
+        .agent_turn_ledger_mut()
+        .set_turn_deadline(&turn.turn_id, original_deadline)
+        .unwrap();
+
+    let claim = service
+        .prepare_budget_pane_workload_claim(&turn.turn_id)
+        .unwrap()
+        .unwrap()
+        .execute();
+    assert_ne!(
+        turn.initial_capability,
+        Some(mez_agent::AgentCapability::RespondOnly)
+    );
+    service
+        .agent_turn_ledger_mut()
+        .set_turn_capability(&turn.turn_id, mez_agent::AgentCapability::RespondOnly)
+        .unwrap();
+    let writer_claimed = claim.writer_claimed_for_tests();
+    let capability_refused = !service.finish_budget_pane_workload_claim(*claim);
+    [
+        numeric_denial,
+        duplicate_refused,
+        replacement_refused,
+        unchanged_qualified,
+        sandbox_refused,
+        expired_refused,
+        writer_claimed && capability_refused,
+    ]
 }
 
 /// Verifies concurrent waiters share one exact in-flight capability probe and
