@@ -1749,12 +1749,40 @@ impl RuntimeSessionService {
         Ok(())
     }
 
-    /// Records lifecycle evidence without interpreting it as hook authority.
-    pub(super) fn append_session_lifecycle_record(
+    /// Publishes a settled pane outcome. The original transaction kind, not
+    /// current budget policy or payload text, determines observer admission.
+    pub(super) fn append_pane_outcome_status(
         &mut self,
-        kind: EventKind,
-        payload: &str,
+        transaction: &super::RunningShellTransactionRef,
+        marker: &str,
+        state: mez_agent::AgentTurnState,
+        payload: String,
     ) -> Result<()> {
+        if !matches!(
+            transaction.kind,
+            super::RunningShellTransactionKind::BudgetAgentAction { .. }
+        ) {
+            return self.append_lifecycle_event(EventKind::AgentStatus, payload);
+        }
+        self.append_session_lifecycle_record(EventKind::AgentStatus, &payload)?;
+        if matches!(
+            state,
+            mez_agent::AgentTurnState::Completed | mez_agent::AgentTurnState::Failed
+        ) && self
+            .diagnose_unclaimed_staged_completed_hooks(HookEvent::AgentTurnStop, &payload)
+            .is_err()
+        {
+            // This marker has no dedicated receipt. Do not touch sibling evidence.
+            let _ = self.append_agent_trace_turn_event(
+                &transaction.pane_id,
+                &transaction.turn_id,
+                &format!("shell_transaction marker={marker} stop hook diagnostic unavailable"),
+            );
+        }
+        Ok(())
+    }
+
+    fn append_session_lifecycle_record(&mut self, kind: EventKind, payload: &str) -> Result<()> {
         if let Some(event_log) = self.control.event_log_mut() {
             event_log.append(
                 kind,

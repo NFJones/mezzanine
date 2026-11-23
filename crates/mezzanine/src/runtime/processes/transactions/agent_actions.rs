@@ -8,7 +8,7 @@ use super::super::{
 };
 use super::{
     ActionContentBlock, ActionResult, ActionStatus, AgentActionPayload, AgentTurnState,
-    ApplyPatchTransactionPhase, EventKind, HookEvent, MezError, PaneReadinessState, Result,
+    ApplyPatchTransactionPhase, HookEvent, MezError, PaneReadinessState, Result,
     RunningShellTransactionKind, RuntimePaneEnvironmentAuthorityUnavailableReason,
     RuntimeSessionService, RuntimeShellTransactionActionFailure, apply_patch_transaction_phase,
     current_unix_millis, decode_shell_output_transport_with_diagnostics, json_escape,
@@ -3257,28 +3257,7 @@ impl RuntimeSessionService {
             exit_code,
             transcript_entries
         );
-        if staged_workload {
-            // Issuance classifies this report, not live budget policy or JSON text.
-            self.append_session_lifecycle_record(EventKind::AgentStatus, &status_payload)?;
-            if matches!(
-                terminal_state,
-                AgentTurnState::Completed | AgentTurnState::Failed
-            ) && self
-                .diagnose_unclaimed_staged_completed_hooks(
-                    HookEvent::AgentTurnStop,
-                    &status_payload,
-                )
-                .is_err()
-            {
-                let _ = self.append_agent_trace_turn_event(
-                    pane_id,
-                    turn_id,
-                    &format!("shell_transaction marker={marker} stop hook diagnostic unavailable"),
-                );
-            }
-        } else {
-            self.append_lifecycle_event(EventKind::AgentStatus, status_payload)?;
-        }
+        self.append_pane_outcome_status(&transaction_ref, marker, terminal_state, status_payload)?;
         Ok(1)
     }
 }

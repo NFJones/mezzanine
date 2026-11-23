@@ -3394,6 +3394,98 @@ fn runtime_budget_pane_terminal_settlement_is_occurrence_bound() {
     }
 }
 
+/// A protocol failure retires the issued marker, not a new stop observer.
+#[test]
+fn runtime_budget_pane_failure_does_not_offer_unclaimed_stop_hooks() {
+    for staged in [false, true] {
+        let (mut service, turn_id, action_id) = sandbox_fallback_execution_service();
+        register_dispatch_fixture_chronology(&mut service, &turn_id);
+        service.use_hook_effect_adapter();
+        service
+            .replace_config_layers(vec![ConfigLayer {
+                name: "primary".into(),
+                path: None,
+                format: ConfigFormat::Toml,
+                scope: ConfigScope::Primary,
+                trusted: true,
+                text: "[agents]\nshell_mode='pane'\n\
+                       [hooks.stop_program]\nevent='agent_turn_stop'\nprogram='/missing/stop-observer'\n\
+                       [hooks.stop_shell]\nevent='agent_turn_stop'\ncommand='printf stop-observer'\n"
+                    .into(),
+            }])
+            .unwrap();
+        let mut process = service.take_running_pane_process_for_adapter("%1").unwrap();
+        let endpoint = service.adapter_owned_pane_process_instance("%1").unwrap();
+        let marker = "budget-pane-protocol-failure";
+        let mut transaction = sandbox_bypass_settlement_transaction(&turn_id, &action_id);
+        if staged {
+            transaction.kind = RunningShellTransactionKind::BudgetAgentAction {
+                owner: Box::new(service.capture_budget_pane_occurrence_for_tests(&turn_id)),
+            };
+        }
+        transaction.started_at_unix_ms = crate::runtime::current_unix_millis();
+        transaction.timeout_ms = Some(30_000);
+        service.register_running_shell_transaction(marker.into(), transaction.clone(), false);
+        service.set_pane_readiness("%1", PaneReadinessState::Busy);
+        let _ = service.drain_pane_io_transition();
+        let applied = service.fail_shell_transaction_protocol_violation(
+            marker,
+            transaction,
+            "fixture-protocol-failure",
+            "fixture protocol failure",
+        );
+        let effects = service.drain_pane_io_transition().side_effects;
+        let program_offers = service.drain_program_hook_transition().side_effects.len();
+        let shell_offers = service.focused_shell_hook_queue_len();
+        let state = service.agent_turn_ledger().turn(&turn_id).unwrap().state;
+        let retired = service.running_shell_transaction(marker).is_none();
+        let records = service
+            .event_log()
+            .unwrap()
+            .replay_for(&crate::protocol::event::EventAudience::SessionView);
+        process
+            .terminate(std::time::Duration::from_millis(100))
+            .unwrap();
+        service.terminate_all_pane_processes().unwrap();
+
+        assert_eq!(applied.unwrap(), 1, "staged={staged}");
+        assert_eq!(state, AgentTurnState::Failed, "staged={staged}");
+        assert!(retired, "staged={staged}");
+        assert_eq!(effects.iter().filter(|effect| matches!(effect,
+            RuntimeSideEffect::PaneProcessIo {
+                instance,
+                effect: crate::runtime::PaneProcessIoEffect::ReleaseShellInputLease { owner_id },
+            } if instance == &endpoint && owner_id == marker
+        )).count(), 1, "staged={staged}");
+        assert_eq!(
+            records
+                .iter()
+                .filter(|event| event.kind == crate::protocol::event::EventKind::AgentStatus)
+                .filter_map(|event| serde_json::from_str::<serde_json::Value>(&event.payload).ok())
+                .filter(|payload| {
+                    payload["agent_prompt_turn"] == turn_id.as_str()
+                        && payload["state"] == "failed"
+                        && payload["shell_transaction"] == "failed"
+                        && payload["marker"] == marker
+                        && payload["reason"] == "shell_protocol_violation"
+                })
+                .count(),
+            1,
+            "staged={staged}"
+        );
+        assert_eq!(
+            program_offers,
+            usize::from(!staged),
+            "program hooks: staged={staged}"
+        );
+        assert_eq!(
+            shell_offers,
+            usize::from(!staged),
+            "focused shell hooks: staged={staged}"
+        );
+    }
+}
+
 /// A completion owns the original action and lease, not a new executable
 /// observer. Inject a registration and drive the real pane end reducer.
 #[test]

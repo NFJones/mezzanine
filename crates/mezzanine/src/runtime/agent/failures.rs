@@ -409,8 +409,10 @@ impl RuntimeSessionService {
             )?;
             transcript_entries
         };
-        self.append_lifecycle_event(
-            EventKind::AgentStatus,
+        self.append_pane_outcome_status(
+            transaction_ref,
+            marker,
+            terminal_state,
             format!(
                 r#"{{"pane_id":"{}","agent_prompt_turn":"{}","state":"{}","shell_transaction":"failed","marker":"{}","reason":"{}","transcript_entries":{}}}"#,
                 json_escape(&turn.pane_id),
