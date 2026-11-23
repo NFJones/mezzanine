@@ -706,7 +706,10 @@ impl RuntimeSessionService {
         if self.native_completion_has_staged_budget_claim(key)? {
             // The original shell grant does not authorize new subprocess or
             // pane work. Skipping unclaimed observers is not hook acceptance.
-            let diagnostic = self.diagnose_unclaimed_staged_post_shell_hooks(&hook_payload);
+            let diagnostic = self.diagnose_unclaimed_staged_completed_hooks(
+                HookEvent::PostShellCommand,
+                &hook_payload,
+            );
             self.note_native_publication_error(key, diagnostic);
         } else {
             self.native_completion_phase(key, NativeCompletionPhase::HooksEntered)?;

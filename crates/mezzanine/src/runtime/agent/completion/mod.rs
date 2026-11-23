@@ -111,6 +111,8 @@ struct ExternalCompletionOwner {
 /// One current admitted attempt, with raw outcome only until canonical transfer.
 struct ExternalCompletionReceipt {
     owner: ExternalCompletionOwner,
+    /// Captured at actor issuance, never inferred from the callback or pane mode.
+    staged_budget_claim: bool,
     phase: ExternalCompletionPhase,
     raw: Option<Box<RuntimeApprovedExternalActionOutcome>>,
     /// Original typed diagnostic clone preserves policy/effect flags exactly.
@@ -249,6 +251,7 @@ impl RuntimeSessionService {
         turn_id: &str,
         action_id: &str,
         attempt: &str,
+        staged_budget_claim: bool,
     ) -> Result<()> {
         let owner = self.external_completion_owner(turn_id, action_id, attempt)?;
         self.reserve_completion_group(turn_id, &owner.group)?;
@@ -283,6 +286,7 @@ impl RuntimeSessionService {
             key,
             Box::new(ExternalCompletionReceipt {
                 owner,
+                staged_budget_claim,
                 phase: ExternalCompletionPhase::Issued,
                 raw: None,
                 failure: None,
@@ -291,6 +295,35 @@ impl RuntimeSessionService {
             }),
         );
         Ok(())
+    }
+
+    /// Reads the issuance domain from the exact original attempt.
+    pub(super) fn external_completion_has_staged_budget_claim(
+        &self,
+        key: &ExternalCompletionKey,
+    ) -> Result<bool> {
+        self.agent
+            .completion_settlements
+            .external
+            .get(key)
+            .map(|receipt| receipt.staged_budget_claim)
+            .ok_or_else(|| MezError::invalid_state("external completion owner is unavailable"))
+    }
+
+    /// An optional follow-up diagnostic must not change completion phase or
+    /// attach to a different external attempt in the same turn.
+    pub(super) fn note_external_completion_diagnostic_error(
+        &mut self,
+        key: &ExternalCompletionKey,
+        result: Result<()>,
+    ) {
+        if let Err(error) = result
+            && let Some(receipt) = self.agent.completion_settlements.external.get_mut(key)
+        {
+            receipt
+                .publication_failure
+                .get_or_insert_with(|| Box::new(error));
+        }
     }
 
     /// Builds a frozen owner from canonical actor state, never worker labels.

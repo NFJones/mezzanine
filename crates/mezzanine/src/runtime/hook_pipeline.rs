@@ -222,23 +222,20 @@ impl RuntimeSessionService {
         Ok(())
     }
 
-    /// A staged native shell receipt can settle, but it carries no grant for
-    /// new post-shell handlers. Planning is only for a bounded diagnostic;
+    /// A staged action receipt can settle, but it carries no grant for new
+    /// executable completion handlers. Planning is only for a bounded diagnostic;
     /// neither planning nor publication can be used as a handler witness.
-    pub(super) fn diagnose_unclaimed_staged_post_shell_hooks(
+    pub(super) fn diagnose_unclaimed_staged_completed_hooks(
         &mut self,
+        event: HookEvent,
         payload: &str,
     ) -> Result<()> {
-        let plan = plan_event(
-            self.integration.hook_definitions(),
-            HookEvent::PostShellCommand,
-            payload,
-        )?;
+        let plan = plan_event(self.integration.hook_definitions(), event, payload)?;
         if !plan.plans.is_empty() {
             self.append_lifecycle_event(EventKind::HookFailed, serde_json::json!({
-                "hook_event": "post_shell_command", "failure_kind": "policy_denied",
+                "hook_event": runtime_hook_event_name(event), "failure_kind": "policy_denied",
                 "retryable": false,
-                "message": "post-shell hooks are unsupported for staged native shell completion; no handler ran",
+                "message": "executable completion hooks are unsupported for this staged budget action; no handler ran",
             }).to_string())?;
         }
         Ok(())

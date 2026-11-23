@@ -623,7 +623,7 @@ impl RuntimeSessionService {
             .agent
             .next_approved_external_action_attempt
             .saturating_add(1);
-        self.reserve_external_completion(turn_id, action_id, &attempt)?;
+        self.reserve_external_completion(turn_id, action_id, &attempt, budget_claimed)?;
         if self
             .agent
             .claimed_approved_external_actions
@@ -1118,12 +1118,20 @@ impl RuntimeSessionService {
                 },
             )?;
             self.external_completion_phase(key, ExternalCompletionPhase::AuditAccepted)?;
-            self.external_completion_phase(key, ExternalCompletionPhase::HooksEntered)?;
-            self.run_configured_completed_hooks(
-                HookEvent::PostMcpToolUse,
-                &runtime_post_mcp_hook_payload(&turn, &action, &result),
-            )?;
-            self.external_completion_phase(key, ExternalCompletionPhase::HooksAccepted)?;
+            let hook_payload = runtime_post_mcp_hook_payload(&turn, &action, &result);
+            if self.external_completion_has_staged_budget_claim(key)? {
+                // An issued transport can settle, but its admission cannot
+                // authorize an independent executable post-hook.
+                let diagnostic = self.diagnose_unclaimed_staged_completed_hooks(
+                    HookEvent::PostMcpToolUse,
+                    &hook_payload,
+                );
+                self.note_external_completion_diagnostic_error(key, diagnostic);
+            } else {
+                self.external_completion_phase(key, ExternalCompletionPhase::HooksEntered)?;
+                self.run_configured_completed_hooks(HookEvent::PostMcpToolUse, &hook_payload)?;
+                self.external_completion_phase(key, ExternalCompletionPhase::HooksAccepted)?;
+            }
         } else {
             self.append_agent_network_action_audit(
                 &turn,

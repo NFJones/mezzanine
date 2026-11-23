@@ -891,6 +891,7 @@ async fn qualify(mode: CompletionCase) {
             output: TokenLimit::Limited(3),
         },
         mcp_fixture.as_ref().map(|fixture| fixture.url.as_str()),
+        mode == CompletionCase::McpBeforeRecross,
     )
     .await;
     let resume_gate = if matches!(
@@ -1731,6 +1732,11 @@ async fn qualify(mode: CompletionCase) {
                         record_owned_agent_provider_worker(result, &handle, &mut report, &mut native_owners, &drains).await.map_err(|error| error.to_string())?;
                         if !accepted_external_result.lock().unwrap().as_ref().is_some_and(|(owner, id, status)| owner == &turn && id == action && *status == mez_agent::ActionStatus::Succeeded) {
                             return Err("original external result was not successfully actor-accepted".to_owned());
+                        }
+                        if mode == CompletionCase::McpBeforeRecross
+                            && !Box::pin(handle.drain_hook_side_effects(64)).await.unwrap().is_empty()
+                        {
+                            return Err("issued MCP claim admitted a new post-MCP hook after recross".to_owned());
                         }
                         if handle.claim_approved_external_action(turn.clone(), action.clone()).await.unwrap().is_some() {
                             return Err("external offer was claimable twice".to_owned());

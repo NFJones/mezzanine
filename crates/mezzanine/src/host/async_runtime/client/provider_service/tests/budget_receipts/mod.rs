@@ -96,10 +96,14 @@ struct Prepared {
 }
 
 async fn prepared_case(limits: BudgetLimits) -> Prepared {
-    prepared_case_with_mcp(limits, None).await
+    prepared_case_with_mcp(limits, None, false).await
 }
 
-async fn prepared_case_with_mcp(limits: BudgetLimits, mcp_url: Option<&str>) -> Prepared {
+async fn prepared_case_with_mcp(
+    limits: BudgetLimits,
+    mcp_url: Option<&str>,
+    observe_mcp_completion: bool,
+) -> Prepared {
     let (mut service, agent, turn) = super::incomplete::prepared_fixture("durable wire ACK").await;
     if let Some(url) = mcp_url {
         let mut layers = service.config_layers().to_vec();
@@ -113,7 +117,20 @@ async fn prepared_case_with_mcp(limits: BudgetLimits, mcp_url: Option<&str>) -> 
             "\n[mcp_servers.fixture]\nurl={}\napproval=\"allow\"\ntool_timeout_ms=3000\n",
             serde_json::to_string(url).unwrap()
         ));
+        if observe_mcp_completion {
+            // Native basic-action incompatibility would mask the post-hook fence.
+            assert!(layers[0].text.contains("shell_mode=\"native\""));
+            layers[0].text = layers[0]
+                .text
+                .replace("shell_mode=\"native\"", "shell_mode=\"pane\"");
+            layers[0].text.push_str(
+                "\n[hooks.post_mcp_observer]\nevent=\"post_mcp_tool_use\"\nprogram=\"/missing/post-mcp-observer\"\n",
+            );
+        }
         service.replace_config_layers_async(layers).await.unwrap();
+        if observe_mcp_completion {
+            service.clear_agent_shell_mode_override("%1");
+        }
         assert!(
             service
                 .mcp_registry()
