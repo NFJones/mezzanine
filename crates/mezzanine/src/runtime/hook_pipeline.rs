@@ -25,6 +25,8 @@ enum HookAdmissionDomain {
     CurrentPane,
     /// An actual filesystem attempt cannot admit executable integrations.
     NativeFilesystem,
+    /// Autonomous permission requests do not yet have a staged hook claim.
+    StagedPermissionRequest,
 }
 
 // Configured pre-action and completion hook execution.
@@ -251,11 +253,39 @@ impl RuntimeSessionService {
         event: HookEvent,
         event_payload_json: &str,
     ) -> Result<Option<RuntimeHookPipelineBlock>> {
-        match self.run_configured_pre_action_hooks_with_continuation(
+        self.admit_nondeferring_pre_action_hooks(
             event,
             event_payload_json,
-            None,
-        )? {
+            HookAdmissionDomain::CurrentPane,
+        )
+    }
+
+    /// A blocked autonomous action can request approval, but in staged mode
+    /// its hooks need their own writer admission. Human decisions use a
+    /// separate ingress and are not subject to this unsupported-phase fence.
+    pub(super) fn admit_agent_permission_request_hooks(
+        &mut self,
+        event_payload_json: &str,
+    ) -> Result<Option<RuntimeHookPipelineBlock>> {
+        let domain = if self.runtime_budget_assembly_enabled() {
+            HookAdmissionDomain::StagedPermissionRequest
+        } else {
+            HookAdmissionDomain::CurrentPane
+        };
+        self.admit_nondeferring_pre_action_hooks(
+            HookEvent::PermissionRequest,
+            event_payload_json,
+            domain,
+        )
+    }
+
+    fn admit_nondeferring_pre_action_hooks(
+        &mut self,
+        event: HookEvent,
+        event_payload_json: &str,
+        domain: HookAdmissionDomain,
+    ) -> Result<Option<RuntimeHookPipelineBlock>> {
+        match self.run_pre_action_hooks_in_domain(event, event_payload_json, None, domain)? {
             RuntimeHookPipelineDecision::Continue => Ok(None),
             RuntimeHookPipelineDecision::Block(block) => Ok(Some(block)),
             RuntimeHookPipelineDecision::Pending => Err(MezError::invalid_state(
@@ -335,14 +365,39 @@ impl RuntimeSessionService {
         )?;
         for mut plan in event_plan.plans {
             plan.target_pane_id = runtime_hook_target_pane_id(event_payload_json);
-            if matches!(domain, HookAdmissionDomain::NativeFilesystem)
-                || self.native_basic_hook_path(event, event_payload_json)
-            {
+            let native_incompatible = matches!(domain, HookAdmissionDomain::NativeFilesystem)
+                || self.native_basic_hook_path(event, event_payload_json);
+            let staged_request = matches!(domain, HookAdmissionDomain::StagedPermissionRequest);
+            if native_incompatible || staged_request {
                 let required = self
                     .integration
                     .hook_definitions()
                     .iter()
                     .any(|definition| definition.id == plan.hook_id && definition.required);
+                if !native_incompatible {
+                    // No audit-start record, queued handler, or completion
+                    // witness: a proposal cannot authorize its own hooks.
+                    let message = "permission-request hooks are unsupported in staged session-budget execution; no handler ran";
+                    self.append_lifecycle_event(
+                        EventKind::HookFailed,
+                        serde_json::json!({
+                            "hook_event": "permission_request", "failure_kind": "policy_denied",
+                            "retryable": false, "message": message,
+                        })
+                        .to_string(),
+                    )?;
+                    if required || plan.on_failure == HookOnFailure::Block {
+                        return Ok(RuntimeHookPipelineDecision::Block(
+                            RuntimeHookPipelineBlock {
+                                hook_id: plan.hook_id,
+                                event,
+                                failure_kind: HookFailureKind::PolicyDenied,
+                                message: message.to_string(),
+                            },
+                        ));
+                    }
+                    continue;
+                }
                 self.record_native_hook_incompatibility(&plan)?;
                 if required || plan.on_failure == HookOnFailure::Block {
                     return Ok(RuntimeHookPipelineDecision::Block(RuntimeHookPipelineBlock {

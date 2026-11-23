@@ -9,8 +9,8 @@
 
 use super::{
     ActionResult, ActionStatus, AgentActionPayload, AgentTurnExecution, AgentTurnRecord,
-    AgentTurnState, BlockedAgentApprovalRef, BlockedApprovalRequest, EventKind, HookEvent,
-    MezError, PermissionPolicy, Result, RuleDecision, RuntimeSessionService, current_unix_seconds,
+    AgentTurnState, BlockedAgentApprovalRef, BlockedApprovalRequest, EventKind, MezError,
+    PermissionPolicy, Result, RuleDecision, RuntimeSessionService, current_unix_seconds,
     json_escape, local_action_plan, network_action_plan, runtime_agent_action_summary,
     runtime_agent_context_command, runtime_agent_pending_approval_log_line,
     runtime_agent_terminal_preview, runtime_agent_turn_state_from_action_results,
@@ -52,8 +52,7 @@ impl RuntimeSessionService {
                 .ok_or_else(|| {
                     MezError::invalid_state("blocked result does not match an action")
                 })?;
-            if let Some(block) = self.run_configured_pre_action_hooks(
-                HookEvent::PermissionRequest,
+            if let Some(block) = self.admit_agent_permission_request_hooks(
                 &runtime_permission_request_hook_payload(
                     turn,
                     action,

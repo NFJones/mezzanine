@@ -143,6 +143,132 @@ fn native_hook_admission_blocks_required_and_never_queues_optional_handlers() {
     assert_eq!(service.focused_shell_hook_queue_len(), 0);
 }
 
+/// A permission proposal is not authority to run its hooks. Staged approval
+/// publication must refuse unqualified guards, but need not block on observers.
+#[test]
+fn budget_permission_request_hooks_do_not_admit_unclaimed_work() {
+    let optional = "[hooks.observe_shell]\nevent = 'permission_request'\ncommand = 'printf observer'\non_failure = 'warn'\n\
+                    [hooks.observe_program]\nevent = 'permission_request'\nprogram = '/missing/observer'\non_failure = 'warn'\n";
+    let required = "[hooks.guard]\nevent = 'permission_request'\nprogram = '/missing/guard'\nrequired = true\non_failure = 'warn'\n";
+    let blocking = "[hooks.guard]\nevent = 'permission_request'\ncommand = 'printf guard'\non_failure = 'block'\n";
+    let unmatched = "[hooks.other]\nevent = 'permission_decision'\nprogram = '/missing/other'\n";
+    for (case, staged, hooks, denied) in [
+        ("optional", true, optional, false),
+        ("required", true, required, true),
+        ("blocking", true, blocking, true),
+        ("unmatched", true, unmatched, false),
+        ("legacy optional", false, optional, false),
+    ] {
+        let mut service = test_runtime_service();
+        service.use_hook_effect_adapter();
+        service.set_agent_shell_mode_override("%1", Some(crate::runtime::config::ShellMode::Pane));
+        service
+            .replace_config_layers(vec![ConfigLayer {
+                name: "primary".into(),
+                path: None,
+                format: ConfigFormat::Toml,
+                scope: ConfigScope::Primary,
+                trusted: true,
+                text: hooks.into(),
+            }])
+            .unwrap();
+        service
+            .agent_shell_store_mut()
+            .enter_or_resume("%1")
+            .unwrap();
+        let started = service
+            .start_agent_prompt_turn("%1", "inspect approval")
+            .unwrap();
+        let turn = service
+            .agent_turn_ledger()
+            .turn(&started.turn_id)
+            .unwrap()
+            .clone();
+        if staged {
+            service.enable_runtime_budget_membership_for_tests();
+        }
+        let action = mez_agent::AgentAction {
+            id: "permission-proposal".into(),
+            payload: mez_agent::AgentActionPayload::ShellCommand {
+                summary: "Inspect the environment".into(),
+                command: "env".into(),
+                interactive: false,
+                stateful: false,
+                timeout_ms: None,
+            },
+        };
+        let result = mez_agent::ActionResult::blocked(&turn, &action, Vec::new(), "{}".into());
+        let mut execution = mez_agent::AgentTurnExecution {
+            request: runtime_model_request_fixture_for_agent(&turn.turn_id, &turn.agent_id),
+            response: mez_agent::ModelResponse {
+                provider: "runtime-batch".into(),
+                model: "test".into(),
+                raw_text: "inspect environment".into(),
+                usage: Default::default(),
+                latest_request_usage: None,
+                quota_usage: Default::default(),
+                action_batch: Some(mez_agent::MaapBatch {
+                    rationale: "inspect environment".into(),
+                    actions: vec![action],
+                }),
+                provider_transcript_events: Vec::new(),
+            },
+            latest_response_usage: Default::default(),
+            routing_token_usage_by_model: Default::default(),
+            action_results: vec![result.clone()],
+            final_turn: false,
+            terminal_state: AgentTurnState::Blocked,
+        };
+
+        let refusals = service
+            .apply_permission_request_hooks_for_execution(&turn, &mut execution)
+            .unwrap();
+        let offers = service.drain_program_hook_transition().side_effects;
+        let expected_offers = usize::from(!staged);
+        assert_eq!(offers.len(), expected_offers, "program hook offers: {case}");
+        assert_eq!(
+            service.focused_shell_hook_queue_len(),
+            expected_offers,
+            "focused shell queue: {case}"
+        );
+        assert_eq!(refusals, usize::from(denied), "{case}");
+        if denied {
+            let result = &execution.action_results[0];
+            assert_eq!(result.status, ActionStatus::Denied, "{case}");
+            assert_eq!(
+                result.error.as_ref().unwrap().code,
+                "hook_blocked",
+                "{case}"
+            );
+            let diagnostic: serde_json::Value =
+                serde_json::from_str(result.structured_content_json.as_deref().unwrap()).unwrap();
+            assert_eq!(
+                diagnostic["hook_blocked"]["failure_kind"], "PolicyDenied",
+                "{case}"
+            );
+            assert_ne!(execution.terminal_state, AgentTurnState::Blocked, "{case}");
+        } else {
+            assert_eq!(execution.action_results[0], result, "{case}");
+            assert_eq!(execution.terminal_state, AgentTurnState::Blocked, "{case}");
+        }
+        let approvals = service.queue_blocked_approvals_for_execution(&turn, &execution);
+        if denied {
+            assert_eq!(
+                approvals.unwrap_err().message(),
+                "blocked agent turn did not include blocked action results",
+                "{case}"
+            );
+        } else {
+            assert_eq!(approvals.unwrap().len(), 1, "{case}");
+        }
+        assert_eq!(
+            service.blocked_approvals().pending().len(),
+            usize::from(!denied),
+            "{case}"
+        );
+    }
+}
+
 /// Legacy shell-shaped patch payloads still identify semantic ownership before
 /// dispatch; prompt/start/stop handlers cannot become hidden process prerequisites.
 #[test]
