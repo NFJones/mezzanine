@@ -3248,18 +3248,37 @@ impl RuntimeSessionService {
             self.set_pane_readiness(pane_id, PaneReadinessState::Ready);
         }
 
-        self.append_lifecycle_event(
-            EventKind::AgentStatus,
-            format!(
-                r#"{{"pane_id":"{}","agent_prompt_turn":"{}","state":"{}","shell_transaction":"observed","marker":"{}","exit_code":{},"transcript_entries":{}}}"#,
-                json_escape(pane_id),
-                json_escape(turn_id),
-                runtime_agent_turn_state_name(terminal_state),
-                json_escape(marker),
-                exit_code,
-                transcript_entries
-            ),
-        )?;
+        let status_payload = format!(
+            r#"{{"pane_id":"{}","agent_prompt_turn":"{}","state":"{}","shell_transaction":"observed","marker":"{}","exit_code":{},"transcript_entries":{}}}"#,
+            json_escape(pane_id),
+            json_escape(turn_id),
+            runtime_agent_turn_state_name(terminal_state),
+            json_escape(marker),
+            exit_code,
+            transcript_entries
+        );
+        if staged_workload {
+            // Issuance classifies this report, not live budget policy or JSON text.
+            self.append_session_lifecycle_record(EventKind::AgentStatus, &status_payload)?;
+            if matches!(
+                terminal_state,
+                AgentTurnState::Completed | AgentTurnState::Failed
+            ) && self
+                .diagnose_unclaimed_staged_completed_hooks(
+                    HookEvent::AgentTurnStop,
+                    &status_payload,
+                )
+                .is_err()
+            {
+                let _ = self.append_agent_trace_turn_event(
+                    pane_id,
+                    turn_id,
+                    &format!("shell_transaction marker={marker} stop hook diagnostic unavailable"),
+                );
+            }
+        } else {
+            self.append_lifecycle_event(EventKind::AgentStatus, status_payload)?;
+        }
         Ok(1)
     }
 }

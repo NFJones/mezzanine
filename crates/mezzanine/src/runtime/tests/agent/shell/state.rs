@@ -3398,8 +3398,19 @@ fn runtime_budget_pane_terminal_settlement_is_occurrence_bound() {
 /// observer. Inject a registration and drive the real pane end reducer.
 #[test]
 fn runtime_budget_pane_end_does_not_offer_unclaimed_post_shell_hooks() {
-    for (staged, reject_diagnostic) in [(false, false), (true, false), (true, true)] {
+    for (staged, reject_diagnostic, final_turn) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (false, false, true),
+        (true, false, true),
+    ] {
         let (mut service, turn_id, action_id) = sandbox_fallback_execution_service();
+        service
+            .agent_turn_executions_mut()
+            .get_mut(&turn_id)
+            .unwrap()
+            .final_turn = final_turn;
         let sibling = (
             turn_id.clone(),
             "web-sibling".to_string(),
@@ -3453,7 +3464,9 @@ fn runtime_budget_pane_end_does_not_offer_unclaimed_post_shell_hooks() {
                 trusted: true,
                 text: "[agents]\nshell_mode='pane'\n\
                        [hooks.post_program]\nevent='post_shell_command'\nprogram='/missing/observer'\n\
-                       [hooks.post_shell]\nevent='post_shell_command'\ncommand='printf observer'\n"
+                       [hooks.post_shell]\nevent='post_shell_command'\ncommand='printf observer'\n\
+                       [hooks.stop_program]\nevent='agent_turn_stop'\nprogram='/missing/stop-observer'\n\
+                       [hooks.stop_shell]\nevent='agent_turn_stop'\ncommand='printf stop-observer'\n"
                     .into(),
             }])
             .unwrap();
@@ -3485,6 +3498,22 @@ fn runtime_budget_pane_end_does_not_offer_unclaimed_post_shell_hooks() {
         let shell_offers = service.focused_shell_hook_queue_len();
         let readiness = service.pane_readiness_state("%1");
         let retired = service.running_shell_transaction(marker).is_none();
+        let completed =
+            service.agent_turn_ledger().turn(&turn_id).unwrap().state == AgentTurnState::Completed;
+        let terminal_records = service
+            .event_log()
+            .unwrap()
+            .replay_for(&crate::protocol::event::EventAudience::SessionView)
+            .iter()
+            .filter(|event| event.kind == crate::protocol::event::EventKind::AgentStatus)
+            .filter_map(|event| serde_json::from_str::<serde_json::Value>(&event.payload).ok())
+            .filter(|payload| {
+                payload["agent_prompt_turn"] == turn_id.as_str()
+                    && payload["state"] == "completed"
+                    && payload["shell_transaction"] == "observed"
+                    && payload["marker"] == marker
+            })
+            .count();
         let status = service
             .agent_turn_executions()
             .get(&turn_id)
@@ -3520,9 +3549,11 @@ fn runtime_budget_pane_end_does_not_offer_unclaimed_post_shell_hooks() {
         assert_eq!(duplicate.unwrap(), 0, "staged={staged}");
         assert!(retired, "staged={staged}");
         assert_eq!(readiness, PaneReadinessState::Ready, "staged={staged}");
+        assert_eq!(completed, final_turn, "staged={staged}");
+        assert_eq!(terminal_records, usize::from(final_turn), "staged={staged}");
         assert_eq!(
             status,
-            Some((action_id, ActionStatus::Succeeded)),
+            (!final_turn).then_some((action_id, ActionStatus::Succeeded)),
             "staged={staged}"
         );
         assert_eq!(pane_effects.iter().filter(|effect| matches!(effect,
@@ -3531,15 +3562,18 @@ fn runtime_budget_pane_end_does_not_offer_unclaimed_post_shell_hooks() {
                 effect: crate::runtime::PaneProcessIoEffect::ReleaseShellInputLease { owner_id },
             } if instance == &endpoint && owner_id == marker
         )).count(), 1, "staged={staged}");
+        let expected_offers = if staged {
+            0
+        } else {
+            1 + usize::from(final_turn)
+        };
         assert_eq!(
-            program_offers,
-            usize::from(!staged),
-            "program hooks: staged={staged}"
+            program_offers, expected_offers,
+            "program hooks: staged={staged}, final_turn={final_turn}"
         );
         assert_eq!(
-            shell_offers,
-            usize::from(!staged),
-            "focused-shell hooks: staged={staged}"
+            shell_offers, expected_offers,
+            "focused-shell hooks: staged={staged}, final_turn={final_turn}"
         );
     }
 }
