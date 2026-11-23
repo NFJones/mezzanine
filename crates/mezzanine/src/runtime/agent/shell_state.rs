@@ -220,6 +220,37 @@ struct BubblewrapWorkloadEvidence {
     child_shell_path: String,
 }
 
+/// Comparable evidence for one retained pane action. A candidate owns no
+/// resources, writer reservation, or right to send input. Its contents are
+/// private because the launch plan and typed action may include sensitive data.
+#[derive(PartialEq, Eq)]
+pub(crate) struct BudgetBubblewrapWorkloadCandidate {
+    turn: AgentTurnRecord,
+    occurrence: crate::runtime::service_state::BudgetCapabilityProbeOwner,
+    endpoint: crate::runtime::PaneProcessInstance,
+    shell_identity: crate::runtime::processes::RuntimePaneShellExecutionIdentity,
+    config: crate::runtime::config::BubblewrapConfig,
+    capability_key: crate::security::sandbox::BubblewrapCapabilityCacheKey,
+    network_policy: crate::runtime::config::NetworkPolicy,
+    maximum_authority: PathScopes,
+    evaluation: PermissionEvaluation,
+    launch_plan: crate::security::sandbox::SandboxLaunchPlan,
+}
+
+impl std::fmt::Debug for BudgetBubblewrapWorkloadCandidate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BudgetBubblewrapWorkloadCandidate")
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+impl BudgetBubblewrapWorkloadCandidate {
+    pub(crate) fn launch_plan_for_tests(&self) -> &crate::security::sandbox::SandboxLaunchPlan {
+        &self.launch_plan
+    }
+}
+
 /// Policy and launch shape supplied to the compiler independently of resource custody.
 struct BubblewrapPaneWorkloadPolicy<'a> {
     config: &'a crate::runtime::config::BubblewrapConfig,
@@ -960,8 +991,8 @@ impl RuntimeSessionService {
     pub(crate) fn select_budget_bubblewrap_workload_plan(
         &self,
         turn: &AgentTurnRecord,
-    ) -> Result<crate::security::sandbox::SandboxLaunchPlan> {
-        let (_, action, slot) = self
+    ) -> Result<BudgetBubblewrapWorkloadCandidate> {
+        let (execution, action, slot) = self
             .budget_pane_shell_slot(turn)
             .ok_or_else(|| MezError::conflict("staged pane workload slot is no longer eligible"))?;
         let SandboxConfig::Bubblewrap(config) = self.sandbox_config_for_pane(&turn.pane_id) else {
@@ -998,7 +1029,10 @@ impl RuntimeSessionService {
             .ok_or_else(|| {
                 MezError::conflict("staged pane workload requires a certified environment")
             })?;
-        let shell_path = self.budget_bubblewrap_child_shell_path(&turn.pane_id)?;
+        let shell_identity = self.shell_execution_identity_for_pane(&turn.pane_id)?;
+        let shell_path = shell_identity.shell_path().to_str().ok_or_else(|| {
+            MezError::invalid_state("staged pane workload shell path is not UTF-8")
+        })?;
         let identity =
             crate::security::sandbox::resolve_sandbox_identity(&config.group_whitelist, signature)
                 .map_err(|error| MezError::invalid_state(error.message()))?;
@@ -1008,7 +1042,7 @@ impl RuntimeSessionService {
             &config,
             signature,
             identity,
-            Some(&shell_path),
+            Some(shell_path),
         )?;
         // Do not canonicalize project paths here or use the reporting cache
         // as authority. A configured home with any stored trust decision needs
@@ -1023,11 +1057,13 @@ impl RuntimeSessionService {
                 "staged pane workload requires separately qualified managed-home evidence",
             ));
         }
-        evidence
+        let network_policy = self.configured_permissions().resources.network_policy;
+        let capability_key = evidence.cache_key.clone();
+        let launch_plan = evidence
             .compile(
                 BubblewrapPaneWorkloadPolicy {
                     config: &config,
-                    network_policy: self.configured_permissions().resources.network_policy,
+                    network_policy,
                     maximum_authority: &maximum_authority,
                     evaluation: &evaluation,
                     preserve_maximum_authority: false,
@@ -1037,7 +1073,25 @@ impl RuntimeSessionService {
                 },
                 None,
             )
-            .map_err(|error| MezError::invalid_state(error.message()))
+            .map_err(|error| MezError::invalid_state(error.message()))?;
+        Ok(BudgetBubblewrapWorkloadCandidate {
+            turn: turn.clone(),
+            occurrence: crate::runtime::service_state::BudgetCapabilityProbeOwner {
+                agent_id: turn.agent_id.clone(),
+                conversation_id: turn.conversation_id.clone(),
+                group: super::provider_execution::provider_log_execution_group_id(execution)?,
+                action: action.clone(),
+                slot: slot.clone(),
+            },
+            endpoint,
+            shell_identity,
+            config,
+            capability_key,
+            network_policy,
+            maximum_authority,
+            evaluation,
+            launch_plan,
+        })
     }
 
     /// Register the original transaction before writing its wrapper. Keep the

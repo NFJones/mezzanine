@@ -4716,6 +4716,33 @@ fn runtime_bubblewrap_staged_probe_settlement_is_endpoint_bound() {
         let readiness = service.pane_readiness_state("%1");
         let cached = service.bubblewrap_capability(&key).is_some();
         let candidate_after_probe = service.select_budget_bubblewrap_workload_plan(&turn);
+        let replacement_candidate = if !replace_adapter {
+            let execution = service
+                .agent_turn_executions_mut()
+                .get_mut(&turn_id)
+                .unwrap();
+            let action = &mut execution.response.action_batch.as_mut().unwrap().actions[0];
+            let mez_agent::AgentActionPayload::ShellCommand { command, .. } = &mut action.payload
+            else {
+                unreachable!("fixture retains a shell command")
+            };
+            // Change the typed source, not its ID, summary, or confinement shape.
+            command.push(' ');
+            let replacement = service.select_budget_bubblewrap_workload_plan(&turn);
+            let execution = service
+                .agent_turn_executions_mut()
+                .get_mut(&turn_id)
+                .unwrap();
+            let action = &mut execution.response.action_batch.as_mut().unwrap().actions[0];
+            let mez_agent::AgentActionPayload::ShellCommand { command, .. } = &mut action.payload
+            else {
+                unreachable!("fixture retains a shell command")
+            };
+            command.pop();
+            Some(replacement)
+        } else {
+            None
+        };
         let mut trust = ProjectTrustStore::default();
         trust
             .decide_at(root.clone(), TrustDecision::Trusted, None, 1)
@@ -4758,11 +4785,18 @@ fn runtime_bubblewrap_staged_probe_settlement_is_endpoint_bound() {
                 (observed, expired, readiness),
                 (1, 0, PaneReadinessState::Ready)
             );
-            let plan = candidate_after_probe.unwrap();
+            let candidate = candidate_after_probe.unwrap();
+            let plan = candidate.launch_plan_for_tests();
             assert!(
                 plan.arguments
                     .iter()
                     .any(|argument| argument == "/usr/bin/sh")
+            );
+            let replacement = replacement_candidate.unwrap().unwrap();
+            assert_eq!(replacement.launch_plan_for_tests(), plan);
+            assert_ne!(
+                replacement, candidate,
+                "same launch plan is not the same action"
             );
             let error = candidate_with_trust.unwrap_err();
             assert!(
