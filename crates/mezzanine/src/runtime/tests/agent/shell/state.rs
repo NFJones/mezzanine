@@ -2893,6 +2893,39 @@ fn sandbox_fallback_execution_service() -> (RuntimeSessionService, String, Strin
     (service, turn.turn_id, action_id)
 }
 
+/// A retained Running action is not eligible after its live turn deadline.
+/// A caller holding the old record cannot supply the superseded deadline.
+#[test]
+fn runtime_budget_pane_shell_slot_uses_the_live_turn_deadline() {
+    let (mut service, turn_id, _) = sandbox_fallback_execution_service();
+    let root = temp_root("runtime-budget-pane-slot");
+    fs::create_dir_all(&root).unwrap();
+    service.set_pane_environment_signature_for_tests("%1", path_resolution_environment(&root));
+    let mut process = service.take_running_pane_process_for_adapter("%1").unwrap();
+    service.set_pane_process_executable_for_tests("%1", "/bin/sh");
+    mark_test_pane_ready(&mut service, "%1");
+    let original = service.agent_turn_ledger().turn(&turn_id).unwrap().clone();
+    let eligible_before = service.has_budget_pane_shell_slot_for_tests(&original);
+    service
+        .agent_turn_ledger_mut()
+        .set_turn_deadline(&turn_id, 1)
+        .unwrap();
+    let expired = service.agent_turn_ledger().turn(&turn_id).unwrap();
+    let eligible_after = service.has_budget_pane_shell_slot_for_tests(expired);
+    let eligible_stale = service.has_budget_pane_shell_slot_for_tests(&original);
+    process
+        .terminate(std::time::Duration::from_millis(100))
+        .unwrap();
+    service.terminate_all_pane_processes().unwrap();
+    fs::remove_dir_all(root).unwrap();
+    assert!(eligible_before, "the live original slot must qualify");
+    assert!(!eligible_after, "an expired ledger turn must not qualify");
+    assert!(
+        !eligible_stale,
+        "a stale turn record must not extend the deadline"
+    );
+}
+
 /// Adds one additional sandbox-first shell action to a running test turn so a
 /// shared capability probe can exercise terminal settlement for every waiter.
 fn add_sandbox_fallback_probe_waiter(

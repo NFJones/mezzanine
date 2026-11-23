@@ -1099,9 +1099,19 @@ impl RuntimeSessionService {
         use crate::runtime::processes::RuntimePaneEnvironmentAuthority;
         let turn_id = &turn.turn_id;
         let pane = &turn.pane_id;
+        let current = self.agent_turn_ledger().turn(turn_id)?;
         if self.require_live().is_err()
             || self.ensure_completion_admission_open().is_err()
-            || self.agent_turn_is_human_paused(turn_id)
+            || !self.persistence_budget_subject_is_current(turn)
+            || current.started_at_unix_seconds != turn.started_at_unix_seconds
+            || current.deadline_at_unix_millis != turn.deadline_at_unix_millis
+            || mez_agent::agent_shell_timeout_ms(
+                current.started_at_unix_seconds,
+                current.deadline_at_unix_millis,
+                crate::runtime::current_unix_millis(),
+                None,
+            )
+            .is_none()
             || self.agent_provider_task_is_owned(turn_id)
             || self.agent_is_compacting(pane)
             || self.subagent_descendant_is_fenced(&turn.agent_id)
@@ -1130,6 +1140,11 @@ impl RuntimeSessionService {
             return None;
         }
         Some((execution, action, slot))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_budget_pane_shell_slot_for_tests(&self, turn: &AgentTurnRecord) -> bool {
+        self.budget_pane_shell_slot(turn).is_some()
     }
 
     /// Select only a missing request under explicit configured authority and
