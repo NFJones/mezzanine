@@ -919,7 +919,7 @@ async fn qualify(mode: CompletionCase) {
     if mode == CompletionCase::NativeClaimBeforeRecross {
         let mut layers = service.config_layers().to_vec();
         layers[0].text.push_str(
-            "\n[hooks.post_shell_observer]\nevent=\"post_shell_command\"\nprogram=\"/missing/post-shell-observer\"\n",
+            "\n[hooks.pre_shell_observer]\nevent=\"pre_shell_command\"\nprogram=\"/missing/pre-shell-observer\"\non_failure=\"warn\"\n\n[hooks.post_shell_observer]\nevent=\"post_shell_command\"\nprogram=\"/missing/post-shell-observer\"\n",
         );
         service.replace_config_layers_async(layers).await.unwrap();
     }
@@ -1628,7 +1628,13 @@ async fn qualify(mode: CompletionCase) {
                     Ok(published)
                     }).await;
                 }
-                let offers = handle.drain_runtime_side_effects(256).await.unwrap().into_iter().filter_map(|effect| match effect {
+                let effects = handle.drain_runtime_side_effects(256).await.unwrap();
+                if mode == CompletionCase::NativeClaimBeforeRecross
+                    && effects.iter().any(|effect| matches!(effect, RuntimeSideEffect::RunProgramHook { .. }))
+                {
+                    return Err("unclaimed native shell offer admitted an executable pre-shell hook".to_owned());
+                }
+                let offers = effects.into_iter().filter_map(|effect| match effect {
                     crate::runtime::RuntimeSideEffect::DispatchNativeShellAction { turn_id, action_id } if turn_id == turn => Some(action_id),
                     crate::runtime::RuntimeSideEffect::DispatchApprovedExternalAction { turn_id, action_id } if external && turn_id == turn => Some(action_id),
                     _ => None,

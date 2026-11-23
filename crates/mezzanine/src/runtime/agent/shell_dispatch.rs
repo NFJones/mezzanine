@@ -2536,18 +2536,31 @@ impl RuntimeSessionService {
                     break;
                 }
             }
-            let hook_decision = self.run_configured_pre_action_hooks_with_continuation(
-                HookEvent::PreShellCommand,
-                &runtime_pre_shell_hook_payload(turn, action, command),
-                Some(PendingFocusedShellHookContinuation {
-                    turn_id: turn.turn_id.clone(),
-                    action_id: action.id.clone(),
-                    phase_command_sha256: exact_command_sha256(
-                        DEFAULT_COMMAND_SHELL_CLASSIFICATION,
-                        command,
-                    ),
-                }),
-            )?;
+            let hook_payload = runtime_pre_shell_hook_payload(turn, action, command);
+            let hook_decision = if native_mode && self.runtime_budget_assembly_enabled() {
+                // This preparation has no writer claim for executable hooks.
+                match self.admit_autonomous_pre_action_hooks(
+                    HookEvent::PreShellCommand,
+                    &hook_payload,
+                    true,
+                )? {
+                    Some(block) => RuntimeHookPipelineDecision::Block(block),
+                    None => RuntimeHookPipelineDecision::Continue,
+                }
+            } else {
+                self.run_configured_pre_action_hooks_with_continuation(
+                    HookEvent::PreShellCommand,
+                    &hook_payload,
+                    Some(PendingFocusedShellHookContinuation {
+                        turn_id: turn.turn_id.clone(),
+                        action_id: action.id.clone(),
+                        phase_command_sha256: exact_command_sha256(
+                            DEFAULT_COMMAND_SHELL_CLASSIFICATION,
+                            command,
+                        ),
+                    }),
+                )?
+            };
             match hook_decision {
                 RuntimeHookPipelineDecision::Continue => {}
                 RuntimeHookPipelineDecision::Pending => {
