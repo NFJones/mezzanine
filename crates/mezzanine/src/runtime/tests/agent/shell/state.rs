@@ -4922,9 +4922,14 @@ fn runtime_bubblewrap_prepared_probe_rechecks_transfer_authority() {
 
 /// Probe completion contributes only cached evidence; adapter rollover
 /// leaves the old occurrence to its timer and does not affect the new pane.
-#[test]
-fn runtime_bubblewrap_staged_probe_settlement_is_endpoint_bound() {
-    for (replace_adapter, refuse_audit) in [(false, false), (true, false), (false, true)] {
+#[tokio::test]
+async fn runtime_bubblewrap_staged_probe_settlement_is_endpoint_bound() {
+    for (replace_adapter, refuse_audit, actor_handoff) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, true, true),
+    ] {
         let (mut service, turn_id, action_id) = sandbox_fallback_execution_service();
         let root = temp_root("runtime-staged-probe-settlement");
         fs::create_dir_all(&root).unwrap();
@@ -5035,6 +5040,18 @@ fn runtime_bubblewrap_staged_probe_settlement_is_endpoint_bound() {
         let cached = service.bubblewrap_capability(&key).is_some();
         let candidate_after_probe = service.select_budget_bubblewrap_workload_plan(&turn);
         let slot_after_probe = service.agent_turn_executions()[&turn_id].action_results[0].clone();
+        if actor_handoff {
+            assert!(candidate_after_probe.is_ok());
+            assert_eq!(slot_after_probe, slot);
+            let checked =
+                Box::pin(exercise_joined_pane_workload_claim(service, &turn, &root)).await;
+            process
+                .terminate(std::time::Duration::from_millis(100))
+                .unwrap();
+            fs::remove_dir_all(root).unwrap();
+            checked.unwrap();
+            continue;
+        }
         let workload_claims = (!replace_adapter)
             .then(|| exercise_staged_pane_workload_claim(&mut service, &turn, &root, refuse_audit));
         let replacement_candidate = if !replace_adapter && !refuse_audit {
@@ -5133,6 +5150,195 @@ fn runtime_bubblewrap_staged_probe_settlement_is_endpoint_bound() {
             );
         }
     }
+}
+
+/// The writer releases its lock before the actor adopts its result. The held
+/// adapter is never driven: only exact process and timer offers are inspected.
+async fn exercise_joined_pane_workload_claim(
+    mut service: RuntimeSessionService,
+    turn: &mez_agent::AgentTurnRecord,
+    root: &Path,
+) -> crate::error::Result<()> {
+    use crate::host::async_runtime::{AsyncRuntimeActorConfig, AsyncRuntimeSessionActor};
+    use crate::runtime::{
+        BudgetPaneWorkloadTransfer, PaneProcessIoEffect, RuntimeTimerKey, RuntimeTimerKind,
+    };
+    use crate::storage::token_usage::budget::policy_projection::{
+        BudgetConfigPolicy, BudgetPolicyPublication,
+    };
+    use crate::storage::token_usage::{TokenUsageStore, new_token_usage_event_id};
+    use mez_agent::token_budget::{BudgetLimits, BudgetReceiptId, TokenLimit};
+
+    let store = TokenUsageStore::new(root.join("joined-workload-budget.sqlite"));
+    store.initialize(crate::runtime::current_unix_seconds())?;
+    let projection = store.budget_policy_projection()?;
+    let publication = BudgetPolicyPublication {
+        namespace: projection.namespace,
+        id: BudgetReceiptId::new(new_token_usage_event_id()).unwrap(),
+        expected_revision: projection.revision,
+        previous_digest: "a".repeat(64),
+        proposed: BudgetConfigPolicy {
+            source: "primary".into(),
+            digest: "b".repeat(64),
+            limits: BudgetLimits {
+                input: TokenLimit::Unlimited,
+                output: TokenLimit::Unlimited,
+            },
+        },
+        supersedes: None,
+    };
+    store.begin_budget_policy_publication(&publication)?;
+    store.reconcile_budget_policy_publication(&publication, &publication.proposed.digest)?;
+    service.set_token_usage_store(store);
+    service.set_agent_transcript_store(AgentTranscriptStore::new(root.join("joined-transcripts")));
+    service.enable_runtime_budget_membership_for_tests();
+    let membership = service
+        .prepare_runtime_budget_membership(&turn.turn_id)?
+        .unwrap();
+    service.apply_runtime_budget_membership(membership.execute())?;
+    service.set_audit_log(AuditLog::new(crate::security::audit::AuditConfig {
+        enabled: false,
+        path: std::path::PathBuf::new(),
+        hash_chain: false,
+        required: true,
+    }));
+    let endpoint = service
+        .adapter_owned_pane_process_instance(&turn.pane_id)
+        .unwrap();
+    let owner = service.capture_budget_pane_occurrence_for_tests(&turn.turn_id);
+    let _ = service.drain_pane_io_transition();
+    let (handle, mut actor) = AsyncRuntimeSessionActor::new(
+        service,
+        AsyncRuntimeActorConfig {
+            side_effect_buffer: 2,
+            ..Default::default()
+        },
+    )?;
+    actor.seed_budget_timer_pressure_for_tests(
+        RuntimeTimerKey::new(
+            RuntimeTimerKind::PanePipeHealth,
+            "joined-workload-pressure",
+            1,
+        ),
+        0,
+    );
+    let drive = async {
+        assert!(
+            !handle
+                .budget_capability_lift_evidence_for_tests(&turn.turn_id)
+                .await?
+                .0,
+            "the actor must not have observed the policy before the writer"
+        );
+        for expected in [
+            BudgetPaneWorkloadTransfer::Deferred,
+            BudgetPaneWorkloadTransfer::IssuedAuditRefused,
+        ] {
+            let work = handle
+                .prepare_budget_pane_workload_for_tests(&turn.turn_id)
+                .await?
+                .unwrap();
+            let claim = tokio::task::spawn_blocking(move || work.execute())
+                .await
+                .unwrap();
+            assert!(claim.writer_claimed_for_tests());
+            assert_eq!(
+                handle.finish_budget_pane_workload_for_tests(claim).await?,
+                expected
+            );
+            if expected == BudgetPaneWorkloadTransfer::Deferred {
+                assert!(
+                    handle
+                        .budget_capability_lift_evidence_for_tests(&turn.turn_id)
+                        .await?
+                        .0,
+                    "capacity refusal must retain the joined writer's observation"
+                );
+                assert!(
+                    handle
+                        .drain_pane_process_io_side_effects(endpoint.clone(), 8)
+                        .await?
+                        .is_empty()
+                );
+                let fillers = handle.drain_timer_side_effects(4).await?;
+                assert_eq!(fillers.len(), 4);
+                assert!(fillers.iter().all(|effect| matches!(effect,
+                    RuntimeSideEffect::ScheduleTimer { key, .. } if key.kind == RuntimeTimerKind::PanePipeHealth)));
+            }
+        }
+        // Finish leaves effects at their original owners. A real drain of a
+        // filler after issuance triggers normal timer and pane-source refill.
+        let mut timers = handle.drain_timer_side_effects(64).await?;
+        timers.extend(handle.drain_timer_side_effects(64).await?);
+        let keys = timers
+            .iter()
+            .filter_map(|effect| match effect {
+                RuntimeSideEffect::ScheduleTimerAt { key, .. }
+                    if key.kind == RuntimeTimerKind::BudgetPaneWorkload =>
+                {
+                    Some(key.clone())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let [key] = keys.as_slice() else {
+            panic!("expected exactly one staged workload timer");
+        };
+        let writes = handle
+            .drain_pane_process_io_side_effects(endpoint.clone(), 8)
+            .await?;
+        let [
+            RuntimeSideEffect::PaneProcessIo {
+                instance,
+                effect: PaneProcessIoEffect::WriteShellInput { delivery },
+            },
+        ] = writes.as_slice()
+        else {
+            panic!("expected exactly one staged workload write");
+        };
+        assert_eq!(instance, &endpoint);
+        assert_eq!(delivery.write_failure_marker(), Some(key.owner_id.as_str()));
+        assert!(
+            handle
+                .drain_pane_process_io_side_effects(endpoint.clone(), 8)
+                .await?
+                .is_empty()
+        );
+        Ok::<_, crate::error::MezError>(key.clone())
+    };
+    let client = async {
+        let result = drive.await;
+        handle.shutdown().await?;
+        result
+    };
+    let (result, mut exit) = tokio::join!(client, actor.run());
+    let key = result?;
+    let transactions = exit.service.running_shell_transactions_for_tests();
+    assert_eq!(transactions.len(), 1);
+    let tx = &transactions[&key.owner_id];
+    assert_eq!(tx.started_at_unix_ms, key.generation);
+    assert!(matches!(&tx.kind,
+        RunningShellTransactionKind::BudgetAgentAction { owner: actual } if actual.as_ref() == &owner));
+    let deadline = tx.started_at_unix_ms + tx.timeout_ms.unwrap();
+    assert!(deadline <= turn.deadline_at_unix_millis);
+    assert!(
+        exit.service
+            .agent_provider_failure_is_refused(&turn.turn_id)
+    );
+    assert_eq!(
+        exit.service.expire_timed_out_shell_transactions(deadline)?,
+        1
+    );
+    assert_eq!(
+        exit.service.expire_timed_out_shell_transactions(deadline)?,
+        0
+    );
+    assert_eq!(
+        exit.service.agent_turn_executions()[&turn.turn_id].action_results[0].status,
+        ActionStatus::TimedOut
+    );
+    exit.service.terminate_all_pane_processes()?;
+    Ok(())
 }
 
 /// Exercises the real writer and staged transfer against a private account.

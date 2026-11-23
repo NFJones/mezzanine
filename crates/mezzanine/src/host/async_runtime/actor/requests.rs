@@ -3298,6 +3298,27 @@ impl AsyncRuntimeSessionActor {
                 false
             }
             #[cfg(test)]
+            AsyncRuntimeRequest::PrepareBudgetPaneWorkloadForTests { turn_id, reply } => {
+                let _ = reply.send(self.service.prepare_budget_pane_workload_claim(&turn_id));
+                false
+            }
+            #[cfg(test)]
+            AsyncRuntimeRequest::FinishBudgetPaneWorkloadForTests { claim, reply } => {
+                // Adopt accounting even if the transfer cannot fit. The lease,
+                // wrapper and timer need room together before consuming a grant.
+                // This fixture leaves actual queue transfer to the normal drain
+                // refill, so no refill error can obscure an issued disposition.
+                let permit = self.service.finish_budget_pane_workload_claim(*claim);
+                let result = match permit {
+                    Some(permit) if self.available_committed_side_effect_capacity() >= 3 => {
+                        self.service.transfer_budget_pane_workload(permit)
+                    }
+                    _ => Ok(crate::runtime::BudgetPaneWorkloadTransfer::Deferred),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            #[cfg(test)]
             AsyncRuntimeRequest::FillBudgetReadinessTimerLaneForTests { reply } => {
                 self.seed_budget_timer_pressure_for_tests(
                     RuntimeTimerKey::new(RuntimeTimerKind::PanePipeHealth, "readiness-pressure", 1),

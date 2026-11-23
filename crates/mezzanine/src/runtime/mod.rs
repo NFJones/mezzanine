@@ -227,6 +227,8 @@ pub struct RuntimeSessionService {
 /// The nested module keeps its implementation details isolated while this
 /// declaration makes the boundary available to the crate.
 mod agent;
+#[cfg(test)]
+pub(crate) use agent::BudgetPaneWorkloadTransfer;
 pub(crate) use agent::token_budget::activity::{
     RuntimeBudgetActivityFailure, RuntimeBudgetActivityRead, RuntimeBudgetActivityWork,
     RuntimeBudgetEffectClaim, RuntimeBudgetFilesystemClaimPreparation, RuntimeBudgetNativeClaim,

@@ -1071,6 +1071,16 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
         reply: oneshot::Sender<Result<()>>,
     },
     #[cfg(test)]
+    PrepareBudgetPaneWorkloadForTests {
+        turn_id: String,
+        reply: oneshot::Sender<Result<Option<Box<crate::runtime::RuntimeBudgetNativeClaimWork>>>>,
+    },
+    #[cfg(test)]
+    FinishBudgetPaneWorkloadForTests {
+        claim: Box<crate::runtime::RuntimeBudgetNativeClaim>,
+        reply: oneshot::Sender<Result<crate::runtime::BudgetPaneWorkloadTransfer>>,
+    },
+    #[cfg(test)]
     FillBudgetReadinessTimerLaneForTests { reply: oneshot::Sender<()> },
     #[cfg(test)]
     ReplaceBudgetReadinessCommandForTests {
@@ -1970,6 +1980,8 @@ impl AsyncRuntimeRequest {
             | Self::DeferBudgetPersistenceReofferForTests { .. }
             | Self::FillBudgetReadinessTimerLaneForTests { .. }
             | Self::ReplaceBudgetReadinessCommandForTests { .. }
+            | Self::PrepareBudgetPaneWorkloadForTests { .. }
+            | Self::FinishBudgetPaneWorkloadForTests { .. }
             | Self::ReplacePersistenceBindingForTests { .. } => Family::Provider,
             Self::ApplyBudgetActivityRead { .. }
             | Self::PrepareHeldProviderBudgetActivity { .. }
