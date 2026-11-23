@@ -221,8 +221,9 @@ impl RuntimeSessionService {
                 "macro orchestration turn failed",
             );
         }
-        self.append_lifecycle_event(
-            EventKind::AgentStatus,
+        self.append_provider_outcome_status(
+            &turn.turn_id,
+            AgentTurnState::Failed,
             format!(
                 r#"{{"pane_id":"{}","agent_prompt_turn":"{}","state":"failed","provider":"{}","error":"provider_error","transcript_entries":{}}}"#,
                 json_escape(&turn.pane_id),
@@ -735,8 +736,9 @@ impl RuntimeSessionService {
             AgentTurnState::Failed,
             "hook_blocked",
         )?;
-        self.append_lifecycle_event(
-            EventKind::AgentStatus,
+        self.append_provider_outcome_status(
+            &turn.turn_id,
+            AgentTurnState::Failed,
             format!(
                 r#"{{"pane_id":"{}","agent_prompt_turn":"{}","state":"failed","error":"hook_blocked","hook_id":"{}","transcript_entries":{}}}"#,
                 json_escape(&turn.pane_id),

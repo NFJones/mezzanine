@@ -29,7 +29,7 @@ async fn budget_provider_claim_cannot_offer_unclaimed_start_hook() {
             .text
             .replace("shell_mode=\"native\"", "shell_mode=\"pane\"");
         layers[0].text.push_str(&format!(
-            "\n[hooks.start_observer]\nevent='agent_turn_start'\nprogram='/missing/start-observer'\non_failure='warn'\nrequired={required}\n",
+            "\n[hooks.start_observer]\nevent='agent_turn_start'\nprogram='/missing/start-observer'\non_failure='warn'\nrequired={required}\n[hooks.stop_observer]\nevent='agent_turn_stop'\nprogram='/missing/stop-observer'\n[hooks.stop_shell]\nevent='agent_turn_stop'\ncommand='printf observer'\n",
         ));
         service.replace_config_layers_async(layers).await.unwrap();
         service.clear_agent_shell_mode_override("%1");
@@ -44,11 +44,34 @@ async fn budget_provider_claim_cannot_offer_unclaimed_start_hook() {
             .claim_configured_agent_provider_task(&agent, &turn)
             .unwrap();
         let effects = service.drain_program_hook_transition().side_effects;
+        let focused_shell_offers = service.focused_shell_hook_queue_len();
+        let refusal_records = service
+            .event_log()
+            .unwrap()
+            .replay_for(&crate::protocol::event::EventAudience::SessionView)
+            .iter()
+            .filter(|event| event.kind == crate::protocol::event::EventKind::AgentStatus)
+            .filter_map(|event| serde_json::from_str::<serde_json::Value>(&event.payload).ok())
+            .filter(|payload| {
+                payload["agent_prompt_turn"] == turn.as_str()
+                    && payload["state"] == "failed"
+                    && payload["error"] == "hook_blocked"
+                    && payload["hook_id"] == "start_observer"
+                    && payload["transcript_entries"]
+                        .as_u64()
+                        .is_some_and(|count| count > 0)
+            })
+            .count();
         let state = service.agent_turn_ledger().turn(&turn).unwrap().state;
         service.terminate_all_pane_processes().unwrap();
         drop((dispatch.as_ref(), service));
         root.cleanup();
 
+        assert_eq!(
+            focused_shell_offers, 0,
+            "staged={staged}, required={required}"
+        );
+        assert_eq!(refusal_records, usize::from(required));
         assert_eq!(
             effects.len(),
             usize::from(!staged),
