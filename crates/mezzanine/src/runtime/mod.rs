@@ -228,8 +228,6 @@ pub struct RuntimeSessionService {
 /// declaration makes the boundary available to the crate.
 mod agent;
 #[cfg(test)]
-pub(crate) use agent::BudgetPaneWorkloadTransfer;
-#[cfg(test)]
 pub(crate) use agent::token_budget::activity::RuntimeBudgetPolicyRevision;
 pub(crate) use agent::token_budget::activity::{
     RuntimeBudgetActivityFailure, RuntimeBudgetActivityPreparation, RuntimeBudgetActivityRead,

@@ -249,6 +249,11 @@ impl RuntimeBudgetNativeClaim {
         (&self.read.work.turn.turn_id, &self.action)
     }
 
+    /// Generated prerequisites and final pane input have distinct grants.
+    pub(crate) fn is_pane_workload(&self) -> bool {
+        matches!(self.source, ClaimSource::PaneWorkload { .. })
+    }
+
     /// Observes only the sealed writer transition, not actor transfer,
     /// executor issuance, or physical retirement. Never supplies a permit.
     #[cfg(test)]
@@ -501,6 +506,7 @@ impl RuntimeSessionService {
                                     && self
                                         .budget_pane_capability_scopes(turn, action, slot)
                                         .is_some())
+                                || self.select_budget_bubblewrap_workload_plan(turn).is_ok()
                         })
             })
             .min_by_key(|turn| {
@@ -532,7 +538,7 @@ impl RuntimeSessionService {
             PreparedPaneActionPhase::Readiness(Box::new(
                 self.prepare_pane_readiness_probe(&turn).ok()?,
             ))
-        } else {
+        } else if self.budget_bubblewrap_capability_is_missing(&turn, &action.id) {
             let scopes = self.budget_pane_capability_scopes(&turn, action, slot)?;
             PreparedPaneActionPhase::Capability(Box::new(
                 self.prepare_budget_bubblewrap_capability(
@@ -543,6 +549,10 @@ impl RuntimeSessionService {
                 )
                 .ok()??,
             ))
+        } else {
+            return self
+                .prepare_budget_pane_workload_claim(&turn.turn_id)
+                .ok()?;
         };
         let RuntimeBudgetActivityPreparation::Read(work) =
             self.prepare_budget_activity_claim(&turn.turn_id)

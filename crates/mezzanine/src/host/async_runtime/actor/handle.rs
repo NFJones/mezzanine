@@ -1290,29 +1290,6 @@ impl AsyncRuntimeSessionHandle {
     }
 
     #[cfg(test)]
-    pub(crate) async fn prepare_budget_pane_workload_for_tests(
-        &self,
-        turn_id: &str,
-    ) -> Result<Option<Box<crate::runtime::RuntimeBudgetNativeClaimWork>>> {
-        self.request(
-            |reply| AsyncRuntimeRequest::PrepareBudgetPaneWorkloadForTests {
-                turn_id: turn_id.to_owned(),
-                reply,
-            },
-        )
-        .await?
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn finish_budget_pane_workload_for_tests(
-        &self,
-        claim: Box<crate::runtime::RuntimeBudgetNativeClaim>,
-    ) -> Result<crate::runtime::BudgetPaneWorkloadTransfer> {
-        self.request(|reply| AsyncRuntimeRequest::FinishBudgetPaneWorkloadForTests { claim, reply })
-            .await?
-    }
-
-    #[cfg(test)]
     pub(crate) async fn replace_budget_readiness_command_for_tests(
         &self,
         turn_id: &str,

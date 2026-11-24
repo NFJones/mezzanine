@@ -3287,41 +3287,33 @@ impl AsyncRuntimeSessionActor {
             }
             AsyncRuntimeRequest::FinishBudgetActionReadiness { claim, reply } => {
                 let turn = claim.subject().0.to_owned();
-                let result = self
-                    .service
-                    .finish_budget_action_readiness_claim(*claim)
-                    .or_else(|error| {
-                        self.service
-                            .fail_configured_agent_provider_task(&turn, &error)
-                    })
-                    .and_then(|_| {
-                        // Both sources remain owned by the actor when this
-                        // sweep cannot fit them; never resubmit the claim.
-                        self.queue_fitting_budget_readiness_timers()?;
-                        self.queue_fitting_deferred_service_side_effects()?;
-                        Ok(())
-                    });
-                let _ = reply.send(result);
-                false
-            }
-            #[cfg(test)]
-            AsyncRuntimeRequest::PrepareBudgetPaneWorkloadForTests { turn_id, reply } => {
-                let _ = reply.send(self.service.prepare_budget_pane_workload_claim(&turn_id));
-                false
-            }
-            #[cfg(test)]
-            AsyncRuntimeRequest::FinishBudgetPaneWorkloadForTests { claim, reply } => {
-                // Adopt accounting even if the transfer cannot fit. The lease,
-                // wrapper and timer need room together before consuming a grant.
-                // This fixture leaves actual queue transfer to the normal drain
-                // refill, so no refill error can obscure an issued disposition.
-                let permit = self.service.finish_budget_pane_workload_claim(*claim);
-                let result = match permit {
-                    Some(permit) if self.available_committed_side_effect_capacity() >= 3 => {
-                        self.service.transfer_budget_pane_workload(permit)
+                let result = if claim.is_pane_workload() {
+                    let permit = self.service.finish_budget_pane_workload_claim(*claim);
+                    // Lease, input and timer must fit before consuming the grant.
+                    // A refused grant leaves the original action for the next sweep.
+                    match permit {
+                        Some(permit) if self.available_committed_side_effect_capacity() >= 3 => {
+                            self.service
+                                .transfer_budget_pane_workload(permit)
+                                .map(|_| ())
+                        }
+                        _ => Ok(()),
                     }
-                    _ => Ok(crate::runtime::BudgetPaneWorkloadTransfer::Deferred),
+                } else {
+                    self.service
+                        .finish_budget_action_readiness_claim(*claim)
+                        .or_else(|error| {
+                            self.service
+                                .fail_configured_agent_provider_task(&turn, &error)
+                        })
                 };
+                let result = result.and_then(|_| {
+                    // Both sources remain owned by the actor when this
+                    // sweep cannot fit them; never resubmit the claim.
+                    self.queue_fitting_budget_readiness_timers()?;
+                    self.queue_fitting_deferred_service_side_effects()?;
+                    Ok(())
+                });
                 let _ = reply.send(result);
                 false
             }

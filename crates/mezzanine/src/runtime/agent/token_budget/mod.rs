@@ -147,6 +147,8 @@ pub(crate) struct RuntimeBudgetMemberships {
     provider_waits: BTreeMap<String, provider_wait::ProviderWait>,
     #[cfg(test)]
     activity_fault: Option<(String, bool)>,
+    #[cfg(test)]
+    pub(super) fail_pane_workload_before_input: bool,
     /// Ordering only; actual ready title custody stays in its original claim.
     next_title_ready_order: u64,
     /// Weak ordering metadata only; original claims keep all runnable custody.

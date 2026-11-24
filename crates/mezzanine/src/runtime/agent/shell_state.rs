@@ -216,6 +216,8 @@ pub(super) enum ShellActionDispatchOutcome {
 pub(crate) enum BudgetPaneWorkloadTransfer {
     /// The permit no longer qualifies; no work was handed off.
     Deferred,
+    /// A local transfer error was retained before input was queued.
+    UnissuedRefused,
     /// The wrapper was queued and required dispatch audit did not refuse it.
     Issued,
     /// The wrapper was queued before required dispatch audit refused it.
@@ -1132,16 +1134,59 @@ impl RuntimeSessionService {
         })
     }
 
-    /// Render the exact admitted sandbox plan, then hand its original permit
-    /// to the shared registration boundary. This is not a production offer.
-    #[allow(
-        dead_code,
-        reason = "staged workload transfer is not offered in production"
-    )]
+    /// Transfer the exact joined grant. Local errors preserve the original
+    /// response rather than being mistaken for a failed provider request.
     pub(crate) fn transfer_budget_pane_workload(
         &mut self,
         permit: super::token_budget::activity::RuntimeBudgetPaneWorkloadPermit,
     ) -> Result<BudgetPaneWorkloadTransfer> {
+        let Some((candidate, _)) = self.budget_pane_workload_render_source(&permit) else {
+            return Ok(BudgetPaneWorkloadTransfer::Deferred);
+        };
+        let turn_id = candidate.turn.turn_id.clone();
+        match self.try_transfer_budget_pane_workload(permit) {
+            Ok(disposition) => Ok(disposition),
+            Err(error) => {
+                // An ordinary error precedes input publication: the adapter
+                // validates before enqueue and audit refusal is a distinct
+                // post-handoff outcome. Do not replace the response or replay.
+                let Some(source) = self.capture_provider_failure_source(&turn_id) else {
+                    return Err(error);
+                };
+                self.retain_provider_failure_refusal(
+                    source,
+                    &error,
+                    MezError::invalid_state(
+                        "pane workload transfer refused before input; original action retained",
+                    ),
+                );
+                Ok(BudgetPaneWorkloadTransfer::UnissuedRefused)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn refuse_pane_workload_before_input_for_tests(&mut self) {
+        self.agent
+            .budget_memberships
+            .fail_pane_workload_before_input = true;
+    }
+
+    fn try_transfer_budget_pane_workload(
+        &mut self,
+        permit: super::token_budget::activity::RuntimeBudgetPaneWorkloadPermit,
+    ) -> Result<BudgetPaneWorkloadTransfer> {
+        #[cfg(test)]
+        if std::mem::take(
+            &mut self
+                .agent
+                .budget_memberships
+                .fail_pane_workload_before_input,
+        ) {
+            return Err(MezError::conflict(
+                "fixture pane workload preparation refused",
+            ));
+        }
         let Some((candidate, marker)) = self.budget_pane_workload_render_source(&permit) else {
             return Ok(BudgetPaneWorkloadTransfer::Deferred);
         };
