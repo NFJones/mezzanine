@@ -1305,6 +1305,15 @@ impl AsyncRuntimeSessionHandle {
         .await
     }
 
+    #[cfg(test)]
+    pub(crate) async fn redispatch_stored_shell_for_tests(&self, turn_id: &str) -> Result<bool> {
+        self.request(|reply| AsyncRuntimeRequest::RedispatchStoredShellForTests {
+            turn_id: turn_id.to_owned(),
+            reply,
+        })
+        .await?
+    }
+
     /// Hold the actual joined writer result while replacing just the typed
     /// command, leaving its ID, summary, raw response and result intact.
     #[cfg(test)]

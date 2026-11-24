@@ -270,6 +270,8 @@ pub(crate) struct BlockedAgentApprovalRef {
     pub(crate) config_action: Option<mez_agent::AgentAction>,
     /// Original staged pane shell proposal, not the result of later resumption.
     pub(crate) budget_pane_shell_action: Option<mez_agent::AgentAction>,
+    /// Complete execution context at proposal time, if this pane lane qualified.
+    pub(crate) budget_pane_context: Option<Box<RuntimeBudgetPaneApprovalContext>>,
     /// Exact send proposal, including fields outside the public approval preview.
     pub(crate) message_action: Option<mez_agent::AgentAction>,
     /// Managed child selected at proposal time, if this send uses the macro route.
@@ -467,6 +469,15 @@ pub(crate) struct RuntimeBudgetPanePatchOrigin {
     pub(crate) shell: crate::runtime::processes::RuntimePaneShellExecutionIdentity,
     pub(crate) environment_hash: String,
     pub(crate) config_generation: u64,
+}
+
+/// Frozen permission and pane context for a pending human shell approval.
+#[derive(Debug, Clone)]
+pub(crate) struct RuntimeBudgetPaneApprovalContext {
+    pub(crate) origin: RuntimeBudgetPanePatchOrigin,
+    pub(crate) policy: mez_agent::permissions::PermissionPolicy,
+    pub(crate) path_request: mez_agent::shell::PanePathResolutionRequest,
+    pub(crate) scopes: mez_agent::permissions::PathScopes,
 }
 
 /// Original typed slot retained by an issued budget capability probe.

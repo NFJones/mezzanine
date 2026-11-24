@@ -1371,7 +1371,8 @@ impl RuntimeSessionService {
     }
 
     /// Revalidate the exact command under current pane and delegated policy.
-    /// This does not adopt approvals, run hooks, or authorize a fallback.
+    /// A retained human decision can satisfy only this exact PolicyOnly prompt.
+    /// This does not consume approvals, run hooks, or authorize a fallback.
     pub(super) fn budget_pane_workload_shell_evaluation(
         &self,
         turn: &AgentTurnRecord,
@@ -1393,7 +1394,12 @@ impl RuntimeSessionService {
             return None;
         }
         let retained = slot.permission_evaluation.as_deref()?;
-        if retained.decision != RuleDecision::Allow {
+        let approved = retained.decision == RuleDecision::Prompt
+            && policy_only_scopes.is_some_and(|scopes| {
+                self.current_budget_pane_approval(turn, action, slot, scopes)
+                    .is_some()
+            });
+        if retained.decision != RuleDecision::Allow && !approved {
             return None;
         }
         let AgentActionPayload::ShellCommand { command, .. } = &action.payload else {
@@ -1437,7 +1443,7 @@ impl RuntimeSessionService {
                         classification,
                     )
                     .decision
-                    != RuleDecision::Allow)
+                    != if approved { RuleDecision::Prompt } else { RuleDecision::Allow })
         {
             return None;
         }
@@ -1450,7 +1456,9 @@ impl RuntimeSessionService {
                 scopes.as_ref(),
                 classification,
             );
-        (current.decision == RuleDecision::Allow).then_some(current)
+        (current.decision == RuleDecision::Allow
+            || (approved && current.decision == RuleDecision::Prompt))
+            .then_some(current)
     }
 
     /// A Running slot is necessary but not an approval receipt. For Prompt,
@@ -2091,6 +2099,12 @@ impl RuntimeSessionService {
                 .ok_or_else(|| {
                     MezError::invalid_state("running shell result does not match an action")
                 })?;
+            if self.budget_pane_approval_pins_transport(&turn.turn_id, &action.id) {
+                // This occurrence can be issued only by the independent pane
+                // writer. Neither ordinary redispatch nor a mode change can
+                // turn the retained human decision into a native grant.
+                break;
+            }
             if self.agent_action_has_native_owner(&turn.turn_id, &action.id) {
                 continue;
             }

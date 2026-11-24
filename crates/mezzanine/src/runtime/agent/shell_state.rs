@@ -248,6 +248,7 @@ pub(crate) struct BudgetPaneWorkloadCandidate {
     policy_only_scopes: Option<PathScopes>,
     confinement: Option<Box<BudgetBubblewrapWorkload>>,
     patch: Option<Box<BudgetPanePatchPhase>>,
+    approval: Option<super::approvals::BudgetPaneApprovalOccurrence>,
     config_generation: u64,
 }
 
@@ -452,7 +453,9 @@ impl RuntimeSessionService {
         } = dispatch;
         let native_mode =
             self.effective_agent_shell_mode_for_pane(&turn.pane_id) == ShellMode::Native;
-        if !native_mode && self.runtime_budget_assembly_enabled() {
+        if self.budget_pane_approval_pins_transport(&turn.turn_id, &action.id)
+            || (!native_mode && self.runtime_budget_assembly_enabled())
+        {
             // A root observation is not a transfer permit. Keep this final
             // boundary closed until pane writes have an exact writer claim.
             return Ok(ShellActionDispatchOutcome::BudgetPaneTransferDeferred);
@@ -1134,6 +1137,10 @@ impl RuntimeSessionService {
             shell_identity,
             plan,
             evaluation,
+            approval: policy_only_scopes.as_ref().and_then(|scopes| {
+                self.current_budget_pane_approval(turn, action, slot, scopes)
+                    .cloned()
+            }),
             policy_only_scopes,
             confinement,
             patch: None,
@@ -1264,6 +1271,7 @@ impl RuntimeSessionService {
                 origin,
                 initial_target,
             })),
+            approval: None,
             config_generation: self.session.config_generation,
         })
     }
@@ -1396,6 +1404,7 @@ impl RuntimeSessionService {
         let action = candidate.occurrence.action.clone();
         let evaluation = candidate.evaluation.clone();
         let plan = candidate.plan.clone();
+        let approval = candidate.approval.clone();
         let patch = candidate.patch.as_deref().map(|patch| {
             (
                 patch.boundary.clone(),
@@ -1470,15 +1479,19 @@ impl RuntimeSessionService {
             outcome,
             ShellActionDispatchOutcome::Dispatched
                 | ShellActionDispatchOutcome::PaneTransferAuditRefused(_)
-        ) && let Some((boundary, origin, initial_target)) = patch
-        {
-            self.adopt_issued_budget_pane_patch_phase(
-                &turn,
-                &action,
-                boundary,
-                origin,
-                initial_target,
-            );
+        ) {
+            if let Some((boundary, origin, initial_target)) = patch {
+                self.adopt_issued_budget_pane_patch_phase(
+                    &turn,
+                    &action,
+                    boundary,
+                    origin,
+                    initial_target,
+                );
+            }
+            if let Some(approval) = approval {
+                self.retire_issued_budget_pane_approval(&turn.turn_id, &approval);
+            }
         }
         match outcome {
             ShellActionDispatchOutcome::Dispatched => Ok(BudgetPaneWorkloadTransfer::Issued),
@@ -2540,6 +2553,17 @@ impl RuntimeSessionService {
         self.integration
             .pane_permission_override(pane_id)
             .is_some_and(|override_fields| override_fields.sandbox.is_some())
+    }
+
+    /// Installs a fixture's explicit pane backend without running control commands.
+    #[cfg(test)]
+    pub(crate) fn set_pane_sandbox_override_for_tests(
+        &mut self,
+        pane_id: &str,
+        sandbox: SandboxConfig,
+    ) {
+        self.integration
+            .set_pane_sandbox_override(pane_id, Some(sandbox));
     }
 
     /// Resolves sparse overrides from the target agent toward its root.

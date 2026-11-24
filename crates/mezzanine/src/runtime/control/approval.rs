@@ -69,6 +69,22 @@ impl RuntimeSessionService {
             };
             if matches!(
                 requested_scope,
+                None | Some(ApprovalDecisionScopePersistence::Once)
+            ) && runtime_approval_decision_name_to_kind(&decision)
+                == Some(ApprovalDecision::Approve)
+                && self.session.is_attached_primary(caller_client_id)
+                && self
+                    .blocked_approvals()
+                    .get(&approval_id)
+                    .is_some_and(|request| {
+                        request.state == mez_agent::permissions::BlockedApprovalState::Pending
+                    })
+                && let Err(error) = self.check_budget_pane_approval_context(&approval_id)
+            {
+                return runtime_json_rpc_error(&request.id, error.kind(), error.message());
+            }
+            if matches!(
+                requested_scope,
                 Some(ApprovalDecisionScopePersistence::Project)
             ) && matches!(
                 runtime_approval_decision_name_to_kind(&decision),
@@ -180,6 +196,12 @@ impl RuntimeSessionService {
             if matches!(decision_kind, Some(ApprovalDecision::Approve))
                 && let Some(approval) = decided_approval.as_ref()
             {
+                if matches!(
+                    requested_scope,
+                    None | Some(ApprovalDecisionScopePersistence::Once)
+                ) {
+                    self.capture_budget_pane_approval(approval, caller_client_id);
+                }
                 self.capture_config_decision_policy(&approval_id);
                 match self.resume_approved_blocked_agent_action(
                     &approval_id,

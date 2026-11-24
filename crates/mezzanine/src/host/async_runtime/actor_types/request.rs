@@ -1082,6 +1082,11 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
         command: String,
         reply: oneshot::Sender<String>,
     },
+    #[cfg(test)]
+    RedispatchStoredShellForTests {
+        turn_id: String,
+        reply: oneshot::Sender<Result<bool>>,
+    },
     /// Fixture-only binding loss; does not clear the original pending phase.
     #[cfg(test)]
     ReplacePersistenceBindingForTests {
@@ -1974,6 +1979,7 @@ impl AsyncRuntimeRequest {
             | Self::DeferBudgetPersistenceReofferForTests { .. }
             | Self::FillBudgetReadinessTimerLaneForTests { .. }
             | Self::ReplaceBudgetReadinessCommandForTests { .. }
+            | Self::RedispatchStoredShellForTests { .. }
             | Self::ReplacePersistenceBindingForTests { .. } => Family::Provider,
             Self::ApplyBudgetActivityRead { .. }
             | Self::PrepareHeldProviderBudgetActivity { .. }

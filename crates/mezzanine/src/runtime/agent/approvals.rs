@@ -19,7 +19,319 @@ use super::{
 };
 use crate::runtime::RuntimeSandboxFallbackAudit;
 
+/// Exact human decision and its observed pane context. This is permission
+/// evidence only; it does not confer an effect claim or survive turn retirement.
+#[derive(Debug)]
+pub(super) struct BudgetPaneApproval {
+    pub(super) turn_id: String,
+    context: Box<crate::runtime::service_state::RuntimeBudgetPaneApprovalContext>,
+    request: BlockedApprovalRequest,
+    controller: mez_core::ids::ClientId,
+    occurrence: BudgetPaneApprovalOccurrence,
+    resumed_slot: Option<Box<ActionResult>>,
+    issued: bool,
+}
+
+/// Allocation identity survives removal of the pending-approval projection.
+#[derive(Clone)]
+pub(super) struct BudgetPaneApprovalOccurrence {
+    id: String,
+    allocation: std::sync::Arc<()>,
+}
+
+impl PartialEq for BudgetPaneApprovalOccurrence {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && std::sync::Arc::ptr_eq(&self.allocation, &other.allocation)
+    }
+}
+
+impl Eq for BudgetPaneApprovalOccurrence {}
+
+impl std::fmt::Debug for BudgetPaneApprovalOccurrence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BudgetPaneApprovalOccurrence")
+            .finish_non_exhaustive()
+    }
+}
+
 impl RuntimeSessionService {
+    /// Called only at successful human decision ingress, never on policy
+    /// resolution, reacquisition or receipt replay. Cold or delegated panes
+    /// remain outside this final-workload lane.
+    pub(crate) fn capture_budget_pane_approval(
+        &mut self,
+        request: &BlockedApprovalRequest,
+        controller: &mez_core::ids::ClientId,
+    ) {
+        use mez_agent::permissions::{ApprovalDecision, BlockedApprovalState};
+        if !self.runtime_budget_assembly_enabled()
+            || !self.session.is_attached_primary(controller)
+            || request.decided_by_client_id.as_deref() != Some(controller.as_str())
+            || request.state != BlockedApprovalState::Approved
+            || request.decision != Some(ApprovalDecision::Approve)
+            || request.action_kind != "shell_command"
+        {
+            return;
+        }
+        let Some(reference) = self.agent.blocked_agent_approval_refs.get(&request.id) else {
+            return;
+        };
+        let Some(context) = reference.budget_pane_context.clone() else {
+            return;
+        };
+        if self
+            .check_budget_pane_approval_context(&request.id)
+            .is_err()
+        {
+            return;
+        }
+        self.agent
+            .budget_pane_approvals
+            .entry(request.id.clone())
+            .or_insert(BudgetPaneApproval {
+                turn_id: reference.turn_id.clone(),
+                context,
+                request: request.clone(),
+                controller: controller.clone(),
+                occurrence: BudgetPaneApprovalOccurrence {
+                    id: request.id.clone(),
+                    allocation: reference.occurrence.clone(),
+                },
+                resumed_slot: None,
+                issued: false,
+            });
+    }
+
+    /// Refuse a stale once-only proposal before consuming the human decision.
+    pub(crate) fn check_budget_pane_approval_context(&self, approval_id: &str) -> Result<()> {
+        let Some(reference) = self.agent.blocked_agent_approval_refs.get(approval_id) else {
+            return Ok(());
+        };
+        let Some(context) = reference.budget_pane_context.as_deref() else {
+            return Ok(());
+        };
+        // The staged writer requires the first nonterminal slot of a Running
+        // execution. A blocked sibling prevents that state after resumption.
+        if self
+            .agent_turn_executions()
+            .get(&reference.turn_id)
+            .is_some_and(|execution| {
+                execution
+                    .action_results
+                    .iter()
+                    .any(|slot| slot.action_id != reference.action_id && !slot.is_terminal())
+            })
+        {
+            return Err(MezError::conflict(
+                "once approval for a ready budgeted pane command requires no unfinished sibling actions",
+            ));
+        }
+        if self.budget_pane_proposal_is_current(&reference.turn_id, context) {
+            return Ok(());
+        }
+        Err(MezError::conflict(
+            "approved pane command differs from its original proposal or mode",
+        ))
+    }
+
+    fn budget_pane_proposal_is_current(
+        &self,
+        turn_id: &str,
+        context: &crate::runtime::service_state::RuntimeBudgetPaneApprovalContext,
+    ) -> bool {
+        let owner = &context.origin.owner;
+        let Some(turn) = self.agent_turn_ledger().turn(turn_id) else {
+            return false;
+        };
+        let Some(execution) = self.agent_turn_executions().get(turn_id) else {
+            return false;
+        };
+        let Some(current) = self.budget_pane_proposal_context(turn, execution, &owner.slot) else {
+            return false;
+        };
+        current.origin == context.origin
+            && current.path_request == context.path_request
+            && current.scopes == context.scopes
+            && Self::same_budget_pane_approval_policy(&current.policy, &context.policy)
+    }
+
+    fn same_budget_pane_approval_policy(
+        current: &PermissionPolicy,
+        original: &PermissionPolicy,
+    ) -> bool {
+        current.preset == original.preset
+            && current.approval_policy == original.approval_policy
+            && current.approval_bypass() == original.approval_bypass()
+            && current.rules() == original.rules()
+            && current.trusted_directories == original.trusted_directories
+    }
+
+    /// Snapshot only already-qualified pane contexts; no probe or refresh here.
+    fn budget_pane_proposal_context(
+        &self,
+        turn: &AgentTurnRecord,
+        execution: &AgentTurnExecution,
+        slot: &ActionResult,
+    ) -> Option<crate::runtime::service_state::RuntimeBudgetPaneApprovalContext> {
+        use crate::runtime::service_state::{
+            BudgetCapabilityProbeOwner, RuntimeBudgetPaneApprovalContext,
+            RuntimeBudgetPanePatchOrigin,
+        };
+        let pane = &turn.pane_id;
+        if !self.runtime_budget_assembly_enabled()
+            || slot.status != ActionStatus::Blocked
+            || slot.permission_evaluation.as_deref()?.decision != RuleDecision::Prompt
+            || !execution
+                .action_results
+                .iter()
+                .filter(|result| result.action_id == slot.action_id)
+                .eq([slot])
+            || self.effective_agent_shell_mode_for_pane(pane)
+                != crate::runtime::config::ShellMode::Pane
+            || self.pane_readiness_state(pane) != mez_agent::PaneReadinessState::Ready
+            || !matches!(
+                self.sandbox_config_for_pane(pane),
+                crate::runtime::SandboxConfig::PolicyOnly
+            )
+            || !self.pane_has_sandbox_override(pane)
+            || !self
+                .configured_permissions()
+                .resources
+                .has_user_path_scope_declarations()
+            || self.subagent_scope_declaration_for_turn(turn).is_some()
+            || self.subagent_lineage(&turn.agent_id).is_some()
+        {
+            return None;
+        }
+        let mut actions = execution
+            .response
+            .action_batch
+            .as_ref()?
+            .actions
+            .iter()
+            .filter(|action| action.id == slot.action_id);
+        let action = actions.next()?;
+        let AgentActionPayload::ShellCommand { command, .. } = &action.payload else {
+            return None;
+        };
+        if actions.next().is_some()
+            || self.has_unqualified_pre_shell_hooks(&super::runtime_pre_shell_hook_payload(
+                turn, action, command,
+            ))
+        {
+            return None;
+        }
+        let endpoint = self.adapter_owned_pane_process_instance(pane)?;
+        if !self.pane_process_instance_is_current(&endpoint) {
+            return None;
+        }
+        let paths = self.primary_path_resolution_request(pane).ok()??;
+        let scopes = self
+            .complete_path_scopes_for_pane_request(pane, &paths)
+            .ok()??;
+        if self.pane_current_working_directory(pane)?.as_path()
+            != std::path::Path::new(&scopes.current_directory)
+        {
+            return None;
+        }
+        Some(RuntimeBudgetPaneApprovalContext {
+            origin: RuntimeBudgetPanePatchOrigin {
+                owner: BudgetCapabilityProbeOwner {
+                    agent_id: turn.agent_id.clone(),
+                    conversation_id: turn.conversation_id.clone(),
+                    group: super::provider_execution::provider_log_execution_group_id(execution)
+                        .ok()?,
+                    action: action.clone(),
+                    slot: slot.clone(),
+                },
+                endpoint,
+                shell: self.shell_execution_identity_for_pane(pane).ok()?,
+                environment_hash: self.pane_environment_signature(pane)?.stable_hash(),
+                config_generation: self.session.config_generation,
+            },
+            policy: self.permission_policy_for_turn(turn),
+            path_request: paths,
+            scopes,
+        })
+    }
+
+    /// Recheck the original decision and authority before rendering and again
+    /// when the writer grant is consumed. Live policy still has a denial veto.
+    pub(super) fn current_budget_pane_approval(
+        &self,
+        turn: &AgentTurnRecord,
+        action: &mez_agent::AgentAction,
+        slot: &ActionResult,
+        scopes: &mez_agent::permissions::PathScopes,
+    ) -> Option<&BudgetPaneApprovalOccurrence> {
+        let approval = self.agent.budget_pane_approvals.values().find(|approval| {
+            approval.turn_id == turn.turn_id
+                && approval.resumed_slot.as_deref() == Some(slot)
+                && &approval.context.origin.owner.action == action
+        })?;
+        let origin = &approval.context.origin;
+        let policy = self.permission_policy_for_turn(turn);
+        let execution = self.agent_turn_executions().get(&turn.turn_id)?;
+        (approval.turn_id == turn.turn_id
+            && origin.owner.agent_id == turn.agent_id
+            && origin.owner.conversation_id == turn.conversation_id
+            && origin.owner.group
+                == super::provider_execution::provider_log_execution_group_id(execution).ok()?
+            && &origin.owner.action == action
+            && self.blocked_approvals().get(&approval.request.id) == Some(&approval.request)
+            && self.session.is_attached_primary(&approval.controller)
+            && self
+                .adapter_owned_pane_process_instance(&turn.pane_id)
+                .as_ref()
+                == Some(&origin.endpoint)
+            && self.pane_process_instance_is_current(&origin.endpoint)
+            && self.shell_execution_identity_for_pane(&turn.pane_id).ok()? == origin.shell
+            && self
+                .pane_environment_signature(&turn.pane_id)?
+                .stable_hash()
+                == origin.environment_hash
+            && self.session.config_generation == origin.config_generation
+            && self.primary_path_resolution_request(&turn.pane_id).ok()??
+                == approval.context.path_request
+            && self
+                .pane_current_working_directory(&turn.pane_id)?
+                .as_path()
+                == std::path::Path::new(&scopes.current_directory)
+            && scopes == &approval.context.scopes
+            && Self::same_budget_pane_approval_policy(&policy, &approval.context.policy))
+        .then_some(&approval.occurrence)
+    }
+
+    /// A negative transport fence, not an approval lookup. It stays in force
+    /// even if the original command, endpoint, or decider no longer qualifies.
+    pub(super) fn budget_pane_approval_pins_transport(
+        &self,
+        turn_id: &str,
+        action_id: &str,
+    ) -> bool {
+        self.agent.budget_pane_approvals.values().any(|approval| {
+            approval.turn_id == turn_id && approval.context.origin.owner.action.id == action_id
+        })
+    }
+
+    /// Spend the exact approval at enqueue, leaving only its transport fence
+    /// effective until turn retirement.
+    pub(super) fn retire_issued_budget_pane_approval(
+        &mut self,
+        turn_id: &str,
+        occurrence: &BudgetPaneApprovalOccurrence,
+    ) {
+        if let Some(approval) = self
+            .agent
+            .budget_pane_approvals
+            .get_mut(&occurrence.id)
+            .filter(|approval| approval.turn_id == turn_id && &approval.occurrence == occurrence)
+        {
+            approval.issued = true;
+            approval.resumed_slot = None;
+        }
+    }
+
     /// Rejects one late approved-send publication without inventing an effect,
     /// approval, scheduler claim or result. The real send must run first.
     #[cfg(test)]
@@ -131,6 +443,16 @@ impl RuntimeSessionService {
             let native_filesystem_domain = result.action_type == "apply_patch"
                 && self.effective_agent_shell_mode_for_pane(&turn.pane_id)
                     == crate::runtime::config::ShellMode::Native;
+            let sandbox_bypass_after_approval = sandbox_bypass_action_id
+                == Some(result.action_id.as_str())
+                || self
+                    .agent
+                    .sandbox_fallback_audits
+                    .contains_key(&(turn.turn_id.clone(), result.action_id.clone()));
+            let budget_pane_context = (!sandbox_bypass_after_approval)
+                .then(|| self.budget_pane_proposal_context(turn, execution, result))
+                .flatten()
+                .map(Box::new);
             let approval_id = self.queue_blocked_approval(runtime_blocked_approval_request(
                 turn,
                 result,
@@ -163,6 +485,7 @@ impl RuntimeSessionService {
                     } else {
                         None
                     },
+                    budget_pane_context,
                     message_action,
                     message_macro_target,
                     message_uses_stored_route,
@@ -188,12 +511,7 @@ impl RuntimeSessionService {
                             .cloned()
                     }),
                     native_filesystem_domain,
-                    sandbox_bypass_after_approval: sandbox_bypass_action_id
-                        == Some(result.action_id.as_str())
-                        || self
-                            .agent
-                            .sandbox_fallback_audits
-                            .contains_key(&(turn.turn_id.clone(), result.action_id.clone())),
+                    sandbox_bypass_after_approval,
                 },
             );
             if let Some(approval) = self.blocked_approvals().get(&approval_id).cloned() {
@@ -1123,6 +1441,26 @@ impl RuntimeSessionService {
                     )),
                 );
                 resumed_result.permission_evaluation = retained_permission_evaluation.clone();
+                if let Some(retained) = self.agent.budget_pane_approvals.get(approval_id) {
+                    let matches_occurrence = !retained.issued
+                        && std::sync::Arc::ptr_eq(
+                            &retained.occurrence.allocation,
+                            &approval_ref.occurrence,
+                        )
+                        && &retained.request == approval
+                        && retained.context.origin.owner.action == action
+                        && retained.context.origin.owner.slot
+                            == execution.action_results[result_index]
+                        && self.budget_pane_proposal_is_current(&turn.turn_id, &retained.context);
+                    if !matches_occurrence {
+                        return Err(MezError::conflict(
+                            "approved pane command differs from its original proposal or mode",
+                        ));
+                    }
+                    if let Some(retained) = self.agent.budget_pane_approvals.get_mut(approval_id) {
+                        retained.resumed_slot = Some(Box::new(resumed_result.clone()));
+                    }
+                }
                 execution.action_results[result_index] = resumed_result;
                 execution.terminal_state = AgentTurnState::Running;
                 self.append_agent_trace_turn_event(

@@ -3357,6 +3357,19 @@ impl AsyncRuntimeSessionActor {
                 false
             }
             #[cfg(test)]
+            AsyncRuntimeRequest::RedispatchStoredShellForTests { turn_id, reply } => {
+                let result = self
+                    .service
+                    .dispatch_stored_running_shell_actions(&turn_id)
+                    .map(|_| {
+                        self.service
+                            .native_shell_progress_turn_ids()
+                            .contains(&turn_id)
+                    });
+                let _ = reply.send(result);
+                false
+            }
+            #[cfg(test)]
             AsyncRuntimeRequest::ReplacePersistenceBindingForTests {
                 pane,
                 conversation,

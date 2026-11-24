@@ -900,6 +900,8 @@ pub(crate) struct RuntimeAgentComponent {
     fail_next_scheduler_start_post_admission: bool,
     /// Approval continuation metadata keyed by blocked approval id.
     blocked_agent_approval_refs: BTreeMap<String, BlockedAgentApprovalRef>,
+    /// Controller-authorized pane commands keyed by their individual approval IDs.
+    budget_pane_approvals: BTreeMap<String, approvals::BudgetPaneApproval>,
     /// Exact turn/action identities granted one unsandboxed retry after a
     /// Bubblewrap fallback approval. Dispatch consumes each identity once.
     sandbox_bypass_after_approval: BTreeSet<(String, String)>,
@@ -2094,11 +2096,15 @@ impl RuntimeSessionService {
         self.agent
             .blocked_agent_approval_refs
             .retain(|_, approval_ref| approval_ref.turn_id != turn_id);
+        self.agent
+            .budget_pane_approvals
+            .retain(|_, approval| approval.turn_id != turn_id);
     }
 
     /// Clears all blocked approval continuations on session replacement.
     pub(crate) fn clear_all_blocked_agent_approval_refs(&mut self) {
         self.agent.blocked_agent_approval_refs.clear();
+        self.agent.budget_pane_approvals.clear();
     }
 
     /// Grants one exact action a single unsandboxed dispatch after approval.
