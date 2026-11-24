@@ -5628,6 +5628,11 @@ async fn exercise_joined_pane_workload_claim(
     let endpoint = service
         .adapter_owned_pane_process_instance(&turn.pane_id)
         .unwrap();
+    let policy_only_positive = expected == JoinedPaneWorkloadOutcome::Issued
+        && matches!(
+            service.sandbox_config_for_pane(&turn.pane_id),
+            crate::runtime::SandboxConfig::PolicyOnly
+        );
     let owner = service.capture_budget_pane_occurrence_for_tests(&turn.turn_id);
     let _ = service.drain_pane_io_transition();
     let (handle, mut actor) = AsyncRuntimeSessionActor::new(
@@ -5713,6 +5718,26 @@ async fn exercise_joined_pane_workload_claim(
         assert_eq!(fillers.len(), 4);
         assert!(fillers.iter().all(|effect| matches!(effect,
             RuntimeSideEffect::ScheduleTimer { key, .. } if key.kind == RuntimeTimerKind::PanePipeHealth)));
+        if policy_only_positive {
+            // The writer has accepted the original slot, but the actor must
+            // reject its claim while the command differs. The helper restores
+            // the original before the next ordinary maintenance sweep.
+            handle
+                .finish_changed_budget_readiness_action_for_tests(&turn.turn_id)
+                .await?;
+            let mut timers = handle.drain_timer_side_effects(64).await?;
+            timers.extend(handle.drain_timer_side_effects(64).await?);
+            assert!(!timers.iter().any(|effect| matches!(effect,
+                RuntimeSideEffect::ScheduleTimerAt { key, .. }
+                    if key.kind == RuntimeTimerKind::BudgetPaneWorkload
+            )));
+            assert!(
+                handle
+                    .drain_pane_process_io_side_effects(endpoint.clone(), 8)
+                    .await?
+                    .is_empty()
+            );
+        }
         handle.refresh_held_provider_budget_activity().await?;
         // A repeated sweep cannot recreate the issued input or deadline.
         handle.refresh_held_provider_budget_activity().await?;
