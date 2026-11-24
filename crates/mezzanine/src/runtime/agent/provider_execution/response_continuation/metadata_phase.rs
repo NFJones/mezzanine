@@ -5,7 +5,7 @@
 use super::{MetadataContinuation, ResponseContinuation};
 use crate::error::{MezError, Result};
 use crate::runtime::agent::metadata_effects::{
-    ApprovedInlineMessage, RuntimeMetadataEffectExecution,
+    ApprovedInlineMessage, RetainedMacroJudge, RuntimeMetadataEffectExecution,
 };
 use crate::runtime::agent::{RuntimeSessionService, metadata_effects::RuntimeMetadataEffectFamily};
 use crate::runtime::{
@@ -14,6 +14,120 @@ use crate::runtime::{
 };
 
 impl RuntimeSessionService {
+    /// Keep the judge's response separate from the existing macro execution.
+    /// The metadata worker only orders budget admission; it never runs the judge.
+    pub(in crate::runtime::agent::provider_execution) fn stage_budget_macro_judge(
+        &mut self,
+        turn: &mez_agent::AgentTurnRecord,
+        profile: &mez_agent::ModelProfile,
+        step_index: usize,
+        execution: mez_agent::AgentTurnExecution,
+    ) -> Result<()> {
+        let id = &turn.turn_id;
+        // The judge request finished, but the parent macro turn has not.
+        if execution.response.action_batch.is_some()
+            || !execution.action_results.is_empty()
+            || execution.final_turn
+            || execution.terminal_state != mez_agent::AgentTurnState::Running
+        {
+            return Err(MezError::conflict("invalid macro judge completion shape"));
+        }
+        let decision =
+            self.macro_judge_decision_from_response(id, step_index, &execution.response)?;
+        match decision.outcome {
+            mez_agent::MacroJudgeOutcome::StopFailure
+            | mez_agent::MacroJudgeOutcome::FinishSuccess => {
+                // These decisions retire the original run; they start no new step.
+                return self.apply_macro_judge_decision(turn, step_index, decision);
+            }
+            mez_agent::MacroJudgeOutcome::Continue
+            | mez_agent::MacroJudgeOutcome::ContinueWithAdaptedPrompt
+            | mez_agent::MacroJudgeOutcome::RetryCurrentStep => {}
+        }
+        if !self.persistence.provider_settlement_uses_adapter()
+            || self.retained_config_continuation_owns_turn(id)
+            || self.agent_provider_persistence_generation(id).is_some()
+        {
+            return Err(MezError::conflict("macro judge cannot take writer custody"));
+        }
+        let run = self
+            .agent
+            .macro_runs_by_parent_turn
+            .get(id)
+            .cloned()
+            .ok_or_else(|| MezError::invalid_state("original macro run is unavailable"))?;
+        let child_binding = self
+            .capture_native_cleanup_binding(&run.child_agent_id)
+            .ok_or_else(|| MezError::conflict("original macro worker binding is unavailable"))?;
+        let provider_id = execution.response.provider.clone();
+        let judge = RetainedMacroJudge {
+            run,
+            child_binding,
+            step_index,
+            decision,
+            execution,
+        };
+        let canonical = self
+            .agent_turn_executions()
+            .get(id)
+            .cloned()
+            .ok_or_else(|| MezError::invalid_state("original macro execution is unavailable"))?;
+        let metadata = Self::begin_macro_judge_effect(turn.clone(), canonical.clone(), judge);
+        let mut observations =
+            crate::runtime::agent::outcome::RuntimeTerminalActionObservations::default();
+        observations.observe(&canonical);
+        let source = MetadataContinuation {
+            response: ResponseContinuation {
+                turn: turn.clone(),
+                model_profile: profile.clone(),
+                provider_id,
+                execution: canonical,
+                observations,
+                defer_external_actions: true,
+            },
+            actions_before_metadata: 0,
+            family: RuntimeMetadataEffectFamily::InlineMessages,
+            metadata,
+            fork_generation: None,
+        };
+        self.validate_metadata_phase(&source)?;
+        self.agent
+            .retained_metadata_continuations
+            .insert(id.clone(), source);
+        self.queue_metadata_phase(id).map(|_| ())
+    }
+
+    /// A late decision cannot select a different step or a rebound child.
+    pub(in crate::runtime::agent) fn validate_retained_macro_judge(
+        &self,
+        turn: &mez_agent::AgentTurnRecord,
+        judge: &RetainedMacroJudge,
+    ) -> Result<()> {
+        if self.agent.macro_runs_by_parent_turn.get(&turn.turn_id) != Some(&judge.run)
+            || self.macro_judge_step_index_for_turn(&turn.turn_id) != Some(judge.step_index)
+            || !self.subagent_cleanup_child_is_owned_by_turn(&judge.run.child_agent_id, turn)
+            || self.subagent_descendant_is_fenced(&judge.run.child_agent_id)
+            || self
+                .capture_native_cleanup_binding(&judge.run.child_agent_id)
+                .as_ref()
+                != Some(&judge.child_binding)
+            || !self
+                .agent
+                .macro_managed_subagent_agents
+                .get(&judge.run.child_agent_id)
+                .is_some_and(|owner| {
+                    owner.parent_turn_id == turn.turn_id && owner.parent_agent_id == turn.agent_id
+                })
+            || judge.execution.request.turn_id != turn.turn_id
+            || judge.execution.request.agent_id != turn.agent_id
+        {
+            return Err(MezError::conflict(
+                "macro judge differs from its original run or child",
+            ));
+        }
+        Ok(())
+    }
+
     /// Classify without granting authority or dispatching a child step.
     pub(in crate::runtime::agent) fn approved_message_macro_target(
         &self,
@@ -544,12 +658,45 @@ impl RuntimeSessionService {
             self.refuse_metadata_phase(&id, &error);
             return Err(error);
         }
+        let generation = self.agent_provider_persistence_generation(&id);
         let mut source = self
             .agent
             .retained_metadata_continuations
             .remove(&id)
             .ok_or_else(|| MezError::invalid_state("original metadata phase disappeared"))?;
         let result = self.apply_budget_metadata_effect_claim(&mut source.metadata, claim);
+        if source.metadata.macro_judge.is_some() {
+            match result {
+                Ok(Some(_)) => {
+                    if let Some(generation) = generation {
+                        self.clear_agent_provider_persistence_generation(&id, generation);
+                    }
+                    return Ok(true);
+                }
+                Err(error) => {
+                    // A child/join may already exist. Do not feed the pre-handoff
+                    // execution into generic provider-failure settlement.
+                    if let Some(generation) = generation {
+                        self.retire_queued_provider_settlement(&id, generation);
+                        self.clear_agent_provider_persistence_generation(&id, generation);
+                    }
+                    self.agent
+                        .retained_metadata_continuations
+                        .insert(id.clone(), source);
+                    if let Some(current) = self.capture_provider_failure_source(&id) {
+                        self.retain_provider_failure_refusal(
+                            current,
+                            &error,
+                            MezError::conflict(
+                                "macro judgment handoff refused; decision cannot be replayed",
+                            ),
+                        );
+                    }
+                    return Err(error);
+                }
+                Ok(None) => {}
+            }
+        }
         source.response.execution = source.metadata.execution().clone();
         source
             .response
@@ -818,6 +965,9 @@ impl RuntimeSessionService {
             &source.response.turn,
             &source.response.execution,
         )?;
+        if let Some(judge) = &source.metadata.macro_judge {
+            self.validate_retained_macro_judge(&source.response.turn, judge)?;
+        }
         self.validate_approved_inline_message(&source.metadata)
     }
 

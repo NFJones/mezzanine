@@ -122,7 +122,7 @@ impl RuntimeSessionService {
 
     /// Parses and validates the structured JSON decision returned by the judge
     /// provider for one macro step.
-    pub(super) fn macro_judge_decision_from_response(
+    pub(in crate::runtime::agent) fn macro_judge_decision_from_response(
         &self,
         turn_id: &str,
         step_index: usize,
@@ -150,7 +150,7 @@ impl RuntimeSessionService {
     }
 
     /// Applies one validated macro judge decision to the parent macro run.
-    pub(super) fn apply_macro_judge_decision(
+    pub(in crate::runtime::agent) fn apply_macro_judge_decision(
         &mut self,
         turn: &AgentTurnRecord,
         step_index: usize,

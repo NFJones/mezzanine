@@ -12,6 +12,7 @@ mod config_claim;
 mod dispatch;
 mod exposure;
 mod internal_retry;
+mod macro_judge;
 mod mcp_claim;
 mod metadata_claim;
 mod persistence_claim;

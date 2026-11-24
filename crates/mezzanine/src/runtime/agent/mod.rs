@@ -892,6 +892,9 @@ pub(crate) struct RuntimeAgentComponent {
     /// Test-only one-shot failure injected before receiver presentation work.
     #[cfg(test)]
     fail_next_received_peer_message_presentation: bool,
+    /// Test-only refusal of the macro judge completion trace.
+    #[cfg(test)]
+    fail_next_macro_judge_completion_trace: bool,
     /// Test-only one-shot failure injected after idle-turn scheduler admission.
     #[cfg(test)]
     fail_next_peer_message_turn_post_admission: bool,

@@ -3,7 +3,9 @@
 //! nonclone pass and supervised reader until the actual result is adopted.
 
 use super::*;
-use crate::runtime::agent::metadata_effects::RuntimeMetadataEffectExecution;
+use crate::runtime::agent::metadata_effects::{
+    MetadataClaimTarget, RuntimeMetadataEffectExecution,
+};
 
 impl RuntimeBudgetNativeClaim {
     /// A stale writer result cannot fail or advance a successor's phase, even
@@ -23,21 +25,21 @@ pub(in crate::runtime::agent) struct RuntimeBudgetMetadataEffectPermit {
     offer: Weak<()>,
     claim: RuntimeBudgetEffectClaim,
     turn: mez_agent::AgentTurnRecord,
-    action: mez_agent::AgentAction,
+    target: MetadataClaimTarget,
 }
 
 impl RuntimeBudgetMetadataEffectPermit {
     pub(in crate::runtime::agent) fn allows(
         &self,
         source: &RuntimeMetadataEffectExecution,
-        action: &mez_agent::AgentAction,
+        target: &MetadataClaimTarget,
     ) -> bool {
         self.offer.ptr_eq(&Arc::downgrade(&source.budget_offer))
             && self.offer.strong_count() > 0
             && self.claim == source.budget_claim
             && self.claim.transferred()
             && self.turn == source.turn
-            && &self.action == action
+            && &self.target == target
     }
 }
 
@@ -52,7 +54,7 @@ impl RuntimeSessionService {
         if !self.metadata_budget_source_is_current(source) {
             return RuntimeBudgetNativeClaimPreparation::Refused;
         }
-        let Ok(Some((_, action))) = source.next_budget_effect() else {
+        let Ok(Some(target)) = source.next_claim_target() else {
             return RuntimeBudgetNativeClaimPreparation::Refused;
         };
         let Some(reservation) = source.budget_claim.reserve() else {
@@ -68,10 +70,13 @@ impl RuntimeSessionService {
                 RuntimeBudgetNativeClaimPreparation::Work(Box::new(RuntimeBudgetNativeClaimWork {
                     work,
                     reservation,
-                    action: action.id.clone(),
+                    action: match &target {
+                        MetadataClaimTarget::Action(action) => action.id.clone(),
+                        MetadataClaimTarget::MacroJudge { .. } => String::new(),
+                    },
                     source: ClaimSource::Metadata {
                         offer: Arc::downgrade(&source.budget_offer),
-                        action,
+                        target,
                         observation_only,
                     },
                     #[cfg(test)]
@@ -98,7 +103,7 @@ impl RuntimeSessionService {
         } = claim;
         let ClaimSource::Metadata {
             offer,
-            action,
+            target,
             observation_only,
         } = origin
         else {
@@ -159,8 +164,8 @@ impl RuntimeSessionService {
         if observation_only {
             return Ok(None);
         }
-        let next = source.next_budget_effect()?;
-        if next.is_none_or(|(_, next)| next != action)
+        let next = source.next_claim_target()?;
+        if next.as_ref() != Some(&target)
             || reservation
                 .intent
                 .0
@@ -174,7 +179,7 @@ impl RuntimeSessionService {
             offer,
             claim: reservation.intent.clone(),
             turn: source.turn.clone(),
-            action,
+            target,
         };
         self.execute_admitted_metadata_effect(source, permit)
             .map(Some)

@@ -93,6 +93,26 @@ impl AsyncModelProvider for IncompleteProvider {
 /// admission may assign its own generation; older component controls can still
 /// install their explicit claim through `issued_fixture` below.
 pub(super) async fn prepared_fixture(prompt: &str) -> (RuntimeSessionService, AgentId, String) {
+    let (mut service, primary) = offline_service_fixture();
+    service
+        .execute_agent_shell_command(&primary, prompt)
+        .unwrap();
+    let task = service.pending_agent_provider_tasks().remove(0);
+    let turn = service
+        .agent_turn_ledger()
+        .turn(&task.turn_id)
+        .unwrap()
+        .clone();
+    let preparation = service.prepare_agent_provider_work(&turn.turn_id).unwrap();
+    let outcome = RuntimeSessionService::execute_agent_provider_preparation(preparation).await;
+    service.apply_agent_provider_preparation(outcome).unwrap();
+    let agent = AgentId::opaque(turn.agent_id.clone()).unwrap();
+    (service, agent, turn.turn_id)
+}
+
+/// Starts the isolated service without submitting a prompt. Macro tests need
+/// the first turn to come from the macro controller, not an ordinary prompt.
+pub(super) fn offline_service_fixture() -> (RuntimeSessionService, mez_core::ids::ClientId) {
     use crate::config::{ConfigFormat, ConfigLayer, ConfigScope};
     let mut service = crate::test_support::runtime::RuntimeServiceFixture::new().build();
     let root = std::env::temp_dir().join(format!(
@@ -130,20 +150,7 @@ pub(super) async fn prepared_fixture(prompt: &str) -> (RuntimeSessionService, Ag
         .agent_shell_store_mut()
         .enter_or_resume("%1")
         .unwrap();
-    service
-        .execute_agent_shell_command(&primary, prompt)
-        .unwrap();
-    let task = service.pending_agent_provider_tasks().remove(0);
-    let turn = service
-        .agent_turn_ledger()
-        .turn(&task.turn_id)
-        .unwrap()
-        .clone();
-    let preparation = service.prepare_agent_provider_work(&turn.turn_id).unwrap();
-    let outcome = RuntimeSessionService::execute_agent_provider_preparation(preparation).await;
-    service.apply_agent_provider_preparation(outcome).unwrap();
-    let agent = AgentId::opaque(turn.agent_id.clone()).unwrap();
-    (service, agent, turn.turn_id)
+    (service, primary)
 }
 
 /// Creates the explicit generation-seven dispatch used by expense component

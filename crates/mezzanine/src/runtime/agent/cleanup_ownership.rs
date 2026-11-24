@@ -1113,7 +1113,7 @@ impl RuntimeSessionService {
 
     /// Captures an installed conversation only with an actual native owner.
     /// Child bindings and completed snapshot restoration always use this path.
-    fn capture_native_cleanup_binding(&self, agent_id: &str) -> Option<CleanupBinding> {
+    pub(super) fn capture_native_cleanup_binding(&self, agent_id: &str) -> Option<CleanupBinding> {
         let pane_id = agent_id.strip_prefix("agent-")?;
         self.find_pane_descriptor(pane_id)?;
         let shell = self.agent_shell_store().get(pane_id)?;

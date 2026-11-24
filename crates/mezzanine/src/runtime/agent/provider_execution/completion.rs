@@ -281,14 +281,29 @@ impl RuntimeSessionService {
             let provider_id = execution.response.provider.clone();
             self.agent.pending_agent_provider_tasks.remove(turn_id);
             self.agent.claimed_agent_provider_tasks.remove(turn_id);
-            self.append_agent_trace_turn_event(
+            let budgeted = self.runtime_budget_assembly_enabled();
+            let trace = self.append_agent_trace_turn_event(
                 &turn.pane_id,
                 turn_id,
                 "provider_task completed reason=macro_judge_provider_event",
-            )?;
-            if let Err(error) =
+            );
+            let result = if budgeted {
+                // The original claim is retired. Optional display failure
+                // cannot discard the only copy of its accounted judgment.
+                if let Err(error) = trace {
+                    use std::io::Write as _;
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "mezzanine: macro judge completion trace refused ({:?})",
+                        error.kind()
+                    );
+                }
+                self.stage_budget_macro_judge(&turn, &model_profile, step_index, execution)
+            } else {
+                trace?;
                 self.apply_macro_judge_provider_response(&turn, step_index, &execution.response)
-            {
+            };
+            if let Err(error) = result {
                 self.fail_agent_turn_after_provider_completion_application_error(
                     &turn,
                     &provider_id,

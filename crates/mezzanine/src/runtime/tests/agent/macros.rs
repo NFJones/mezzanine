@@ -393,6 +393,35 @@ fn runtime_agent_macro_routed_loop_resolves_after_in_place_execution() {
 /// `send_message` requirement after the first child step finishes.
 #[test]
 fn runtime_agent_macro_judge_dispatches_next_step_after_child_result() {
+    macro_judge_next_step_fixture(MacroJudgeFixture::Unbudgeted);
+}
+
+/// The accounted reducer retains its decision at zero. Only a fresh writer
+/// claim after a durable lift can admit the original second child step.
+#[test]
+fn runtime_budget_macro_judge_does_not_dispatch_without_effect_claim() {
+    macro_judge_next_step_fixture(MacroJudgeFixture::BudgetedContinue);
+}
+
+#[test]
+fn runtime_budget_macro_judge_can_stop_without_a_new_effect_claim() {
+    macro_judge_next_step_fixture(MacroJudgeFixture::BudgetedStop);
+}
+
+#[test]
+fn runtime_budget_macro_judge_grant_cannot_restart_a_stopped_run() {
+    macro_judge_next_step_fixture(MacroJudgeFixture::StopBeforeHandoff);
+}
+
+#[derive(Clone, Copy)]
+enum MacroJudgeFixture {
+    Unbudgeted,
+    BudgetedContinue,
+    BudgetedStop,
+    StopBeforeHandoff,
+}
+
+fn macro_judge_next_step_fixture(case: MacroJudgeFixture) {
     let config_root = temp_root("runtime-macro-judge-next-step");
     let macro_dir = config_root.join("macros/release-check");
     fs::create_dir_all(&macro_dir).unwrap();
@@ -470,11 +499,16 @@ fn runtime_agent_macro_judge_dispatches_next_step_after_child_result() {
     assert!(service.has_macro_managed_subagent(&first_child_turn.agent_id));
     assert!(!service.has_pending_terminal_subagent_pane_close(&first_child_turn.pane_id));
 
+    let stopping = matches!(case, MacroJudgeFixture::BudgetedStop);
     let judge_provider = RuntimeBatchProvider {
         response: mez_agent::ModelResponse {
             provider: "runtime-batch".to_string(),
             model: "test".to_string(),
-            raw_text: r#"{"outcome":"continue","step_success":true,"rationale":"step one satisfied its intent","adapted_prompt":null,"user_message":null}"#.to_string(),
+            raw_text: if stopping {
+                r#"{"outcome":"stop_failure","step_success":false,"rationale":"step one failed review","adapted_prompt":null,"user_message":"Need revised release notes"}"#
+            } else {
+                r#"{"outcome":"continue","step_success":true,"rationale":"step one satisfied its intent","adapted_prompt":null,"user_message":null}"#
+            }.to_owned(),
             usage: Default::default(),
             latest_request_usage: None,
             quota_usage: Default::default(),
@@ -482,6 +516,221 @@ fn runtime_agent_macro_judge_dispatches_next_step_after_child_result() {
             provider_transcript_events: Vec::new(),
         },
     };
+    if !matches!(case, MacroJudgeFixture::Unbudgeted) {
+        use crate::runtime::RuntimeBudgetNativeClaimPreparation;
+        use crate::storage::token_usage::TokenUsageStore;
+        use crate::storage::token_usage::budget::operations::BudgetPolicyOperation;
+        use crate::storage::token_usage::budget::policy_projection::{
+            BudgetConfigPolicy, BudgetPolicyPublication,
+        };
+        use mez_agent::token_budget::{BudgetOverride, BudgetReceiptId, TokenLimit};
+        use std::os::unix::fs::PermissionsExt;
+
+        let ledger_root = temp_root("macro-judge-budget-ledger");
+        fs::set_permissions(&ledger_root, fs::Permissions::from_mode(0o700)).unwrap();
+        let store = TokenUsageStore::new(ledger_root.join("usage.sqlite"));
+        store.initialize(1).unwrap();
+        service.set_token_usage_store(store.clone());
+        service.set_agent_transcript_store(crate::storage::transcript::AgentTranscriptStore::new(
+            ledger_root.join("transcripts"),
+        ));
+        let profile = runtime_model_profile("runtime-batch", "test");
+        let request = service
+            .macro_judge_request_for_turn(&parent_turn, &profile, 0)
+            .unwrap();
+        let parent_agent = AgentId::opaque(parent_turn.agent_id.clone()).unwrap();
+        service.set_agent_turn_model_profile(&parent_turn.turn_id, profile);
+        service.enable_runtime_budget_membership_for_tests();
+        service.use_provider_settlement_effect_adapter();
+        let execution = mez_agent::AgentTurnExecution {
+            request,
+            response: judge_provider.response,
+            latest_response_usage: Default::default(),
+            routing_token_usage_by_model: Default::default(),
+            action_results: Vec::new(),
+            // The auxiliary request finished; its parent macro has not.
+            final_turn: false,
+            terminal_state: AgentTurnState::Running,
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let id = &parent_turn.turn_id;
+            let membership = service
+                .prepare_runtime_budget_membership(id)
+                .unwrap()
+                .unwrap();
+            let outcome = tokio::task::spawn_blocking(move || membership.execute())
+                .await
+                .unwrap();
+            service.apply_runtime_budget_membership(outcome).unwrap();
+            let (member, _) = store
+                .budget_membership(&parent_turn.conversation_id)
+                .unwrap()
+                .unwrap();
+            let publication = BudgetPolicyPublication {
+                namespace: member.namespace.clone(),
+                id: BudgetReceiptId::new("macro-policy").unwrap(),
+                expected_revision: 0,
+                previous_digest: "a".repeat(64),
+                proposed: BudgetConfigPolicy {
+                    source: "primary".into(),
+                    digest: "b".repeat(64),
+                    limits: Default::default(),
+                },
+                supersedes: None,
+            };
+            let writer = store.clone();
+            tokio::task::spawn_blocking(move || {
+                writer
+                    .begin_budget_policy_publication(&publication)
+                    .unwrap();
+                writer
+                    .reconcile_budget_policy_publication(&publication, &publication.proposed.digest)
+                    .unwrap();
+            })
+            .await
+            .unwrap();
+            let set_limit = |id: &str, limit| {
+                let op = BudgetPolicyOperation {
+                    id: id.to_owned(),
+                    namespace: member.namespace.clone(),
+                    root: member.root.clone(),
+                    input: Some(BudgetOverride::Explicit(limit)),
+                    output: None,
+                };
+                let writer = store.clone();
+                tokio::task::spawn_blocking(move || writer.commit_budget_policy(&op))
+            };
+            let step_count = |service: &RuntimeSessionService| {
+                service
+                    .agent_turn_ledger()
+                    .turns()
+                    .iter()
+                    .filter(|turn| turn.cooperation_mode.as_deref() == Some("macro-step"))
+                    .count()
+            };
+            set_limit("macro-zero", TokenLimit::Limited(0))
+                .await
+                .unwrap()
+                .unwrap();
+            let applied = Box::pin(service.apply_accounted_provider_completed_transition(
+                &parent_agent,
+                id,
+                execution,
+            ))
+            .await
+            .unwrap();
+            assert!(applied.applied);
+            assert_eq!(
+                step_count(&service),
+                1,
+                "judge completion issued without a writer claim"
+            );
+            let effects = service.drain_provider_settlement_transition().side_effects;
+            if stopping {
+                assert!(service.macro_run_for_tests(id).is_none());
+                assert_eq!(
+                    service.agent_turn_ledger().turn(id).unwrap().state,
+                    AgentTurnState::Failed
+                );
+                assert!(!service.has_macro_managed_subagent(&first_child_turn.agent_id));
+                assert!(!effects.iter().any(|effect| matches!(effect,
+                    crate::runtime::RuntimeSideEffect::SettleAgentProviderPersistence { work }
+                        if work.turn.turn_id == *id && work.is_metadata_phase()
+                )));
+                return;
+            }
+            let [crate::runtime::RuntimeSideEffect::SettleAgentProviderPersistence { work }] =
+                effects.as_slice()
+            else {
+                panic!("expected the original judge writer offer");
+            };
+            assert_eq!(&work.turn.turn_id, id);
+            assert!(work.is_metadata_phase());
+            let retained = service.macro_run_for_tests(id).unwrap();
+            assert!(retained.steps[0].task_result.as_ref().unwrap().success);
+            assert!(retained.steps[0].judgment.is_none());
+            assert!(!service.has_joined_subagent_dependency(&first_child_turn.turn_id));
+            let RuntimeBudgetNativeClaimPreparation::Work(query) =
+                service.prepare_budget_persistence_claim(work)
+            else {
+                panic!("original judge writer query missing");
+            };
+            let denied = tokio::task::spawn_blocking(move || query.execute())
+                .await
+                .unwrap();
+            assert!(denied.writer_numerically_denied_for_tests());
+            assert!(
+                !Box::pin(service.finish_budget_inline_phase(*denied))
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(step_count(&service), 1);
+            assert_eq!(service.macro_judge_step_index_for_turn(id), Some(0));
+
+            set_limit("macro-lift", TokenLimit::Unlimited)
+                .await
+                .unwrap()
+                .unwrap();
+            let RuntimeBudgetNativeClaimPreparation::Work(query) =
+                service.prepare_budget_persistence_claim(work)
+            else {
+                panic!("held judge decision did not qualify for a fresh writer observation");
+            };
+            let granted = tokio::task::spawn_blocking(move || query.execute())
+                .await
+                .unwrap();
+            assert!(granted.writer_claimed_for_tests());
+            assert_eq!(
+                step_count(&service),
+                1,
+                "a joined grant alone must not admit the child"
+            );
+            if matches!(case, MacroJudgeFixture::StopBeforeHandoff) {
+                service
+                    .stop_agent_turn_for_pane(&parent_turn.pane_id)
+                    .unwrap();
+                assert!(
+                    !Box::pin(service.finish_budget_inline_phase(*granted))
+                        .await
+                        .unwrap()
+                );
+                assert_eq!(step_count(&service), 1);
+                assert_eq!(
+                    service.agent_turn_ledger().turn(id).unwrap().state,
+                    AgentTurnState::Interrupted
+                );
+                assert!(matches!(
+                    service.prepare_budget_persistence_claim(work),
+                    RuntimeBudgetNativeClaimPreparation::Refused
+                ));
+                return;
+            }
+            assert!(
+                Box::pin(service.finish_budget_inline_phase(*granted))
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(step_count(&service), 2);
+            let run = service.macro_run_for_tests(id).unwrap();
+            assert_eq!(
+                run.steps[1].submitted_prompt.as_deref(),
+                Some("Summarize release blockers.")
+            );
+            assert!(matches!(
+                service.prepare_budget_persistence_claim(work),
+                RuntimeBudgetNativeClaimPreparation::Refused
+            ));
+        });
+        service.terminate_all_pane_processes().unwrap();
+        drop((service, store, runtime));
+        fs::remove_dir_all(&ledger_root).unwrap();
+        assert!(!ledger_root.exists());
+        return;
+    }
     service
         .execute_agent_turn_with_provider(
             &parent_turn.turn_id,

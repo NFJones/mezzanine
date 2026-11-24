@@ -160,7 +160,7 @@ enum ClaimSource {
     },
     Metadata {
         offer: Weak<()>,
-        action: mez_agent::AgentAction,
+        target: crate::runtime::agent::metadata_effects::MetadataClaimTarget,
         observation_only: bool,
     },
     Persistence {

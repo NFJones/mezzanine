@@ -215,6 +215,12 @@ impl RuntimeSessionService {
         )
     }
 
+    /// Refuses the next macro judge completion trace in the actor fixture.
+    #[cfg(test)]
+    pub(crate) fn fail_next_macro_judge_completion_trace_for_tests(&mut self) {
+        self.agent.fail_next_macro_judge_completion_trace = true;
+    }
+
     /// Appends one diagnostic trace event for an agent turn.
     pub(crate) fn append_agent_trace_turn_event(
         &mut self,
@@ -222,6 +228,14 @@ impl RuntimeSessionService {
         turn_id: &str,
         message: &str,
     ) -> Result<()> {
+        #[cfg(test)]
+        if message == "provider_task completed reason=macro_judge_provider_event"
+            && std::mem::take(&mut self.agent.fail_next_macro_judge_completion_trace)
+        {
+            return Err(crate::error::MezError::invalid_state(
+                "injected macro judge completion trace refusal",
+            ));
+        }
         if self.find_pane_descriptor(pane_id).is_none() {
             return Ok(());
         }

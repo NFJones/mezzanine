@@ -79,6 +79,7 @@ pub(crate) struct RuntimeMetadataEffectExecution {
     dispatch_cursor: usize,
     pub(in crate::runtime::agent) prepared_spawn_fork: Option<Box<PreparedSpawnFork>>,
     pub(in crate::runtime::agent) approved_message: Option<Box<ApprovedInlineMessage>>,
+    pub(in crate::runtime::agent) macro_judge: Option<Box<RetainedMacroJudge>>,
     failure: Option<MezError>,
     publication_failure: Option<MezError>,
     #[cfg(test)]
@@ -97,6 +98,25 @@ pub(in crate::runtime::agent) struct ApprovedInlineMessage {
     pub index: usize,
     pub policy: super::PermissionPolicy,
     pub macro_target: Option<String>,
+}
+
+/// Original judge output and the exact run on which it was based. Neither the
+/// receipt nor the previous step's canonical result grants the next effect.
+#[derive(Debug)]
+pub(in crate::runtime::agent) struct RetainedMacroJudge {
+    pub run: mez_agent::MacroRunState,
+    pub child_binding: super::cleanup_ownership::CleanupBinding,
+    pub step_index: usize,
+    pub decision: mez_agent::MacroJudgeDecision,
+    pub execution: AgentTurnExecution,
+}
+
+/// Exact target of one metadata writer reservation; a judge decision is a
+/// runtime continuation, not a provider-authored tool call.
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::runtime::agent) enum MetadataClaimTarget {
+    Action(Box<AgentAction>),
+    MacroJudge { step_index: usize },
 }
 
 impl RuntimeMetadataEffectExecution {
@@ -162,6 +182,20 @@ impl RuntimeMetadataEffectExecution {
     #[cfg(test)]
     pub(crate) fn fail_metadata_for_tests(&mut self, after_result: bool, publication: bool) {
         self.faults = (after_result, publication);
+    }
+
+    pub(in crate::runtime::agent) fn next_claim_target(
+        &self,
+    ) -> Result<Option<MetadataClaimTarget>> {
+        if let Some(judge) = &self.macro_judge {
+            return Ok((self.eligible && self.dispatch_cursor == 0).then_some(
+                MetadataClaimTarget::MacroJudge {
+                    step_index: judge.step_index,
+                },
+            ));
+        }
+        self.next_budget_effect()
+            .map(|next| next.map(|(_, action)| MetadataClaimTarget::Action(Box::new(action))))
     }
 
     /// Validate the complete remaining family before selecting its first effect.
@@ -320,6 +354,7 @@ impl RuntimeSessionService {
             dispatch_cursor: 0,
             prepared_spawn_fork: None,
             approved_message: None,
+            macro_judge: None,
             failure: None,
             publication_failure: None,
             #[cfg(test)]
@@ -341,6 +376,21 @@ impl RuntimeSessionService {
         );
         source.eligible = true;
         source.approved_message = Some(Box::new(approval));
+        source
+    }
+
+    pub(in crate::runtime::agent) fn begin_macro_judge_effect(
+        turn: AgentTurnRecord,
+        execution: AgentTurnExecution,
+        judge: RetainedMacroJudge,
+    ) -> RuntimeMetadataEffectExecution {
+        let mut source = Self::begin_metadata_effect_execution(
+            turn,
+            execution,
+            RuntimeMetadataEffectFamily::InlineMessages,
+        );
+        source.eligible = true;
+        source.macro_judge = Some(Box::new(judge));
         source
     }
 
@@ -371,10 +421,36 @@ impl RuntimeSessionService {
         source: &mut RuntimeMetadataEffectExecution,
         permit: RuntimeBudgetMetadataEffectPermit,
     ) -> Result<usize> {
+        if let Some(judge) = &source.macro_judge {
+            let target = MetadataClaimTarget::MacroJudge {
+                step_index: judge.step_index,
+            };
+            if source.dispatch_cursor != 0 || !permit.allows(source, &target) {
+                return Err(MezError::conflict(
+                    "macro judge permit differs from original decision",
+                ));
+            }
+            self.validate_retained_macro_judge(&source.turn, judge)?;
+            // Spend before entering the reducer: an error may follow child
+            // admission or cleanup, and must never re-arm the decision.
+            source.dispatch_cursor = 1;
+            let result = self.apply_macro_judge_decision(
+                &source.turn,
+                judge.step_index,
+                judge.decision.clone(),
+            );
+            if let Err(error) = &result {
+                source.refuse(error.clone());
+            }
+            return result.map(|()| 1);
+        }
         let Some((index, action)) = source.next_budget_effect()? else {
             return Ok(0);
         };
-        if !permit.allows(source, &action) {
+        if !permit.allows(
+            source,
+            &MetadataClaimTarget::Action(Box::new(action.clone())),
+        ) {
             return Err(MezError::invalid_state(
                 "metadata permit differs from original source",
             ));
