@@ -1390,6 +1390,12 @@ impl AsyncRuntimeSessionHandle {
             .await
     }
 
+    /// Refresh the shared deny-only projection without pumping the scheduler.
+    /// The completion waiter still owns parking and fair reacquisition.
+    pub(crate) async fn refresh_completion_budget_activity(&self, turn_id: &str) -> Result<bool> {
+        self.read_budget_activity_for_turn(turn_id, false).await
+    }
+
     /// Uses the production adoption path, optionally waking the live scheduler.
     #[cfg(test)]
     pub(crate) async fn reconcile_budget_activity_for_tests(
@@ -1397,18 +1403,46 @@ impl AsyncRuntimeSessionHandle {
         turn_id: &str,
         wake_provider: bool,
     ) -> Result<bool> {
-        let preparation = self
-            .request(|reply| AsyncRuntimeRequest::PrepareBudgetActivityRead {
-                turn_id: turn_id.to_owned(),
-                reply,
-            })
-            .await?;
+        self.read_budget_activity_for_turn(turn_id, wake_provider)
+            .await
+    }
+
+    async fn read_budget_activity_for_turn(
+        &self,
+        turn_id: &str,
+        wake_provider: bool,
+    ) -> Result<bool> {
+        let preparation = self.prepare_budget_activity_for_turn(turn_id).await?;
         let work = match preparation {
             crate::runtime::RuntimeBudgetActivityPreparation::Disabled => return Ok(true),
             crate::runtime::RuntimeBudgetActivityPreparation::Refused => return Ok(false),
             crate::runtime::RuntimeBudgetActivityPreparation::Read(work) => work,
         };
         self.observe_budget_activity(work, wake_provider).await
+    }
+
+    pub(crate) async fn prepare_budget_activity_for_turn(
+        &self,
+        turn_id: &str,
+    ) -> Result<crate::runtime::RuntimeBudgetActivityPreparation> {
+        self.request(|reply| AsyncRuntimeRequest::PrepareBudgetActivityRead {
+            turn_id: turn_id.to_owned(),
+            reply,
+        })
+        .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn apply_budget_activity_read_for_tests(
+        &self,
+        read: Box<crate::runtime::RuntimeBudgetActivityRead>,
+    ) -> Result<bool> {
+        self.request(|reply| AsyncRuntimeRequest::ApplyBudgetActivityRead {
+            read,
+            wake_provider: false,
+            reply,
+        })
+        .await?
     }
 
     #[cfg(test)]

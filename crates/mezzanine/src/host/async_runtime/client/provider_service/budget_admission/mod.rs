@@ -39,6 +39,8 @@ pub(super) struct BudgetRequestAdmission {
     waiter: Option<AsyncRuntimeSessionHandle>,
     deadline: Option<crate::integrations::agent::provider::budget_deadline::ProviderBudgetDeadline>,
     completion: Arc<Mutex<RequestCompletion>>,
+    #[cfg(test)]
+    skip_first_completion_observation: bool,
     // Shared only by this original compaction dispatch's bounded node wave.
     // Readers preserve unlimited concurrency; a held node takes exclusive
     // custody only after all earlier issued siblings have durably retired.
@@ -78,8 +80,17 @@ impl BudgetRequestAdmission {
             waiter: None,
             deadline: None,
             completion: Default::default(),
+            #[cfg(test)]
+            skip_first_completion_observation: false,
             compaction_lane: Default::default(),
         }
+    }
+
+    /// Model an unavailable initial read without changing the durable receipt.
+    #[cfg(test)]
+    pub(super) fn with_unavailable_first_completion_observation(mut self) -> Self {
+        self.skip_first_completion_observation = true;
+        self
     }
 
     /// Pure access to the exact latest issued retirement descriptor, available
@@ -126,21 +137,31 @@ impl BudgetRequestAdmission {
             .ok_or_else(|| suspended("original completion retirement unavailable"))?;
         let mut read_refused = false;
         let mut first_observation = None;
+        #[cfg(test)]
+        let mut skip_observation = self.skip_first_completion_observation;
         loop {
             // One strong episode witness, owned only by this producer retaining
             // its execution. A fresh episode after resumed-policy recrossing
             // cannot renew active time or borrow an earlier wait allocation.
             let future = Arc::new(());
-            let capture = receipt
+            let mut capture = receipt
                 .capture_settled_response(Arc::downgrade(&future))
                 .await?;
-            if let Some(snapshot) = completion_observation(&receipt, &mut read_refused).await {
+            #[cfg(test)]
+            let skip_initial_read = std::mem::take(&mut skip_observation);
+            #[cfg(not(test))]
+            let skip_initial_read = false;
+            if !skip_initial_read
+                && let Some(snapshot) = completion_observation(&receipt, &mut read_refused).await
+            {
                 let first = first_observation.get_or_insert_with(|| snapshot.clone());
                 if snapshot.state() == BudgetSettlementState::WithinKnownLimits {
                     return capture.into_provider_settlement(future, first.clone(), snapshot);
                 }
+                if matches!(snapshot.state(), BudgetSettlementState::Exhausted { .. }) {
+                    capture = capture.with_crossing(snapshot)?;
+                }
             }
-            let capture = crate::runtime::RuntimeBudgetProviderCapture::from(capture);
             let mut delay = 100u64;
             while !handle
                 .park_budget_provider_claim(
@@ -172,13 +193,27 @@ impl BudgetRequestAdmission {
                         capture.clone(),
                     )
                     .await?;
-                let within = completion_observation(&receipt, &mut read_refused)
-                    .await
-                    .is_some_and(|snapshot| {
-                        first_observation.get_or_insert_with(|| snapshot.clone());
-                        snapshot.state() == BudgetSettlementState::WithinKnownLimits
-                    });
+                let Some(snapshot) = completion_observation(&receipt, &mut read_refused).await
+                else {
+                    continue;
+                };
+                first_observation.get_or_insert_with(|| snapshot.clone());
+                let within = snapshot.state() == BudgetSettlementState::WithinKnownLimits;
+                if matches!(snapshot.state(), BudgetSettlementState::Exhausted { .. }) {
+                    let observed = capture.clone().with_crossing(snapshot)?;
+                    // Same receipt and future. The actor adopts late exhaustion
+                    // even when the timer lane cannot accept a transition.
+                    handle
+                        .park_budget_provider_claim(
+                            agent.clone(),
+                            turn.to_owned(),
+                            generation,
+                            observed,
+                        )
+                        .await?;
+                }
                 if within
+                    && handle.refresh_completion_budget_activity(turn).await?
                     && handle
                         .reacquire_budget_provider_claim(
                             agent.clone(),

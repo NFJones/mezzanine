@@ -132,6 +132,9 @@ pub(crate) struct RuntimeBudgetMemberships {
     entries: BTreeMap<String, Entry>,
     /// Bounded descriptive root inhibition, never cached effect authorization.
     activity: BTreeMap<activity::RootKey, activity::RootActivity>,
+    /// Receipt-backed numeric fences are bounded by live membership, not by
+    /// the reader slots that may still be pinned by departed roots.
+    completion_crossings: BTreeMap<activity::RootKey, activity::CompletionCrossing>,
     /// At most one diagnosed capture refusal per existing membership entry.
     activity_capture_failures: BTreeMap<String, activity::CaptureFailure>,
     /// Non-owning cancellation witnesses shared by provider and action probes.

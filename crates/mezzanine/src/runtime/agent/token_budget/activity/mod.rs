@@ -11,6 +11,7 @@
 use super::{BudgetMembership, RuntimeSessionService};
 use crate::error::{MezError, Result};
 use crate::storage::token_usage::budget::admission::BudgetAdmissionWaitState;
+use crate::storage::token_usage::budget::receipts::BudgetReceiptSettlement;
 use std::sync::{Arc, Weak};
 
 mod native_claim;
@@ -62,6 +63,24 @@ pub(super) struct RootActivity {
     failure: Option<MezError>,
 }
 
+/// Deny-only floor from the exact terminal receipt. A stale query may retire
+/// its token but cannot supersede this evidence or clear an independent fault.
+#[derive(Debug)]
+pub(super) struct CompletionCrossing {
+    revisions: crate::storage::token_usage::budget::admission::BudgetAdmissionRevisions,
+    known: mez_agent::token_budget::UsageTotals,
+}
+
+impl CompletionCrossing {
+    fn covered_by(&self, observed: &BudgetAdmissionWaitState) -> bool {
+        observed.revisions.projection >= self.revisions.projection
+            && observed.revisions.root_policy >= self.revisions.root_policy
+            && observed.revisions.accounting >= self.revisions.accounting
+            && observed.known.input >= self.known.input
+            && observed.known.output >= self.known.output
+    }
+}
+
 impl RootActivity {
     fn exhausted(&self) -> bool {
         self.observed.as_ref().is_some_and(|state| {
@@ -84,6 +103,19 @@ impl RootActivity {
 
 fn key(member: &BudgetMembership) -> RootKey {
     (member.namespace.clone(), member.root.as_str().to_owned())
+}
+
+fn entry_activity_root(entry: &super::Entry) -> Option<RootKey> {
+    // Delegation freezes the activated parent before the child can run.
+    // An unresolved child still retains that root, not a pane or agent label.
+    entry
+        .member
+        .as_ref()
+        .map(key)
+        .or_else(|| match &entry.source {
+            super::Source::Inherited { parent, .. } => Some(key(parent)),
+            _ => None,
+        })
 }
 
 /// Owned native read, not serializable/cloneable policy or effect authority.
@@ -205,6 +237,86 @@ impl RuntimeSessionService {
     #[cfg(test)]
     pub(crate) fn budget_activity_metadata_count_for_tests(&self) -> usize {
         self.agent.budget_memberships.activity.len()
+    }
+
+    /// Exercises projection only; the actor/receipt qualification is tested by
+    /// the connected completion waiter fixtures.
+    #[cfg(test)]
+    pub(crate) fn project_budget_completion_crossing_for_tests(
+        &mut self,
+        member: &BudgetMembership,
+        settled: &BudgetReceiptSettlement,
+    ) {
+        self.retain_budget_completion_crossing(member, settled);
+    }
+
+    /// Model a reclaimed parent and a waiting child without adding native
+    /// bindings or durable accounts. Only the metadata sweep is under test.
+    #[cfg(test)]
+    pub(crate) fn with_crossing_pressure_for_tests<T>(
+        &mut self,
+        member: &BudgetMembership,
+        exercise: impl FnOnce(&mut Self, &BudgetMembership) -> T,
+    ) -> T {
+        let budgets = &mut self.agent.budget_memberships;
+        let entry = budgets.entries.get_mut(&member.conversation).unwrap();
+        assert_eq!(entry.member.as_ref(), Some(member));
+        let original = entry.clone();
+        let mut other_entry = original.clone();
+        entry.member = None;
+        entry.lease = None;
+        entry.ready = false;
+        entry.source = super::Source::Inherited {
+            parent: member.clone(),
+            operation: "fixture-child".to_owned(),
+            started_at: 1,
+        };
+        let mut other = member.clone();
+        other.conversation = "fixture-other-conversation".to_owned();
+        other.root = mez_agent::token_budget::BudgetRootId::new("fixture-other-root").unwrap();
+        other_entry.member = Some(other.clone());
+        other_entry.lease = None;
+        other_entry.ready = false;
+        assert!(
+            budgets
+                .entries
+                .insert(other.conversation.clone(), other_entry)
+                .is_none()
+        );
+        for index in 1..super::RUNTIME_BUDGET_MEMBERSHIP_LIMIT {
+            budgets.completion_crossings.insert(
+                ("fixture-detached".to_owned(), format!("root-{index}")),
+                CompletionCrossing {
+                    revisions:
+                        crate::storage::token_usage::budget::admission::BudgetAdmissionRevisions {
+                            projection: 1,
+                            root_policy: 1,
+                            accounting: 2,
+                        },
+                    known: mez_agent::token_budget::UsageTotals {
+                        input: 11,
+                        output: 3,
+                    },
+                },
+            );
+        }
+        assert_eq!(
+            budgets.completion_crossings.len(),
+            super::RUNTIME_BUDGET_MEMBERSHIP_LIMIT
+        );
+        let result = exercise(self, &other);
+        let budgets = &mut self.agent.budget_memberships;
+        budgets
+            .entries
+            .insert(member.conversation.clone(), original);
+        budgets.entries.remove(&other.conversation);
+        budgets.completion_crossings.remove(&key(&other));
+        result
+    }
+
+    #[cfg(test)]
+    pub(crate) fn budget_completion_crossing_count_for_tests(&self) -> usize {
+        self.agent.budget_memberships.completion_crossings.len()
     }
 
     #[cfg(test)]
@@ -371,6 +483,67 @@ impl RuntimeSessionService {
         })))
     }
 
+    /// Called only after the actor qualifies the original settled claim. Do not
+    /// replace an existing query or use this deny-only evidence to lift a hold.
+    pub(super) fn retain_budget_completion_crossing(
+        &mut self,
+        member: &BudgetMembership,
+        settled: &BudgetReceiptSettlement,
+    ) {
+        let root = key(member);
+        let budgets = &mut self.agent.budget_memberships;
+        if !budgets.completion_crossings.contains_key(&root)
+            && budgets.completion_crossings.len() >= super::RUNTIME_BUDGET_MEMBERSHIP_LIMIT
+        {
+            let live = budgets.retained_activity_roots();
+            budgets
+                .completion_crossings
+                .retain(|root, _| live.contains(root));
+        }
+        let floor = CompletionCrossing {
+            revisions: settled.revisions,
+            known: settled.known,
+        };
+        if budgets
+            .activity
+            .get(&root)
+            .and_then(|state| state.observed.as_ref())
+            .is_some_and(|observed| observed.limits.is_some() && floor.covered_by(observed))
+        {
+            return;
+        }
+        if let Some(previous) = budgets.completion_crossings.get_mut(&root) {
+            previous.revisions.projection = previous
+                .revisions
+                .projection
+                .max(floor.revisions.projection);
+            previous.revisions.root_policy = previous
+                .revisions
+                .root_policy
+                .max(floor.revisions.root_policy);
+            previous.revisions.accounting = previous
+                .revisions
+                .accounting
+                .max(floor.revisions.accounting);
+            previous.known.input = previous.known.input.max(floor.known.input);
+            previous.known.output = previous.known.output.max(floor.known.output);
+        } else {
+            // The current capture has an activated member, so at least one
+            // slot belongs to this root after pruning at the membership bound.
+            budgets.completion_crossings.insert(root.clone(), floor);
+        }
+        let turns: Vec<_> = self
+            .agent_turn_ledger()
+            .turns()
+            .iter()
+            .filter(|turn| self.budget_activity_key_for_turn(&turn.turn_id).as_ref() == Some(&root))
+            .map(|turn| turn.turn_id.clone())
+            .collect();
+        for turn in turns {
+            self.agent.agent_scheduler.set_budget_exhausted(&turn, true);
+        }
+    }
+
     /// Adopts only the original query under its current native capture. Neither
     /// success nor WithinKnownLimits is effect permission. Errors retain their
     /// exact cause and a separate operational hold, never fabricated zero usage.
@@ -398,7 +571,8 @@ impl RuntimeSessionService {
             return false;
         }
         let root = key(&work.owner.member);
-        let Some(state) = self.agent.budget_memberships.activity.get_mut(&root) else {
+        let budgets = &mut self.agent.budget_memberships;
+        let Some(state) = budgets.activity.get_mut(&root) else {
             return false;
         };
         if state
@@ -409,9 +583,14 @@ impl RuntimeSessionService {
             return false;
         }
         state.pending = None;
-        let was_exhausted = state.exhausted();
+        let crossing = budgets.completion_crossings.get(&root);
+        let was_exhausted = crossing.is_some() || state.exhausted();
         let mut policy_advanced = false;
         match observed {
+            Ok(current) if crossing.is_some_and(|floor| !floor.covered_by(&current)) => {
+                // This query predates the settled crossing. It consumed only
+                // its own token; the last qualified state is unchanged.
+            }
             Ok(current) => {
                 if state.observed.as_ref().is_some_and(|old| {
                     current.revisions.projection < old.revisions.projection
@@ -426,18 +605,23 @@ impl RuntimeSessionService {
                     policy_advanced = state.observed.as_ref().is_some_and(|old| {
                         current.revisions.projection > old.revisions.projection
                             || current.revisions.root_policy > old.revisions.root_policy
+                    }) || crossing.is_some_and(|floor| {
+                        current.revisions.projection > floor.revisions.projection
+                            || current.revisions.root_policy > floor.revisions.root_policy
                     });
+                    if current.limits.is_some() {
+                        budgets.completion_crossings.remove(&root);
+                    }
                     state.observed = Some(current);
                     state.failure = None;
-                    self.agent
-                        .budget_memberships
+                    budgets
                         .activity_capture_failures
                         .remove(&work.turn.conversation_id);
                 }
             }
             Err(error) => state.failure = Some(error),
         }
-        let exhausted = state.exhausted();
+        let exhausted = budgets.completion_crossings.contains_key(&root) || state.exhausted();
         let release_observed =
             was_exhausted && policy_advanced && !exhausted && !state.operationally_inhibited();
         let turns = self
@@ -488,20 +672,7 @@ impl RuntimeSessionService {
     /// neither this sweep nor query completion attests effect retirement.
     fn reclaim_detached_budget_activity(&mut self) {
         let budgets = &mut self.agent.budget_memberships;
-        let roots = budgets
-            .entries
-            .values()
-            .filter_map(|entry| {
-                entry
-                    .member
-                    .as_ref()
-                    .map(key)
-                    .or_else(|| match &entry.source {
-                        super::Source::Inherited { parent, .. } => Some(key(parent)),
-                        _ => None,
-                    })
-            })
-            .collect::<std::collections::BTreeSet<_>>();
+        let roots = budgets.retained_activity_roots();
         budgets.activity.retain(|root, state| {
             roots.contains(root) || state.pending.as_ref().and_then(Weak::upgrade).is_some()
         });
@@ -514,15 +685,7 @@ impl RuntimeSessionService {
             .budget_memberships
             .entries
             .get(&turn.conversation_id)?;
-        if let Some(member) = &entry.member {
-            return Some(key(member));
-        }
-        // A genuine delegated constructor freezes the activated parent before
-        // the child becomes runnable. Depth/labels/current pane cannot supply it.
-        match &entry.source {
-            super::Source::Inherited { parent, .. } => Some(key(parent)),
-            _ => None,
-        }
+        entry_activity_root(entry)
     }
 
     /// Local deny-only projection. Absence leaves staged callers unchanged;
@@ -531,8 +694,14 @@ impl RuntimeSessionService {
         self.budget_activity_operationally_inhibits_turn(turn_id)
             || self
                 .budget_activity_key_for_turn(turn_id)
-                .and_then(|key| self.agent.budget_memberships.activity.get(&key))
-                .is_some_and(RootActivity::exhausted)
+                .is_some_and(|key| {
+                    let budgets = &self.agent.budget_memberships;
+                    budgets.completion_crossings.contains_key(&key)
+                        || budgets
+                            .activity
+                            .get(&key)
+                            .is_some_and(RootActivity::exhausted)
+                })
     }
 
     /// Distinguishes an observed numeric hold from a read or integrity failure.
@@ -603,5 +772,14 @@ impl RuntimeSessionService {
         self.budget_activity_key_for_turn(turn_id)
             .and_then(|key| self.agent.budget_memberships.activity.get(&key))
             .is_some_and(RootActivity::operationally_inhibited)
+    }
+}
+
+impl super::RuntimeBudgetMemberships {
+    fn retained_activity_roots(&self) -> std::collections::BTreeSet<RootKey> {
+        self.entries
+            .values()
+            .filter_map(entry_activity_root)
+            .collect()
     }
 }

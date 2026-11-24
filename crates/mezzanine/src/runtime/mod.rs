@@ -229,15 +229,13 @@ pub struct RuntimeSessionService {
 mod agent;
 #[cfg(test)]
 pub(crate) use agent::BudgetPaneWorkloadTransfer;
-pub(crate) use agent::token_budget::activity::{
-    RuntimeBudgetActivityFailure, RuntimeBudgetActivityRead, RuntimeBudgetActivityWork,
-    RuntimeBudgetEffectClaim, RuntimeBudgetFilesystemClaimPreparation, RuntimeBudgetNativeClaim,
-    RuntimeBudgetNativeClaimPreparation, RuntimeBudgetNativeClaimWork, RuntimeBudgetPolicyNotice,
-    RuntimeBudgetStoredMessagePermit,
-};
 #[cfg(test)]
+pub(crate) use agent::token_budget::activity::RuntimeBudgetPolicyRevision;
 pub(crate) use agent::token_budget::activity::{
-    RuntimeBudgetActivityPreparation, RuntimeBudgetPolicyRevision,
+    RuntimeBudgetActivityFailure, RuntimeBudgetActivityPreparation, RuntimeBudgetActivityRead,
+    RuntimeBudgetActivityWork, RuntimeBudgetEffectClaim, RuntimeBudgetFilesystemClaimPreparation,
+    RuntimeBudgetNativeClaim, RuntimeBudgetNativeClaimPreparation, RuntimeBudgetNativeClaimWork,
+    RuntimeBudgetPolicyNotice, RuntimeBudgetStoredMessagePermit,
 };
 pub(crate) use agent::token_budget::admission_work::{
     RuntimeBudgetAdmissionWork, RuntimeBudgetHeldAttempt,

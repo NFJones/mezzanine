@@ -613,3 +613,125 @@ async fn runtime_budget_activity_pressure_refuses_live_queries_then_recovers() {
     assert!(scene.service.budget_activity_inhibits_turn(&turn.turn_id));
     scene.service.stop_agent_turn_for_pane("%1").unwrap();
 }
+
+/// Synthetic receipt evidence exercises projection only. The connected child
+/// tests establish that the actor qualifies actual receipts before projecting.
+#[tokio::test]
+async fn runtime_budget_completion_crossing_preserves_reader_capacity() {
+    let mut scene = Scene::new();
+    let turn = scene.start();
+    prepare(&mut scene, &turn).await;
+    let tokens = scene.service.fill_budget_activity_metadata_for_tests(true);
+    assert_eq!(tokens.len(), 4096);
+    project_fixture_crossing(&mut scene, &turn);
+    assert!(
+        scene
+            .service
+            .budget_activity_has_only_numeric_hold_for_tests(&turn.turn_id)
+    );
+    assert_eq!(
+        scene.service.budget_activity_metadata_count_for_tests(),
+        4096
+    );
+    assert!(matches!(
+        scene.service.prepare_budget_activity_claim(&turn.turn_id),
+        crate::runtime::RuntimeBudgetActivityPreparation::Refused
+    ));
+    drop(tokens);
+    scene.service.stop_agent_turn_for_pane("%1").unwrap();
+}
+
+#[tokio::test]
+async fn runtime_budget_completion_crossing_preserves_unavailable_policy() {
+    let mut scene = Scene::new();
+    let turn = scene.start();
+    prepare(&mut scene, &turn).await;
+    // No global projection has been committed. Adopt the real reader's
+    // unavailable state before injecting an independent numeric floor.
+    observe(&mut scene, &turn).await;
+    assert!(scene.service.budget_activity_inhibits_turn(&turn.turn_id));
+    assert!(
+        !scene
+            .service
+            .budget_activity_has_only_numeric_hold_for_tests(&turn.turn_id)
+    );
+    project_fixture_crossing(&mut scene, &turn);
+    assert!(scene.service.budget_activity_inhibits_turn(&turn.turn_id));
+    assert!(
+        !scene
+            .service
+            .budget_activity_has_only_numeric_hold_for_tests(&turn.turn_id)
+    );
+    scene.service.stop_agent_turn_for_pane("%1").unwrap();
+}
+
+#[tokio::test]
+async fn runtime_budget_completion_crossing_retains_unresolved_inherited_root() {
+    let mut scene = Scene::new();
+    let turn = scene.start();
+    prepare(&mut scene, &turn).await;
+    project_fixture_crossing(&mut scene, &turn);
+    let (member, _) = scene
+        .store
+        .budget_membership(&turn.conversation_id)
+        .unwrap()
+        .unwrap();
+    let observed = scene
+        .service
+        .with_crossing_pressure_for_tests(&member, |service, other| {
+            let before = service.budget_activity_has_only_numeric_hold_for_tests(&turn.turn_id);
+            service.project_budget_completion_crossing_for_tests(other, &fixture_crossing(other));
+            (
+                before,
+                service.budget_completion_crossing_count_for_tests(),
+                service.budget_activity_has_only_numeric_hold_for_tests(&turn.turn_id),
+            )
+        });
+    scene.service.stop_agent_turn_for_pane("%1").unwrap();
+    assert_eq!(observed, (true, 2, true));
+}
+
+fn project_fixture_crossing(scene: &mut Scene, turn: &AgentTurnRecord) {
+    let (member, _) = scene
+        .store
+        .budget_membership(&turn.conversation_id)
+        .unwrap()
+        .unwrap();
+    scene
+        .service
+        .project_budget_completion_crossing_for_tests(&member, &fixture_crossing(&member));
+}
+
+fn fixture_crossing(
+    member: &crate::storage::token_usage::budget::membership::BudgetMembership,
+) -> crate::storage::token_usage::budget::receipts::BudgetReceiptSettlement {
+    use crate::storage::token_usage::budget::admission::BudgetAdmissionRevisions;
+    use crate::storage::token_usage::budget::receipts::{
+        BudgetReceiptOutcome, BudgetReceiptSettlement,
+    };
+    use mez_agent::token_budget::UsageTotals;
+
+    let known = UsageTotals {
+        input: 11,
+        output: 3,
+    };
+    BudgetReceiptSettlement {
+        receipt: BudgetReceiptOutcome {
+            receipt: BudgetReceiptId::new("fixture-crossing").unwrap(),
+            root: member.root.clone(),
+            known,
+            accounting_revision: 2,
+            reporting: None,
+        },
+        known,
+        revisions: BudgetAdmissionRevisions {
+            projection: 1,
+            root_policy: 1,
+            accounting: 2,
+        },
+        limits: Some(BudgetLimits {
+            input: TokenLimit::Limited(11),
+            output: TokenLimit::Unlimited,
+        }),
+    }
+}

@@ -911,6 +911,7 @@ pub(crate) struct RuntimeBudgetReceiptWork(Arc<ReceiptSource>);
 pub(crate) struct RuntimeBudgetSettledResponse {
     receipt: RuntimeBudgetReceiptWork,
     future: std::sync::Weak<()>,
+    crossing: Option<crate::storage::token_usage::budget::receipts::BudgetReceiptSettlement>,
 }
 
 /// Opaque original-result delivery custody, not an effect or policy permit.
@@ -1059,6 +1060,36 @@ impl RuntimeSessionService {
 }
 
 impl RuntimeBudgetSettledResponse {
+    /// Attach a deny-only observation of this exact terminal receipt. The
+    /// actor must still qualify the live claim before projecting it.
+    pub(crate) fn with_crossing(
+        mut self,
+        observed: crate::storage::token_usage::budget::receipts::BudgetReceiptSettlement,
+    ) -> Result<Self> {
+        use crate::storage::token_usage::budget::receipts::BudgetSettlementState;
+        if observed.receipt.receipt != self.receipt.0.receipt.id
+            || observed.receipt.root != self.receipt.0.receipt.attempt.root
+            || !matches!(observed.state(), BudgetSettlementState::Exhausted { .. })
+        {
+            return Err(MezError::conflict(
+                "original budget crossing observation changed",
+            ));
+        }
+        self.crossing = Some(observed);
+        Ok(self)
+    }
+
+    pub(super) fn crossing(
+        &self,
+    ) -> Option<(
+        &BudgetMembership,
+        &crate::storage::token_usage::budget::receipts::BudgetReceiptSettlement,
+    )> {
+        self.crossing
+            .as_ref()
+            .map(|crossing| (&self.receipt.0.attempt.0.owner.member, crossing))
+    }
+
     /// Transfer the actual producer's lifetime into its original result event.
     /// Private fields prevent wire data or an arbitrary snapshot constructing
     /// delivery custody; all observations must name this exact terminal ACK.
@@ -1131,6 +1162,7 @@ impl RuntimeBudgetReceiptWork {
         Ok(RuntimeBudgetSettledResponse {
             receipt: self.clone(),
             future,
+            crossing: None,
         })
     }
 

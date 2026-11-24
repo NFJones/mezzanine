@@ -1038,7 +1038,6 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
         reply: oneshot::Sender<bool>,
     },
     /// Captures a bounded root-policy read without doing actor filesystem I/O.
-    #[cfg(test)]
     PrepareBudgetActivityRead {
         turn_id: String,
         reply: oneshot::Sender<crate::runtime::RuntimeBudgetActivityPreparation>,
@@ -1978,8 +1977,7 @@ impl AsyncRuntimeRequest {
             | Self::ShowPrimaryErrorOverlay { .. }
             | Self::TakeRunningPaneProcessesForAdapter { .. } => Family::Terminal,
             #[cfg(test)]
-            Self::PrepareBudgetActivityRead { .. }
-            | Self::BudgetActivityHasOnlyNumericHoldForTests { .. }
+            Self::BudgetActivityHasOnlyNumericHoldForTests { .. }
             | Self::BudgetActivityObservedLimitsForTests { .. }
             | Self::BudgetCapabilityLiftEvidenceForTests { .. }
             | Self::BudgetTurnDeadlineForTests { .. }
@@ -2007,6 +2005,7 @@ impl AsyncRuntimeRequest {
             | Self::PendingAgentProviderTasks { .. }
             | Self::AgentTurnIsRunning { .. }
             | Self::NoticeBudgetPolicyChange { .. }
+            | Self::PrepareBudgetActivityRead { .. }
             | Self::FailBudgetActivityRead { .. }
             | Self::PrepareBudgetPersistenceClaim { .. }
             | Self::FinishBudgetPersistenceClaim { .. }

@@ -3236,7 +3236,6 @@ impl AsyncRuntimeSessionActor {
                 let _ = reply.send(Ok(self.service.budget_initial_admission_contended(&work)));
                 false
             }
-            #[cfg(test)]
             AsyncRuntimeRequest::PrepareBudgetActivityRead { turn_id, reply } => {
                 let _ = reply.send(self.service.prepare_budget_activity_claim(&turn_id));
                 false
@@ -3635,10 +3634,14 @@ impl AsyncRuntimeSessionActor {
                 // Two bounded timers (claim cancel and optional provider poll).
                 // No await/interleaving occurs between this conservative reserve
                 // check, service mutation and committed lane adoption.
-                let result = if self.available_committed_side_effect_capacity() < 2 {
-                    Ok(false)
-                } else {
-                    (|| {
+                let crossing = self.service.observe_parked_provider_budget_crossing(
+                    &agent_id, &turn_id, generation, &capture,
+                );
+                let result = match crossing {
+                    Err(error) => Err(error),
+                    Ok(true) => Ok(true),
+                    Ok(false) if self.available_committed_side_effect_capacity() < 2 => Ok(false),
+                    Ok(false) => (|| {
                         let now = crate::runtime::current_unix_millis();
                         let transition = self.service.park_budget_provider_claim(
                             &agent_id, &turn_id, generation, capture, now,
@@ -3658,7 +3661,7 @@ impl AsyncRuntimeSessionActor {
                                 .side_effects,
                         )?;
                         Ok(true)
-                    })()
+                    })(),
                 };
                 let _ = reply.send(result);
                 false

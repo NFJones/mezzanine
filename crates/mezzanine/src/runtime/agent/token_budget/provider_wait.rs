@@ -182,6 +182,39 @@ impl RuntimeSessionService {
         Ok(record.clone())
     }
 
+    /// Project new exhaustion evidence on a duplicate, still-parked capture.
+    /// This uses no timer capacity and changes neither its phase nor its clock.
+    pub(crate) fn observe_parked_provider_budget_crossing(
+        &mut self,
+        agent: &AgentId,
+        turn: &str,
+        generation: u64,
+        capture: &RuntimeBudgetProviderCapture,
+    ) -> Result<bool> {
+        let RuntimeBudgetProviderCapture::Settled(settled) = capture else {
+            return Ok(false);
+        };
+        let Some((member, crossing)) = settled.crossing() else {
+            return Ok(false);
+        };
+        if self
+            .agent
+            .budget_memberships
+            .provider_waits
+            .get(turn)
+            .is_some_and(|wait| {
+                wait.generation == generation
+                    && wait.phase != Phase::Active
+                    && wait.capture.same_capture(capture)
+            })
+        {
+            self.budget_wait_turn(agent, turn, generation, capture)?;
+            self.retain_budget_completion_crossing(member, crossing);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Release only scheduler capacity after the original nonwriting Held result.
     /// Duplicate capture retains its original clock; another attempt cannot replace
     /// a parked claim. Ledger Running preserves original monitor/Stop semantics.
@@ -229,6 +262,13 @@ impl RuntimeSessionService {
         }
         self.append_budget_hold_notice(&record.pane_id)?;
         self.agent.agent_scheduler.wait_running(turn)?;
+        // The exact live claim was qualified above. Publish its crossing
+        // before the host can pump any sibling into the released capacity.
+        if let RuntimeBudgetProviderCapture::Settled(settled) = &capture
+            && let Some((member, crossing)) = settled.crossing()
+        {
+            self.retain_budget_completion_crossing(member, crossing);
+        }
         self.agent.budget_memberships.provider_waits.insert(
             turn.into(),
             ProviderWait {
@@ -418,6 +458,8 @@ impl RuntimeSessionService {
                 .is_some_and(|wait| {
                     wait.generation == generation
                         && matches!(wait.phase, Phase::Ready | Phase::Active)
+                        && (!matches!(wait.capture, RuntimeBudgetProviderCapture::Settled(_))
+                            || !self.budget_activity_inhibits_turn(turn))
                 })
     }
 
