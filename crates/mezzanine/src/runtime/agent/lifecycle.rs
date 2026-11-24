@@ -12,7 +12,7 @@ use super::{
     runtime_agent_finished_footer_line, runtime_agent_pane_id, runtime_agent_turn_state_name,
     runtime_pane_by_id, runtime_unrecovered_failure_reason,
 };
-use crate::runtime::RuntimeLifecycleState;
+use crate::runtime::{PaneCloseLifecycleOrigin, RuntimeLifecycleState};
 
 /// Product-owned pane terminal cause, independent of display diagnostic text.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -96,7 +96,12 @@ impl RuntimeSessionService {
         state: AgentTurnState,
     ) -> Result<AgentShellSession> {
         self.require_live()?;
-        self.finish_agent_turn_at_admission(pane_id, turn_id, state)
+        self.finish_agent_turn_at_admission(
+            pane_id,
+            turn_id,
+            state,
+            PaneCloseLifecycleOrigin::Ordinary,
+        )
     }
 
     /// Finishes one already-owned turn while its exact pane generation settles.
@@ -107,14 +112,15 @@ impl RuntimeSessionService {
     /// turn finishing keeps the strict live gate. Every obligation of the shared
     /// body still runs unchanged, so the turn is failed, its subagent and
     /// steering obligations settle, and nothing is marked complete without them.
-    pub(crate) fn finish_agent_turn_for_pane_settlement(
+    fn finish_agent_turn_for_pane_settlement(
         &mut self,
         pane_id: &str,
         turn_id: &str,
         state: AgentTurnState,
+        origin: PaneCloseLifecycleOrigin,
     ) -> Result<AgentShellSession> {
         self.require_pane_settlement_admissible()?;
-        self.finish_agent_turn_at_admission(pane_id, turn_id, state)
+        self.finish_agent_turn_at_admission(pane_id, turn_id, state, origin)
     }
 
     /// Runs the shared turn-finishing body after its caller chose admission.
@@ -123,6 +129,7 @@ impl RuntimeSessionService {
         pane_id: &str,
         turn_id: &str,
         state: AgentTurnState,
+        origin: PaneCloseLifecycleOrigin,
     ) -> Result<AgentShellSession> {
         runtime_pane_by_id(&self.session, pane_id)?;
         let running_turn = self
@@ -148,7 +155,8 @@ impl RuntimeSessionService {
             ));
         }
         let scope = self.begin_completion_scope(turn_id, CompletionScope::Finish);
-        let result = self.finish_agent_turn_after_completion_guard(pane_id, turn_id, state, &turn);
+        let result =
+            self.finish_agent_turn_after_completion_guard(pane_id, turn_id, state, &turn, origin);
         self.end_completion_scope(scope, "turn_finalization", true, result)
     }
 
@@ -160,6 +168,7 @@ impl RuntimeSessionService {
         turn_id: &str,
         state: AgentTurnState,
         turn: &AgentTurnRecord,
+        origin: PaneCloseLifecycleOrigin,
     ) -> Result<AgentShellSession> {
         if state == AgentTurnState::Interrupted {
             self.prepare_completion_forced_retirement(turn)?;
@@ -228,7 +237,7 @@ impl RuntimeSessionService {
         ) && !awaiting_redirection
             && !self.terminal_result_claimed_by_execution(turn_id)
         {
-            self.emit_subagent_task_result_for_state(turn, state)?;
+            self.emit_subagent_task_result_for_state_with_origin(turn, state, origin)?;
         }
         if !suppress_exit_output
             && let Some(footer) =
@@ -999,10 +1008,20 @@ impl RuntimeSessionService {
         pane_ids: &[String],
         reason: &str,
     ) -> Result<usize> {
+        self.fail_agent_turns_for_close(pane_ids, reason, PaneCloseLifecycleOrigin::Ordinary)
+    }
+
+    pub(in crate::runtime) fn fail_agent_turns_for_close(
+        &mut self,
+        pane_ids: &[String],
+        reason: &str,
+        origin: PaneCloseLifecycleOrigin,
+    ) -> Result<usize> {
         self.fail_agent_turns_for_pane_shutdown_with_cause(
             pane_ids,
             reason,
             PaneShutdownCause::Requested,
+            origin,
         )
     }
 
@@ -1022,6 +1041,7 @@ impl RuntimeSessionService {
             &unexpected,
             "pane primary process exited",
             PaneShutdownCause::UnexpectedProcessExit,
+            PaneCloseLifecycleOrigin::Ordinary,
         )
     }
 
@@ -1033,6 +1053,7 @@ impl RuntimeSessionService {
         pane_ids: &[String],
         reason: &str,
         cause: PaneShutdownCause,
+        origin: PaneCloseLifecycleOrigin,
     ) -> Result<usize> {
         let pane_ids = pane_ids
             .iter()
@@ -1043,8 +1064,9 @@ impl RuntimeSessionService {
         }
         let observations =
             self.begin_completion_scopes_for_panes(&pane_ids, CompletionScope::PaneRemoval);
-        let result = self
-            .fail_agent_turns_for_pane_shutdown_after_completion_capture(&pane_ids, reason, cause);
+        let result = self.fail_agent_turns_for_pane_shutdown_after_completion_capture(
+            &pane_ids, reason, cause, origin,
+        );
         self.end_completion_scopes(observations, "pane_shutdown", result)
     }
 
@@ -1057,6 +1079,7 @@ impl RuntimeSessionService {
         pane_ids: &std::collections::BTreeSet<&str>,
         reason: &str,
         cause: PaneShutdownCause,
+        origin: PaneCloseLifecycleOrigin,
     ) -> Result<usize> {
         #[cfg(test)]
         if let Some(error) = self.take_completion_shutdown_fault_for_tests() {
@@ -1067,7 +1090,11 @@ impl RuntimeSessionService {
                 self.retire_subagent_cleanup_pane_binding(pane_id);
             }
             let parent_agent_id = format!("agent-{pane_id}");
-            self.close_subagent_descendants_for_parent_agent(&parent_agent_id, reason)?;
+            self.close_subagent_descendants_for_parent_agent_with_origin(
+                &parent_agent_id,
+                reason,
+                origin,
+            )?;
         }
         if cause == PaneShutdownCause::Requested {
             for pane_id in pane_ids {
@@ -1102,9 +1129,14 @@ impl RuntimeSessionService {
                     &turn.pane_id,
                     &turn.turn_id,
                     AgentTurnState::Failed,
+                    origin,
                 )?;
             } else {
-                self.emit_subagent_task_result_for_state(&turn, AgentTurnState::Failed)?;
+                self.emit_subagent_task_result_for_state_with_origin(
+                    &turn,
+                    AgentTurnState::Failed,
+                    origin,
+                )?;
                 self.integration
                     .runtime_metrics_mut()
                     .record_agent_turn_finished(AgentTurnState::Failed);
@@ -1123,7 +1155,7 @@ impl RuntimeSessionService {
                     self.agent_shell_store_mut().remove_session(&turn.pane_id);
                 }
             }
-            self.append_lifecycle_event(
+            self.append_close_lifecycle_event(
                 EventKind::AgentStatus,
                 format!(
                     r#"{{"pane_id":"{}","agent_prompt_turn":"{}","state":"failed","reason":"{}"}}"#,
@@ -1131,6 +1163,7 @@ impl RuntimeSessionService {
                     json_escape(&turn.turn_id),
                     json_escape(reason)
                 ),
+                origin,
             )?;
             failed = failed.saturating_add(1);
         }
@@ -1151,6 +1184,19 @@ impl RuntimeSessionService {
         parent_agent_id: &str,
         reason: &str,
     ) -> Result<usize> {
+        self.close_subagent_descendants_for_parent_agent_with_origin(
+            parent_agent_id,
+            reason,
+            PaneCloseLifecycleOrigin::Ordinary,
+        )
+    }
+
+    fn close_subagent_descendants_for_parent_agent_with_origin(
+        &mut self,
+        parent_agent_id: &str,
+        reason: &str,
+        origin: PaneCloseLifecycleOrigin,
+    ) -> Result<usize> {
         let Some(conversation_id) = parent_agent_id
             .strip_prefix("agent-")
             .and_then(|pane| self.agent_shell_store().get(pane))
@@ -1158,10 +1204,11 @@ impl RuntimeSessionService {
         else {
             return Ok(0);
         };
-        self.close_subagent_descendants_for_parent_conversation(
+        self.close_subagent_descendants_for_parent_conversation_with_origin(
             parent_agent_id,
             &conversation_id,
             reason,
+            origin,
         )
     }
 
@@ -1173,6 +1220,21 @@ impl RuntimeSessionService {
         parent_agent_id: &str,
         expected_conversation_id: &str,
         reason: &str,
+    ) -> Result<usize> {
+        self.close_subagent_descendants_for_parent_conversation_with_origin(
+            parent_agent_id,
+            expected_conversation_id,
+            reason,
+            PaneCloseLifecycleOrigin::Ordinary,
+        )
+    }
+
+    fn close_subagent_descendants_for_parent_conversation_with_origin(
+        &mut self,
+        parent_agent_id: &str,
+        expected_conversation_id: &str,
+        reason: &str,
+        origin: PaneCloseLifecycleOrigin,
     ) -> Result<usize> {
         if parent_agent_id
             .strip_prefix("agent-")
@@ -1208,15 +1270,19 @@ impl RuntimeSessionService {
                     json_escape(&pane_id_string)
                 );
                 if let Some(primary_client_id) = &primary_client_id {
-                    self.dispatch_runtime_pane_close_for_pane_settlement(
+                    self.dispatch_runtime_pane_close_for_settlement_with_origin(
                         primary_client_id,
                         &params,
+                        origin,
                     )?;
                 } else {
-                    self.close_runtime_owned_subagent_pane_for_pane_settlement(&pane_id_string)?;
+                    self.close_runtime_owned_subagent_pane_for_pane_settlement(
+                        &pane_id_string,
+                        origin,
+                    )?;
                 }
                 closed = closed.saturating_add(1);
-                self.append_lifecycle_event(
+                self.append_close_lifecycle_event(
                     EventKind::AgentStatus,
                     format!(
                         r#"{{"pane_id":"{}","agent_id":"{}","state":"closed","reason":"parent_agent_closed","parent_agent_id":"{}","detail":"{}"}}"#,
@@ -1225,9 +1291,10 @@ impl RuntimeSessionService {
                         json_escape(parent_agent_id),
                         json_escape(reason)
                     ),
+                    origin,
                 )?;
             } else {
-                self.cleanup_removed_pane_runtime_state(&pane_id_string)?;
+                self.cleanup_removed_pane_runtime_state_with_origin(&pane_id_string, origin)?;
             }
         }
         Ok(closed)

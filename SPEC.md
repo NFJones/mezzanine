@@ -16982,6 +16982,10 @@ canonical prefix, including any retained stored-send source. A missing or
 divergent group-owned predecessor MUST NOT authorize spawn on that continuation.
 The close phase does not remove existing ordering fences on unissued stored
 sends or impose a numeric gate on human Stop or mandatory teardown.
+A claimed close MUST preserve ordinary close and descendant settlement records,
+including for induced resizes and stopped turns, but MUST NOT start new program
+or focused-shell lifecycle observers on the strength of the close claim. Human
+close retains its ordinary lifecycle hook behavior.
 
 With staged budget assembly enabled, an ordinary model-authored `spawn_agent`
 MUST obtain a separate accounting-writer claim for each original occurrence

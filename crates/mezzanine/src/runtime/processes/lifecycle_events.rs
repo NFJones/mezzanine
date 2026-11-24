@@ -5,6 +5,7 @@
 //! owns no process, session, or event-log state.
 
 use super::*;
+use crate::runtime::PaneCloseLifecycleOrigin;
 
 impl RuntimeSessionService {
     /// Publishes the exact running-process identity and initial geometry.
@@ -23,12 +24,13 @@ impl RuntimeSessionService {
     pub(in crate::runtime) fn append_pane_resize_event(
         &mut self,
         update: &PaneResizeUpdate,
+        origin: PaneCloseLifecycleOrigin,
     ) -> Result<()> {
-        self.append_lifecycle_event(EventKind::PaneChanged, format!(
+        self.append_close_lifecycle_event(EventKind::PaneChanged, format!(
             r#"{{"pane_id":"{}","window_id":"{}","primary_pid":{},"process_state":"running","layout":"resized","columns":{},"rows":{}}}"#,
             json_escape(&update.pane_id), json_escape(&update.window_id), update.primary_pid,
             update.size.columns, update.size.rows,
-        ))
+        ), origin)
     }
 
     /// Publishes output counters without retaining the PTY payload.
@@ -78,10 +80,27 @@ impl RuntimeSessionService {
         terminated_panes: usize,
         session_empty: bool,
     ) -> Result<()> {
-        self.append_lifecycle_event(EventKind::PaneChanged, format!(
+        self.append_pane_close_event_with_lifecycle_origin(
+            pane_id,
+            window_id,
+            terminated_panes,
+            session_empty,
+            PaneCloseLifecycleOrigin::Ordinary,
+        )
+    }
+
+    pub(in crate::runtime) fn append_pane_close_event_with_lifecycle_origin(
+        &mut self,
+        pane_id: &str,
+        window_id: &str,
+        terminated_panes: usize,
+        session_empty: bool,
+        origin: PaneCloseLifecycleOrigin,
+    ) -> Result<()> {
+        self.append_close_lifecycle_event(EventKind::PaneChanged, format!(
             r#"{{"pane_id":"{}","window_id":"{}","state":"closed","closed":true,"terminated_panes":{},"session_empty":{}}}"#,
             json_escape(pane_id), json_escape(window_id), terminated_panes, session_empty,
-        ))
+        ), origin)
     }
 
     /// Publishes window closure with termination count and session-empty status.

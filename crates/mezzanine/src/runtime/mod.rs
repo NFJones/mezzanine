@@ -314,6 +314,15 @@ pub(crate) use config::{
 /// The nested module keeps its implementation details isolated while this
 /// declaration makes the boundary available to the crate.
 mod control;
+
+/// Lifecycle publication policy carried through one exact pane close and its
+/// recursive teardown. A writer claim for a close does not claim observers.
+#[derive(Clone, Copy)]
+enum PaneCloseLifecycleOrigin {
+    Ordinary,
+    ClaimedBudgetClose,
+}
+
 pub(crate) use control::ExternalEnrollmentWork;
 pub(crate) use control::ExternalSourceEndWork;
 pub(crate) use control::ExternalSourceRenewalWork;

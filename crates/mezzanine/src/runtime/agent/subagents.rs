@@ -23,7 +23,24 @@ use super::{
     runtime_subagent_placement_mode, runtime_subagent_result_status_label,
     runtime_subagent_spawn_request, runtime_task_state_suffix, subagent_task_output_for_execution,
 };
+use crate::runtime::PaneCloseLifecycleOrigin;
 use crate::runtime::control::runtime_bridge_extension_fields;
+
+/// The terminal identity and observer policy of this synchronous result publication.
+#[derive(Clone, Copy)]
+struct TaskResultPublication {
+    state: Option<AgentTurnState>,
+    origin: PaneCloseLifecycleOrigin,
+}
+
+impl TaskResultPublication {
+    fn ordinary(state: Option<AgentTurnState>) -> Self {
+        Self {
+            state,
+            origin: PaneCloseLifecycleOrigin::Ordinary,
+        }
+    }
+}
 
 /// Maximum routed result idempotency keys retained by the runtime actor.
 const SETTLED_ROUTED_PARENT_RESULT_LIMIT: usize = 4096;
@@ -514,7 +531,7 @@ impl RuntimeSessionService {
                     success,
                     summary,
                     &output,
-                    None,
+                    TaskResultPublication::ordinary(None),
                 )?;
                 if !self
                     .agent
@@ -532,6 +549,7 @@ impl RuntimeSessionService {
                 false,
                 "subagent task state was lost",
                 "the child has no live work or retained terminal result",
+                PaneCloseLifecycleOrigin::Ordinary,
             ) {
                 let fallback_pane_id = self
                     .agent_turn_ledger()
@@ -540,7 +558,12 @@ impl RuntimeSessionService {
                     .find(|turn| turn.turn_id == dependency.parent_turn_id)
                     .map(|turn| turn.pane_id.clone())
                     .unwrap_or_default();
-                self.fail_joined_parent_settlement(&fallback_pane_id, &dependency, &error)?;
+                self.fail_joined_parent_settlement(
+                    &fallback_pane_id,
+                    &dependency,
+                    &error,
+                    PaneCloseLifecycleOrigin::Ordinary,
+                )?;
             }
             if !self
                 .agent
@@ -976,7 +999,7 @@ impl RuntimeSessionService {
                     MezError::invalid_state("running close result does not match an action")
                 })?;
             execution.action_results[index] =
-                self.execute_close_agent_action_for_turn(turn, &action)?;
+                self.execute_close_agent_action_for_turn(turn, &action, false)?;
             executed = executed.saturating_add(1);
         }
         execution.terminal_state = runtime_agent_turn_state_from_action_results(
@@ -994,6 +1017,7 @@ impl RuntimeSessionService {
         &mut self,
         turn: &AgentTurnRecord,
         action: &AgentAction,
+        budget_claimed: bool,
     ) -> Result<ActionResult> {
         let AgentActionPayload::CloseAgent { agent_id } = &action.payload else {
             return Err(MezError::invalid_args(
@@ -1084,13 +1108,15 @@ impl RuntimeSessionService {
         {
             return Ok(unavailable()?);
         }
-        self.dispatch_runtime_pane_close(
-            &primary,
-            &format!(
-                r#"{{"pane_id":"{}","force":true}}"#,
-                json_escape(pane_id.as_str())
-            ),
-        )?;
+        let params = format!(
+            r#"{{"pane_id":"{}","force":true}}"#,
+            json_escape(pane_id.as_str())
+        );
+        if budget_claimed {
+            self.dispatch_runtime_pane_close_for_budget_action(&primary, &params)?;
+        } else {
+            self.dispatch_runtime_pane_close(&primary, &params)?;
+        }
         Ok(ActionResult::succeeded(
             turn,
             action,
@@ -1401,6 +1427,19 @@ impl RuntimeSessionService {
         turn: &AgentTurnRecord,
         execution: &AgentTurnExecution,
     ) -> Result<TerminalResultDisposition> {
+        self.emit_subagent_task_result_for_execution_with_origin(
+            turn,
+            execution,
+            PaneCloseLifecycleOrigin::Ordinary,
+        )
+    }
+
+    fn emit_subagent_task_result_for_execution_with_origin(
+        &mut self,
+        turn: &AgentTurnRecord,
+        execution: &AgentTurnExecution,
+        origin: PaneCloseLifecycleOrigin,
+    ) -> Result<TerminalResultDisposition> {
         if self
             .agent
             .settled_subagent_result_turns
@@ -1448,7 +1487,7 @@ impl RuntimeSessionService {
             return Ok(disposition);
         }
         if self.routed_presentation_turn(&turn.turn_id) {
-            self.emit_terminal_routed_parent_result(turn, execution)?;
+            self.emit_terminal_routed_parent_result(turn, execution, origin)?;
             let disposition = TerminalResultDisposition::PresentationDelivered;
             self.record_terminal_result_disposition(&turn.turn_id, disposition);
             let _ = self.recover_request_waits();
@@ -1480,7 +1519,10 @@ impl RuntimeSessionService {
             success,
             summary,
             &output,
-            Some(execution.terminal_state),
+            TaskResultPublication {
+                state: Some(execution.terminal_state),
+                origin,
+            },
         )?;
         let disposition = TerminalResultDisposition::Delivered;
         self.record_terminal_result_disposition(&turn.turn_id, disposition);
@@ -1539,7 +1581,7 @@ impl RuntimeSessionService {
             false,
             "subagent task cancelled",
             "cancelled by runtime request",
-            None,
+            TaskResultPublication::ordinary(None),
         )?;
         self.agent
             .routed_loop_completions_by_parent_turn
@@ -1555,6 +1597,7 @@ impl RuntimeSessionService {
         &mut self,
         turn: &AgentTurnRecord,
         execution: &AgentTurnExecution,
+        origin: PaneCloseLifecycleOrigin,
     ) -> Result<()> {
         let Some(workflow) = self
             .agent
@@ -1585,7 +1628,15 @@ impl RuntimeSessionService {
             .cloned()
             .map(joined_dependency_from_loop_completion);
         self.emit_subagent_task_result_with_dependency(
-            turn, dependency, success, summary, &output, None,
+            turn,
+            dependency,
+            success,
+            summary,
+            &output,
+            TaskResultPublication {
+                state: None,
+                origin,
+            },
         )?;
         self.agent
             .routed_loop_completions_by_parent_turn
@@ -1603,6 +1654,19 @@ impl RuntimeSessionService {
         &mut self,
         turn: &AgentTurnRecord,
         state: AgentTurnState,
+    ) -> Result<()> {
+        self.emit_subagent_task_result_for_state_with_origin(
+            turn,
+            state,
+            PaneCloseLifecycleOrigin::Ordinary,
+        )
+    }
+
+    pub(super) fn emit_subagent_task_result_for_state_with_origin(
+        &mut self,
+        turn: &AgentTurnRecord,
+        state: AgentTurnState,
+        origin: PaneCloseLifecycleOrigin,
     ) -> Result<()> {
         if self.terminal_result_claimed_by_execution(&turn.turn_id) {
             return Ok(());
@@ -1648,7 +1712,10 @@ impl RuntimeSessionService {
             success,
             summary,
             output,
-            Some(state),
+            TaskResultPublication {
+                state: Some(state),
+                origin,
+            },
         )
     }
 
@@ -1786,8 +1853,12 @@ impl RuntimeSessionService {
         success: bool,
         summary: &str,
         output: &str,
-        terminal_outcome: Option<AgentTurnState>,
+        publication: TaskResultPublication,
     ) -> Result<()> {
+        let TaskResultPublication {
+            state: terminal_outcome,
+            origin,
+        } = publication;
         if let Some(state) = terminal_outcome {
             self.retain_request_task_terminal(turn, state, summary, output);
         } else {
@@ -1863,7 +1934,7 @@ impl RuntimeSessionService {
                 now_ms,
             ),
             None => {
-                self.append_lifecycle_event(
+                self.append_close_lifecycle_event(
                     EventKind::AgentStatus,
                     format!(
                         r#"{{"pane_id":"{}","agent_prompt_turn":"{}","state":"{}","subagent_task_result":"undelivered","error_code":"not_found","error":"subagent parent route not found"}}"#,
@@ -1871,6 +1942,7 @@ impl RuntimeSessionService {
                         json_escape(&turn.turn_id),
                         runtime_agent_turn_state_name(turn.state),
                     ),
+                    origin,
                 )?;
                 Ok(false)
             }
@@ -1883,14 +1955,16 @@ impl RuntimeSessionService {
                 .contains_key(&turn.agent_id);
         let parent_result_attached = dependency.is_some();
         let settlement_error = if let Some(dependency) = dependency.as_ref() {
-            self.resolve_joined_subagent_dependency_record(dependency, success, summary, output)
-                .err()
+            self.resolve_joined_subagent_dependency_record(
+                dependency, success, summary, output, origin,
+            )
+            .err()
         } else {
             None
         };
         if let Some(error) = settlement_error {
             if let Some(dependency) = dependency.as_ref() {
-                self.fail_joined_parent_settlement(&turn.pane_id, dependency, &error)?;
+                self.fail_joined_parent_settlement(&turn.pane_id, dependency, &error, origin)?;
             } else {
                 return Err(error);
             }
@@ -1939,7 +2013,7 @@ impl RuntimeSessionService {
                 .insert(turn.pane_id.clone());
         }
         if let Err(error) = delivery {
-            self.append_lifecycle_event(
+            self.append_close_lifecycle_event(
                 EventKind::AgentStatus,
                 format!(
                     r#"{{"pane_id":"{}","agent_prompt_turn":"{}","state":"{}","subagent_task_result":"undelivered","error_code":"{}","error":"{}"}}"#,
@@ -1949,6 +2023,7 @@ impl RuntimeSessionService {
                     runtime_mezzanine_error_code(error.kind()),
                     json_escape(error.message())
                 ),
+                origin,
             )?;
         }
         self.record_settled_subagent_result(&turn.turn_id);
@@ -1965,6 +2040,7 @@ impl RuntimeSessionService {
         fallback_pane_id: &str,
         dependency: &JoinedSubagentDependency,
         error: &MezError,
+        origin: PaneCloseLifecycleOrigin,
     ) -> Result<()> {
         let parent_turn = self
             .agent_turn_ledger()
@@ -1972,7 +2048,7 @@ impl RuntimeSessionService {
             .iter()
             .find(|turn| turn.turn_id == dependency.parent_turn_id)
             .cloned();
-        self.append_lifecycle_event(
+        self.append_close_lifecycle_event(
             EventKind::AgentStatus,
             format!(
                 r#"{{"pane_id":"{}","agent_prompt_turn":"{}","child_turn":"{}","parent_action":"{}","state":"failed","subagent_task_result":"settlement_failed","error_code":"{}","error":"{}"}}"#,
@@ -1983,6 +2059,7 @@ impl RuntimeSessionService {
                 runtime_mezzanine_error_code(error.kind()),
                 json_escape(error.message())
             ),
+            origin,
         )?;
         if let Some(parent_turn) = parent_turn {
             let _ = self.agent.agent_scheduler.cancel(&parent_turn.turn_id);
@@ -2123,6 +2200,7 @@ impl RuntimeSessionService {
         success: bool,
         summary: &str,
         output: &str,
+        origin: PaneCloseLifecycleOrigin,
     ) -> Result<()> {
         let Some(parent_turn) = self
             .agent_turn_ledger()
@@ -2283,7 +2361,13 @@ impl RuntimeSessionService {
                     MezError::invalid_state("terminal joined-subagent parent execution is missing")
                 })?;
             self.persist_runtime_agent_turn_execution_transcript(&parent_turn, &execution)?;
-            self.emit_subagent_task_result_for_execution(&parent_turn, &execution)?;
+            // Synchronous handoff is still part of the original teardown. A
+            // successful attachment does not grant observers on the next join.
+            self.emit_subagent_task_result_for_execution_with_origin(
+                &parent_turn,
+                &execution,
+                origin,
+            )?;
             let _ = self.agent.agent_scheduler.cancel(&parent_turn.turn_id);
             self.append_agent_trace_turn_event(
                 &parent_turn.pane_id,

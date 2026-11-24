@@ -12,7 +12,7 @@ use super::{
     RuntimePaneProcessPurpose, RuntimeSessionService, RuntimeSideEffect, Size, SplitDirection,
     WindowId, current_unix_seconds, json_escape, new_window_pane_size, validate_pane_size,
 };
-use crate::runtime::PaneProcessIoEffect;
+use crate::runtime::{PaneCloseLifecycleOrigin, PaneProcessIoEffect};
 
 impl RuntimeSessionService {
     /// Runs the create window with pane process operation for this subsystem.
@@ -735,6 +735,17 @@ impl RuntimeSessionService {
         &mut self,
         effects: &[mez_mux::session::PaneResizeEffect],
     ) -> Result<Vec<PaneResizeUpdate>> {
+        self.sync_pane_resize_effects_with_lifecycle_origin(
+            effects,
+            PaneCloseLifecycleOrigin::Ordinary,
+        )
+    }
+
+    pub(in crate::runtime) fn sync_pane_resize_effects_with_lifecycle_origin(
+        &mut self,
+        effects: &[mez_mux::session::PaneResizeEffect],
+        origin: PaneCloseLifecycleOrigin,
+    ) -> Result<Vec<PaneResizeUpdate>> {
         let mut updates = Vec::new();
 
         for effect in effects {
@@ -819,7 +830,7 @@ impl RuntimeSessionService {
                 size: process_size,
                 registry_update: self.registry_update_plan(),
             };
-            self.append_pane_resize_event(&update)?;
+            self.append_pane_resize_event(&update, origin)?;
             updates.push(update);
         }
 

@@ -412,7 +412,7 @@ impl RuntimeSessionService {
                 "metadata effect requires its original writer permit",
             ));
         }
-        self.execute_metadata_effect_step(source, index, &action)
+        self.execute_metadata_effect_step(source, index, &action, false)
     }
 
     /// A sealed one-use permit covers only this exact action and allocation.
@@ -455,7 +455,7 @@ impl RuntimeSessionService {
                 "metadata permit differs from original source",
             ));
         }
-        self.execute_metadata_effect_step(source, index, &action)
+        self.execute_metadata_effect_step(source, index, &action, true)
     }
 
     fn execute_metadata_effect_step(
@@ -463,6 +463,7 @@ impl RuntimeSessionService {
         source: &mut RuntimeMetadataEffectExecution,
         index: usize,
         action: &AgentAction,
+        budget_claimed: bool,
     ) -> Result<usize> {
         let expected = source.execution.clone();
         if self
@@ -553,7 +554,7 @@ impl RuntimeSessionService {
             }
             if source.family == RuntimeMetadataEffectFamily::CloseAgents {
                 source.execution.action_results[index] =
-                    self.execute_close_agent_action_for_turn(&source.turn, action)?;
+                    self.execute_close_agent_action_for_turn(&source.turn, action, budget_claimed)?;
                 source.execution.terminal_state = runtime_agent_turn_state_from_action_results(
                     &source.execution.action_results,
                     source.execution.final_turn,

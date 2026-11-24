@@ -29,6 +29,12 @@ impl RuntimeSessionService {
         self.control.event_log()
     }
 
+    /// Installs an isolated event log before an actor fixture starts.
+    #[cfg(test)]
+    pub(crate) fn replace_event_log_for_tests(&mut self, event_log: EventLog) {
+        self.control.replace_event_log(Some(event_log));
+    }
+
     /// Runs the lifecycle state operation for this subsystem.
     ///
     /// The function keeps parsing, state changes, and error propagation in

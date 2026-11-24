@@ -4807,11 +4807,23 @@ impl RuntimeSessionService {
     /// before later fallible cleanup: stopped-but-open children remain named,
     /// and an already committed removal is never replayed to repair a title.
     pub(super) fn cleanup_removed_pane_runtime_state(&mut self, pane_id: &str) -> Result<()> {
+        self.cleanup_removed_pane_runtime_state_with_origin(
+            pane_id,
+            super::PaneCloseLifecycleOrigin::Ordinary,
+        )
+    }
+
+    pub(super) fn cleanup_removed_pane_runtime_state_with_origin(
+        &mut self,
+        pane_id: &str,
+        origin: super::PaneCloseLifecycleOrigin,
+    ) -> Result<()> {
         let observations = self.begin_completion_scopes_for_panes(
             &[pane_id].into_iter().collect(),
             crate::runtime::agent::CompletionScope::PaneRemoval,
         );
-        let result = self.cleanup_removed_pane_runtime_state_after_completion_capture(pane_id);
+        let result =
+            self.cleanup_removed_pane_runtime_state_after_completion_capture(pane_id, origin);
         self.end_completion_scopes(observations, "pane_cleanup", result)
     }
 
@@ -4821,6 +4833,7 @@ impl RuntimeSessionService {
     fn cleanup_removed_pane_runtime_state_after_completion_capture(
         &mut self,
         pane_id: &str,
+        origin: super::PaneCloseLifecycleOrigin,
     ) -> Result<()> {
         #[cfg(test)]
         if let Some(error) = self.take_pane_retention_fault_for_tests("pane_cleanup") {
@@ -4863,9 +4876,10 @@ impl RuntimeSessionService {
                 )
         });
         if has_live_agent_turn {
-            self.fail_agent_turns_for_pane_shutdown(
+            self.fail_agent_turns_for_close(
                 &[pane_id.to_string()],
                 "pane removed from session layout",
+                origin,
             )?;
         }
         self.abort_external_editor_session(pane_id)?;

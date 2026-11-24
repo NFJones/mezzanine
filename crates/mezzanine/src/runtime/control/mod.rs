@@ -1724,6 +1724,25 @@ impl RuntimeSessionService {
         Ok(())
     }
 
+    /// Keep the lifecycle record, but a staged close does not authorize an
+    /// independent program or focused-shell observer anywhere in its teardown.
+    pub(super) fn append_close_lifecycle_event(
+        &mut self,
+        kind: EventKind,
+        payload: String,
+        origin: super::PaneCloseLifecycleOrigin,
+    ) -> Result<()> {
+        if matches!(origin, super::PaneCloseLifecycleOrigin::Ordinary) {
+            return self.append_lifecycle_event(kind, payload);
+        }
+        self.append_session_lifecycle_record(kind, &payload)?;
+        if let Some(event) = runtime_hook_event_for_lifecycle(kind, &payload) {
+            // Optional diagnostic refusal cannot change the original close.
+            let _ = self.diagnose_unclaimed_staged_completed_hooks(event, &payload);
+        }
+        Ok(())
+    }
+
     /// Publishes the autonomous provider outcome independently of executable
     /// stop observers. The human Stop path uses ordinary lifecycle publication.
     pub(super) fn append_provider_outcome_status(

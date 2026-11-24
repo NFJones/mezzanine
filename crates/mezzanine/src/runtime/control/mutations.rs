@@ -22,7 +22,7 @@ use super::{
     runtime_pane_readiness_state_name, runtime_split_direction, runtime_terminal_step_result_json,
     source_pane_target_checked_resolved, window_target_checked_resolved,
 };
-use crate::runtime::{MouseAction, RenderInvalidationReason};
+use crate::runtime::{MouseAction, PaneCloseLifecycleOrigin, RenderInvalidationReason};
 use sha2::{Digest as _, Sha256};
 
 /// Parses the bounded positive receipt identities accepted from one committed frame.
@@ -589,7 +589,26 @@ impl RuntimeSessionService {
         params: &str,
     ) -> Result<String> {
         self.require_live()?;
-        self.dispatch_runtime_pane_close_at_admission(primary_client_id, params)
+        self.dispatch_runtime_pane_close_at_admission(
+            primary_client_id,
+            params,
+            PaneCloseLifecycleOrigin::Ordinary,
+        )
+    }
+
+    /// The caller has qualified the exact close, not a new executable observer.
+    /// This keeps the same live and attached-primary checks as ordinary close.
+    pub(in crate::runtime) fn dispatch_runtime_pane_close_for_budget_action(
+        &mut self,
+        primary_client_id: &mez_core::ids::ClientId,
+        params: &str,
+    ) -> Result<String> {
+        self.require_live()?;
+        self.dispatch_runtime_pane_close_at_admission(
+            primary_client_id,
+            params,
+            PaneCloseLifecycleOrigin::ClaimedBudgetClose,
+        )
     }
 
     /// Closes an exactly authorized client pane while owned cleanup settles.
@@ -603,8 +622,21 @@ impl RuntimeSessionService {
         primary_client_id: &mez_core::ids::ClientId,
         params: &str,
     ) -> Result<String> {
+        self.dispatch_runtime_pane_close_for_settlement_with_origin(
+            primary_client_id,
+            params,
+            PaneCloseLifecycleOrigin::Ordinary,
+        )
+    }
+
+    pub(in crate::runtime) fn dispatch_runtime_pane_close_for_settlement_with_origin(
+        &mut self,
+        primary_client_id: &mez_core::ids::ClientId,
+        params: &str,
+        origin: PaneCloseLifecycleOrigin,
+    ) -> Result<String> {
         self.require_pane_settlement_admissible()?;
-        self.dispatch_runtime_pane_close_at_admission(primary_client_id, params)
+        self.dispatch_runtime_pane_close_at_admission(primary_client_id, params, origin)
     }
 
     /// Runs the shared authorized close after its caller chose admission.
@@ -612,13 +644,14 @@ impl RuntimeSessionService {
         &mut self,
         primary_client_id: &mez_core::ids::ClientId,
         params: &str,
+        origin: PaneCloseLifecycleOrigin,
     ) -> Result<String> {
         if !self.session.is_attached_primary(primary_client_id) {
             return Err(MezError::forbidden(
                 "operation requires an attached primary client",
             ));
         }
-        self.close_runtime_pane_with_owner(Some(primary_client_id), params)
+        self.close_runtime_pane_with_owner(Some(primary_client_id), params, origin)
     }
 
     /// Closes an exact pane for internally proven session-owned cleanup.
@@ -626,25 +659,33 @@ impl RuntimeSessionService {
     /// here must validate the exact live delegation before invoking this path.
     pub(crate) fn close_runtime_owned_subagent_pane(&mut self, pane_id: &str) -> Result<String> {
         self.require_live()?;
-        self.close_runtime_owned_subagent_pane_at_admission(pane_id)
+        self.close_runtime_owned_subagent_pane_at_admission(
+            pane_id,
+            PaneCloseLifecycleOrigin::Ordinary,
+        )
     }
 
     /// Closes an internally proven session-owned pane while cleanup settles.
     ///
     /// Callers must still validate the exact live delegation before invoking
     /// this path; only the lifecycle gate differs from the public route.
-    pub(crate) fn close_runtime_owned_subagent_pane_for_pane_settlement(
+    pub(in crate::runtime) fn close_runtime_owned_subagent_pane_for_pane_settlement(
         &mut self,
         pane_id: &str,
+        origin: PaneCloseLifecycleOrigin,
     ) -> Result<String> {
         self.require_pane_settlement_admissible()?;
-        self.close_runtime_owned_subagent_pane_at_admission(pane_id)
+        self.close_runtime_owned_subagent_pane_at_admission(pane_id, origin)
     }
 
     /// Runs the shared session-owned close after its caller chose admission.
-    fn close_runtime_owned_subagent_pane_at_admission(&mut self, pane_id: &str) -> Result<String> {
+    fn close_runtime_owned_subagent_pane_at_admission(
+        &mut self,
+        pane_id: &str,
+        origin: PaneCloseLifecycleOrigin,
+    ) -> Result<String> {
         let params = format!(r#"{{"pane_id":"{}","force":true}}"#, json_escape(pane_id));
-        self.close_runtime_pane_with_owner(None, &params)
+        self.close_runtime_pane_with_owner(None, &params, origin)
     }
 
     /// Commits common pane shutdown, process retirement, and presentation
@@ -653,6 +694,7 @@ impl RuntimeSessionService {
         &mut self,
         primary_client_id: Option<&mez_core::ids::ClientId>,
         params: &str,
+        origin: PaneCloseLifecycleOrigin,
     ) -> Result<String> {
         let target = pane_target_checked_resolved(&self.session, params)?
             .ok_or_else(|| MezError::invalid_args("pane/close requires a target"))?;
@@ -690,9 +732,10 @@ impl RuntimeSessionService {
                 return Err(error);
             }
             if admitted {
-                self.fail_agent_turns_for_pane_shutdown(
+                self.fail_agent_turns_for_close(
                     &[descriptor.pane_id.to_string()],
                     "pane closed",
+                    origin,
                 )?;
             }
             let transition = if let Some(primary_client_id) = primary_client_id {
@@ -712,22 +755,23 @@ impl RuntimeSessionService {
                 self.refresh_subagent_window_names_after_pane_removal()?;
                 let _ = self.stop_active_pane_pipe(pane.id.as_str());
                 let terminated = usize::from(self.terminate_runtime_pane_process(&pane_id, force)?);
-                self.cleanup_removed_pane_runtime_state(&pane_id)?;
+                self.cleanup_removed_pane_runtime_state_with_origin(&pane_id, origin)?;
                 terminated
             } else {
                 0
             };
-            self.sync_pane_resize_effects(&transition.effects)?;
+            self.sync_pane_resize_effects_with_lifecycle_origin(&transition.effects, origin)?;
             self.presentation.defer_render_effects(render_effects);
             self.session
                 .set_lifecycle_state(RuntimeLifecycleState::from_session_state(
                     self.session.state,
                 ));
-            self.append_pane_close_event(
+            self.append_pane_close_event_with_lifecycle_origin(
                 descriptor.pane_id.as_str(),
                 descriptor.window_id.as_str(),
                 terminated,
                 self.session.windows().is_empty(),
+                origin,
             )?;
             self.reconcile_zen_focus_snapshots(focus_before);
             Ok(format!(
