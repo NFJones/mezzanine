@@ -5254,7 +5254,7 @@ async fn runtime_bubblewrap_staged_probe_settlement_is_endpoint_bound() {
                 slot.permission_evaluation.as_deref().unwrap(),
             )
             .unwrap();
-        let candidate_before_probe = service.select_budget_bubblewrap_workload_plan(&turn);
+        let candidate_before_probe = service.select_budget_pane_workload_plan(&turn);
         let prepared = service
             .prepare_budget_bubblewrap_capability(&turn, &action_id, scopes.clone(), owner)
             .unwrap()
@@ -5315,7 +5315,7 @@ async fn runtime_bubblewrap_staged_probe_settlement_is_endpoint_bound() {
             .unwrap();
         let readiness = service.pane_readiness_state("%1");
         let cached = service.bubblewrap_capability(&key).is_some();
-        let candidate_after_probe = service.select_budget_bubblewrap_workload_plan(&turn);
+        let candidate_after_probe = service.select_budget_pane_workload_plan(&turn);
         let slot_after_probe = service.agent_turn_executions()[&turn_id].action_results[0].clone();
         if actor_handoff {
             assert!(candidate_after_probe.is_ok());
@@ -5324,7 +5324,11 @@ async fn runtime_bubblewrap_staged_probe_settlement_is_endpoint_bound() {
                 service,
                 &turn,
                 &root,
-                refuse_before_input,
+                if refuse_before_input {
+                    JoinedPaneWorkloadOutcome::RefusedBeforeInput
+                } else {
+                    JoinedPaneWorkloadOutcome::Issued
+                },
             ))
             .await;
             process
@@ -5348,7 +5352,7 @@ async fn runtime_bubblewrap_staged_probe_settlement_is_endpoint_bound() {
             };
             // Change the typed source, not its ID, summary, or confinement shape.
             command.push(' ');
-            let replacement = service.select_budget_bubblewrap_workload_plan(&turn);
+            let replacement = service.select_budget_pane_workload_plan(&turn);
             let execution = service
                 .agent_turn_executions_mut()
                 .get_mut(&turn_id)
@@ -5368,7 +5372,7 @@ async fn runtime_bubblewrap_staged_probe_settlement_is_endpoint_bound() {
             .decide_at(root.clone(), TrustDecision::Trusted, None, 1)
             .unwrap();
         service.set_project_trust_store(trust, None);
-        let candidate_with_trust = service.select_budget_bubblewrap_workload_plan(&turn);
+        let candidate_with_trust = service.select_budget_pane_workload_plan(&turn);
         let config_created = config_root.exists();
         let effects = service.drain_pane_io_transition().side_effects;
         let slot_after = service.agent_turn_executions()[&turn_id].action_results[0].clone();
@@ -5434,13 +5438,143 @@ async fn runtime_bubblewrap_staged_probe_settlement_is_endpoint_bound() {
     }
 }
 
+/// An explicitly policy-only pane requires the same writer grant as a
+/// confined pane, but needs no Bubblewrap capability or launch plan.
+#[tokio::test]
+async fn runtime_budget_policy_only_pane_workload_resumes_after_lift() {
+    exercise_policy_only_pane_workload("explicit").await;
+}
+
+/// The same lifted budget cannot stand in for a backend choice, path evidence,
+/// or project trust. Keep the adapter alive without delivering any offer.
+#[tokio::test]
+async fn runtime_budget_policy_only_pane_workload_retains_unqualified_actions() {
+    for case in [
+        "default",
+        "unresolved",
+        "rejected",
+        "revoked",
+        "seatbelt",
+        "full-access",
+        "host-access",
+    ] {
+        Box::pin(exercise_policy_only_pane_workload(case)).await;
+    }
+}
+
+async fn exercise_policy_only_pane_workload(case: &str) {
+    use futures_util::FutureExt;
+
+    let prompt_promotion = matches!(case, "full-access" | "host-access");
+    let command = if prompt_promotion { "env" } else { "ls ." };
+    let (mut service, turn_id, _) = admission_action_execution_service(
+        "budget-policy-only-read",
+        admission_shell_payload(command),
+    );
+    let root = temp_root("runtime-budget-policy-only-workload");
+    fs::create_dir_all(&root).unwrap();
+    let implicit = matches!(case, "rejected" | "revoked");
+    let backend = match case {
+        "default" => None,
+        "seatbelt" => Some(crate::runtime::SandboxConfig::default_seatbelt()),
+        _ => Some(crate::runtime::SandboxConfig::PolicyOnly),
+    };
+    let mut configured =
+        crate::runtime::config::runtime_configured_permissions_from_config(&serde_json::json!({
+            "permissions": {
+                "approval_policy": if prompt_promotion { case } else { "ask" },
+                "read_scopes": if implicit { vec![] } else { vec!["."] }
+            }
+        }))
+        .unwrap();
+    configured.sandbox = crate::runtime::SandboxConfig::PolicyOnly;
+    service
+        .integration
+        .replace_configured_permissions(configured);
+    service.integration.set_pane_sandbox_override("%1", backend);
+    let directory = if implicit {
+        root.join("nested")
+    } else {
+        root.clone()
+    };
+    fs::create_dir_all(&directory).unwrap();
+    let trust_path = root.join("trust.sqlite");
+    if case == "rejected" {
+        install_nested_rejection(&mut service, &root, &directory);
+    } else if case == "revoked" {
+        ProjectTrustStore::update_file(&trust_path, |trust| {
+            trust.decide_at(root.clone(), TrustDecision::Trusted, None, 1)?;
+            trust.decide_at(directory.clone(), TrustDecision::Trusted, None, 1)?;
+            Ok(())
+        })
+        .unwrap();
+        let snapshot = ProjectTrustStore::load_snapshot_from_file(&trust_path).unwrap();
+        service.set_project_trust_store(snapshot.store, Some(trust_path));
+    }
+    service.set_pane_environment_signature_for_tests("%1", path_resolution_environment(&directory));
+    let mut process = service.take_running_pane_process_for_adapter("%1").unwrap();
+    service.set_pane_current_working_directory("%1", directory.clone());
+    service.set_pane_process_executable_for_tests("%1", "/bin/sh");
+    mark_test_pane_ready(&mut service, "%1");
+    let turn = service.agent_turn_ledger().turn(&turn_id).unwrap().clone();
+    let expected = match case {
+        "explicit" => JoinedPaneWorkloadOutcome::Issued,
+        "revoked" => JoinedPaneWorkloadOutcome::ImplicitTrustRevoked,
+        _ => JoinedPaneWorkloadOutcome::Unqualified,
+    };
+    let outcome = std::panic::AssertUnwindSafe(Box::pin(async {
+        if prompt_promotion || matches!(case, "explicit" | "default" | "revoked") {
+            let request = service.primary_path_resolution_request("%1")?.unwrap();
+            cache_path_resolution_request(&mut service, &directory, &request);
+            let scopes = service
+                .path_scopes_for_pane_request("%1", &request)?
+                .unwrap();
+            let policy = service.permission_policy_for_turn(&turn);
+            assert_eq!(
+                policy.evaluate_shell_command_in_scope(command, &scopes),
+                mez_agent::permissions::RuleDecision::Allow,
+                "{case}"
+            );
+            if prompt_promotion {
+                assert!(!policy.approval_bypass());
+                assert_eq!(
+                    policy
+                        .with_approval_policy(ApprovalPolicy::Ask)
+                        .evaluate_shell_command_in_scope(command, &scopes),
+                    mez_agent::permissions::RuleDecision::Prompt,
+                    "{case}"
+                );
+            }
+        }
+        exercise_joined_pane_workload_claim(service, &turn, &root, expected).await
+    }))
+    .catch_unwind()
+    .await;
+    process
+        .terminate(std::time::Duration::from_millis(100))
+        .unwrap();
+    fs::remove_dir_all(root).unwrap();
+    match outcome {
+        Ok(result) => result.unwrap_or_else(|error| panic!("{case}: {error}")),
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JoinedPaneWorkloadOutcome {
+    Issued,
+    RefusedBeforeInput,
+    Unqualified,
+    ImplicitTrustRevoked,
+}
+
 /// The writer releases its lock before the actor adopts its result. The held
 /// adapter is never driven: only exact process and timer offers are inspected.
 async fn exercise_joined_pane_workload_claim(
     mut service: RuntimeSessionService,
     turn: &mez_agent::AgentTurnRecord,
     root: &Path,
-    refuse_before_input: bool,
+    expected: JoinedPaneWorkloadOutcome,
 ) -> crate::error::Result<()> {
     use crate::host::async_runtime::{AsyncRuntimeActorConfig, AsyncRuntimeSessionActor};
     use crate::runtime::{PaneProcessIoEffect, RuntimeTimerKey, RuntimeTimerKind};
@@ -5478,7 +5612,11 @@ async fn exercise_joined_pane_workload_claim(
         .prepare_runtime_budget_membership(&turn.turn_id)?
         .unwrap();
     service.apply_runtime_budget_membership(membership.execute())?;
-    if refuse_before_input {
+    let unqualified = matches!(
+        expected,
+        JoinedPaneWorkloadOutcome::Unqualified | JoinedPaneWorkloadOutcome::ImplicitTrustRevoked
+    );
+    if expected == JoinedPaneWorkloadOutcome::RefusedBeforeInput {
         service.refuse_pane_workload_before_input_for_tests();
     }
     service.set_audit_log(AuditLog::new(crate::security::audit::AuditConfig {
@@ -5510,6 +5648,13 @@ async fn exercise_joined_pane_workload_claim(
     let drive = async {
         // The normal maintenance worker must adopt the refusal without
         // producing a wrapper. The same slot is reconsidered after the lift.
+        if unqualified {
+            // Authority denial may prevent any writer from observing the
+            // budget. Use the existing independent receipt observation path.
+            let _ = handle
+                .refresh_completion_budget_activity(&turn.turn_id)
+                .await?;
+        }
         handle.refresh_held_provider_budget_activity().await?;
         assert!(
             handle
@@ -5523,6 +5668,18 @@ async fn exercise_joined_pane_workload_claim(
                 .is_empty()
         );
         let (member, _) = store.budget_membership(&turn.conversation_id)?.unwrap();
+        if expected == JoinedPaneWorkloadOutcome::ImplicitTrustRevoked {
+            let trust_path = root.join("trust.sqlite");
+            let directory = root.join("nested");
+            tokio::task::spawn_blocking(move || {
+                ProjectTrustStore::update_file(&trust_path, |trust| {
+                    trust.decide_at(directory, TrustDecision::Revoked, None, 2)?;
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap()?;
+        }
         let lift = BudgetPolicyOperation {
             id: new_token_usage_event_id(),
             namespace: member.namespace,
@@ -5533,6 +5690,11 @@ async fn exercise_joined_pane_workload_claim(
         tokio::task::spawn_blocking(move || store.commit_budget_policy(&lift))
             .await
             .unwrap()?;
+        if unqualified {
+            let _ = handle
+                .refresh_completion_budget_activity(&turn.turn_id)
+                .await?;
+        }
         handle.refresh_held_provider_budget_activity().await?;
         assert!(
             handle
@@ -5567,7 +5729,7 @@ async fn exercise_joined_pane_workload_claim(
                 _ => None,
             })
             .collect::<Vec<_>>();
-        if refuse_before_input {
+        if expected != JoinedPaneWorkloadOutcome::Issued {
             assert!(keys.is_empty());
             assert!(
                 handle
@@ -5614,9 +5776,10 @@ async fn exercise_joined_pane_workload_claim(
                 .running_shell_transactions_for_tests()
                 .is_empty()
         );
-        assert!(
+        assert_eq!(
             exit.service
-                .agent_provider_failure_is_refused(&turn.turn_id)
+                .agent_provider_failure_is_refused(&turn.turn_id),
+            expected == JoinedPaneWorkloadOutcome::RefusedBeforeInput
         );
         assert_eq!(
             exit.service

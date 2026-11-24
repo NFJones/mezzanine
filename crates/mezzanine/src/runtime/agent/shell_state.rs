@@ -238,27 +238,35 @@ struct BubblewrapWorkloadEvidence {
 /// resources, writer reservation, or right to send input. Its contents are
 /// private because the launch plan and typed action may include sensitive data.
 #[derive(PartialEq, Eq)]
-pub(crate) struct BudgetBubblewrapWorkloadCandidate {
+pub(crate) struct BudgetPaneWorkloadCandidate {
     turn: AgentTurnRecord,
     occurrence: crate::runtime::service_state::BudgetCapabilityProbeOwner,
     endpoint: crate::runtime::PaneProcessInstance,
     shell_identity: crate::runtime::processes::RuntimePaneShellExecutionIdentity,
+    evaluation: PermissionEvaluation,
+    policy_only_scopes: Option<PathScopes>,
+    confinement: Option<Box<BudgetBubblewrapWorkload>>,
+    config_generation: u64,
+}
+
+/// Additional confinement evidence required by the Bubblewrap lane.
+#[derive(PartialEq, Eq)]
+struct BudgetBubblewrapWorkload {
     config: crate::runtime::config::BubblewrapConfig,
     capability_key: crate::security::sandbox::BubblewrapCapabilityCacheKey,
     network_policy: crate::runtime::config::NetworkPolicy,
     maximum_authority: PathScopes,
-    evaluation: PermissionEvaluation,
     launch_plan: crate::security::sandbox::SandboxLaunchPlan,
 }
 
-impl std::fmt::Debug for BudgetBubblewrapWorkloadCandidate {
+impl std::fmt::Debug for BudgetPaneWorkloadCandidate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BudgetBubblewrapWorkloadCandidate")
+        f.debug_struct("BudgetPaneWorkloadCandidate")
             .finish_non_exhaustive()
     }
 }
 
-impl BudgetBubblewrapWorkloadCandidate {
+impl BudgetPaneWorkloadCandidate {
     pub(super) fn action_id(&self) -> &str {
         &self.occurrence.action.id
     }
@@ -269,7 +277,7 @@ impl BudgetBubblewrapWorkloadCandidate {
 
     #[cfg(test)]
     pub(crate) fn launch_plan_for_tests(&self) -> &crate::security::sandbox::SandboxLaunchPlan {
-        &self.launch_plan
+        &self.confinement.as_ref().unwrap().launch_plan
     }
 }
 
@@ -1024,28 +1032,51 @@ impl RuntimeSessionService {
     /// Compiles a candidate for the current retained slot without acquiring a
     /// home, publishing diagnostics, reserving a writer grant, or sending input.
     /// Missing or unsupported evidence leaves the action retained and unissued.
-    #[allow(
-        dead_code,
-        reason = "staged workload writer admission is not wired yet"
-    )]
-    pub(crate) fn select_budget_bubblewrap_workload_plan(
+    pub(crate) fn select_budget_pane_workload_plan(
         &self,
         turn: &AgentTurnRecord,
-    ) -> Result<BudgetBubblewrapWorkloadCandidate> {
+    ) -> Result<BudgetPaneWorkloadCandidate> {
         let (execution, action, slot) = self
             .budget_pane_shell_slot(turn)
             .ok_or_else(|| MezError::conflict("staged pane workload slot is no longer eligible"))?;
-        let SandboxConfig::Bubblewrap(config) = self.sandbox_config_for_pane(&turn.pane_id) else {
-            return Err(MezError::conflict(
-                "staged pane workload requires Bubblewrap",
-            ));
-        };
-        let evaluation = self
-            .budget_pane_scoped_shell_evaluation(turn, action, slot)
-            .ok_or_else(|| {
-                MezError::forbidden("staged pane workload requires current scoped permission")
-            })?;
-        let maximum_authority = self.complete_bubblewrap_path_scopes_for_turn(turn, &evaluation)?;
+        let backend = self.sandbox_config_for_pane(&turn.pane_id);
+        let mut policy_only_scopes = None;
+        let evaluation = match &backend {
+            SandboxConfig::PolicyOnly => {
+                let pane = &turn.pane_id;
+                // The effective enum can also be an unauthored platform default.
+                // Only a pane-owned override qualifies here. Implicit project
+                // trust needs separate, fresh qualification outside selection.
+                if !self.pane_has_sandbox_override(pane)
+                    || !self.configured_permissions().resources.has_user_path_scope_declarations()
+                {
+                    return Err(MezError::forbidden(
+                        "staged PolicyOnly workload requires a pane override and explicit user scopes",
+                    ));
+                }
+                let scopes = self.primary_path_resolution_request(pane)?
+                    .map(|request| self.complete_path_scopes_for_pane_request(pane, &request))
+                    .transpose()?
+                    .flatten()
+                    .ok_or_else(|| MezError::conflict(
+                        "staged PolicyOnly workload requires complete path resolution",
+                    ))?;
+                let evaluation = self.budget_pane_workload_shell_evaluation(turn, action, slot, Some(&scopes));
+                policy_only_scopes = Some(scopes);
+                evaluation
+            }
+            SandboxConfig::Bubblewrap(_) => {
+                self.budget_pane_scoped_shell_evaluation(turn, action, slot)
+            }
+            SandboxConfig::Seatbelt(_) => {
+                return Err(MezError::conflict(
+                    "staged pane workload has no qualified Seatbelt plan",
+                ));
+            }
+        }
+        .ok_or_else(|| {
+            MezError::forbidden("staged pane workload requires current scoped permission")
+        })?;
         let plan = local_action_plan(action)?.ok_or_else(|| {
             MezError::invalid_state("staged pane workload requires a local shell plan")
         })?;
@@ -1064,12 +1095,52 @@ impl RuntimeSessionService {
                 "staged pane workload requires the pane-native dialect",
             ));
         }
+        let shell_identity = self.shell_execution_identity_for_pane(&turn.pane_id)?;
+        let confinement = if let SandboxConfig::Bubblewrap(config) = backend {
+            Some(Box::new(self.select_budget_bubblewrap_workload(
+                turn,
+                action,
+                &shell_identity,
+                config,
+                &evaluation,
+                (plan.stateful, plan.interactive),
+            )?))
+        } else {
+            None
+        };
+        Ok(BudgetPaneWorkloadCandidate {
+            turn: turn.clone(),
+            occurrence: crate::runtime::service_state::BudgetCapabilityProbeOwner {
+                agent_id: turn.agent_id.clone(),
+                conversation_id: turn.conversation_id.clone(),
+                group: super::provider_execution::provider_log_execution_group_id(execution)?,
+                action: action.clone(),
+                slot: slot.clone(),
+            },
+            endpoint,
+            shell_identity,
+            evaluation,
+            policy_only_scopes,
+            confinement,
+            config_generation: self.session.config_generation,
+        })
+    }
+
+    fn select_budget_bubblewrap_workload(
+        &self,
+        turn: &AgentTurnRecord,
+        action: &AgentAction,
+        shell_identity: &crate::runtime::processes::RuntimePaneShellExecutionIdentity,
+        config: crate::runtime::config::BubblewrapConfig,
+        evaluation: &PermissionEvaluation,
+        stateful_and_interactive: (bool, bool),
+    ) -> Result<BudgetBubblewrapWorkload> {
+        let maximum_authority = self.complete_bubblewrap_path_scopes_for_turn(turn, evaluation)?;
         let signature = self
             .pane_environment_signature(&turn.pane_id)
             .ok_or_else(|| {
                 MezError::conflict("staged pane workload requires a certified environment")
             })?;
-        let shell_identity = self.shell_execution_identity_for_pane(&turn.pane_id)?;
         let shell_path = shell_identity.shell_path().to_str().ok_or_else(|| {
             MezError::invalid_state("staged pane workload shell path is not UTF-8")
         })?;
@@ -1105,31 +1176,20 @@ impl RuntimeSessionService {
                     config: &config,
                     network_policy,
                     maximum_authority: &maximum_authority,
-                    evaluation: &evaluation,
+                    evaluation,
                     preserve_maximum_authority: false,
                     pane_home_directory: signature.home_directory.as_deref().map(Path::new),
-                    stateful: plan.stateful,
-                    interactive: plan.interactive,
+                    stateful: stateful_and_interactive.0,
+                    interactive: stateful_and_interactive.1,
                 },
                 None,
             )
             .map_err(|error| MezError::invalid_state(error.message()))?;
-        Ok(BudgetBubblewrapWorkloadCandidate {
-            turn: turn.clone(),
-            occurrence: crate::runtime::service_state::BudgetCapabilityProbeOwner {
-                agent_id: turn.agent_id.clone(),
-                conversation_id: turn.conversation_id.clone(),
-                group: super::provider_execution::provider_log_execution_group_id(execution)?,
-                action: action.clone(),
-                slot: slot.clone(),
-            },
-            endpoint,
-            shell_identity,
+        Ok(BudgetBubblewrapWorkload {
             config,
             capability_key,
             network_policy,
             maximum_authority,
-            evaluation,
             launch_plan,
         })
     }
@@ -1207,9 +1267,15 @@ impl RuntimeSessionService {
             shell_identity.shell_path(),
             &plan.command,
         )?;
-        let transaction = self
-            .configure_shell_transaction_for_pane(&turn.pane_id, transaction)
-            .with_child_launch(bubblewrap_pane_child_launch(candidate.launch_plan.clone())?);
+        let mut transaction = self.configure_shell_transaction_for_pane(&turn.pane_id, transaction);
+        let sandbox_audit_summary = if let Some(confinement) = &candidate.confinement {
+            transaction = transaction.with_child_launch(bubblewrap_pane_child_launch(
+                confinement.launch_plan.clone(),
+            )?);
+            Some(confinement.launch_plan.audit_summary.clone())
+        } else {
+            None
+        };
         let input = self.render_pane_shell_input(
             transaction,
             &marker_id,
@@ -1233,7 +1299,7 @@ impl RuntimeSessionService {
             )
             .ok_or_else(|| MezError::conflict("staged pane workload deadline elapsed"))?,
             previous_readiness: self.pane_readiness_state(&turn.pane_id),
-            sandbox_audit_summary: Some(candidate.launch_plan.audit_summary.clone()),
+            sandbox_audit_summary,
             managed_home_activity_lock: None,
             seatbelt_workload_lease: None,
             budget_permit: Some(permit),

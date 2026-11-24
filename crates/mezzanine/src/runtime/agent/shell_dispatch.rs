@@ -1185,12 +1185,6 @@ impl RuntimeSessionService {
         action: &AgentAction,
         slot: &ActionResult,
     ) -> Option<mez_agent::permissions::PathScopes> {
-        if !matches!(
-            self.sandbox_config_for_pane(&turn.pane_id),
-            crate::runtime::SandboxConfig::Bubblewrap(_)
-        ) {
-            return None;
-        }
         let evaluation = self.budget_pane_scoped_shell_evaluation(turn, action, slot)?;
         self.complete_bubblewrap_path_scopes_for_turn(turn, &evaluation)
             .ok()
@@ -1204,22 +1198,41 @@ impl RuntimeSessionService {
         action: &AgentAction,
         slot: &ActionResult,
     ) -> Option<mez_agent::permissions::PermissionEvaluation> {
-        use mez_agent::permissions::RuleDecision;
         let pane = &turn.pane_id;
-        let bypass = (turn.turn_id.clone(), action.id.clone());
+        let sandbox = self.sandbox_config_for_pane(pane);
         let policy = self.permission_policy_for_turn(turn);
-        if self.pane_readiness_state(pane) != PaneReadinessState::Ready
+        if !matches!(sandbox, crate::runtime::SandboxConfig::Bubblewrap(_))
             || !self
                 .configured_permissions()
                 .resources
                 .has_user_path_scope_declarations()
+            || !crate::runtime::config::sandbox_applies_to_policy(&sandbox, &policy)
+        {
+            return None;
+        }
+        self.budget_pane_workload_shell_evaluation(turn, action, slot, None)
+    }
+
+    /// Revalidate the exact command under current pane and delegated policy.
+    /// This does not adopt approvals, run hooks, or authorize a fallback.
+    pub(super) fn budget_pane_workload_shell_evaluation(
+        &self,
+        turn: &AgentTurnRecord,
+        action: &AgentAction,
+        slot: &ActionResult,
+        policy_only_scopes: Option<&mez_agent::permissions::PathScopes>,
+    ) -> Option<mez_agent::permissions::PermissionEvaluation> {
+        use mez_agent::permissions::RuleDecision;
+        let pane = &turn.pane_id;
+        let bypass = (turn.turn_id.clone(), action.id.clone());
+        if self.pane_readiness_state(pane) != PaneReadinessState::Ready
             || self.agent.sandbox_bypass_after_approval.contains(&bypass)
             || self.agent.active_sandbox_bypasses.contains(&bypass)
-            || !crate::runtime::config::sandbox_applies_to_policy(
-                &self.sandbox_config_for_pane(pane),
-                &policy,
-            )
         {
+            return None;
+        }
+        let policy = self.permission_policy_for_turn(turn);
+        if policy_only_scopes.is_some() && policy.approval_bypass() {
             return None;
         }
         let retained = slot.permission_evaluation.as_deref()?;
@@ -1249,8 +1262,30 @@ impl RuntimeSessionService {
         }
         let scopes = scope
             .is_none()
-            .then(|| self.path_scopes_for_pane(pane))
+            .then(|| {
+                policy_only_scopes
+                    .cloned()
+                    .or_else(|| self.path_scopes_for_pane(pane))
+            })
             .flatten();
+        if policy_only_scopes.is_some()
+            && (scope.is_some()
+                || policy
+                    .clone()
+                    .with_approval_policy(mez_agent::permissions::ApprovalPolicy::Ask)
+                    .evaluate_shell_command_structured_with_approvals_scoped_for_shell_classification(
+                        command,
+                        &Default::default(),
+                        scopes.as_ref(),
+                        classification,
+                    )
+                    .decision
+                    != RuleDecision::Allow)
+        {
+            return None;
+        }
+        // The baseline above cannot promote prompts; the live evaluation
+        // still honors independent session denials.
         let current = policy
             .evaluate_shell_command_structured_with_approvals_scoped_for_shell_classification(
                 command,

@@ -147,7 +147,7 @@ pub(crate) struct RuntimeBudgetPaneWorkloadPermit {
     revoked: Arc<std::sync::atomic::AtomicBool>,
     identity: Weak<()>,
     turn: mez_agent::AgentTurnRecord,
-    candidate: Box<crate::runtime::agent::shell_state::BudgetBubblewrapWorkloadCandidate>,
+    candidate: Box<crate::runtime::agent::shell_state::BudgetPaneWorkloadCandidate>,
     marker: mez_agent::MarkerToken,
 }
 
@@ -192,7 +192,7 @@ enum ClaimSource {
     #[allow(dead_code, reason = "workload grant transport remains staged")]
     PaneWorkload {
         revoked: Arc<std::sync::atomic::AtomicBool>,
-        candidate: Box<crate::runtime::agent::shell_state::BudgetBubblewrapWorkloadCandidate>,
+        candidate: Box<crate::runtime::agent::shell_state::BudgetPaneWorkloadCandidate>,
         marker: mez_agent::MarkerToken,
     },
     Filesystem {
@@ -506,7 +506,7 @@ impl RuntimeSessionService {
                                     && self
                                         .budget_pane_capability_scopes(turn, action, slot)
                                         .is_some())
-                                || self.select_budget_bubblewrap_workload_plan(turn).is_ok()
+                                || self.select_budget_pane_workload_plan(turn).is_ok()
                         })
             })
             .min_by_key(|turn| {
@@ -703,7 +703,7 @@ impl RuntimeSessionService {
         if revocations.contains_key(&turn.pane_id) {
             return Ok(None);
         }
-        let candidate = self.select_budget_bubblewrap_workload_plan(&turn)?;
+        let candidate = self.select_budget_pane_workload_plan(&turn)?;
         let action = candidate.action_id().to_owned();
         let marker = crate::runtime::config::runtime_marker_for_action(&turn, &action)?;
         self.ensure_new_pane_shell_input_owner(marker.as_str(), Some(candidate.endpoint()))?;
@@ -796,7 +796,7 @@ impl RuntimeSessionService {
         if !self.runtime_budget_membership_is_ready(live_turn) {
             return false;
         }
-        self.select_budget_bubblewrap_workload_plan(live_turn)
+        self.select_budget_pane_workload_plan(live_turn)
             .is_ok_and(|current| current == *permit.candidate)
             && self
                 .ensure_new_pane_shell_input_owner(
@@ -812,7 +812,7 @@ impl RuntimeSessionService {
         &self,
         permit: &'a RuntimeBudgetPaneWorkloadPermit,
     ) -> Option<(
-        &'a crate::runtime::agent::shell_state::BudgetBubblewrapWorkloadCandidate,
+        &'a crate::runtime::agent::shell_state::BudgetPaneWorkloadCandidate,
         &'a mez_agent::MarkerToken,
     )> {
         self.budget_pane_workload_permit_is_current(permit)
