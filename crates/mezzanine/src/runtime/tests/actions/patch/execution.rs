@@ -773,6 +773,17 @@ fn runtime_apply_patch_generated_write_rechecks_narrowed_policy() {
 /// truncation diagnostic.
 #[test]
 fn runtime_apply_patch_uses_full_read_transport_when_preview_truncates() {
+    exercise_apply_patch_full_read_transport(false);
+}
+
+/// An issued snapshot read still settles at exhaustion, but its generated
+/// write must remain pending under the original patch occurrence.
+#[test]
+fn runtime_budget_pane_patch_read_retains_write_phase_at_exhaustion() {
+    exercise_apply_patch_full_read_transport(true);
+}
+
+fn exercise_apply_patch_full_read_transport(exhaust_before_end: bool) {
     let mut service = test_runtime_service();
     let primary = service
         .attach_primary("primary", true, Size::new(160, 60).unwrap(), 120)
@@ -857,10 +868,57 @@ fn runtime_apply_patch_uses_full_read_transport_when_preview_truncates() {
     service
         .observe_agent_shell_transaction_start("%1", &marker, "turn-1", "agent-%1", "%1")
         .unwrap();
+    let budget_root = exhaust_before_end.then(|| {
+        let root = temp_root("runtime-budget-pane-patch-read");
+        install_pane_patch_zero_budget(&mut service, &root);
+        root
+    });
     service
         .observe_agent_shell_transaction_end("%1", &marker, "turn-1", "agent-%1", "%1", 0)
         .unwrap();
 
+    if let Some(root) = budget_root {
+        let pending = service
+            .pending_pane_patch_phase_for_tests("turn-1", "patch-1")
+            .cloned();
+        let actual = service.agent_turn_executions()["turn-1"].action_results[0].clone();
+        let no_transaction = service.running_shell_transactions_for_tests().is_empty();
+        let duplicate = service
+            .observe_agent_shell_transaction_end("%1", &marker, "turn-1", "agent-%1", "%1", 0)
+            .unwrap();
+        let same_pending =
+            service.pending_pane_patch_phase_for_tests("turn-1", "patch-1") == pending.as_ref();
+        let no_duplicate_transaction = service.running_shell_transactions_for_tests().is_empty();
+        service.terminate_all_pane_processes().unwrap();
+        drop(service);
+        fs::remove_dir_all(root).unwrap();
+        assert!(
+            no_transaction,
+            "the original read should retire without issuing the write"
+        );
+        assert_eq!(actual, execution.action_results[0]);
+        assert_eq!(duplicate, 0);
+        assert!(same_pending);
+        assert!(
+            no_duplicate_transaction,
+            "duplicate settlement must not issue a write"
+        );
+        let actions = &execution.response.action_batch.as_ref().unwrap().actions;
+        let mez_agent::AgentActionPayload::ApplyPatch { patch, .. } = &actions[0].payload else {
+            panic!("expected the original fixture patch");
+        };
+        let boundary =
+            mez_agent::semantic_patch_planning::ApplyPatchPathBoundary::CurrentDirectoryOnly;
+        let snapshot = mez_agent::decode_shell_output_transport_with_diagnostics(snapshot);
+        let expected = mez_agent::semantic_patch_planning::apply_patch_write_plan_from_read_outputs_with_boundary(
+            patch, &[snapshot.output], &boundary,
+        ).unwrap();
+        assert!(expected.command.contains("__MEZ_APPLY_PATCH_WRITE_PHASE__"));
+        let pending = pending.expect("the generated write should remain pending");
+        assert_eq!(pending.path_boundary, boundary);
+        assert_eq!(pending.plan, expected);
+        return;
+    }
     let write_transaction = service
         .running_shell_transactions_for_tests()
         .values()
@@ -887,6 +945,57 @@ fn runtime_apply_patch_uses_full_read_transport_when_preview_truncates() {
         write_transaction.command
     );
     service.terminate_all_pane_processes().unwrap();
+}
+
+fn install_pane_patch_zero_budget(service: &mut RuntimeSessionService, root: &Path) {
+    use crate::runtime::RuntimeBudgetActivityPreparation;
+    use crate::storage::token_usage::budget::policy_projection::{
+        BudgetConfigPolicy, BudgetPolicyPublication,
+    };
+    use crate::storage::token_usage::{TokenUsageStore, new_token_usage_event_id};
+    use mez_agent::token_budget::{BudgetLimits, BudgetReceiptId, TokenLimit};
+
+    let store = TokenUsageStore::new(root.join("budget.sqlite"));
+    store
+        .initialize(crate::runtime::current_unix_seconds())
+        .unwrap();
+    let projection = store.budget_policy_projection().unwrap();
+    let publication = BudgetPolicyPublication {
+        namespace: projection.namespace,
+        id: BudgetReceiptId::new(new_token_usage_event_id()).unwrap(),
+        expected_revision: projection.revision,
+        previous_digest: "a".repeat(64),
+        proposed: BudgetConfigPolicy {
+            source: "primary".into(),
+            digest: "b".repeat(64),
+            limits: BudgetLimits {
+                input: TokenLimit::Limited(0),
+                output: TokenLimit::Unlimited,
+            },
+        },
+        supersedes: None,
+    };
+    store.begin_budget_policy_publication(&publication).unwrap();
+    store
+        .reconcile_budget_policy_publication(&publication, &publication.proposed.digest)
+        .unwrap();
+    service.set_token_usage_store(store);
+    service.set_agent_transcript_store(AgentTranscriptStore::new(root.join("transcripts")));
+    service.enable_runtime_budget_membership_for_tests();
+    let membership = service
+        .prepare_runtime_budget_membership("turn-1")
+        .unwrap()
+        .unwrap();
+    service
+        .apply_runtime_budget_membership(membership.execute())
+        .unwrap();
+    let RuntimeBudgetActivityPreparation::Read(read) =
+        service.prepare_budget_activity_claim("turn-1")
+    else {
+        panic!("the original patch turn should retain budget membership");
+    };
+    service.apply_budget_activity_read(*read.execute());
+    assert!(service.budget_activity_has_only_numeric_hold_for_tests("turn-1"));
 }
 
 #[test]

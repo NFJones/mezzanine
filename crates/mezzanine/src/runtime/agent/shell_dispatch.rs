@@ -1034,6 +1034,18 @@ impl RuntimeSessionService {
             || self.agent.apply_patch_batch_states.contains_key(&key)
     }
 
+    /// Inspects the exact unissued phase without exposing mutable patch custody.
+    #[cfg(test)]
+    pub(crate) fn pending_pane_patch_phase_for_tests(
+        &self,
+        turn_id: &str,
+        action_id: &str,
+    ) -> Option<&RuntimePendingApplyPatchPhase> {
+        self.agent
+            .pending_apply_patch_phases
+            .get(&Self::apply_patch_batch_state_key(turn_id, action_id))
+    }
+
     /// Retains the exact generated phase until the pane is ready.
     fn defer_apply_patch_for_pane_readiness(
         &mut self,
