@@ -5470,10 +5470,18 @@ async fn runtime_budget_policy_only_pane_patch_retains_write_on_trace_refusal() 
     exercise_budget_pane_patch_handoff(PanePatchHandoff::RefuseTrace).await;
 }
 
+/// A lift may publish the original transport error but must not repeat an
+/// issued read or generate a mutating write from an incomplete frame.
+#[tokio::test]
+async fn runtime_budget_policy_only_pane_patch_does_not_replay_incomplete_read() {
+    exercise_budget_pane_patch_handoff(PanePatchHandoff::IncompleteRead).await;
+}
+
 enum PanePatchHandoff {
     Complete { lift: bool },
     Hooked,
     RefuseTrace,
+    IncompleteRead,
 }
 
 async fn exercise_budget_pane_patch_handoff(case: PanePatchHandoff) {
@@ -5491,7 +5499,8 @@ async fn exercise_budget_pane_patch_handoff(case: PanePatchHandoff) {
     use mez_agent::token_budget::{BudgetOverride, TokenLimit};
 
     let hooked = matches!(case, PanePatchHandoff::Hooked);
-    let lift = matches!(case, PanePatchHandoff::Complete { lift: true });
+    let incomplete = matches!(case, PanePatchHandoff::IncompleteRead);
+    let lift = incomplete || matches!(case, PanePatchHandoff::Complete { lift: true });
     let refuse_trace = matches!(case, PanePatchHandoff::RefuseTrace);
     let root = temp_root("runtime-budget-pane-patch-handoff");
     fs::create_dir_all(&root).unwrap();
@@ -5617,12 +5626,18 @@ async fn exercise_budget_pane_patch_handoff(case: PanePatchHandoff) {
                 working_directory: directory.to_str().unwrap().into(),
                 target: target.to_str().unwrap().into(),
             };
-            let expected = apply_patch_write_plan_from_read_outputs_with_boundary(
-                "*** Begin Patch\n*** Add File: note.txt\n+admission\n*** End Patch",
-                std::slice::from_ref(&snapshot),
-                &boundary,
-            ).unwrap();
-            assert!(expected.input_sidecar.is_some());
+            let expected = if incomplete {
+                mez_agent::semantic_patch_planning::apply_patch_error_plan(
+                    "apply_patch read phase output was truncated or transport-incomplete before Rust could build the write phase: the transport end marker was missing",
+                )
+            } else {
+                apply_patch_write_plan_from_read_outputs_with_boundary(
+                    "*** Begin Patch\n*** Add File: note.txt\n+admission\n*** End Patch",
+                    std::slice::from_ref(&snapshot),
+                    &boundary,
+                ).unwrap()
+            };
+            assert_eq!(expected.input_sidecar.is_some(), !incomplete);
             let framed = STANDARD.encode(snapshot);
             let end = format!("\x1b]133;D;0;{tags}\x1b\\");
             let send = |bytes: String| async {
@@ -5636,7 +5651,8 @@ async fn exercise_budget_pane_patch_handoff(case: PanePatchHandoff) {
             send(format!("\x1b]133;C;{tags}\x1b\\")).await;
             let [read_payload]: [_; 1] = take_writes().await.try_into().expect("issued read receiver payload");
             assert_eq!(read_payload.write_failure_marker(), Some(marker.as_str()));
-            send(format!("__MEZ_SHELL_OUTPUT_BASE64_BEGIN__\n{framed}\n__MEZ_SHELL_OUTPUT_BASE64_END__\n")).await;
+            let frame_end = if incomplete { "" } else { "__MEZ_SHELL_OUTPUT_BASE64_END__\n" };
+            send(format!("__MEZ_SHELL_OUTPUT_BASE64_BEGIN__\n{framed}\n{frame_end}")).await;
             change_limit(TokenLimit::Limited(0)).await.unwrap().unwrap();
             handle.refresh_completion_budget_activity(&turn_id).await.unwrap();
             assert!(handle.budget_activity_has_only_numeric_hold_for_tests(&turn_id).await.unwrap());
