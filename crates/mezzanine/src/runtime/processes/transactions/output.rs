@@ -376,7 +376,7 @@ impl RuntimeSessionService {
                     | RunningShellTransactionKind::BubblewrapCapabilityProbe { .. }
                     | RunningShellTransactionKind::SeatbeltCapabilityProbe { .. } => complete_bytes,
                 };
-                if let RunningShellTransactionKind::AgentAction { action_id } = &transaction.kind
+                if let Some(action_id) = transaction.kind.agent_action_id()
                     && apply_patch_transaction_phase(&transaction.command)
                         == Some(ApplyPatchTransactionPhase::Read)
                     && !observed_bytes.is_empty()
@@ -386,7 +386,7 @@ impl RuntimeSessionService {
                         observed_bytes.clone(),
                     ));
                 }
-                if let RunningShellTransactionKind::AgentAction { action_id } = &transaction.kind
+                if let Some(action_id) = transaction.kind.agent_action_id()
                     && apply_patch_transaction_phase(&transaction.command)
                         == Some(ApplyPatchTransactionPhase::Write)
                     && !observed_bytes.is_empty()

@@ -5,6 +5,52 @@
 
 use super::*;
 
+/// The generated commands must recheck both the canonical cwd and the
+/// resolved target, rather than treating the original read as a write grant.
+#[test]
+fn semantic_apply_patch_exact_pane_target_rechecks_cwd_and_resolution() {
+    let temp = test_temp_dir("exact-pane-target");
+    let cwd = temp.canonicalize().unwrap();
+    let elsewhere = cwd.join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    let target = cwd.join("note.txt");
+    let boundary = ApplyPatchPathBoundary::ExactPaneTarget {
+        working_directory: cwd.to_str().unwrap().into(),
+        target: target.to_str().unwrap().into(),
+    };
+    let read = apply_patch_read_plan_for_paths_with_boundary(
+        &BTreeSet::from(["note.txt".to_owned()]),
+        &boundary,
+    );
+    let output = run_local_action_plan(&cwd, &read);
+    assert!(output.status.success());
+    let snapshots = vec![String::from_utf8(output.stdout).unwrap()];
+    let write = apply_patch_write_plan_from_read_outputs_with_boundary(
+        &add_file_patch("note.txt", "exact\n"),
+        &snapshots,
+        &boundary,
+    )
+    .unwrap();
+    assert!(write.input_sidecar.is_some());
+    assert!(!run_local_action_plan(&elsewhere, &write).status.success());
+    assert!(!elsewhere.join("note.txt").exists());
+
+    #[cfg(unix)]
+    {
+        let other = elsewhere.join("other.txt");
+        std::fs::write(&other, b"unchanged\n").unwrap();
+        std::os::unix::fs::symlink(&other, &target).unwrap();
+        assert!(!run_local_action_plan(&cwd, &write).status.success());
+        assert_eq!(std::fs::read(&other).unwrap(), b"unchanged\n");
+        assert!(target.symlink_metadata().unwrap().is_symlink());
+        std::fs::remove_file(&target).unwrap();
+    }
+
+    assert!(run_local_action_plan(&cwd, &write).status.success());
+    assert_eq!(std::fs::read(&target).unwrap(), b"exact\n");
+    std::fs::remove_dir_all(temp).unwrap();
+}
+
 #[test]
 /// Verifies generated semantic file-mutation commands emit an actual diff on
 /// success.

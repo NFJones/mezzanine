@@ -5445,6 +5445,280 @@ async fn runtime_budget_policy_only_pane_workload_resumes_after_lift() {
     exercise_policy_only_pane_workload("explicit").await;
 }
 
+/// Issue the read through maintenance before exhaustion, then deliver its
+/// framed result through the original pane adapter. An enqueue is not a disk write.
+#[tokio::test]
+async fn runtime_budget_policy_only_pane_patch_releases_exact_write_after_lift() {
+    for lift in [false, true] {
+        Box::pin(exercise_budget_pane_patch_handoff(
+            PanePatchHandoff::Complete { lift },
+        ))
+        .await;
+    }
+}
+
+/// A matching hook must fence even the prerequisite resolver input.
+#[tokio::test]
+async fn runtime_budget_policy_only_pane_patch_hook_fences_cold_resolver() {
+    exercise_budget_pane_patch_handoff(PanePatchHandoff::Hooked).await;
+}
+
+/// The retired read cannot become selectable again if displaying the next
+/// phase's diagnostic fails after the write has been prepared.
+#[tokio::test]
+async fn runtime_budget_policy_only_pane_patch_retains_write_on_trace_refusal() {
+    exercise_budget_pane_patch_handoff(PanePatchHandoff::RefuseTrace).await;
+}
+
+enum PanePatchHandoff {
+    Complete { lift: bool },
+    Hooked,
+    RefuseTrace,
+}
+
+async fn exercise_budget_pane_patch_handoff(case: PanePatchHandoff) {
+    use crate::host::async_runtime::{
+        AsyncRuntimeActorConfig, AsyncRuntimeSessionActor, PaneEvent,
+    };
+    use crate::runtime::{PaneProcessEvent, PaneProcessIoEffect, RuntimeEvent, RuntimeEventBatch};
+    use crate::storage::token_usage::budget::operations::BudgetPolicyOperation;
+    use crate::storage::token_usage::{TokenUsageStore, new_token_usage_event_id};
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use futures_util::FutureExt;
+    use mez_agent::semantic_patch_planning::{
+        ApplyPatchPathBoundary, apply_patch_write_plan_from_read_outputs_with_boundary,
+    };
+    use mez_agent::token_budget::{BudgetOverride, TokenLimit};
+
+    let hooked = matches!(case, PanePatchHandoff::Hooked);
+    let lift = matches!(case, PanePatchHandoff::Complete { lift: true });
+    let refuse_trace = matches!(case, PanePatchHandoff::RefuseTrace);
+    let root = temp_root("runtime-budget-pane-patch-handoff");
+    fs::create_dir_all(&root).unwrap();
+    let directory = root.canonicalize().unwrap();
+    let target = directory.join("note.txt");
+    let (mut service, turn_id, action_id) = admission_action_execution_service(
+        "budget-patch",
+        admission_apply_patch_payload("note.txt"),
+    );
+    let mut process = service.take_running_pane_process_for_adapter("%1").unwrap();
+    let result = std::panic::AssertUnwindSafe(Box::pin(async {
+        let configured = crate::runtime::config::runtime_configured_permissions_from_config(
+            &serde_json::json!({"permissions": {
+                "sandbox": "policy-only",
+                "approval_policy": "ask",
+                "write_scopes": ["."],
+                "command_rules": [{"pattern": ["apply_patch"], "decision": "allow", "scope": "user", "match": "prefix"}]
+            }}),
+        ).unwrap();
+        service.integration.replace_configured_permissions(configured);
+        service.integration.set_pane_sandbox_override("%1", Some(crate::runtime::SandboxConfig::PolicyOnly));
+        service.set_pane_environment_signature_for_tests("%1", path_resolution_environment(&directory));
+        service.set_pane_current_working_directory("%1", directory.clone());
+        service.set_pane_process_executable_for_tests("%1", "/bin/sh");
+        mark_test_pane_ready(&mut service, "%1");
+        if hooked {
+            use crate::integrations::hooks::{HookDefinition, HookEvent, HookInvocation};
+            service.integration.replace_hook_definitions(vec![HookDefinition {
+                id: "budget-patch-guard".into(),
+                event: HookEvent::PreShellCommand,
+                invocation: HookInvocation::FocusedShell { command: "true".into() },
+                enabled: true,
+                required: true,
+                agent_hook: false,
+                matcher_groups: Vec::new(),
+                timeout_ms: None,
+                on_failure: None,
+            }]);
+        } else {
+            let request = mez_agent::shell::PanePathResolutionRequest::new(
+                Vec::new(), vec![".".into()], vec!["note.txt".into()],
+            ).unwrap();
+            cache_path_resolution_request(&mut service, &directory, &request);
+        }
+
+        let store = TokenUsageStore::new(root.join("budget.sqlite"));
+        store.initialize(crate::runtime::current_unix_seconds()).unwrap();
+        use crate::storage::token_usage::budget::policy_projection::{BudgetConfigPolicy, BudgetPolicyPublication};
+        use mez_agent::token_budget::{BudgetLimits, BudgetReceiptId};
+        let projection = store.budget_policy_projection().unwrap();
+        let publication = BudgetPolicyPublication {
+            namespace: projection.namespace,
+            id: BudgetReceiptId::new(new_token_usage_event_id()).unwrap(),
+            expected_revision: projection.revision,
+            previous_digest: "a".repeat(64),
+            proposed: BudgetConfigPolicy {
+                source: "primary".into(),
+                digest: "b".repeat(64),
+                limits: BudgetLimits {
+                    input: TokenLimit::Unlimited,
+                    output: TokenLimit::Unlimited,
+                },
+            },
+            supersedes: None,
+        };
+        store.begin_budget_policy_publication(&publication).unwrap();
+        store.reconcile_budget_policy_publication(&publication, &publication.proposed.digest).unwrap();
+        service.set_token_usage_store(store.clone());
+        service.set_agent_transcript_store(AgentTranscriptStore::new(root.join("transcripts")));
+        service.enable_runtime_budget_membership_for_tests();
+        let membership = service.prepare_runtime_budget_membership(&turn_id).unwrap().unwrap();
+        service.apply_runtime_budget_membership(membership.execute()).unwrap();
+        let turn = service.agent_turn_ledger().turn(&turn_id).unwrap().clone();
+        let (member, _) = store.budget_membership(&turn.conversation_id).unwrap().unwrap();
+        let original = service.agent_turn_executions()[&turn_id].action_results[0].clone();
+        let owner = service.capture_budget_pane_occurrence_for_tests(&turn_id);
+        let endpoint = service.adapter_owned_pane_process_instance("%1").unwrap();
+        assert!(service.has_budget_pane_shell_slot_for_tests(&turn));
+        if !hooked {
+            service.select_budget_pane_workload_plan(&turn).expect("qualified patch read");
+        }
+        let _ = service.drain_pane_io_transition();
+        let (handle, actor) = AsyncRuntimeSessionActor::new(service, AsyncRuntimeActorConfig::default()).unwrap();
+        let drive = async {
+            let take_writes = || async {
+                handle.drain_pane_process_io_side_effects(endpoint.clone(), 32).await.unwrap()
+                    .into_iter().filter_map(|effect| match effect {
+                        RuntimeSideEffect::PaneProcessIo { instance, effect: PaneProcessIoEffect::WriteShellInput { delivery } } => {
+                            assert_eq!(instance, endpoint);
+                            Some(delivery)
+                        }
+                        _ => None,
+                    }).collect::<Vec<_>>()
+            };
+            if hooked {
+                for _ in 0..2 {
+                    handle.refresh_held_provider_budget_activity().await.unwrap();
+                    assert!(take_writes().await.is_empty(), "hooked patch offered resolver input");
+                }
+                handle.shutdown().await.unwrap();
+                return None;
+            }
+            let change_limit = |limit| {
+                let store = store.clone();
+                let op = BudgetPolicyOperation {
+                    id: new_token_usage_event_id(),
+                    namespace: member.namespace.clone(),
+                    root: member.root.clone(),
+                    input: Some(BudgetOverride::Explicit(limit)),
+                    output: None,
+                };
+                tokio::task::spawn_blocking(move || store.commit_budget_policy(&op))
+            };
+            handle.refresh_held_provider_budget_activity().await.unwrap();
+            let [read]: [_; 1] = take_writes().await.try_into().expect("one read input offer");
+            let marker = read.write_failure_marker().unwrap().to_owned();
+            let tags = format!("mez_marker={marker};mez_turn={turn_id};mez_agent={};mez_pane=%1", turn.agent_id);
+            let snapshot = format!(
+                "__MEZ_APPLY_PATCH_READ_BEGIN__\n__MEZ_APPLY_PATCH_FILE_BEGIN__\nPATH_B64 {}\nRESOLVED_B64 {}\nSTATUS missing\n__MEZ_APPLY_PATCH_FILE_END__\n__MEZ_APPLY_PATCH_READ_END__\n",
+                STANDARD.encode("note.txt"), STANDARD.encode(target.to_str().unwrap()),
+            );
+            let boundary = ApplyPatchPathBoundary::ExactPaneTarget {
+                working_directory: directory.to_str().unwrap().into(),
+                target: target.to_str().unwrap().into(),
+            };
+            let expected = apply_patch_write_plan_from_read_outputs_with_boundary(
+                "*** Begin Patch\n*** Add File: note.txt\n+admission\n*** End Patch",
+                std::slice::from_ref(&snapshot),
+                &boundary,
+            ).unwrap();
+            assert!(expected.input_sidecar.is_some());
+            let framed = STANDARD.encode(snapshot);
+            let end = format!("\x1b]133;D;0;{tags}\x1b\\");
+            let send = |bytes: String| async {
+                let mut batch = RuntimeEventBatch::new();
+                batch.push(RuntimeEvent::PaneProcess {
+                    instance: endpoint.clone(),
+                    event: PaneProcessEvent::Pane(PaneEvent::Output { pane_id: "%1".into(), bytes: bytes.into_bytes() }),
+                });
+                assert_eq!(handle.submit_runtime_events(batch).await.unwrap().applied, 1);
+            };
+            send(format!("\x1b]133;C;{tags}\x1b\\")).await;
+            let [read_payload]: [_; 1] = take_writes().await.try_into().expect("issued read receiver payload");
+            assert_eq!(read_payload.write_failure_marker(), Some(marker.as_str()));
+            send(format!("__MEZ_SHELL_OUTPUT_BASE64_BEGIN__\n{framed}\n__MEZ_SHELL_OUTPUT_BASE64_END__\n")).await;
+            change_limit(TokenLimit::Limited(0)).await.unwrap().unwrap();
+            handle.refresh_completion_budget_activity(&turn_id).await.unwrap();
+            assert!(handle.budget_activity_has_only_numeric_hold_for_tests(&turn_id).await.unwrap());
+            let mut stale = RuntimeEventBatch::new();
+            stale.push(RuntimeEvent::PaneProcess {
+                instance: crate::runtime::PaneProcessInstance {
+                    pane_id: endpoint.pane_id.clone(),
+                    generation: endpoint.generation.checked_add(1).unwrap(),
+                },
+                event: PaneProcessEvent::Pane(PaneEvent::Output {
+                    pane_id: endpoint.pane_id.clone(),
+                    bytes: end.as_bytes().to_vec(),
+                }),
+            });
+            assert_eq!(handle.submit_runtime_events(stale).await.unwrap().applied, 0);
+            assert!(take_writes().await.is_empty());
+            if refuse_trace {
+                handle.shutdown().await.unwrap();
+                return Some((expected, boundary, None, marker));
+            }
+            for _ in 0..2 {
+                send(end.clone()).await;
+                handle.refresh_held_provider_budget_activity().await.unwrap();
+                assert!(take_writes().await.is_empty());
+            }
+            let write_marker = if lift {
+                change_limit(TokenLimit::Unlimited).await.unwrap().unwrap();
+                handle.refresh_held_provider_budget_activity().await.unwrap();
+                handle.refresh_held_provider_budget_activity().await.unwrap();
+                let [write]: [_; 1] = take_writes().await.try_into().expect("one write input offer");
+                let write_marker = write.write_failure_marker().unwrap();
+                assert_ne!(write_marker, marker);
+                assert!(take_writes().await.is_empty());
+                Some(write_marker.to_owned())
+            } else {
+                None
+            };
+            handle.shutdown().await.unwrap();
+            Some((expected, boundary, write_marker, marker))
+        };
+        let (observed, exit) = tokio::join!(drive, actor.run());
+        let mut service = exit.service;
+        if refuse_trace {
+            let (_, _, _, marker) = observed.as_ref().unwrap();
+            service.agent_shell_store_mut().set_log_level("%1", mez_agent::AgentLogLevel::Trace).unwrap();
+            // The first install traces the observed end; the second traces the
+            // generated follow-up. Use the normal end reducer on the issued read.
+            service.fail_agent_presentation_install_for_tests(1);
+            assert_eq!(service.observe_agent_shell_transaction_end("%1", marker, &turn_id, &turn.agent_id, "%1", 0).unwrap(), 1);
+            assert!(service.presentation.agent_install_failure_countdown.is_none());
+            assert_eq!(service.observe_agent_shell_transaction_end("%1", marker, &turn_id, &turn.agent_id, "%1", 0).unwrap(), 0);
+        }
+        let transactions = service.running_shell_transactions_for_tests();
+        assert_eq!(service.agent_turn_executions()[&turn_id].action_results[0], original);
+        let pending = service.pending_pane_patch_phase(&turn_id, &action_id);
+        let Some((expected, boundary, write_marker, _)) = observed else {
+            assert!(transactions.is_empty() && pending.is_none());
+            return;
+        };
+        if let Some(marker) = write_marker {
+            assert!(pending.is_none());
+            assert_eq!(transactions.len(), 1);
+            let tx = &transactions[&marker];
+            assert_eq!(tx.command, expected.command);
+            assert!(matches!(&tx.kind, RunningShellTransactionKind::BudgetAgentAction { owner: actual } if actual.as_ref() == &owner));
+        } else {
+            assert!(transactions.is_empty(), "read must retire at zero budget");
+            let pending = pending.expect("write phase retained at exhaustion");
+            assert_eq!(pending.plan, expected);
+            assert_eq!(pending.path_boundary, boundary);
+        }
+        assert!(!target.exists(), "the fixture never delivers adapter input");
+    })).catch_unwind().await;
+    process
+        .terminate(std::time::Duration::from_millis(100))
+        .unwrap();
+    fs::remove_dir_all(root).unwrap();
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
 /// The same lifted budget cannot stand in for a backend choice, path evidence,
 /// or project trust. Keep the adapter alive without delivering any offer.
 #[tokio::test]

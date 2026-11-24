@@ -365,6 +365,15 @@ impl RuntimeSessionService {
         }
     }
 
+    /// A cold patch resolver can issue pane input before the generated phase
+    /// exists. Without that phase's matcher payload, defer any enabled hook.
+    pub(super) fn has_enabled_pre_shell_hook(&self) -> bool {
+        self.integration
+            .hook_definitions()
+            .iter()
+            .any(|hook| hook.enabled && hook.event == HookEvent::PreShellCommand)
+    }
+
     /// Checks whether this staged phase would precede an applicable pre-shell
     /// hook. No hook has run and a planning error is not admission evidence.
     pub(super) fn has_unqualified_pre_shell_hooks(&self, payload: &str) -> bool {

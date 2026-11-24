@@ -52,6 +52,15 @@ pub enum ApplyPatchPathBoundary {
     CurrentDirectoryOnly,
     /// Restrict every target to the supplied canonical sandbox write scopes.
     SandboxWriteScopes(Vec<String>),
+    /// Require one canonical target and the canonical working directory in
+    /// which it was resolved. This guards generated patch paths, not arbitrary
+    /// shell operations, and is not an OS confinement boundary.
+    ExactPaneTarget {
+        /// Canonical working directory captured by the caller's resolver.
+        working_directory: String,
+        /// Canonical file path, including a potential not-yet-created file.
+        target: String,
+    },
 }
 
 /// Timeout for patch application actions.

@@ -879,7 +879,7 @@ fn exercise_apply_patch_full_read_transport(exhaust_before_end: bool) {
 
     if let Some(root) = budget_root {
         let pending = service
-            .pending_pane_patch_phase_for_tests("turn-1", "patch-1")
+            .pending_pane_patch_phase("turn-1", "patch-1")
             .cloned();
         let actual = service.agent_turn_executions()["turn-1"].action_results[0].clone();
         let no_transaction = service.running_shell_transactions_for_tests().is_empty();
@@ -887,7 +887,7 @@ fn exercise_apply_patch_full_read_transport(exhaust_before_end: bool) {
             .observe_agent_shell_transaction_end("%1", &marker, "turn-1", "agent-%1", "%1", 0)
             .unwrap();
         let same_pending =
-            service.pending_pane_patch_phase_for_tests("turn-1", "patch-1") == pending.as_ref();
+            service.pending_pane_patch_phase("turn-1", "patch-1") == pending.as_ref();
         let no_duplicate_transaction = service.running_shell_transactions_for_tests().is_empty();
         service.terminate_all_pane_processes().unwrap();
         drop(service);

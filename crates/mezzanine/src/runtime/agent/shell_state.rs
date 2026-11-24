@@ -243,10 +243,20 @@ pub(crate) struct BudgetPaneWorkloadCandidate {
     occurrence: crate::runtime::service_state::BudgetCapabilityProbeOwner,
     endpoint: crate::runtime::PaneProcessInstance,
     shell_identity: crate::runtime::processes::RuntimePaneShellExecutionIdentity,
+    plan: mez_agent::LocalActionPlan,
     evaluation: PermissionEvaluation,
     policy_only_scopes: Option<PathScopes>,
     confinement: Option<Box<BudgetBubblewrapWorkload>>,
+    patch: Option<Box<BudgetPanePatchPhase>>,
     config_generation: u64,
+}
+
+/// Phase and read provenance consumed only by the staged pane writer.
+#[derive(PartialEq, Eq)]
+struct BudgetPanePatchPhase {
+    boundary: super::ApplyPatchPathBoundary,
+    origin: Box<crate::runtime::service_state::RuntimeBudgetPanePatchOrigin>,
+    initial_target: Option<String>,
 }
 
 /// Additional confinement evidence required by the Bubblewrap lane.
@@ -1039,6 +1049,9 @@ impl RuntimeSessionService {
         let (execution, action, slot) = self
             .budget_pane_shell_slot(turn)
             .ok_or_else(|| MezError::conflict("staged pane workload slot is no longer eligible"))?;
+        if matches!(action.payload, AgentActionPayload::ApplyPatch { .. }) {
+            return self.select_budget_pane_patch_plan(turn, execution, action, slot);
+        }
         let backend = self.sandbox_config_for_pane(&turn.pane_id);
         let mut policy_only_scopes = None;
         let evaluation = match &backend {
@@ -1119,9 +1132,138 @@ impl RuntimeSessionService {
             },
             endpoint,
             shell_identity,
+            plan,
             evaluation,
             policy_only_scopes,
             confinement,
+            patch: None,
+            config_generation: self.session.config_generation,
+        })
+    }
+
+    /// Only admit a generated read or the exact retained follow-up authorized
+    /// by the same pane, original occurrence and live explicit path evidence.
+    fn select_budget_pane_patch_plan(
+        &self,
+        turn: &AgentTurnRecord,
+        execution: &super::AgentTurnExecution,
+        action: &AgentAction,
+        slot: &super::ActionResult,
+    ) -> Result<BudgetPaneWorkloadCandidate> {
+        use crate::runtime::service_state::{
+            BudgetCapabilityProbeOwner, RuntimeBudgetPanePatchOrigin,
+        };
+        use mez_agent::permissions::{ResolvedPathKind, ResolvedPathObjectKind};
+        let pane = &turn.pane_id;
+        let request = self
+            .budget_pane_patch_request(turn, action, slot)
+            .ok_or_else(|| MezError::forbidden("staged pane patch is not qualified"))?;
+        let [path] = request.additional_paths.as_slice() else {
+            return Err(MezError::conflict("staged pane patch requires one target"));
+        };
+        let scopes = self
+            .complete_path_scopes_for_pane_request(pane, &request)?
+            .ok_or_else(|| {
+                MezError::conflict("staged pane patch requires complete target resolution")
+            })?;
+        let evidence = scopes
+            .path_evidence
+            .get(path)
+            .ok_or_else(|| MezError::conflict("staged pane patch target was not resolved"))?;
+        let target = Path::new(&evidence.canonical_path);
+        if !matches!(
+            (evidence.kind, evidence.object_kind),
+            (ResolvedPathKind::Existing, ResolvedPathObjectKind::File)
+                | (
+                    ResolvedPathKind::CreateTarget,
+                    ResolvedPathObjectKind::Directory
+                )
+        ) || target == Path::new(&scopes.current_directory)
+            || !target.starts_with(&scopes.current_directory)
+            || !scopes
+                .write_scopes
+                .iter()
+                .any(|root| target.starts_with(root))
+        {
+            return Err(MezError::forbidden(
+                "staged pane patch target is outside current explicit write authority",
+            ));
+        }
+        let evaluation = self
+            .budget_pane_patch_evaluation(turn, slot, Some(&scopes))
+            .ok_or_else(|| MezError::forbidden("staged pane patch requires current permission"))?;
+        let endpoint = self
+            .adapter_owned_pane_process_instance(pane)
+            .filter(|endpoint| self.pane_process_instance_is_current(endpoint))
+            .ok_or_else(|| {
+                MezError::conflict("staged pane patch requires a current process adapter")
+            })?;
+        let shell_identity = self.shell_execution_identity_for_pane(pane)?;
+        let signature = self.pane_environment_signature(pane).ok_or_else(|| {
+            MezError::conflict("staged pane patch requires a certified environment")
+        })?;
+        let occurrence = BudgetCapabilityProbeOwner {
+            agent_id: turn.agent_id.clone(),
+            conversation_id: turn.conversation_id.clone(),
+            group: super::provider_execution::provider_log_execution_group_id(execution)?,
+            action: action.clone(),
+            slot: slot.clone(),
+        };
+        let origin = Box::new(RuntimeBudgetPanePatchOrigin {
+            owner: occurrence.clone(),
+            endpoint: endpoint.clone(),
+            shell: shell_identity.clone(),
+            environment_hash: signature.stable_hash(),
+            config_generation: self.session.config_generation,
+        });
+        let boundary = super::ApplyPatchPathBoundary::ExactPaneTarget {
+            working_directory: scopes.current_directory.clone(),
+            target: evidence.canonical_path.clone(),
+        };
+        let (plan, initial_target) = match self.pending_pane_patch_phase(&turn.turn_id, &action.id)
+        {
+            Some(pending)
+                if pending.budget_origin.as_ref() == Some(&origin)
+                    && pending.path_boundary == boundary =>
+            {
+                (pending.plan.clone(), None)
+            }
+            Some(_) => {
+                return Err(MezError::conflict(
+                    "staged pane patch read authority changed",
+                ));
+            }
+            None => (
+                super::apply_patch_read_plan_for_paths_with_boundary(
+                    &std::collections::BTreeSet::from([path.clone()]),
+                    &boundary,
+                ),
+                Some(path.clone()),
+            ),
+        };
+        if self.has_unqualified_pre_shell_hooks(&super::runtime_pre_shell_hook_payload(
+            turn,
+            action,
+            &plan.command,
+        )) {
+            return Err(MezError::forbidden(
+                "staged pane patch requires an unhooked phase",
+            ));
+        }
+        Ok(BudgetPaneWorkloadCandidate {
+            turn: turn.clone(),
+            occurrence,
+            endpoint,
+            shell_identity,
+            plan,
+            evaluation,
+            policy_only_scopes: Some(scopes),
+            confinement: None,
+            patch: Some(Box::new(BudgetPanePatchPhase {
+                boundary,
+                origin,
+                initial_target,
+            })),
             config_generation: self.session.config_generation,
         })
     }
@@ -1253,9 +1395,14 @@ impl RuntimeSessionService {
         let turn = candidate.turn.clone();
         let action = candidate.occurrence.action.clone();
         let evaluation = candidate.evaluation.clone();
-        let plan = local_action_plan(&action)?.ok_or_else(|| {
-            MezError::invalid_state("staged pane workload requires a local shell plan")
-        })?;
+        let plan = candidate.plan.clone();
+        let patch = candidate.patch.as_deref().map(|patch| {
+            (
+                patch.boundary.clone(),
+                patch.origin.clone(),
+                patch.initial_target.clone(),
+            )
+        });
         let marker_id = marker.as_str().to_owned();
         let shell_identity = candidate.shell_identity.clone();
         let classification = shell_identity.classification();
@@ -1267,7 +1414,15 @@ impl RuntimeSessionService {
             shell_identity.shell_path(),
             &plan.command,
         )?;
-        let mut transaction = self.configure_shell_transaction_for_pane(&turn.pane_id, transaction);
+        let mut transaction = self
+            .configure_shell_transaction_for_pane(&turn.pane_id, transaction)
+            .with_input_sidecar(plan.input_sidecar.clone());
+        if let Some(interpreter) = plan.program_dialect.interpreter_path() {
+            transaction = transaction.with_child_launch(ShellChildLaunch::new(
+                interpreter,
+                vec![ShellChildArgument::MaterializedCommandFile],
+            )?);
+        }
         let sandbox_audit_summary = if let Some(confinement) = &candidate.confinement {
             transaction = transaction.with_child_launch(bubblewrap_pane_child_launch(
                 confinement.launch_plan.clone(),
@@ -1304,13 +1459,28 @@ impl RuntimeSessionService {
             seatbelt_workload_lease: None,
             budget_permit: Some(permit),
         };
-        match self.transfer_prepared_pane_shell_action(
+        let outcome = self.transfer_prepared_pane_shell_action(
             &turn,
             &action,
             &plan.command,
             Some(&evaluation),
             prepared,
-        )? {
+        )?;
+        if matches!(
+            outcome,
+            ShellActionDispatchOutcome::Dispatched
+                | ShellActionDispatchOutcome::PaneTransferAuditRefused(_)
+        ) && let Some((boundary, origin, initial_target)) = patch
+        {
+            self.adopt_issued_budget_pane_patch_phase(
+                &turn,
+                &action,
+                boundary,
+                origin,
+                initial_target,
+            );
+        }
+        match outcome {
             ShellActionDispatchOutcome::Dispatched => Ok(BudgetPaneWorkloadTransfer::Issued),
             ShellActionDispatchOutcome::BudgetPaneTransferDeferred => {
                 Ok(BudgetPaneWorkloadTransfer::Deferred)
@@ -1391,6 +1561,7 @@ impl RuntimeSessionService {
             };
             if &candidate.turn != turn
                 || &candidate.occurrence.action != action
+                || candidate.plan.command != command
                 || marker.as_str() != marker_id
                 || adapter_instance.as_ref() != Some(&candidate.endpoint)
                 || candidate.shell_identity != shell_identity

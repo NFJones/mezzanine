@@ -86,6 +86,8 @@ pub(crate) struct ResourceAuthorityConfig {
     /// remain real bounded grants but are not user scope declarations and must
     /// not suppress implicit deepest-project-trust selection.
     managed_catalog_scopes: std::collections::BTreeSet<String>,
+    /// Write grants added by the controller, even when the user authored a read grant.
+    managed_catalog_write_scopes: std::collections::BTreeSet<String>,
     /// Authorization policy for commands requiring network access.
     pub(crate) network_policy: NetworkPolicy,
 }
@@ -96,6 +98,7 @@ impl Default for ResourceAuthorityConfig {
             read_scopes: Vec::new(),
             write_scopes: Vec::new(),
             managed_catalog_scopes: std::collections::BTreeSet::new(),
+            managed_catalog_write_scopes: std::collections::BTreeSet::new(),
             network_policy: NetworkPolicy::Prompt,
         }
     }
@@ -126,8 +129,18 @@ impl ResourceAuthorityConfig {
             self.read_scopes.push(scope.clone());
         }
         if !self.write_scopes.contains(&scope) {
+            self.managed_catalog_write_scopes.insert(scope.clone());
             self.write_scopes.push(scope);
         }
+    }
+
+    /// Returns only authored write grants for staged pane patches.
+    pub(crate) fn authored_write_scopes(&self) -> Vec<String> {
+        self.write_scopes
+            .iter()
+            .filter(|scope| !self.managed_catalog_write_scopes.contains(*scope))
+            .cloned()
+            .collect()
     }
 
     /// Reports whether the user supplied any scope, excluding only paths whose
@@ -929,6 +942,7 @@ fn runtime_configured_permissions_from_config_unchecked_for_platform(
             read_scopes,
             write_scopes,
             managed_catalog_scopes: std::collections::BTreeSet::new(),
+            managed_catalog_write_scopes: std::collections::BTreeSet::new(),
             network_policy,
         },
         env_whitelist,

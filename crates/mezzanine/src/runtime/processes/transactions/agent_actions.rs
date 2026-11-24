@@ -2412,11 +2412,12 @@ impl RuntimeSessionService {
             ));
         }
         if staged_workload {
-            self.append_agent_trace_turn_event(
+            let trace = self.append_agent_trace_turn_event(
                 pane_id,
                 turn_id,
                 &format!("shell_transaction observed marker={marker} kind=budget_agent_action exit_code={exit_code}"),
-            )?;
+            );
+            self.note_completion_optional_error(turn_id, trace);
         }
         let preview_owner = RuntimeAgentShellPreviewOwner {
             turn_id: turn_id.to_string(),

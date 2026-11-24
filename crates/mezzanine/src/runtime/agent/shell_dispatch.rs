@@ -976,6 +976,7 @@ impl RuntimeSessionService {
                 key.clone(),
                 RuntimeApplyPatchBatchState {
                     path_boundary: path_boundary.clone(),
+                    budget_origin: None,
                     remaining_paths: apply_patch_touched_paths(patch)?,
                     current_path: None,
                     current_path_read_retries: 0,
@@ -1008,15 +1009,22 @@ impl RuntimeSessionService {
         action: &AgentAction,
         plan: mez_agent::LocalActionPlan,
         path_boundary: ApplyPatchPathBoundary,
+        budget_origin: Option<Box<crate::runtime::service_state::RuntimeBudgetPanePatchOrigin>>,
     ) -> Result<()> {
+        let staged = budget_origin.is_some();
         self.agent.pending_apply_patch_phases.insert(
             Self::apply_patch_batch_state_key(&turn.turn_id, &action.id),
             RuntimePendingApplyPatchPhase {
                 plan,
                 path_boundary,
+                budget_origin,
             },
         );
         self.set_pane_readiness(&turn.pane_id, PaneReadinessState::Ready);
+        if staged {
+            // Settlement owns the next plan, not the permission to send it.
+            return Ok(());
+        }
         let _ = self.dispatch_stored_running_shell_actions(&turn.turn_id)?;
         Ok(())
     }
@@ -1035,8 +1043,7 @@ impl RuntimeSessionService {
     }
 
     /// Inspects the exact unissued phase without exposing mutable patch custody.
-    #[cfg(test)]
-    pub(crate) fn pending_pane_patch_phase_for_tests(
+    pub(in crate::runtime) fn pending_pane_patch_phase(
         &self,
         turn_id: &str,
         action_id: &str,
@@ -1044,6 +1051,35 @@ impl RuntimeSessionService {
         self.agent
             .pending_apply_patch_phases
             .get(&Self::apply_patch_batch_state_key(turn_id, action_id))
+    }
+
+    /// Advances patch-phase custody only after the input was enqueued. A
+    /// refused transfer must leave the original prepared phase untouched.
+    pub(super) fn adopt_issued_budget_pane_patch_phase(
+        &mut self,
+        turn: &AgentTurnRecord,
+        action: &AgentAction,
+        boundary: ApplyPatchPathBoundary,
+        origin: Box<crate::runtime::service_state::RuntimeBudgetPanePatchOrigin>,
+        initial_target: Option<String>,
+    ) {
+        let key = Self::apply_patch_batch_state_key(&turn.turn_id, &action.id);
+        if let Some(path) = initial_target {
+            self.agent.apply_patch_batch_states.insert(
+                key,
+                RuntimeApplyPatchBatchState {
+                    path_boundary: boundary,
+                    budget_origin: Some(origin),
+                    remaining_paths: Vec::new(),
+                    current_path: Some(path),
+                    current_path_read_retries: 0,
+                    current_read_transport: Vec::new(),
+                    read_outputs: Vec::new(),
+                },
+            );
+        } else {
+            self.agent.pending_apply_patch_phases.remove(&key);
+        }
     }
 
     /// Retains the exact generated phase until the pane is ready.
@@ -1060,6 +1096,7 @@ impl RuntimeSessionService {
                 RuntimePendingApplyPatchPhase {
                     plan,
                     path_boundary,
+                    budget_origin: None,
                 },
             );
         }
@@ -1108,6 +1145,7 @@ impl RuntimeSessionService {
             PaneReadinessState::Unknown | PaneReadinessState::PromptCandidate
         )
         .then(|| self.budget_pane_shell_slot(turn))?
+        .filter(|(_, action, _)| matches!(action.payload, AgentActionPayload::ShellCommand { .. }))
     }
 
     /// Common original-slot fence; selecting it grants neither probe input
@@ -1124,12 +1162,6 @@ impl RuntimeSessionService {
         if self.require_live().is_err()
             || self.ensure_completion_admission_open().is_err()
             || !self.persistence_budget_subject_is_current(turn)
-            // An explicit live capability can narrow an already retained
-            // batch; the caller's older record cannot reopen staged work.
-            || current.initial_capability.is_some_and(|capability| {
-                !mez_agent::AllowedActionSet::for_capability(capability)
-                    .contains(mez_agent::AllowedAction::ShellCommand)
-            })
             || current.started_at_unix_seconds != turn.started_at_unix_seconds
             || current.deadline_at_unix_millis != turn.deadline_at_unix_millis
             || mez_agent::agent_shell_timeout_ms(
@@ -1157,8 +1189,19 @@ impl RuntimeSessionService {
             .iter()
             .find(|result| !result.is_terminal())?;
         let action = self.next_pending_shell_dispatch(turn_id, execution)?;
+        let capability = match action.payload {
+            AgentActionPayload::ShellCommand { .. } => mez_agent::AllowedAction::ShellCommand,
+            AgentActionPayload::ApplyPatch { .. }
+                if !self.native_filesystem_action_requires_adapter(turn_id, &action.id) =>
+            {
+                mez_agent::AllowedAction::ApplyPatch
+            }
+            _ => return None,
+        };
         if action.id != slot.action_id
-            || !matches!(action.payload, AgentActionPayload::ShellCommand { .. })
+            || current.initial_capability.is_some_and(|current| {
+                !mez_agent::AllowedActionSet::for_capability(current).contains(capability)
+            })
             || !self.budget_pane_readiness_slot_is_authorized(turn, action, slot)
             || self
                 .ensure_completion_settlement_source_current(turn, execution)
@@ -1183,10 +1226,112 @@ impl RuntimeSessionService {
         action: &AgentAction,
         slot: &ActionResult,
     ) -> Option<mez_agent::shell::PanePathResolutionRequest> {
+        if matches!(action.payload, AgentActionPayload::ApplyPatch { .. }) {
+            if self
+                .pending_pane_patch_phase(&turn.turn_id, &action.id)
+                .is_some()
+            {
+                return None;
+            }
+            let request = self.budget_pane_patch_request(turn, action, slot)?;
+            return self
+                .path_scopes_for_pane_request(&turn.pane_id, &request)
+                .ok()?
+                .is_none()
+                .then_some(request);
+        }
         let evaluation = self.budget_pane_scoped_shell_evaluation(turn, action, slot)?;
         self.next_bubblewrap_path_resolution_request(turn, &evaluation)
             .ok()
             .flatten()
+    }
+
+    /// Qualifies the semantic action before an independently claimed resolver
+    /// may inspect its one relative target. Catalog-owned grants do not count.
+    pub(super) fn budget_pane_patch_request(
+        &self,
+        turn: &AgentTurnRecord,
+        action: &AgentAction,
+        slot: &ActionResult,
+    ) -> Option<mez_agent::shell::PanePathResolutionRequest> {
+        let AgentActionPayload::ApplyPatch { patch, strip: None } = &action.payload else {
+            return None;
+        };
+        let pane = &turn.pane_id;
+        let bypass = (turn.turn_id.clone(), action.id.clone());
+        if !matches!(
+            self.sandbox_config_for_pane(pane),
+            SandboxConfig::PolicyOnly
+        ) || !self.pane_has_sandbox_override(pane)
+            || self.pane_readiness_state(pane) != PaneReadinessState::Ready
+            || self.agent_planning_enabled(pane)
+            || self.subagent_scope_declaration_for_turn(turn).is_some()
+            || self.subagent_lineage(&turn.agent_id).is_some()
+            || self.agent.active_sandbox_bypasses.contains(&bypass)
+            || self.agent.sandbox_bypass_after_approval.contains(&bypass)
+            || self.has_enabled_pre_shell_hook()
+        {
+            return None;
+        }
+        self.budget_pane_patch_evaluation(turn, slot, None)?;
+        let key = Self::apply_patch_batch_state_key(&turn.turn_id, &action.id);
+        // Follow-ups never resolve again under a later context. An incomplete
+        // legacy phase cannot be mistaken for an unissued first read.
+        if self
+            .agent
+            .pending_apply_patch_phases
+            .get(&key)
+            .is_some_and(|phase| phase.budget_origin.is_none())
+            || (self.agent.apply_patch_batch_states.contains_key(&key)
+                && !self.agent.pending_apply_patch_phases.contains_key(&key))
+        {
+            return None;
+        }
+        let paths = apply_patch_touched_paths(patch).ok()?;
+        if paths.len() != 1 || std::path::Path::new(&paths[0]).is_absolute() {
+            return None;
+        }
+        let write = self
+            .configured_permissions()
+            .resources
+            .authored_write_scopes();
+        if write.is_empty() {
+            return None;
+        }
+        mez_agent::shell::PanePathResolutionRequest::new(Vec::new(), write, paths).ok()
+    }
+
+    /// A staged patch must be allowed without either prompt promotion or a
+    /// stored approval. An independent current session denial still vetoes it.
+    pub(super) fn budget_pane_patch_evaluation(
+        &self,
+        turn: &AgentTurnRecord,
+        slot: &ActionResult,
+        scopes: Option<&mez_agent::permissions::PathScopes>,
+    ) -> Option<mez_agent::permissions::PermissionEvaluation> {
+        use mez_agent::permissions::{ApprovalPolicy, RuleDecision};
+        let policy = self.permission_policy_for_turn(turn);
+        if policy.approval_bypass()
+            || slot.permission_evaluation.as_deref()?.decision != RuleDecision::Allow
+        {
+            return None;
+        }
+        let policy = policy.with_approval_policy(ApprovalPolicy::Ask);
+        let identity = self.shell_execution_identity_for_pane(&turn.pane_id).ok()?;
+        let dialect = identity.classification().as_str();
+        let evaluate =
+            |approvals| {
+                policy
+            .evaluate_shell_command_structured_with_approvals_scoped_for_shell_classification(
+                "apply_patch", approvals, scopes, dialect,
+            )
+            };
+        let empty_approvals = Default::default();
+        if evaluate(&empty_approvals).decision != RuleDecision::Allow {
+            return None;
+        }
+        let live = evaluate(self.session_approvals());
+        (live.decision == RuleDecision::Allow).then_some(live)
     }
 
     /// A capability grant needs positive evidence for the complete live scope,
@@ -2617,6 +2762,7 @@ impl RuntimeSessionService {
                             RuntimePendingApplyPatchPhase {
                                 plan: plan.clone(),
                                 path_boundary: path_boundary.clone(),
+                                budget_origin: None,
                             },
                         );
                     }
@@ -3010,7 +3156,16 @@ impl RuntimeSessionService {
         let AgentActionPayload::ApplyPatch { patch, .. } = &action.payload else {
             return Ok(false);
         };
-        let path_boundary = self.apply_patch_path_boundary_for_action(turn, &action.id)?;
+        let staged_state = self
+            .agent
+            .apply_patch_batch_states
+            .get(&state_key)
+            .filter(|state| state.budget_origin.is_some());
+        let budget_origin = staged_state.and_then(|state| state.budget_origin.clone());
+        let path_boundary = match staged_state {
+            Some(state) => state.path_boundary.clone(),
+            None => self.apply_patch_path_boundary_for_action(turn, &action.id)?,
+        };
         let write_plan = if let Some(mut state) =
             self.agent.apply_patch_batch_states.remove(&state_key)
         {
@@ -3031,7 +3186,12 @@ impl RuntimeSessionService {
                 || decoded_output.diagnostics.transport_incomplete()
                 || decoded_output.diagnostics.output_truncated()
             {
-                if state.current_path.is_some() && state.current_path_read_retries == 0 {
+                // A staged read has already crossed an exact writer handoff.
+                // Preserve its transport failure rather than issuing it again.
+                if budget_origin.is_none()
+                    && state.current_path.is_some()
+                    && state.current_path_read_retries == 0
+                {
                     let mut paths = BTreeSet::new();
                     paths.insert(state.current_path.clone().unwrap_or_default());
                     state.current_path_read_retries = 1;
@@ -3052,6 +3212,7 @@ impl RuntimeSessionService {
                         &action,
                         read_plan,
                         path_boundary,
+                        budget_origin,
                     )?;
                     return Ok(true);
                 }
@@ -3085,6 +3246,7 @@ impl RuntimeSessionService {
                         &action,
                         read_plan,
                         path_boundary,
+                        budget_origin,
                     )?;
                     return Ok(true);
                 }
@@ -3117,15 +3279,33 @@ impl RuntimeSessionService {
             }
         };
 
-        self.append_agent_trace_turn_event(
-            &turn.pane_id,
-            &turn.turn_id,
-            &format!(
-                "action {} apply_patch_phase=write reason=read_phase_completed",
-                action.id
-            ),
+        let staged = budget_origin.is_some();
+        let trace = format!(
+            "action {} apply_patch_phase=write reason=read_phase_completed",
+            action.id
+        );
+        if staged {
+            // Retirement has consumed the read. Preserve its exact successor
+            // before any fallible presentation; a trace cannot authorize replay.
+            self.dispatch_generated_apply_patch_phase(
+                turn,
+                &action,
+                write_plan,
+                path_boundary,
+                budget_origin,
+            )?;
+            let result = self.append_agent_trace_turn_event(&turn.pane_id, &turn.turn_id, &trace);
+            self.note_completion_optional_error(&turn.turn_id, result);
+            return Ok(true);
+        }
+        self.append_agent_trace_turn_event(&turn.pane_id, &turn.turn_id, &trace)?;
+        self.dispatch_generated_apply_patch_phase(
+            turn,
+            &action,
+            write_plan,
+            path_boundary,
+            budget_origin,
         )?;
-        self.dispatch_generated_apply_patch_phase(turn, &action, write_plan, path_boundary)?;
         Ok(true)
     }
 

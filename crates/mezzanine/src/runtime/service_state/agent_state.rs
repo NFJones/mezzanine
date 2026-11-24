@@ -424,6 +424,8 @@ pub(crate) struct RuntimeEnvironmentEvidenceCacheKey {
 pub(crate) struct RuntimeApplyPatchBatchState {
     /// Filesystem boundary selected from the action's live sandbox mode.
     pub(crate) path_boundary: mez_agent::semantic_patch_planning::ApplyPatchPathBoundary,
+    /// Original context of a budget-claimed read, never rebound at settlement.
+    pub(crate) budget_origin: Option<Box<RuntimeBudgetPanePatchOrigin>>,
     /// Paths that still need read-phase snapshots.
     pub(crate) remaining_paths: Vec<String>,
     /// Path owned by the currently running one-file read transaction.
@@ -452,6 +454,19 @@ pub(crate) struct RuntimePendingApplyPatchPhase {
     pub(crate) plan: LocalActionPlan,
     /// Filesystem boundary embedded in the generated plan.
     pub(crate) path_boundary: mez_agent::semantic_patch_planning::ApplyPatchPathBoundary,
+    /// Present only when the original read used the staged budget writer.
+    pub(crate) budget_origin: Option<Box<RuntimeBudgetPanePatchOrigin>>,
+}
+
+/// Original pane context retained across the reads and write of one patch.
+/// This evidence restricts subsequent claims; it is not a claim itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RuntimeBudgetPanePatchOrigin {
+    pub(crate) owner: BudgetCapabilityProbeOwner,
+    pub(crate) endpoint: crate::runtime::PaneProcessInstance,
+    pub(crate) shell: crate::runtime::processes::RuntimePaneShellExecutionIdentity,
+    pub(crate) environment_hash: String,
+    pub(crate) config_generation: u64,
 }
 
 /// Original typed slot retained by an issued budget capability probe.

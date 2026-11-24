@@ -471,6 +471,14 @@ fn apply_patch_boundary_case_lines(
         ApplyPatchPathBoundary::CurrentDirectoryOnly => vec![format!(
             "case \"$MEZ_APPLY_PATH\" in /*) {failure_command} ;; *) case \"$MEZ_APPLY_RESOLVED\" in \"$MEZ_APPLY_CWD\"|\"$MEZ_APPLY_CWD_PREFIX\"/*) ;; *) {failure_command} ;; esac ;; esac"
         )],
+        ApplyPatchPathBoundary::ExactPaneTarget {
+            working_directory,
+            target,
+        } => vec![format!(
+            "case \"$MEZ_APPLY_PATH\" in /*) {failure_command} ;; *) if [ \"$MEZ_APPLY_CWD\" != {} ] || [ \"$MEZ_APPLY_RESOLVED\" != {} ]; then {failure_command}; fi ;; esac",
+            shell_quote(working_directory),
+            shell_quote(target),
+        )],
         ApplyPatchPathBoundary::SandboxWriteScopes(scopes) => {
             let patterns = scopes
                 .iter()
@@ -514,7 +522,8 @@ pub(super) fn mez_apply_patch_read_command(
     ]);
     let outside_status = match boundary {
         ApplyPatchPathBoundary::CurrentDirectoryOnly => "outside_cwd",
-        ApplyPatchPathBoundary::SandboxWriteScopes(_) => "outside_write_scopes",
+        ApplyPatchPathBoundary::SandboxWriteScopes(_)
+        | ApplyPatchPathBoundary::ExactPaneTarget { .. } => "outside_write_scopes",
     };
     lines.extend(apply_patch_boundary_case_lines(
         boundary,
@@ -579,6 +588,9 @@ pub(super) fn apply_patch_write_command_prelude(boundary: &ApplyPatchPathBoundar
         }
         ApplyPatchPathBoundary::SandboxWriteScopes(_) => {
             "apply_patch: resolved path is outside configured sandbox write scopes: $MEZ_APPLY_PATH"
+        }
+        ApplyPatchPathBoundary::ExactPaneTarget { .. } => {
+            "apply_patch: resolved path or working directory differs from the original pane target: $MEZ_APPLY_PATH"
         }
     };
     lines.extend(apply_patch_boundary_case_lines(
