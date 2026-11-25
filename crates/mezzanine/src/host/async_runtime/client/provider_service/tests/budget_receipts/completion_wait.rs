@@ -1257,6 +1257,45 @@ async fn settle_external_fixture_bookkeeping(
     Ok(())
 }
 
+/// Reads the fixture's actual archive, not pending presentation or a candidate
+/// handoff. The marker is emitted by the shell, not present in its command.
+fn archived_native_result_count(
+    store: &crate::storage::transcript::AgentTranscriptStore,
+    conversation: &str,
+    turn: &str,
+) -> crate::Result<usize> {
+    let rows = match store.inspect(conversation) {
+        Ok(rows) => rows,
+        Err(error) if error.kind() == crate::error::MezErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    Ok(rows
+        .iter()
+        .filter(|row| row.conversation_id == conversation && row.turn_id == turn)
+        .filter_map(|row| mez_agent::TranscriptContextEvent::from_transcript_content(&row.content))
+        .filter(|event| {
+            matches!(event,
+                mez_agent::TranscriptContextEvent::ExecutionBlock {
+                    source: mez_agent::ContextSourceKind::ActionResult, content, ..
+                } if content.contains("budget-archive-result")
+            )
+        })
+        .count())
+}
+
+async fn assert_native_archive_after_join(
+    handle: &AsyncRuntimeSessionHandle,
+    store: &crate::storage::transcript::AgentTranscriptStore,
+    conversation: &str,
+    turn: &str,
+) -> crate::Result<()> {
+    assert_eq!(archived_native_result_count(store, conversation, turn)?, 0);
+    settle_external_fixture_bookkeeping(handle).await?;
+    assert_eq!(archived_native_result_count(store, conversation, turn)?, 1);
+    assert!(handle.pending_agent_provider_tasks().await?.is_empty());
+    Ok(())
+}
+
 /// Stops at actor-to-worker transfer: no request goes to the public search
 /// endpoint, and the fixture's ordinary Stop retires the unstarted dispatch.
 async fn qualify_search_claim(
@@ -1800,6 +1839,11 @@ async fn qualify(mode: CompletionCase) {
     });
     let command = if change_directory {
         "printf x >> retained-candidate-count; printf retained-native-candidate".to_owned()
+    } else if mode == CompletionCase::NativeClaimBeforeRecross {
+        format!(
+            "printf x >> '{}'; printf 'retained-native-candidate budget-archive-\\162esult'",
+            counter.display()
+        )
     } else if adopt && !pane_capability {
         format!(
             "printf x >> '{}'; printf retained-native-candidate",
@@ -1819,6 +1863,14 @@ async fn qualify(mode: CompletionCase) {
     let mut independent_title = (mode == CompletionCase::NativeClaimBeforeRecross)
         .then(|| queue_independent_title(&mut service, &primary));
     let turn = dispatch.turn.turn_id.clone();
+    let native_archive =
+        (mode == CompletionCase::NativeClaimBeforeRecross && !pause_while_held && !stop_while_held)
+            .then(|| {
+                (
+                    service.agent_transcript_store().unwrap().clone(),
+                    dispatch.turn.conversation_id.clone(),
+                )
+            });
     let resolver_deadline = pane_bubblewrap.then(|| {
         let deadline = crate::runtime::current_unix_millis() + 9_000;
         service
@@ -2895,6 +2947,10 @@ async fn qualify(mode: CompletionCase) {
                         && !handle.drain_hook_side_effects(64).await.unwrap().is_empty()
                     {
                         return Err("issued native shell claim admitted a new post-shell hook after recross".to_owned());
+                    }
+                    if let Some((transcripts, conversation)) = &native_archive {
+                        Box::pin(assert_native_archive_after_join(&handle, transcripts, conversation, &turn))
+                            .await.map_err(|error| error.to_string())?;
                     }
                     if handle.claim_native_shell_action(turn.clone(), action.clone()).await.unwrap().is_some() {
                         return Err("native candidate was claimable twice".to_owned());
