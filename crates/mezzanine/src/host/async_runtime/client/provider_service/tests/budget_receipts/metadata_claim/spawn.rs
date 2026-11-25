@@ -762,6 +762,11 @@ async fn budget_spawn_join_preserves_held_close_and_config() {
     }
 }
 
+#[tokio::test]
+async fn budget_terminal_child_cleanup_does_not_offer_close_observers() {
+    Box::pin(qualify_join_during_hold(Next::TerminalClose, false, false)).await;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Next {
     Spawn,
@@ -771,6 +776,7 @@ enum Next {
     AfterFailure,
     Close,
     Config,
+    TerminalClose,
 }
 
 async fn qualify_join_during_hold(next: Next, resume: bool, resume_before_join: bool) {
@@ -788,6 +794,15 @@ async fn qualify_join_during_hold(next: Next, resume: bool, resume_before_join: 
         service.remove_claimed_agent_provider_task(&parent.turn_id);
         assert_eq!(service.subagent_wait_policy(), crate::runtime::SubagentWaitPolicy::Join);
         let mut actions = vec![serde_json::json!({"type":"spawn_agent","role":"default","task_prompt":"Finish the first fixture task"})];
+        if next == Next::TerminalClose {
+            let mut layers = service.config_layers().to_vec();
+            layers[0].text.push_str(
+                "\n[hooks.terminal_child_pane]\nevent=\"pane_close\"\nprogram=\"/bin/true\"\n\n[hooks.terminal_child_window]\nevent=\"window_close\"\nprogram=\"/bin/true\"\n",
+            );
+            service.replace_config_layers_async(layers).await.unwrap();
+            service.use_hook_effect_adapter();
+            actions[0]["placement"] = "new-window".into();
+        }
         let mut close_target = None;
         let config_path = root.0.as_ref().unwrap().join("config.toml");
         let mixed = matches!(next, Next::MacroAndSpawn | Next::MacroSettlesFirst | Next::LoopAndSpawn);
@@ -826,7 +841,7 @@ async fn qualify_join_during_hold(next: Next, resume: bool, resume_before_join: 
                 service.replace_config_layers_async(layers).await.unwrap();
                 actions.push(serde_json::json!({"type":"config_change","setting_path":"history.lines","operation":"set","value":"17"}));
             }
-            Next::AfterFailure | Next::Spawn | Next::MacroAndSpawn | Next::MacroSettlesFirst | Next::LoopAndSpawn => {
+            Next::AfterFailure | Next::Spawn | Next::MacroAndSpawn | Next::MacroSettlesFirst | Next::LoopAndSpawn | Next::TerminalClose => {
                 if next == Next::AfterFailure {
                     actions.push(serde_json::json!({"type":"spawn_agent","role":"missing-fixture-role","task_prompt":"Unallocatable fixture"}));
                 }
@@ -924,6 +939,22 @@ async fn qualify_join_during_hold(next: Next, resume: bool, resume_before_join: 
         let settled = service.agent_turn_executions()[&parent.turn_id].action_results[spawn_slot].clone();
         assert_eq!(settled.status, mez_agent::ActionStatus::Succeeded);
         assert!(settled.structured_content_json.as_deref().unwrap().contains("ORIGINAL_CHILD_FINISHED"));
+        if next == Next::TerminalClose {
+            let pane_exists = |service: &RuntimeSessionService| {
+                service.session().windows().iter().flat_map(|window| window.panes()).any(|pane| pane.id.as_str() == child.pane_id)
+            };
+            assert!(pane_exists(&service));
+            service.finish_agent_turn(&child.pane_id, child_id, AgentTurnState::Completed).unwrap();
+            assert!(!pane_exists(&service));
+            let effects = service.drain_program_hook_transition().side_effects;
+            assert!(
+                !effects.iter().any(|effect| matches!(effect,
+                    RuntimeSideEffect::RunProgramHook { plan, .. }
+                        if matches!(plan.hook_id.as_str(), "terminal_child_pane" | "terminal_child_window")
+                )),
+                "terminal child settlement must not offer an unclaimed close observer"
+            );
+        }
         if resume_before_join {
             if mixed && next != Next::MacroSettlesFirst {
                 assert!(!service.agent_provider_task_is_pending(&parent.turn_id));

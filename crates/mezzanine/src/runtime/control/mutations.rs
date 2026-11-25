@@ -617,18 +617,6 @@ impl RuntimeSessionService {
     /// pane and conversation it owns. They still need the attached-primary
     /// authorization below, but they must not fail because the lifecycle stopped
     /// accepting new work; public close dispatch keeps strict live admission.
-    pub(crate) fn dispatch_runtime_pane_close_for_pane_settlement(
-        &mut self,
-        primary_client_id: &mez_core::ids::ClientId,
-        params: &str,
-    ) -> Result<String> {
-        self.dispatch_runtime_pane_close_for_settlement_with_origin(
-            primary_client_id,
-            params,
-            PaneCloseLifecycleOrigin::Ordinary,
-        )
-    }
-
     pub(in crate::runtime) fn dispatch_runtime_pane_close_for_settlement_with_origin(
         &mut self,
         primary_client_id: &mez_core::ids::ClientId,

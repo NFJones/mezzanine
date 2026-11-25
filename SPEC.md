@@ -17002,6 +17002,10 @@ A claimed close MUST preserve ordinary close and descendant settlement records,
 including for induced resizes and stopped turns, but MUST NOT start new program
 or focused-shell lifecycle observers on the strength of the close claim. Human
 close retains its ordinary lifecycle hook behavior.
+Automatic terminal child pane removal during staged assembly is mandatory
+settlement, not a new model-authored close or a budget claim. It MUST preserve
+close authorization, lifecycle records and layout reflow without starting
+independent executable lifecycle observers.
 
 With staged budget assembly enabled, an ordinary model-authored `spawn_agent`
 MUST obtain a separate accounting-writer claim for each original occurrence

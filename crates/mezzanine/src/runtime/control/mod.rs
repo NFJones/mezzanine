@@ -1724,8 +1724,8 @@ impl RuntimeSessionService {
         Ok(())
     }
 
-    /// Keep the lifecycle record, but a staged close does not authorize an
-    /// independent program or focused-shell observer anywhere in its teardown.
+    /// Keep the lifecycle record without admitting independent executable
+    /// observers during staged topology changes or mandatory settlement.
     pub(super) fn append_close_lifecycle_event(
         &mut self,
         kind: EventKind,

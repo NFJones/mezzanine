@@ -2475,7 +2475,15 @@ impl RuntimeSessionService {
             r#"{{"pane_id":"{}","force":true}}"#,
             json_escape(&turn.pane_id)
         );
-        if let Err(error) = self.dispatch_runtime_pane_close_for_pane_settlement(&primary, &params)
+        // The pending close is mandatory settlement, not a new action claim.
+        // Its lifecycle records do not authorize executable observers.
+        let origin = if self.runtime_budget_assembly_enabled() {
+            PaneCloseLifecycleOrigin::StagedTerminalSettlement
+        } else {
+            PaneCloseLifecycleOrigin::Ordinary
+        };
+        if let Err(error) =
+            self.dispatch_runtime_pane_close_for_settlement_with_origin(&primary, &params, origin)
         {
             // A refused or failed close must not consume the pending obligation:
             // keep the marker so the exact pane close can be retried.

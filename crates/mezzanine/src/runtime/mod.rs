@@ -322,6 +322,7 @@ enum PaneCloseLifecycleOrigin {
     Ordinary,
     ClaimedBudgetClose,
     ClaimedBudgetSpawn,
+    StagedTerminalSettlement,
 }
 
 impl PaneCloseLifecycleOrigin {
