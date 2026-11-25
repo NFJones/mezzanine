@@ -1107,6 +1107,13 @@ async fn budget_completed_response_claimed_native_cannot_clear_human_pause() {
     Box::pin(qualify(CompletionCase::NativeClaimPause)).await;
 }
 
+/// Primary Pause may be accepted while the original shell result is held,
+/// but Resume must not treat exhaustion or a completed effect as retirement.
+#[tokio::test]
+async fn budget_draining_native_result_allows_pause_but_not_early_resume() {
+    Box::pin(qualify(CompletionCase::NativeHeldResultPause)).await;
+}
+
 #[tokio::test]
 async fn budget_completed_response_native_claim_cannot_revive_stopped_owner() {
     Box::pin(qualify(CompletionCase::NativeClaimStop)).await;
@@ -1196,6 +1203,7 @@ enum CompletionCase {
     ExternalPause,
     ExternalStop,
     NativeClaimBeforeRecross,
+    NativeHeldResultPause,
     NativeClaimDrop,
     NativeCaptureDrop,
     NativeClaimPause,
@@ -1443,7 +1451,31 @@ async fn settle_independent_title(
     );
 }
 
+async fn assert_held_native_pause(
+    handle: &AsyncRuntimeSessionHandle,
+    primary: &mez_core::ids::ClientId,
+) {
+    waiting::browser_input(handle, primary, b"/list-agents --all\r").await;
+    waiting::browser_input(handle, primary, b"p").await;
+    waiting::assert_browser_status(handle, "%1", "pausing").await;
+    waiting::browser_input(handle, primary, b"p").await;
+    let text = waiting::budget_notice_text(handle).await;
+    assert!(
+        text.contains("agent is still pausing; issued work has not settled"),
+        "{text}"
+    );
+    waiting::assert_browser_status(handle, "%1", "pausing").await;
+    waiting::browser_input(handle, primary, b"\x1b").await;
+}
+
 async fn qualify(mode: CompletionCase) {
+    // Share the policy and real worker setup with the budget-only control.
+    let pause_while_held = mode == CompletionCase::NativeHeldResultPause;
+    let mode = if pause_while_held {
+        CompletionCase::NativeClaimBeforeRecross
+    } else {
+        mode
+    };
     let mcp = matches!(
         mode,
         CompletionCase::McpWriterContention
@@ -2771,6 +2803,9 @@ async fn qualify(mode: CompletionCase) {
                             assert!(handle.budget_activity_has_only_numeric_hold_for_tests(&turn).await.unwrap());
                             assert!(handle.agent_turn_is_running(&turn).await.unwrap());
                             assert!(handle.claim_native_shell_action(turn.clone(), action.clone()).await.unwrap().is_none());
+                            if pause_while_held {
+                                Box::pin(assert_held_native_pause(&handle, &primary)).await;
+                            }
                             Box::pin(settle_independent_title(&handle, &drains, &member, independent_title.take().unwrap())).await;
                             handle.execute_terminal_command(primary.clone(), "list-panes".into()).await.unwrap();
                             assert!(!monitor.is_finished(), "actor checks must not settle the held result");

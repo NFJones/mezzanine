@@ -59,11 +59,19 @@ pub(super) async fn browser_input(
         .unwrap();
 }
 
-/// Reassemble the sole fixture row's wrapped cells, excluding browser help.
 pub(super) async fn assert_browser_paused(
     handle: &crate::host::async_runtime::AsyncRuntimeSessionHandle,
     pane: &str,
     expected: bool,
+) {
+    assert_browser_status(handle, pane, if expected { "paused" } else { "running" }).await;
+}
+
+/// Reassemble the first fixture row's wrapped cells, excluding browser help.
+pub(super) async fn assert_browser_status(
+    handle: &crate::host::async_runtime::AsyncRuntimeSessionHandle,
+    pane: &str,
+    expected: &str,
 ) {
     let view = handle
         .render_client_view(
@@ -96,7 +104,7 @@ pub(super) async fn assert_browser_paused(
     );
     assert_eq!(
         cell(7),
-        if expected { "paused" } else { "running" },
+        expected,
         "unexpected original agent pause state: {text}"
     );
 }
