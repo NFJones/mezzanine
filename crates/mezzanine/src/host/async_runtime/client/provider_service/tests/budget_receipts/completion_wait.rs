@@ -14,6 +14,11 @@ async fn budget_completed_response_equality_holds_original_until_sufficient_rais
 }
 
 #[tokio::test]
+async fn budget_completed_response_reports_late_draining_once() {
+    Box::pin(qualify(CompletionCase::LateDraining)).await;
+}
+
+#[tokio::test]
 async fn budget_completed_response_stop_cannot_publish_after_policy_raise() {
     Box::pin(qualify(CompletionCase::Stop)).await;
 }
@@ -1159,6 +1164,7 @@ async fn budget_completed_response_stop_after_timer_adoption_cannot_offer_candid
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CompletionCase {
     Release,
+    LateDraining,
     Stop,
     ReadFailure,
     Adopt,
@@ -1633,6 +1639,9 @@ async fn qualify(mode: CompletionCase) {
         crate::runtime::RuntimeAgentProviderDispatchProvider::OpenAiCompatible(provider);
     let sends = Arc::new(AtomicUsize::new(0));
     let count = sends.clone();
+    let late_draining = mode == CompletionCase::LateDraining;
+    let (wire_entered, wire_started) = tokio::sync::oneshot::channel();
+    let (send_response, response_released) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut bytes = Vec::new();
@@ -1656,6 +1665,10 @@ async fn qualify(mode: CompletionCase) {
             assert!(bytes.len() < 1024 * 1024);
         }
         count.fetch_add(1, Ordering::SeqCst);
+        if late_draining {
+            wire_entered.send(()).unwrap();
+            response_released.await.unwrap();
+        }
         let content = if mcp {
             serde_json::json!({"rationale":"fixture", "actions":[{"type":"mcp_call","server":"fixture","tool":"echo","arguments":serde_json::json!({"message":"original"}).to_string()}]}).to_string()
         } else if search {
@@ -1703,6 +1716,34 @@ async fn qualify(mode: CompletionCase) {
         ));
         let mut joined = false;
         let exercise = Box::pin(std::panic::AssertUnwindSafe(async {
+            // Begin publication only after the original request issued. Keep
+            // policy unavailable through the first park and its rendered hold.
+            let pending_policy = if late_draining {
+                Some(Box::pin(async {
+                tokio::time::timeout(Duration::from_secs(5), wire_started).await.unwrap().unwrap();
+                let writer = store.clone();
+                let operation = tokio::task::spawn_blocking(move || {
+                    let projection = writer.budget_policy_projection().unwrap();
+                    let prior = projection.committed.unwrap();
+                    let operation = BudgetPolicyPublication {
+                        namespace: projection.namespace,
+                        id: BudgetReceiptId::new("completion-late-draining").unwrap(),
+                        expected_revision: projection.revision,
+                        previous_digest: prior.digest,
+                        proposed: BudgetConfigPolicy {
+                            source: prior.source,
+                            digest: "b".repeat(64),
+                            limits: prior.limits,
+                        },
+                        supersedes: None,
+                    };
+                    writer.begin_budget_policy_publication(&operation).unwrap();
+                    operation
+                }).await.unwrap();
+                send_response.send(()).unwrap();
+                operation
+                }).await)
+            } else { None };
             tokio::time::timeout(Duration::from_secs(8), async {
                 loop {
                     if worker.is_finished() { return Err("completion escaped before equality hold".to_owned()); }
@@ -1720,10 +1761,34 @@ async fn qualify(mode: CompletionCase) {
             if rows(&store, "budget_receipts") != 2 || !handle.agent_turn_is_running(&turn).await.unwrap() {
                 return Err("original terminal receipt or claim missing".to_owned());
             }
-            if mode == CompletionCase::Release {
+            if let Some(operation) = pending_policy {
+                Box::pin(async {
                 waiting::assert_budget_notice_once(&handle).await;
-                tokio::time::sleep(Duration::from_millis(350)).await;
-                waiting::assert_budget_notice_once(&handle).await;
+                let writer = store.clone();
+                tokio::task::spawn_blocking(move || {
+                    writer.reconcile_budget_policy_publication(&operation, &operation.proposed.digest).unwrap();
+                }).await.unwrap();
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !waiting::budget_notice_text(&handle).await.contains("session token budget draining") {
+                        assert!(!worker.is_finished(), "parked result escaped before late draining");
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }).await.map_err(|_| "late exhaustion did not publish draining".to_owned())
+                }).await?;
+            }
+            if mode == CompletionCase::Release || late_draining {
+                for sample in 0..2 {
+                    if sample != 0 {
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                    }
+                    let text = waiting::budget_notice_text(&handle).await;
+                    assert_eq!(text.matches("session token budget draining").count(), 1, "{text}");
+                    assert!(text.contains("original provider result retained"), "{text}");
+                    assert!(text.contains(member.root.as_str()), "{text}");
+                    let notice = text.lines().map(|line| line.trim().trim_start_matches('│').trim()).collect::<Vec<_>>().join(" ");
+                    assert!(notice.contains("known input 11/11, output 3/3"), "{text}");
+                    assert_eq!(text.matches("session token budget hold").count(), usize::from(late_draining), "{text}");
+                }
             }
             if counter.exists() || handle.drain_runtime_side_effects(256).await.unwrap().iter().any(|effect| matches!(effect,
                 crate::runtime::RuntimeSideEffect::DispatchNativeShellAction { turn_id, .. } if turn_id == &turn
@@ -1841,7 +1906,12 @@ async fn qualify(mode: CompletionCase) {
                 Some((RuntimeEvent::AgentProvider(AgentProviderEvent::BudgetSettled { completion, settlement }), _)) => {
                     use crate::storage::token_usage::budget::receipts::BudgetSettlementState;
                     let (first, released) = settlement.observations();
-                    if first.state() != (BudgetSettlementState::Exhausted { input: true, output: true })
+                    let expected_first = if late_draining {
+                        BudgetSettlementState::PolicyUnavailable
+                    } else {
+                        BudgetSettlementState::Exhausted { input: true, output: true }
+                    };
+                    if first.state() != expected_first
                         || released.state() != BudgetSettlementState::WithinKnownLimits
                         || first.receipt != released.receipt
                         || released.known.input != 11 || released.known.output != 3

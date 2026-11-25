@@ -104,6 +104,16 @@ pub(super) async fn assert_browser_paused(
 /// Observe the actual local log, not a synthetic notice predicate. Repeated
 /// actor park/read polling must not append another notice to the same hold.
 pub(super) async fn assert_budget_notice_once(handle: &AsyncRuntimeSessionHandle) {
+    let text = budget_notice_text(handle).await;
+    assert_eq!(
+        text.matches("session token budget hold").count(),
+        1,
+        "{text}"
+    );
+    assert!(!text.contains("session token budget draining"), "{text}");
+}
+
+pub(super) async fn budget_notice_text(handle: &AsyncRuntimeSessionHandle) -> String {
     let view = handle
         .render_client_view(
             mez_mux::presentation::ClientViewRole::Primary,
@@ -113,12 +123,7 @@ pub(super) async fn assert_budget_notice_once(handle: &AsyncRuntimeSessionHandle
         .await
         .unwrap()
         .unwrap();
-    let text = view.lines.join("\n");
-    assert_eq!(
-        text.matches("session token budget hold").count(),
-        1,
-        "{text}"
-    );
+    view.lines.join("\n")
 }
 
 async fn publish(store: TokenUsageStore) {

@@ -79,6 +79,7 @@ pub(super) struct ProviderWait {
     generation: u64,
     started_at_ms: u64,
     phase: Phase,
+    draining_notice_published: bool,
     // First pump failure remains with this bounded original wait, not a new
     // recovery source. Failed pumping never permits native reconsideration.
     pump_failure: Option<MezError>,
@@ -93,6 +94,37 @@ impl RuntimeSessionService {
         self.append_agent_status_text_to_terminal_buffer(
             pane,
             "agent: session token budget hold; original request/result retained; waiting for budget, accounting, or fair admission; Stop remains available",
+        )
+    }
+
+    /// Presentation of a qualified historical crossing, not proof of current
+    /// policy, complete usage coverage, or whole-root retirement.
+    fn append_provider_draining_notice(
+        &mut self,
+        pane: &str,
+        member: &super::BudgetMembership,
+        observed: &crate::storage::token_usage::budget::receipts::BudgetReceiptSettlement,
+    ) -> Result<()> {
+        fn limit_text(limit: mez_agent::token_budget::TokenLimit) -> String {
+            match limit {
+                mez_agent::token_budget::TokenLimit::Limited(tokens) => tokens.to_string(),
+                mez_agent::token_budget::TokenLimit::Unlimited => "unlimited".into(),
+            }
+        }
+        let limits = observed.limits.ok_or_else(|| {
+            MezError::invalid_state("provider budget crossing lacks observed limits")
+        })?;
+        self.append_agent_status_text_to_terminal_buffer(
+            pane,
+            &format!(
+                "agent: session token budget draining; original provider result retained; \
+                 root {}; observed known input {}/{}, output {}/{}; Stop remains available",
+                member.root.as_str(),
+                observed.known.input,
+                limit_text(limits.input),
+                observed.known.output,
+                limit_text(limits.output),
+            ),
         )
     }
 
@@ -197,22 +229,37 @@ impl RuntimeSessionService {
         let Some((member, crossing)) = settled.crossing() else {
             return Ok(false);
         };
-        if self
+        let Some(wait) = self
             .agent
             .budget_memberships
             .provider_waits
             .get(turn)
-            .is_some_and(|wait| {
+            .filter(|wait| {
                 wait.generation == generation
                     && wait.phase != Phase::Active
                     && wait.capture.same_capture(capture)
             })
+        else {
+            return Ok(false);
+        };
+        let should_publish = !wait.draining_notice_published;
+        let record = self.budget_wait_turn(agent, turn, generation, capture)?;
+        self.retain_budget_completion_crossing(member, crossing);
+        // Already parked: rendering cannot cancel the original result or
+        // block its deny-only fence. Another genuine poll may repaint on error.
+        if should_publish
+            && self
+                .append_provider_draining_notice(&record.pane_id, member, crossing)
+                .is_ok()
         {
-            self.budget_wait_turn(agent, turn, generation, capture)?;
-            self.retain_budget_completion_crossing(member, crossing);
-            return Ok(true);
+            self.agent
+                .budget_memberships
+                .provider_waits
+                .get_mut(turn)
+                .unwrap()
+                .draining_notice_published = true;
         }
-        Ok(false)
+        Ok(true)
     }
 
     /// Release only scheduler capacity after the original nonwriting Held result.
@@ -260,15 +307,25 @@ impl RuntimeSessionService {
                 "budget provider wait capacity exhausted",
             ));
         }
-        self.append_budget_hold_notice(&record.pane_id)?;
+        // Only a sealed issued response with a qualified crossing proves this
+        // draining obligation. Neither an unissued hold nor a missing policy
+        // observation can establish it, and none proves whole-root retirement.
+        let crossing = match &capture {
+            RuntimeBudgetProviderCapture::Settled(settled) => settled.crossing(),
+            RuntimeBudgetProviderCapture::Inference(_) => None,
+        };
+        if let Some((member, observed)) = crossing {
+            self.append_provider_draining_notice(&record.pane_id, member, observed)?;
+        } else {
+            self.append_budget_hold_notice(&record.pane_id)?;
+        }
         self.agent.agent_scheduler.wait_running(turn)?;
         // The exact live claim was qualified above. Publish its crossing
         // before the host can pump any sibling into the released capacity.
-        if let RuntimeBudgetProviderCapture::Settled(settled) = &capture
-            && let Some((member, crossing)) = settled.crossing()
-        {
+        if let Some((member, crossing)) = crossing {
             self.retain_budget_completion_crossing(member, crossing);
         }
+        let draining_notice_published = crossing.is_some();
         self.agent.budget_memberships.provider_waits.insert(
             turn.into(),
             ProviderWait {
@@ -276,6 +333,7 @@ impl RuntimeSessionService {
                 generation,
                 started_at_ms: now_ms,
                 phase: Phase::Waiting,
+                draining_notice_published,
                 pump_failure: None,
             },
         );
