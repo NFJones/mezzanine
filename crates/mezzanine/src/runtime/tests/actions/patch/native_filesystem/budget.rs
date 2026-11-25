@@ -249,44 +249,45 @@ async fn native_filesystem_budget_claim_precedes_later_policy_but_not_producer_i
 /// queued producer recoverable; none may invent a terminal patch result.
 #[tokio::test(flavor = "current_thread")]
 async fn native_filesystem_budget_claim_local_holds_recover_original_patch() {
-    for fault in 0..3 {
+    for fault in 0..4 {
         let (mut fixture, store) = prepared().await;
         let root = fixture.root.clone();
         let attempt = fixture.queue();
         let producer = attempt.root_producer().unwrap();
-        if fault == 0 {
-            policy(
-                &store,
-                BudgetLimits {
-                    input: mez_agent::token_budget::TokenLimit::Limited(0),
-                    output: mez_agent::token_budget::TokenLimit::Unlimited,
-                },
-            )
-            .await;
+        if fault < 2 {
+            use mez_agent::token_budget::TokenLimit::{Limited, Unlimited};
+            let (input, output) = if fault == 0 {
+                (Limited(0), Unlimited)
+            } else {
+                (Unlimited, Limited(0))
+            };
+            policy(&store, BudgetLimits { input, output }).await;
         } else {
             fixture
                 .service
-                .inject_budget_activity_fault(fixture.turn.turn_id.clone(), fault == 1);
+                .inject_budget_activity_fault(fixture.turn.turn_id.clone(), fault == 2);
         }
         let actor = super::async_producer::ActorFixture::new(fixture);
         let exercised = std::panic::AssertUnwindSafe(async {
             let issued = actor.handle.claim_native_filesystem_producer(producer.clone()).await.unwrap();
             let closed = producer.is_closed().unwrap();
             let changed = root.join("file").exists();
-            if fault == 0 { policy(&store, BudgetLimits::default()).await; }
+            if fault < 2 { policy(&store, BudgetLimits::default()).await; }
             let recovered = crate::host::async_runtime::native_filesystem::claim_and_start_native_filesystem_producer(actor.handle.clone(), &producer).await.unwrap();
             let outcome = crate::host::async_runtime::native_filesystem::project_joined_native_filesystem_facts(&actor.handle, &producer).await.unwrap().unwrap();
-            (issued, closed, changed, recovered, outcome.result.certainty)
+            let duplicate = actor.handle.claim_native_filesystem_producer(producer.clone()).await.unwrap();
+            (issued, closed, changed, recovered, duplicate, outcome.result.certainty)
         }).catch_unwind().await;
         producer.retire().await.unwrap();
         let fixture = actor.finish().await;
         let contents = fs::read(root.join("file")).ok();
         cleanup(fixture, producer, attempt, store);
-        let (issued, closed, changed, recovered, certainty) = exercised.unwrap();
+        let (issued, closed, changed, recovered, duplicate, certainty) = exercised.unwrap();
         assert!(
             !issued && !closed && !changed && recovered,
             "local fault {fault} lost the original pending producer"
         );
+        assert!(!duplicate, "original filesystem write was claimable twice");
         assert_eq!(certainty, NativeEffectCertainty::Confirmed);
         assert_eq!(contents.as_deref(), Some(b"native data\n".as_slice()));
     }
