@@ -2581,18 +2581,52 @@ async fn qualify(mode: CompletionCase) {
                                 .map_err(|_| MezError::invalid_state("native fixture closure entry lost"))?;
                             Err(MezError::invalid_state("injected completion native monitor error"))
                         });
+                    } else if mode == CompletionCase::NativeClaimBeforeRecross {
+                        Box::pin(async {
+                            let (produced, result_held) = tokio::sync::oneshot::channel();
+                            let (release, gate) = std::sync::mpsc::channel();
+                            let monitor = spawn_native_shell_action_worker(&mut native_workers, &mut native_owners, handle.clone(), native,
+                                move |dispatch, progress| {
+                                    let outcome = crate::runtime::execute_native_shell_dispatch_with_progress(dispatch, progress);
+                                    let _ = produced.send(());
+                                    // Dropping the sender on a failed assertion also releases the original worker.
+                                    assert!(matches!(
+                                        gate.recv_timeout(Duration::from_secs(8)),
+                                        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+                                    ), "original native result gate timed out");
+                                    outcome
+                                });
+                            tokio::time::timeout(Duration::from_secs(5), result_held).await
+                                .map_err(|_| "original native worker did not produce its result".to_owned())?
+                                .map_err(|_| "original native worker disappeared".to_owned())?;
+                            assert_eq!(std::fs::read(&counter).unwrap(), b"x");
+                            assert!(!monitor.is_finished(), "native monitor finished before its worker was released");
+                            assert!(handle.refresh_completion_budget_activity(&turn).await.unwrap());
+                            assert!(handle.budget_activity_has_only_numeric_hold_for_tests(&turn).await.unwrap());
+                            assert!(handle.agent_turn_is_running(&turn).await.unwrap());
+                            assert!(handle.claim_native_shell_action(turn.clone(), action.clone()).await.unwrap().is_none());
+                            assert!(!monitor.is_finished(), "actor checks must not settle the held result");
+                            release.send(()).map_err(|_| "original native result gate closed before release".to_owned())
+                        }).await?;
                     } else {
                         spawn_native_shell_action_worker(&mut native_workers, &mut native_owners, handle.clone(), native,
                             crate::runtime::execute_native_shell_dispatch_with_progress);
                     }
                     let result = tokio::time::timeout(Duration::from_secs(8), native_workers.join_next_with_id()).await
                         .map_err(|_| "original native monitor did not finish".to_owned())?.unwrap();
-                    let recorded = record_owned_agent_provider_worker(result, &handle, &mut report, &mut native_owners, &drains).await;
+                    let original_native_joined = matches!(&result,
+                        Ok((_, Ok(Some((RuntimeEvent::NativeShell(outcome), _)))))
+                            if outcome.turn_id == turn && &outcome.action_id == action && outcome.result.is_ok());
+                    let recorded = Box::pin(record_owned_agent_provider_worker(result, &handle, &mut report, &mut native_owners, &drains)).await;
                     if mode == CompletionCase::MonitorError
                         && (native_owners.is_empty() || native_finished.load(Ordering::SeqCst)) {
                         return Err("fault did not retain outstanding native custody".to_owned());
                     }
                     recorded.map_err(|error| error.to_string())?;
+                    if mode == CompletionCase::NativeClaimBeforeRecross {
+                        assert!(original_native_joined, "joined native monitor did not return the successful original result");
+                        assert!(native_owners.is_empty(), "original monitor custody was not retired");
+                    }
                     if mode == CompletionCase::NativeClaimBeforeRecross
                         && !handle.drain_hook_side_effects(64).await.unwrap().is_empty()
                     {
