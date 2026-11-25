@@ -1300,6 +1300,149 @@ fn is_original_search(payload: &mez_agent::AgentActionPayload) -> bool {
     } if query == "original budget fixture" && domains.is_empty())
 }
 
+/// Queue real auxiliary work for a separate root. Do not claim it until the
+/// original shell result is held and its root is observed exhausted.
+fn queue_independent_title(
+    service: &mut RuntimeSessionService,
+    primary: &mez_core::ids::ClientId,
+) -> (String, String) {
+    let pane = service
+        .session_mut_for_tests()
+        .split_active_pane(primary, mez_mux::layout::SplitDirection::Vertical)
+        .unwrap();
+    let conversation = service
+        .agent_shell_store_mut()
+        .enter_or_resume(pane.as_str())
+        .unwrap()
+        .session_id
+        .clone();
+    service.cancel_agent_session_title_task(&conversation);
+    service
+        .schedule_runtime_agent_session_title(&conversation, Some("Independent root progress"))
+        .unwrap();
+    let id = service
+        .pending_agent_session_title_dispatch_id(&conversation)
+        .unwrap()
+        .to_owned();
+    service
+        .execute_terminal_command(primary, "select-pane -t %1")
+        .unwrap();
+    (conversation, id)
+}
+
+async fn settle_independent_title(
+    handle: &crate::host::async_runtime::AsyncRuntimeSessionHandle,
+    drains: &ProviderObservationDrains,
+    root_a: &BudgetMembership,
+    (conversation, id): (String, String),
+) {
+    let mut title = handle
+        .claim_agent_session_title_task(conversation.clone(), id)
+        .await
+        .unwrap()
+        .expect("exhaustion of root A must not prevent root B from claiming");
+    assert!(title.task.pane_process.is_none());
+    let owner = title.budget_owner.as_ref().unwrap();
+    assert_eq!(owner.member.namespace, root_a.namespace);
+    assert_ne!(owner.member.root, root_a.root);
+    let witness = owner
+        .prepare_attempt(
+            mez_agent::ModelTokenUsageKey::new("local-chat", &title.task.request.model),
+            BudgetAttemptPurpose::Title,
+        )
+        .unwrap();
+    let attempt = title.task.attempt_id.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    title.provider = crate::runtime::RuntimeAgentProviderDispatchProvider::OpenAiCompatible(
+        OpenAiCompatibleChatCompletionsProvider::without_auth(ReqwestProviderHttpTransport)
+            .unwrap()
+            .with_provider_id("local-chat")
+            .unwrap()
+            .with_streaming_options_for_test(false)
+            .unwrap()
+            .with_endpoint(format!("http://{}/v1", listener.local_addr().unwrap())),
+    );
+    let reply = async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut bytes = Vec::new();
+        loop {
+            let mut chunk = [0; 4096];
+            let read = socket.read(&mut chunk).await.unwrap();
+            assert!(read > 0 && bytes.len() + read <= 1024 * 1024);
+            bytes.extend_from_slice(&chunk[..read]);
+            if let Some(index) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+                let end = index + 4;
+                let length: usize = std::str::from_utf8(&bytes[..index])
+                    .unwrap()
+                    .lines()
+                    .find_map(|line| {
+                        let (key, value) = line.split_once(':')?;
+                        key.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse().unwrap())
+                    })
+                    .unwrap();
+                assert!(length <= 1024 * 1024 - end);
+                if bytes.len() >= end + length {
+                    break;
+                }
+            }
+        }
+        let body = serde_json::json!({
+            "model": "test-model",
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {
+                "role": "assistant", "content": "Independent root progress"
+            }}],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 1},
+        })
+        .to_string();
+        socket.write_all(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+        ).as_bytes()).await.unwrap();
+    };
+    let worker = monitor_runtime_agent_session_title_dispatch(
+        handle.clone(),
+        title,
+        drains.clone(),
+        execute_runtime_agent_session_title_dispatch,
+    );
+    let ((), settled) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(reply, worker)
+    })
+    .await
+    .expect("root B did not settle while root A's result was held");
+    let (event, _) = settled.unwrap().unwrap();
+    assert!(matches!(
+        &event,
+        RuntimeEvent::AgentSessionTitle(AgentSessionTitleEvent::WorkerSettled {
+            conversation_id, attempt_id, outcome: AgentSessionTitleOutcome::Generated(title), ..
+        }) if conversation_id == &conversation && attempt_id == &attempt && title == "Independent root progress"
+    ));
+    // The monitor has joined the original producer and flushed its receipts.
+    // Check the original root itself, not just a generated title or ingress OK.
+    let observed = tokio::task::spawn_blocking(move || witness.observe_admission_wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        observed.known,
+        UsageTotals {
+            input: 2,
+            output: 1
+        }
+    );
+    assert!(!observed.root_outstanding);
+
+    // No native pane process means no authority to install the generated title.
+    // The original event still retires its title claim through ordinary ingress.
+    let mut batch = RuntimeEventBatch::new();
+    batch.push(event);
+    assert_eq!(
+        handle.submit_runtime_events(batch).await.unwrap().applied,
+        0
+    );
+}
+
 async fn qualify(mode: CompletionCase) {
     let mcp = matches!(
         mode,
@@ -1591,6 +1734,8 @@ async fn qualify(mode: CompletionCase) {
         .unwrap()
         .id
         .clone();
+    let mut independent_title = (mode == CompletionCase::NativeClaimBeforeRecross)
+        .then(|| queue_independent_title(&mut service, &primary));
     let turn = dispatch.turn.turn_id.clone();
     let resolver_deadline = pane_bubblewrap.then(|| {
         let deadline = crate::runtime::current_unix_millis() + 9_000;
@@ -2542,9 +2687,23 @@ async fn qualify(mode: CompletionCase) {
                             }
                             return Ok(true);
                         } else {
-                            super::remember_retirement::publish_policy(&store, "post-native-claim", 'e', BudgetLimits {
-                                input: TokenLimit::Limited(0), output: TokenLimit::Limited(0),
-                            }).await;
+                            if mode == CompletionCase::NativeClaimBeforeRecross {
+                                Box::pin(async {
+                                    let store = store.clone();
+                                    let operation = crate::storage::token_usage::budget::operations::BudgetPolicyOperation {
+                                        id: "post-native-claim-root-a".into(),
+                                        namespace: member.namespace.clone(),
+                                        root: member.root.clone(),
+                                        input: Some(mez_agent::token_budget::BudgetOverride::Explicit(TokenLimit::Limited(0))),
+                                        output: Some(mez_agent::token_budget::BudgetOverride::Explicit(TokenLimit::Limited(0))),
+                                    };
+                                    tokio::task::spawn_blocking(move || store.commit_budget_policy(&operation)).await.unwrap().unwrap();
+                                }).await;
+                            } else {
+                                super::remember_retirement::publish_policy(&store, "post-native-claim", 'e', BudgetLimits {
+                                    input: TokenLimit::Limited(0), output: TokenLimit::Limited(0),
+                                }).await;
+                            }
                             Some(handle.finish_budget_native_shell_claim(claim).await.unwrap()
                                 .ok_or_else(|| "later budget edit revoked an already native-claimed effect".to_owned())?)
                         }
@@ -2601,6 +2760,7 @@ async fn qualify(mode: CompletionCase) {
                                 .map_err(|_| "original native worker disappeared".to_owned())?;
                             assert_eq!(std::fs::read(&counter).unwrap(), b"x");
                             assert!(!monitor.is_finished(), "native monitor finished before its worker was released");
+                            handle.execute_terminal_command(primary.clone(), "zoom-pane".into()).await.unwrap();
                             for _ in 0..2 {
                                 assert!(handle.refresh_completion_budget_activity(&turn).await.unwrap());
                                 let text = waiting::budget_notice_text(&handle).await;
@@ -2611,6 +2771,8 @@ async fn qualify(mode: CompletionCase) {
                             assert!(handle.budget_activity_has_only_numeric_hold_for_tests(&turn).await.unwrap());
                             assert!(handle.agent_turn_is_running(&turn).await.unwrap());
                             assert!(handle.claim_native_shell_action(turn.clone(), action.clone()).await.unwrap().is_none());
+                            Box::pin(settle_independent_title(&handle, &drains, &member, independent_title.take().unwrap())).await;
+                            handle.execute_terminal_command(primary.clone(), "list-panes".into()).await.unwrap();
                             assert!(!monitor.is_finished(), "actor checks must not settle the held result");
                             release.send(()).map_err(|_| "original native result gate closed before release".to_owned())
                         }).await?;
