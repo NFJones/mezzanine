@@ -263,7 +263,7 @@ impl RuntimeSessionService {
         if self.runtime_budget_assembly_enabled() {
             return Ok(None);
         }
-        self.claim_native_shell_action_inner(turn_id, action_id, false)
+        self.claim_native_shell_action_inner(turn_id, action_id, None)
     }
 
     /// Transfers only the writer-claimed original offer. This is not permission
@@ -274,6 +274,7 @@ impl RuntimeSessionService {
         action_id: &str,
         marker: &str,
         claim: &crate::runtime::RuntimeBudgetEffectClaim,
+        budget_root: super::token_budget::activity::RootKey,
     ) -> Result<Option<crate::runtime::RuntimeNativeShellDispatch>> {
         if !claim.transferred()
             || self
@@ -284,21 +285,21 @@ impl RuntimeSessionService {
         {
             return Ok(None);
         }
-        self.claim_native_shell_action_inner(turn_id, action_id, true)
+        self.claim_native_shell_action_inner(turn_id, action_id, Some(budget_root))
     }
 
     fn claim_native_shell_action_inner(
         &mut self,
         turn_id: &str,
         action_id: &str,
-        budget_claimed: bool,
+        budget_root: Option<super::token_budget::activity::RootKey>,
     ) -> Result<Option<crate::runtime::RuntimeNativeShellDispatch>> {
         if self.agent_provider_failure_is_refused(turn_id) {
             return Ok(None);
         }
         self.ensure_completion_admission_open()?;
         if self.agent_turn_is_human_paused(turn_id)
-            || (!budget_claimed && self.budget_activity_inhibits_turn(turn_id))
+            || (budget_root.is_none() && self.budget_activity_inhibits_turn(turn_id))
         {
             return Ok(None);
         }
@@ -322,7 +323,7 @@ impl RuntimeSessionService {
         else {
             return Ok(None);
         };
-        self.reserve_native_completion(&dispatch)?;
+        self.reserve_native_completion(&dispatch, budget_root)?;
         self.agent
             .claimed_native_shell_dispatches
             .insert(identity, dispatch.marker.clone());

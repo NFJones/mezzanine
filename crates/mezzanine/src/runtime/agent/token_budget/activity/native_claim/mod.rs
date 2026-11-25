@@ -1360,6 +1360,7 @@ impl RuntimeSessionService {
             return Ok(None);
         };
         let turn = read.work.turn.turn_id.clone();
+        let budget_root = super::key(&read.work.owner.member);
         let transaction_ok = read.observed.is_ok();
         if !self.apply_budget_activity_read(*read)
             || !transaction_ok
@@ -1377,6 +1378,7 @@ impl RuntimeSessionService {
             &action,
             &marker,
             &reservation.intent,
+            budget_root,
         )?;
         reservation.handed_off = result.is_some();
         Ok(result)

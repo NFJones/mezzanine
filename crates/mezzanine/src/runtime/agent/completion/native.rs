@@ -7,6 +7,7 @@
 //! retries a command/hook, or treats capability/read output as tool success.
 
 use super::*;
+use crate::runtime::agent::token_budget::activity::RootKey;
 use crate::runtime::{RuntimeNativeShellDispatch, RuntimeNativeShellOutcome};
 
 /// Exact actor marker generation within the original admitted group.
@@ -48,6 +49,8 @@ impl NativeCompletionPhase {
 /// One actual actor-issued native phase, never an inferred completed action.
 pub(super) struct NativeCompletionReceipt {
     pub(super) owner: ExternalCompletionOwner,
+    /// Descriptive attribution frozen at the original writer-qualified claim.
+    budget_root: Option<RootKey>,
     /// Frozen grammar from the admitted dispatch, never live pane/callback data.
     shell_classification: mez_agent::ShellClassification,
     command_sha256: String,
@@ -178,6 +181,7 @@ impl RuntimeSessionService {
     pub(in crate::runtime::agent) fn reserve_native_completion(
         &mut self,
         dispatch: &RuntimeNativeShellDispatch,
+        budget_root: Option<RootKey>,
     ) -> Result<()> {
         let owner = self.external_completion_owner(
             &dispatch.turn_id,
@@ -204,6 +208,7 @@ impl RuntimeSessionService {
             key,
             Box::new(NativeCompletionReceipt {
                 owner,
+                budget_root,
                 shell_classification: dispatch.context.classification(),
                 command_sha256: exact_command_sha256(
                     dispatch.context.classification().as_str(),
@@ -223,6 +228,28 @@ impl RuntimeSessionService {
             }),
         );
         Ok(())
+    }
+
+    /// Positive evidence from a still-owned shell receipt. Neither absence
+    /// nor publication acceptance attests physical retirement or archive ACK.
+    pub(in crate::runtime::agent) fn native_budget_settlement_pending(
+        &self,
+        root: &RootKey,
+    ) -> bool {
+        self.agent
+            .completion_settlements
+            .native
+            .values()
+            .any(|receipt| {
+                receipt.budget_root.as_ref() == Some(root)
+                    && (receipt.raw.is_some()
+                        || receipt.failure.is_some()
+                        || !matches!(
+                            receipt.phase,
+                            NativeCompletionPhase::PublicationAccepted
+                                | NativeCompletionPhase::NextPhaseOwned
+                        ))
+            })
     }
 
     /// Checks original turn/CID/group/action/ordinal/marker ownership before
@@ -518,6 +545,7 @@ mod tests {
                     ordinal: 0,
                     attempt: "marker".into(),
                 },
+                budget_root: None,
                 shell_classification: classification,
                 command_sha256: exact_command_sha256(classification.as_str(), command),
                 expected_command: Some(command.into()),

@@ -62,6 +62,7 @@ pub(super) struct RootActivity {
     observed: Option<BudgetAdmissionWaitState>,
     failure: Option<MezError>,
     filesystem_drain_notified: bool,
+    native_shell_drain_notified: bool,
 }
 
 /// Deny-only floor from the exact terminal receipt. A stale query may retire
@@ -667,21 +668,38 @@ impl RuntimeSessionService {
             self.reoffer_budget_persistence_work();
         }
         if adopted {
-            self.present_budget_filesystem_drain(&root, &work.turn.pane_id);
+            self.present_budget_effect_drains(&root, &work.turn.pane_id);
         }
         true
     }
 
-    /// Positive component evidence only. No filesystem receipt means nothing
-    /// about other effects, required bookkeeping, or whole-root quiescence.
-    fn present_budget_filesystem_drain(&mut self, root: &RootKey, pane: &str) {
-        let pending = self.filesystem_budget_settlement_pending(root);
+    /// Positive component evidence only; missing receipts cannot establish
+    /// physical retirement, required bookkeeping, or whole-root quiescence.
+    fn present_budget_effect_drains(&mut self, root: &RootKey, pane: &str) {
+        let filesystem = self.filesystem_budget_settlement_pending(root);
+        let native_shell = self.native_budget_settlement_pending(root);
+        self.present_budget_effect_drain(root, pane, filesystem, "filesystem", |state| {
+            &mut state.filesystem_drain_notified
+        });
+        self.present_budget_effect_drain(root, pane, native_shell, "native shell", |state| {
+            &mut state.native_shell_drain_notified
+        });
+    }
+
+    fn present_budget_effect_drain(
+        &mut self,
+        root: &RootKey,
+        pane: &str,
+        pending: bool,
+        component: &'static str,
+        notified: fn(&mut RootActivity) -> &mut bool,
+    ) {
         let activity = &mut self.agent.budget_memberships.activity;
         let Some(state) = activity.get_mut(root) else {
             return;
         };
         if !pending {
-            state.filesystem_drain_notified = false;
+            *notified(state) = false;
             return;
         }
         // Unavailable policy is not a lift. Keep the last notification for
@@ -695,22 +713,22 @@ impl RuntimeSessionService {
             return;
         }
         if !state.exhausted() {
-            state.filesystem_drain_notified = false;
+            *notified(state) = false;
             return;
         }
-        if !state.filesystem_drain_notified
+        if !*notified(state)
             && self
                 .append_agent_status_text_to_terminal_buffer(
                     pane,
                     &format!(
-                        "agent: session token budget draining; root {}; original filesystem settlement pending",
+                        "agent: session token budget draining; root {}; original {component} settlement pending",
                         root.1
                     ),
                 )
                 .is_ok()
             && let Some(state) = self.agent.budget_memberships.activity.get_mut(root)
         {
-            state.filesystem_drain_notified = true;
+            *notified(state) = true;
         }
     }
 

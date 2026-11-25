@@ -2601,7 +2601,13 @@ async fn qualify(mode: CompletionCase) {
                                 .map_err(|_| "original native worker disappeared".to_owned())?;
                             assert_eq!(std::fs::read(&counter).unwrap(), b"x");
                             assert!(!monitor.is_finished(), "native monitor finished before its worker was released");
-                            assert!(handle.refresh_completion_budget_activity(&turn).await.unwrap());
+                            for _ in 0..2 {
+                                assert!(handle.refresh_completion_budget_activity(&turn).await.unwrap());
+                                let text = waiting::budget_notice_text(&handle).await;
+                                let notice = text.lines().map(|line| line.trim().trim_start_matches('│').trim()).collect::<Vec<_>>().join(" ");
+                                let expected = format!("session token budget draining; root {}; original native shell settlement pending", member.root.as_str());
+                                assert_eq!(notice.matches(&expected).count(), 1, "{text}");
+                            }
                             assert!(handle.budget_activity_has_only_numeric_hold_for_tests(&turn).await.unwrap());
                             assert!(handle.agent_turn_is_running(&turn).await.unwrap());
                             assert!(handle.claim_native_shell_action(turn.clone(), action.clone()).await.unwrap().is_none());
