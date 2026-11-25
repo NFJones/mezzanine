@@ -1003,6 +1003,13 @@ async fn budget_completed_response_external_claim_orders_after_existing_writer()
     Box::pin(qualify(CompletionCase::ExternalWriterContention)).await;
 }
 
+/// Qualify the real search offer and actor claim without starting the fixed
+/// public search transport. Fetch and MCP cases exercise physical dispatch.
+#[tokio::test]
+async fn budget_completed_response_search_claim_refuses_equality_then_transfers_once() {
+    Box::pin(qualify(CompletionCase::SearchClaim)).await;
+}
+
 #[tokio::test]
 async fn budget_completed_response_mcp_claim_uses_physical_discovery_and_writer_order() {
     for mode in [
@@ -1125,6 +1132,7 @@ enum CompletionCase {
     ClaimRecross,
     ClaimWriterContention,
     ExternalWriterContention,
+    SearchClaim,
     McpWriterContention,
     McpBeforeRecross,
     McpPostFence,
@@ -1182,6 +1190,65 @@ async fn settle_external_fixture_bookkeeping(
     Ok(())
 }
 
+/// Stops at actor-to-worker transfer: no request goes to the public search
+/// endpoint, and the fixture's ordinary Stop retires the unstarted dispatch.
+async fn qualify_search_claim(
+    handle: &crate::host::async_runtime::AsyncRuntimeSessionHandle,
+    store: &crate::storage::token_usage::TokenUsageStore,
+    turn: &str,
+    action: &str,
+) -> std::result::Result<(), String> {
+    super::remember_retirement::publish_policy(
+        store,
+        "search-claim-equality",
+        'e',
+        BudgetLimits {
+            input: TokenLimit::Unlimited,
+            output: TokenLimit::Limited(3),
+        },
+    )
+    .await;
+    if handle
+        .claim_approved_external_action(turn.into(), action.into())
+        .await
+        .map_err(|error| error.to_string())?
+        .is_some()
+    {
+        return Err("queued web search claimed at output equality".to_owned());
+    }
+    super::remember_retirement::publish_policy(
+        store,
+        "search-claim-release",
+        'f',
+        BudgetLimits::default(),
+    )
+    .await;
+    let dispatch = handle
+        .claim_approved_external_action(turn.into(), action.into())
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "original web search did not recover after lift".to_owned())?;
+    if dispatch.turn.turn_id != turn
+        || dispatch.action.id != action
+        || dispatch.mcp.is_some()
+        || !is_original_search(&dispatch.action.payload)
+        || handle
+            .claim_approved_external_action(turn.into(), action.into())
+            .await
+            .map_err(|error| error.to_string())?
+            .is_some()
+    {
+        return Err("web search claim did not transfer the exact original offer once".to_owned());
+    }
+    Ok(())
+}
+
+fn is_original_search(payload: &mez_agent::AgentActionPayload) -> bool {
+    matches!(payload, mez_agent::AgentActionPayload::WebSearch {
+        query, domains, recency_days: None, max_results: None,
+    } if query == "original budget fixture" && domains.is_empty())
+}
+
 async fn qualify(mode: CompletionCase) {
     let mcp = matches!(
         mode,
@@ -1196,7 +1263,9 @@ async fn qualify(mode: CompletionCase) {
     } else {
         None
     };
+    let search = mode == CompletionCase::SearchClaim;
     let external = mcp
+        || search
         || matches!(
             mode,
             CompletionCase::ExternalWriterContention
@@ -1246,6 +1315,7 @@ async fn qualify(mode: CompletionCase) {
             | CompletionCase::ClaimRecross
             | CompletionCase::ClaimWriterContention
             | CompletionCase::ExternalWriterContention
+            | CompletionCase::SearchClaim
             | CompletionCase::McpWriterContention
             | CompletionCase::McpBeforeRecross
             | CompletionCase::McpPostFence
@@ -1477,7 +1547,7 @@ async fn qualify(mode: CompletionCase) {
         .map(|fixture| fixture.calls.clone())
         .unwrap_or_else(|| Arc::new(AtomicUsize::new(0)));
     let accepted_external_result = Arc::new(std::sync::Mutex::new(None));
-    let external_listener = if external && !mcp {
+    let external_listener = if external && !mcp && !search {
         Some(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap())
     } else {
         None
@@ -1534,6 +1604,8 @@ async fn qualify(mode: CompletionCase) {
         count.fetch_add(1, Ordering::SeqCst);
         let content = if mcp {
             serde_json::json!({"rationale":"fixture", "actions":[{"type":"mcp_call","server":"fixture","tool":"echo","arguments":serde_json::json!({"message":"original"}).to_string()}]}).to_string()
+        } else if search {
+            serde_json::json!({"rationale":"fixture", "actions":[{"type":"web_search", "query":"original budget fixture"}]}).to_string()
         } else if let Some(url) = external_url {
             serde_json::json!({"rationale":"fixture", "actions":[{"type":"fetch_url", "url":url}]})
                 .to_string()
@@ -1728,6 +1800,9 @@ async fn qualify(mode: CompletionCase) {
                                 batch.actions.len() == 1 && matches!(&batch.actions[0].payload,
                                     mez_agent::AgentActionPayload::McpCall { server, tool, arguments_json }
                                         if server == "fixture" && tool == "echo" && serde_json::from_str::<serde_json::Value>(arguments_json).unwrap() == serde_json::json!({"message":"original"})))
+                        } else if search {
+                            execution.response.action_batch.as_ref().is_some_and(|batch|
+                                batch.actions.len() == 1 && is_original_search(&batch.actions[0].payload))
                         } else if external {
                             execution.response.action_batch.as_ref().is_some_and(|batch|
                                 batch.actions.len() == 1 && matches!(&batch.actions[0].payload,
@@ -2110,6 +2185,11 @@ async fn qualify(mode: CompletionCase) {
                 {
                     return Err("unclaimed native shell offer admitted an executable pre-shell hook".to_owned());
                 }
+                if search && effects.iter().any(|effect| matches!(effect,
+                    RuntimeSideEffect::DispatchNativeShellAction { turn_id, .. } if turn_id == &turn))
+                {
+                    return Err("web search offered work to the native shell worker".to_owned());
+                }
                 let offers = effects.into_iter().filter_map(|effect| match effect {
                     crate::runtime::RuntimeSideEffect::DispatchNativeShellAction { turn_id, action_id } if turn_id == turn => Some(action_id),
                     crate::runtime::RuntimeSideEffect::DispatchApprovedExternalAction { turn_id, action_id } if external && turn_id == turn => Some(action_id),
@@ -2118,6 +2198,10 @@ async fn qualify(mode: CompletionCase) {
                 if offers.len() != usize::from(expected) { return Err(format!("native candidate offers: expected {expected}, got {}", offers.len())); }
                 if let Some(action) = offers.first() {
                     if external {
+                        if search {
+                            Box::pin(qualify_search_claim(&handle, &store, &turn, action)).await?;
+                            return Ok(published);
+                        }
                         if mode == CompletionCase::McpPostFence {
                             super::remember_retirement::publish_policy(&store, "post-mcp-offer", 'e', BudgetLimits {
                                 input: TokenLimit::Limited(11), output: TokenLimit::Limited(3),
@@ -2527,7 +2611,7 @@ async fn qualify(mode: CompletionCase) {
         }
     );
     assert_eq!(outstanding, 0);
-    if external {
+    if external && !search {
         assert_eq!(
             external_count.load(Ordering::SeqCst),
             usize::from(!matches!(
