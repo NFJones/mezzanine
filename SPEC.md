@@ -8539,6 +8539,11 @@ before any controller restoration, conversation switch, or turn creation.
 Reuse-mode continuation history MUST also be prepared off the session actor.
 Its work MUST retain the settled predecessor and exact controller/iteration
 claim, and use the returned history without rereading it at turn admission.
+With staged token-budget assembly enabled, an automatic loop iteration MUST
+NOT run executable submit hooks without separate admission. An unavailable
+required or blocking hook MUST refuse the iteration; an unavailable optional
+hook is diagnosed without running. This restriction does not change the
+ordinary hook policy for the human invocation that starts the loop.
 Terminal shell-slot release MUST NOT imply conversation-history settlement.
 A reuse continuation fenced by pending bookkeeping or canonical message receipts
 MUST retain its original ownership and defer without a source read, worker permit,

@@ -1095,16 +1095,21 @@ impl RuntimeSessionService {
             pane_id,
             mez_core::presentation::PresentationOccurrenceBasis::LocalAcceptance,
         );
-        let started = match self.start_agent_loop_work_turn_with_history(pane_id, parent_history) {
-            Ok(started) => started,
-            Err(error) => {
-                if let Some(state) = self.agent_loop_state(pane_id).cloned() {
-                    self.restore_agent_loop_parent_conversation(pane_id, &state, parent_objective)?;
-                    self.remove_agent_loop_state_by_id(&state.loop_id);
+        let started =
+            match self.start_agent_loop_work_turn_with_history(pane_id, parent_history, false) {
+                Ok(started) => started,
+                Err(error) => {
+                    if let Some(state) = self.agent_loop_state(pane_id).cloned() {
+                        self.restore_agent_loop_parent_conversation(
+                            pane_id,
+                            &state,
+                            parent_objective,
+                        )?;
+                        self.remove_agent_loop_state_by_id(&state.loop_id);
+                    }
+                    return Err(error);
                 }
-                return Err(error);
-            }
-        };
+            };
         self.with_presentation_entry(pane_id, prompt_entry, |service| {
             service.append_agent_user_prompt_to_terminal_buffer(pane_id, input)
         })?;
@@ -1129,7 +1134,7 @@ impl RuntimeSessionService {
         &mut self,
         pane_id: &str,
     ) -> Result<RuntimeAgentPromptTurnStart> {
-        self.start_agent_loop_work_turn_with_history(pane_id, None)
+        self.start_agent_loop_work_turn_with_history(pane_id, None, true)
     }
 
     /// The first iteration consumes the worker's admitted history. Isolated
@@ -1139,6 +1144,7 @@ impl RuntimeSessionService {
         &mut self,
         pane_id: &str,
         initial_history: Option<crate::runtime::control::RuntimeAgentTranscriptContext>,
+        automatic: bool,
     ) -> Result<RuntimeAgentPromptTurnStart> {
         let state = self
             .agent_loop_state(pane_id)
@@ -1180,7 +1186,14 @@ impl RuntimeSessionService {
                 )?,
             ),
         };
-        let started = if let Some(mut history) = history {
+        // Neither a settled predecessor nor a prepared history result grants
+        // authority to execute the next iteration's independent submit hooks.
+        self.check_agent_prompt_submission(
+            pane_id,
+            &prompt,
+            automatic && self.runtime_budget_assembly_enabled(),
+        )?;
+        let history = if let Some(mut history) = history {
             if state.mode != RuntimeAgentLoopMode::ReuseCurrentConversation {
                 history.source = Some(
                     crate::runtime::control::RuntimeAgentHistorySource::with_target_policy(
@@ -1191,12 +1204,18 @@ impl RuntimeSessionService {
                     ),
                 );
             }
-            self.start_agent_prompt_turn_with_captured_history(
-                pane_id, &prompt, None, None, history,
-            )?
+            history
         } else {
-            self.start_agent_prompt_turn_inner(pane_id, &prompt, None, None, None)?
+            self.runtime_agent_history_epoch_context(pane_id)?
         };
+        let started = self.start_agent_prompt_turn_with_history(
+            pane_id,
+            &prompt,
+            None,
+            None,
+            None,
+            (history, Vec::new()),
+        )?;
         self.insert_agent_loop_turn(
             started.turn_id.clone(),
             RuntimeAgentLoopTurn {
@@ -1723,28 +1742,6 @@ impl RuntimeSessionService {
         )
     }
 
-    /// Runs the same trust, hook and admission preflight for captured history.
-    /// Only a caller owning the frozen source may supply this initial epoch;
-    /// provider scheduling remains fenced by initial persistence ownership.
-    pub(in crate::runtime) fn start_agent_prompt_turn_with_captured_history(
-        &mut self,
-        pane_id: &str,
-        prompt: &str,
-        cooperation_mode: Option<String>,
-        initial_model_selection: Option<mez_agent::AutoSizingSelection>,
-        history: crate::runtime::control::RuntimeAgentTranscriptContext,
-    ) -> Result<RuntimeAgentPromptTurnStart> {
-        self.check_agent_prompt_submission(pane_id, prompt, false)?;
-        self.start_agent_prompt_turn_with_history(
-            pane_id,
-            prompt,
-            cooperation_mode,
-            None,
-            initial_model_selection,
-            (history, Vec::new()),
-        )
-    }
-
     /// Starts the original child prompt without borrowing execution authority
     /// for its submit hooks from a staged spawn claim.
     pub(in crate::runtime) fn start_spawned_agent_prompt_turn(
@@ -1776,7 +1773,7 @@ impl RuntimeSessionService {
         &mut self,
         pane_id: &str,
         prompt: &str,
-        staged_spawn: bool,
+        staged_unclaimed: bool,
     ) -> Result<()> {
         if self.native_directory_command_is_pending(pane_id) {
             return Err(MezError::conflict(
@@ -1802,7 +1799,7 @@ impl RuntimeSessionService {
         if let Some(block) = self.admit_autonomous_pre_action_hooks(
             HookEvent::UserPromptSubmit,
             &runtime_user_prompt_hook_payload(pane_id, prompt),
-            staged_spawn,
+            staged_unclaimed,
         )? {
             return Err(MezError::forbidden(format!(
                 "user prompt blocked by hook `{}`: {}",

@@ -68,7 +68,21 @@ fn queued_with_policy(
     ClientId,
     String,
 ) {
+    queued_with_setup(probe, ephemeral, |_| {})
+}
+
+fn queued_with_setup(
+    probe: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    ephemeral: bool,
+    configure: impl FnOnce(&mut RuntimeSessionService),
+) -> (
+    crate::test_support::replay_epoch::Fixture,
+    RuntimeSessionService,
+    ClientId,
+    String,
+) {
     let (fixture, mut service, primary) = setup();
+    configure(&mut service);
     if ephemeral {
         let frozen = service.freeze_agent_replay_history("%1").unwrap().unwrap();
         let target = String::from(mez_agent::ContextBlockOccurrenceId::allocate());
@@ -677,6 +691,50 @@ async fn loop_reuse_source_adoption_is_read_free_and_duplicate_is_inert() {
         Some(next.as_str())
     );
     assert_eq!(service.agent_loop_state("%1").unwrap().iteration, 2);
+}
+
+/// The human first prompt may offer its configured hook; automatic history
+/// adoption is not permission to offer that hook again.
+#[tokio::test(flavor = "current_thread")]
+async fn budget_loop_reuse_continuation_does_not_offer_unclaimed_submit_hook() {
+    let (_fixture, mut service, _, predecessor) = queued_with_setup(None, false, |service| {
+        let mut layers = service.config_layers().to_vec();
+        layers[0].text.push_str(
+            "\n[hooks.loop_submit_fixture]\nevent=\"user_prompt_submit\"\nprogram=\"/bin/true\"\non_failure=\"warn\"\n",
+        );
+        service.replace_config_layers(layers).unwrap();
+        service.use_hook_effect_adapter();
+    });
+    let is_submit_hook = |effect: &RuntimeSideEffect| {
+        matches!(effect,
+            RuntimeSideEffect::RunProgramHook { plan, .. } if plan.hook_id == "loop_submit_fixture"
+        )
+    };
+    assert_eq!(
+        service
+            .drain_program_hook_transition()
+            .side_effects
+            .iter()
+            .filter(|effect| is_submit_hook(effect))
+            .count(),
+        1
+    );
+    service.enable_runtime_budget_membership_for_tests();
+    let work = take(&mut service);
+    let read = work.execute();
+    assert!(
+        service
+            .complete_loop_continuation_source(&work, read)
+            .unwrap()
+    );
+    let turns = service.agent_turn_ledger().turns();
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[0].turn_id, predecessor);
+    let offers = service.drain_program_hook_transition().side_effects;
+    assert!(
+        !offers.iter().any(is_submit_hook),
+        "the automatic iteration has no independent submit-hook claim"
+    );
 }
 
 /// Terminal export must retain each imported original occurrence in its source

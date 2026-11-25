@@ -184,7 +184,7 @@ impl RuntimeSessionService {
                 "loop: continuing fresh iteration {}/{}",
                 state.iteration, state.max_iterations
             );
-            self.start_agent_loop_work_turn_with_history(work.pane(), Some(history))?;
+            self.start_agent_loop_work_turn_with_history(work.pane(), Some(history), true)?;
             // The turn is accepted; optional status rendering cannot roll it
             // back, request another source read or duplicate its scheduling.
             let _ = self.append_agent_status_text_to_terminal_buffer(work.pane(), &message);
