@@ -85,7 +85,7 @@ const MANIFEST_NAME: &str = "compaction-epoch.json";
 /// Bounds metadata independently from referenced payload bytes.
 const MANIFEST_LIMIT: u64 = 16 * 1024 * 1024;
 /// Bounds the complete current source, not a lifetime audit-history scan.
-const SOURCE_LIMIT: usize = 64 * 1024 * 1024;
+pub(crate) const SOURCE_LIMIT: usize = 64 * 1024 * 1024;
 /// Explicit policy-qualified head absence on the same authority and receipts.
 const MODE_MANIFEST_VERSION: u32 = 12;
 /// Summary receipts may cover completed units around exact retained islands.
@@ -257,6 +257,21 @@ pub(crate) struct ReplaySourceCapture<'a> {
     history: Option<&'a ReplayEpochSnapshot>,
     raw_rows: &'a [mez_agent::TranscriptEntry],
     legacy_raw: Option<&'a ReplayRawHistorySource>,
+    continued_rows: &'a [mez_agent::TranscriptEntry],
+    continued_occurrences: Option<&'a BTreeSet<ContextBlockOccurrenceId>>,
+}
+
+impl<'a> ReplaySourceCapture<'a> {
+    /// Adds checked authored evidence without changing the original base.
+    pub(crate) fn with_continued_rows(
+        mut self,
+        rows: &'a [mez_agent::TranscriptEntry],
+        occurrences: Option<&'a BTreeSet<ContextBlockOccurrenceId>>,
+    ) -> Self {
+        self.continued_rows = rows;
+        self.continued_occurrences = occurrences;
+        self
+    }
 }
 
 /// Exact backing inputs retained with the proposal through uncertain I/O.
@@ -280,6 +295,8 @@ impl ReplaySourceOrigin {
             history,
             raw_rows: &[],
             legacy_raw: None,
+            continued_rows: &[],
+            continued_occurrences: None,
         }
     }
 
@@ -296,6 +313,8 @@ impl ReplaySourceOrigin {
             history: None,
             raw_rows: rows,
             legacy_raw: None,
+            continued_rows: &[],
+            continued_occurrences: None,
         }
     }
 
@@ -309,6 +328,8 @@ impl ReplaySourceOrigin {
             history: None,
             raw_rows: &[],
             legacy_raw: Some(raw),
+            continued_rows: &[],
+            continued_occurrences: None,
         }
     }
 }
@@ -750,20 +771,56 @@ impl AgentTranscriptStore {
                 "raw replay capture has a different conversation or parent",
             ));
         }
-        let arrivals = capture.history.map_or_else(
+        let mut arrivals = capture.history.map_or_else(
             || capture.raw_rows.to_vec(),
             |capture| capture.arrivals.clone(),
         );
-        let source_backing =
-            escrow::qualification_source(inherited, source, &capture.origin, &arrivals)?;
-        let mut archive = cursor::ArchiveCapture::prepare(
+        if !capture.continued_rows.is_empty() {
+            let mut by_slot = BTreeMap::new();
+            for row in arrivals
+                .into_iter()
+                .chain(capture.continued_rows.iter().cloned())
+            {
+                if row.conversation_id != conversation_id
+                    || row.role != mez_agent::TranscriptRole::System
+                {
+                    return Err(invalid(
+                        "continued source has a foreign conversation or role",
+                    ));
+                }
+                match by_slot.entry(row.sequence) {
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(row);
+                    }
+                    std::collections::btree_map::Entry::Occupied(entry) if entry.get() == &row => {}
+                    _ => return Err(invalid("continued source changed original row placement")),
+                }
+            }
+            arrivals = by_slot.into_values().collect();
+        }
+        let (mut archive, arrivals) = cursor::ArchiveCapture::prepare(
             self,
             conversation_id,
             current
                 .as_ref()
                 .and_then(|current| current.manifest.archive_cut.as_ref())
                 .or_else(|| legacy.as_ref().map(|(_, cut)| cut)),
-            &source_backing,
+            |rows, indexed| {
+                cursor::ArchiveCapture::validate_raw_capture(rows, &arrivals)?;
+                if let Some(ids) = capture.continued_occurrences.filter(|ids| !ids.is_empty()) {
+                    escrow::recover_continued_rows(
+                        inherited,
+                        source,
+                        ids,
+                        rows,
+                        indexed,
+                        &mut arrivals,
+                    )?;
+                }
+                let items =
+                    escrow::qualification_source(inherited, source, &capture.origin, &arrivals)?;
+                Ok((items, arrivals))
+            },
             source,
             &plan
                 .removed_events()
@@ -771,7 +828,6 @@ impl AgentTranscriptStore {
                 .collect::<Vec<_>>(),
             expected_parent.is_none() && !has_archive,
         )?;
-        cursor::ArchiveCapture::validate_raw_capture(&archive.rows, &arrivals)?;
         if legacy.is_some() {
             // This is checked raw provenance for the first head, not a parent
             // manifest. Later physical rows were qualified by prepare above.
@@ -1146,6 +1202,7 @@ impl AgentTranscriptStore {
             escrow::RowAdmission::Publication {
                 source: proposal.prepared.source(),
                 covered: &manifest.covered,
+                captured: &proposal.backing.arrivals,
             },
             |reference| {
                 if let Some(content) = proposal.payloads.get(&reference.sha256) {
@@ -1230,6 +1287,9 @@ impl AgentTranscriptStore {
             escrow::RowAdmission::Publication {
                 source: proposal.prepared.source(),
                 covered: &manifest.covered,
+                // A post-cut row must also pass ordinary cold replay, which
+                // has no in-memory exact capture for accounting normalization.
+                captured: &[],
             },
             |reference| {
                 if let Some(content) = proposal.payloads.get(&reference.sha256) {

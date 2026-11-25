@@ -201,7 +201,7 @@ fn extend_with_limit(
             let event = source_by_id
                 .get(&id)
                 .ok_or_else(|| invalid("captured replay arrival is absent from current source"))?;
-            if !item.matches(row, &authored, &event.block().content) {
+            if !item.matches_captured_image(row, &authored, &event.block().content) {
                 return Err(invalid("captured replay arrival changed original framing"));
             }
         }
@@ -902,11 +902,20 @@ impl EscrowOccurrence {
         authored: &TranscriptContextRecord,
         content: &str,
     ) -> bool {
+        authored.record() == self.record && self.matches_framing(row, authored, content)
+    }
+
+    fn matches_framing(
+        &self,
+        row: &TranscriptEntry,
+        authored: &TranscriptContextRecord,
+        content: &str,
+    ) -> bool {
         if row.role != TranscriptRole::System
             || row.turn_id != self.origin.turn_id
             || row.agent_id != self.origin.agent_id
             || row.pane_id != self.origin.pane_id
-            || authored.record() != self.record
+            || authored.record().occurrence_id() != self.record.occurrence_id()
         {
             return false;
         }
@@ -1022,6 +1031,120 @@ impl EscrowOccurrence {
             _ => false,
         }
     }
+
+    /// Only an exact captured wire image may use repaired descriptive costs.
+    /// Unverified late copies must use the strict matcher instead.
+    fn matches_captured_image(
+        &self,
+        row: &TranscriptEntry,
+        authored: &TranscriptContextRecord,
+        content: &str,
+    ) -> bool {
+        self.matches_framing(row, authored, content)
+            && (authored.record() == self.record
+                || authored
+                    .record()
+                    .restored(&mez_agent::ContextBlock {
+                        source: self.source,
+                        placement: mez_agent::ContextPlacement::ConversationAppend,
+                        label: self.label.clone(),
+                        content: content.to_owned(),
+                    })
+                    .is_ok_and(|record| record == self.record))
+    }
+}
+
+/// Selects indexed originals for retained occurrences omitted by the prompt's
+/// model window. The publisher has already checked the window and existing
+/// captures under its mutation lease. Escrow still validates full framing.
+pub(super) fn recover_continued_rows(
+    inherited: &[EscrowOccurrence],
+    source: &ReplayEpochContext,
+    retained: &BTreeSet<ContextBlockOccurrenceId>,
+    rows: &[TranscriptEntry],
+    indexed: &super::super::TranscriptRowOrigins,
+    arrivals: &mut Vec<TranscriptEntry>,
+) -> Result<()> {
+    let mut missing = source
+        .members()
+        .iter()
+        .map(|member| member.occurrence_id())
+        .filter(|id| retained.contains(id))
+        .collect::<BTreeSet<_>>();
+    for item in inherited {
+        missing.remove(&item.occurrence_id());
+    }
+    for row in arrivals.iter() {
+        if let Some(record) = TranscriptContextRecord::from_transcript_content(&row.content)? {
+            missing.remove(&record.record().occurrence_id());
+        }
+    }
+    let mut recovered_bytes = 0usize;
+    for row in rows.iter().filter(|row| row.role == TranscriptRole::System) {
+        let Some(id) = indexed.get(&row.sequence) else {
+            continue;
+        };
+        if !missing.contains(id) {
+            continue;
+        }
+        let Some(record) = TranscriptContextRecord::from_transcript_content(&row.content)? else {
+            continue;
+        };
+        if record.record().occurrence_id() != *id {
+            return Err(invalid(
+                "continued archive image has a different original occurrence",
+            ));
+        }
+        recovered_bytes = recovered_bytes.saturating_add(row.content.len());
+        if recovered_bytes > SOURCE_LIMIT {
+            return Err(invalid(
+                "continued archive images exceed replay source limit",
+            ));
+        }
+        missing.remove(id);
+        arrivals.push(row.clone());
+    }
+    // Retry hints and persisted document preludes can be context-only. Recover
+    // exact originals when present, but do not require an ordinary row for them.
+    if let Some(id) = source.context().chronology().iter().find_map(|event| {
+        let id = event.record().occurrence_id();
+        (missing.contains(&id)
+            && (event.execution_group_id().is_some()
+                || !matches!(
+                    event.block().source,
+                    ContextSourceKind::RuntimeHint | ContextSourceKind::PersistedContextDocument
+                )))
+        .then_some(id)
+    }) {
+        return Err(invalid(&format!(
+            "continued original producer evidence unavailable for occurrence {id:?}"
+        )));
+    }
+    arrivals.sort_by_key(|row| row.sequence);
+    Ok(())
+}
+
+/// Prevents a later ordinary append from making a published head unreadable.
+pub(super) fn require_strict_uncut_records(
+    items: &[EscrowOccurrence],
+    captured: &[TranscriptEntry],
+    through: u64,
+) -> Result<()> {
+    let records = items
+        .iter()
+        .map(|item| (item.occurrence_id(), item.record))
+        .collect::<BTreeMap<_, _>>();
+    for row in captured.iter().filter(|row| row.sequence > through) {
+        let record = TranscriptContextRecord::from_transcript_content(&row.content)?
+            .ok_or_else(|| invalid("captured replay arrival has no authored occurrence"))?
+            .record();
+        if records.get(&record.occurrence_id()) != Some(&record) {
+            return Err(invalid(
+                "repaired original accounting requires a sealed archive row",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// An unpublished union may contain the already bounded parent backing plus
@@ -1109,6 +1232,7 @@ pub(super) enum RowAdmission<'a> {
     Publication {
         source: &'a ReplayEpochContext,
         covered: &'a [ContextBlockOccurrenceId],
+        captured: &'a [TranscriptEntry],
     },
     AuthoredArrivals,
 }
@@ -1216,13 +1340,20 @@ pub(super) fn qualify_controls(
         }
         let origin = ReplaySourceOrigin::new(&row.turn_id, &row.agent_id, &row.pane_id)?;
         if let Some(original) = members.get(&id) {
-            if original.group != group.as_str()
-                || original.ordinal != *ordinal
-                || original.origin != origin
-            {
-                return Err(invalid(
-                    "execution control source changed original ownership",
-                ));
+            let mismatch = if original.group != group.as_str() {
+                Some("group")
+            } else if original.ordinal != *ordinal {
+                Some("ordinal")
+            } else if original.origin != origin {
+                Some("producer")
+            } else {
+                None
+            };
+            if let Some(field) = mismatch {
+                return Err(invalid(&format!(
+                    "execution control source changed original ownership ({field}, occurrence {id:?}, row {})",
+                    row.sequence
+                )));
             }
         } else {
             members.insert(
@@ -1442,7 +1573,11 @@ pub(super) fn qualify_rows(
         }
         if let Some(original) = index.get(&authored.record().occurrence_id()) {
             let content = resolve(original.payload())?;
-            if !original.matches(row, &authored, &content) {
+            if !(original.matches(row, &authored, &content)
+                || matches!(&admission, RowAdmission::Publication { captured, .. }
+                    if captured.contains(row))
+                    && original.matches_captured_image(row, &authored, &content))
+            {
                 return Err(invalid(
                     "late replay row conflicts with its original source escrow",
                 ));
@@ -1494,7 +1629,10 @@ pub(super) fn qualify_rows(
     }) {
         return Err(invalid("replay archive has unqualified model source"));
     }
-    if let RowAdmission::Publication { source, covered } = admission {
+    if let RowAdmission::Publication {
+        source, covered, ..
+    } = admission
+    {
         let covered = covered.iter().copied().collect::<BTreeSet<_>>();
         let selected_groups = source
             .context()

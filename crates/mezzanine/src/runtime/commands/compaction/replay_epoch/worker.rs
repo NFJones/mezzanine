@@ -237,14 +237,30 @@ impl RuntimeReplayEpochAttempt {
                             } else {
                                 source.origin.clone().capture_raw(&raw_rows)
                             };
-                            Prepared::Durable(Arc::new(store.prepare_replay_epoch(
-                                capture,
-                                source.owner.conversation_id().as_str(),
-                                history.map(|history| history.identity().clone()),
-                                &work.0.publication_source,
-                                source.plan.clone(),
-                                output,
-                            )?))
+                            let continued_rows = source
+                                .original
+                                .history
+                                .as_ref()
+                                .map(|history| history.continued_rows_for_publication())
+                                .transpose()?
+                                .unwrap_or_default();
+                            Prepared::Durable(Arc::new(
+                                store.prepare_replay_epoch(
+                                    capture.with_continued_rows(
+                                        &continued_rows,
+                                        source
+                                            .original
+                                            .history
+                                            .as_ref()
+                                            .map(|history| history.continued_occurrences()),
+                                    ),
+                                    source.owner.conversation_id().as_str(),
+                                    history.map(|history| history.identity().clone()),
+                                    &work.0.publication_source,
+                                    source.plan.clone(),
+                                    output,
+                                )?,
+                            ))
                         } else {
                             Prepared::Ephemeral(Arc::new(
                                 work.0

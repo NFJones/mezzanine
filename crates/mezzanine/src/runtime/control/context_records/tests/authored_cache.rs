@@ -97,6 +97,17 @@ fn authored_cost_repair_is_persisted_for_unchanged_cold_replay() {
     assert_eq!(cold.records.estimate_recomputations(), 0);
     assert_eq!(std::fs::read(&database).unwrap(), before);
     assert_eq!(std::fs::read(&path).unwrap(), raw);
+    let continued = crate::runtime::control::RuntimeAgentHistorySource::with_continued_sources(
+        first.source.clone(),
+        cold.source.as_ref(),
+        &original,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        first.source.as_ref().unwrap(),
+        &continued
+    ));
     // The independent copy carries the repaired record, not the stale parent
     // envelope. The original audit bytes above must remain untouched.
     let owner = first.replay_owner().unwrap().unwrap();

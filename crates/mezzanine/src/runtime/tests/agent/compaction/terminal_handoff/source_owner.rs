@@ -282,8 +282,16 @@ fn interrupted_compaction_source_stays_with_original_continuation() {
         .start_agent_prompt_turn("%1", "resume original chronology")
         .unwrap();
     let retained = service.agent_turn_history_source(&resumed.turn_id).unwrap();
-    assert!(std::sync::Arc::ptr_eq(&source, retained));
     assert_eq!(retained.store(), Some(original));
+    assert_eq!(retained.original_rows(), source.original_rows());
+    assert_eq!(retained.replay, source.replay);
+    assert!(
+        retained
+            .continued_rows_for_publication()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!retained.continued_occurrences().is_empty());
 }
 
 /// Installing storage after an originally memory-only turn cannot retroactively

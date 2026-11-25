@@ -11913,7 +11913,14 @@ allocate new unaccounted occurrences even when every raw field is equal.
 An interrupted continuation MUST preserve original occurrence identity across
 turn ids. Its imported projection boundary MAY advance only over the original
 occurrences present in checked committed or admitted pending history; this does
-not acknowledge persistence. Stopping before the first provider response MUST
+not acknowledge persistence. For durable replay publication, the continuation
+MAY supplement its original capture with exact authored images of retained
+occurrences from that checked read only for the same original store,
+conversation and replay parent. Publication MAY also qualify exact indexed
+images of those retained occurrences from its leased archive window when the
+prompt's read omitted them. This evidence MUST NOT replace the publication
+base, change the original producer or placement, or acknowledge an ordinary
+append. Stopping before the first provider response MUST
 persist the original task admission as well as interruption evidence. Later
 projection MUST select the current correcting prompt rather than the earlier
 retained prompt. Accounted occurrence deduplication MUST span turns, and append

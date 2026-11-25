@@ -79,6 +79,14 @@ pub(super) fn prepared_with_cap(
     input_limit: usize,
     native_shell: bool,
 ) -> (RuntimeSessionService, AgentTranscriptStore, String) {
+    prepared_with_preludes(input_limit, native_shell, Vec::new())
+}
+
+pub(super) fn prepared_with_preludes(
+    input_limit: usize,
+    native_shell: bool,
+    preludes: Vec<ContextBlock>,
+) -> (RuntimeSessionService, AgentTranscriptStore, String) {
     let mut service = test_runtime_service();
     let store = AgentTranscriptStore::new(temp_root("observed-canonical-history"));
     service.set_agent_transcript_store(store.clone());
@@ -136,6 +144,14 @@ max_input_tokens={input_limit}
         "CURRENT_USER_PROMPT Continue with the collected evidence.",
         mez_agent::ProviderApiCompatibility::OpenAiResponses,
     );
+    if !preludes.is_empty() {
+        service
+            .agent_turn_contexts_mut()
+            .get_mut(&turn)
+            .unwrap()
+            .insert_task_preludes_before_active_user(preludes)
+            .unwrap();
+    }
     for (label, text) in [
         (
             "older steering",

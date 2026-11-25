@@ -195,6 +195,22 @@ impl RuntimeSessionService {
             .and_then(|continuation| continuation.history_source.clone())
     }
 
+    /// Identifies the retained chronology without using the next prompt's window.
+    pub(crate) fn interrupted_agent_occurrences(
+        &self,
+        agent_id: &str,
+        conversation_id: &str,
+    ) -> std::collections::BTreeSet<mez_agent::ContextBlockOccurrenceId> {
+        self.agent
+            .interrupted_agent_continuations
+            .get(agent_id)
+            .filter(|continuation| continuation.conversation_id == conversation_id)
+            .into_iter()
+            .flat_map(|continuation| continuation.context.chronology())
+            .map(|event| event.record().occurrence_id())
+            .collect()
+    }
+
     /// Records the replayed-history sequence boundary for one active turn.
     pub(crate) fn set_agent_turn_imported_history_sequence_high_water(
         &mut self,

@@ -2159,11 +2159,16 @@ impl RuntimeSessionService {
         )?;
         context.validate_placement_order()?;
         let history_source = if continued_interrupted_turn {
-            crate::runtime::control::RuntimeAgentHistorySource::with_continued_peer_sources(
+            crate::runtime::control::RuntimeAgentHistorySource::with_continued_sources(
                 self.interrupted_agent_history_source(&agent_id, &conversation_id),
                 history_source.as_ref(),
                 &context,
             )?
+            .map(|source| {
+                source.with_continued_occurrences(
+                    self.interrupted_agent_occurrences(&agent_id, &conversation_id),
+                )
+            })
         } else {
             history_source
         };

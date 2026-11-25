@@ -7,6 +7,120 @@
 use super::*;
 
 #[test]
+fn interrupted_observed_compaction_preserves_original_execution_source() {
+    let (mut service, store, stopped) = observed_history::prepared_with_preludes(
+        20_000,
+        false,
+        vec![ContextBlock::task_prelude(
+            ContextSourceKind::PersistedContextDocument,
+            "persisted context document",
+            "context-only document snapshot",
+        )],
+    );
+    let conversation = service
+        .agent_turn_ledger()
+        .turn(&stopped)
+        .unwrap()
+        .conversation_id
+        .clone();
+    let profile = service.agent_turn_model_profile(&stopped).unwrap().clone();
+    service.remove_pending_agent_provider_task(&stopped);
+    let execution = service
+        .execute_agent_turn_with_provider(
+            &stopped,
+            &RuntimeBatchProvider {
+                response: runtime_say_response(&stopped, "original stopped work", false),
+            },
+            profile,
+        )
+        .unwrap();
+    assert_eq!(execution.terminal_state, AgentTurnState::Running);
+    // A retry-style hint has no ordinary authored row and must not prevent
+    // publication when the stopped turn's actual authored rows are intact.
+    service
+        .agent_turn_contexts_mut()
+        .get_mut(&stopped)
+        .unwrap()
+        .append_reference_event(
+            ContextSourceKind::RuntimeHint,
+            "provider retry scheduled",
+            "runtime-only retry status",
+        )
+        .unwrap();
+    assert_eq!(
+        service.stop_agent_turn_for_pane("%1").unwrap().turn_id,
+        stopped
+    );
+    let before = store.inspect(&conversation).unwrap();
+    assert!(
+        !before
+            .iter()
+            .any(|row| row.content.contains("runtime-only retry status")
+                || row.content.contains("context-only document snapshot"))
+    );
+    assert!(before.iter().any(|row| {
+        row.turn_id == stopped
+            && row
+                .content
+                .starts_with(mez_agent::transcript::EXECUTION_STATE_RECORD_MARKER)
+    }));
+    let primary = service
+        .attach_primary("correction", true, Size::new(80, 24).unwrap(), 120)
+        .unwrap();
+    let start = service
+        .execute_agent_shell_command(&primary, "correct the stopped work")
+        .unwrap();
+    assert!(start.contains(r#""state":"running""#), "{start}");
+    let resumed = service
+        .agent_shell_store()
+        .get("%1")
+        .unwrap()
+        .running_turn_id
+        .clone()
+        .unwrap();
+    let profile = service.agent_turn_model_profile(&resumed).unwrap().clone();
+    service.remove_pending_agent_provider_task(&resumed);
+    let mut response = runtime_say_response(&resumed, "continue corrected work", false);
+    response.usage.input_tokens = 20_000;
+    response.usage.output_tokens = 1;
+    service
+        .execute_agent_turn_with_provider(&resumed, &RuntimeBatchProvider { response }, profile)
+        .unwrap();
+    assert_eq!(
+        service
+            .pending_agent_compaction_task_for_tests("%1")
+            .unwrap()
+            .source,
+        "observed-input-limit"
+    );
+    let summary = "compacted prior work without reauthoring execution rows";
+    complete_runtime_test_compaction(&mut service, "%1", summary);
+    assert!(!service.agent_provider_task_is_pending(&resumed));
+    replay_observed::adopt(&mut service, &resumed);
+    replay_observed::assert_head(&service, &store, &resumed, summary);
+    assert!(service.agent_provider_task_is_pending(&resumed));
+    let after = store.inspect(&conversation).unwrap();
+    assert!(after.starts_with(&before));
+    let occurrence = |row: &TranscriptEntry| {
+        mez_agent::transcript::TranscriptContextRecord::from_transcript_content(&row.content)
+            .unwrap()
+            .map(|record| record.record().occurrence_id())
+    };
+    let stopped_occurrences = before
+        .iter()
+        .filter(|row| row.turn_id == stopped)
+        .filter_map(occurrence)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert!(!stopped_occurrences.is_empty());
+    assert!(
+        !after[before.len()..]
+            .iter()
+            .filter_map(occurrence)
+            .any(|id| stopped_occurrences.contains(&id))
+    );
+}
+
+#[test]
 fn runtime_observed_input_limit_compaction_failure_keeps_its_trigger() {
     let (mut service, store, turn) = observed_history::queued();
     let task = service.take_pending_agent_compaction_task("%1").unwrap();

@@ -350,14 +350,19 @@ impl ArchiveCapture {
         store: &AgentTranscriptStore,
         cid: &str,
         previous: Option<&ArchiveCut>,
-        items: &[escrow::EscrowOccurrence],
+        backing: impl FnOnce(
+            &[TranscriptEntry],
+            &TranscriptRowOrigins,
+        ) -> Result<(Vec<escrow::EscrowOccurrence>, Vec<TranscriptEntry>)>,
         source: &ReplayEpochContext,
         covered: &[ContextBlockOccurrenceId],
         allow_absent: bool,
-    ) -> Result<Self> {
+    ) -> Result<(Self, Vec<TranscriptEntry>)> {
         store.ensure_row_digest_lookup_index_locked(cid)?;
         let base = previous.cloned().unwrap_or_else(ArchiveCut::empty);
         let window = read_window(store, cid, &base, allow_absent)?;
+        let indexed = store.available_indexed_row_origins_locked(cid, &window.rows)?;
+        let (items, captured) = backing(&window.rows, &indexed)?;
         let current = source
             .context()
             .chronology()
@@ -372,11 +377,15 @@ impl ArchiveCapture {
         let execution_sources =
             store.indexed_execution_sources_locked(cid, &window.rows, base.through_sequence)?;
         let qualified = escrow::qualify_rows(
-            items,
+            &items,
             cid,
             &window.rows,
             &execution_sources,
-            escrow::RowAdmission::Publication { source, covered },
+            escrow::RowAdmission::Publication {
+                source,
+                covered,
+                captured: &captured,
+            },
             |reference| {
                 if let Some(content) = current.get(&reference.sha256) {
                     reference.validate(content.as_bytes())?;
@@ -386,7 +395,6 @@ impl ArchiveCapture {
                 }
             },
         )?;
-        let indexed = store.available_indexed_row_origins_locked(cid, &window.rows)?;
         let unadopted = qualified
             .arrivals
             .iter()
@@ -423,12 +431,19 @@ impl ArchiveCapture {
             .filter(|row| qualified.copies.contains(&row.sequence))
             .map(|row| indexed[&row.sequence])
             .collect();
-        Ok(Self {
-            previous: previous.cloned(),
-            cut,
-            rows: window.rows,
-            archived,
-        })
+        // Repaired costs require the exact physical image to be sealed by this
+        // cut. A pending or post-cut original must remain readable after a
+        // later ordinary append, when the transient capture is unavailable.
+        escrow::require_strict_uncut_records(&items, &captured, cut.through_sequence)?;
+        Ok((
+            Self {
+                previous: previous.cloned(),
+                cut,
+                rows: window.rows,
+                archived,
+            },
+            captured,
+        ))
     }
 
     /// Revalidates the frozen cut/index/source before any publication writes.

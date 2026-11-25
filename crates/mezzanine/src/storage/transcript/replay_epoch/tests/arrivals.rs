@@ -54,6 +54,87 @@ fn control(owner: &ReplayEpochContext, sequence: u64) -> TranscriptEntry {
     )
 }
 
+#[test]
+fn continued_publication_recovers_original_beyond_prompt_window() {
+    let fixture = Fixture::new();
+    let mut owner = ReplayEpochContext::new(
+        ReplayConversationId::new("conversation-a").unwrap(),
+        prefix(),
+    )
+    .unwrap();
+    let group = ContextExecutionGroupId::new("stopped-turn-execution").unwrap();
+    let frontier = owner
+        .append_execution_events([ContextConversationAppend::assistant(
+            "original answer",
+            "retained stopped-turn execution",
+            group.clone(),
+        )])
+        .unwrap()[0];
+    let original = member(&owner, 1, 1);
+    let id = owner
+        .context()
+        .chronology()
+        .last()
+        .unwrap()
+        .record()
+        .occurrence_id();
+    let fence = owner.capture_execution_owner(&group, frontier).unwrap();
+    owner.finish_execution_group(&fence).unwrap();
+    let rows = vec![original, control(&owner, 2)];
+    let batch =
+        crate::storage::transcript::TranscriptAppendBatch::owned_rows(rows.clone()).unwrap();
+
+    let prepare = |capture| {
+        fixture.store.prepare_replay_epoch(
+            capture,
+            "conversation-a",
+            None,
+            &owner,
+            plan(&owner),
+            ReplayHeadPublication::Summary("qualified original".into()),
+        )
+    };
+    let publisher =
+        || ReplaySourceOrigin::new("correction", "original-agent", "original-pane").unwrap();
+    let retained = BTreeSet::from([id]);
+    let continued = || {
+        publisher()
+            .capture_raw(&[])
+            .with_continued_rows(&[], Some(&retained))
+    };
+    assert!(
+        prepare(continued())
+            .unwrap_err()
+            .message()
+            .contains("continued original producer evidence unavailable")
+    );
+    assert_eq!(
+        fixture.store.inspect("conversation-a").unwrap_err().kind(),
+        crate::error::MezErrorKind::NotFound
+    );
+    assert!(
+        fixture
+            .store
+            .load_replay_epoch("conversation-a", AgentContext::empty())
+            .unwrap()
+            .is_none()
+    );
+    fixture
+        .store
+        .commit_accounted_transcript_batch(&batch, 1)
+        .unwrap();
+    assert!(
+        prepare(publisher().capture_raw(&[]))
+            .unwrap_err()
+            .message()
+            .contains("changed original ownership (producer")
+    );
+    let proposal = prepare(continued()).unwrap();
+    let receipt = fixture.store.publish_replay_epoch(&proposal).unwrap();
+    assert_eq!(receipt.identity(), &fixture.load().0);
+    assert_eq!(fixture.store.inspect("conversation-a").unwrap(), rows);
+}
+
 /// The retired selective mapper's identity regression now exercises the actual
 /// single-head writer. An importing publisher cannot replace missing source
 /// custody with its own producer, duplicate an occurrence, change its physical

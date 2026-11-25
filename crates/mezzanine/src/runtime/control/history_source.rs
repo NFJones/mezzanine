@@ -8,9 +8,7 @@
 
 use super::{RuntimeAgentHistoryEpochWork, RuntimeAgentTranscriptContext};
 use crate::{MezError, Result};
-#[cfg(test)]
-use mez_agent::ContextBlockOccurrenceId;
-use mez_agent::TranscriptRole;
+use mez_agent::{ContextBlockOccurrenceId, TranscriptEntry, TranscriptRole};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -37,6 +35,15 @@ pub(crate) struct RuntimeAgentHistorySource {
         Option<Arc<crate::storage::transcript::replay_epoch::ReplayRawHistorySource>>,
     /// Original checked logical window, shared through retries/interruption.
     rows: Arc<[mez_agent::TranscriptEntry]>,
+    /// Original authored images from a same-base correcting prompt's read.
+    /// This is compaction evidence, not a replacement history or append ACK.
+    continued_rows: BTreeMap<ContextBlockOccurrenceId, Arc<TranscriptEntry>>,
+    /// Retained stopped-turn occurrences, even outside the fresh model window.
+    continued_occurrences: BTreeSet<ContextBlockOccurrenceId>,
+    /// Evidence exceeded its bound; a later publisher must not guess the producer.
+    continued_rows_over_budget: bool,
+    /// A conflicting original image fences only durable publication.
+    continued_rows_conflict: Option<String>,
     /// Exact peer producers learned from a checked continued-history read.
     /// These descriptors grant no row custody, ACK or runtime handoff rights.
     peer_origins: BTreeMap<mez_agent::ContextBlockOccurrenceId, (String, String, String)>,
@@ -134,7 +141,7 @@ impl RuntimeAgentHistorySource {
     /// may have just read original rows appended since that source was captured.
     /// Retain only producers of exact current occurrences from that checked read;
     /// matching labels/text and the new turn's identity cannot supply provenance.
-    pub(in crate::runtime) fn with_continued_peer_sources(
+    pub(in crate::runtime) fn with_continued_sources(
         original: Option<Arc<Self>>,
         fresh: Option<&Arc<Self>>,
         context: &mez_agent::AgentContext,
@@ -142,6 +149,16 @@ impl RuntimeAgentHistorySource {
         let Some(mut original) = original else {
             return Ok(None);
         };
+        if original.continued_rows_conflict.is_none()
+            && let Err(error) = Self::retain_continued_rows(
+                &mut original,
+                fresh,
+                context,
+                crate::storage::transcript::replay_epoch::SOURCE_LIMIT,
+            )
+        {
+            Arc::make_mut(&mut original).continued_rows_conflict = Some(error.message().into());
+        }
         let current = context
             .chronology()
             .iter()
@@ -186,6 +203,192 @@ impl RuntimeAgentHistorySource {
         Ok(Some(original))
     }
 
+    fn retain_continued_rows(
+        original: &mut Arc<Self>,
+        fresh: Option<&Arc<Self>>,
+        context: &mez_agent::AgentContext,
+        limit: usize,
+    ) -> Result<()> {
+        use mez_agent::transcript::TranscriptContextRecord;
+
+        if original.continued_rows_over_budget {
+            return Ok(());
+        }
+        let current = context
+            .chronology()
+            .iter()
+            .map(|event| (event.record().occurrence_id(), event))
+            .collect::<BTreeMap<_, _>>();
+        if original
+            .continued_rows
+            .keys()
+            .any(|id| !current.contains_key(id))
+        {
+            Arc::make_mut(original)
+                .continued_rows
+                .retain(|id, _| current.contains_key(id));
+        }
+        let Some((old_work, fresh)) = original.work.as_ref().zip(fresh) else {
+            return Ok(());
+        };
+        if !original.same_continuation_base(fresh) {
+            return Ok(());
+        }
+        let mut rows = original.continued_rows.clone();
+        let mut slots = original
+            .rows
+            .iter()
+            .map(|row| (row.sequence, row))
+            .collect::<BTreeMap<_, _>>();
+        let mut placements = BTreeMap::new();
+        for row in original
+            .rows
+            .iter()
+            .filter(|row| row.role == TranscriptRole::System)
+        {
+            if let Some(record) = TranscriptContextRecord::from_transcript_content(&row.content)? {
+                placements.insert(record.record().occurrence_id(), row.sequence);
+            }
+        }
+        for row in rows.values() {
+            if slots
+                .insert(row.sequence, row.as_ref())
+                .is_some_and(|old| old != row.as_ref())
+            {
+                return Err(MezError::conflict(
+                    "continued original row placement changed",
+                ));
+            }
+        }
+        let mut selected = Vec::new();
+        for row in fresh
+            .rows
+            .iter()
+            .filter(|row| row.role == TranscriptRole::System)
+        {
+            if fresh
+                .replay
+                .as_ref()
+                .is_some_and(|base| !base.row_is_authored_arrival(row.sequence))
+            {
+                continue;
+            }
+            let Some(record) = TranscriptContextRecord::from_transcript_content(&row.content)?
+            else {
+                continue;
+            };
+            let id = record.record().occurrence_id();
+            let Some(expected) = current.get(&id) else {
+                continue;
+            };
+            if row.conversation_id != old_work.inputs.conversation_id {
+                return Err(MezError::conflict(format!(
+                    "continued original row has a foreign conversation for {id:?}"
+                )));
+            }
+            if placements
+                .insert(id, row.sequence)
+                .is_some_and(|old| old != row.sequence)
+            {
+                return Err(MezError::conflict(format!(
+                    "continued original row has multiple placements for {id:?}"
+                )));
+            }
+            if let Some(old) = slots.insert(row.sequence, row) {
+                if old != row {
+                    return Err(MezError::conflict(format!(
+                        "continued original row placement changed for {id:?}"
+                    )));
+                }
+                continue;
+            }
+            if record.record() != expected.record()
+                && record.record().restored(expected.block())? != expected.record()
+            {
+                return Err(MezError::conflict(format!(
+                    "continued original row framing changed for {id:?}"
+                )));
+            }
+            selected.push((id, row));
+        }
+        drop(slots);
+        // Count the borrowed candidates before allocating any new row images.
+        let bytes = rows
+            .values()
+            .map(Arc::as_ref)
+            .chain(selected.iter().map(|(_, row)| *row))
+            .fold(0usize, |size, row| {
+                size.saturating_add(row.content.len())
+                    .saturating_add(row.turn_id.len())
+                    .saturating_add(row.agent_id.len())
+                    .saturating_add(row.pane_id.len())
+                    .saturating_add(row.conversation_id.len())
+                    .saturating_add(std::mem::size_of::<TranscriptEntry>())
+            });
+        if bytes > limit {
+            let source = Arc::make_mut(original);
+            source.continued_rows.clear();
+            source.continued_rows_over_budget = true;
+            return Ok(());
+        }
+        for (id, row) in selected {
+            if rows.insert(id, Arc::new(row.clone())).is_some() {
+                return Err(MezError::conflict(format!(
+                    "continued original row has multiple placements for {id:?}"
+                )));
+            }
+        }
+        if rows != original.continued_rows {
+            Arc::make_mut(original).continued_rows = rows;
+        }
+        Ok(())
+    }
+
+    /// Records membership only. The publication worker must qualify actual rows.
+    pub(in crate::runtime) fn with_continued_occurrences(
+        mut self: Arc<Self>,
+        ids: BTreeSet<ContextBlockOccurrenceId>,
+    ) -> Arc<Self> {
+        if self.continued_occurrences != ids {
+            Arc::make_mut(&mut self).continued_occurrences = ids;
+        }
+        self
+    }
+
+    fn same_continuation_base(&self, fresh: &Self) -> bool {
+        self.work
+            .as_ref()
+            .zip(fresh.work.as_ref())
+            .is_some_and(|(old, new)| {
+                old.store == new.store && old.inputs.conversation_id == new.inputs.conversation_id
+            })
+            && self.epoch == fresh.epoch
+            && self.replay.as_ref().map(|base| base.identity())
+                == fresh.replay.as_ref().map(|base| base.identity())
+    }
+
+    pub(in crate::runtime) fn continued_occurrences(&self) -> &BTreeSet<ContextBlockOccurrenceId> {
+        &self.continued_occurrences
+    }
+
+    pub(in crate::runtime) fn continued_rows_for_publication(
+        &self,
+    ) -> Result<Vec<TranscriptEntry>> {
+        if let Some(conflict) = &self.continued_rows_conflict {
+            return Err(MezError::conflict(conflict.clone()));
+        }
+        if self.continued_rows_over_budget {
+            return Err(MezError::conflict(
+                "continued original rows exceed replay source limit",
+            ));
+        }
+        Ok(self
+            .continued_rows
+            .values()
+            .map(|row| (**row).clone())
+            .collect())
+    }
+
     /// Advances only the acknowledged replay base while keeping original row
     /// images, store and admitted target policy. This descriptor does not adopt
     /// a cold owner into the actor's live model context or grant append rights.
@@ -222,6 +425,10 @@ impl RuntimeAgentHistorySource {
         // for current peers; continuation-only descriptors must not accumulate
         // after their occurrences leave canonical membership.
         source_mut.peer_origins.clear();
+        source_mut.continued_rows.clear();
+        source_mut.continued_occurrences.clear();
+        source_mut.continued_rows_over_budget = false;
+        source_mut.continued_rows_conflict = None;
         source_mut.replay = Some(snapshot);
         source_mut.memory = None;
         source_mut.raw = None;
@@ -276,6 +483,10 @@ impl RuntimeAgentHistorySource {
             memory: None,
             raw: None,
             rows: Arc::from([]),
+            continued_rows: BTreeMap::new(),
+            continued_occurrences: BTreeSet::new(),
+            continued_rows_over_budget: false,
+            continued_rows_conflict: None,
             peer_origins: BTreeMap::new(),
             row_origins: BTreeMap::new(),
             target_ephemeral: None,
@@ -319,6 +530,10 @@ impl RuntimeAgentHistorySource {
             memory,
             raw,
             rows: rows.into(),
+            continued_rows: BTreeMap::new(),
+            continued_occurrences: BTreeSet::new(),
+            continued_rows_over_budget: false,
+            continued_rows_conflict: None,
             peer_origins: BTreeMap::new(),
             row_origins,
             target_ephemeral: None,
