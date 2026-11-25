@@ -3125,6 +3125,17 @@ impl AsyncRuntimeSessionActor {
                 false
             }
             #[cfg(test)]
+            AsyncRuntimeRequest::ProviderTurnStateAndOwnershipForTests { turn_id, reply } => {
+                let _ = reply.send((
+                    self.service
+                        .agent_turn_ledger()
+                        .turn(&turn_id)
+                        .map(|turn| turn.state),
+                    self.service.provider_ownership_for_tests(&turn_id),
+                ));
+                false
+            }
+            #[cfg(test)]
             AsyncRuntimeRequest::RetainsPaneActionForTests {
                 turn_id,
                 pane_id,

@@ -1062,6 +1062,11 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
         turn_id: String,
         reply: oneshot::Sender<Option<u64>>,
     },
+    #[cfg(test)]
+    ProviderTurnStateAndOwnershipForTests {
+        turn_id: String,
+        reply: oneshot::Sender<(Option<mez_agent::AgentTurnState>, (bool, bool))>,
+    },
     /// One paced observation of an existing budget-held provider source.
     PrepareHeldProviderBudgetActivity {
         reply: oneshot::Sender<Option<Box<crate::runtime::RuntimeBudgetActivityWork>>>,
@@ -1976,6 +1981,7 @@ impl AsyncRuntimeRequest {
             | Self::BudgetActivityObservedLimitsForTests { .. }
             | Self::BudgetCapabilityLiftEvidenceForTests { .. }
             | Self::BudgetTurnDeadlineForTests { .. }
+            | Self::ProviderTurnStateAndOwnershipForTests { .. }
             | Self::DeferBudgetPersistenceReofferForTests { .. }
             | Self::FillBudgetReadinessTimerLaneForTests { .. }
             | Self::ReplaceBudgetReadinessCommandForTests { .. }

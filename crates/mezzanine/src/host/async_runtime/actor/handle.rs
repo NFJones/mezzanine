@@ -1000,6 +1000,20 @@ impl AsyncRuntimeSessionHandle {
     }
 
     #[cfg(test)]
+    pub(crate) async fn provider_turn_state_and_ownership_for_tests(
+        &self,
+        turn_id: &str,
+    ) -> Result<(Option<mez_agent::AgentTurnState>, (bool, bool))> {
+        self.request(
+            |reply| AsyncRuntimeRequest::ProviderTurnStateAndOwnershipForTests {
+                turn_id: turn_id.to_owned(),
+                reply,
+            },
+        )
+        .await
+    }
+
+    #[cfg(test)]
     pub(crate) async fn budget_turn_deadline_for_tests(
         &self,
         turn_id: &str,

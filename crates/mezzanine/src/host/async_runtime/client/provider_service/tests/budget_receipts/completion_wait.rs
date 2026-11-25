@@ -1114,6 +1114,13 @@ async fn budget_draining_native_result_allows_pause_but_not_early_resume() {
     Box::pin(qualify(CompletionCase::NativeHeldResultPause)).await;
 }
 
+/// Stop revokes the turn while the original issued shell worker still owns
+/// its successful result. The actor reply is not a worker-retirement receipt.
+#[tokio::test]
+async fn budget_draining_native_result_allows_stop_before_worker_join() {
+    Box::pin(qualify(CompletionCase::NativeHeldResultStop)).await;
+}
+
 #[tokio::test]
 async fn budget_completed_response_native_claim_cannot_revive_stopped_owner() {
     Box::pin(qualify(CompletionCase::NativeClaimStop)).await;
@@ -1204,6 +1211,7 @@ enum CompletionCase {
     ExternalStop,
     NativeClaimBeforeRecross,
     NativeHeldResultPause,
+    NativeHeldResultStop,
     NativeClaimDrop,
     NativeCaptureDrop,
     NativeClaimPause,
@@ -1468,10 +1476,52 @@ async fn assert_held_native_pause(
     waiting::browser_input(handle, primary, b"\x1b").await;
 }
 
+async fn assert_held_native_stop(
+    handle: &AsyncRuntimeSessionHandle,
+    primary: &mez_core::ids::ClientId,
+    turn: &str,
+) {
+    let reply = handle
+        .execute_agent_shell_command(primary.clone(), "/stop".into())
+        .await
+        .unwrap();
+    let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(reply["pane_id"], "%1");
+    assert_eq!(reply["kind"], "mutated");
+    assert_eq!(reply["command"], "stop");
+    let body = reply["body"].as_str().unwrap();
+    assert!(
+        body.starts_with(&format!("turn_id={turn} state=cancelled ")),
+        "{reply}"
+    );
+    assert_original_native_turn_stopped(handle, turn).await;
+}
+
+async fn assert_original_native_turn_stopped(handle: &AsyncRuntimeSessionHandle, turn: &str) {
+    let (state, (pending, claimed)) = handle
+        .provider_turn_state_and_ownership_for_tests(turn)
+        .await
+        .unwrap();
+    assert_eq!(state, Some(mez_agent::AgentTurnState::Interrupted));
+    assert!(
+        !pending && !claimed,
+        "stopped turn owns pending or claimed inference"
+    );
+    assert!(
+        handle
+            .pending_agent_provider_tasks()
+            .await
+            .unwrap()
+            .is_empty(),
+        "a successor is dispatchable after Stop"
+    );
+}
+
 async fn qualify(mode: CompletionCase) {
     // Share the policy and real worker setup with the budget-only control.
     let pause_while_held = mode == CompletionCase::NativeHeldResultPause;
-    let mode = if pause_while_held {
+    let stop_while_held = mode == CompletionCase::NativeHeldResultStop;
+    let mode = if pause_while_held || stop_while_held {
         CompletionCase::NativeClaimBeforeRecross
     } else {
         mode
@@ -1892,7 +1942,9 @@ async fn qualify(mode: CompletionCase) {
             drains.clone(),
         ));
         let mut joined = false;
-        let exercise = Box::pin(std::panic::AssertUnwindSafe(async {
+        // Keep the large exercise frame behind the pointer before the unwind
+        // adapter captures it. Cleanup still owns and polls the same exercise.
+        let exercise = std::panic::AssertUnwindSafe(Box::pin(async {
             // Begin publication only after the original request issued. Keep
             // policy unavailable through the first park and its rendered hold.
             let pending_policy = if late_draining {
@@ -2807,6 +2859,10 @@ async fn qualify(mode: CompletionCase) {
                                 Box::pin(assert_held_native_pause(&handle, &primary)).await;
                             }
                             Box::pin(settle_independent_title(&handle, &drains, &member, independent_title.take().unwrap())).await;
+                            if stop_while_held {
+                                Box::pin(assert_held_native_stop(&handle, &primary, &turn)).await;
+                                assert!(!native_owners.is_empty(), "Stop retired host worker custody before join");
+                            }
                             handle.execute_terminal_command(primary.clone(), "list-panes".into()).await.unwrap();
                             assert!(!monitor.is_finished(), "actor checks must not settle the held result");
                             release.send(()).map_err(|_| "original native result gate closed before release".to_owned())
@@ -2830,6 +2886,9 @@ async fn qualify(mode: CompletionCase) {
                         assert!(original_native_joined, "joined native monitor did not return the successful original result");
                         assert!(native_owners.is_empty(), "original monitor custody was not retired");
                     }
+                    if stop_while_held {
+                        Box::pin(assert_original_native_turn_stopped(&handle, &turn)).await;
+                    }
                     if mode == CompletionCase::NativeClaimBeforeRecross
                         && !handle.drain_hook_side_effects(64).await.unwrap().is_empty()
                     {
@@ -2846,7 +2905,7 @@ async fn qualify(mode: CompletionCase) {
                 }
             }
             Ok(published)
-        }).catch_unwind()).await;
+        })).catch_unwind().await;
         // Own and join the actual monitor before collecting producer drains.
         if !joined {
             if !worker.is_finished() {

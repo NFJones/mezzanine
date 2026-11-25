@@ -2039,6 +2039,20 @@ impl RuntimeSessionService {
         ))
     }
 
+    /// Reads exact provider ownership without applying dispatch eligibility filters.
+    #[cfg(test)]
+    pub(crate) fn provider_ownership_for_tests(&self, turn_id: &str) -> (bool, bool) {
+        (
+            self.agent
+                .pending_agent_provider_tasks
+                .iter()
+                .any(|id| id == turn_id),
+            self.agent
+                .claimed_agent_provider_tasks
+                .contains_key(turn_id),
+        )
+    }
+
     /// Runs the pending agent provider tasks operation for this subsystem.
     ///
     /// The function keeps parsing, state changes, and error propagation in
