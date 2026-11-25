@@ -1,7 +1,12 @@
 //! Real native membership and actor filesystem admission under writer ordering.
 //! These tests retain the original producer and retire it before fixture removal.
 
+use super::archive_storage::{checked, persist};
+use super::async_producer::ActorFixture;
 use super::*;
+use crate::host::async_runtime::native_filesystem::{
+    seal_joined_native_filesystem_archive, start_native_filesystem_producer,
+};
 use crate::storage::token_usage::TokenUsageStore;
 use crate::storage::token_usage::budget::policy_projection::{
     BudgetConfigPolicy, BudgetPolicyPublication,
@@ -33,6 +38,11 @@ fn cleanup(
 }
 
 async fn policy(store: &TokenUsageStore, limits: BudgetLimits) {
+    let publication = begin_policy(store, limits).await;
+    finish_policy(store, publication).await;
+}
+
+async fn begin_policy(store: &TokenUsageStore, limits: BudgetLimits) -> BudgetPolicyPublication {
     let store = store.clone();
     tokio::task::spawn_blocking(move || {
         let projection = store.budget_policy_projection().unwrap();
@@ -53,6 +63,15 @@ async fn policy(store: &TokenUsageStore, limits: BudgetLimits) {
             supersedes: None,
         };
         store.begin_budget_policy_publication(&publication).unwrap();
+        publication
+    })
+    .await
+    .unwrap()
+}
+
+async fn finish_policy(store: &TokenUsageStore, publication: BudgetPolicyPublication) {
+    let store = store.clone();
+    tokio::task::spawn_blocking(move || {
         store
             .reconcile_budget_policy_publication(&publication, &publication.proposed.digest)
             .unwrap();
@@ -112,6 +131,159 @@ async fn prepared() -> (Fixture, TokenUsageStore) {
         .permission_policy_mut()
         .set_approval_bypass(true);
     (fixture, store)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_filesystem_budget_drain_keeps_original_archive_obligation() {
+    let (mut fixture, store) = Box::pin(prepared()).await;
+    fixture.service.persistence.enable_transcript_adapter();
+    let turn = fixture.turn.turn_id.clone();
+    let attempt = fixture.queue();
+    let producer = attempt.root_producer().unwrap();
+    let actor = ActorFixture::new(fixture);
+    let zero_output = BudgetLimits {
+        input: mez_agent::token_budget::TokenLimit::Unlimited,
+        output: mez_agent::token_budget::TokenLimit::Limited(0),
+    };
+    let notice_count = || async {
+        actor
+            .handle
+            .render_client_view(
+                mez_mux::presentation::ClientViewRole::Primary,
+                mez_mux::layout::Size::new(160, 60).unwrap(),
+                crate::host::terminal::TerminalClientLoopConfig::default(),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .lines
+            .join("\n")
+            .matches("session token budget draining")
+            .count()
+    };
+    let refresh = || async {
+        assert!(
+            actor
+                .handle
+                .refresh_completion_budget_activity(&turn)
+                .await
+                .unwrap()
+        );
+    };
+    let exercised = Box::pin(
+        std::panic::AssertUnwindSafe(async {
+            policy(&store, zero_output).await;
+            assert!(
+                actor
+                    .handle
+                    .refresh_completion_budget_activity(&turn)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(notice_count().await, 0, "queued patch is not issued");
+            assert!(
+                !actor
+                    .handle
+                    .claim_native_filesystem_producer(producer.clone())
+                    .await
+                    .unwrap()
+            );
+            policy(&store, BudgetLimits::default()).await;
+            assert!(
+                actor
+                    .handle
+                    .claim_native_filesystem_producer(producer.clone())
+                    .await
+                    .unwrap()
+            );
+            policy(&store, zero_output).await;
+            assert!(
+                actor
+                    .handle
+                    .refresh_completion_budget_activity(&turn)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                notice_count().await,
+                1,
+                "issued dispatch still owns settlement"
+            );
+
+            let updating = begin_policy(&store, zero_output).await;
+            refresh().await;
+            finish_policy(&store, updating).await;
+            refresh().await;
+            assert_eq!(notice_count().await, 1, "unavailable policy is not a lift");
+
+            assert!(
+                start_native_filesystem_producer(actor.handle.clone(), &producer)
+                    .await
+                    .unwrap()
+            );
+            let source = checked(&actor, &producer).await;
+            assert!(
+                actor
+                    .handle
+                    .observe_native_filesystem_archive_storage(source)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            // Require a new notice, not the historical line from issuance.
+            policy(&store, BudgetLimits::default()).await;
+            refresh().await;
+            policy(&store, zero_output).await;
+            refresh().await;
+            assert_eq!(
+                notice_count().await,
+                2,
+                "joined result still needs its archive"
+            );
+            assert!(producer.transfer_acknowledgement().unwrap().is_none());
+
+            persist(&actor).await;
+            let storage = seal_joined_native_filesystem_archive(&actor.handle, &producer)
+                .await
+                .unwrap()
+                .unwrap();
+            let transfer = actor
+                .handle
+                .transfer_native_filesystem_producer(producer.clone(), storage.clone())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(transfer.acknowledges(&producer));
+            let repeated = actor
+                .handle
+                .transfer_native_filesystem_producer(producer.clone(), storage)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(repeated.acknowledges(&producer));
+            policy(&store, BudgetLimits::default()).await;
+            refresh().await;
+            policy(&store, zero_output).await;
+            refresh().await;
+            assert_eq!(notice_count().await, 2, "transferred receipt is retired");
+        })
+        .catch_unwind(),
+    )
+    .await;
+    producer.retire().await.unwrap();
+    let fixture = actor.finish().await;
+    if exercised.is_err() {
+        // Do not remove the original archive if its transfer was never proved.
+        exercised.unwrap();
+    }
+    let contents = fs::read(fixture.root.join("file")).unwrap();
+    let still_owned = fixture
+        .service
+        .retained_native_filesystem_producer(&attempt)
+        .is_some();
+    cleanup(fixture, producer, attempt, store);
+    assert_eq!(contents, b"native data\n");
+    assert!(!still_owned);
 }
 
 #[tokio::test(flavor = "current_thread")]

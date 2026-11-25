@@ -28,7 +28,7 @@ pub(crate) use policy_notice::RuntimeBudgetPolicyNotice;
 #[cfg(test)]
 pub(crate) use policy_notice::RuntimeBudgetPolicyRevision;
 
-pub(super) type RootKey = (String, String);
+pub(in crate::runtime::agent) type RootKey = (String, String);
 
 #[derive(Debug)]
 pub(super) struct CaptureFailure {
@@ -61,6 +61,7 @@ pub(super) struct RootActivity {
     pending: Option<Weak<()>>,
     observed: Option<BudgetAdmissionWaitState>,
     failure: Option<MezError>,
+    filesystem_drain_notified: bool,
 }
 
 /// Deny-only floor from the exact terminal receipt. A stale query may retire
@@ -586,6 +587,7 @@ impl RuntimeSessionService {
         let crossing = budgets.completion_crossings.get(&root);
         let was_exhausted = crossing.is_some() || state.exhausted();
         let mut policy_advanced = false;
+        let mut adopted = false;
         match observed {
             Ok(current) if crossing.is_some_and(|floor| !floor.covered_by(&current)) => {
                 // This query predates the settled crossing. It consumed only
@@ -614,6 +616,7 @@ impl RuntimeSessionService {
                     }
                     state.observed = Some(current);
                     state.failure = None;
+                    adopted = true;
                     budgets
                         .activity_capture_failures
                         .remove(&work.turn.conversation_id);
@@ -663,7 +666,52 @@ impl RuntimeSessionService {
         if expedited {
             self.reoffer_budget_persistence_work();
         }
+        if adopted {
+            self.present_budget_filesystem_drain(&root, &work.turn.pane_id);
+        }
         true
+    }
+
+    /// Positive component evidence only. No filesystem receipt means nothing
+    /// about other effects, required bookkeeping, or whole-root quiescence.
+    fn present_budget_filesystem_drain(&mut self, root: &RootKey, pane: &str) {
+        let pending = self.filesystem_budget_settlement_pending(root);
+        let activity = &mut self.agent.budget_memberships.activity;
+        let Some(state) = activity.get_mut(root) else {
+            return;
+        };
+        if !pending {
+            state.filesystem_drain_notified = false;
+            return;
+        }
+        // Unavailable policy is not a lift. Keep the last notification for
+        // the same pending settlement until a qualified within-limit read.
+        if state
+            .observed
+            .as_ref()
+            .and_then(|read| read.limits)
+            .is_none()
+        {
+            return;
+        }
+        if !state.exhausted() {
+            state.filesystem_drain_notified = false;
+            return;
+        }
+        if !state.filesystem_drain_notified
+            && self
+                .append_agent_status_text_to_terminal_buffer(
+                    pane,
+                    &format!(
+                        "agent: session token budget draining; root {}; original filesystem settlement pending",
+                        root.1
+                    ),
+                )
+                .is_ok()
+            && let Some(state) = self.agent.budget_memberships.activity.get_mut(root)
+        {
+            state.filesystem_drain_notified = true;
+        }
     }
 
     /// Only descriptive actor metadata is reclaimed, and only under pressure.

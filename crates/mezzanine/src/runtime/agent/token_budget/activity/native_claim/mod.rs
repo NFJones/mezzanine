@@ -1272,6 +1272,7 @@ impl RuntimeSessionService {
             return Ok(false);
         }
         let turn = read.work.turn.turn_id.clone();
+        let budget_root = super::key(&read.work.owner.member);
         let transaction_ok = read.observed.is_ok();
         if !self.apply_budget_activity_read(*read)
             || !transaction_ok
@@ -1289,6 +1290,7 @@ impl RuntimeSessionService {
                 attempt,
                 &offer,
                 &reservation.intent,
+                budget_root,
             )?;
             // Closing may retain an issued dispatch yet report false. Only the
             // actual actor issuance, not its acceptance reply, consumes authority.

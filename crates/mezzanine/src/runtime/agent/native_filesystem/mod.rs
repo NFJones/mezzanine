@@ -287,6 +287,7 @@ impl RuntimeSessionService {
         attempt: &NativeFilesystemAttempt,
         offer: &std::sync::Weak<NativeFilesystemWork>,
         budget: &crate::runtime::RuntimeBudgetEffectClaim,
+        budget_root: super::token_budget::activity::RootKey,
     ) -> Result<Option<RuntimeNativeFilesystemDispatch>> {
         let Some(work) = self.agent.native_filesystem_actions.queued(attempt) else {
             return Ok(None);
@@ -297,13 +298,13 @@ impl RuntimeSessionService {
         {
             return Ok(None);
         }
-        self.claim_native_filesystem_action_inner(attempt, Some(budget))
+        self.claim_native_filesystem_action_inner(attempt, Some(budget_root))
     }
 
     fn claim_native_filesystem_action_inner(
         &mut self,
         attempt: &NativeFilesystemAttempt,
-        budget: Option<&crate::runtime::RuntimeBudgetEffectClaim>,
+        budget: Option<super::token_budget::activity::RootKey>,
     ) -> Result<Option<RuntimeNativeFilesystemDispatch>> {
         self.ensure_completion_admission_open()?;
         let Some(work) = self.agent.native_filesystem_actions.queued(attempt) else {
@@ -403,7 +404,8 @@ impl RuntimeSessionService {
                 .native_filesystem_actions
                 .claim(attempt, scopes)?;
             if let Some(dispatch) = &dispatch
-                && let Err(error) = self.filesystem_completion_issued(attempt, &dispatch.work)
+                && let Err(error) =
+                    self.filesystem_completion_issued(attempt, &dispatch.work, budget)
             {
                 // Dispatch is still local: no producer could have started.
                 // Retain that positive evidence before reporting an invariant

@@ -12,6 +12,7 @@
 
 use super::*;
 use crate::runtime::agent::native_filesystem::{NativeFilesystemAttempt, NativeFilesystemWork};
+use crate::runtime::agent::token_budget::activity::RootKey;
 use crate::runtime::processes::native_patch::worker::NativePatchWorkerOutcome;
 use std::sync::Arc;
 
@@ -97,6 +98,8 @@ pub(super) struct FilesystemCompletionReceipt {
     pub(super) attempt: NativeFilesystemAttempt,
     /// Exact immutable admitted metadata until remaining transfer gates finish.
     work: Arc<NativeFilesystemWork>,
+    /// Original writer-qualified root; queued work has no issued obligation.
+    budget_root: Option<RootKey>,
     /// Original raw result until canonical execution has accepted its facts.
     raw: Option<Arc<NativePatchWorkerOutcome>>,
     /// Actual entered/accepted projection boundary, not inferred from a result.
@@ -312,6 +315,7 @@ impl RuntimeSessionService {
                 owner,
                 attempt: attempt.clone(),
                 work,
+                budget_root: None,
                 raw: None,
                 phase: FilesystemCompletionPhase::Queued,
                 completed_hooks: self
@@ -358,19 +362,21 @@ impl RuntimeSessionService {
         &mut self,
         attempt: &NativeFilesystemAttempt,
         work: &Arc<NativeFilesystemWork>,
+        budget_root: Option<RootKey>,
     ) -> Result<()> {
         let key = self.filesystem_completion_key(attempt)?;
         let receipt = self
             .agent
             .completion_settlements
             .filesystem
-            .get(&key)
+            .get_mut(&key)
             .ok_or_else(|| MezError::invalid_state("filesystem issued receipt disappeared"))?;
         if receipt.phase != FilesystemCompletionPhase::Queued || !Arc::ptr_eq(&receipt.work, work) {
             return Err(MezError::conflict(
                 "filesystem issued original owner changed",
             ));
         }
+        receipt.budget_root = budget_root;
         self.filesystem_completion_phase(&key, FilesystemCompletionPhase::Issued)?;
         self.record_completion_issued_attempt(&key.0, &key.1, &key.2)
     }
@@ -495,6 +501,19 @@ impl RuntimeSessionService {
             .filesystem
             .values()
             .any(|receipt| receipt.owner.turn_id == turn_id)
+    }
+
+    /// Positive root-scoped evidence until the original receipt transfers.
+    /// Absence is not a whole-root quiescence proof.
+    pub(in crate::runtime::agent) fn filesystem_budget_settlement_pending(
+        &self,
+        root: &RootKey,
+    ) -> bool {
+        self.agent
+            .completion_settlements
+            .filesystem
+            .values()
+            .any(|receipt| receipt.budget_root.as_ref() == Some(root))
     }
 
     /// Reports issued/observed work that cannot be erased by forced retirement.
