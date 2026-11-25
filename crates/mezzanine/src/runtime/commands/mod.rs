@@ -988,9 +988,27 @@ impl RuntimeSessionService {
         pane_id: &str,
         input: &str,
     ) -> Result<AgentShellCommandOutcome> {
+        self.execute_agent_shell_loop_command_with_origin(pane_id, input, false)
+    }
+
+    /// Macro delivery owns the loop request, but not an executable submit hook.
+    pub(in crate::runtime) fn execute_macro_step_loop_command(
+        &mut self,
+        pane_id: &str,
+        input: &str,
+    ) -> Result<AgentShellCommandOutcome> {
+        self.execute_agent_shell_loop_command_with_origin(pane_id, input, true)
+    }
+
+    fn execute_agent_shell_loop_command_with_origin(
+        &mut self,
+        pane_id: &str,
+        input: &str,
+        automatic: bool,
+    ) -> Result<AgentShellCommandOutcome> {
         let work = self.capture_loop_source_work(pane_id, input, None)?;
         let read = work.execute()?;
-        self.adopt_loop_source(&work, &read)
+        self.adopt_loop_source(&work, &read, automatic)
     }
 
     /// Starts only from an explicitly supplied source result. This boundary
@@ -1002,6 +1020,7 @@ impl RuntimeSessionService {
         parent_frozen_replay: Option<crate::runtime::control::RuntimeFrozenReplayHistory>,
         parent_history: Option<crate::runtime::control::RuntimeAgentTranscriptContext>,
         parent_objective: Option<&str>,
+        automatic: bool,
     ) -> Result<AgentShellCommandOutcome> {
         let invocation = parse_slash_command(input)?.ok_or_else(|| {
             MezError::invalid_args("loop command must be submitted as an agent slash command")
@@ -1095,21 +1114,20 @@ impl RuntimeSessionService {
             pane_id,
             mez_core::presentation::PresentationOccurrenceBasis::LocalAcceptance,
         );
-        let started =
-            match self.start_agent_loop_work_turn_with_history(pane_id, parent_history, false) {
-                Ok(started) => started,
-                Err(error) => {
-                    if let Some(state) = self.agent_loop_state(pane_id).cloned() {
-                        self.restore_agent_loop_parent_conversation(
-                            pane_id,
-                            &state,
-                            parent_objective,
-                        )?;
-                        self.remove_agent_loop_state_by_id(&state.loop_id);
-                    }
-                    return Err(error);
+        let started = match self.start_agent_loop_work_turn_with_history(
+            pane_id,
+            parent_history,
+            automatic,
+        ) {
+            Ok(started) => started,
+            Err(error) => {
+                if let Some(state) = self.agent_loop_state(pane_id).cloned() {
+                    self.restore_agent_loop_parent_conversation(pane_id, &state, parent_objective)?;
+                    self.remove_agent_loop_state_by_id(&state.loop_id);
                 }
-            };
+                return Err(error);
+            }
+        };
         self.with_presentation_entry(pane_id, prompt_entry, |service| {
             service.append_agent_user_prompt_to_terminal_buffer(pane_id, input)
         })?;

@@ -807,6 +807,17 @@ async fn qualify_join_during_hold(next: Next, resume: bool, resume_before_join: 
         let config_path = root.0.as_ref().unwrap().join("config.toml");
         let mixed = matches!(next, Next::MacroAndSpawn | Next::MacroSettlesFirst | Next::LoopAndSpawn);
         let loop_send = next == Next::LoopAndSpawn;
+        if loop_send {
+            let mut layers = service.config_layers().to_vec();
+            assert!(layers[0].text.contains("shell_mode=\"native\""));
+            layers[0].text = layers[0].text.replace("shell_mode=\"native\"", "shell_mode=\"pane\"");
+            layers[0].text.push_str(
+                "\n[hooks.macro_loop_submit_fixture]\nevent=\"user_prompt_submit\"\nprogram=\"/bin/true\"\n",
+            );
+            service.replace_config_layers_async(layers).await.unwrap();
+            service.clear_agent_shell_mode_override("%1");
+            service.use_hook_effect_adapter();
+        }
         let spawn_slot = usize::from(mixed);
         if mixed {
             let setup = parsed_execution(&dispatch, serde_json::json!([
@@ -868,7 +879,19 @@ async fn qualify_join_during_hold(next: Next, resume: bool, resume_before_join: 
             let RuntimeBudgetNativeClaimPreparation::Work(query) = service.prepare_budget_metadata_phase(&send) else { panic!("macro send query") };
             let grant = tokio::task::spawn_blocking(move || query.execute()).await.unwrap();
             assert!(grant.writer_claimed_for_tests());
+            if loop_send {
+                policy(&store, &member, TokenLimit::Limited(0), TokenLimit::Unlimited).await;
+            }
             assert!(Box::pin(service.finish_budget_inline_phase(*grant)).await.unwrap());
+            if loop_send {
+                assert!(
+                    !service.drain_program_hook_transition().side_effects.iter().any(|effect| matches!(effect,
+                        RuntimeSideEffect::RunProgramHook { plan, .. } if plan.hook_id == "macro_loop_submit_fixture"
+                    )),
+                    "a claimed macro send cannot start an independent loop submit hook"
+                );
+                policy(&store, &member, TokenLimit::Unlimited, TokenLimit::Unlimited).await;
+            }
         }
         let first = take_offer(&mut service);
         let RuntimeBudgetNativeClaimPreparation::Work(query) = service.prepare_budget_metadata_phase(&first) else { panic!("first spawn query") };

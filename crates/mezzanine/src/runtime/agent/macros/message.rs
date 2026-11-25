@@ -224,7 +224,7 @@ impl RuntimeSessionService {
             parsed_command.as_ref(),
             Ok(Some(AgentShellCommandOutcome::RequiresRuntime { command, .. })) if command == "loop"
         ) {
-            let loop_outcome = match self.execute_agent_shell_loop_command(child_pane_id, payload) {
+            let loop_outcome = match self.execute_macro_step_loop_command(child_pane_id, payload) {
                 Ok(outcome) => outcome,
                 Err(error) => {
                     return Ok(Some(ActionResult::failed(

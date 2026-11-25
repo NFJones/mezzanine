@@ -372,10 +372,11 @@ impl RuntimeSessionService {
     }
 
     /// No source lookup is allowed after the worker result reaches this owner.
-    pub(crate) fn adopt_loop_source(
+    pub(super) fn adopt_loop_source(
         &mut self,
         work: &LoopSourceWork,
         read: &LoopSourceRead,
+        automatic: bool,
     ) -> Result<AgentShellCommandOutcome> {
         if work.inner.continuation.is_some() {
             return Err(MezError::conflict(
@@ -418,6 +419,7 @@ impl RuntimeSessionService {
             read.frozen.clone(),
             read.history.clone(),
             read.objective.as_deref(),
+            automatic,
         )
     }
 
@@ -430,7 +432,7 @@ impl RuntimeSessionService {
             RuntimeAgentCommandAsyncOutcome as Outcome, RuntimeAgentCommandPrepared as Prepared,
         };
         let result = match &work.prepared {
-            Prepared::LoopSource(source) => self.adopt_loop_source(source, read),
+            Prepared::LoopSource(source) => self.adopt_loop_source(source, read, false),
             _ => Err(MezError::conflict(
                 "loop result reached another command family",
             )),
