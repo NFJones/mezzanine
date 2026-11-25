@@ -2875,7 +2875,8 @@ async fn qualify(mode: CompletionCase) {
                         .map_err(|_| "original native monitor did not finish".to_owned())?.unwrap();
                     let original_native_joined = matches!(&result,
                         Ok((_, Ok(Some((RuntimeEvent::NativeShell(outcome), _)))))
-                            if outcome.turn_id == turn && &outcome.action_id == action && outcome.result.is_ok());
+                            if outcome.turn_id == turn && &outcome.action_id == action
+                                && outcome.result.is_ok() && outcome.direct_workload_cleanup_verified);
                     let recorded = Box::pin(record_owned_agent_provider_worker(result, &handle, &mut report, &mut native_owners, &drains)).await;
                     if mode == CompletionCase::MonitorError
                         && (native_owners.is_empty() || native_finished.load(Ordering::SeqCst)) {
@@ -2883,7 +2884,7 @@ async fn qualify(mode: CompletionCase) {
                     }
                     recorded.map_err(|error| error.to_string())?;
                     if mode == CompletionCase::NativeClaimBeforeRecross {
-                        assert!(original_native_joined, "joined native monitor did not return the successful original result");
+                        assert!(original_native_joined, "joined native monitor did not return the successful original result with verified direct workload cleanup");
                         assert!(native_owners.is_empty(), "original monitor custody was not retired");
                     }
                     if stop_while_held {

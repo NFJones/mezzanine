@@ -163,6 +163,7 @@ impl NativeWorkerOwner {
                 sandbox_capability: None,
                 capability_probe_only: self.identity.capability_probe_only,
                 launch_counts: None,
+                direct_workload_cleanup_verified: false,
                 result: Err(RuntimeNativeShellFailure {
                     kind: "invalid_state".into(),
                     message: message.into(),

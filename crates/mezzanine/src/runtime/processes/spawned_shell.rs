@@ -29,7 +29,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -471,8 +471,10 @@ impl SpawnedChildReaders {
 
 /// Owner-only command and artifact files prepared for one native launch.
 struct MaterializedShellLaunch {
-    /// Canonical private directory removed after every completion path.
+    /// Canonical cleanup pathname, which may no longer name the owner.
     directory: PathBuf,
+    /// Pins the original directory across workload execution and cleanup.
+    directory_owner: fs::File,
     /// Canonical command-file path substituted into typed argv.
     command_file: PathBuf,
     /// Canonical artifact paths keyed by validated launch ids.
@@ -480,16 +482,31 @@ struct MaterializedShellLaunch {
 }
 
 impl MaterializedShellLaunch {
-    /// Removes every launch file through its private owner directory.
-    fn cleanup(&self) {
-        let _ = fs::remove_dir_all(&self.directory);
+    /// Skip known replacements. The name check alone is not atomic with
+    /// removal; only the pinned directory's post-removal metadata can attest
+    /// that the original was unlinked. This says nothing about files moved or
+    /// linked outside it.
+    fn cleanup(&self) -> bool {
+        let (Ok(owned), Ok(named)) = (
+            self.directory_owner.metadata(),
+            fs::symlink_metadata(&self.directory),
+        ) else {
+            return false;
+        };
+        if !named.is_dir() || (owned.dev(), owned.ino()) != (named.dev(), named.ino()) {
+            return false;
+        }
+        fs::remove_dir_all(&self.directory).is_ok()
+            && self
+                .directory_owner
+                .metadata()
+                .is_ok_and(|after| after.nlink() == 0)
     }
 }
 
 impl Drop for MaterializedShellLaunch {
-    /// Removes launch files even when execution fails or unwinds so staging
-    /// artifacts cannot outlive the launch that owns them. Cleanup is
-    /// idempotent because the directory may already have been removed.
+    /// Attempts removal on failure or unwind too. This best-effort retry is
+    /// not reported as verified cleanup by the original outcome.
     fn drop(&mut self) {
         self.cleanup();
     }
@@ -715,6 +732,15 @@ impl SpawnedShellExecutor {
                 "spawned shell execution could not canonicalize its launch directory: {error}"
             ))
         })?;
+        let directory_owner = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(&directory)
+            .map_err(|error| {
+                MezError::invalid_state(format!(
+                    "spawned shell execution could not pin its launch directory: {error}"
+                ))
+            })?;
         let command_file = directory.join("command");
         let mut content = transaction.command.clone();
         if !content.ends_with('\n') {
@@ -756,6 +782,7 @@ impl SpawnedShellExecutor {
         }
         Ok(MaterializedShellLaunch {
             directory,
+            directory_owner,
             command_file,
             artifacts,
         })
@@ -1355,6 +1382,7 @@ fn execute_native_shell_dispatch_inner(
     let mut executor = SpawnedShellExecutor::with_interrupted(context, cancellation.flag());
     executor.launch_reason = launch_reason;
     let mut sandbox_capability = None;
+    let mut direct_workload_cleanup_verified = false;
     let result = if executor.interrupted.load(Ordering::SeqCst) {
         Err(MezError::conflict(
             "native shell dispatch was cancelled before startup",
@@ -1403,7 +1431,12 @@ fn execute_native_shell_dispatch_inner(
                                     sandbox_backend,
                                 )
                             });
-                        materialized.cleanup();
+                        // A successful collection reached an exact direct-child wait
+                        // and joined all readers. Do not infer this from the action's
+                        // status, a probe result, or an executor/monitor return alone.
+                        let launch_directory_removed = materialized.cleanup();
+                        direct_workload_cleanup_verified =
+                            result.is_ok() && launch_directory_removed;
                         result
                     })
             })
@@ -1422,6 +1455,7 @@ fn execute_native_shell_dispatch_inner(
         sandbox_capability: sandbox_capability.map(Box::new),
         capability_probe_only,
         launch_counts: executor.launches.snapshot(),
+        direct_workload_cleanup_verified,
         result,
     }
 }
@@ -2048,7 +2082,58 @@ mod tests {
         dispatch.cancellation.cancel();
         let outcome = execute_native_shell_dispatch(dispatch);
         assert!(outcome.result.is_err());
+        assert!(!outcome.direct_workload_cleanup_verified);
         assert!(outcome.launch_counts.unwrap_or_default().is_empty());
+    }
+
+    /// Nonzero exit is an unsuccessful command, not unproved direct cleanup.
+    /// Conversely, an OK probe-only outcome knows nothing about workload cleanup.
+    #[test]
+    fn native_dispatch_cleanup_evidence_is_not_the_command_status() {
+        let outcome = execute_native_shell_dispatch(dispatch_with_probe("exit 7", None));
+        assert_eq!(outcome.result.unwrap().exit_code, Some(7));
+        assert!(outcome.direct_workload_cleanup_verified);
+
+        let mut dispatch = dispatch_with_probe("exit 7", None);
+        dispatch.capability_probe_only = true;
+        let outcome = execute_native_shell_dispatch(dispatch);
+        assert!(outcome.result.is_ok());
+        assert!(!outcome.direct_workload_cleanup_verified);
+    }
+
+    /// Renaming the original launch directory does not retire it. Neither the
+    /// explicit cleanup nor its Drop fallback should remove a known replacement.
+    #[test]
+    fn native_launch_cleanup_leaves_replaced_path_unproved() {
+        let executor = SpawnedShellExecutor::new(test_context());
+        let root = std::env::temp_dir().join(format!(
+            "mez-launch-directory-replacement-{:032x}",
+            rand::random::<u128>()
+        ));
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700).create(&root).unwrap();
+        let checked = (|| -> Result<_> {
+            let path = root.join("launch");
+            let moved = root.join("original");
+            builder.create(&path)?;
+            let request = request("exit 0", None);
+            let launch = executor.materialize_launch_in_directory(&request.transaction, &path)?;
+            fs::rename(&path, &moved)?;
+            builder.create(&path)?;
+            fs::write(path.join("replacement"), b"replacement")?;
+            let verified = launch.cleanup();
+            drop(launch);
+            Ok((
+                verified,
+                fs::read(moved.join("command")),
+                fs::read(path.join("replacement")),
+            ))
+        })();
+        fs::remove_dir_all(&root).unwrap();
+        let (verified, command, replacement) = checked.unwrap();
+        assert!(!verified);
+        assert_eq!(command.unwrap(), b"exit 0\n");
+        assert_eq!(replacement.unwrap(), b"replacement");
     }
 
     /// A dispatch owner can stop a running child before its delayed write.

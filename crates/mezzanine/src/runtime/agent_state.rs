@@ -213,6 +213,12 @@ pub(crate) struct RuntimeNativeShellOutcome {
     /// Direct launch evidence; None means unavailable, not zero launches.
     pub(crate) launch_counts:
         Option<Vec<crate::runtime::processes::launch_accounting::NativeLaunchCount>>,
+    /// Positive evidence for the direct workload only: observed child reap,
+    /// joined capture readers, and successful removal of its launch directory.
+    /// False means unproved by this outcome, not necessarily still running.
+    /// This does not attest probe/lease cleanup, descendant exit, host join,
+    /// result adoption, or durable settlement.
+    pub(crate) direct_workload_cleanup_verified: bool,
     /// Normalized shell output or a typed worker failure.
     pub(crate) result: std::result::Result<ShellExecutionOutput, RuntimeNativeShellFailure>,
 }
