@@ -74,6 +74,87 @@ async fn budget_completed_response_approved_ready_pane_refuses_native_redispatch
     Box::pin(qualify(CompletionCase::PaneApprovalModeChanged)).await;
 }
 
+/// An unsupported staged pane patch must not consume a pending human decision.
+#[tokio::test]
+async fn budget_completed_response_pane_patch_approval_stays_pending() {
+    Box::pin(qualify(CompletionCase::PanePatchApproval)).await;
+}
+
+async fn assert_pane_patch_approval_stays_pending(
+    handle: &crate::host::async_runtime::AsyncRuntimeSessionHandle,
+    primary: &mez_core::ids::ClientId,
+    instance: &crate::runtime::PaneProcessInstance,
+    turn: &str,
+) {
+    let pending = pane_approval_control(
+        handle,
+        primary,
+        "approval/list",
+        serde_json::json!({"state":"pending"}),
+    )
+    .await;
+    let [request] = pending["result"]["approvals"]
+        .as_array()
+        .unwrap()
+        .as_slice()
+    else {
+        panic!("expected one pending pane patch approval: {pending}");
+    };
+    assert_eq!(request["action_kind"], "apply_patch");
+    for (key, change_mode) in [("patch-in-pane", false), ("patch-after-mode-change", true)] {
+        if change_mode {
+            let mode = Box::pin(
+                handle.execute_agent_shell_command(primary.clone(), "/shell-mode native".into()),
+            )
+            .await
+            .unwrap();
+            assert!(mode.contains("effective=native"), "{mode}");
+        }
+        let decision = pane_approval_control(
+            handle,
+            primary,
+            "approval/decide",
+            serde_json::json!({
+                "approval_id":request["id"], "decision":"approve", "idempotency_key":key
+            }),
+        )
+        .await;
+        assert!(
+            decision["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("pane patch approval is unavailable")),
+            "{decision}"
+        );
+        let after = pane_approval_control(
+            handle,
+            primary,
+            "approval/list",
+            serde_json::json!({"state":"pending"}),
+        )
+        .await;
+        assert_eq!(after["result"]["approvals"], pending["result"]["approvals"]);
+        assert!(
+            handle
+                .drain_pane_process_io_side_effects(instance.clone(), 64)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !handle
+                .drain_runtime_side_effects(256)
+                .await
+                .unwrap()
+                .iter()
+                .any(|effect| match effect {
+                    RuntimeSideEffect::DispatchNativeShellAction { turn_id, .. } => turn_id == turn,
+                    RuntimeSideEffect::DispatchNativeFilesystemAction { .. } => true,
+                    _ => false,
+                })
+        );
+    }
+}
+
 async fn assert_pane_approval_refuses_native_redispatch(
     handle: &crate::host::async_runtime::AsyncRuntimeSessionHandle,
     primary: &mez_core::ids::ClientId,
@@ -1040,6 +1121,7 @@ enum CompletionCase {
     PaneApprovalDirectoryChanged,
     PaneApprovalSiblings,
     PaneApprovalModeChanged,
+    PanePatchApproval,
     ClaimRecross,
     ClaimWriterContention,
     ExternalWriterContention,
@@ -1132,12 +1214,16 @@ async fn qualify(mode: CompletionCase) {
     let change_directory = mode == CompletionCase::PaneApprovalDirectoryChanged;
     let competing_slots = mode == CompletionCase::PaneApprovalSiblings;
     let change_shell_mode = mode == CompletionCase::PaneApprovalModeChanged;
+    let pane_patch_approval = mode == CompletionCase::PanePatchApproval;
     let ready_approval = mode == CompletionCase::PaneApprovalReady
         || detach_decider
         || change_directory
         || competing_slots
         || change_shell_mode;
-    let pane_approval = mode == CompletionCase::PaneApproval || replace_approval || ready_approval;
+    let pane_approval = mode == CompletionCase::PaneApproval
+        || replace_approval
+        || ready_approval
+        || pane_patch_approval;
     let resolver_hook = mode == CompletionCase::PaneResolutionHook;
     let pane_resolution = mode == CompletionCase::PaneResolution || resolver_hook;
     let pane_capability = mode == CompletionCase::PaneCapability;
@@ -1156,6 +1242,7 @@ async fn qualify(mode: CompletionCase) {
             | CompletionCase::PaneApprovalDirectoryChanged
             | CompletionCase::PaneApprovalSiblings
             | CompletionCase::PaneApprovalModeChanged
+            | CompletionCase::PanePatchApproval
             | CompletionCase::ClaimRecross
             | CompletionCase::ClaimWriterContention
             | CompletionCase::ExternalWriterContention
@@ -1450,6 +1537,8 @@ async fn qualify(mode: CompletionCase) {
         } else if let Some(url) = external_url {
             serde_json::json!({"rationale":"fixture", "actions":[{"type":"fetch_url", "url":url}]})
                 .to_string()
+        } else if pane_patch_approval {
+            serde_json::json!({"rationale":"fixture", "actions":[{"type":"apply_patch", "patch":"*** Begin Patch\n*** Add File: retained-candidate-count\n+x\n*** End Patch"}]}).to_string()
         } else if competing_slots {
             serde_json::json!({"rationale":"fixture", "actions":[
                 {"type":"shell_command", "summary":"First pending command", "command":command},
@@ -1643,6 +1732,11 @@ async fn qualify(mode: CompletionCase) {
                             execution.response.action_batch.as_ref().is_some_and(|batch|
                                 batch.actions.len() == 1 && matches!(&batch.actions[0].payload,
                                     mez_agent::AgentActionPayload::FetchUrl { url, .. } if Some(url) == expected_external_url.as_ref()))
+                        } else if pane_patch_approval {
+                            execution.response.action_batch.as_ref().is_some_and(|batch|
+                                batch.actions.len() == 1 && matches!(&batch.actions[0].payload,
+                                    mez_agent::AgentActionPayload::ApplyPatch { patch, strip: None }
+                                    if patch == "*** Begin Patch\n*** Add File: retained-candidate-count\n+x\n*** End Patch"))
                         } else { execution.response.action_batch.is_some() && execution.response.raw_text.contains("retained-native-candidate") })
                 }
                 _ => false,
@@ -1713,13 +1807,18 @@ async fn qualify(mode: CompletionCase) {
                 let expected = mode != CompletionCase::StopBeforeAdoption;
                 if (adopted.applied > 0) != expected { return Err("original Completed adoption disposition changed".to_owned()); }
                 if let Some((instance, process)) = &pane {
+                    if pane_patch_approval {
+                        Box::pin(settle_external_fixture_bookkeeping(&handle)).await.map_err(|error| error.to_string())?;
+                        Box::pin(assert_pane_patch_approval_stays_pending(&handle, &primary, instance, &turn)).await;
+                        return Ok(published);
+                    }
                     // Keep the pane-only approval and resolver checks out of
                     // the shared completion fixture's inline polling state.
                     return Box::pin(async {
                     if pane_approval {
                         Box::pin(settle_external_fixture_bookkeeping(&handle)).await.map_err(|error| error.to_string())?;
                         Box::pin(handle.refresh_held_provider_budget_activity()).await.unwrap();
-                        assert!(handle.drain_pane_process_io_side_effects(instance.clone(), 64).await.unwrap().is_empty());
+                        assert!(Box::pin(handle.drain_pane_process_io_side_effects(instance.clone(), 64)).await.unwrap().is_empty());
                         if change_directory || competing_slots {
                             let operation = crate::storage::token_usage::budget::operations::BudgetPolicyOperation {
                                 id: crate::storage::token_usage::new_token_usage_event_id(),
@@ -1740,15 +1839,15 @@ async fn qualify(mode: CompletionCase) {
                         };
                         assert_eq!(request["action_kind"], "shell_command");
                         if replace_approval {
-                            handle.replace_budget_readiness_command_for_tests(&turn, "printf replacement".into()).await.unwrap();
+                            Box::pin(handle.replace_budget_readiness_command_for_tests(&turn, "printf replacement".into())).await.unwrap();
                         }
                         let decision = Box::pin(pane_approval_control(&handle, &primary, "approval/decide", serde_json::json!({
                             "approval_id":request["id"], "decision":"approve", "idempotency_key":"budget-pane-approval"
                         }))).await;
                         if replace_approval {
                             Box::pin(handle.refresh_held_provider_budget_activity()).await.unwrap();
-                            assert!(handle.drain_pane_process_io_side_effects(instance.clone(), 64).await.unwrap().is_empty());
-                            assert!(!handle.drain_timer_side_effects(64).await.unwrap().iter().any(|effect| matches!(effect,
+                            assert!(Box::pin(handle.drain_pane_process_io_side_effects(instance.clone(), 64)).await.unwrap().is_empty());
+                            assert!(!Box::pin(handle.drain_timer_side_effects(64)).await.unwrap().iter().any(|effect| matches!(effect,
                                 RuntimeSideEffect::ScheduleTimer { key, .. }
                                     if key.kind == crate::runtime::RuntimeTimerKind::ReadinessProbe
                             )));
@@ -2460,6 +2559,7 @@ async fn qualify(mode: CompletionCase) {
                     | CompletionCase::PaneApprovalDirectoryChanged
                     | CompletionCase::PaneApprovalSiblings
                     | CompletionCase::PaneApprovalModeChanged
+                    | CompletionCase::PanePatchApproval
                     | CompletionCase::MonitorError
                     | CompletionCase::NativeClaimPause
                     | CompletionCase::NativeClaimStop

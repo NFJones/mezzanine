@@ -2932,6 +2932,37 @@ fn pending_approval_request(
     }
 }
 
+/// A prompt-publication failure can leave a pending request without its
+/// continuation reference. That record alone cannot authorize a patch.
+#[test]
+fn runtime_budget_patch_approval_without_origin_stays_pending() {
+    let mut service = test_runtime_service();
+    let primary = service
+        .attach_primary("primary", true, Size::new(120, 14).unwrap(), 120)
+        .unwrap();
+    service.enable_runtime_budget_membership_for_tests();
+    let mut request = pending_approval_request("agent-%1", "%1", "apply_patch");
+    request.action_kind = "apply_patch".into();
+    // Queue the public request without the continuation normally installed
+    // after prompt publication. Exercise the real decision ingress below.
+    let approval_id = service.queue_blocked_approval(request).unwrap();
+    let response = service.dispatch_runtime_control_body(
+        &serde_json::json!({
+            "jsonrpc":"2.0", "id":"missing-patch-origin", "method":"approval/decide",
+            "params": {"approval_id":approval_id, "decision":"approve", "idempotency_key":"missing-patch-origin"}
+        }).to_string(),
+        &primary,
+    );
+    let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+    assert!(response.get("error").is_some(), "{response}");
+    let retained = service.blocked_approvals().get(&approval_id).unwrap();
+    assert_eq!(
+        retained.state,
+        mez_agent::permissions::BlockedApprovalState::Pending
+    );
+    assert_eq!(retained.decision, None);
+}
+
 /// Verifies `/show-approvals` projects the live cross-agent queue and routes
 /// approve-once and deny hotkeys through the canonical decision boundary.
 ///

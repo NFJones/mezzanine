@@ -67,6 +67,18 @@ impl RuntimeSessionService {
                     return runtime_json_rpc_error(&request.id, error.kind(), error.message());
                 }
             };
+            if runtime_approval_decision_name_to_kind(&decision) == Some(ApprovalDecision::Approve)
+                && self.session.is_attached_primary(caller_client_id)
+                && self
+                    .blocked_approvals()
+                    .get(&approval_id)
+                    .is_some_and(|request| {
+                        request.state == mez_agent::permissions::BlockedApprovalState::Pending
+                    })
+                && let Err(error) = self.check_budget_pane_patch_approval(&approval_id)
+            {
+                return runtime_json_rpc_error(&request.id, error.kind(), error.message());
+            }
             if matches!(
                 requested_scope,
                 None | Some(ApprovalDecisionScopePersistence::Once)

@@ -16982,6 +16982,10 @@ renewing the original finite deadline. A genuine earlier claim authorizes initia
 whole-patch issuance, not new endpoint permission: existing fresh scope, source,
 hook and commit leases remain mandatory. Later numeric exhaustion MUST NOT cancel
 that issued patch; its original effects, receipts and archive custody still settle.
+A pane-origin patch that requires approval has no staged approval-bound read or
+write path. Approving it MUST be refused before consuming the pending decision,
+even if the pane has switched to native mode since the proposal. This does not
+change native patch approval or authorize a fallback dispatch.
 Other families' atomic claim fencing, draining/quiescence proof, every inline
 action boundary and automatic release remain required before production activation.
 

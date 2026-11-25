@@ -102,6 +102,27 @@ impl RuntimeSessionService {
             });
     }
 
+    /// A pane-origin patch has no staged approval-bound read/write claim path.
+    /// Its recorded proposal domain stays authoritative across mode changes.
+    pub(crate) fn check_budget_pane_patch_approval(&self, approval_id: &str) -> Result<()> {
+        if self.runtime_budget_assembly_enabled()
+            && self
+                .blocked_approvals()
+                .get(approval_id)
+                .is_some_and(|request| request.action_kind == "apply_patch")
+            && self
+                .agent
+                .blocked_agent_approval_refs
+                .get(approval_id)
+                .is_none_or(|reference| !reference.native_filesystem_domain)
+        {
+            return Err(MezError::conflict(
+                "pane patch approval is unavailable with staged token budgets",
+            ));
+        }
+        Ok(())
+    }
+
     /// Refuse a stale once-only proposal before consuming the human decision.
     pub(crate) fn check_budget_pane_approval_context(&self, approval_id: &str) -> Result<()> {
         let Some(reference) = self.agent.blocked_agent_approval_refs.get(approval_id) else {
@@ -909,7 +930,9 @@ impl RuntimeSessionService {
         approval_id: &str,
         approval: &BlockedApprovalRequest,
     ) -> Result<bool> {
-        if approval.state != mez_agent::permissions::BlockedApprovalState::Pending {
+        if approval.state != mez_agent::permissions::BlockedApprovalState::Pending
+            || self.check_budget_pane_patch_approval(approval_id).is_err()
+        {
             return Ok(false);
         }
         let Some(approval_ref) = self.agent.blocked_agent_approval_refs.get(approval_id) else {
@@ -1198,6 +1221,7 @@ impl RuntimeSessionService {
         if self.agent_turn_is_human_paused(&approval_ref.turn_id) {
             return Ok(None);
         }
+        self.check_budget_pane_patch_approval(approval_id)?;
         let mut execution = self
             .agent_turn_executions()
             .get(&approval_ref.turn_id)
