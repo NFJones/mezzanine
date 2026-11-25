@@ -938,6 +938,11 @@ impl RuntimeSessionService {
         let Some(approval_ref) = self.agent.blocked_agent_approval_refs.get(approval_id) else {
             return Ok(false);
         };
+        // A frozen pane proposal needs its original context validated at an
+        // authenticated once-decision. Policy changes do not supply that decision.
+        if self.runtime_budget_assembly_enabled() && approval_ref.budget_pane_context.is_some() {
+            return Ok(false);
+        }
         let execution = self
             .agent_turn_executions()
             .get(&approval_ref.turn_id)

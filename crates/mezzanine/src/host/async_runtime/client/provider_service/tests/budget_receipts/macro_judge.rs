@@ -15,7 +15,9 @@ async fn budget_macro_judge_receipt_does_not_grant_the_followup() {
 
 #[tokio::test]
 async fn budget_macro_judge_terminal_receipt_can_retire_at_equality() {
-    Box::pin(qualify(JudgeCase::Terminal)).await;
+    for success in [false, true] {
+        Box::pin(qualify(JudgeCase::Terminal { success })).await;
+    }
 }
 
 #[tokio::test]
@@ -26,13 +28,13 @@ async fn budget_macro_judge_denial_retains_original_child_result() {
 #[derive(Clone, Copy)]
 enum JudgeCase {
     Lift,
-    Terminal,
+    Terminal { success: bool },
     Hold,
 }
 
 async fn qualify(case: JudgeCase) {
     use super::remember_retirement::publish_policy;
-    let stopping = matches!(case, JudgeCase::Terminal);
+    let terminal = matches!(case, JudgeCase::Terminal { .. });
     let (mut service, primary) = super::super::incomplete::offline_service_fixture();
     let path = service
         .agent_transcript_store()
@@ -46,8 +48,13 @@ async fn qualify(case: JudgeCase) {
     let store = TokenUsageStore::new(path.join("usage.sqlite"));
     let macro_dir = path.join("macros/release-check");
     std::fs::create_dir_all(&macro_dir).unwrap();
-    std::fs::write(macro_dir.join("MACRO.md"),
-        "---\nname: release-check\ndescription: Release readiness workflow\n---\n\n## Steps\n\n1. Inspect release notes.\n2. Summarize release blockers.\n").unwrap();
+    let mut macro_source = String::from(
+        "---\nname: release-check\ndescription: Release readiness workflow\n---\n\n## Steps\n\n1. Inspect release notes.\n",
+    );
+    if !matches!(case, JudgeCase::Terminal { success: true }) {
+        macro_source.push_str("2. Summarize release blockers.\n");
+    }
+    std::fs::write(macro_dir.join("MACRO.md"), macro_source).unwrap();
     service.set_config_root(path);
     service
         .execute_agent_shell_command(&primary, "#release-check")
@@ -112,6 +119,14 @@ async fn qualify(case: JudgeCase) {
     .await
     .unwrap();
     service.use_provider_settlement_effect_adapter();
+    if terminal {
+        let mut layers = service.config_layers().to_vec();
+        layers[0]
+            .text
+            .push_str("\n[hooks.macro_close]\nevent=\"pane_close\"\nprogram=\"/bin/true\"\n");
+        service.replace_config_layers_async(layers).await.unwrap();
+        service.use_hook_effect_adapter();
+    }
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let provider =
@@ -152,10 +167,10 @@ async fn qualify(case: JudgeCase) {
                 .unwrap()
                 .contains("Inspect release notes.")
         );
-        let content = if stopping {
-            serde_json::json!({"outcome":"stop_failure","step_success":false,"rationale":"review failed","adapted_prompt":null,"user_message":"Need revised release notes"})
-        } else {
-            serde_json::json!({"outcome":"continue_with_adapted_prompt","step_success":true,"rationale":"review passed","adapted_prompt":"Summarize the verified blockers.","user_message":null})
+        let content = match case {
+            JudgeCase::Terminal { success: false } => serde_json::json!({"outcome":"stop_failure","step_success":false,"rationale":"review failed","adapted_prompt":null,"user_message":"Need revised release notes"}),
+            JudgeCase::Terminal { success: true } => serde_json::json!({"outcome":"finish_success","step_success":true,"rationale":"review complete","adapted_prompt":null,"user_message":null}),
+            _ => serde_json::json!({"outcome":"continue_with_adapted_prompt","step_success":true,"rationale":"review passed","adapted_prompt":"Summarize the verified blockers.","user_message":null}),
         }.to_string();
         let body = serde_json::json!({"id":"macro-judge","model":"test-model","choices":[{"index":0,"message":{"role":"assistant","content":content},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":3,"total_tokens":14}}).to_string();
         socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
@@ -191,8 +206,11 @@ async fn qualify(case: JudgeCase) {
                     RuntimeSideEffect::SettleAgentProviderPersistence { work } if work.turn.turn_id == turn && work.is_metadata_phase() => Some(work),
                     _ => None,
                 }).collect::<Vec<_>>();
-            if stopping {
+            if terminal {
                 assert!(phases.is_empty());
+                let hooks = Box::pin(handle.drain_hook_side_effects(64)).await.unwrap();
+                assert!(hooks.is_empty(),
+                    "terminal macro cleanup offered an unclaimed program observer: {hooks:?}");
                 return;
             }
             let [work] = phases.as_slice() else { panic!("expected the original macro judge phase"); };
@@ -251,6 +269,13 @@ async fn qualify(case: JudgeCase) {
     let run = exit.service.macro_run_for_tests(&turn).cloned();
     let state = exit.service.agent_turn_ledger().turn(&turn).unwrap().state;
     let joins = exit.service.joined_subagent_dependency_count();
+    let child_closed = !exit
+        .service
+        .session()
+        .windows()
+        .iter()
+        .flat_map(|window| window.panes())
+        .any(|pane| pane.id.as_str() == first.pane_id);
     exit.service.terminate_all_pane_processes().unwrap();
     drop((exit, handle, store));
     joined.unwrap().unwrap();
@@ -259,9 +284,17 @@ async fn qualify(case: JudgeCase) {
         std::panic::resume_unwind(panic);
     }
     server_result.unwrap();
-    if stopping {
+    if let JudgeCase::Terminal { success } = case {
         assert!(run.is_none());
-        assert_eq!(state, AgentTurnState::Failed);
+        assert!(child_closed, "terminal macro did not close its owned pane");
+        assert_eq!(
+            state,
+            if success {
+                AgentTurnState::Completed
+            } else {
+                AgentTurnState::Failed
+            }
+        );
         assert_eq!(children.len(), 1);
     } else if matches!(case, JudgeCase::Hold) {
         assert_eq!(children.len(), 1);

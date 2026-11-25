@@ -1191,7 +1191,7 @@ impl RuntimeSessionService {
         )
     }
 
-    fn close_subagent_descendants_for_parent_agent_with_origin(
+    pub(super) fn close_subagent_descendants_for_parent_agent_with_origin(
         &mut self,
         parent_agent_id: &str,
         reason: &str,

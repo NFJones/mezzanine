@@ -12,6 +12,7 @@ use super::{
 };
 #[cfg(test)]
 use crate::integrations::agent::provider::ModelProvider;
+use crate::runtime::PaneCloseLifecycleOrigin;
 
 impl RuntimeSessionService {
     /// Returns whether one parent turn is waiting for a structured macro judge
@@ -343,43 +344,13 @@ impl RuntimeSessionService {
                     })
                     .unwrap_or_else(|| (None, "unknown".to_string(), step_index.saturating_add(1)));
                 self.agent.macro_runs_by_parent_turn.remove(&turn.turn_id);
-                if let Some(child_agent_id) = child_agent_id.as_deref()
-                    && self.subagent_cleanup_child_is_owned_by_turn(child_agent_id, turn)
-                {
-                    let reason = "macro judge rejected subagent output";
-                    self.close_subagent_descendants_for_parent_agent(child_agent_id, reason)?;
-                    if let Some(child_pane_id) = runtime_agent_pane_id(child_agent_id) {
-                        if self.find_pane_descriptor(child_pane_id.as_str()).is_some() {
-                            if let Some(primary_client_id) =
-                                self.session.layout_owner_client_id().cloned()
-                            {
-                                self.dispatch_runtime_pane_close(
-                                    &primary_client_id,
-                                    &format!(
-                                        r#"{{"pane_id":"{}","force":true}}"#,
-                                        json_escape(child_pane_id.as_str())
-                                    ),
-                                )?;
-                                self.append_lifecycle_event(
-                                    EventKind::AgentStatus,
-                                    format!(
-                                        r#"{{"pane_id":"{}","agent_id":"{}","state":"closed","reason":"macro_judge_stop_failure","parent_agent_id":"{}","detail":"{}"}}"#,
-                                        json_escape(child_pane_id.as_str()),
-                                        json_escape(child_agent_id),
-                                        json_escape(&turn.agent_id),
-                                        json_escape(reason)
-                                    ),
-                                )?;
-                            } else {
-                                self.close_runtime_owned_subagent_pane(child_pane_id.as_str())?;
-                            }
-                        } else {
-                            self.cleanup_removed_pane_runtime_state(child_pane_id.as_str())?;
-                        }
-                    } else {
-                        self.deregister_macro_managed_subagent(child_agent_id);
-                        self.remove_subagent_authority_state(child_agent_id);
-                    }
+                if let Some(child_agent_id) = child_agent_id.as_deref() {
+                    self.settle_terminal_macro_child(
+                        turn,
+                        child_agent_id,
+                        "macro_judge_stop_failure",
+                        "macro judge rejected subagent output",
+                    )?;
                 }
                 self.append_agent_macro_error_to_terminal_buffer(
                     &turn.pane_id,
@@ -408,43 +379,13 @@ impl RuntimeSessionService {
                     })
                     .unwrap_or_else(|| (None, "unknown".to_string(), step_index.saturating_add(1)));
                 self.agent.macro_runs_by_parent_turn.remove(&turn.turn_id);
-                if let Some(child_agent_id) = child_agent_id.as_deref()
-                    && self.subagent_cleanup_child_is_owned_by_turn(child_agent_id, turn)
-                {
-                    let reason = "macro completed successfully";
-                    self.close_subagent_descendants_for_parent_agent(child_agent_id, reason)?;
-                    if let Some(child_pane_id) = runtime_agent_pane_id(child_agent_id) {
-                        if self.find_pane_descriptor(child_pane_id.as_str()).is_some() {
-                            if let Some(primary_client_id) =
-                                self.session.layout_owner_client_id().cloned()
-                            {
-                                self.dispatch_runtime_pane_close(
-                                    &primary_client_id,
-                                    &format!(
-                                        r#"{{"pane_id":"{}","force":true}}"#,
-                                        json_escape(child_pane_id.as_str())
-                                    ),
-                                )?;
-                                self.append_lifecycle_event(
-                                    EventKind::AgentStatus,
-                                    format!(
-                                        r#"{{"pane_id":"{}","agent_id":"{}","state":"closed","reason":"macro_judge_finish_success","parent_agent_id":"{}","detail":"{}"}}"#,
-                                        json_escape(child_pane_id.as_str()),
-                                        json_escape(child_agent_id),
-                                        json_escape(&turn.agent_id),
-                                        json_escape(reason)
-                                    ),
-                                )?;
-                            } else {
-                                self.close_runtime_owned_subagent_pane(child_pane_id.as_str())?;
-                            }
-                        } else {
-                            self.cleanup_removed_pane_runtime_state(child_pane_id.as_str())?;
-                        }
-                    } else {
-                        self.deregister_macro_managed_subagent(child_agent_id);
-                        self.remove_subagent_authority_state(child_agent_id);
-                    }
+                if let Some(child_agent_id) = child_agent_id.as_deref() {
+                    self.settle_terminal_macro_child(
+                        turn,
+                        child_agent_id,
+                        "macro_judge_finish_success",
+                        "macro completed successfully",
+                    )?;
                 }
                 self.append_agent_macro_status_to_terminal_buffer(
                     &turn.pane_id,
@@ -459,6 +400,69 @@ impl RuntimeSessionService {
                     "macro_judge_finish_success",
                 )?;
             }
+        }
+        Ok(())
+    }
+
+    /// Retire the exact macro child and descendants without borrowing the
+    /// terminal judgment's settlement authority for executable observers.
+    fn settle_terminal_macro_child(
+        &mut self,
+        turn: &AgentTurnRecord,
+        child_agent_id: &str,
+        status_reason: &str,
+        detail: &str,
+    ) -> Result<()> {
+        if !self.subagent_cleanup_child_is_owned_by_turn(child_agent_id, turn) {
+            return Ok(());
+        }
+        let origin = if self.runtime_budget_assembly_enabled() {
+            PaneCloseLifecycleOrigin::StagedTerminalSettlement
+        } else {
+            PaneCloseLifecycleOrigin::Ordinary
+        };
+        self.close_subagent_descendants_for_parent_agent_with_origin(
+            child_agent_id,
+            detail,
+            origin,
+        )?;
+        let Some(child_pane_id) = runtime_agent_pane_id(child_agent_id) else {
+            self.deregister_macro_managed_subagent(child_agent_id);
+            self.remove_subagent_authority_state(child_agent_id);
+            return Ok(());
+        };
+        let child_pane_id = child_pane_id.as_str();
+        if self.find_pane_descriptor(child_pane_id).is_none() {
+            return self.cleanup_removed_pane_runtime_state_with_origin(child_pane_id, origin);
+        }
+        if let Some(primary) = self.session.layout_owner_client_id().cloned() {
+            let params = format!(
+                r#"{{"pane_id":"{}","force":true}}"#,
+                json_escape(child_pane_id)
+            );
+            if matches!(origin, PaneCloseLifecycleOrigin::Ordinary) {
+                self.dispatch_runtime_pane_close(&primary, &params)?;
+            } else {
+                self.dispatch_runtime_pane_close_for_settlement_with_origin(
+                    &primary, &params, origin,
+                )?;
+            }
+            self.append_close_lifecycle_event(
+                EventKind::AgentStatus,
+                format!(
+                    r#"{{"pane_id":"{}","agent_id":"{}","state":"closed","reason":"{}","parent_agent_id":"{}","detail":"{}"}}"#,
+                    json_escape(child_pane_id),
+                    json_escape(child_agent_id),
+                    json_escape(status_reason),
+                    json_escape(&turn.agent_id),
+                    json_escape(detail),
+                ),
+                origin,
+            )?;
+        } else if matches!(origin, PaneCloseLifecycleOrigin::Ordinary) {
+            self.close_runtime_owned_subagent_pane(child_pane_id)?;
+        } else {
+            self.close_runtime_owned_subagent_pane_for_pane_settlement(child_pane_id, origin)?;
         }
         Ok(())
     }

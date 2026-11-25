@@ -318,6 +318,30 @@ async fn pane_approval_control(
     serde_json::from_str(&reply).unwrap()
 }
 
+/// A cold pane has no frozen ready context; normal policy reconciliation may
+/// resolve its prompt, but the owning test still requires no payload transfer.
+async fn resolve_cold_pane_approval_by_policy(
+    handle: &crate::host::async_runtime::AsyncRuntimeSessionHandle,
+    primary: &mez_core::ids::ClientId,
+) {
+    let reply = pane_approval_control(
+        handle,
+        primary,
+        "agent/shell/command",
+        serde_json::json!({"input":"/approval full-access", "idempotency_key":"cold-pane-policy"}),
+    )
+    .await;
+    assert!(reply.get("result").is_some(), "{reply}");
+    let pending = pane_approval_control(
+        handle,
+        primary,
+        "approval/list",
+        serde_json::json!({"state":"pending"}),
+    )
+    .await;
+    assert_eq!(pending["result"]["approvals"], serde_json::json!([]));
+}
+
 /// Drives approval refusals independently of the large provider fixture future.
 async fn assert_pane_approval_refusal(
     handle: &crate::host::async_runtime::AsyncRuntimeSessionHandle,
@@ -395,6 +419,27 @@ async fn assert_pane_approval_refusal(
         list().await["result"]["approvals"],
         pending["result"]["approvals"]
     );
+    if directory_change.is_some() {
+        for (method, params) in [
+            (
+                "config/set",
+                serde_json::json!({"path":"permissions.approval_policy", "value":"full-access",
+                    "persist":{"scope":"live"}, "idempotency_key":"frozen-pane-global-policy"}),
+            ),
+            (
+                "agent/shell/command",
+                serde_json::json!({"input":"/approval host-access", "idempotency_key":"frozen-pane-local-policy"}),
+            ),
+        ] {
+            let reply = pane_approval_control(handle, primary, method, params).await;
+            assert!(reply.get("result").is_some(), "{method}: {reply}");
+            assert_eq!(
+                list().await["result"]["approvals"],
+                pending["result"]["approvals"],
+                "{method} consumed a frozen pane proposal"
+            );
+        }
+    }
     tokio::task::spawn_blocking(move || writer.commit_budget_policy(&operation))
         .await
         .unwrap()
@@ -1416,11 +1461,20 @@ async fn qualify(mode: CompletionCase) {
                 "sandbox=\"policy-only\"\nread_scopes=[\".\"]\nwrite_scopes=[\".\"]",
             );
         }
+        if change_directory {
+            layers[0].text = layers[0].text.replace(
+                "[permissions]\n",
+                "[permissions]\napproval_policy=\"ask\"\n",
+            );
+        }
         service.replace_config_layers_async(layers).await.unwrap();
         service.clear_agent_shell_mode_override("%1");
         if pane_approval {
             service.permission_policy_mut().set_approval_bypass(false);
-            service.set_pane_approval_policy_override("%1", Some(mez_agent::ApprovalPolicy::Ask));
+            if !change_directory {
+                service
+                    .set_pane_approval_policy_override("%1", Some(mez_agent::ApprovalPolicy::Ask));
+            }
         }
         if pane_bubblewrap {
             service.permission_policy_mut().set_approval_bypass(true);
@@ -1916,10 +1970,16 @@ async fn qualify(mode: CompletionCase) {
                         if replace_approval {
                             Box::pin(handle.replace_budget_readiness_command_for_tests(&turn, "printf replacement".into())).await.unwrap();
                         }
-                        let decision = Box::pin(pane_approval_control(&handle, &primary, "approval/decide", serde_json::json!({
-                            "approval_id":request["id"], "decision":"approve", "idempotency_key":"budget-pane-approval"
-                        }))).await;
+                        let decision = if mode == CompletionCase::PaneApproval {
+                            Box::pin(resolve_cold_pane_approval_by_policy(&handle, &primary)).await;
+                            None
+                        } else {
+                            Some(Box::pin(pane_approval_control(&handle, &primary, "approval/decide", serde_json::json!({
+                                "approval_id":request["id"], "decision":"approve", "idempotency_key":"budget-pane-approval"
+                            }))).await)
+                        };
                         if replace_approval {
+                            let decision = decision.expect("explicit stale decision was attempted");
                             Box::pin(handle.refresh_held_provider_budget_activity()).await.unwrap();
                             assert!(Box::pin(handle.drain_pane_process_io_side_effects(instance.clone(), 64)).await.unwrap().is_empty());
                             assert!(!Box::pin(handle.drain_timer_side_effects(64)).await.unwrap().iter().any(|effect| matches!(effect,
@@ -1929,7 +1989,9 @@ async fn qualify(mode: CompletionCase) {
                             assert!(decision["error"]["message"].as_str().is_some_and(|message| message.contains("original proposal or mode")), "{decision}");
                             return Ok(published);
                         }
-                        assert!(decision.get("error").is_none(), "{decision}");
+                        if let Some(decision) = decision {
+                            assert!(decision.get("error").is_none(), "{decision}");
+                        }
                     }
                     let effects = handle.drain_pane_process_io_side_effects(instance.clone(), 64).await.unwrap();
                     if effects.iter().any(|effect| matches!(effect,
