@@ -6,12 +6,29 @@
 use super::*;
 use crate::host::async_runtime::client::provider_service::budget_admission::BudgetRequestAdmission;
 use crate::integrations::http::ReqwestProviderHttpTransport;
-use crate::runtime::RuntimeBudgetRequestOwner;
+use crate::runtime::{RuntimeBudgetAttemptWork, RuntimeBudgetRequestOwner};
+use crate::storage::token_usage::budget::admission::BudgetAdmissionWaitState;
 use futures_util::FutureExt;
 use mez_agent::token_budget::TokenLimit;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 type Provider = OpenAiCompatibleChatCompletionsProvider<ReqwestProviderHttpTransport>;
+type ExposureReader = tokio::task::JoinHandle<Result<BudgetAdmissionWaitState>>;
+
+async fn observe_exposure(
+    reader: &mut Option<ExposureReader>,
+    witness: &RuntimeBudgetAttemptWork,
+) -> BudgetAdmissionWaitState {
+    assert!(reader.is_none());
+    let witness = witness.clone();
+    *reader = Some(tokio::task::spawn_blocking(move || {
+        witness.observe_admission_wait()
+    }));
+    // A client timeout cancels only this borrow, not the outer join owner.
+    let observed = reader.as_mut().unwrap().await;
+    *reader = None;
+    observed.unwrap().unwrap()
+}
 
 /// Keep the real producer handle through assertion unwinds. The enclosing test
 /// aborts and joins all remaining producers before retiring its private store.
@@ -288,6 +305,7 @@ async fn qualify(limits: BudgetLimits, producer_panic: bool) {
         crate::host::async_runtime::AsyncRuntimeSessionActor::new(service, Default::default())
             .unwrap();
     let mut exchanges = Vec::new();
+    let mut reader = None;
     let control = async {
         let client = async {
             let mut gates = Vec::new();
@@ -321,6 +339,18 @@ async fn qualify(limits: BudgetLimits, producer_panic: bool) {
                 unreachable!("injected producer panic must unwind the client");
             }
             publish(store.clone(), limits).await;
+            // A read of the original binding is descriptive: it must track
+            // the grants already issued before the policy was lowered.
+            let witness = owner
+                .prepare_attempt(
+                    mez_agent::ModelTokenUsageKey::new("local-chat", &request.model),
+                    BudgetAttemptPurpose::Execution,
+                )
+                .unwrap();
+            let initial = observe_exposure(&mut reader, &witness).await;
+            assert_eq!(initial.limits, Some(limits));
+            assert!(initial.root_outstanding);
+            assert!(!limits.output.exhausted(initial.known.output));
             exchanges.push(Exchange::start(
                 provider.clone(),
                 request.clone(),
@@ -330,6 +360,11 @@ async fn qualify(limits: BudgetLimits, producer_panic: bool) {
             for (index, gate) in gates.into_iter().enumerate() {
                 gate.send(()).unwrap();
                 let observation = exchanges[index].receiver.recv().await.unwrap();
+                assert!(
+                    observe_exposure(&mut reader, &witness)
+                        .await
+                        .root_outstanding
+                );
                 // Real HTTP completion alone does not retire native exposure. This
                 // check also covers the last remaining exchange before its commit.
                 exchanges.push(Exchange::start(
@@ -345,13 +380,30 @@ async fn qualify(limits: BudgetLimits, producer_panic: bool) {
                 assert!(exchange.finish().await.unwrap().action_batch.is_some());
                 assert!(exchange.pending.is_empty());
                 assert_eq!(rows(&store, "budget_receipts"), ((index + 1) * 2) as i64);
+                let observed = observe_exposure(&mut reader, &witness).await;
+                assert_eq!(observed.limits, Some(limits));
+                assert_eq!(observed.root_outstanding, index < 2);
                 assert_eq!(
-                    store.budget_account(&member.root).unwrap().known,
+                    observed.known,
                     UsageTotals {
                         input: 11 * (index as u64 + 1),
-                        output: 3 * (index as u64 + 1)
+                        output: 3 * (index as u64 + 1),
                     }
                 );
+                assert_eq!(
+                    limits.output.exhausted(observed.known.output),
+                    limits.output == TokenLimit::Limited(3),
+                );
+            }
+            if limits.output == TokenLimit::Limited(3) {
+                // Draining provider exposure did not clear numeric exhaustion.
+                exchanges.push(Exchange::start(
+                    provider.clone(),
+                    request.clone(),
+                    owner.clone(),
+                ));
+                refused(exchanges.last_mut().unwrap(), &store, &sends, 3).await;
+                return;
             }
             // Only the complete original set's retirement permits serial mode.
             let fourth = exchanges.len();
@@ -389,6 +441,12 @@ async fn qualify(limits: BudgetLimits, producer_panic: bool) {
             std::panic::AssertUnwindSafe(client).catch_unwind(),
         )
         .await;
+        let reader_joined = match reader.as_mut() {
+            Some(worker) => tokio::time::timeout(Duration::from_secs(10), worker)
+                .await
+                .is_ok(),
+            None => true,
+        };
         // Retire actual producer futures before joining their original receipt
         // writers. No assertion path detaches a physical request or deletes a
         // fixture whose accounting retirement is still unproven.
@@ -419,14 +477,20 @@ async fn qualify(limits: BudgetLimits, producer_panic: bool) {
         let handlers =
             tokio::time::timeout(Duration::from_secs(10), retire_handlers(&sockets)).await;
         handle.shutdown().await.unwrap();
-        (result, cleanup, served, handlers)
+        (result, cleanup, served, handlers, reader_joined)
     };
-    let ((result, cleanup, served, handlers), mut exit) = tokio::join!(control, actor.run());
+    let ((result, cleanup, served, handlers, reader_joined), mut exit) =
+        tokio::join!(control, actor.run());
     exit.service.terminate_all_pane_processes().unwrap();
     drop((exit, exchanges, handle, provider, dispatch));
-    if matches!(cleanup, Ok(Ok(()))) && handlers.is_ok() {
+    if reader_joined && matches!(cleanup, Ok(Ok(()))) && handlers.is_ok() {
         root.cleanup();
     }
+    assert!(
+        reader_joined,
+        "exposure reader retirement not proven; retained fixture: {:?}",
+        root.0
+    );
     cleanup
         .expect("original receipt cleanup timed out")
         .expect("original receipt retirement failed");
@@ -460,6 +524,10 @@ async fn budget_wire_loopback_finite_install_drains_entire_unlimited_exposure_se
         BudgetLimits {
             input: TokenLimit::Unlimited,
             output: TokenLimit::Limited(1000),
+        },
+        BudgetLimits {
+            input: TokenLimit::Unlimited,
+            output: TokenLimit::Limited(3),
         },
     ] {
         qualify(limits, false).await;
