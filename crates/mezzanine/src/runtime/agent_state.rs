@@ -227,8 +227,9 @@ impl RuntimeNativeShellJoinWitness {
     const RESERVED: u8 = 0;
     const REGISTERED: u8 = 1;
     const HANDLE_OWNED: u8 = 2;
-    const JOINED: u8 = 3;
+    const JOINED_WITH_OUTCOME: u8 = 3;
     const NEVER_STARTED: u8 = 4;
+    const JOINED_WITHOUT_OUTCOME: u8 = 5;
 
     /// Binds one host owner before its monitor can run or retire. Cloning a
     /// dispatch does not grant a second registration.
@@ -243,8 +244,13 @@ impl RuntimeNativeShellJoinWitness {
     }
 
     /// Called only after awaiting the handle installed by this owner.
-    pub(crate) fn observe_joined(&self) {
-        let _ = self.transition(Self::HANDLE_OWNED, Self::JOINED);
+    pub(crate) fn observe_joined(&self, with_outcome: bool) {
+        let joined = if with_outcome {
+            Self::JOINED_WITH_OUTCOME
+        } else {
+            Self::JOINED_WITHOUT_OUTCOME
+        };
+        let _ = self.transition(Self::HANDLE_OWNED, joined);
     }
 
     /// Called under the unstarted owner's mutex before any handle exists.
@@ -257,8 +263,31 @@ impl RuntimeNativeShellJoinWitness {
     pub(in crate::runtime) fn retired(&self) -> bool {
         matches!(
             self.0.load(std::sync::atomic::Ordering::Acquire),
-            Self::JOINED | Self::NEVER_STARTED
+            Self::JOINED_WITH_OUTCOME | Self::JOINED_WITHOUT_OUTCOME | Self::NEVER_STARTED
         )
+    }
+
+    /// Qualifies only the host-observed disposition for this allocation.
+    fn matches_retirement(&self, retirement: RuntimeNativeWorkerRetirement) -> bool {
+        let expected = match retirement {
+            RuntimeNativeWorkerRetirement::JoinedWithOutcome => Self::JOINED_WITH_OUTCOME,
+            RuntimeNativeWorkerRetirement::JoinedWithoutOutcome => Self::JOINED_WITHOUT_OUTCOME,
+            RuntimeNativeWorkerRetirement::NotStarted => Self::NEVER_STARTED,
+            RuntimeNativeWorkerRetirement::Unobserved => return false,
+        };
+        self.0.load(std::sync::atomic::Ordering::Acquire) == expected
+    }
+
+    /// The host seals the exact delivery after consuming the original joined
+    /// result. Keep the snapshot in the transport, not the long-lived join cell.
+    pub(crate) fn seal_delivery(&self, outcome: &mut RuntimeNativeShellOutcome) {
+        outcome.budget_worker_join = None;
+        if self.matches_retirement(outcome.worker_retirement) {
+            outcome.budget_worker_join = Some(RuntimeNativeShellDelivery {
+                join: self.clone(),
+                original: std::sync::Arc::new(outcome.clone()),
+            });
+        }
     }
 
     fn transition(&self, from: u8, to: u8) -> bool {
@@ -266,6 +295,19 @@ impl RuntimeNativeShellJoinWitness {
         self.0
             .compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
+    }
+}
+
+/// Per-delivery evidence, distinct from proof that the blocking handle joined.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct RuntimeNativeShellDelivery {
+    join: RuntimeNativeShellJoinWitness,
+    original: std::sync::Arc<RuntimeNativeShellOutcome>,
+}
+
+impl std::fmt::Debug for RuntimeNativeShellDelivery {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("RuntimeNativeShellDelivery(..)")
     }
 }
 
@@ -297,8 +339,25 @@ pub(crate) struct RuntimeNativeShellOutcome {
     pub(crate) direct_workload_cleanup_verified: bool,
     /// Host-owned observation independent of the direct workload's cleanup.
     pub(crate) worker_retirement: RuntimeNativeWorkerRetirement,
+    /// Attached by the host after retirement; the blocking executor cannot
+    /// supply this as proof of its own retirement.
+    pub(crate) budget_worker_join: Option<RuntimeNativeShellDelivery>,
     /// Normalized shell output or a typed worker failure.
     pub(crate) result: std::result::Result<ShellExecutionOutput, RuntimeNativeShellFailure>,
+}
+
+impl RuntimeNativeShellOutcome {
+    /// Compare every payload field against the host's immutable snapshot once
+    /// the transport-only evidence is removed. A rejected copy cannot consume
+    /// the original receipt, and the actor need not retain the snapshot.
+    pub(in crate::runtime) fn take_exact_budget_delivery(
+        &mut self,
+        expected_join: &RuntimeNativeShellJoinWitness,
+    ) -> bool {
+        self.budget_worker_join.take().is_some_and(|delivery| {
+            &delivery.join == expected_join && delivery.original.as_ref() == self
+        })
+    }
 }
 
 /// Tracks a provider task after the async actor has claimed it from the queue.

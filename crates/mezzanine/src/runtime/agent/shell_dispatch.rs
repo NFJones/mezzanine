@@ -329,11 +329,13 @@ impl RuntimeSessionService {
         {
             return Ok(None);
         }
+        if budget_root.is_some() {
+            dispatch.budget_worker_join =
+                Some(crate::runtime::RuntimeNativeShellJoinWitness::default());
+        }
         self.reserve_native_completion(&dispatch, budget_root.clone())?;
-        if let Some(root) = budget_root {
-            let join = crate::runtime::RuntimeNativeShellJoinWitness::default();
+        if let (Some(root), Some(join)) = (budget_root, &dispatch.budget_worker_join) {
             self.track_native_shell_join(&root, join.clone());
-            dispatch.budget_worker_join = Some(join);
         }
         self.agent
             .claimed_native_shell_dispatches
@@ -348,13 +350,21 @@ impl RuntimeSessionService {
     /// claim, so a cancelled or replaced turn cannot receive worker output.
     pub(crate) fn complete_native_shell_action(
         &mut self,
-        outcome: crate::runtime::RuntimeNativeShellOutcome,
+        mut outcome: crate::runtime::RuntimeNativeShellOutcome,
     ) -> Result<bool> {
         let key = (
             outcome.turn_id.clone(),
             outcome.action_id.clone(),
             outcome.marker.clone(),
         );
+        if self.owns_detached_budget_shell_result(&key) {
+            // Custody only: do not paint, run hooks or schedule a successor.
+            self.retain_detached_budget_shell_result(&key, outcome);
+            return Ok(false);
+        }
+        // The ordinary live path has its own exact actor-issued owner. Do not
+        // carry the transport-only detached proof into its retained result.
+        outcome.budget_worker_join = None;
         let refused = self.agent_provider_failure_is_refused(&outcome.turn_id);
         let duplicate = self.native_completion_duplicate(&key);
         if refused && duplicate.is_err() {

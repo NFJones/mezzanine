@@ -1724,6 +1724,7 @@ impl RuntimeSessionService {
     pub(in crate::runtime::agent) fn retire_completion_worker_deliveries(&mut self, turn_id: &str) {
         self.request_agent_worker_cancellation_for_turn(turn_id);
         self.retire_cancelled_mcp_leases_for_turn(turn_id);
+        self.detach_issued_budget_shell_receipts(turn_id);
         self.agent
             .pending_approved_external_actions
             .retain(|(owner, _), _| owner != turn_id);
@@ -2085,7 +2086,9 @@ impl RuntimeSessionService {
             .completion_settlements
             .native
             .retain(|_, receipt| {
-                receipt.owner.turn_id != turn_id || receipt.owner.group != group_id
+                receipt.owner.turn_id != turn_id
+                    || receipt.owner.group != group_id
+                    || receipt.detached_budget_shell
             });
         self.agent.completion_settlements.groups.remove(turn_id);
     }

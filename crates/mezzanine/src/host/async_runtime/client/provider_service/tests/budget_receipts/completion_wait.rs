@@ -1556,6 +1556,26 @@ async fn assert_original_native_turn_stopped(handle: &AsyncRuntimeSessionHandle,
     );
 }
 
+/// Send a substituted late delivery through the same actor ingress without
+/// inflating the shared fixture's already-large async frame.
+async fn assert_late_native_delivery_inert(
+    handle: &AsyncRuntimeSessionHandle,
+    original: &crate::runtime::RuntimeNativeShellOutcome,
+    before_original: bool,
+) {
+    let mut outcome = original.clone();
+    outcome.direct_workload_cleanup_verified = false;
+    if !before_original {
+        outcome.command.push_str(" # duplicate");
+    }
+    let mut batch = RuntimeEventBatch::new();
+    batch.push(RuntimeEvent::NativeShell(outcome));
+    assert_eq!(
+        handle.submit_runtime_events(batch).await.unwrap().applied,
+        0
+    );
+}
+
 async fn qualify(mode: CompletionCase) {
     // Share the policy and real worker setup with the budget-only control.
     let pause_while_held = mode == CompletionCase::NativeHeldResultPause;
@@ -1996,6 +2016,7 @@ async fn qualify(mode: CompletionCase) {
         let mut joined = false;
         // Keep the large exercise frame behind the pointer before the unwind
         // adapter captures it. Cleanup still owns and polls the same exercise.
+        let mut late_native_outcome = None;
         let exercise = std::panic::AssertUnwindSafe(Box::pin(async {
             // Begin publication only after the original request issued. Keep
             // policy unavailable through the first park and its rendered hold.
@@ -2778,6 +2799,9 @@ async fn qualify(mode: CompletionCase) {
                         };
                         drop(work);
                     }
+                    // The native branch carries large actor request/response
+                    // futures that pane-approval cases never need to poll.
+                    let finished_early = Box::pin(async {
                     let preclaimed = if matches!(mode, CompletionCase::NativeClaimBeforeRecross | CompletionCase::NativeClaimDrop | CompletionCase::NativeClaimPause | CompletionCase::NativeClaimStop | CompletionCase::NativeReadObserverDrop) {
                         let crate::runtime::RuntimeBudgetNativeClaimPreparation::Work(mut work) = handle.prepare_budget_native_shell_claim(turn.clone(), action.clone()).await.unwrap() else {
                             return Err("original offer did not prepare a native claim".to_owned());
@@ -2955,6 +2979,12 @@ async fn qualify(mode: CompletionCase) {
                             if outcome.turn_id == turn && &outcome.action_id == action
                                 && outcome.result.is_ok() && outcome.direct_workload_cleanup_verified
                                 && outcome.worker_retirement == crate::runtime::RuntimeNativeWorkerRetirement::JoinedWithOutcome);
+                    if stop_while_held
+                        && let Ok((_, Ok(Some((RuntimeEvent::NativeShell(outcome), _))))) = &result
+                    {
+                        Box::pin(assert_late_native_delivery_inert(&handle, outcome, true)).await;
+                        late_native_outcome = Some(Box::new(outcome.clone()));
+                    }
                     let recorded = Box::pin(record_owned_agent_provider_worker(result, &handle, &mut report, &mut native_owners, &drains)).await;
                     if mode == CompletionCase::MonitorError
                         && (native_owners.is_empty() || native_finished.load(Ordering::SeqCst)) {
@@ -2967,6 +2997,7 @@ async fn qualify(mode: CompletionCase) {
                     }
                     if stop_while_held {
                         Box::pin(assert_original_native_turn_stopped(&handle, &turn)).await;
+                        Box::pin(assert_late_native_delivery_inert(&handle, late_native_outcome.as_deref().unwrap(), false)).await;
                     }
                     if mode == CompletionCase::NativeClaimBeforeRecross
                         && !handle.drain_hook_side_effects(64).await.unwrap().is_empty()
@@ -2979,6 +3010,11 @@ async fn qualify(mode: CompletionCase) {
                     }
                     if handle.claim_native_shell_action(turn.clone(), action.clone()).await.unwrap().is_some() {
                         return Err("native candidate was claimable twice".to_owned());
+                    }
+                    Ok(false)
+                    }).await?;
+                    if finished_early {
+                        return Ok(true);
                     }
                 }
                 let mut duplicate = RuntimeEventBatch::new();
@@ -3063,12 +3099,14 @@ async fn qualify(mode: CompletionCase) {
             server_result,
             cleanup.and(native_cleanup_error.map_or(Ok(()), Err)),
             retired_without_fallback,
+            late_native_outcome,
         )
     });
     // Poll the actor independently rather than composing both large fixture
     // futures in one stack frame. The control path still shuts it down first.
     let actor = tokio::spawn(actor.run());
-    let (exercise, server_result, cleanup, retired_without_fallback) = control.await;
+    let (exercise, server_result, cleanup, retired_without_fallback, late_native_outcome) =
+        control.await;
     let mut exit = actor.await.unwrap();
     if let Some((_, process)) = &mut pane {
         process.terminate(Duration::from_millis(100)).unwrap();
@@ -3084,6 +3122,16 @@ async fn qualify(mode: CompletionCase) {
     let outstanding: i64 = rusqlite::Connection::open(store.path()).unwrap().query_row(
         "SELECT COUNT(*) FROM (SELECT id FROM budget_attempts WHERE terminal=0 UNION SELECT attempt FROM budget_admissions WHERE retired_receipt IS NULL)", [], |row| row.get(0),
     ).unwrap();
+    let late_custody_matches = late_native_outcome.as_deref().is_some_and(|outcome| {
+        let key = (
+            outcome.turn_id.clone(),
+            outcome.action_id.clone(),
+            outcome.marker.clone(),
+        );
+        let mut expected = outcome.clone();
+        expected.budget_worker_join = None;
+        exit.service.retained_native_outcome_for_tests(&key) == Some(&expected)
+    });
     drop((exit, handle, drains));
     root.cleanup();
     cleanup.unwrap();
@@ -3109,6 +3157,12 @@ async fn qualify(mode: CompletionCase) {
         Err(panic) => std::panic::resume_unwind(panic),
     };
     assert_eq!(published, !stop);
+    if stop_while_held {
+        assert!(
+            late_custody_matches,
+            "original joined native outcome has no retained custody after Stop"
+        );
+    }
     assert_eq!(
         sends.load(Ordering::SeqCst),
         1,

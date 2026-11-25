@@ -8,7 +8,9 @@
 
 use super::*;
 use crate::runtime::agent::token_budget::activity::RootKey;
-use crate::runtime::{RuntimeNativeShellDispatch, RuntimeNativeShellOutcome};
+use crate::runtime::{
+    RuntimeNativeShellDispatch, RuntimeNativeShellOutcome, RuntimeNativeWorkerRetirement,
+};
 
 /// Exact actor marker generation within the original admitted group.
 pub(in crate::runtime::agent) type NativeCompletionKey = ExternalCompletionKey;
@@ -18,6 +20,8 @@ pub(in crate::runtime::agent) type NativeCompletionKey = ExternalCompletionKey;
 pub(in crate::runtime::agent) enum NativeCompletionPhase {
     Issued,
     OutcomeRetained,
+    DetachedNotStarted,
+    DetachedJoinedWithoutOutcome,
     Projection,
     CanonicalRetained,
     ContextCommitted,
@@ -34,6 +38,8 @@ impl NativeCompletionPhase {
         match self {
             Self::Issued => "native_issued",
             Self::OutcomeRetained => "native_outcome_retained",
+            Self::DetachedNotStarted => "native_detached_not_started",
+            Self::DetachedJoinedWithoutOutcome => "native_detached_joined_without_outcome",
             Self::Projection => "native_projection",
             Self::CanonicalRetained => "native_canonical_retained",
             Self::ContextCommitted => "native_context_committed",
@@ -51,6 +57,9 @@ pub(super) struct NativeCompletionReceipt {
     pub(super) owner: ExternalCompletionOwner,
     /// Descriptive attribution frozen at the original writer-qualified claim.
     budget_root: Option<RootKey>,
+    budget_worker_join: Option<crate::runtime::RuntimeNativeShellJoinWitness>,
+    /// Live projection authority has been revoked, not original result custody.
+    pub(super) detached_budget_shell: bool,
     /// Frozen grammar from the admitted dispatch, never live pane/callback data.
     shell_classification: mez_agent::ShellClassification,
     command_sha256: String,
@@ -68,6 +77,46 @@ pub(super) struct NativeCompletionReceipt {
 }
 
 impl NativeCompletionReceipt {
+    /// Completed probe history and fully published receipts may remain for
+    /// duplicate fencing, but no longer consume original-settlement capacity.
+    fn budget_settlement_pending(&self, root: &RootKey) -> bool {
+        self.budget_root.as_ref() == Some(root)
+            && (self.raw.is_some()
+                || self.failure.is_some()
+                || !matches!(
+                    self.phase,
+                    NativeCompletionPhase::PublicationAccepted
+                        | NativeCompletionPhase::NextPhaseOwned
+                        | NativeCompletionPhase::DetachedNotStarted
+                ))
+    }
+
+    /// Only an actual executor result has raw custody. A lost result leaves
+    /// possible effects unresolved; a proven unstarted slot has no work to settle.
+    fn accept_detached_delivery(&mut self, mut outcome: RuntimeNativeShellOutcome) {
+        if self.phase != NativeCompletionPhase::Issued
+            || !self.matches_issued_outcome(&outcome)
+            || !self
+                .budget_worker_join
+                .as_ref()
+                .is_some_and(|join| outcome.take_exact_budget_delivery(join))
+        {
+            return;
+        }
+        self.phase = match outcome.worker_retirement {
+            RuntimeNativeWorkerRetirement::JoinedWithOutcome => {
+                self.raw = Some(Box::new(outcome));
+                NativeCompletionPhase::OutcomeRetained
+            }
+            RuntimeNativeWorkerRetirement::JoinedWithoutOutcome => {
+                NativeCompletionPhase::DetachedJoinedWithoutOutcome
+            }
+            RuntimeNativeWorkerRetirement::NotStarted => NativeCompletionPhase::DetachedNotStarted,
+            RuntimeNativeWorkerRetirement::Unobserved => return,
+        };
+        self.expected_command = None;
+    }
+
     /// Compares worker labels only with immutable actor-issued phase identity.
     /// The worker supplies no trusted classification; the admitted grammar is
     /// retained even after the live pane or native context has changed.
@@ -209,6 +258,8 @@ impl RuntimeSessionService {
             Box::new(NativeCompletionReceipt {
                 owner,
                 budget_root,
+                budget_worker_join: dispatch.budget_worker_join.clone(),
+                detached_budget_shell: false,
                 shell_classification: dispatch.context.classification(),
                 command_sha256: exact_command_sha256(
                     dispatch.context.classification().as_str(),
@@ -230,6 +281,88 @@ impl RuntimeSessionService {
         Ok(())
     }
 
+    /// Revokes live projection without discarding an issued budget receipt.
+    pub(super) fn detach_issued_budget_shell_receipts(&mut self, turn_id: &str) {
+        for receipt in self.agent.completion_settlements.native.values_mut() {
+            if receipt.owner.turn_id == turn_id
+                && receipt.budget_worker_join.is_some()
+                && receipt.phase == NativeCompletionPhase::Issued
+            {
+                receipt.detached_budget_shell = true;
+            }
+        }
+    }
+
+    /// Checks for detached custody without moving the large outcome payload.
+    pub(in crate::runtime::agent) fn owns_detached_budget_shell_result(
+        &self,
+        key: &NativeCompletionKey,
+    ) -> bool {
+        self.agent
+            .completion_settlements
+            .native
+            .get(key)
+            .is_some_and(|receipt| receipt.detached_budget_shell)
+    }
+
+    /// Retains only the first qualified detached delivery. No context,
+    /// scheduler, hook, paint or archive authority is implied.
+    pub(in crate::runtime::agent) fn retain_detached_budget_shell_result(
+        &mut self,
+        key: &NativeCompletionKey,
+        outcome: RuntimeNativeShellOutcome,
+    ) {
+        let Some(receipt) = self
+            .agent
+            .completion_settlements
+            .native
+            .get_mut(key)
+            .filter(|receipt| receipt.detached_budget_shell)
+        else {
+            return;
+        };
+        if receipt.budget_root.is_some() {
+            receipt.accept_detached_delivery(outcome);
+            if receipt.phase == NativeCompletionPhase::DetachedNotStarted {
+                // Detachment already revoked the original claim and pending
+                // dispatch. A duplicate cannot take the live path, so there
+                // is no need to keep a tombstone for a phase that never ran.
+                self.agent.completion_settlements.native.remove(key);
+            }
+        }
+    }
+
+    /// The original root stays charged until its detached evidence transfers.
+    pub(in crate::runtime::agent) fn detached_budget_shell_roots(
+        &self,
+    ) -> impl Iterator<Item = &RootKey> {
+        self.agent
+            .completion_settlements
+            .native
+            .values()
+            .filter(|receipt| receipt.detached_budget_shell)
+            .filter_map(|receipt| {
+                receipt
+                    .budget_root
+                    .as_ref()
+                    .filter(|root| receipt.budget_settlement_pending(root))
+            })
+    }
+
+    /// Count issued and detached receipts together so a joined worker cannot
+    /// free the capacity reserved for its still-unsettled result.
+    pub(in crate::runtime::agent) fn native_budget_shell_receipt_count(
+        &self,
+        root: &RootKey,
+    ) -> usize {
+        self.agent
+            .completion_settlements
+            .native
+            .values()
+            .filter(|receipt| receipt.budget_settlement_pending(root))
+            .count()
+    }
+
     /// Positive evidence from a still-owned shell receipt. Neither absence
     /// nor publication acceptance attests physical retirement or archive ACK.
     pub(in crate::runtime::agent) fn native_budget_settlement_pending(
@@ -240,16 +373,7 @@ impl RuntimeSessionService {
             .completion_settlements
             .native
             .values()
-            .any(|receipt| {
-                receipt.budget_root.as_ref() == Some(root)
-                    && (receipt.raw.is_some()
-                        || receipt.failure.is_some()
-                        || !matches!(
-                            receipt.phase,
-                            NativeCompletionPhase::PublicationAccepted
-                                | NativeCompletionPhase::NextPhaseOwned
-                        ))
-            })
+            .any(|receipt| receipt.budget_settlement_pending(root))
     }
 
     /// Checks original turn/CID/group/action/ordinal/marker ownership before
@@ -520,6 +644,80 @@ impl RuntimeSessionService {
 mod tests {
     use super::*;
 
+    /// Model distinct stopped turns after live delivery has been revoked.
+    /// Confirmed unstarted phases must not build an uncharged receipt history.
+    #[test]
+    fn detached_unstarted_native_receipts_are_reclaimed() {
+        let mut service = crate::test_support::runtime::RuntimeServiceFixture::new().build();
+        let root = ("namespace".into(), "root".into());
+        let classification = mez_agent::ShellClassification::Bash;
+        let command = "printf synthetic-receipt";
+        for generation in 0..65 {
+            let turn_id = format!("stopped-{generation}");
+            let key = (turn_id.clone(), "action".to_owned(), "marker".to_owned());
+            let join = crate::runtime::RuntimeNativeShellJoinWitness::default();
+            assert!(join.register_host());
+            assert!(join.observe_never_started());
+            service.agent.completion_settlements.native.insert(
+                key.clone(),
+                Box::new(NativeCompletionReceipt {
+                    owner: ExternalCompletionOwner {
+                        turn_id: turn_id.clone(),
+                        agent_id: "agent".into(),
+                        pane_id: "pane".into(),
+                        conversation_id: "conversation".into(),
+                        group: mez_agent::ContextExecutionGroupId::new("group").unwrap(),
+                        action_id: key.1.clone(),
+                        action_type: "shell_command".into(),
+                        ordinal: 0,
+                        attempt: key.2.clone(),
+                    },
+                    budget_root: Some(root.clone()),
+                    budget_worker_join: Some(join.clone()),
+                    detached_budget_shell: true,
+                    shell_classification: classification,
+                    command_sha256: exact_command_sha256(classification.as_str(), command),
+                    expected_command: Some(command.into()),
+                    started_at_unix_ms: 7,
+                    probe_only: false,
+                    staged_budget_claim: true,
+                    phase: NativeCompletionPhase::Issued,
+                    raw: None,
+                    failure: None,
+                    publication_failure: None,
+                }),
+            );
+            assert_eq!(service.native_budget_shell_receipt_count(&root), 1);
+            let mut outcome = RuntimeNativeShellOutcome {
+                turn_id,
+                action_id: key.1,
+                marker: key.2,
+                command: command.into(),
+                started_at_unix_ms: 7,
+                sandbox_capability: None,
+                capability_probe_only: false,
+                launch_counts: None,
+                direct_workload_cleanup_verified: false,
+                worker_retirement: RuntimeNativeWorkerRetirement::NotStarted,
+                budget_worker_join: None,
+                result: Err(crate::runtime::RuntimeNativeShellFailure {
+                    kind: "invalid_state".into(),
+                    message: "synthetic unstarted retirement".into(),
+                    lifecycle: None,
+                }),
+            };
+            join.seal_delivery(&mut outcome);
+            assert!(
+                !service
+                    .complete_native_shell_action(outcome.clone())
+                    .unwrap()
+            );
+            assert!(service.agent.completion_settlements.native.is_empty());
+            assert!(!service.complete_native_shell_action(outcome).unwrap());
+            assert!(service.agent.completion_settlements.native.is_empty());
+        }
+    }
+
     /// Synthetic phase identity checks must use the retained admitted grammar,
     /// not default to Bash or trust a live pane. This tests receipt comparison
     /// only: no native command, sandbox probe, provider or hook is executed.
@@ -552,6 +750,8 @@ mod tests {
                 started_at_unix_ms: 7,
                 probe_only: false,
                 staged_budget_claim: false,
+                budget_worker_join: None,
+                detached_budget_shell: false,
                 phase: NativeCompletionPhase::Issued,
                 raw: None,
                 failure: None,
@@ -568,6 +768,7 @@ mod tests {
                 launch_counts: None,
                 direct_workload_cleanup_verified: false,
                 worker_retirement: crate::runtime::RuntimeNativeWorkerRetirement::Unobserved,
+                budget_worker_join: None,
                 result: Ok(mez_agent::ShellExecutionOutput::new(
                     Some(0),
                     String::new(),
@@ -596,6 +797,70 @@ mod tests {
             outcome.capability_probe_only = false;
             receipt.expected_command = Some("other original bytes".into());
             assert!(!receipt.matches_issued_outcome(&outcome));
+
+            // A completed probe remains in history for duplicate fencing; it
+            // must not take a slot from its own subsequent workload phase.
+            let root = ("namespace".into(), "root".into());
+            receipt.budget_root = Some(root.clone());
+            receipt.probe_only = true;
+            assert!(receipt.budget_settlement_pending(&root));
+            receipt.phase = NativeCompletionPhase::NextPhaseOwned;
+            assert!(!receipt.budget_settlement_pending(&root));
+            receipt.raw = Some(Box::new(outcome));
+            assert!(receipt.budget_settlement_pending(&root));
+
+            // Host-generated retirement diagnostics are not executor output.
+            // Only a proven unstarted slot releases the settlement charge.
+            for (retirement, phase, pending) in [
+                (
+                    RuntimeNativeWorkerRetirement::NotStarted,
+                    NativeCompletionPhase::DetachedNotStarted,
+                    false,
+                ),
+                (
+                    RuntimeNativeWorkerRetirement::JoinedWithoutOutcome,
+                    NativeCompletionPhase::DetachedJoinedWithoutOutcome,
+                    true,
+                ),
+                (
+                    RuntimeNativeWorkerRetirement::JoinedWithOutcome,
+                    NativeCompletionPhase::OutcomeRetained,
+                    true,
+                ),
+            ] {
+                let join = crate::runtime::RuntimeNativeShellJoinWitness::default();
+                assert!(join.register_host());
+                if retirement == RuntimeNativeWorkerRetirement::NotStarted {
+                    assert!(join.observe_never_started());
+                } else {
+                    assert!(join.claim_handle());
+                    join.observe_joined(
+                        retirement == RuntimeNativeWorkerRetirement::JoinedWithOutcome,
+                    );
+                }
+                let mut delivery = (**receipt.raw.as_ref().unwrap()).clone();
+                delivery.capability_probe_only = true;
+                delivery.worker_retirement = retirement;
+                delivery.result = Err(crate::runtime::RuntimeNativeShellFailure {
+                    kind: "invalid_state".into(),
+                    message: "synthetic failure".into(),
+                    lifecycle: None,
+                });
+                join.seal_delivery(&mut delivery);
+                let template = receipt.raw.take();
+                receipt.budget_worker_join = Some(join);
+                receipt.expected_command = Some(command.into());
+                receipt.phase = NativeCompletionPhase::Issued;
+                receipt.accept_detached_delivery(delivery.clone());
+                receipt.accept_detached_delivery(delivery);
+                assert_eq!(receipt.phase, phase);
+                assert_eq!(receipt.budget_settlement_pending(&root), pending);
+                assert_eq!(
+                    receipt.raw.is_some(),
+                    phase == NativeCompletionPhase::OutcomeRetained
+                );
+                receipt.raw = template;
+            }
         }
     }
 }

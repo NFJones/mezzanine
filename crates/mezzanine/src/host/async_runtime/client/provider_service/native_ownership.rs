@@ -189,7 +189,12 @@ impl NativeWorkerOwner {
         let (message, worker_retirement) = match completion.take().ok_or_else(|| {
             MezError::invalid_state("native worker completion has already been consumed")
         })? {
-            NativeCompletion::Outcome(outcome) => return Ok(*outcome),
+            NativeCompletion::Outcome(mut outcome) => {
+                if let Some(join) = &self.budget_worker_join {
+                    join.seal_delivery(&mut outcome);
+                }
+                return Ok(*outcome);
+            }
             NativeCompletion::Lost(message) => {
                 (message, RuntimeNativeWorkerRetirement::JoinedWithoutOutcome)
             }
@@ -197,7 +202,7 @@ impl NativeWorkerOwner {
                 (message, RuntimeNativeWorkerRetirement::NotStarted)
             }
         };
-        Ok(RuntimeNativeShellOutcome {
+        let mut outcome = RuntimeNativeShellOutcome {
             turn_id: self.identity.turn_id.clone(),
             action_id: self.identity.action_id.clone(),
             marker: self.identity.marker.clone(),
@@ -208,12 +213,17 @@ impl NativeWorkerOwner {
             launch_counts: None,
             direct_workload_cleanup_verified: false,
             worker_retirement,
+            budget_worker_join: None,
             result: Err(RuntimeNativeShellFailure {
                 kind: "invalid_state".into(),
                 message: message.into(),
                 lifecycle: None,
             }),
-        })
+        };
+        if let Some(join) = &self.budget_worker_join {
+            join.seal_delivery(&mut outcome);
+        }
+        Ok(outcome)
     }
 }
 
@@ -236,9 +246,10 @@ async fn observe_native_join(
         }
         Err(error) => NativeCompletion::Lost(native_worker_join_failure(&error)),
     };
+    let with_outcome = matches!(&completion, NativeCompletion::Outcome(_));
     *state = NativeState::Completed(Some(completion));
     if let Some(join) = budget_worker_join {
-        join.observe_joined();
+        join.observe_joined(with_outcome);
     }
     Ok(())
 }

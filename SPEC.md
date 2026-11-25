@@ -16720,6 +16720,18 @@ This witness contributes to the native-shell draining notice; it does not attest
 result adoption, descendant cleanup, durable archive acknowledgment or whole-root
 quiescence.
 
+An issued staged shell receipt MUST survive revocation of its live delivery on
+Stop. Its original root remains charged while the receipt is detached, even
+after the worker joins. Detached ingress MUST validate the original phase and
+compare the complete delivery to the matching host-sealed result, retain the
+first qualified outcome, and ignore altered, duplicate or foreign deliveries.
+Settled probe history does not consume outstanding settlement capacity.
+A host-confirmed unstarted slot releases the settlement charge without recording
+executor output. A joined handle with no executor result MUST retain uncertainty
+instead of inventing output or claiming settlement. Runtime-local custody MUST
+NOT rewrite the interruption record, paint, run completion hooks, admit a
+successor, or stand in for settlement into the original archive.
+
 Deliveries cloned from one captured provider-persistence phase MUST share a
 permanent single-use issuance identity. Only one delivery MAY execute its
 captured reads or writes. Duplicate deliveries MUST emit neither settlement nor

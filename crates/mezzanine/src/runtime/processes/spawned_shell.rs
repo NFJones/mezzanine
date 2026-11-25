@@ -1458,6 +1458,7 @@ fn execute_native_shell_dispatch_inner(
         launch_counts: executor.launches.snapshot(),
         direct_workload_cleanup_verified,
         worker_retirement: crate::runtime::RuntimeNativeWorkerRetirement::Unobserved,
+        budget_worker_join: None,
         result,
     }
 }

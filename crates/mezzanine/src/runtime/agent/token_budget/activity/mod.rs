@@ -751,11 +751,12 @@ impl RuntimeSessionService {
 
     /// Only descriptive actor metadata is reclaimed, and only under pressure.
     /// Membership/preparation custody and durable accounts remain untouched.
-    /// A still-owned query or unresolved shell join pins the original slot
-    /// even after membership departure. Reclamation is not retirement proof.
+    /// A still-owned query, unresolved shell join or detached result receipt
+    /// pins the original slot even after membership departure.
     fn reclaim_detached_budget_activity(&mut self) {
+        let mut roots = self.agent.budget_memberships.retained_activity_roots();
+        roots.extend(self.detached_budget_shell_roots().cloned());
         let budgets = &mut self.agent.budget_memberships;
-        let roots = budgets.retained_activity_roots();
         budgets.activity.retain(|root, state| {
             roots.contains(root)
                 || state.pending.as_ref().and_then(Weak::upgrade).is_some()
@@ -769,11 +770,13 @@ impl RuntimeSessionService {
         &mut self,
         root: &RootKey,
     ) -> bool {
-        self.agent
-            .budget_memberships
-            .activity
-            .get_mut(root)
-            .is_some_and(RootActivity::has_native_shell_join_capacity)
+        self.native_budget_shell_receipt_count(root) < MAX_NATIVE_SHELL_JOINS_PER_ROOT
+            && self
+                .agent
+                .budget_memberships
+                .activity
+                .get_mut(root)
+                .is_some_and(RootActivity::has_native_shell_join_capacity)
     }
 
     /// The writer-qualified activity slot was checked in this same actor step.

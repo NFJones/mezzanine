@@ -91,6 +91,7 @@ fn runtime_routed_native_completion_retains_result_before_optional_install() {
             launch_counts: None,
             direct_workload_cleanup_verified: false,
             worker_retirement: crate::runtime::RuntimeNativeWorkerRetirement::Unobserved,
+            budget_worker_join: None,
             result: Ok(mez_agent::ShellExecutionOutput::new(
                 Some(0),
                 body.to_string(),
