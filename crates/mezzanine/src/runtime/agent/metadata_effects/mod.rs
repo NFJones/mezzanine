@@ -537,6 +537,7 @@ impl RuntimeSessionService {
                     &mut source.execution,
                     index,
                     action,
+                    budget_claimed,
                     source
                         .prepared_spawn_fork
                         .as_deref()

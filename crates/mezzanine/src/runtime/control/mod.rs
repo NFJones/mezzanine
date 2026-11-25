@@ -1735,9 +1735,18 @@ impl RuntimeSessionService {
         if matches!(origin, super::PaneCloseLifecycleOrigin::Ordinary) {
             return self.append_lifecycle_event(kind, payload);
         }
+        self.append_claimed_topology_lifecycle_event(kind, payload)
+    }
+
+    /// An exact topology claim permits publication of its records, not a new observer.
+    pub(super) fn append_claimed_topology_lifecycle_event(
+        &mut self,
+        kind: EventKind,
+        payload: String,
+    ) -> Result<()> {
         self.append_session_lifecycle_record(kind, &payload)?;
         if let Some(event) = runtime_hook_event_for_lifecycle(kind, &payload) {
-            // Optional diagnostic refusal cannot change the original close.
+            // Optional diagnostic refusal cannot change the original effect.
             let _ = self.diagnose_unclaimed_staged_completed_hooks(event, &payload);
         }
         Ok(())

@@ -7602,7 +7602,10 @@ fn runtime_owned_agent_entry_without_startup_owner_does_not_expose_session() {
     service.start_initial_pane_process(Some("cat")).unwrap();
 
     let error = service
-        .enter_runtime_owned_agent_mode_for_pane("%1")
+        .enter_runtime_owned_agent_mode_for_pane(
+            "%1",
+            crate::runtime::PaneCloseLifecycleOrigin::Ordinary,
+        )
         .unwrap_err();
 
     assert_eq!(

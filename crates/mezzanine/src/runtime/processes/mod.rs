@@ -4562,6 +4562,7 @@ impl RuntimeSessionService {
             start_directory,
             environment,
             RuntimePaneProcessPurpose::UserShell,
+            super::PaneCloseLifecycleOrigin::Ordinary,
         )
     }
 
@@ -4573,12 +4574,30 @@ impl RuntimeSessionService {
         start_directory: Option<&Path>,
         purpose: RuntimePaneProcessPurpose,
     ) -> Result<PaneProcessStart> {
+        self.start_pane_process_with_topology_origin(
+            descriptor,
+            explicit_command,
+            start_directory,
+            purpose,
+            super::PaneCloseLifecycleOrigin::Ordinary,
+        )
+    }
+
+    pub(super) fn start_pane_process_with_topology_origin(
+        &mut self,
+        descriptor: PaneDescriptor,
+        explicit_command: Option<&str>,
+        start_directory: Option<&Path>,
+        purpose: RuntimePaneProcessPurpose,
+        origin: super::PaneCloseLifecycleOrigin,
+    ) -> Result<PaneProcessStart> {
         self.start_pane_process_with_context_and_purpose(
             descriptor,
             explicit_command,
             start_directory,
             None,
             purpose,
+            origin,
         )
     }
 
@@ -4589,6 +4608,7 @@ impl RuntimeSessionService {
         start_directory: Option<&Path>,
         environment_overrides: Option<&[(String, String)]>,
         purpose: RuntimePaneProcessPurpose,
+        origin: super::PaneCloseLifecycleOrigin,
     ) -> Result<PaneProcessStart> {
         self.process
             .pane_terminal_progress
@@ -4792,7 +4812,7 @@ impl RuntimeSessionService {
             size: descriptor.size,
             registry_update: self.registry_update_plan(),
         };
-        self.append_pane_start_event(&update)?;
+        self.append_pane_start_event_with_origin(&update, origin)?;
         Ok(update)
     }
 

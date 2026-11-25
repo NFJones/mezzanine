@@ -315,12 +315,23 @@ pub(crate) use config::{
 /// declaration makes the boundary available to the crate.
 mod control;
 
-/// Lifecycle publication policy carried through one exact pane close and its
-/// recursive teardown. A writer claim for a close does not claim observers.
+/// Lifecycle publication policy for pane teardown and topology-induced resizes.
+/// An exact claim for a topology change does not claim observers.
 #[derive(Clone, Copy)]
 enum PaneCloseLifecycleOrigin {
     Ordinary,
     ClaimedBudgetClose,
+    ClaimedBudgetSpawn,
+}
+
+impl PaneCloseLifecycleOrigin {
+    fn for_spawn(budget_claimed: bool) -> Self {
+        if budget_claimed {
+            Self::ClaimedBudgetSpawn
+        } else {
+            Self::Ordinary
+        }
+    }
 }
 
 pub(crate) use control::ExternalEnrollmentWork;

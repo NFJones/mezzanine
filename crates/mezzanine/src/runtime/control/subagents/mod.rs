@@ -433,7 +433,15 @@ impl RuntimeSessionService {
         spawn: SubagentSpawnRequest,
         placement: RuntimeSubagentPlacement,
     ) -> Result<String> {
-        self.spawn_runtime_subagent_internal(Some(controller), spawn, placement, false, None, None)
+        self.spawn_runtime_subagent_internal(
+            Some(controller),
+            spawn,
+            placement,
+            false,
+            None,
+            None,
+            false,
+        )
     }
 
     /// Installs a worker-checked fork snapshot only if its parent still owns the pane.
@@ -453,16 +461,35 @@ impl RuntimeSessionService {
             false,
             None,
             Some(snapshot),
+            false,
         )
     }
 
     /// Creates a child subagent for already-authorized session-owned orchestration.
+    #[cfg(test)]
     pub(crate) fn spawn_runtime_subagent_session_owned(
         &mut self,
         spawn: SubagentSpawnRequest,
         placement: RuntimeSubagentPlacement,
     ) -> Result<String> {
-        self.spawn_runtime_subagent_internal(None, spawn, placement, false, None, None)
+        self.spawn_runtime_subagent_session_owned_with_claim(spawn, placement, false)
+    }
+
+    pub(crate) fn spawn_runtime_subagent_session_owned_with_claim(
+        &mut self,
+        spawn: SubagentSpawnRequest,
+        placement: RuntimeSubagentPlacement,
+        budget_claimed: bool,
+    ) -> Result<String> {
+        self.spawn_runtime_subagent_internal(
+            None,
+            spawn,
+            placement,
+            false,
+            None,
+            None,
+            budget_claimed,
+        )
     }
 
     /// Creates a session-owned child from a worker-checked parent history prefix.
@@ -473,6 +500,7 @@ impl RuntimeSessionService {
         work: &RuntimeSubagentForkReadWork,
         snapshot: RuntimeSubagentForkSnapshot,
         persistent: Option<(String, String)>,
+        budget_claimed: bool,
     ) -> Result<String> {
         if pane_id_from_runtime_agent_id(&spawn.parent_agent_id)
             .is_none_or(|pane| pane.to_string() != work.parent_pane_id)
@@ -490,16 +518,35 @@ impl RuntimeSessionService {
             false,
             persistent,
             Some(snapshot),
+            budget_claimed,
         )
     }
 
     /// Creates a reusable child owned by one durable parent conversation.
+    #[cfg(test)]
     pub(crate) fn spawn_runtime_persistent_subagent_session_owned(
         &mut self,
         spawn: SubagentSpawnRequest,
         placement: RuntimeSubagentPlacement,
         parent_conversation_id: &str,
         objective: &str,
+    ) -> Result<String> {
+        self.spawn_runtime_persistent_subagent_session_owned_with_claim(
+            spawn,
+            placement,
+            parent_conversation_id,
+            objective,
+            false,
+        )
+    }
+
+    pub(crate) fn spawn_runtime_persistent_subagent_session_owned_with_claim(
+        &mut self,
+        spawn: SubagentSpawnRequest,
+        placement: RuntimeSubagentPlacement,
+        parent_conversation_id: &str,
+        objective: &str,
+        budget_claimed: bool,
     ) -> Result<String> {
         let objective = mez_agent::messaging::normalize_objective(objective)?;
         self.spawn_runtime_subagent_internal(
@@ -509,6 +556,7 @@ impl RuntimeSessionService {
             false,
             Some((parent_conversation_id.to_string(), objective)),
             None,
+            budget_claimed,
         )
     }
 
@@ -518,10 +566,11 @@ impl RuntimeSessionService {
         spawn: SubagentSpawnRequest,
         placement: RuntimeSubagentPlacement,
     ) -> Result<String> {
-        self.spawn_runtime_subagent_internal(None, spawn, placement, true, None, None)
+        self.spawn_runtime_subagent_internal(None, spawn, placement, true, None, None, false)
     }
 
     /// Implements client-authenticated and session-owned subagent creation.
+    #[allow(clippy::too_many_arguments)]
     fn spawn_runtime_subagent_internal(
         &mut self,
         controller: Option<&mez_core::ids::ClientId>,
@@ -530,6 +579,7 @@ impl RuntimeSessionService {
         routed_root: bool,
         persistent: Option<(String, String)>,
         prepared_fork_snapshot: Option<RuntimeSubagentForkSnapshot>,
+        budget_claimed: bool,
     ) -> Result<String> {
         let profile = self
             .integration
@@ -725,6 +775,7 @@ impl RuntimeSessionService {
             requested_window_name,
             child_start_directory.as_deref(),
             child_startup_mode,
+            budget_claimed,
         )?;
         let child_agent_id = format!("agent-{}", started.pane_id);
         let child_display_name = self.resolve_subagent_display_name(&child_agent_id);
@@ -1087,7 +1138,10 @@ impl RuntimeSessionService {
         {
             self.set_agent_auto_sizing_override(&started.pane_id, Some(auto_sizing));
         }
-        if let Err(error) = self.enter_runtime_owned_agent_mode_for_pane(&started.pane_id) {
+        if let Err(error) = self.enter_runtime_owned_agent_mode_for_pane(
+            &started.pane_id,
+            crate::runtime::PaneCloseLifecycleOrigin::for_spawn(budget_claimed),
+        ) {
             self.cleanup_failed_subagent_spawn(controller, &started.pane_id, &child_agent_id, None);
             return Err(error);
         }
@@ -1342,6 +1396,7 @@ impl RuntimeSessionService {
         requested_window_name: Option<&str>,
         start_directory: Option<&Path>,
         startup_mode: crate::runtime::config::ShellMode,
+        budget_claimed: bool,
     ) -> Result<PaneProcessStart> {
         self.prune_subagent_window_ids();
         let group_id = self.subagent_parent_group_id(&spawn.parent_agent_id)?;
@@ -1370,6 +1425,7 @@ impl RuntimeSessionService {
                 crate::runtime::processes::RuntimePaneProcessPurpose::AgentOwned {
                     shell_mode: startup_mode,
                 },
+                budget_claimed,
             );
         }
 
@@ -1403,6 +1459,7 @@ impl RuntimeSessionService {
                 crate::runtime::processes::RuntimePaneProcessPurpose::AgentOwned {
                     shell_mode: startup_mode,
                 },
+                budget_claimed,
             )?
         };
         if generated_window_name {

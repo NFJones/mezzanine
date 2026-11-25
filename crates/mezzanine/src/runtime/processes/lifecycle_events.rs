@@ -13,11 +13,19 @@ impl RuntimeSessionService {
         &mut self,
         update: &PaneProcessStart,
     ) -> Result<()> {
-        self.append_lifecycle_event(EventKind::PaneChanged, format!(
+        self.append_pane_start_event_with_origin(update, PaneCloseLifecycleOrigin::Ordinary)
+    }
+
+    pub(in crate::runtime) fn append_pane_start_event_with_origin(
+        &mut self,
+        update: &PaneProcessStart,
+        origin: PaneCloseLifecycleOrigin,
+    ) -> Result<()> {
+        self.append_close_lifecycle_event(EventKind::PaneChanged, format!(
             r#"{{"pane_id":"{}","window_id":"{}","primary_pid":{},"process_state":"running","columns":{},"rows":{}}}"#,
             json_escape(&update.pane_id), json_escape(&update.window_id), update.primary_pid,
             update.size.columns, update.size.rows,
-        ))
+        ), origin)
     }
 
     /// Publishes settled process geometry as a pane lifecycle event.

@@ -203,15 +203,20 @@ impl RuntimeSessionService {
     /// history, scoped child shell, and tracked PTY size in sync before agent
     /// work can run in the pane.
     pub(crate) fn enter_agent_mode_for_pane(&mut self, pane_id: &str) -> Result<String> {
-        self.enter_agent_mode_for_pane_with_origin(pane_id, false)
+        self.enter_agent_mode_for_pane_with_origin(
+            pane_id,
+            false,
+            crate::runtime::PaneCloseLifecycleOrigin::Ordinary,
+        )
     }
 
     /// Shows agent mode for a pane whose execution backend was selected before launch.
-    pub(crate) fn enter_runtime_owned_agent_mode_for_pane(
+    pub(in crate::runtime) fn enter_runtime_owned_agent_mode_for_pane(
         &mut self,
         pane_id: &str,
+        origin: crate::runtime::PaneCloseLifecycleOrigin,
     ) -> Result<String> {
-        self.enter_agent_mode_for_pane_with_origin(pane_id, true)
+        self.enter_agent_mode_for_pane_with_origin(pane_id, true, origin)
     }
 
     /// Applies common agent presentation while keeping foreign-shell entry
@@ -220,13 +225,14 @@ impl RuntimeSessionService {
         &mut self,
         pane_id: &str,
         runtime_owned: bool,
+        origin: crate::runtime::PaneCloseLifecycleOrigin,
     ) -> Result<String> {
         let previous_name = self
             .agent_shell_store()
             .get(pane_id)
             .and_then(|session| session.display_name.clone());
         let previous_names = self.snapshot_primary_agent_names();
-        let result = self.enter_agent_mode_for_pane_with_identity(pane_id, runtime_owned);
+        let result = self.enter_agent_mode_for_pane_with_identity(pane_id, runtime_owned, origin);
         if result.is_err() {
             // Entry can have other settled effects; this restores only the new
             // presentation identity and its allocation reservation.
@@ -243,6 +249,7 @@ impl RuntimeSessionService {
         &mut self,
         pane_id: &str,
         runtime_owned: bool,
+        origin: crate::runtime::PaneCloseLifecycleOrigin,
     ) -> Result<String> {
         if runtime_owned && self.runtime_agent_surface_startup(pane_id).is_none() {
             return Err(MezError::invalid_state(
@@ -259,7 +266,7 @@ impl RuntimeSessionService {
         if !runtime_owned {
             self.enter_agent_subshell_if_needed(pane_id)?;
         }
-        self.sync_tracked_pty_sizes()?;
+        self.sync_tracked_pty_sizes_with_topology_origin(origin)?;
         let size = self
             .tracked_pane_descriptors()
             .into_iter()

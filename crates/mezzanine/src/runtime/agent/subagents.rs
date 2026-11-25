@@ -846,7 +846,7 @@ impl RuntimeSessionService {
                 .ok_or_else(|| {
                     MezError::invalid_state("running spawn result does not match an action")
                 })?;
-            self.execute_spawn_action_step(turn, execution, index, &action, prepared_fork)?;
+            self.execute_spawn_action_step(turn, execution, index, &action, false, prepared_fork)?;
             executed = executed.saturating_add(1);
         }
         self.finish_spawn_action_family(turn, execution)?;
@@ -861,6 +861,7 @@ impl RuntimeSessionService {
         execution: &mut AgentTurnExecution,
         index: usize,
         action: &AgentAction,
+        budget_claimed: bool,
         prepared_fork: Option<(
             &crate::runtime::control::RuntimeSubagentForkReadWork,
             &Result<crate::runtime::control::RuntimeSubagentForkSnapshot>,
@@ -880,15 +881,21 @@ impl RuntimeSessionService {
             _ => None,
         };
         let outcome = match prepared {
-            Some(Ok(snapshot)) => {
-                self.execute_spawn_action_for_turn_with_fork(turn, action, Some(snapshot))
-            }
+            Some(Ok(snapshot)) => self.execute_spawn_action_for_turn_with_fork(
+                turn,
+                action,
+                Some(snapshot),
+                budget_claimed,
+            ),
             Some(Err(error)) => Err(SpawnActionExecutionError::before_allocation(
                 MezError::invalid_state(format!(
                     "fork history preparation failed: {}",
                     error.message()
                 )),
             )),
+            None if budget_claimed => {
+                self.execute_spawn_action_for_turn_with_fork(turn, action, None, true)
+            }
             None => self.execute_spawn_action_for_turn(turn, action),
         };
         execution.action_results[index] = match outcome {
@@ -1151,11 +1158,11 @@ impl RuntimeSessionService {
         turn: &AgentTurnRecord,
         action: &AgentAction,
     ) -> std::result::Result<ActionResult, SpawnActionExecutionError> {
-        self.execute_spawn_action_for_turn_with_fork(turn, action, None)
+        self.execute_spawn_action_for_turn_with_fork(turn, action, None, false)
     }
 
     /// Applies a previously checked fork prefix without reading its archive on the actor.
-    pub(crate) fn execute_spawn_action_for_turn_with_fork(
+    pub(in crate::runtime) fn execute_spawn_action_for_turn_with_fork(
         &mut self,
         turn: &AgentTurnRecord,
         action: &AgentAction,
@@ -1163,6 +1170,7 @@ impl RuntimeSessionService {
             &crate::runtime::control::RuntimeSubagentForkReadWork,
             crate::runtime::control::RuntimeSubagentForkSnapshot,
         )>,
+        budget_claimed: bool,
     ) -> std::result::Result<ActionResult, SpawnActionExecutionError> {
         if prepared_fork.is_some()
             && (!self
@@ -1278,9 +1286,10 @@ impl RuntimeSessionService {
                 read,
                 snapshot,
                 persistent,
+                budget_claimed,
             )
         } else if *lifetime == mez_agent::SubagentLifetime::Persistent {
-            self.spawn_runtime_persistent_subagent_session_owned(
+            self.spawn_runtime_persistent_subagent_session_owned_with_claim(
                 spawn,
                 placement_mode,
                 &turn.conversation_id,
@@ -1289,9 +1298,14 @@ impl RuntimeSessionService {
                         "persistent subagent spawn requires an objective",
                     ))
                 })?,
+                budget_claimed,
             )
         } else {
-            self.spawn_runtime_subagent_session_owned(spawn, placement_mode)
+            self.spawn_runtime_subagent_session_owned_with_claim(
+                spawn,
+                placement_mode,
+                budget_claimed,
+            )
         }
         .map_err(SpawnActionExecutionError::before_allocation)?;
         // The child pane, scope declaration, and conversation exist from this

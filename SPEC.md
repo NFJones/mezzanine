@@ -16997,7 +16997,10 @@ close retains its ordinary lifecycle hook behavior.
 With staged budget assembly enabled, an ordinary model-authored `spawn_agent`
 MUST obtain a separate accounting-writer claim for each original occurrence
 before allocating a child. A checked fork history read is input to that spawn,
-not a claim. A joined result that remains Running after allocation MUST NOT
+not a claim. The claim preserves the pane and window creation records and
+allocation-induced resize records, but MUST NOT start their program or
+focused-shell observers. Ordinary human creation retains its hook behavior.
+A joined result that remains Running after allocation MUST NOT
 cause a second dispatch. An already-issued joined task or macro step MAY settle
 its exact result while later claims are held, without replacing their grants
 or finishing the parent response ahead of unissued siblings. Human Resume

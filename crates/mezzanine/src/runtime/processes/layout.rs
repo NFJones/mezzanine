@@ -175,6 +175,7 @@ impl RuntimeSessionService {
             layout_policy,
             start_directory,
             purpose,
+            PaneCloseLifecycleOrigin::Ordinary,
         )
     }
 
@@ -186,6 +187,7 @@ impl RuntimeSessionService {
         layout_policy: mez_mux::layout::LayoutPolicy,
         start_directory: Option<&Path>,
         purpose: RuntimePaneProcessPurpose,
+        budget_claimed: bool,
     ) -> Result<PaneProcessStart> {
         self.require_live()?;
         self.create_unfocused_window_in_group_with_pane_process_internal(
@@ -195,10 +197,12 @@ impl RuntimeSessionService {
             layout_policy,
             start_directory,
             purpose,
+            PaneCloseLifecycleOrigin::for_spawn(budget_claimed),
         )
     }
 
     /// Implements authenticated and session-owned unfocused window creation.
+    #[allow(clippy::too_many_arguments)]
     fn create_unfocused_window_in_group_with_pane_process_internal(
         &mut self,
         primary_client_id: Option<&mez_core::ids::ClientId>,
@@ -207,6 +211,7 @@ impl RuntimeSessionService {
         layout_policy: mez_mux::layout::LayoutPolicy,
         start_directory: Option<&Path>,
         purpose: RuntimePaneProcessPurpose,
+        origin: PaneCloseLifecycleOrigin,
     ) -> Result<PaneProcessStart> {
         validate_runtime_start_directory(start_directory)?;
         let previous_session = self.session.clone();
@@ -247,11 +252,12 @@ impl RuntimeSessionService {
             pane_id: pane.id.clone(),
             size,
         };
-        let started = match self.start_pane_process_with_start_directory_and_purpose(
+        let started = match self.start_pane_process_with_topology_origin(
             descriptor,
             None,
             start_directory,
             purpose,
+            origin,
         ) {
             Ok(started) => started,
             Err(error) => {
@@ -259,7 +265,7 @@ impl RuntimeSessionService {
                 return Err(error);
             }
         };
-        self.append_lifecycle_event(
+        self.append_close_lifecycle_event(
             EventKind::WindowChanged,
             format!(
                 r#"{{"window_id":"{}","group_id":"{}","state":"created","pane_id":"{}","layout_policy":"{}"}}"#,
@@ -268,6 +274,7 @@ impl RuntimeSessionService {
                 json_escape(&started.pane_id),
                 layout_policy.name()
             ),
+            origin,
         )?;
         Ok(started)
     }
@@ -486,6 +493,7 @@ impl RuntimeSessionService {
             select_new,
             start_directory,
             purpose,
+            PaneCloseLifecycleOrigin::Ordinary,
         )
     }
 
@@ -497,6 +505,7 @@ impl RuntimeSessionService {
         select_new: bool,
         start_directory: Option<&Path>,
         purpose: RuntimePaneProcessPurpose,
+        budget_claimed: bool,
     ) -> Result<PaneProcessStart> {
         self.require_live()?;
         self.split_pane_in_window_with_process_internal(
@@ -506,10 +515,12 @@ impl RuntimeSessionService {
             select_new,
             start_directory,
             purpose,
+            PaneCloseLifecycleOrigin::for_spawn(budget_claimed),
         )
     }
 
     /// Implements authenticated and session-owned background pane creation.
+    #[allow(clippy::too_many_arguments)]
     fn split_pane_in_window_with_process_internal(
         &mut self,
         primary_client_id: Option<&mez_core::ids::ClientId>,
@@ -518,6 +529,7 @@ impl RuntimeSessionService {
         select_new: bool,
         start_directory: Option<&Path>,
         purpose: RuntimePaneProcessPurpose,
+        origin: PaneCloseLifecycleOrigin,
     ) -> Result<PaneProcessStart> {
         validate_runtime_start_directory(start_directory)?;
         let previous_session = self.session.clone();
@@ -532,32 +544,33 @@ impl RuntimeSessionService {
             self.session
                 .split_pane_in_window_select_session_owned(window_id, direction, select_new)?
         };
-        if let Err(error) = self.sync_tracked_pty_sizes() {
+        if let Err(error) = self.sync_tracked_pty_sizes_with_topology_origin(origin) {
             self.session = previous_session;
-            let _ = self.sync_tracked_pty_sizes();
+            let _ = self.sync_tracked_pty_sizes_with_topology_origin(origin);
             return Err(error);
         }
         let descriptor = match self.find_pane_descriptor(pane_id.as_str()) {
             Some(descriptor) => descriptor,
             None => {
                 self.session = previous_session;
-                let _ = self.sync_tracked_pty_sizes();
+                let _ = self.sync_tracked_pty_sizes_with_topology_origin(origin);
                 return Err(MezError::new(
                     crate::error::MezErrorKind::NotFound,
                     "created pane not found",
                 ));
             }
         };
-        match self.start_pane_process_with_start_directory_and_purpose(
+        match self.start_pane_process_with_topology_origin(
             descriptor,
             None,
             start_directory,
             purpose,
+            origin,
         ) {
             Ok(started) => Ok(started),
             Err(error) => {
                 self.session = previous_session;
-                let _ = self.sync_tracked_pty_sizes();
+                let _ = self.sync_tracked_pty_sizes_with_topology_origin(origin);
                 Err(error)
             }
         }
@@ -718,6 +731,13 @@ impl RuntimeSessionService {
     /// the owning module so callers receive typed results instead of relying
     /// on duplicated control-flow logic.
     pub fn sync_tracked_pty_sizes(&mut self) -> Result<Vec<PaneResizeUpdate>> {
+        self.sync_tracked_pty_sizes_with_topology_origin(PaneCloseLifecycleOrigin::Ordinary)
+    }
+
+    pub(in crate::runtime) fn sync_tracked_pty_sizes_with_topology_origin(
+        &mut self,
+        origin: PaneCloseLifecycleOrigin,
+    ) -> Result<Vec<PaneResizeUpdate>> {
         self.require_live()?;
         let effects = self
             .tracked_pane_descriptors()
@@ -727,7 +747,7 @@ impl RuntimeSessionService {
                 size: descriptor.size,
             })
             .collect::<Vec<_>>();
-        self.sync_pane_resize_effects(&effects)
+        self.sync_pane_resize_effects_with_lifecycle_origin(&effects, origin)
     }
 
     /// Applies process-neutral session resize effects to product-owned PTYs and screens.

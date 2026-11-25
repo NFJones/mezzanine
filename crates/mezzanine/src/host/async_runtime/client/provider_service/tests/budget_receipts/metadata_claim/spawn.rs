@@ -4,6 +4,140 @@ use super::*;
 use crate::host::async_runtime::client::provider_service::budget_admission::BudgetRequestAdmission;
 use crate::storage::token_usage::budget::receipts::BudgetSettlementState;
 
+/// The original spawn can allocate after a later policy crossing, but its
+/// writer claim is not authority to run fresh pane or window observers.
+#[tokio::test]
+async fn budget_claimed_spawn_does_not_offer_unclaimed_creation_hooks() {
+    Box::pin(qualify_spawn_creation_hooks()).await;
+}
+
+async fn qualify_spawn_creation_hooks() {
+    use crate::host::async_runtime::AsyncRuntimeSessionActor;
+
+    let Prepared {
+        mut service,
+        dispatch,
+        store,
+        member,
+        mut root,
+    } = prepared_case(BudgetLimits::default()).await;
+    let turn = &dispatch.turn;
+    let mut layers = service.config_layers().to_vec();
+    layers[0].text.push_str(
+        "\n[hooks.spawn_pane_fixture]\nevent=\"pane_create\"\nprogram=\"/bin/true\"\n\n[hooks.spawn_window_fixture]\nevent=\"window_create\"\nprogram=\"/bin/true\"\n",
+    );
+    service.replace_config_layers_async(layers).await.unwrap();
+    service.use_hook_effect_adapter();
+    service.use_provider_settlement_effect_adapter();
+    service.permission_policy_mut().set_approval_bypass(true);
+    let execution = parsed_execution(
+        &dispatch,
+        serde_json::json!([{
+            "type":"spawn_agent", "role":"default", "placement":"new-window",
+            "lifetime":"persistent", "objective":"Observe original allocation", "task_prompt":""
+        }]),
+        None,
+    )
+    .await;
+    let agent_id = AgentId::opaque(turn.agent_id.clone()).unwrap();
+    let (handle, mut actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+    let history = actor.retain_history_workers_for_tests();
+    let control = async {
+        let observed = std::panic::AssertUnwindSafe(async {
+            let mut batch = RuntimeEventBatch::new();
+            batch.push(RuntimeEvent::AgentProvider(AgentProviderEvent::Completed {
+                agent_id,
+                turn_id: turn.turn_id.clone(),
+                claim_generation: dispatch.claim_generation,
+                execution: Box::new(execution),
+            }));
+            assert_eq!(
+                handle.submit_runtime_events(batch).await.unwrap().applied,
+                1
+            );
+            let spawn = handle
+                .drain_persistence_side_effects(128)
+                .await
+                .unwrap()
+                .into_iter()
+                .find_map(|effect| match effect {
+                    RuntimeSideEffect::SettleAgentProviderPersistence { work }
+                        if work.turn.turn_id == turn.turn_id && work.is_metadata_phase() =>
+                    {
+                        Some(work)
+                    }
+                    _ => None,
+                })
+                .expect("original spawn writer offer");
+            let RuntimeBudgetNativeClaimPreparation::Work(query) =
+                handle.prepare_budget_persistence_work(spawn).await.unwrap()
+            else {
+                panic!("original spawn query missing");
+            };
+            let grant = tokio::task::spawn_blocking(move || query.execute())
+                .await
+                .unwrap();
+            assert!(grant.writer_claimed_for_tests());
+            policy(
+                &store,
+                &member,
+                TokenLimit::Limited(0),
+                TokenLimit::Unlimited,
+            )
+            .await;
+            assert!(
+                handle
+                    .finish_budget_persistence_work(grant)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            handle.drain_hook_side_effects(64).await.unwrap()
+        })
+        .catch_unwind()
+        .await;
+        handle.shutdown().await.unwrap();
+        observed
+    };
+    let (observed, mut exit) = tokio::join!(Box::pin(control), Box::pin(actor.run()));
+    let joined = tokio::time::timeout(Duration::from_secs(10), history.join()).await;
+    let panes = exit
+        .service
+        .session()
+        .windows()
+        .iter()
+        .map(|window| window.panes().len())
+        .sum::<usize>();
+    exit.service.terminate_all_pane_processes().unwrap();
+    drop((exit, handle, store));
+    joined.unwrap().unwrap();
+    root.cleanup();
+
+    let effects = observed.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    assert_eq!(
+        panes, 2,
+        "the claimed spawn allocates exactly one child pane"
+    );
+    let observers: Vec<_> = effects
+        .iter()
+        .filter_map(|effect| match effect {
+            RuntimeSideEffect::RunProgramHook { plan, .. }
+                if matches!(
+                    plan.hook_id.as_str(),
+                    "spawn_pane_fixture" | "spawn_window_fixture"
+                ) =>
+            {
+                Some(plan.hook_id.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        observers.is_empty(),
+        "the spawn grant does not grant creation observers: {observers:?}"
+    );
+}
+
 /// A parent observation applies to the enrolled child without consuming its
 /// pending provider task. A durable lift observed by the parent releases it.
 #[tokio::test]

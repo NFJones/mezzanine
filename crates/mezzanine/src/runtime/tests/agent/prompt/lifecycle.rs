@@ -2589,6 +2589,7 @@ fn runtime_maap_spawn_accepts_prepared_fork_history() {
             &other_turn,
             &mismatched,
             Some((&work, work.execute().unwrap())),
+            false,
         )
         .unwrap_err();
     assert!(
