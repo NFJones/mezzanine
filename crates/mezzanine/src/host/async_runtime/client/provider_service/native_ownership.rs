@@ -9,7 +9,8 @@
 use super::{RuntimeNativeShellDispatch, RuntimeNativeShellOutcome, native_worker_join_failure};
 use crate::error::{MezError, Result};
 use crate::runtime::{
-    NativeActionCancellation, RuntimeNativeShellFailure, RuntimeNativeWorkerRetirement,
+    NativeActionCancellation, RuntimeNativeShellFailure, RuntimeNativeShellJoinWitness,
+    RuntimeNativeWorkerRetirement,
 };
 use std::sync::Arc;
 use tokio::sync::{Mutex, watch};
@@ -57,6 +58,8 @@ pub(super) struct NativeWorkerOwner {
     identity: Arc<NativeIdentity>,
     /// Signals the exact queued or executing native dispatch only.
     cancellation: NativeActionCancellation,
+    /// Original budget observation, independent of the result ingress.
+    budget_worker_join: Option<RuntimeNativeShellJoinWitness>,
     /// Per-request custody; no actor or global mutex is held while joining.
     state: Arc<Mutex<NativeState>>,
 }
@@ -71,9 +74,17 @@ impl std::fmt::Debug for NativeWorkerOwner {
 }
 
 impl NativeWorkerOwner {
-    /// Captures genuine admitted dispatch identity before spawning its monitor.
-    pub(super) fn new(dispatch: &RuntimeNativeShellDispatch) -> Self {
-        Self {
+    /// Binds the admitted dispatch to one owner before the monitor can poll.
+    /// A competing copy gets no monitor and no cancellation or retirement authority.
+    pub(super) fn register(dispatch: &RuntimeNativeShellDispatch) -> Option<Self> {
+        if dispatch
+            .budget_worker_join
+            .as_ref()
+            .is_some_and(|join| !join.register_host())
+        {
+            return None;
+        }
+        Some(Self {
             identity: Arc::new(NativeIdentity {
                 turn_id: dispatch.turn_id.clone(),
                 action_id: dispatch.action_id.clone(),
@@ -83,8 +94,9 @@ impl NativeWorkerOwner {
                 capability_probe_only: dispatch.capability_probe_only,
             }),
             cancellation: dispatch.cancellation.clone(),
+            budget_worker_join: dispatch.budget_worker_join.clone(),
             state: Arc::new(Mutex::new(NativeState::Unstarted)),
-        }
+        })
     }
 
     /// Starts request-local execution once, retaining its actual handle before
@@ -109,6 +121,16 @@ impl NativeWorkerOwner {
                 "native worker already has producer custody",
             ));
         }
+        if self.budget_worker_join != dispatch.budget_worker_join
+            || self
+                .budget_worker_join
+                .as_ref()
+                .is_some_and(|join| !join.claim_handle())
+        {
+            return Err(MezError::invalid_state(
+                "native worker join witness belongs to another dispatch or owner",
+            ));
+        }
         *state = NativeState::Running(tokio::task::spawn_blocking(move || {
             execute(dispatch, progress)
         }));
@@ -120,7 +142,7 @@ impl NativeWorkerOwner {
     /// drops only this mutex borrow, leaving the handle available to retirement.
     pub(super) async fn join(&self) -> Result<()> {
         let mut state = self.state.lock().await;
-        observe_native_join(&mut state).await
+        observe_native_join(&mut state, self.budget_worker_join.as_ref()).await
     }
 
     /// Takes one joined result after final progress handling. No normal outcome
@@ -134,15 +156,25 @@ impl NativeWorkerOwner {
     /// its original result. Tokio abort only cancels queued blocking work; a
     /// started executor must return through its cooperative native cancellation.
     pub(super) async fn retire(&self, cause: &'static str) -> Result<RuntimeNativeShellOutcome> {
-        self.cancellation.cancel();
         let mut state = self.state.lock().await;
         match &*state {
             NativeState::Unstarted => {
+                if self
+                    .budget_worker_join
+                    .as_ref()
+                    .is_some_and(|join| !join.observe_never_started())
+                {
+                    return Err(MezError::invalid_state(
+                        "native worker join witness already owned",
+                    ));
+                }
+                self.cancellation.cancel();
                 *state = NativeState::Completed(Some(NativeCompletion::NotStarted(cause)));
             }
             NativeState::Running(worker) => {
+                self.cancellation.cancel();
                 worker.abort();
-                observe_native_join(&mut state).await?;
+                observe_native_join(&mut state, self.budget_worker_join.as_ref()).await?;
             }
             NativeState::Completed(_) => {}
         }
@@ -188,7 +220,10 @@ impl NativeWorkerOwner {
 /// Observes a retained handle without moving it out before awaiting. Even if
 /// the awaiting future is cancelled, shared custody still contains that handle.
 /// Join failures retain only their bounded category, not arbitrary panic text.
-async fn observe_native_join(state: &mut NativeState) -> Result<()> {
+async fn observe_native_join(
+    state: &mut NativeState,
+    budget_worker_join: Option<&RuntimeNativeShellJoinWitness>,
+) -> Result<()> {
     let NativeState::Running(worker) = state else {
         return Err(MezError::invalid_state(
             "native worker has no running join owner",
@@ -202,5 +237,8 @@ async fn observe_native_join(state: &mut NativeState) -> Result<()> {
         Err(error) => NativeCompletion::Lost(native_worker_join_failure(&error)),
     };
     *state = NativeState::Completed(Some(completion));
+    if let Some(join) = budget_worker_join {
+        join.observe_joined();
+    }
     Ok(())
 }

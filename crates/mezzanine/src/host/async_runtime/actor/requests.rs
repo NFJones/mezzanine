@@ -3268,6 +3268,11 @@ impl AsyncRuntimeSessionActor {
                 false
             }
             #[cfg(test)]
+            AsyncRuntimeRequest::NativeShellJoinPendingForTests { root, reply } => {
+                let _ = reply.send(self.service.native_shell_join_pending_for_tests(&root));
+                false
+            }
+            #[cfg(test)]
             AsyncRuntimeRequest::BudgetCapabilityLiftEvidenceForTests { turn_id, reply } => {
                 let _ = reply.send((
                     self.service

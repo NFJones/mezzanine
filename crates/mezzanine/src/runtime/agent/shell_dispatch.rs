@@ -315,7 +315,7 @@ impl RuntimeSessionService {
             self.agent.pending_native_shell_dispatches.remove(&identity);
             return Ok(None);
         }
-        let Some(dispatch) = self
+        let Some(mut dispatch) = self
             .agent
             .pending_native_shell_dispatches
             .get(&identity)
@@ -323,7 +323,18 @@ impl RuntimeSessionService {
         else {
             return Ok(None);
         };
-        self.reserve_native_completion(&dispatch, budget_root)?;
+        if budget_root
+            .as_ref()
+            .is_some_and(|root| !self.can_track_native_shell_join(root))
+        {
+            return Ok(None);
+        }
+        self.reserve_native_completion(&dispatch, budget_root.clone())?;
+        if let Some(root) = budget_root {
+            let join = crate::runtime::RuntimeNativeShellJoinWitness::default();
+            self.track_native_shell_join(&root, join.clone());
+            dispatch.budget_worker_join = Some(join);
+        }
         self.agent
             .claimed_native_shell_dispatches
             .insert(identity, dispatch.marker.clone());

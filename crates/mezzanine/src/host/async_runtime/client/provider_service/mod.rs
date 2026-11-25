@@ -1188,7 +1188,7 @@ async fn dispatch_agent_provider_side_effects(
                 else {
                     continue;
                 };
-                spawn_native_shell_action_worker(
+                let _ = spawn_native_shell_action_worker(
                     workers,
                     owners,
                     handle.clone(),
@@ -1413,7 +1413,7 @@ fn spawn_native_shell_action_worker<Executor>(
     handle: AsyncRuntimeSessionHandle,
     dispatch: RuntimeNativeShellDispatch,
     execute: Executor,
-) -> tokio::task::AbortHandle
+) -> Option<tokio::task::AbortHandle>
 where
     Executor: FnOnce(
             RuntimeNativeShellDispatch,
@@ -1422,13 +1422,13 @@ where
         + Send
         + 'static,
 {
-    let owner = NativeWorkerOwner::new(&dispatch);
-    spawn_owned_native_agent_worker(
+    let owner = NativeWorkerOwner::register(&dispatch)?;
+    Some(spawn_owned_native_agent_worker(
         workers,
         owners,
         owner.clone(),
         execute_native_shell_action(handle, dispatch, owner, execute),
-    )
+    ))
 }
 
 /// Executes one native shell action on Tokio's blocking pool. Actual production
@@ -1452,10 +1452,11 @@ where
     let progress_turn_id = dispatch.turn_id.clone();
     let progress_action_id = dispatch.action_id.clone();
     let progress_marker = dispatch.marker.clone();
-    let _cancellation_guard = dispatch.cancellation.cancel_on_drop();
+    let cancellation = dispatch.cancellation.clone();
     let (progress_sender, mut progress_receiver) = tokio::sync::watch::channel(None);
     let mut last_progress_revision = 0_u64;
     owner.start(dispatch, progress_sender, execute).await?;
+    let _cancellation_guard = cancellation.cancel_on_drop();
     let worker = owner.join();
     tokio::pin!(worker);
     let joined = loop {

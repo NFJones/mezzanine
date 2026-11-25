@@ -63,6 +63,9 @@ pub(super) struct RootActivity {
     failure: Option<MezError>,
     filesystem_drain_notified: bool,
     native_shell_drain_notified: bool,
+    // No dispatch or delivery authority survives here. Keep even an abandoned
+    // witness until the host proves retirement; dropping it is not evidence.
+    native_shell_joins: Vec<crate::runtime::RuntimeNativeShellJoinWitness>,
 }
 
 /// Deny-only floor from the exact terminal receipt. A stale query may retire
@@ -83,7 +86,20 @@ impl CompletionCrossing {
     }
 }
 
+// Bound outstanding original joins independently of historical turn IDs. A
+// full slot withholds only a new shell transfer for this root, never cleanup.
+const MAX_NATIVE_SHELL_JOINS_PER_ROOT: usize = 64;
+
 impl RootActivity {
+    fn native_shell_join_pending(&self) -> bool {
+        self.native_shell_joins.iter().any(|join| !join.retired())
+    }
+
+    fn has_native_shell_join_capacity(&mut self) -> bool {
+        self.native_shell_joins.retain(|join| !join.retired());
+        self.native_shell_joins.len() < MAX_NATIVE_SHELL_JOINS_PER_ROOT
+    }
+
     fn exhausted(&self) -> bool {
         self.observed.as_ref().is_some_and(|state| {
             state.limits.is_some_and(|limits| {
@@ -677,7 +693,8 @@ impl RuntimeSessionService {
     /// physical retirement, required bookkeeping, or whole-root quiescence.
     fn present_budget_effect_drains(&mut self, root: &RootKey, pane: &str) {
         let filesystem = self.filesystem_budget_settlement_pending(root);
-        let native_shell = self.native_budget_settlement_pending(root);
+        let native_shell =
+            self.native_budget_settlement_pending(root) || self.native_shell_join_pending(root);
         self.present_budget_effect_drain(root, pane, filesystem, "filesystem", |state| {
             &mut state.filesystem_drain_notified
         });
@@ -734,14 +751,58 @@ impl RuntimeSessionService {
 
     /// Only descriptive actor metadata is reclaimed, and only under pressure.
     /// Membership/preparation custody and durable accounts remain untouched.
-    /// A still-owned query pins its projection even after membership departure;
-    /// neither this sweep nor query completion attests effect retirement.
+    /// A still-owned query or unresolved shell join pins the original slot
+    /// even after membership departure. Reclamation is not retirement proof.
     fn reclaim_detached_budget_activity(&mut self) {
         let budgets = &mut self.agent.budget_memberships;
         let roots = budgets.retained_activity_roots();
         budgets.activity.retain(|root, state| {
-            roots.contains(root) || state.pending.as_ref().and_then(Weak::upgrade).is_some()
+            roots.contains(root)
+                || state.pending.as_ref().and_then(Weak::upgrade).is_some()
+                || state.native_shell_join_pending()
         });
+    }
+
+    /// Check capacity before transferring a new worker. The caller installs
+    /// the witness in the same actor step, without refreshing root membership.
+    pub(in crate::runtime::agent) fn can_track_native_shell_join(
+        &mut self,
+        root: &RootKey,
+    ) -> bool {
+        self.agent
+            .budget_memberships
+            .activity
+            .get_mut(root)
+            .is_some_and(RootActivity::has_native_shell_join_capacity)
+    }
+
+    /// The writer-qualified activity slot was checked in this same actor step.
+    pub(in crate::runtime::agent) fn track_native_shell_join(
+        &mut self,
+        root: &RootKey,
+        join: crate::runtime::RuntimeNativeShellJoinWitness,
+    ) {
+        self.agent
+            .budget_memberships
+            .activity
+            .get_mut(root)
+            .expect("native shell claim checked its original activity slot")
+            .native_shell_joins
+            .push(join);
+    }
+
+    fn native_shell_join_pending(&self, root: &RootKey) -> bool {
+        self.agent
+            .budget_memberships
+            .activity
+            .get(root)
+            .is_some_and(RootActivity::native_shell_join_pending)
+    }
+
+    /// Read only the physical-join component for the supplied original root.
+    #[cfg(test)]
+    pub(crate) fn native_shell_join_pending_for_tests(&self, root: &RootKey) -> bool {
+        self.native_shell_join_pending(root)
     }
 
     fn budget_activity_key_for_turn(&self, turn_id: &str) -> Option<RootKey> {

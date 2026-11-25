@@ -1474,6 +1474,15 @@ impl AsyncRuntimeSessionHandle {
     }
 
     #[cfg(test)]
+    pub(crate) async fn native_shell_join_pending_for_tests(
+        &self,
+        root: (String, String),
+    ) -> Result<bool> {
+        self.request(|reply| AsyncRuntimeRequest::NativeShellJoinPendingForTests { root, reply })
+            .await
+    }
+
+    #[cfg(test)]
     pub(crate) async fn budget_capability_lift_evidence_for_tests(
         &self,
         turn_id: &str,

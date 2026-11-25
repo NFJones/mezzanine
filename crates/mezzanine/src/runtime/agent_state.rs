@@ -143,6 +143,9 @@ pub(crate) struct RuntimeNativeShellDispatch {
     pub(crate) marker: String,
     /// Exact optional native budget claim; clones share this offer's identity.
     pub(crate) budget_claim: Option<crate::runtime::RuntimeBudgetEffectClaim>,
+    /// Physical worker observation for the exact transferred budget claim.
+    /// Queued offers and the disabled path carry no witness.
+    pub(crate) budget_worker_join: Option<RuntimeNativeShellJoinWitness>,
     /// Monotonic actor/worker-owner cancellation for this exact dispatch.
     pub(crate) cancellation:
         crate::runtime::processes::native_cancellation::NativeActionCancellation,
@@ -205,6 +208,65 @@ pub(crate) enum RuntimeNativeWorkerRetirement {
     JoinedWithoutOutcome,
     /// Retirement consumed the original slot before any handle was installed.
     NotStarted,
+}
+
+/// Shared physical retirement observation for one actor-transferred dispatch.
+/// Dropping the dispatch, abandoning delivery, or requesting cancellation does
+/// not change this cell. Only the host owner uses the transition methods.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RuntimeNativeShellJoinWitness(std::sync::Arc<std::sync::atomic::AtomicU8>);
+
+impl PartialEq for RuntimeNativeShellJoinWitness {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for RuntimeNativeShellJoinWitness {}
+
+impl RuntimeNativeShellJoinWitness {
+    const RESERVED: u8 = 0;
+    const REGISTERED: u8 = 1;
+    const HANDLE_OWNED: u8 = 2;
+    const JOINED: u8 = 3;
+    const NEVER_STARTED: u8 = 4;
+
+    /// Binds one host owner before its monitor can run or retire. Cloning a
+    /// dispatch does not grant a second registration.
+    pub(crate) fn register_host(&self) -> bool {
+        self.transition(Self::RESERVED, Self::REGISTERED)
+    }
+
+    /// Called under the registered owner's mutex immediately before it
+    /// installs its blocking handle.
+    pub(crate) fn claim_handle(&self) -> bool {
+        self.transition(Self::REGISTERED, Self::HANDLE_OWNED)
+    }
+
+    /// Called only after awaiting the handle installed by this owner.
+    pub(crate) fn observe_joined(&self) {
+        let _ = self.transition(Self::HANDLE_OWNED, Self::JOINED);
+    }
+
+    /// Called under the unstarted owner's mutex before any handle exists.
+    pub(crate) fn observe_never_started(&self) -> bool {
+        self.transition(Self::REGISTERED, Self::NEVER_STARTED)
+    }
+
+    /// Only physical host retirement; this says nothing about the result,
+    /// process descendants, cleanup, or durable archive settlement.
+    pub(in crate::runtime) fn retired(&self) -> bool {
+        matches!(
+            self.0.load(std::sync::atomic::Ordering::Acquire),
+            Self::JOINED | Self::NEVER_STARTED
+        )
+    }
+
+    fn transition(&self, from: u8, to: u8) -> bool {
+        use std::sync::atomic::Ordering;
+        self.0
+            .compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
 }
 
 /// Result returned by a native shell worker for actor-owned settlement.

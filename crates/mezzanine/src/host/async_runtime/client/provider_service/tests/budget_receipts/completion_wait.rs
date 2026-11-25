@@ -2849,7 +2849,7 @@ async fn qualify(mode: CompletionCase) {
                             .ok_or_else(|| "original native offer did not claim".to_owned())?
                     };
                     if mode == CompletionCase::MonitorError {
-                        let owner = NativeWorkerOwner::new(&native);
+                        let owner = NativeWorkerOwner::register(&native).unwrap();
                         fault_owner = Some(owner.clone());
                         let monitor_owner = owner.clone();
                         let finished = native_finished.clone();
@@ -2878,6 +2878,8 @@ async fn qualify(mode: CompletionCase) {
                         });
                     } else if mode == CompletionCase::NativeClaimBeforeRecross {
                         Box::pin(async {
+                            let competing_dispatch = stop_while_held.then(|| native.clone());
+                            let cancellation = native.cancellation.flag();
                             let (produced, result_held) = tokio::sync::oneshot::channel();
                             let (release, gate) = std::sync::mpsc::channel();
                             let monitor = spawn_native_shell_action_worker(&mut native_workers, &mut native_owners, handle.clone(), native,
@@ -2890,12 +2892,27 @@ async fn qualify(mode: CompletionCase) {
                                         Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
                                     ), "original native result gate timed out");
                                     outcome
-                                });
+                                }).unwrap();
+                            if let Some(duplicate) = &competing_dispatch {
+                                assert!(spawn_native_shell_action_worker(&mut native_workers, &mut native_owners, handle.clone(), duplicate.clone(),
+                                    |_, _| panic!("duplicate before first poll reached the executor")).is_none());
+                                assert_eq!(native_workers.len(), 1, "duplicate registered a second monitor before first poll");
+                                assert_eq!(native_owners.len(), 1);
+                                assert!(!cancellation.load(Ordering::SeqCst));
+                            }
                             tokio::time::timeout(Duration::from_secs(5), result_held).await
                                 .map_err(|_| "original native worker did not produce its result".to_owned())?
                                 .map_err(|_| "original native worker disappeared".to_owned())?;
                             assert_eq!(std::fs::read(&counter).unwrap(), b"x");
                             assert!(!monitor.is_finished(), "native monitor finished before its worker was released");
+                            if let Some(duplicate) = competing_dispatch {
+                                assert!(spawn_native_shell_action_worker(&mut native_workers, &mut native_owners, handle.clone(), duplicate,
+                                    |_, _| panic!("duplicate while running reached the executor")).is_none());
+                                assert_eq!(native_workers.len(), 1, "duplicate registered a second monitor during execution");
+                                assert_eq!(native_owners.len(), 1);
+                                assert!(!cancellation.load(Ordering::SeqCst),
+                                    "a rejected registration signalled the original worker");
+                            }
                             handle.execute_terminal_command(primary.clone(), "zoom-pane".into()).await.unwrap();
                             for _ in 0..2 {
                                 assert!(handle.refresh_completion_budget_activity(&turn).await.unwrap());
@@ -2914,6 +2931,9 @@ async fn qualify(mode: CompletionCase) {
                             if stop_while_held {
                                 Box::pin(assert_held_native_stop(&handle, &primary, &turn)).await;
                                 assert!(!native_owners.is_empty(), "Stop retired host worker custody before join");
+                                let root = (member.namespace.clone(), member.root.as_str().to_owned());
+                                assert!(handle.native_shell_join_pending_for_tests(root).await.unwrap(),
+                                    "Stop erased the original root's outstanding join");
                             }
                             handle.execute_terminal_command(primary.clone(), "list-panes".into()).await.unwrap();
                             assert!(!monitor.is_finished(), "actor checks must not settle the held result");
@@ -2921,10 +2941,15 @@ async fn qualify(mode: CompletionCase) {
                         }).await?;
                     } else {
                         spawn_native_shell_action_worker(&mut native_workers, &mut native_owners, handle.clone(), native,
-                            crate::runtime::execute_native_shell_dispatch_with_progress);
+                            crate::runtime::execute_native_shell_dispatch_with_progress).unwrap();
                     }
                     let result = tokio::time::timeout(Duration::from_secs(8), native_workers.join_next_with_id()).await
                         .map_err(|_| "original native monitor did not finish".to_owned())?.unwrap();
+                    if stop_while_held {
+                        let root = (member.namespace.clone(), member.root.as_str().to_owned());
+                        assert!(!handle.native_shell_join_pending_for_tests(root).await.unwrap(),
+                            "original join still pending before any result delivery");
+                    }
                     let original_native_joined = matches!(&result,
                         Ok((_, Ok(Some((RuntimeEvent::NativeShell(outcome), _)))))
                             if outcome.turn_id == turn && &outcome.action_id == action

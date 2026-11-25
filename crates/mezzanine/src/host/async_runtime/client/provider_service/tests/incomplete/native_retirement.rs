@@ -460,7 +460,8 @@ async fn native_retirement_before_first_poll_releases_claim_without_execution() 
             observed.fetch_add(1, Ordering::SeqCst);
             crate::runtime::execute_native_shell_dispatch_with_progress(dispatch, progress)
         },
-    );
+    )
+    .unwrap();
     monitor.abort();
     let retirement =
         abort_agent_provider_workers(&mut workers, &handle, &drains, &mut owners).await;
@@ -563,7 +564,7 @@ async fn native_unstarted_retirement_does_not_claim_a_join() {
             let dispatch = service
                 .claim_native_shell_action(&turn, &action)?
                 .ok_or_else(|| MezError::invalid_state("original native dispatch unavailable"))?;
-            let owner = super::super::super::NativeWorkerOwner::new(&dispatch);
+            let owner = super::super::super::NativeWorkerOwner::register(&dispatch).unwrap();
             let outcome = owner.retire("native fixture retired before start").await?;
             let duplicate = owner.retire("duplicate retirement").await;
             let original = (

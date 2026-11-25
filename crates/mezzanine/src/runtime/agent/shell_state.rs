@@ -1926,6 +1926,7 @@ impl RuntimeSessionService {
                 action_id: action.id.clone(),
                 marker: marker.as_str().to_string(),
                 budget_claim: None,
+                budget_worker_join: None,
                 cancellation:
                     crate::runtime::processes::native_cancellation::NativeActionCancellation::new(),
                 context,

@@ -16711,6 +16711,15 @@ retired turn identities MUST NOT retain wake debt. This per-turn scheduling port
 does not establish immutable root membership, fresh policy authority, effect
 admission, or policy-driven release, and MUST NOT activate production budgets.
 
+The staged native-shell claim MUST retain a bounded join witness under the exact
+original budget root before returning the dispatch to the host. Stop, membership
+departure or loss of a dispatch reply MUST NOT be interpreted as worker retirement.
+Only the exact host owner may prove no worker was started or observe its actual
+blocking handle join. A rejected competing monitor MUST NOT cancel that worker.
+This witness contributes to the native-shell draining notice; it does not attest
+result adoption, descendant cleanup, durable archive acknowledgment or whole-root
+quiescence.
+
 Deliveries cloned from one captured provider-persistence phase MUST share a
 permanent single-use issuance identity. Only one delivery MAY execute its
 captured reads or writes. Duplicate deliveries MUST emit neither settlement nor

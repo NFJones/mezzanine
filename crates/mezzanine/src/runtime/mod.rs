@@ -502,6 +502,7 @@ pub(crate) use agent::{RuntimeProviderLogInput, execute_agent_provider_persisten
 pub(crate) use agent::{SessionTitleDenial, session_title_task_id};
 #[cfg(test)]
 pub(crate) use agent_state::RuntimeActiveTurnCompactionTrigger;
+pub(crate) use agent_state::RuntimeNativeShellJoinWitness;
 pub use agent_state::{
     RuntimeAgentCompactionDispatch, RuntimeAgentCompactionTask, RuntimeAgentLoopContinuation,
     RuntimeAgentLoopState, RuntimeAgentLoopTurn, RuntimeAgentLoopTurnKind,
