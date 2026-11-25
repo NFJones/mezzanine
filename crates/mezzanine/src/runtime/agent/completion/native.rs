@@ -567,6 +567,7 @@ mod tests {
                 capability_probe_only: false,
                 launch_counts: None,
                 direct_workload_cleanup_verified: false,
+                worker_retirement: crate::runtime::RuntimeNativeWorkerRetirement::Unobserved,
                 result: Ok(mez_agent::ShellExecutionOutput::new(
                     Some(0),
                     String::new(),

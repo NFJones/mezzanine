@@ -514,7 +514,7 @@ pub(crate) use agent_state::{
     RuntimeApprovedExternalActionDispatch, RuntimeApprovedExternalActionOutcome,
     RuntimeApprovedExternalActionProgress, RuntimeApprovedMcpActionDispatch,
     RuntimeNativeShellDispatch, RuntimeNativeShellFailure, RuntimeNativeShellOutcome,
-    RuntimeNativeShellProgress, RuntimeNativeShellWorkerProgress,
+    RuntimeNativeShellProgress, RuntimeNativeShellWorkerProgress, RuntimeNativeWorkerRetirement,
 };
 pub(crate) use commands::SAVED_SESSION_OVERLAY_REFRESH_KEY;
 pub(crate) use commands::{

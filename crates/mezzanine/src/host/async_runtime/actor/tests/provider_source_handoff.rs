@@ -1047,6 +1047,7 @@ async fn mixed_claimed_native_completion_preserves_service_tail_and_continuation
         capability_probe_only: dispatch.capability_probe_only,
         launch_counts: None,
         direct_workload_cleanup_verified: false,
+        worker_retirement: crate::runtime::RuntimeNativeWorkerRetirement::Unobserved,
         result: Ok(mez_agent::ShellExecutionOutput::new(
             Some(0),
             "MIXED_NATIVE_ACCEPTED_BODY\n".into(),

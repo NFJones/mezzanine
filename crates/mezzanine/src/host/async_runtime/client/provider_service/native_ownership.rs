@@ -8,7 +8,9 @@
 
 use super::{RuntimeNativeShellDispatch, RuntimeNativeShellOutcome, native_worker_join_failure};
 use crate::error::{MezError, Result};
-use crate::runtime::{NativeActionCancellation, RuntimeNativeShellFailure};
+use crate::runtime::{
+    NativeActionCancellation, RuntimeNativeShellFailure, RuntimeNativeWorkerRetirement,
+};
 use std::sync::Arc;
 use tokio::sync::{Mutex, watch};
 
@@ -32,8 +34,10 @@ struct NativeIdentity {
 enum NativeCompletion {
     /// The original executor result, including output and lifecycle evidence.
     Outcome(Box<RuntimeNativeShellOutcome>),
-    /// A bounded observed join/retirement cause without invented native facts.
+    /// The observed join returned no original result.
     Lost(&'static str),
+    /// The original slot was retired without starting a blocking worker.
+    NotStarted(&'static str),
 }
 
 /// Exclusive native producer custody; a consumed slot rejects duplicate takes.
@@ -134,7 +138,7 @@ impl NativeWorkerOwner {
         let mut state = self.state.lock().await;
         match &*state {
             NativeState::Unstarted => {
-                *state = NativeState::Completed(Some(NativeCompletion::Lost(cause)));
+                *state = NativeState::Completed(Some(NativeCompletion::NotStarted(cause)));
             }
             NativeState::Running(worker) => {
                 worker.abort();
@@ -150,27 +154,34 @@ impl NativeWorkerOwner {
         let NativeState::Completed(completion) = state else {
             return Err(MezError::invalid_state("native worker has not been joined"));
         };
-        match completion.take().ok_or_else(|| {
+        let (message, worker_retirement) = match completion.take().ok_or_else(|| {
             MezError::invalid_state("native worker completion has already been consumed")
         })? {
-            NativeCompletion::Outcome(outcome) => Ok(*outcome),
-            NativeCompletion::Lost(message) => Ok(RuntimeNativeShellOutcome {
-                turn_id: self.identity.turn_id.clone(),
-                action_id: self.identity.action_id.clone(),
-                marker: self.identity.marker.clone(),
-                command: self.identity.command.clone(),
-                started_at_unix_ms: self.identity.started_at_unix_ms,
-                sandbox_capability: None,
-                capability_probe_only: self.identity.capability_probe_only,
-                launch_counts: None,
-                direct_workload_cleanup_verified: false,
-                result: Err(RuntimeNativeShellFailure {
-                    kind: "invalid_state".into(),
-                    message: message.into(),
-                    lifecycle: None,
-                }),
+            NativeCompletion::Outcome(outcome) => return Ok(*outcome),
+            NativeCompletion::Lost(message) => {
+                (message, RuntimeNativeWorkerRetirement::JoinedWithoutOutcome)
+            }
+            NativeCompletion::NotStarted(message) => {
+                (message, RuntimeNativeWorkerRetirement::NotStarted)
+            }
+        };
+        Ok(RuntimeNativeShellOutcome {
+            turn_id: self.identity.turn_id.clone(),
+            action_id: self.identity.action_id.clone(),
+            marker: self.identity.marker.clone(),
+            command: self.identity.command.clone(),
+            started_at_unix_ms: self.identity.started_at_unix_ms,
+            sandbox_capability: None,
+            capability_probe_only: self.identity.capability_probe_only,
+            launch_counts: None,
+            direct_workload_cleanup_verified: false,
+            worker_retirement,
+            result: Err(RuntimeNativeShellFailure {
+                kind: "invalid_state".into(),
+                message: message.into(),
+                lifecycle: None,
             }),
-        }
+        })
     }
 }
 
@@ -184,7 +195,10 @@ async fn observe_native_join(state: &mut NativeState) -> Result<()> {
         ));
     };
     let completion = match worker.await {
-        Ok(outcome) => NativeCompletion::Outcome(Box::new(outcome)),
+        Ok(mut outcome) => {
+            outcome.worker_retirement = RuntimeNativeWorkerRetirement::JoinedWithOutcome;
+            NativeCompletion::Outcome(Box::new(outcome))
+        }
         Err(error) => NativeCompletion::Lost(native_worker_join_failure(&error)),
     };
     *state = NativeState::Completed(Some(completion));

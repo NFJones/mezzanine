@@ -539,6 +539,11 @@ async fn qualify_native_blocking_panic() {
     );
     assert_eq!(outcome.started_at_unix_ms, expected_started);
     assert!(outcome.launch_counts.is_none());
+    assert_eq!(
+        outcome.worker_retirement,
+        crate::runtime::RuntimeNativeWorkerRetirement::JoinedWithoutOutcome
+    );
+    assert!(!outcome.direct_workload_cleanup_verified);
     let failure = outcome.result.unwrap_err();
     assert_eq!(failure.message, "native shell worker join failed: panic");
     assert!(failure.lifecycle.is_none());
@@ -546,6 +551,52 @@ async fn qualify_native_blocking_panic() {
     assert!(ingress.is_ok());
     assert!(exit.service.pending_native_shell_actions().is_empty());
     assert!(owners.is_empty());
+}
+
+/// An admitted dispatch that loses its monitor before installing a blocking
+/// handle has a positive no-start witness, not an observed worker join.
+#[tokio::test]
+async fn native_unstarted_retirement_does_not_claim_a_join() {
+    Box::pin(async {
+        let (mut service, turn, action) = native_action_fixture("printf unused".into()).await;
+        let observed = async {
+            let dispatch = service
+                .claim_native_shell_action(&turn, &action)?
+                .ok_or_else(|| MezError::invalid_state("original native dispatch unavailable"))?;
+            let owner = super::super::super::NativeWorkerOwner::new(&dispatch);
+            let outcome = owner.retire("native fixture retired before start").await?;
+            let duplicate = owner.retire("duplicate retirement").await;
+            let original = (
+                outcome.turn_id.clone(),
+                outcome.action_id.clone(),
+                outcome.marker.clone(),
+            );
+            let retirement = outcome.worker_retirement;
+            let cleanup_verified = outcome.direct_workload_cleanup_verified;
+            let adopted = service.complete_native_shell_action(outcome)?;
+            Ok::<_, MezError>((
+                original,
+                dispatch.marker,
+                retirement,
+                cleanup_verified,
+                duplicate,
+                adopted,
+            ))
+        }
+        .await;
+        service.terminate_all_pane_processes().unwrap();
+        let (original, marker, retirement, cleanup_verified, duplicate, adopted) =
+            observed.unwrap();
+        assert!(adopted);
+        assert_eq!(original, (turn, action, marker));
+        assert_eq!(
+            retirement,
+            crate::runtime::RuntimeNativeWorkerRetirement::NotStarted
+        );
+        assert!(!cleanup_verified);
+        assert!(duplicate.is_err());
+    })
+    .await;
 }
 
 /// Service cancellation after a real native readiness barrier must observe the

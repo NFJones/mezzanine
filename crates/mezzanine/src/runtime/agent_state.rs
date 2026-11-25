@@ -193,6 +193,20 @@ pub(crate) struct RuntimeNativeShellProgress {
     pub(crate) presentation: mez_agent::ActionPresentationProgress,
 }
 
+/// What the original host owner observed about the blocking shell worker.
+/// None of these facts grants result delivery or proves process cleanup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RuntimeNativeWorkerRetirement {
+    /// An executor result or fixture without a host join observation.
+    Unobserved,
+    /// The original blocking handle returned its outcome.
+    JoinedWithOutcome,
+    /// The original handle terminated without an executor outcome.
+    JoinedWithoutOutcome,
+    /// Retirement consumed the original slot before any handle was installed.
+    NotStarted,
+}
+
 /// Result returned by a native shell worker for actor-owned settlement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RuntimeNativeShellOutcome {
@@ -219,6 +233,8 @@ pub(crate) struct RuntimeNativeShellOutcome {
     /// This does not attest probe/lease cleanup, descendant exit, host join,
     /// result adoption, or durable settlement.
     pub(crate) direct_workload_cleanup_verified: bool,
+    /// Host-owned observation independent of the direct workload's cleanup.
+    pub(crate) worker_retirement: RuntimeNativeWorkerRetirement,
     /// Normalized shell output or a typed worker failure.
     pub(crate) result: std::result::Result<ShellExecutionOutput, RuntimeNativeShellFailure>,
 }

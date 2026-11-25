@@ -2876,7 +2876,8 @@ async fn qualify(mode: CompletionCase) {
                     let original_native_joined = matches!(&result,
                         Ok((_, Ok(Some((RuntimeEvent::NativeShell(outcome), _)))))
                             if outcome.turn_id == turn && &outcome.action_id == action
-                                && outcome.result.is_ok() && outcome.direct_workload_cleanup_verified);
+                                && outcome.result.is_ok() && outcome.direct_workload_cleanup_verified
+                                && outcome.worker_retirement == crate::runtime::RuntimeNativeWorkerRetirement::JoinedWithOutcome);
                     let recorded = Box::pin(record_owned_agent_provider_worker(result, &handle, &mut report, &mut native_owners, &drains)).await;
                     if mode == CompletionCase::MonitorError
                         && (native_owners.is_empty() || native_finished.load(Ordering::SeqCst)) {
