@@ -1711,7 +1711,7 @@ impl RuntimeSessionService {
         initial_capability: Option<mez_agent::AgentCapability>,
         initial_model_selection: Option<mez_agent::AutoSizingSelection>,
     ) -> Result<RuntimeAgentPromptTurnStart> {
-        self.check_agent_prompt_submission(pane_id, prompt)?;
+        self.check_agent_prompt_submission(pane_id, prompt, false)?;
         let history = self.runtime_agent_history_epoch_context(pane_id)?;
         self.start_agent_prompt_turn_with_history(
             pane_id,
@@ -1734,7 +1734,7 @@ impl RuntimeSessionService {
         initial_model_selection: Option<mez_agent::AutoSizingSelection>,
         history: crate::runtime::control::RuntimeAgentTranscriptContext,
     ) -> Result<RuntimeAgentPromptTurnStart> {
-        self.check_agent_prompt_submission(pane_id, prompt)?;
+        self.check_agent_prompt_submission(pane_id, prompt, false)?;
         self.start_agent_prompt_turn_with_history(
             pane_id,
             prompt,
@@ -1745,8 +1745,39 @@ impl RuntimeSessionService {
         )
     }
 
+    /// Starts the original child prompt without borrowing execution authority
+    /// for its submit hooks from a staged spawn claim.
+    pub(in crate::runtime) fn start_spawned_agent_prompt_turn(
+        &mut self,
+        pane_id: &str,
+        prompt: &str,
+        cooperation_mode: String,
+        initial_model_selection: Option<mez_agent::AutoSizingSelection>,
+        history: Option<crate::runtime::control::RuntimeAgentTranscriptContext>,
+        staged_spawn: bool,
+    ) -> Result<RuntimeAgentPromptTurnStart> {
+        self.check_agent_prompt_submission(pane_id, prompt, staged_spawn)?;
+        let history = match history {
+            Some(history) => history,
+            None => self.runtime_agent_history_epoch_context(pane_id)?,
+        };
+        self.start_agent_prompt_turn_with_history(
+            pane_id,
+            prompt,
+            Some(cooperation_mode),
+            None,
+            initial_model_selection,
+            (history, Vec::new()),
+        )
+    }
+
     /// Checks prompt submission policy independently of historical storage reads.
-    fn check_agent_prompt_submission(&mut self, pane_id: &str, prompt: &str) -> Result<()> {
+    fn check_agent_prompt_submission(
+        &mut self,
+        pane_id: &str,
+        prompt: &str,
+        staged_spawn: bool,
+    ) -> Result<()> {
         if self.native_directory_command_is_pending(pane_id) {
             return Err(MezError::conflict(
                 "native navigation is active; a new prompt cannot use its outgoing directory",
@@ -1768,9 +1799,10 @@ impl RuntimeSessionService {
                 project_trust_request.project_root.display()
             )));
         }
-        if let Some(block) = self.run_configured_pre_action_hooks(
+        if let Some(block) = self.admit_autonomous_pre_action_hooks(
             HookEvent::UserPromptSubmit,
             &runtime_user_prompt_hook_payload(pane_id, prompt),
+            staged_spawn,
         )? {
             return Err(MezError::forbidden(format!(
                 "user prompt blocked by hook `{}`: {}",

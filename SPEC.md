@@ -17000,6 +17000,9 @@ before allocating a child. A checked fork history read is input to that spawn,
 not a claim. The claim preserves the pane and window creation records and
 allocation-induced resize records, but MUST NOT start their program or
 focused-shell observers. Ordinary human creation retains its hook behavior.
+An initial child prompt MUST NOT borrow the spawn claim to run executable
+submit hooks. An unavailable required or blocking submit hook MUST refuse
+prompt admission; unavailable optional submit hooks are diagnosed without running.
 A joined result that remains Running after allocation MUST NOT
 cause a second dispatch. An already-issued joined task or macro step MAY settle
 its exact result while later claims are held, without replacing their grants

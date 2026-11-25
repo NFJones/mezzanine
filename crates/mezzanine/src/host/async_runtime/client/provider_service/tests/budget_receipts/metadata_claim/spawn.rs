@@ -8,10 +8,22 @@ use crate::storage::token_usage::budget::receipts::BudgetSettlementState;
 /// writer claim is not authority to run fresh pane or window observers.
 #[tokio::test]
 async fn budget_claimed_spawn_does_not_offer_unclaimed_creation_hooks() {
-    Box::pin(qualify_spawn_creation_hooks()).await;
+    Box::pin(qualify_spawn_creation_hooks(None)).await;
 }
 
-async fn qualify_spawn_creation_hooks() {
+/// A child prompt is not a new authorization for an executable submit hook.
+#[tokio::test]
+async fn budget_claimed_spawn_does_not_offer_unclaimed_child_submit_hook() {
+    Box::pin(qualify_spawn_creation_hooks(Some("warn"))).await;
+}
+
+/// Refusing executable hook admission must not silently satisfy a blocking hook.
+#[tokio::test]
+async fn budget_claimed_spawn_fails_closed_for_blocking_child_submit_hook() {
+    Box::pin(qualify_spawn_creation_hooks(Some("block"))).await;
+}
+
+async fn qualify_spawn_creation_hooks(submit_policy: Option<&str>) {
     use crate::host::async_runtime::AsyncRuntimeSessionActor;
 
     let Prepared {
@@ -26,7 +38,19 @@ async fn qualify_spawn_creation_hooks() {
     layers[0].text.push_str(
         "\n[hooks.spawn_pane_fixture]\nevent=\"pane_create\"\nprogram=\"/bin/true\"\n\n[hooks.spawn_window_fixture]\nevent=\"window_create\"\nprogram=\"/bin/true\"\n",
     );
+    if let Some(policy) = submit_policy {
+        assert!(layers[0].text.contains("shell_mode=\"native\""));
+        layers[0].text = layers[0]
+            .text
+            .replace("shell_mode=\"native\"", "shell_mode=\"pane\"");
+        layers[0].text.push_str(&format!(
+            "\n[hooks.spawn_submit_fixture]\nevent=\"user_prompt_submit\"\nprogram=\"/bin/true\"\non_failure=\"{policy}\"\n",
+        ));
+    }
     service.replace_config_layers_async(layers).await.unwrap();
+    if submit_policy.is_some() {
+        service.clear_agent_shell_mode_override("%1");
+    }
     service.use_hook_effect_adapter();
     service.use_provider_settlement_effect_adapter();
     service.permission_policy_mut().set_approval_bypass(true);
@@ -34,7 +58,8 @@ async fn qualify_spawn_creation_hooks() {
         &dispatch,
         serde_json::json!([{
             "type":"spawn_agent", "role":"default", "placement":"new-window",
-            "lifetime":"persistent", "objective":"Observe original allocation", "task_prompt":""
+            "lifetime":"persistent", "objective":"Observe original allocation",
+            "task_prompt": if submit_policy.is_some() { "Inspect a local fixture" } else { "" }
         }]),
         None,
     )
@@ -108,23 +133,28 @@ async fn qualify_spawn_creation_hooks() {
         .iter()
         .map(|window| window.panes().len())
         .sum::<usize>();
+    let child_turns = exit
+        .service
+        .agent_turn_ledger()
+        .turns()
+        .iter()
+        .filter(|record| record.agent_id != turn.agent_id)
+        .count();
     exit.service.terminate_all_pane_processes().unwrap();
     drop((exit, handle, store));
     joined.unwrap().unwrap();
     root.cleanup();
 
     let effects = observed.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-    assert_eq!(
-        panes, 2,
-        "the claimed spawn allocates exactly one child pane"
-    );
+    assert_eq!(panes, if submit_policy == Some("block") { 1 } else { 2 });
+    assert_eq!(child_turns, usize::from(submit_policy == Some("warn")));
     let observers: Vec<_> = effects
         .iter()
         .filter_map(|effect| match effect {
             RuntimeSideEffect::RunProgramHook { plan, .. }
                 if matches!(
                     plan.hook_id.as_str(),
-                    "spawn_pane_fixture" | "spawn_window_fixture"
+                    "spawn_pane_fixture" | "spawn_window_fixture" | "spawn_submit_fixture"
                 ) =>
             {
                 Some(plan.hook_id.as_str())
@@ -134,7 +164,7 @@ async fn qualify_spawn_creation_hooks() {
         .collect();
     assert!(
         observers.is_empty(),
-        "the spawn grant does not grant creation observers: {observers:?}"
+        "the spawn grant does not grant creation or submit observers: {observers:?}"
     );
 }
 

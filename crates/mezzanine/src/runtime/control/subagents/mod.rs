@@ -778,6 +778,16 @@ impl RuntimeSessionService {
             budget_claimed,
         )?;
         let child_agent_id = format!("agent-{}", started.pane_id);
+        let origin = crate::runtime::PaneCloseLifecycleOrigin::for_spawn(budget_claimed);
+        let cleanup = |service: &mut Self, turn_id: Option<&str>| {
+            service.cleanup_failed_subagent_spawn_with_origin(
+                controller,
+                &started.pane_id,
+                &child_agent_id,
+                turn_id,
+                origin,
+            )
+        };
         let child_display_name = self.resolve_subagent_display_name(&child_agent_id);
         child_lineage.display_name = child_display_name.clone();
         child_lineage.terminal = profile.terminal;
@@ -790,7 +800,7 @@ impl RuntimeSessionService {
             &started.pane_id,
             &child_display_name,
         ) {
-            self.cleanup_failed_subagent_spawn(controller, &started.pane_id, &child_agent_id, None);
+            cleanup(self, None);
             return Err(error);
         }
         self.set_subagent_lineage(child_agent_id.clone(), child_lineage);
@@ -857,12 +867,7 @@ impl RuntimeSessionService {
         ) {
             Ok(identity) => identity,
             Err(error) => {
-                self.cleanup_failed_subagent_spawn(
-                    controller,
-                    &started.pane_id,
-                    &child_agent_id,
-                    None,
-                );
+                cleanup(self, None);
                 return Err(error);
             }
         };
@@ -879,12 +884,7 @@ impl RuntimeSessionService {
         {
             Ok(batch) => batch.flatten(),
             Err(error) => {
-                self.cleanup_failed_subagent_spawn(
-                    controller,
-                    &started.pane_id,
-                    &child_agent_id,
-                    None,
-                );
+                cleanup(self, None);
                 return Err(error);
             }
         };
@@ -916,20 +916,20 @@ impl RuntimeSessionService {
                 child_prompt_cache_lineage_id,
             )
         {
-            self.cleanup_failed_subagent_spawn(controller, &started.pane_id, &child_agent_id, None);
+            cleanup(self, None);
             return Err(error.into());
         }
         if let Err(error) = self
             .agent_shell_store_mut()
             .restore_allowed_actions(&started.pane_id, child_allowed_actions.clone())
         {
-            self.cleanup_failed_subagent_spawn(controller, &started.pane_id, &child_agent_id, None);
+            cleanup(self, None);
             return Err(error.into());
         }
         let budget_inheritance =
             self.capture_runtime_budget_spawn_inheritance(&spawn.parent_agent_id, &started.pane_id);
         if let Err(error) = budget_inheritance {
-            self.cleanup_failed_subagent_spawn(controller, &started.pane_id, &child_agent_id, None);
+            cleanup(self, None);
             return Err(error);
         }
         // Routed roots are rebound to ephemeral conversations by their
@@ -971,12 +971,7 @@ impl RuntimeSessionService {
                 (None, None) => Ok(()),
             };
             if let Err(error) = contract_result {
-                self.cleanup_failed_subagent_spawn(
-                    controller,
-                    &started.pane_id,
-                    &child_agent_id,
-                    None,
-                );
+                cleanup(self, None);
                 return Err(error);
             }
         }
@@ -986,12 +981,7 @@ impl RuntimeSessionService {
         if let Some(batch) = child_batch.as_ref()
             && let Err(error) = self.persist_subagent_fork_snapshot(batch)
         {
-            let retained = self.cleanup_failed_subagent_spawn(
-                controller,
-                &started.pane_id,
-                &child_agent_id,
-                None,
-            );
+            let retained = cleanup(self, None);
             if retained {
                 return Err(MezError::new(
                     error.kind(),
@@ -1022,12 +1012,7 @@ impl RuntimeSessionService {
                     Ok(())
                 });
             if let Err(error) = message_setup {
-                self.cleanup_failed_subagent_spawn(
-                    controller,
-                    &started.pane_id,
-                    &child_agent_id,
-                    None,
-                );
+                cleanup(self, None);
                 return Err(error.into());
             }
             self.set_persistent_subagent(
@@ -1043,7 +1028,7 @@ impl RuntimeSessionService {
         }
         #[cfg(test)]
         if self.take_subagent_spawn_after_fork_persistence_failure_for_tests() {
-            self.cleanup_failed_subagent_spawn(controller, &started.pane_id, &child_agent_id, None);
+            cleanup(self, None);
             return Err(MezError::invalid_state(
                 "injected subagent failure after fork persistence",
             ));
@@ -1062,12 +1047,7 @@ impl RuntimeSessionService {
             ) {
                 Ok(profile_name) => Some(profile_name),
                 Err(error) => {
-                    self.cleanup_failed_subagent_spawn(
-                        controller,
-                        &started.pane_id,
-                        &child_agent_id,
-                        None,
-                    );
+                    cleanup(self, None);
                     return Err(error);
                 }
             },
@@ -1117,12 +1097,7 @@ impl RuntimeSessionService {
                     selection.as_ref(),
                 )
             {
-                self.cleanup_failed_subagent_spawn(
-                    controller,
-                    &started.pane_id,
-                    &child_agent_id,
-                    None,
-                );
+                cleanup(self, None);
                 return Err(error);
             }
             self.integration
@@ -1138,11 +1113,8 @@ impl RuntimeSessionService {
         {
             self.set_agent_auto_sizing_override(&started.pane_id, Some(auto_sizing));
         }
-        if let Err(error) = self.enter_runtime_owned_agent_mode_for_pane(
-            &started.pane_id,
-            crate::runtime::PaneCloseLifecycleOrigin::for_spawn(budget_claimed),
-        ) {
-            self.cleanup_failed_subagent_spawn(controller, &started.pane_id, &child_agent_id, None);
+        if let Err(error) = self.enter_runtime_owned_agent_mode_for_pane(&started.pane_id, origin) {
+            cleanup(self, None);
             return Err(error);
         }
         let child_allowed_action_names =
@@ -1169,7 +1141,7 @@ impl RuntimeSessionService {
                     json_escape(&child_action_schema_digest),
                 ),
             ) {
-                self.cleanup_failed_subagent_spawn(controller, &started.pane_id, &child_agent_id, None);
+                cleanup(self, None);
                 return Err(error);
             }
             if let Err(error) = self.append_subagent_spawn_audit(
@@ -1178,23 +1150,13 @@ impl RuntimeSessionService {
                 &started.pane_id,
                 &child_allowed_actions,
             ) {
-                self.cleanup_failed_subagent_spawn(
-                    controller,
-                    &started.pane_id,
-                    &child_agent_id,
-                    None,
-                );
+                cleanup(self, None);
                 return Err(error);
             }
             let (window, pane) = match runtime_pane_by_id(&self.session, started.pane_id.as_str()) {
                 Ok(result) => result,
                 Err(error) => {
-                    self.cleanup_failed_subagent_spawn(
-                        controller,
-                        &started.pane_id,
-                        &child_agent_id,
-                        None,
-                    );
+                    cleanup(self, None);
                     return Err(error);
                 }
             };
@@ -1226,12 +1188,7 @@ impl RuntimeSessionService {
             if let Err(error) =
                 self.commit_fresh_subagent_cleanup_ownership(cleanup_parent, &child_agent_id)
             {
-                self.cleanup_failed_subagent_spawn(
-                    controller,
-                    &started.pane_id,
-                    &child_agent_id,
-                    None,
-                );
+                cleanup(self, None);
                 return Err(error);
             }
             return Ok(response);
@@ -1239,38 +1196,24 @@ impl RuntimeSessionService {
         if let Err(error) =
             self.append_agent_parent_prompt_to_terminal_buffer(&started.pane_id, &spawn.task_prompt)
         {
-            self.cleanup_failed_subagent_spawn(controller, &started.pane_id, &child_agent_id, None);
+            cleanup(self, None);
             return Err(error);
         }
         let initial_model_profile = initial_selection
             .as_ref()
             .map(|selection| selection.selected_profile_name.clone());
-        let started_turn = if let Some(history) = captured_history {
-            self.start_agent_prompt_turn_with_captured_history(
-                &started.pane_id,
-                &spawn.task_prompt,
-                Some(runtime_cooperation_mode_name(spawn.cooperation_mode).to_string()),
-                initial_selection,
-                history,
-            )
-        } else {
-            self.start_agent_prompt_turn_with_cooperation(
-                &started.pane_id,
-                &spawn.task_prompt,
-                Some(runtime_cooperation_mode_name(spawn.cooperation_mode).to_string()),
-                None,
-                initial_selection,
-            )
-        };
+        let started_turn = self.start_spawned_agent_prompt_turn(
+            &started.pane_id,
+            &spawn.task_prompt,
+            runtime_cooperation_mode_name(spawn.cooperation_mode).to_string(),
+            initial_selection,
+            captured_history,
+            budget_claimed,
+        );
         let turn = match started_turn {
             Ok(turn) => turn,
             Err(error) => {
-                self.cleanup_failed_subagent_spawn(
-                    controller,
-                    &started.pane_id,
-                    &child_agent_id,
-                    None,
-                );
+                cleanup(self, None);
                 return Err(error);
             }
         };
@@ -1285,12 +1228,7 @@ impl RuntimeSessionService {
                 task_prompt: &spawn.task_prompt,
             })
         {
-            self.cleanup_failed_subagent_spawn(
-                controller,
-                &started.pane_id,
-                &child_agent_id,
-                Some(&turn.turn_id),
-            );
+            cleanup(self, Some(&turn.turn_id));
             return Err(error);
         }
         self.set_subagent_task_parent(turn.turn_id.clone(), spawn.parent_agent_id.clone());
@@ -1310,12 +1248,7 @@ impl RuntimeSessionService {
                 json_escape(&child_action_schema_digest),
             ),
         ) {
-            self.cleanup_failed_subagent_spawn(
-                controller,
-                &started.pane_id,
-                &child_agent_id,
-                Some(&turn.turn_id),
-            );
+            cleanup(self, Some(&turn.turn_id));
             return Err(error);
         }
         if let Err(error) = self.append_subagent_spawn_audit(
@@ -1324,23 +1257,13 @@ impl RuntimeSessionService {
             &started.pane_id,
             &child_allowed_actions,
         ) {
-            self.cleanup_failed_subagent_spawn(
-                controller,
-                &started.pane_id,
-                &child_agent_id,
-                Some(&turn.turn_id),
-            );
+            cleanup(self, Some(&turn.turn_id));
             return Err(error);
         }
         let (window, pane) = match runtime_pane_by_id(&self.session, started.pane_id.as_str()) {
             Ok(result) => result,
             Err(error) => {
-                self.cleanup_failed_subagent_spawn(
-                    controller,
-                    &started.pane_id,
-                    &child_agent_id,
-                    Some(&turn.turn_id),
-                );
+                cleanup(self, Some(&turn.turn_id));
                 return Err(error);
             }
         };
@@ -1371,12 +1294,7 @@ impl RuntimeSessionService {
         if let Err(error) =
             self.commit_fresh_subagent_cleanup_ownership(cleanup_parent, &child_agent_id)
         {
-            self.cleanup_failed_subagent_spawn(
-                controller,
-                &started.pane_id,
-                &child_agent_id,
-                Some(&turn.turn_id),
-            );
+            cleanup(self, Some(&turn.turn_id));
             return Err(error);
         }
         Ok(response)
@@ -1860,8 +1778,26 @@ impl RuntimeSessionService {
         child_agent_id: &str,
         turn_id: Option<&str>,
     ) -> bool {
+        self.cleanup_failed_subagent_spawn_with_origin(
+            controller,
+            pane_id,
+            child_agent_id,
+            turn_id,
+            crate::runtime::PaneCloseLifecycleOrigin::Ordinary,
+        )
+    }
+
+    /// Compensation may retire issued work, but its origin does not claim observers.
+    fn cleanup_failed_subagent_spawn_with_origin(
+        &mut self,
+        controller: Option<&mez_core::ids::ClientId>,
+        pane_id: &str,
+        child_agent_id: &str,
+        turn_id: Option<&str>,
+        origin: crate::runtime::PaneCloseLifecycleOrigin,
+    ) -> bool {
         let pane_ids = vec![pane_id.to_string()];
-        let _ = self.fail_agent_turns_for_pane_shutdown(&pane_ids, "subagent spawn setup failed");
+        let _ = self.fail_agent_turns_for_close(&pane_ids, "subagent spawn setup failed", origin);
         if let Some(turn_id) = turn_id {
             self.remove_subagent_task_parent(turn_id);
             self.clear_joined_subagent_dependencies_for_turn(turn_id);
@@ -1930,8 +1866,9 @@ impl RuntimeSessionService {
             let removed_pane_id = pane.id.to_string();
             let _ = self.stop_active_pane_pipe(&removed_pane_id);
             let _ = self.terminate_runtime_pane_process(&removed_pane_id, true);
-            let _ = self.cleanup_removed_pane_runtime_state(&removed_pane_id);
-            let _ = self.sync_pane_resize_effects(&transition.effects);
+            let _ = self.cleanup_removed_pane_runtime_state_with_origin(&removed_pane_id, origin);
+            let _ =
+                self.sync_pane_resize_effects_with_lifecycle_origin(&transition.effects, origin);
             self.reconcile_zen_focus_snapshots(focus_before);
         }
         retained_history
