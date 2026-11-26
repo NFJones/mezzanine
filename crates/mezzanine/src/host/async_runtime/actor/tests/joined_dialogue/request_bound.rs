@@ -526,6 +526,16 @@ fn assert_outcome(
 /// Budget exhaustion fences reacquisition, not settlement of an accepted reply.
 #[tokio::test(flavor = "current_thread")]
 async fn request_bound_actor_exhausted_root_settles_original_reply_without_reacquiring() {
+    for (enroll_before_wait, storeless) in [(true, false), (false, false), (true, true)] {
+        Box::pin(qualify_exhausted_request_wait(
+            enroll_before_wait,
+            storeless,
+        ))
+        .await;
+    }
+}
+
+async fn qualify_exhausted_request_wait(enroll_before_wait: bool, storeless: bool) {
     use mez_agent::messaging::{Envelope, MessageScope, Recipient};
 
     let (mut actor, parent, _, mut generations, _) = Box::pin(actor_fixture_with_lifetime(
@@ -551,13 +561,87 @@ async fn request_bound_actor_exhausted_root_settles_original_reply_without_reacq
         &mut generations,
     ))
     .await;
-    Box::pin(park(&mut actor, &parent, &message, &mut generations)).await;
+    // Keep the real in-flight claim unchanged. Only the membership at the
+    // moment the actor selects the wait edge differs between the two cases.
+    let dispatch = Box::pin(claim(&mut actor, &parent)).await;
+    assert!(generations.insert(dispatch.claim_generation));
+    let execution = Box::pin(execute(
+        &dispatch,
+        &response(vec![AgentAction {
+            id: "action-1".into(),
+            payload: AgentActionPayload::Wait {
+                for_message: Some(message.clone()),
+                from_agent: None,
+            },
+        }]),
+    ))
+    .await;
+    if enroll_before_wait {
+        Box::pin(enroll_original_root(&mut actor, &parent)).await;
+    }
+    if storeless {
+        actor
+            .service
+            .set_storeless_turn_history_for_tests(parent.turn_id.clone());
+        assert!(
+            actor
+                .service
+                .agent_turn_transcript_store(&parent.turn_id)
+                .is_none()
+        );
+        assert!(actor.service.runtime_budget_membership_is_ready(&parent));
+    }
+    assert_eq!(
+        Box::pin(complete(&mut actor, &dispatch, execution)).await,
+        1
+    );
+    Box::pin(settle_provider_work(&mut actor)).await;
+    assert_eq!(
+        actor
+            .service
+            .agent_turn_ledger()
+            .turn(&parent.turn_id)
+            .unwrap()
+            .state,
+        AgentTurnState::Blocked
+    );
     assert_ne!(
         actor.service.tracked_message_request_usage(),
         ((0, 0, 0), 0)
     );
 
-    Box::pin(exhaust_original_root(&mut actor, &parent)).await;
+    let root = Box::pin(exhaust_original_root(&mut actor, &parent)).await;
+    assert_eq!(
+        actor.service.budget_request_wait_pending_for_tests(&root),
+        enroll_before_wait
+    );
+    let work = actor
+        .service
+        .prepare_budget_activity_read(&parent.turn_id)
+        .unwrap()
+        .unwrap();
+    let read = tokio::task::spawn_blocking(move || work.execute())
+        .await
+        .unwrap();
+    assert!(actor.service.apply_budget_activity_read(*read));
+    let notice = format!(
+        "sessiontokenbudgetdraining;root{};originaltargetedwaitsettlementpending",
+        root.1
+    );
+    let screen: String = actor
+        .service
+        .pane_screen(&parent.pane_id)
+        .unwrap()
+        .normal_content_lines()
+        .join("\n")
+        .chars()
+        .filter(|ch| !ch.is_whitespace() && *ch != '│')
+        .collect();
+    assert_eq!(
+        screen.matches(&notice).count(),
+        usize::from(enroll_before_wait),
+        "{screen}"
+    );
     let now = async_runtime_current_unix_millis();
     actor
         .service
@@ -588,6 +672,7 @@ async fn request_bound_actor_exhausted_root_settles_original_reply_without_reacq
             .unwrap();
     }
     assert_outcome(&actor, &parent, "reply", true);
+    assert!(!actor.service.budget_request_wait_pending_for_tests(&root));
     let context = &actor.service.agent_turn_contexts()[&parent.turn_id];
     assert_eq!(
         context
@@ -624,25 +709,10 @@ async fn exhaust_original_root(
         BudgetConfigPolicy, BudgetPolicyPublication,
     };
     use mez_agent::token_budget::{BudgetLimits, BudgetOverride, BudgetReceiptId, TokenLimit};
-    use std::os::unix::fs::PermissionsExt;
-
-    std::fs::set_permissions(&actor.1, std::fs::Permissions::from_mode(0o700)).unwrap();
     let store = TokenUsageStore::new(actor.1.join("usage.sqlite"));
-    store.initialize(1).unwrap();
-    actor.service.set_token_usage_store(store.clone());
-    actor.service.enable_runtime_budget_membership_for_tests();
-    let membership = actor
-        .service
-        .prepare_runtime_budget_membership(&parent.turn_id)
-        .unwrap()
-        .expect("original parked turn has a membership source");
-    let prepared = tokio::task::spawn_blocking(move || membership.execute())
-        .await
-        .unwrap();
-    actor
-        .service
-        .apply_runtime_budget_membership(prepared)
-        .unwrap();
+    if !actor.service.runtime_budget_assembly_enabled() {
+        Box::pin(enroll_original_root(actor, parent)).await;
+    }
     let (member, _) = store
         .budget_membership(&parent.conversation_id)
         .unwrap()
@@ -701,6 +771,29 @@ async fn exhaust_original_root(
         })
     );
     root
+}
+
+async fn enroll_original_root(actor: &mut DialogueActor, parent: &mez_agent::AgentTurnRecord) {
+    use crate::storage::token_usage::TokenUsageStore;
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::set_permissions(&actor.1, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = TokenUsageStore::new(actor.1.join("usage.sqlite"));
+    store.initialize(1).unwrap();
+    actor.service.set_token_usage_store(store);
+    actor.service.enable_runtime_budget_membership_for_tests();
+    let membership = actor
+        .service
+        .prepare_runtime_budget_membership(&parent.turn_id)
+        .unwrap()
+        .expect("original turn has a membership source");
+    let prepared = tokio::task::spawn_blocking(move || membership.execute())
+        .await
+        .unwrap();
+    actor
+        .service
+        .apply_runtime_budget_membership(prepared)
+        .unwrap();
 }
 
 async fn assert_budget_held_reacquisition(

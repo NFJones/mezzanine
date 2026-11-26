@@ -109,6 +109,15 @@ impl RuntimeSessionService {
         &mut self.agent.agent_turn_contexts
     }
 
+    /// Exercises a fresh-history turn while leaving its accounting binding intact.
+    #[cfg(test)]
+    pub(crate) fn set_storeless_turn_history_for_tests(&mut self, turn_id: String) {
+        self.set_agent_turn_history_source(
+            turn_id,
+            Some(crate::runtime::control::RuntimeAgentHistorySource::absent()),
+        );
+    }
+
     /// Records the original source accompanying an actually admitted chronology.
     pub(crate) fn set_agent_turn_history_source(
         &mut self,

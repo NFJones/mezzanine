@@ -127,6 +127,8 @@ struct Edge {
     recipient: usize,
     /// Exact waiting task incarnation.
     started: u64,
+    /// Original qualified root, never inferred from a later binding or reply.
+    budget_root: Option<super::token_budget::activity::RootKey>,
 }
 
 /// Same-runtime owner, cleared on restore and original conversation retirement.
@@ -504,24 +506,30 @@ impl RuntimeSessionService {
                     })
                 });
             if let Some((generation, recipient)) = selected {
-                if let Some(edge) = self.agent.request_waits.edges.get_mut(&turn.turn_id) {
-                    // An explicit new selection may pivot; unrelated mail alone
-                    // never changes it. Unchanged reparks allocate nothing new.
-                    *edge = Edge {
+                // Unchanged reparks retain the original attribution, including
+                // its absence. Only an explicit new selection captures a root.
+                if self
+                    .agent
+                    .request_waits
+                    .edges
+                    .get(&turn.turn_id)
+                    .is_some_and(|edge| {
+                        (edge.generation, edge.recipient, edge.started)
+                            == (generation, recipient, turn.started_at_unix_seconds)
+                    })
+                {
+                    continue;
+                }
+                let budget_root = self.capture_ready_budget_root(turn);
+                self.agent.request_waits.edges.insert(
+                    turn.turn_id.clone(),
+                    Edge {
                         generation,
                         recipient,
                         started: turn.started_at_unix_seconds,
-                    };
-                } else {
-                    self.agent.request_waits.edges.insert(
-                        turn.turn_id.clone(),
-                        Edge {
-                            generation,
-                            recipient,
-                            started: turn.started_at_unix_seconds,
-                        },
-                    );
-                }
+                        budget_root,
+                    },
+                );
             } else if let Some(result) = execution
                 .action_results
                 .iter_mut()
@@ -1144,6 +1152,23 @@ impl RuntimeSessionService {
     /// accepted request receipts or allowing a later task to inherit its edge.
     pub(super) fn retire_request_wait_edge(&mut self, turn: &str) {
         self.agent.request_waits.edges.remove(turn);
+    }
+
+    /// Selected edges own context and wake settlement, not new execution.
+    pub(in crate::runtime::agent) fn pending_budget_request_wait_roots(
+        &self,
+    ) -> impl Iterator<Item = &super::token_budget::activity::RootKey> {
+        self.agent
+            .request_waits
+            .edges
+            .values()
+            .filter_map(|edge| edge.budget_root.as_ref())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn budget_request_wait_pending_for_tests(&self, root: &(String, String)) -> bool {
+        self.pending_budget_request_wait_roots()
+            .any(|owner| owner == root)
     }
 
     /// Exercises the genuine trusted admission transaction with a wire TTL.

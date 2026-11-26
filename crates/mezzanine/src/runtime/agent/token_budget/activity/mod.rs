@@ -67,6 +67,7 @@ pub(super) struct RootActivity {
     native_shell_drain_notified: bool,
     external_drain_notified: bool,
     child_cleanup_drain_notified: bool,
+    request_wait_drain_notified: bool,
     // No dispatch or delivery authority survives here. Keep even an abandoned
     // witness until the host proves retirement; dropping it is not evidence.
     native_shell_joins: Vec<crate::runtime::RuntimeNativeShellJoinWitness>,
@@ -731,6 +732,12 @@ impl RuntimeSessionService {
         let external = self.external_budget_settlement_pending(root);
         let transcript = self.persistence.required_terminal_archive_pending(root);
         let child_cleanup = self.budget_child_cleanup_pending(root);
+        let request_wait = self
+            .pending_budget_request_wait_roots()
+            .any(|owner| owner == root);
+        self.present_budget_effect_drain(root, pane, request_wait, "targeted wait", |state| {
+            &mut state.request_wait_drain_notified
+        });
         self.present_budget_effect_drain(
             root,
             pane,
@@ -812,6 +819,7 @@ impl RuntimeSessionService {
                 .chain(self.pending_budget_external_roots())
                 .chain(self.pending_budget_filesystem_roots())
                 .chain(self.persistence.required_terminal_archive_roots())
+                .chain(self.pending_budget_request_wait_roots())
                 .cloned(),
         );
         let budgets = &mut self.agent.budget_memberships;
@@ -873,18 +881,32 @@ impl RuntimeSessionService {
         turn: &mez_agent::AgentTurnRecord,
         store: &crate::storage::transcript::AgentTranscriptStore,
     ) -> Option<RootKey> {
-        if !self.runtime_budget_assembly_enabled() || !self.runtime_budget_membership_is_ready(turn)
-        {
-            return None;
-        }
+        let root = self.capture_ready_budget_root(turn)?;
         let entry = self
             .agent
             .budget_memberships
             .entries
             .get(&turn.conversation_id)?;
-        (store == &entry.transcripts)
-            .then(|| entry.member.as_ref().map(key))
-            .flatten()
+        (store == &entry.transcripts).then_some(root)
+    }
+
+    /// Freezes descriptive attribution for new work under the ready accounting
+    /// binding. A turn need not import history from the membership repository.
+    pub(in crate::runtime::agent) fn capture_ready_budget_root(
+        &self,
+        turn: &mez_agent::AgentTurnRecord,
+    ) -> Option<RootKey> {
+        if !self.runtime_budget_assembly_enabled() || !self.runtime_budget_membership_is_ready(turn)
+        {
+            return None;
+        }
+        self.agent
+            .budget_memberships
+            .entries
+            .get(&turn.conversation_id)?
+            .member
+            .as_ref()
+            .map(key)
     }
 
     fn budget_activity_key_for_turn(&self, turn_id: &str) -> Option<RootKey> {
