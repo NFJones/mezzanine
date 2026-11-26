@@ -45,13 +45,14 @@ async fn fixture_with_config(
     RuntimeSessionService,
     Vec<RuntimeNativeFilesystemOffer>,
 ) {
-    Box::pin(fixture_with_budget(count, configure, false)).await
+    Box::pin(fixture_with_budget(count, configure, false, false)).await
 }
 
 async fn fixture_with_budget(
     count: usize,
     configure: impl FnOnce(&mut RuntimeSessionService),
     budget_enabled: bool,
+    partial_move: bool,
 ) -> (
     Root,
     RuntimeSessionService,
@@ -105,14 +106,25 @@ async fn fixture_with_budget(
     ))
     .await
     .unwrap();
+    if partial_move {
+        std::fs::write(directory.join("source"), b"old\n").unwrap();
+    }
     let actions: Vec<_> = (0..count)
         .map(|index| mez_agent::AgentAction {
             id: format!("filesystem-{index}"),
             payload: mez_agent::AgentActionPayload::ApplyPatch {
-                patch: format!(
-                    "*** Begin Patch\n*** Add File: {}\n+root-{index}\n*** End Patch",
-                    directory.join(format!("f{index}")).display()
-                ),
+                patch: if partial_move {
+                    format!(
+                        "*** Begin Patch\n*** Update File: {}\n*** Move to: {}\n@@\n-old\n+new\n*** End Patch",
+                        directory.join("source").display(),
+                        directory.join(format!("f{index}")).display(),
+                    )
+                } else {
+                    format!(
+                        "*** Begin Patch\n*** Add File: {}\n+root-{index}\n*** End Patch",
+                        directory.join(format!("f{index}")).display()
+                    )
+                },
                 strip: None,
             },
         })
@@ -258,17 +270,24 @@ async fn filesystem_root_registers_before_claim_and_removes_only_exact_ack() {
 /// Hold the real writer off until an exhausted root observes that distinction.
 #[tokio::test(flavor = "current_thread")]
 async fn budget_filesystem_remains_charged_until_original_archive_transfer() {
-    Box::pin(qualify_budget_filesystem_archive_transfer(false)).await;
+    Box::pin(qualify_budget_filesystem_archive_transfer(false, false)).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn budget_filesystem_failed_observation_still_retires_original_work() {
-    Box::pin(qualify_budget_filesystem_archive_transfer(true)).await;
+    Box::pin(qualify_budget_filesystem_archive_transfer(true, false)).await;
 }
 
-async fn qualify_budget_filesystem_archive_transfer(fail_observation: bool) {
+/// A real destination commit is not a completed move; archive its partial result.
+#[tokio::test(flavor = "current_thread")]
+async fn budget_filesystem_partial_move_drains_until_original_archive_transfer() {
+    Box::pin(qualify_budget_filesystem_archive_transfer(false, true)).await;
+}
+
+async fn qualify_budget_filesystem_archive_transfer(fail_observation: bool, partial_move: bool) {
     use crate::host::async_runtime::native_filesystem::{
         retain_joined_native_filesystem_outcome, start_native_filesystem_producer,
+        start_partial_native_filesystem_producer_for_tests,
         transfer_joined_native_filesystem_producer,
     };
     use crate::storage::token_usage::TokenUsageStore;
@@ -278,7 +297,8 @@ async fn qualify_budget_filesystem_archive_transfer(fail_observation: bool) {
     };
     use mez_agent::token_budget::{BudgetLimits, BudgetOverride, BudgetReceiptId, TokenLimit};
 
-    let (root, service, offers) = Box::pin(fixture_with_budget(1, |_| {}, true)).await;
+    let (root, service, offers) =
+        Box::pin(fixture_with_budget(1, |_| {}, true, partial_move)).await;
     let original = service.agent_turn_ledger().turns().first().unwrap().clone();
     let primary = service
         .session()
@@ -336,16 +356,25 @@ async fn qualify_budget_filesystem_archive_transfer(fail_observation: bool) {
             .await
             .unwrap()
             .unwrap();
-        assert!(
-            start_native_filesystem_producer(handle.clone(), &producer)
-                .await
-                .unwrap()
-        );
+        let started = if partial_move {
+            start_partial_native_filesystem_producer_for_tests(handle.clone(), &producer).await?
+        } else {
+            start_native_filesystem_producer(handle.clone(), &producer).await?
+        };
+        assert!(started);
         let raw = retain_joined_native_filesystem_outcome(&handle, &producer)
             .await
             .unwrap()
             .unwrap();
-        let before = raw.result.confirmed_effects.len();
+        let before = raw.receipts.len();
+        if partial_move {
+            assert_eq!(
+                raw.result.certainty,
+                mez_agent::native_action::NativeEffectCertainty::Partial
+            );
+            assert!(raw.result.confirmed_effects.is_empty());
+            assert!(raw.completed_operations.is_empty());
+        }
         if fail_observation {
             return Err(crate::error::MezError::invalid_state(
                 "injected post-join observation failure",
@@ -471,8 +500,18 @@ async fn qualify_budget_filesystem_archive_transfer(fail_observation: bool) {
     );
     assert_eq!(
         std::fs::read(root.0.join("native-files/f0")).unwrap(),
-        b"root-0\n"
+        if partial_move {
+            b"new\n".as_slice()
+        } else {
+            b"root-0\n".as_slice()
+        },
     );
+    if partial_move {
+        assert_eq!(
+            std::fs::read(root.0.join("native-files/source")).unwrap(),
+            b"old\n"
+        );
+    }
     let rows = service
         .agent_transcript_store()
         .unwrap()
@@ -485,9 +524,11 @@ async fn qualify_budget_filesystem_archive_transfer(fail_observation: bool) {
                     && row.agent_id == original.agent_id.as_str()
                     && row.pane_id == original.pane_id
                     && row.role == mez_agent::transcript::TranscriptRole::Tool
-                    && row
-                        .content
-                        .contains("Native patch completed; 1 confirmed file endpoint(s).")
+                    && row.content.contains(if partial_move {
+                        "native_patch_partial"
+                    } else {
+                        "Native patch completed; 1 confirmed file endpoint(s)."
+                    })
                     && row.content.contains("confirmed_endpoints")
                     && row.content.contains("native-files/f0")
             })

@@ -245,7 +245,7 @@ pub(crate) async fn start_native_filesystem_producer(
     let runtime = tokio::runtime::Handle::current();
     let progress_owner = producer.progress_recorder();
     producer
-        .start(move |dispatch| execute(dispatch, handle, runtime, progress_owner))
+        .start(move |dispatch| execute(dispatch, handle, runtime, progress_owner, || {}))
         .await
 }
 
@@ -255,6 +255,7 @@ fn execute(
     handle: AsyncRuntimeSessionHandle,
     runtime: tokio::runtime::Handle,
     progress_owner: crate::runtime::native_filesystem::NativeFilesystemProgressRecorder,
+    mut after_endpoint: impl FnMut(),
 ) -> NativePatchWorkerOutcome {
     let identity = Arc::new(dispatch.work.identity.clone());
     let root = match dispatch
@@ -295,6 +296,7 @@ fn execute(
         if let Ok(Some(delivery)) = progress_owner.record_confirmed_progress(receipt) {
             progress_handle.try_native_filesystem_progress(delivery);
         }
+        after_endpoint();
     })
 }
 
@@ -307,7 +309,25 @@ pub(crate) fn execute_for_tests(
     runtime: tokio::runtime::Handle,
     progress_owner: crate::runtime::native_filesystem::NativeFilesystemProgressRecorder,
 ) -> NativePatchWorkerOutcome {
-    execute(dispatch, handle, runtime, progress_owner)
+    execute(dispatch, handle, runtime, progress_owner, || {})
+}
+
+/// Cancels an issued worker after a real endpoint receipt, never synthesizing one.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) async fn start_partial_native_filesystem_producer_for_tests(
+    handle: AsyncRuntimeSessionHandle,
+    producer: &NativeFilesystemProducer,
+) -> Result<bool> {
+    let runtime = tokio::runtime::Handle::current();
+    let recorder = producer.progress_recorder();
+    producer
+        .start(move |dispatch| {
+            let fence = dispatch.fence.clone();
+            execute(dispatch, handle, runtime, recorder, || {
+                fence.cancel();
+            })
+        })
+        .await
 }
 
 /// Blocking-side authority client; concrete mutations still need actor leases.
