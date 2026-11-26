@@ -117,6 +117,14 @@ struct ExternalCompletionReceipt {
     /// Original writer-qualified root, independent of the live pane binding.
     budget_root: Option<RootKey>,
     budget_custody: Option<crate::runtime::RuntimeExternalBudgetCustody>,
+    detached_archive: Option<
+        Box<(
+            AgentTurnRecord,
+            super::bookkeeping::RuntimeBookkeepingTranscriptReadWork,
+        )>,
+    >,
+    detached_archive_witness:
+        Option<crate::runtime::persistence::RuntimeCompletionCandidateWitness>,
     detached_budget_external: bool,
     joined_without_outcome: bool,
     phase: ExternalCompletionPhase,
@@ -289,6 +297,15 @@ impl RuntimeSessionService {
             ));
         }
         self.record_completion_issued_attempt(turn_id, action_id, attempt)?;
+        let detached_archive = budget_root.as_ref().and_then(|_| {
+            let group = self.agent.completion_settlements.groups.get(turn_id)?;
+            match &group.transcript {
+                retirement::CompletionTranscriptTarget::Original { read, .. } => {
+                    Some(Box::new((group.turn.clone(), read.as_ref().clone())))
+                }
+                retirement::CompletionTranscriptTarget::NoPersistencePolicy(_) => None,
+            }
+        });
         self.agent.completion_settlements.external.insert(
             key,
             Box::new(ExternalCompletionReceipt {
@@ -296,6 +313,8 @@ impl RuntimeSessionService {
                 staged_budget_claim,
                 budget_root,
                 budget_custody: None,
+                detached_archive,
+                detached_archive_witness: None,
                 detached_budget_external: false,
                 joined_without_outcome: false,
                 phase: ExternalCompletionPhase::Issued,
@@ -403,9 +422,61 @@ impl RuntimeSessionService {
             drop(outcome.mcp_transport.take());
             receipt.raw = Some(outcome);
             receipt.phase = ExternalCompletionPhase::OutcomeRetained;
+            self.queue_detached_budget_external_archive(&key);
             return Ok(true);
         }
         self.apply_approved_external_worker_outcome(*outcome)
+    }
+
+    /// Archives only locally observed result facts; the original interrupted
+    /// execution and its live authority remain unchanged.
+    fn queue_detached_budget_external_archive(&mut self, key: &ExternalCompletionKey) {
+        let Some(receipt) = self.agent.completion_settlements.external.get_mut(key) else {
+            return;
+        };
+        let (Some((turn, read)), Some(outcome)) =
+            (receipt.detached_archive.as_deref(), receipt.raw.as_deref())
+        else {
+            return;
+        };
+        let accepted = Self::detached_external_bookkeeping_candidate(turn, read.clone(), outcome)
+            .and_then(|candidate| {
+                self.persistence
+                    .retain_completion_bookkeeping_candidate(candidate)
+            });
+        let generation = match accepted {
+            Ok(accepted) => {
+                let witness = accepted.witness();
+                receipt.detached_archive_witness = Some(witness.clone());
+                receipt.detached_archive = None;
+                witness.generation()
+            }
+            Err(error) => {
+                receipt.failure = Some(Box::new(error));
+                return;
+            }
+        };
+        if !self.persistence.transcript_uses_adapter()
+            && let Err(error) = self.complete_completion_candidate_inline(generation)
+            && let Some(receipt) = self.agent.completion_settlements.external.get_mut(key)
+        {
+            receipt.failure = Some(Box::new(error));
+        }
+        self.retire_archived_detached_budget_external_receipts();
+    }
+
+    /// Only a positive append acknowledgement for this exact candidate releases
+    /// original raw custody. A checked read or duplicate delivery is not an ACK.
+    pub(in crate::runtime) fn retire_archived_detached_budget_external_receipts(&mut self) {
+        self.agent
+            .completion_settlements
+            .external
+            .retain(|_, receipt| {
+                !receipt
+                    .detached_archive_witness
+                    .as_ref()
+                    .is_some_and(|witness| witness.checked_source().append_settled())
+            });
     }
 
     /// The ordinary callback cannot substitute result bytes for a joined exchange.

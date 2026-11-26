@@ -1111,6 +1111,68 @@ impl RuntimeSessionService {
         })
     }
 
+    /// Builds an archive receipt for a genuine late external result. It is
+    /// SYSTEM metadata, not a context event or provider tool result. No remote
+    /// content, arguments, transport state, paths, or error text are persisted.
+    pub(in crate::runtime::agent) fn detached_external_bookkeeping_candidate(
+        turn: &AgentTurnRecord,
+        read: RuntimeBookkeepingTranscriptReadWork,
+        outcome: &crate::runtime::RuntimeApprovedExternalActionOutcome,
+    ) -> Result<RuntimeBookkeepingCandidate> {
+        if outcome.turn_id != turn.turn_id {
+            return Err(MezError::conflict(
+                "late external result has a foreign turn",
+            ));
+        }
+        let disposition = match &outcome.result {
+            Ok(result) => serde_json::json!({
+                "action_status": runtime_action_status_name(result.status),
+                "executor_error": result.is_error,
+                "mcp_tool_error": (result.action_type == "mcp_call").then(|| {
+                    result.structured_content_json.as_deref()
+                        .and_then(|content| serde_json::from_str::<serde_json::Value>(content).ok())
+                        .and_then(|content| content.get("is_error")?.as_bool())
+                }).flatten(),
+            }),
+            Err(_) => serde_json::json!({"executor_error": true}),
+        };
+        let content = format!(
+            "[late external action result after interruption/v1]{}",
+            serde_json::json!({
+                "action_id": outcome.action_id,
+                "attempt": outcome.attempt,
+                "automatic_replay": false,
+                "local_result": disposition,
+            }),
+        );
+        let entry = TranscriptEntry {
+            conversation_id: turn.conversation_id.clone(),
+            sequence: 1,
+            created_at_unix_seconds: current_unix_seconds().max(1),
+            role: TranscriptRole::System,
+            turn_id: turn.turn_id.clone(),
+            agent_id: turn.agent_id.clone(),
+            pane_id: turn.pane_id.clone(),
+            content,
+        };
+        Ok(RuntimeBookkeepingCandidate {
+            generation: 0,
+            checked_source: None,
+            turn: turn.clone(),
+            read,
+            persistence_key: (turn.conversation_id.clone(), turn.turn_id.clone()),
+            entries: vec![entry],
+            append_proposal: None,
+            terminal_append_required: true,
+            detached_native_diagnostic: true,
+            awaiting_terminal_append: false,
+            directory: None,
+            blocked: false,
+            failure: None,
+            publication_failure: None,
+        })
+    }
+
     /// Adds fixed-schema safe runtime evidence through the existing typed SYSTEM
     /// execution format. The caller supplies only actor identity/stage/kind facts,
     /// never raw exception strings or unprojectable output. Existing immutable

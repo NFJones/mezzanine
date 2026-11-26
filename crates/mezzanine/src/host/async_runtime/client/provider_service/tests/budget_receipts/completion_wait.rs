@@ -1080,6 +1080,12 @@ async fn budget_issued_mcp_result_is_retained_when_stopped_before_handoff() {
     Box::pin(qualify(CompletionCase::McpStopBeforeHandoff)).await;
 }
 
+/// A failed physical append must not release the original joined result.
+#[tokio::test]
+async fn budget_issued_mcp_archive_refusal_retains_original_result() {
+    Box::pin(qualify(CompletionCase::McpStopArchiveRefused)).await;
+}
+
 /// A physical request interrupted while awaiting its response is not a result
 /// or evidence that the remote operation did not happen.
 #[tokio::test]
@@ -1223,6 +1229,7 @@ enum CompletionCase {
     McpSchemaDrift,
     McpStop,
     McpStopBeforeHandoff,
+    McpStopArchiveRefused,
     McpStopBeforeResponse,
     ExternalBeforeRecross,
     ExternalClaimDrop,
@@ -1636,7 +1643,9 @@ async fn assert_late_native_delivery_inert(
 
 async fn qualify(mode: CompletionCase) {
     // Share the policy and real worker setup with the budget-only control.
-    let stop_mcp_before_handoff = mode == CompletionCase::McpStopBeforeHandoff;
+    let refuse_external_archive = mode == CompletionCase::McpStopArchiveRefused;
+    let stop_mcp_before_handoff =
+        mode == CompletionCase::McpStopBeforeHandoff || refuse_external_archive;
     let stop_mcp_before_response = mode == CompletionCase::McpStopBeforeResponse;
     let pause_while_held = mode == CompletionCase::NativeHeldResultPause;
     let refuse_archive = mode == CompletionCase::NativeHeldResultArchiveRefused;
@@ -1951,6 +1960,14 @@ async fn qualify(mode: CompletionCase) {
     )
     .then(|| queue_independent_title(&mut service, &primary));
     let turn = dispatch.turn.turn_id.clone();
+    let external_archive = stop_mcp_before_handoff.then(|| {
+        (
+            service.agent_transcript_store().unwrap().clone(),
+            dispatch.turn.conversation_id.clone(),
+            dispatch.turn.agent_id.clone(),
+            dispatch.turn.pane_id.clone(),
+        )
+    });
     let native_archive = (mode == CompletionCase::NativeClaimBeforeRecross && !pause_while_held)
         .then(|| {
             (
@@ -2858,6 +2875,11 @@ async fn qualify(mode: CompletionCase) {
                                 handle.execute_agent_shell_command(primary.clone(), "/stop".into()).await.unwrap();
                                 handle.execute_terminal_command(primary.clone(), "list-panes".into()).await.unwrap();
                                 Box::pin(settle_independent_title(&handle, &drains, &member, independent_title.take().unwrap())).await;
+                                if refuse_external_archive {
+                                    // Drain Stop's own archive before faulting the late append.
+                                    Box::pin(settle_external_fixture_bookkeeping(&handle)).await.unwrap();
+                                    external_archive.as_ref().unwrap().0.fail_transcript_append_attempts(u8::MAX);
+                                }
                             }).await;
                             gate.1.notify_one();
                         }
@@ -2888,7 +2910,7 @@ async fn qualify(mode: CompletionCase) {
                         if handle.claim_approved_external_action(turn.clone(), action.clone()).await.unwrap().is_some() {
                             return Err("external offer was claimable twice".to_owned());
                         }
-                        settle_external_fixture_bookkeeping(&handle).await.map_err(|error| error.to_string())?;
+                        run_fixture_bookkeeping(&handle, refuse_external_archive).await.map_err(|error| error.to_string())?;
                         return Ok(published);
                     }
                     if mode == CompletionCase::NativeClaimRegression {
@@ -3249,7 +3271,7 @@ async fn qualify(mode: CompletionCase) {
                     .execute_agent_shell_command(primary, "/stop".into())
                     .await?;
             }
-            if external {
+            if external && !refuse_external_archive {
                 settle_external_fixture_bookkeeping(&handle).await?;
             }
             handle.shutdown().await
@@ -3314,6 +3336,27 @@ async fn qualify(mode: CompletionCase) {
             ),
         )
     });
+    // Read physical rows after the actual bookkeeping service and actor have
+    // joined. Match original ownership, not a live pane or a queued proposal.
+    let archived_external_rows = external_archive.map(|(store, conversation, agent, pane)| {
+        store.inspect(&conversation).map(|rows| {
+            rows.into_iter()
+                .filter(|row| {
+                    row.conversation_id == conversation
+                        && row.agent_id == agent
+                        && row.pane_id == pane
+                        && late_external_key.as_ref().is_some_and(|key| {
+                            row.turn_id == key.0
+                                && row.content.contains(&key.1)
+                                && row.content.contains(&key.2)
+                        })
+                        && row
+                            .content
+                            .contains("late external action result after interruption")
+                })
+                .collect::<Vec<_>>()
+        })
+    });
     drop((exit, handle, drains));
     root.cleanup();
     cleanup.unwrap();
@@ -3344,7 +3387,40 @@ async fn qualify(mode: CompletionCase) {
             matches!(late_external_receipt, Some((true, None))),
             "joined cancellation must retain uncertainty without a raw result"
         );
-    } else if stop_mcp_before_handoff {
+    } else if stop_mcp_before_handoff && !refuse_external_archive {
+        let rows = archived_external_rows.unwrap().unwrap();
+        assert_eq!(
+            rows.len(),
+            1,
+            "the original MCP result must have exactly one durable late evidence row"
+        );
+        let row = &rows[0];
+        let key = late_external_key.as_ref().unwrap();
+        assert_eq!(row.role, mez_agent::TranscriptRole::System);
+        let payload: serde_json::Value = serde_json::from_str(
+            row.content
+                .strip_prefix("[late external action result after interruption/v1]")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            payload,
+            serde_json::json!({
+                "action_id": key.1, "attempt": key.2, "automatic_replay": false,
+                "local_result": {"action_status": "succeeded", "executor_error": false, "mcp_tool_error": false},
+            })
+        );
+        assert!(mez_agent::TranscriptContextEvent::from_transcript_content(&row.content).is_none());
+        assert!(
+            mez_agent::transcript::transcript_literal_context_block(row, "late result".into())
+                .is_none()
+        );
+        assert!(
+            late_external_receipt.is_none(),
+            "positive append ACK must release raw custody"
+        );
+    } else if refuse_external_archive {
+        assert!(archived_external_rows.unwrap().unwrap().is_empty());
         let Some((false, Some(Ok(result)))) = late_external_receipt else {
             panic!("original joined result is missing from actor custody");
         };

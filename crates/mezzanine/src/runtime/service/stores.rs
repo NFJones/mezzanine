@@ -572,6 +572,7 @@ impl RuntimeSessionService {
             )
         {
             self.retire_archived_detached_budget_shell_receipts();
+            self.retire_archived_detached_budget_external_receipts();
         }
         if let Some((batch, path)) = completed_initial {
             self.persistence

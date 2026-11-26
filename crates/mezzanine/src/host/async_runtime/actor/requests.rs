@@ -4143,6 +4143,7 @@ impl AsyncRuntimeSessionActor {
                     ),
                     _ => unreachable!("matched external completion request"),
                 };
+                self.dispatch_bookkeeping_candidates();
                 let result = result.and_then(|applied| {
                     self.queue_deferred_pane_io_side_effects_from_service()?;
                     self.queue_pending_provider_dispatch_side_effects()?;
