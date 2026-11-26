@@ -351,6 +351,23 @@ impl RuntimeSessionService {
             .filter_map(|receipt| receipt.budget_root.as_ref())
     }
 
+    /// Includes both original group locations without sampling live membership.
+    pub(in crate::runtime::agent) fn pending_budget_group_archive_roots(
+        &self,
+    ) -> impl Iterator<Item = &RootKey> {
+        let settlements = &self.agent.completion_settlements;
+        settlements
+            .groups
+            .values()
+            .filter_map(|group| group.pending_budget_archive_root())
+            .chain(
+                settlements
+                    .joined_sources
+                    .values()
+                    .filter_map(|source| source.pending_budget_archive_root()),
+            )
+    }
+
     /// Bound original claims including stopped attempts whose effects remain unresolved.
     pub(super) fn external_budget_custody_available(&self, root: &RootKey) -> bool {
         const MAX_EXTERNAL_BUDGET_RECEIPTS_PER_ROOT: usize = 64;

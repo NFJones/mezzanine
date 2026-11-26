@@ -243,6 +243,25 @@ impl fmt::Debug for CompletionGroup {
 }
 
 impl CompletionGroup {
+    /// Before candidate acceptance this group owns its original archive work.
+    /// After transfer the candidate/append owner reports its own settlement;
+    /// a witness never certifies a durable append. A changed source invalidates
+    /// the handoff and brings the archive obligation back into view here.
+    pub(super) fn pending_budget_archive_root(&self) -> Option<&RootKey> {
+        if self.issued.is_empty()
+            || self
+                .handoff
+                .as_ref()
+                .is_some_and(|handoff| handoff.witness.is_some())
+        {
+            return None;
+        }
+        match &self.transcript {
+            CompletionTranscriptTarget::Original { read, .. } => read.budget_root(),
+            CompletionTranscriptTarget::NoPersistencePolicy(_) => None,
+        }
+    }
+
     /// A failed source remains owned while admitted callbacks settle. Healthy
     /// source changes discard only the cache; immutable accepted destinations
     /// remain independent. Neither path manufactures a new handoff witness.

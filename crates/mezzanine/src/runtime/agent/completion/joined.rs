@@ -26,6 +26,11 @@ pub(super) struct RetainedJoinedExecution {
 }
 
 impl RetainedJoinedExecution {
+    /// The original group, if present, keeps its archive duty after transfer.
+    pub(super) fn pending_budget_archive_root(&self) -> Option<&RootKey> {
+        self.group.as_deref()?.pending_budget_archive_root()
+    }
+
     /// Validates a candidate append before its body or retirement fence changes.
     pub(super) fn ensure_replay_append_source(
         &self,

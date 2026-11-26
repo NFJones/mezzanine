@@ -63,6 +63,11 @@ pub(crate) struct RuntimeBookkeepingTranscriptReadWork {
 }
 
 impl RuntimeBookkeepingTranscriptReadWork {
+    /// Original writer-qualified attribution, independent of the current pane.
+    pub(in crate::runtime::agent) fn budget_root(&self) -> Option<&(String, String)> {
+        self.budget_root.as_ref()
+    }
+
     /// Supplies descriptive fixture provenance without changing append authority.
     #[cfg(test)]
     pub(crate) fn set_budget_root_for_tests(&mut self, root: (String, String)) {

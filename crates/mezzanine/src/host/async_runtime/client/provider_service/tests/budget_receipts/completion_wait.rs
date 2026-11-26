@@ -3328,6 +3328,10 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
                                 let notice = text.lines().map(|line| line.trim().trim_start_matches('│').trim()).collect::<Vec<_>>().join(" ");
                                 let expected = format!("session token budget draining; root {}; original native shell settlement pending", member.root.as_str());
                                 assert_eq!(notice.matches(&expected).count(), 1, "{text}");
+                                // Pause skips the late-archive probe, not the original
+                                // completion group's saved transcript obligation.
+                                let archive_notice = format!("session token budget draining; root {}; original required transcript settlement pending", member.root.as_str());
+                                assert_eq!(notice.matches(&archive_notice).count(), 1, "{text}");
                             }
                             assert!(handle.budget_activity_has_only_numeric_hold_for_tests(&turn).await.unwrap());
                             assert!(handle.agent_turn_is_running(&turn).await.unwrap());

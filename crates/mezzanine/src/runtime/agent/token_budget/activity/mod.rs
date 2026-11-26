@@ -731,7 +731,10 @@ impl RuntimeSessionService {
         let native_shell =
             self.native_budget_settlement_pending(root) || self.native_shell_join_pending(root);
         let external = self.external_budget_settlement_pending(root);
-        let transcript = self.persistence.required_terminal_archive_pending(root);
+        let transcript = self.persistence.required_terminal_archive_pending(root)
+            || self
+                .pending_budget_group_archive_roots()
+                .any(|owner| owner == root);
         let child_cleanup = self.budget_child_cleanup_pending(root);
         let request_wait = self
             .pending_budget_request_wait_roots()
@@ -830,6 +833,7 @@ impl RuntimeSessionService {
                 .chain(self.pending_budget_external_roots())
                 .chain(self.pending_budget_filesystem_roots())
                 .chain(self.persistence.required_terminal_archive_roots())
+                .chain(self.pending_budget_group_archive_roots())
                 .chain(self.pending_budget_request_wait_roots())
                 .chain(self.pending_budget_joined_result_roots())
                 .cloned(),
