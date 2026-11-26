@@ -171,6 +171,26 @@ async fn qualify(mode: ResponseAtStop) {
                         .await
                         .unwrap()
                 );
+                if mode == ResponseAtStop::Joined {
+                    // The response joined before exhaustion, so an earlier
+                    // wire-in-flight notice cannot satisfy this assertion.
+                    assert!(
+                        handle
+                            .refresh_completion_budget_activity(&turn)
+                            .await
+                            .unwrap()
+                    );
+                    let rendered: String = super::waiting::budget_notice_text(&handle)
+                        .await
+                        .chars()
+                        .filter(|ch| !ch.is_whitespace() && *ch != '│')
+                        .collect();
+                    let notice = format!(
+                        "sessiontokenbudgetdraining;root{};originalprovideraccountingsettlementpending",
+                        member.root.as_str()
+                    );
+                    assert_eq!(rendered.matches(&notice).count(), 1, "{rendered}");
+                }
                 if mode == ResponseAtStop::Withheld {
                     assert!(
                         !monitor.is_finished(),

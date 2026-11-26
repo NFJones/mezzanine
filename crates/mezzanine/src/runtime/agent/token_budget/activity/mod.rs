@@ -727,7 +727,14 @@ impl RuntimeSessionService {
             .activity
             .get(root)
             .and_then(|state| state.observed.as_ref())
-            .is_some_and(|state| state.root_outstanding);
+            .is_some_and(|state| state.root_outstanding)
+            // A durable receipt can settle before the original result reaches
+            // actor ingress. Use its frozen transfer owner, not current membership.
+            || self
+                .agent
+                .provider_accounting_owners
+                .values()
+                .any(|owner| owner.budget_root.as_ref() == Some(root));
         let filesystem = self.filesystem_budget_settlement_pending(root);
         let native_shell =
             self.native_budget_settlement_pending(root) || self.native_shell_join_pending(root);
