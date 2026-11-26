@@ -63,6 +63,12 @@ pub(crate) struct RuntimeBookkeepingTranscriptReadWork {
 }
 
 impl RuntimeBookkeepingTranscriptReadWork {
+    /// Supplies descriptive fixture provenance without changing append authority.
+    #[cfg(test)]
+    pub(crate) fn set_budget_root_for_tests(&mut self, root: (String, String)) {
+        self.budget_root = Some(root);
+    }
+
     /// Freezes the original actor-captured owner for a completion handoff.
     /// Archive validation and sequence allocation still happen on the worker;
     /// this flag forbids substituting a new live conversation snapshot.
@@ -175,9 +181,18 @@ impl std::fmt::Debug for RuntimeBookkeepingCandidate {
 }
 
 impl RuntimeBookkeepingCandidate {
-    /// Attributes required archive work only to its original captured root.
+    /// Exercises exact snapshot discrimination without supplying a new row.
+    #[cfg(test)]
+    pub(crate) fn require_terminal_append_for_tests(&mut self) {
+        self.terminal_append_required = true;
+    }
+
+    /// A checked completion append is required settlement even without a
+    /// typed terminal rewrite. Neither kind acquires a root after capture.
     pub(crate) fn required_terminal_archive_root(&self) -> Option<&(String, String)> {
-        if self.terminal_append_required && !self.detached_native_diagnostic {
+        if (self.terminal_append_required || self.read.frozen_completion)
+            && !self.detached_native_diagnostic
+        {
             self.read.budget_root.as_ref()
         } else {
             None
@@ -291,6 +306,7 @@ impl RuntimeBookkeepingCandidate {
             epoch: u64,
             committed_prefix_required: bool,
             frozen_completion: bool,
+            terminal_append_required: bool,
             detached_native_diagnostic: bool,
             budget_root: &'a Option<(String, String)>,
             occurrences: &'a BTreeSet<mez_agent::ContextBlockOccurrenceId>,
@@ -314,6 +330,7 @@ impl RuntimeBookkeepingCandidate {
             epoch: self.read.compaction_epoch,
             committed_prefix_required: self.read.committed_prefix_required,
             frozen_completion: self.read.frozen_completion,
+            terminal_append_required: self.terminal_append_required,
             detached_native_diagnostic: self.detached_native_diagnostic,
             budget_root: &self.read.budget_root,
             occurrences: &self.read.occurrences,
@@ -515,6 +532,7 @@ impl RuntimeSessionService {
             && owner.persistence_key == work.candidate.persistence_key
             && owner.entries == work.candidate.entries
             && owner.directory == work.candidate.directory
+            && owner.terminal_append_required == work.candidate.terminal_append_required
             && owner.detached_native_diagnostic == work.candidate.detached_native_diagnostic
             && owner.checked_source == work.candidate.checked_source;
         let still_bound = !frozen
@@ -668,10 +686,19 @@ impl RuntimeSessionService {
                 Ok(batch) => batch,
                 Err(error) => return self.block_bookkeeping_after_error(candidate, error),
             };
+            let receipt = (!candidate.terminal_append_required)
+                .then(|| candidate.required_terminal_archive_root())
+                .flatten()
+                .zip(candidate.checked_source.as_ref())
+                .map(|(root, source)| (root.clone(), source.clone(), path.clone(), batch.clone()));
             if let Err(error) = self.persistence.queue_checked_completion_transcript(
                 RuntimeSideEffect::PersistTranscriptEntries { path, store, batch },
             ) {
                 return self.block_bookkeeping_after_error(candidate, error);
+            }
+            if let Some((root, source, path, batch)) = receipt {
+                self.persistence
+                    .retain_budget_completion_append(root, source, path, batch);
             }
         } else {
             let batch = match candidate.append_proposal_for(&entries) {

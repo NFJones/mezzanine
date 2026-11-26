@@ -8,8 +8,25 @@ use super::RuntimePersistenceComponent;
 use crate::error::{MezError, Result};
 use crate::runtime::RuntimeBookkeepingCandidate;
 use crate::runtime::agent::RuntimeCompletionCheckedSource;
+use crate::storage::transcript::TranscriptAppendBatch;
 use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// Only the new append's exact batch and bounded provenance survive the
+/// checked read. This receipt neither selects a worker nor fences history.
+pub(super) struct BudgetCompletionAppend {
+    root: (String, String),
+    source: RuntimeCompletionCheckedSource,
+    path: PathBuf,
+    batch: TranscriptAppendBatch,
+}
+
+impl std::fmt::Debug for BudgetCompletionAppend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BudgetCompletionAppend")
+    }
+}
 
 /// Private active-read identity, not candidate evidence or execution authority.
 /// Strong old work references prevent allocation ABA after claim retirement.
@@ -243,13 +260,34 @@ impl RuntimePersistenceComponent {
             .any(|owner| owner == root)
     }
 
-    /// Iterates original root attribution of retained required candidates.
+    /// Iterates original attribution across checked reads and actual appends.
     pub(crate) fn required_terminal_archive_roots(
         &self,
     ) -> impl Iterator<Item = &(String, String)> {
         self.bookkeeping_candidates
             .iter()
             .filter_map(RuntimeBookkeepingCandidate::required_terminal_archive_root)
+            .chain(
+                self.budget_completion_appends
+                    .iter()
+                    .map(|receipt| &receipt.root),
+            )
+    }
+
+    /// Called after the exact checked append has an accepted queue owner.
+    pub(crate) fn retain_budget_completion_append(
+        &mut self,
+        root: (String, String),
+        source: RuntimeCompletionCheckedSource,
+        path: PathBuf,
+        batch: TranscriptAppendBatch,
+    ) {
+        self.budget_completion_appends.push(BudgetCompletionAppend {
+            root,
+            source,
+            path,
+            batch,
+        });
     }
 
     /// Reports whether unchecked history or an unsettled terminal append
@@ -383,9 +421,17 @@ impl RuntimePersistenceComponent {
     /// Retires only an exact successful write after ordinary receipt validation.
     pub(super) fn settle_terminal_bookkeeping_append(
         &mut self,
-        path: &std::path::Path,
-        batch: &crate::storage::transcript::TranscriptAppendBatch,
+        path: &Path,
+        batch: &TranscriptAppendBatch,
     ) {
+        self.budget_completion_appends.retain(|receipt| {
+            if receipt.path == path && receipt.batch == *batch {
+                receipt.source.observe_append_settlement();
+                false
+            } else {
+                true
+            }
+        });
         self.bookkeeping_candidates.retain(|candidate| {
             let settled = candidate
                 .terminal_append_proposal()
@@ -405,6 +451,14 @@ impl RuntimePersistenceComponent {
     /// Explicit queued rollback may abandon its receipt fence, but an actual
     /// in-flight proposal keeps the original candidate until settlement.
     pub(super) fn cancel_unissued_terminal_bookkeeping(&mut self, cid: &str) {
+        // The caller has already discarded explicitly rolled-back queued work.
+        // Issued appends, including refused writes, remain in the in-flight owner.
+        let mut receipts = std::mem::take(&mut self.budget_completion_appends);
+        receipts.retain(|receipt| {
+            receipt.batch.conversation_id() != cid
+                || self.pending_transcript_proposal_matches(&receipt.path, &receipt.batch)
+        });
+        self.budget_completion_appends = receipts;
         let removable = self
             .bookkeeping_candidates
             .iter()

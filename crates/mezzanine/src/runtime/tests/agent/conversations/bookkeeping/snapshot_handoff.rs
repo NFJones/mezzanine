@@ -202,6 +202,116 @@ fn native_free_frozen_candidate(
     (service, candidate)
 }
 
+/// A checked ordinary append owes its original root a write and ACK, but does
+/// not acquire the stronger typed terminal history fence.
+#[test]
+fn runtime_completion_handoff_budget_archive_waits_for_original_append_ack() {
+    use crate::runtime::RuntimeSideEffect;
+
+    let fixture = NativeFreeBookkeepingRoot::new("completion-budget-append-ack");
+    let (mut service, mut candidate) = native_free_frozen_candidate(&fixture);
+    let conversation = candidate.turn.conversation_id.clone();
+    let root = ("fixture-namespace".to_owned(), "original-root".to_owned());
+    candidate.read.set_budget_root_for_tests(root.clone());
+    let retained = service
+        .persistence
+        .retain_completion_bookkeeping_candidate(candidate)
+        .unwrap();
+    let source = retained.witness().checked_source();
+    assert!(service.persistence.required_terminal_archive_pending(&root));
+    let work = service.claim_bookkeeping_candidates().pop().unwrap();
+    let checked = work.execute();
+    assert!(
+        service
+            .complete_bookkeeping_candidate(work, checked)
+            .unwrap()
+    );
+    assert!(source.accepted());
+    assert!(!source.append_settled());
+    assert!(service.persistence.required_terminal_archive_pending(&root));
+    assert!(!service.persistence.bookkeeping_pending(&conversation));
+    assert!(service.claim_bookkeeping_candidates().is_empty());
+
+    let mut appends = service
+        .persistence
+        .take_transcript_effects()
+        .into_iter()
+        .filter_map(|effect| match effect {
+            RuntimeSideEffect::PersistTranscriptEntries { store, path, batch } => {
+                Some((store, path, batch))
+            }
+            _ => None,
+        });
+    let (store, path, batch) = appends.next().unwrap();
+    assert!(appends.next().is_none());
+    let first = batch.entries()[0].sequence;
+    // Rollback can retire unissued work, but this exact proposal has already
+    // left the queue and must remain attributed until its positive ACK.
+    service
+        .persistence
+        .cancel_queued_transcript_entries_for_conversation(&conversation);
+    assert!(service.persistence.required_terminal_archive_pending(&root));
+    store.commit_accounted_transcript_batch(&batch, 1).unwrap();
+    assert_eq!(store.inspect(&conversation).unwrap(), batch.entries());
+    assert!(service.persistence.required_terminal_archive_pending(&root));
+    assert!(!source.append_settled());
+    assert!(!service.persistence.settle_transcript_write_at_path(
+        &conversation,
+        first,
+        &path.with_extension("foreign"),
+        &batch,
+    ));
+    assert!(service.persistence.required_terminal_archive_pending(&root));
+    assert!(service.persistence.settle_transcript_write_at_path(
+        &conversation,
+        first,
+        &path,
+        &batch,
+    ));
+    assert!(source.append_settled());
+    assert!(!service.persistence.required_terminal_archive_pending(&root));
+    assert!(!service.persistence.settle_transcript_write_at_path(
+        &conversation,
+        first,
+        &path,
+        &batch,
+    ));
+}
+
+/// Equal rows do not let a weaker checked snapshot stand in for a terminal
+/// history fence. This is a retention test, not a typed replay-head fixture.
+#[test]
+fn runtime_completion_handoff_terminal_requirement_is_snapshot_identity() {
+    let fixture = NativeFreeBookkeepingRoot::new("completion-terminal-candidate-identity");
+    let (mut service, ordinary) = native_free_frozen_candidate(&fixture);
+    let mut terminal = ordinary.clone();
+    terminal.require_terminal_append_for_tests();
+    let first = service
+        .persistence
+        .retain_completion_bookkeeping_candidate(ordinary)
+        .unwrap();
+    let second = service
+        .persistence
+        .retain_completion_bookkeeping_candidate(terminal.clone())
+        .unwrap();
+    assert!(matches!(
+        second,
+        RuntimeCompletionCandidateAcceptance::Accepted(_)
+    ));
+    assert_ne!(
+        first.witness().snapshot_id(),
+        second.witness().snapshot_id()
+    );
+    assert_eq!(
+        service
+            .persistence
+            .retain_completion_bookkeeping_candidate(terminal)
+            .unwrap()
+            .witness(),
+        second.witness(),
+    );
+}
+
 /// The actual pre-message prefix and terminal producer must encode one root
 /// identically. Different event framing under the same occurrence would reject
 /// a later exact append or lose its original task boundary during cold replay.
