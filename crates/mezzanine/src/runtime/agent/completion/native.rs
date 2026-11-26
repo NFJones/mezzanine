@@ -718,6 +718,152 @@ impl RuntimeSessionService {
 mod tests {
     use super::*;
 
+    /// The predecessor's append cannot settle this receipt. Only the delayed
+    /// diagnostic's own checked inline append can release its original result.
+    #[test]
+    fn detached_shell_receipt_retires_after_delayed_inline_append() {
+        use crate::storage::transcript::AgentTranscriptStore;
+        use crate::test_support::runtime::RuntimeServiceFixture;
+
+        let path = std::env::temp_dir().join(format!(
+            "mez-shell-inline-{}",
+            crate::storage::token_usage::new_token_usage_event_id()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        // No asynchronous producers are started by this reducer fixture.
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+        let _cleanup = Cleanup(path.clone());
+        let store = AgentTranscriptStore::new(path.join("transcripts"));
+        let mut service = RuntimeServiceFixture::new().build();
+        let turn = AgentTurnRecord {
+            turn_id: "stopped-turn".into(),
+            conversation_id: "original-conversation".into(),
+            agent_id: "agent-1".into(),
+            pane_id: "%9".into(),
+            trigger: mez_agent::AgentTurnTrigger::UserPrompt,
+            started_at_unix_seconds: 1,
+            deadline_at_unix_millis: 0,
+            policy_profile: "default".into(),
+            model_profile: "default".into(),
+            parent_turn_id: None,
+            state: mez_agent::AgentTurnState::Interrupted,
+            cooperation_mode: None,
+            initial_capability: None,
+        };
+        let read = service
+            .capture_completion_transcript_read(store.clone(), &turn)
+            .unwrap();
+        let root = ("namespace".into(), "root".into());
+        let key: NativeCompletionKey =
+            (turn.turn_id.clone(), "action".into(), "late-attempt".into());
+        let classification = mez_agent::ShellClassification::Bash;
+        let command = "printf synthetic-receipt";
+        let join = crate::runtime::RuntimeNativeShellJoinWitness::default();
+        assert!(join.register_host());
+        assert!(join.claim_handle());
+        join.observe_joined(true);
+        let mut outcome = RuntimeNativeShellOutcome {
+            turn_id: key.0.clone(),
+            action_id: key.1.clone(),
+            marker: key.2.clone(),
+            command: command.into(),
+            started_at_unix_ms: 7,
+            sandbox_capability: None,
+            capability_probe_only: false,
+            launch_counts: None,
+            direct_workload_cleanup_verified: true,
+            worker_retirement: RuntimeNativeWorkerRetirement::JoinedWithOutcome,
+            budget_worker_join: None,
+            result: Ok(mez_agent::ShellExecutionOutput::new(
+                Some(0),
+                "fixture result".into(),
+                String::new(),
+                false,
+                false,
+            )),
+        };
+        let mut earlier = outcome.clone();
+        earlier.marker = "earlier-attempt".into();
+        let prior = RuntimeSessionService::detached_native_bookkeeping_candidate(
+            &turn,
+            read.clone(),
+            &earlier,
+        )
+        .unwrap();
+        let prior = service
+            .persistence
+            .retain_completion_bookkeeping_candidate(prior)
+            .unwrap();
+        service.agent.completion_settlements.native.insert(
+            key.clone(),
+            Box::new(NativeCompletionReceipt {
+                owner: ExternalCompletionOwner {
+                    turn_id: key.0.clone(),
+                    agent_id: turn.agent_id.clone(),
+                    pane_id: turn.pane_id.clone(),
+                    conversation_id: turn.conversation_id.clone(),
+                    group: mez_agent::ContextExecutionGroupId::new("group").unwrap(),
+                    action_id: key.1.clone(),
+                    action_type: "shell_command".into(),
+                    ordinal: 0,
+                    attempt: key.2.clone(),
+                },
+                budget_root: Some(root.clone()),
+                budget_worker_join: Some(join.clone()),
+                detached_archive: Some(Box::new((turn.clone(), read))),
+                detached_archive_witness: None,
+                detached_budget_shell: true,
+                shell_classification: classification,
+                command_sha256: exact_command_sha256(classification.as_str(), command),
+                expected_command: Some(command.into()),
+                started_at_unix_ms: 7,
+                probe_only: false,
+                staged_budget_claim: true,
+                phase: NativeCompletionPhase::Issued,
+                raw: None,
+                failure: None,
+                publication_failure: None,
+            }),
+        );
+        join.seal_delivery(&mut outcome);
+        service.retain_detached_budget_shell_result(&key, outcome);
+        let receipt = &service.agent.completion_settlements.native[&key];
+        assert!(receipt.raw.is_some());
+        let witness = receipt.detached_archive_witness.clone().unwrap();
+        assert!(!witness.checked_source().append_settled());
+
+        service
+            .complete_completion_candidate_inline(prior.witness().generation())
+            .unwrap();
+        assert!(prior.witness().checked_source().append_settled());
+        assert!(
+            service.agent.completion_settlements.native[&key]
+                .raw
+                .is_some()
+        );
+        assert!(!witness.checked_source().append_settled());
+        assert_eq!(store.inspect(&turn.conversation_id).unwrap().len(), 1);
+
+        service
+            .complete_completion_candidate_inline(witness.generation())
+            .unwrap();
+        assert!(witness.checked_source().append_settled());
+        assert_eq!(store.inspect(&turn.conversation_id).unwrap().len(), 2);
+        assert!(
+            !service
+                .agent
+                .completion_settlements
+                .native
+                .contains_key(&key)
+        );
+        assert_eq!(service.native_budget_shell_receipt_count(&root), 0);
+    }
+
     /// Model distinct stopped turns after live delivery has been revoked.
     /// Confirmed unstarted phases must not build an uncharged receipt history.
     #[test]

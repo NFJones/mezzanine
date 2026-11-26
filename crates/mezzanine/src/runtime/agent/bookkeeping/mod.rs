@@ -791,9 +791,17 @@ impl RuntimeSessionService {
             return self.block_bookkeeping_after_error(candidate, error);
         }
         if candidate.detached_native_diagnostic && !self.persistence.transcript_uses_adapter() {
-            self.retire_archived_detached_sqlite_receipts();
+            self.retire_archived_detached_action_receipts();
         }
         Ok(true)
+    }
+
+    /// Recheck original receipts after checked append settlement. Each owner
+    /// requires its own witness; external transport cleanup remains independent.
+    pub(in crate::runtime) fn retire_archived_detached_action_receipts(&mut self) {
+        self.retire_archived_detached_budget_shell_receipts();
+        self.retire_archived_detached_budget_external_receipts();
+        self.retire_archived_detached_sqlite_receipts();
     }
 
     /// Keeps the exact immutable payload and first typed gate failure. Optional
