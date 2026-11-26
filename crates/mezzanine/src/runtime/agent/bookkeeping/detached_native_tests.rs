@@ -54,6 +54,7 @@ fn late_native_inline_append_refusal_does_not_inhibit_independent_admission() {
             committed_prefix_required: false,
             pending: Vec::new(),
             occurrences: BTreeSet::new(),
+            budget_root: None,
             frozen_completion: true,
         };
         let outcome = RuntimeNativeShellOutcome {

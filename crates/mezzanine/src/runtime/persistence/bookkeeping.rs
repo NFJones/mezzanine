@@ -236,6 +236,14 @@ impl RuntimePersistenceComponent {
         Some(candidate)
     }
 
+    /// Qualified candidates remain here through the exact terminal append ACK.
+    /// This is positive component evidence, not a complete drain inventory.
+    pub(crate) fn required_terminal_archive_pending(&self, root: &(String, String)) -> bool {
+        self.bookkeeping_candidates
+            .iter()
+            .any(|candidate| candidate.requires_terminal_archive_settlement_for(root))
+    }
+
     /// Reports whether unchecked history or an unsettled terminal append
     /// fences this conversation. Ordinary pending raw rows remain available
     /// for checked logical replay; a checked typed terminal candidate stays

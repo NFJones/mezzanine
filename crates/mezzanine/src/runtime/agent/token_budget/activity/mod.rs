@@ -62,6 +62,7 @@ pub(super) struct RootActivity {
     observed: Option<BudgetAdmissionWaitState>,
     failure: Option<MezError>,
     accounting_drain_notified: bool,
+    transcript_drain_notified: bool,
     filesystem_drain_notified: bool,
     native_shell_drain_notified: bool,
     external_drain_notified: bool,
@@ -705,6 +706,10 @@ impl RuntimeSessionService {
         let native_shell =
             self.native_budget_settlement_pending(root) || self.native_shell_join_pending(root);
         let external = self.external_budget_settlement_pending(root);
+        let transcript = self.persistence.required_terminal_archive_pending(root);
+        self.present_budget_effect_drain(root, pane, transcript, "required transcript", |state| {
+            &mut state.transcript_drain_notified
+        });
         self.present_budget_effect_drain(root, pane, accounting, "provider accounting", |state| {
             &mut state.accounting_drain_notified
         });
@@ -822,6 +827,27 @@ impl RuntimeSessionService {
     #[cfg(test)]
     pub(crate) fn native_shell_join_pending_for_tests(&self, root: &RootKey) -> bool {
         self.native_shell_join_pending(root)
+    }
+
+    /// Descriptive ownership only. A later enrollment or replacement cannot
+    /// assign this original archive to a root retroactively.
+    pub(in crate::runtime::agent) fn capture_bookkeeping_budget_root(
+        &self,
+        turn: &mez_agent::AgentTurnRecord,
+        store: &crate::storage::transcript::AgentTranscriptStore,
+    ) -> Option<RootKey> {
+        if !self.runtime_budget_assembly_enabled() || !self.runtime_budget_membership_is_ready(turn)
+        {
+            return None;
+        }
+        let entry = self
+            .agent
+            .budget_memberships
+            .entries
+            .get(&turn.conversation_id)?;
+        (store == &entry.transcripts)
+            .then(|| entry.member.as_ref().map(key))
+            .flatten()
     }
 
     fn budget_activity_key_for_turn(&self, turn_id: &str) -> Option<RootKey> {

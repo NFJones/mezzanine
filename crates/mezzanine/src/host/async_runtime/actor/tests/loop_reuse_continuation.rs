@@ -150,6 +150,17 @@ fn waiting_for_bookkeeping() -> (
     ClientId,
     String,
 ) {
+    let (fixture, mut service, primary, predecessor) = start_bookkeeping_turn();
+    finish_bookkeeping_turn(&mut service, &predecessor);
+    (fixture, service, primary, predecessor)
+}
+
+fn start_bookkeeping_turn() -> (
+    crate::test_support::replay_epoch::Fixture,
+    RuntimeSessionService,
+    ClientId,
+    String,
+) {
     let (fixture, mut service, primary) = setup();
     service
         .execute_agent_shell_command(
@@ -164,15 +175,19 @@ fn waiting_for_bookkeeping() -> (
         .running_turn_id
         .clone()
         .unwrap();
+    (fixture, service, primary, predecessor)
+}
+
+fn finish_bookkeeping_turn(service: &mut RuntimeSessionService, predecessor: &str) {
     let profile = service
-        .agent_turn_model_profile(&predecessor)
+        .agent_turn_model_profile(predecessor)
         .unwrap()
         .clone();
     service.use_agent_source_preparation_adapter();
     service.use_transcript_effect_adapter();
     let provider = UnmetGoal(AtomicUsize::new(0));
     service
-        .execute_agent_turn_with_provider(&predecessor, &provider, profile)
+        .execute_agent_turn_with_provider(predecessor, &provider, profile)
         .unwrap();
     assert_eq!(provider.0.load(Ordering::SeqCst), 1);
     assert!(
@@ -188,7 +203,6 @@ fn waiting_for_bookkeeping() -> (
             .is_none()
     );
     assert!(service.take_pending_agent_history_preparations().is_empty());
-    (fixture, service, primary, predecessor)
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -266,6 +280,164 @@ async fn hold_waiting_append(
     }
     actor.admit_committed_side_effects(others).unwrap();
     held.expect("checked terminal append did not retain an actor claim")
+}
+
+/// Physical commit cannot retire the original required archive before its ACK.
+#[tokio::test(flavor = "current_thread")]
+async fn budget_terminal_append_drains_until_exact_actor_ack() {
+    Box::pin(qualify_budget_terminal_append(true)).await;
+}
+
+/// A new budget root cannot acquire an archive obligation retroactively.
+#[tokio::test(flavor = "current_thread")]
+async fn budget_terminal_append_before_enrollment_is_not_attributed() {
+    Box::pin(qualify_budget_terminal_append(false)).await;
+}
+
+async fn qualify_budget_terminal_append(enroll_before_archive: bool) {
+    use crate::runtime::RuntimeBudgetLegacyChoice;
+    use crate::storage::token_usage::TokenUsageStore;
+    use crate::storage::token_usage::budget::policy_projection::{
+        BudgetConfigPolicy, BudgetPolicyPublication,
+    };
+    use mez_agent::token_budget::{BudgetLimits, BudgetReceiptId, TokenLimit};
+    use std::os::unix::fs::PermissionsExt;
+
+    let (fixture, mut service, primary, predecessor) = start_bookkeeping_turn();
+    if !enroll_before_archive {
+        finish_bookkeeping_turn(&mut service, &predecessor);
+    }
+    std::fs::set_permissions(&fixture.root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let usage = TokenUsageStore::new(fixture.root.join("usage.sqlite"));
+    usage.initialize(1).unwrap();
+    service.set_token_usage_store(usage.clone());
+    service.enable_runtime_budget_membership_for_tests();
+    let probe = service
+        .prepare_runtime_budget_membership(&predecessor)
+        .unwrap()
+        .unwrap();
+    let result = tokio::task::spawn_blocking(move || probe.execute())
+        .await
+        .unwrap();
+    assert!(service.apply_runtime_budget_membership(result).is_err());
+    let choice = service
+        .prepare_runtime_budget_legacy_resolution(
+            &primary,
+            "%1",
+            RuntimeBudgetLegacyChoice::NewIndependent,
+        )
+        .unwrap();
+    service
+        .confirm_runtime_budget_legacy_resolution(&primary, choice)
+        .unwrap();
+    let enrollment = service
+        .prepare_runtime_budget_membership(&predecessor)
+        .unwrap()
+        .unwrap();
+    let result = tokio::task::spawn_blocking(move || enrollment.execute())
+        .await
+        .unwrap();
+    service.apply_runtime_budget_membership(result).unwrap();
+    if enroll_before_archive {
+        finish_bookkeeping_turn(&mut service, &predecessor);
+    }
+    let member = usage
+        .budget_membership(crate::test_support::replay_epoch::CONVERSATION)
+        .unwrap()
+        .unwrap()
+        .0;
+    let policy = BudgetPolicyPublication {
+        namespace: member.namespace.clone(),
+        id: BudgetReceiptId::new("terminal-append-fixture-policy").unwrap(),
+        expected_revision: 0,
+        previous_digest: "a".repeat(64),
+        proposed: BudgetConfigPolicy {
+            source: "primary".into(),
+            digest: "b".repeat(64),
+            limits: BudgetLimits {
+                input: TokenLimit::Limited(0),
+                output: TokenLimit::Unlimited,
+            },
+        },
+        supersedes: None,
+    };
+    usage.begin_budget_policy_publication(&policy).unwrap();
+    usage
+        .reconcile_budget_policy_publication(&policy, &policy.proposed.digest)
+        .unwrap();
+    let (_, mut actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+    let (store, path, batch, claim_id) = Box::pin(hold_waiting_append(&mut actor)).await;
+    let worker = store.clone();
+    let proposal = batch.clone();
+    let bytes = tokio::task::spawn_blocking(move || {
+        worker.commit_accounted_transcript_batch(&proposal, claim_id)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        store
+            .inspect(batch.conversation_id())
+            .unwrap()
+            .iter()
+            .any(|row| {
+                row.turn_id == predecessor && row.content.contains("one actual completed iteration")
+            })
+    );
+    for _ in 0..2 {
+        let work = actor
+            .service
+            .prepare_budget_activity_read(&predecessor)
+            .unwrap()
+            .unwrap();
+        let read = tokio::task::spawn_blocking(move || work.execute())
+            .await
+            .unwrap();
+        assert!(actor.service.apply_budget_activity_read(*read));
+    }
+    assert!(
+        actor
+            .service
+            .budget_activity_has_only_numeric_hold_for_tests(&predecessor)
+    );
+    let notice = format!(
+        "sessiontokenbudgetdraining;root{};originalrequiredtranscriptsettlementpending",
+        member.root.as_str()
+    );
+    let screen: String = actor
+        .service
+        .pane_screen("%1")
+        .unwrap()
+        .normal_content_lines()
+        .join("\n")
+        .chars()
+        .filter(|ch| !ch.is_whitespace() && *ch != '│')
+        .collect();
+    assert_eq!(
+        screen.matches(&notice).count(),
+        usize::from(enroll_before_archive),
+        "{screen}"
+    );
+    assert!(actor.service.check_agent_history_admission("%1").is_err());
+    let event = PersistenceEvent::TranscriptClaim {
+        claim_id,
+        outcome: Box::new(PersistenceEvent::TranscriptCompleted {
+            conversation_id: batch.conversation_id().into(),
+            first_sequence: batch.first_sequence(),
+            batch,
+            path,
+            bytes,
+        }),
+    };
+    Box::pin(actor.apply_runtime_event(RuntimeEvent::Persistence(event)))
+        .await
+        .unwrap();
+    assert!(actor.service.check_agent_history_admission("%1").is_ok());
+    assert!(
+        actor
+            .service
+            .budget_activity_has_only_numeric_hold_for_tests(&predecessor)
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]

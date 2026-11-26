@@ -55,6 +55,8 @@ pub(crate) struct RuntimeBookkeepingTranscriptReadWork {
     pending: Vec<TranscriptEntry>,
     /// Exact inherited occurrences may already belong to an earlier turn.
     occurrences: BTreeSet<mez_agent::ContextBlockOccurrenceId>,
+    /// Descriptive attribution captured with this source, never append authority.
+    budget_root: Option<(String, String)>,
     /// Completion handoff reads keep their original store/frontier/epoch even
     /// after the live pane moves. They confer no authority on a later binding.
     frozen_completion: bool,
@@ -173,6 +175,13 @@ impl std::fmt::Debug for RuntimeBookkeepingCandidate {
 }
 
 impl RuntimeBookkeepingCandidate {
+    /// Attributes required archive work only to its original captured root.
+    pub(crate) fn requires_terminal_archive_settlement_for(&self, root: &(String, String)) -> bool {
+        self.terminal_append_required
+            && !self.detached_native_diagnostic
+            && self.read.budget_root.as_ref() == Some(root)
+    }
+
     /// Borrows the existing actual proposal while this checked candidate waits
     /// for settlement. Its store/path/full batch remain the receipt identity.
     pub(crate) fn terminal_append_proposal(
@@ -281,6 +290,7 @@ impl RuntimeBookkeepingCandidate {
             committed_prefix_required: bool,
             frozen_completion: bool,
             detached_native_diagnostic: bool,
+            budget_root: &'a Option<(String, String)>,
             occurrences: &'a BTreeSet<mez_agent::ContextBlockOccurrenceId>,
             pending: Vec<Entry<'a>>,
             persistence_key: &'a (String, String),
@@ -303,6 +313,7 @@ impl RuntimeBookkeepingCandidate {
             committed_prefix_required: self.read.committed_prefix_required,
             frozen_completion: self.read.frozen_completion,
             detached_native_diagnostic: self.detached_native_diagnostic,
+            budget_root: &self.read.budget_root,
             occurrences: &self.read.occurrences,
             pending: self
                 .read
@@ -409,6 +420,7 @@ impl RuntimeSessionService {
                     // Refresh archive/pending ownership, never the original
                     // producer's immutable occurrence selection.
                     read.occurrences.clone_from(&candidate.read.occurrences);
+                    read.budget_root.clone_from(&candidate.read.budget_root);
                     read
                 }
                 Err(error) => {
@@ -886,11 +898,13 @@ impl RuntimeSessionService {
                             .collect::<std::collections::BTreeSet<_>>()
                             .len() as u64
                 });
+        let budget_root = self.capture_bookkeeping_budget_root(turn, &store);
         Ok(RuntimeBookkeepingTranscriptReadWork {
             store,
             conversation_id: turn.conversation_id.clone(),
             pane_id: turn.pane_id.clone(),
             turn_id: turn.turn_id.clone(),
+            budget_root,
             transcript_entries: self
                 .agent_shell_store()
                 .get(&turn.pane_id)
