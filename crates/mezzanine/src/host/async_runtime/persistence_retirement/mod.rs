@@ -351,6 +351,27 @@ impl PersistenceServiceRetirement {
     }
 
     #[cfg(test)]
+    pub(super) fn hold_saved_sqlite_ack_for_tests(
+        &self,
+        turn: String,
+    ) -> (
+        tokio::sync::oneshot::Receiver<crate::runtime::PersistenceEvent>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        self.0
+            .work
+            .provider_phase
+            .hold_saved_sqlite_ack_for_tests(turn)
+    }
+
+    #[cfg(test)]
+    pub(super) fn saved_sqlite_outcome_for_tests(
+        &self,
+    ) -> Option<crate::runtime::RuntimeAgentProviderPersistenceOutcome> {
+        self.0.work.provider_phase.saved_sqlite_outcome_for_tests()
+    }
+
+    #[cfg(test)]
     pub(super) fn abort_provider_phase_for_tests(&self) {
         self.0.work.provider_phase.abort_for_tests();
     }

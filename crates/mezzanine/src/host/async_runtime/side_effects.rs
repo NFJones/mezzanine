@@ -1400,18 +1400,21 @@ where
                         Ok(bytes) => {
                             report.completed = report.completed.saturating_add(1);
                             report.bytes_written = report.bytes_written.saturating_add(bytes);
-                            batch.push(RuntimeEvent::Persistence(
-                                PersistenceEvent::TranscriptClaim {
-                                    claim_id: claim_id.unwrap_or(0),
-                                    outcome: Box::new(PersistenceEvent::TranscriptCompleted {
-                                        conversation_id,
-                                        first_sequence,
-                                        batch: append,
-                                        path,
-                                        bytes,
-                                    }),
-                                },
-                            ));
+                            let event = PersistenceEvent::TranscriptClaim {
+                                claim_id: claim_id.unwrap_or(0),
+                                outcome: Box::new(PersistenceEvent::TranscriptCompleted {
+                                    conversation_id,
+                                    first_sequence,
+                                    batch: append,
+                                    path,
+                                    bytes,
+                                }),
+                            };
+                            #[cfg(test)]
+                            if let Some(phase) = provider_phase {
+                                phase.observe_saved_sqlite_ack_for_tests(&event).await;
+                            }
+                            batch.push(RuntimeEvent::Persistence(event));
                         }
                         Err(error) => {
                             report.failed = report.failed.saturating_add(1);

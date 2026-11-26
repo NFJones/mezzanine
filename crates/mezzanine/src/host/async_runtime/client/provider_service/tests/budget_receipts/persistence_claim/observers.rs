@@ -7,24 +7,25 @@
 
 use super::*;
 use crate::host::async_runtime::persistence_retirement::PersistenceServiceRetirement;
+use crate::runtime::PersistenceEvent;
 
 #[tokio::test]
 async fn budget_persistence_observer_loss_preserves_reserved_query_and_execution() {
     for cancel in [false, true] {
-        Box::pin(qualify(cancel, false, false, false, false)).await;
+        Box::pin(qualify(cancel, false, false, false, false, false)).await;
     }
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn budget_persistence_driver_loss_does_not_abandon_reserved_query() {
-    Box::pin(qualify(false, true, false, false, false)).await;
+    Box::pin(qualify(false, true, false, false, false, false)).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn budget_persistence_driver_and_actor_loss_retain_issued_outcome() {
-    Box::pin(qualify(false, true, true, false, false)).await;
+    Box::pin(qualify(false, true, true, false, false, false)).await;
 }
 
 /// The enclosing phase can disappear after issuance, while the original
@@ -34,14 +35,19 @@ async fn budget_persistence_driver_and_actor_loss_retain_issued_outcome() {
 async fn budget_persistence_phase_loss_must_join_original_executor() {
     // Keep scenario construction out of this wrapper's poll frame: each
     // scenario already polls the real actor and original worker owners.
-    Box::pin(qualify(false, true, true, true, false)).await;
-    Box::pin(qualify(false, false, false, true, false)).await;
+    Box::pin(qualify(false, true, true, true, false, false)).await;
+    Box::pin(qualify(false, false, false, true, false, false)).await;
 }
 
 /// Stop revokes live adoption, not the SQLite action already owned by the writer.
 #[tokio::test]
 async fn budget_persistence_stop_drains_original_in_flight_executor() {
-    Box::pin(qualify(false, false, false, false, true)).await;
+    Box::pin(qualify(false, false, false, false, true, false)).await;
+}
+
+#[tokio::test]
+async fn budget_persistence_stop_saved_result_waits_for_actor_append_ack() {
+    Box::pin(qualify(false, false, false, false, true, true)).await;
 }
 
 async fn qualify(
@@ -50,6 +56,7 @@ async fn qualify(
     lose_actor: bool,
     abort_phase: bool,
     stop_issued: bool,
+    saved_stop: bool,
 ) {
     let Prepared {
         mut service,
@@ -59,10 +66,13 @@ async fn qualify(
         mut root,
     } = prepared_case(BudgetLimits::default()).await;
     let path = root.0.as_ref().unwrap().clone();
+    let transcript = service.agent_transcript_store().unwrap().clone();
     service.set_config_root(path.clone());
     let primary = stop_issued.then(|| {
         // Keep archive retention from masking the issued SQLite pin.
-        service.set_storeless_turn_history_for_tests(dispatch.turn.turn_id.clone());
+        if !saved_stop {
+            service.set_storeless_turn_history_for_tests(dispatch.turn.turn_id.clone());
+        }
         service
             .session()
             .clients()
@@ -121,6 +131,8 @@ async fn qualify(
         if stop_issued {
             writer.watch_provider_phase_offers_for_tests(original.turn.turn_id.clone());
         }
+        let saved_ack = saved_stop
+            .then(|| writer.hold_saved_sqlite_ack_for_tests(original.turn.turn_id.clone()));
         let dependency = writer.dependency().unwrap();
         let observed = writer.clone();
         let mut wrapper = tokio::spawn(async move { observed.run_wrapper().await });
@@ -253,6 +265,67 @@ async fn qualify(
         // Connection drop rolls back the exact fixture transaction even when
         // the preceding assertions failed. No issued writer is cancelled.
         drop(executor_lock);
+        let archive = std::panic::AssertUnwindSafe(async {
+            if let Some((committed, release)) = saved_ack {
+                let event = tokio::time::timeout(Duration::from_secs(10), committed)
+                    .await
+                    .expect("saved SQLite diagnostic must reach the original writer")
+                    .unwrap();
+                let PersistenceEvent::TranscriptClaim { claim_id, outcome } = &event else {
+                    panic!("expected the writer's exact transcript claim");
+                };
+                let PersistenceEvent::TranscriptCompleted { batch, path, .. } = outcome.as_ref()
+                else {
+                    panic!("expected a physically committed diagnostic");
+                };
+                let cid = &original.turn.conversation_id;
+                assert_eq!(*path, transcript.transcript_path(cid).unwrap());
+                assert_eq!(batch.entries().len(), 1);
+                assert!(
+                    transcript
+                        .inspect(cid)
+                        .unwrap()
+                        .contains(&batch.entries()[0])
+                );
+                assert!(writer.provider_phase_joined_for_tests());
+                let retained = writer.saved_sqlite_outcome_for_tests().unwrap();
+                assert_eq!(retained.issuance, original.issuance);
+                assert_eq!(retained.generation, original.generation);
+                assert!(
+                    handle
+                        .provider_persistence_audit_probe_for_tests(retained.clone(), None)
+                        .await
+                        .unwrap()
+                );
+                let mut foreign = RuntimeEventBatch::new();
+                foreign.push(RuntimeEvent::Persistence(
+                    PersistenceEvent::TranscriptClaim {
+                        claim_id: claim_id.checked_add(1).unwrap(),
+                        outcome: outcome.clone(),
+                    },
+                ));
+                assert_eq!(
+                    handle.submit_runtime_events(foreign).await.unwrap().applied,
+                    0
+                );
+                assert!(
+                    handle
+                        .provider_persistence_audit_probe_for_tests(retained.clone(), None)
+                        .await
+                        .unwrap()
+                );
+                handle
+                    .execute_terminal_command(primary.clone().unwrap(), "list-panes".into())
+                    .await
+                    .unwrap();
+                release.send(()).unwrap();
+                Some((event, retained))
+            } else {
+                None
+            }
+        })
+        .catch_unwind()
+        .await;
         drop(dependency);
         let joined = tokio::time::timeout(Duration::from_secs(10), writer.retire())
             .await
@@ -303,6 +376,15 @@ async fn qualify(
                     "writer must receive only the original phase, including refused offers"
                 );
                 assert!(!path.join("issues.sqlite").exists());
+                if let Ok(Some((ack, retained))) = &archive {
+                    assert!(!handle.provider_persistence_audit_probe_for_tests(retained.clone(), None).await.unwrap());
+                    let mut duplicate = RuntimeEventBatch::new();
+                    duplicate.push(RuntimeEvent::Persistence(ack.clone()));
+                    assert_eq!(handle.submit_runtime_events(duplicate).await.unwrap().applied, 0);
+                    let rows = transcript.inspect(&original.turn.conversation_id).unwrap();
+                    assert_eq!(rows.iter().filter(|row| row.turn_id == original.turn.turn_id
+                        && row.content.starts_with("[late SQLite action result after interruption/v1]")).count(), 1);
+                }
                 assert!(!handle.drain_persistence_side_effects(128).await.unwrap().iter().any(|effect| matches!(effect,
                     RuntimeSideEffect::SettleAgentProviderPersistence { work }
                         if work.turn.turn_id == dispatch.turn.turn_id)));
@@ -389,13 +471,14 @@ async fn qualify(
         (
             exercise,
             publication,
+            archive,
             checks,
             joined,
             wrapper_joined,
             writer,
         )
     };
-    let ((exercise, publication, checks, mut joined, wrapper_joined, writer), mut exit) =
+    let ((exercise, publication, archive, checks, mut joined, wrapper_joined, writer), mut exit) =
         tokio::join!(control, actor.run());
     let history_joined = tokio::time::timeout(Duration::from_secs(10), history.join()).await;
     exit.service.terminate_all_pane_processes().unwrap();
@@ -423,6 +506,9 @@ async fn qualify(
         std::panic::resume_unwind(panic);
     }
     if let Err(panic) = publication {
+        std::panic::resume_unwind(panic);
+    }
+    if let Err(panic) = archive {
         std::panic::resume_unwind(panic);
     }
     if let Err(panic) = checks {

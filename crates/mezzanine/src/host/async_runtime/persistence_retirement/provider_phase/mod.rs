@@ -7,6 +7,9 @@
 use super::*;
 use crate::runtime::{RuntimeAgentProviderPersistenceWork, RuntimeEvent, RuntimeEventBatch};
 
+#[cfg(test)]
+use crate::runtime::{PersistenceEvent, RuntimeAgentProviderPersistenceOutcome};
+
 mod executor;
 use executor::ExecutorCustody;
 mod reader;
@@ -67,7 +70,16 @@ impl Phase {
 pub(in crate::host::async_runtime) struct ProviderPhaseCustody(
     Mutex<Option<Arc<Phase>>>,
     #[cfg(test)] Mutex<Option<PhaseOffers>>,
+    #[cfg(test)] Mutex<Option<SavedSqliteProbe>>,
 );
+
+#[cfg(test)]
+struct SavedSqliteProbe {
+    turn: String,
+    outcome: Option<RuntimeAgentProviderPersistenceOutcome>,
+    committed: Option<tokio::sync::oneshot::Sender<PersistenceEvent>>,
+    release: Option<tokio::sync::oneshot::Receiver<()>>,
+}
 
 #[cfg(test)]
 struct PhaseOffers {
@@ -124,6 +136,18 @@ impl ProviderPhaseCustody {
             phase
         };
         let report = phase.join().await?;
+        #[cfg(test)]
+        if let Some(probe) = self.2.lock().unwrap().as_mut()
+            && probe.turn == phase._source.turn.turn_id
+        {
+            let evidence = phase._evidence.lock().unwrap();
+            if let Some(RuntimeEvent::AgentProvider(
+                super::super::AgentProviderEvent::PersistenceSettled { outcome },
+            )) = evidence.as_ref()
+            {
+                probe.outcome.get_or_insert_with(|| (**outcome).clone());
+            }
+        }
         let mut slot = self
             .0
             .lock()
@@ -172,6 +196,67 @@ impl ProviderPhaseCustody {
         let offers = self.1.lock().unwrap();
         let offers = offers.as_ref().expect("phase offer watcher not installed");
         (offers.first_generation, offers.count)
+    }
+
+    /// Observes one real append and pauses its publication, never its write.
+    /// Dropping the release sender also opens the barrier during fixture unwind.
+    #[cfg(test)]
+    pub(super) fn hold_saved_sqlite_ack_for_tests(
+        &self,
+        turn: String,
+    ) -> (
+        tokio::sync::oneshot::Receiver<PersistenceEvent>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (committed, observed) = tokio::sync::oneshot::channel();
+        let (resume, release) = tokio::sync::oneshot::channel();
+        let mut probe = self.2.lock().unwrap();
+        assert!(probe.is_none());
+        *probe = Some(SavedSqliteProbe {
+            turn,
+            outcome: None,
+            committed: Some(committed),
+            release: Some(release),
+        });
+        (observed, resume)
+    }
+
+    #[cfg(test)]
+    pub(in crate::host::async_runtime) async fn observe_saved_sqlite_ack_for_tests(
+        &self,
+        event: &PersistenceEvent,
+    ) {
+        let Some((committed, release)) = (|| {
+            let PersistenceEvent::TranscriptClaim { outcome, .. } = event else {
+                return None;
+            };
+            let PersistenceEvent::TranscriptCompleted { batch, .. } = outcome.as_ref() else {
+                return None;
+            };
+            let mut probe = self.2.lock().unwrap();
+            let probe = probe.as_mut()?;
+            if !batch.entries().iter().any(|row| {
+                row.turn_id == probe.turn
+                    && row
+                        .content
+                        .starts_with("[late SQLite action result after interruption/v1]")
+            }) {
+                return None;
+            }
+            Some((probe.committed.take()?, probe.release.take()?))
+        })() else {
+            return;
+        };
+        if committed.send(event.clone()).is_ok() {
+            let _ = release.await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn saved_sqlite_outcome_for_tests(
+        &self,
+    ) -> Option<RuntimeAgentProviderPersistenceOutcome> {
+        self.2.lock().unwrap().as_ref()?.outcome.clone()
     }
 
     #[cfg(test)]
