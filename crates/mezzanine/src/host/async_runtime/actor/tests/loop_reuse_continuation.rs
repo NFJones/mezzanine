@@ -496,6 +496,21 @@ async fn qualify_budget_terminal_append(enroll_before_archive: bool) {
         assert!(owns_claim(&actor));
         assert!(actor.service.check_agent_history_admission("%1").is_err());
 
+        // Run the production sweep with the membership pin temporarily hidden.
+        // The real append claim is still held despite the physical write.
+        drop(actor.service.fill_budget_activity_metadata_for_tests(false));
+        assert_eq!(
+            actor.service.budget_activity_metadata_count_for_tests(),
+            4096
+        );
+        assert_eq!(
+            actor
+                .service
+                .sweep_budget_activity_without_membership_for_tests(&member),
+            enroll_before_archive,
+            "only an archive attributed at creation may pin the original root",
+        );
+
         let accepted =
             Box::pin(actor.apply_runtime_event(RuntimeEvent::Persistence(event.clone())))
                 .await
@@ -503,6 +518,24 @@ async fn qualify_budget_terminal_append(enroll_before_archive: bool) {
         assert!(accepted.applied);
         assert!(!owns_claim(&actor));
         assert!(actor.service.check_agent_history_admission("%1").is_ok());
+        if enroll_before_archive {
+            assert!(
+                !actor
+                    .service
+                    .sweep_budget_activity_without_membership_for_tests(&member)
+            );
+        }
+        // The sweep removed only descriptive metadata. Refresh the numeric
+        // observation before testing the successor's actual admission fence.
+        let work = actor
+            .service
+            .prepare_budget_activity_read(&predecessor)
+            .unwrap()
+            .unwrap();
+        let read = tokio::task::spawn_blocking(move || work.execute())
+            .await
+            .unwrap();
+        assert!(actor.service.apply_budget_activity_read(*read));
         let completion = super::completion_source_handoff::next_completion(&mut actor).await;
         assert!(matches!(
             &completion,

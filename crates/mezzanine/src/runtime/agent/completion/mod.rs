@@ -336,11 +336,19 @@ impl RuntimeSessionService {
         &self,
         root: &RootKey,
     ) -> bool {
+        self.pending_budget_external_roots()
+            .any(|owner| owner == root)
+    }
+
+    /// Iterates frozen root identities, never the current pane membership.
+    pub(in crate::runtime::agent) fn pending_budget_external_roots(
+        &self,
+    ) -> impl Iterator<Item = &RootKey> {
         self.agent
             .completion_settlements
             .external
             .values()
-            .any(|receipt| receipt.budget_root.as_ref() == Some(root))
+            .filter_map(|receipt| receipt.budget_root.as_ref())
     }
 
     /// Bound original claims including stopped attempts whose effects remain unresolved.

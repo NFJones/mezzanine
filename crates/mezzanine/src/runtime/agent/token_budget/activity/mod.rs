@@ -261,6 +261,28 @@ impl RuntimeSessionService {
         self.agent.budget_memberships.activity.len()
     }
 
+    /// Isolates the production sweep's receipt pins from the membership pin.
+    /// Restore the exact membership before another actor operation can run.
+    #[cfg(test)]
+    pub(crate) fn sweep_budget_activity_without_membership_for_tests(
+        &mut self,
+        member: &BudgetMembership,
+    ) -> bool {
+        let root = key(member);
+        let budgets = &mut self.agent.budget_memberships;
+        assert!(budgets.activity.contains_key(&root));
+        let entry = budgets.entries.remove(&member.conversation).unwrap();
+        let sweep = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.reclaim_detached_budget_activity();
+        }));
+        let budgets = &mut self.agent.budget_memberships;
+        budgets.entries.insert(member.conversation.clone(), entry);
+        if let Err(panic) = sweep {
+            std::panic::resume_unwind(panic);
+        }
+        budgets.activity.contains_key(&root)
+    }
+
     /// Exercises projection only; the actor/receipt qualification is tested by
     /// the connected completion waiter fixtures.
     #[cfg(test)]
@@ -781,11 +803,17 @@ impl RuntimeSessionService {
 
     /// Only descriptive actor metadata is reclaimed, and only under pressure.
     /// Membership/preparation custody and durable accounts remain untouched.
-    /// A still-owned query, unresolved shell join or detached result receipt
-    /// pins the original slot even after membership departure.
+    /// Existing qualified settlement owners pin the original slot even after
+    /// membership departure. This is not a complete root drain inventory.
     fn reclaim_detached_budget_activity(&mut self) {
         let mut roots = self.agent.budget_memberships.retained_activity_roots();
-        roots.extend(self.detached_budget_shell_roots().cloned());
+        roots.extend(
+            self.pending_budget_shell_roots()
+                .chain(self.pending_budget_external_roots())
+                .chain(self.pending_budget_filesystem_roots())
+                .chain(self.persistence.required_terminal_archive_roots())
+                .cloned(),
+        );
         let budgets = &mut self.agent.budget_memberships;
         budgets.activity.retain(|root, state| {
             roots.contains(root)

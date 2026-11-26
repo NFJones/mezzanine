@@ -176,10 +176,12 @@ impl std::fmt::Debug for RuntimeBookkeepingCandidate {
 
 impl RuntimeBookkeepingCandidate {
     /// Attributes required archive work only to its original captured root.
-    pub(crate) fn requires_terminal_archive_settlement_for(&self, root: &(String, String)) -> bool {
-        self.terminal_append_required
-            && !self.detached_native_diagnostic
-            && self.read.budget_root.as_ref() == Some(root)
+    pub(crate) fn required_terminal_archive_root(&self) -> Option<&(String, String)> {
+        if self.terminal_append_required && !self.detached_native_diagnostic {
+            self.read.budget_root.as_ref()
+        } else {
+            None
+        }
     }
 
     /// Borrows the existing actual proposal while this checked candidate waits

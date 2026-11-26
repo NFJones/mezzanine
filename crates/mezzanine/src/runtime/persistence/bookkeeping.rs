@@ -239,9 +239,17 @@ impl RuntimePersistenceComponent {
     /// Qualified candidates remain here through the exact terminal append ACK.
     /// This is positive component evidence, not a complete drain inventory.
     pub(crate) fn required_terminal_archive_pending(&self, root: &(String, String)) -> bool {
+        self.required_terminal_archive_roots()
+            .any(|owner| owner == root)
+    }
+
+    /// Iterates original root attribution of retained required candidates.
+    pub(crate) fn required_terminal_archive_roots(
+        &self,
+    ) -> impl Iterator<Item = &(String, String)> {
         self.bookkeeping_candidates
             .iter()
-            .any(|candidate| candidate.requires_terminal_archive_settlement_for(root))
+            .filter_map(RuntimeBookkeepingCandidate::required_terminal_archive_root)
     }
 
     /// Reports whether unchecked history or an unsettled terminal append

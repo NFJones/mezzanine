@@ -407,15 +407,14 @@ impl RuntimeSessionService {
             });
     }
 
-    /// The original root stays charged until its detached evidence transfers.
-    pub(in crate::runtime::agent) fn detached_budget_shell_roots(
+    /// Includes only original shell receipts that still own settlement.
+    pub(in crate::runtime::agent) fn pending_budget_shell_roots(
         &self,
     ) -> impl Iterator<Item = &RootKey> {
         self.agent
             .completion_settlements
             .native
             .values()
-            .filter(|receipt| receipt.detached_budget_shell)
             .filter_map(|receipt| {
                 receipt
                     .budget_root

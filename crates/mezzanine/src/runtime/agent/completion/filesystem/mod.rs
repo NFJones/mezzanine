@@ -509,11 +509,19 @@ impl RuntimeSessionService {
         &self,
         root: &RootKey,
     ) -> bool {
+        self.pending_budget_filesystem_roots()
+            .any(|owner| owner == root)
+    }
+
+    /// Iterates original roots until their actor receipts transfer.
+    pub(in crate::runtime::agent) fn pending_budget_filesystem_roots(
+        &self,
+    ) -> impl Iterator<Item = &RootKey> {
         self.agent
             .completion_settlements
             .filesystem
             .values()
-            .any(|receipt| receipt.budget_root.as_ref() == Some(root))
+            .filter_map(|receipt| receipt.budget_root.as_ref())
     }
 
     /// Reports issued/observed work that cannot be erased by forced retirement.
