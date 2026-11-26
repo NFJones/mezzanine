@@ -2195,6 +2195,7 @@ impl RuntimeSessionService {
             (turn.turn_id.clone(), generation),
             super::project_accounting::ProviderAccountingOwner {
                 turn: turn.clone(),
+                budget_root: None,
                 profile: dispatch
                     .auto_sizing
                     .as_ref()
@@ -2224,6 +2225,35 @@ impl RuntimeSessionService {
             },
             handoff,
         ))
+    }
+
+    /// Pins the frozen budget root only after successful dispatch transfer.
+    /// This is not evidence that a worker registered or sent a wire request.
+    pub(crate) fn record_transferred_provider_budget_root(
+        &mut self,
+        turn_id: String,
+        generation: u64,
+        root: (String, String),
+    ) {
+        if let Some(owner) = self
+            .agent
+            .provider_accounting_owners
+            .get_mut(&(turn_id, generation))
+        {
+            owner.budget_root.get_or_insert(root);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn transferred_provider_budget_root_for_tests(
+        &self,
+        turn_id: &str,
+        generation: u64,
+    ) -> Option<Option<&(String, String)>> {
+        self.agent
+            .provider_accounting_owners
+            .get(&(turn_id.to_owned(), generation))
+            .map(|owner| owner.budget_root.as_ref())
     }
 
     /// Clears the provider-worker claim lease for a settled turn.

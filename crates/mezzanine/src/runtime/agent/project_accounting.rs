@@ -13,6 +13,9 @@ use mez_agent::ProjectTokenUsage;
 pub(super) struct ProviderAccountingOwner {
     /// Original task identity; state is not used to authorize response content.
     pub(super) turn: mez_agent::AgentTurnRecord,
+    /// Descriptive original root captured from the dispatch. This owner may
+    /// outlive the live claim and does not prove a wire send or result adoption.
+    pub(super) budget_root: Option<super::token_budget::activity::RootKey>,
     /// Request-selected profile before routing may choose an execution model.
     pub(super) profile: mez_agent::ModelProfile,
     /// Project captured when dispatch was frozen.

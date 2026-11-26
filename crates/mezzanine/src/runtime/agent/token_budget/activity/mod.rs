@@ -836,6 +836,12 @@ impl RuntimeSessionService {
                 .chain(self.pending_budget_group_archive_roots())
                 .chain(self.pending_budget_request_wait_roots())
                 .chain(self.pending_budget_joined_result_roots())
+                .chain(
+                    self.agent
+                        .provider_accounting_owners
+                        .values()
+                        .filter_map(|owner| owner.budget_root.as_ref()),
+                )
                 .cloned(),
         );
         // The retained response owns a result even after accounting reached

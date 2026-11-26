@@ -204,6 +204,167 @@ mod tests {
         run_completion_handoff(false, Some("after_lease"), HandoffSource::RuntimeOnly).await;
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn budget_provider_accounting_pin_requires_a_transferred_claim_reply() {
+        use crate::config::{ConfigFormat, ConfigLayer, ConfigScope};
+        use crate::host::async_runtime::actor::queue::SIDE_EFFECT_QUEUE_FULL_PREFIX;
+        use crate::runtime::{RuntimeBudgetLegacyChoice, RuntimeSessionService};
+        use crate::storage::{token_usage::TokenUsageStore, transcript::AgentTranscriptStore};
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        for case in ["accepted", "timer_full", "after_lease", "closed_reply"] {
+            let path = std::env::temp_dir().join(format!(
+                "mez-budget-claim-transfer-{}",
+                crate::storage::token_usage::new_token_usage_event_id()
+            ));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&path)
+                .unwrap();
+            let root = HandoffFixtureRoot(path);
+            let transcripts = root.0.join("transcripts");
+            std::fs::create_dir(&transcripts).unwrap();
+            std::fs::set_permissions(&transcripts, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let mut service = RuntimeServiceFixture::new()
+                .control_socket(root.0.join("control.sock"))
+                .build();
+            service.set_auth_store(crate::security::auth::AuthStore::new(
+                crate::security::auth::AuthPaths::under_config_root(&root.0.join("auth")),
+            ));
+            let store = TokenUsageStore::new(root.0.join("usage.sqlite"));
+            store.initialize(1).unwrap();
+            service.set_token_usage_store(store);
+            service.set_agent_transcript_store(AgentTranscriptStore::new(transcripts));
+            service.replace_config_layers(vec![ConfigLayer {
+                name: "budget-claim-transfer".into(), path: None,
+                format: ConfigFormat::Toml, scope: ConfigScope::Primary, trusted: true,
+                text: "[agents]\nrouting=false\nshell_mode=\"pane\"\ndefault_provider=\"local-chat\"\ndefault_model_profile=\"default\"\n[permissions]\nsandbox=\"policy-only\"\n[providers.local-chat]\nkind=\"openai-compatible\"\nbase_url=\"http://127.0.0.1:1/v1\"\nmodels=[\"test\"]\ndefault_model=\"test\"\n[model_profiles.default]\nprovider=\"local-chat\"\nmodel=\"test\"\n".into(),
+            }]).unwrap();
+            let primary = service
+                .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
+                .unwrap();
+            service
+                .agent_shell_store_mut()
+                .enter_or_resume("%1")
+                .unwrap();
+            service
+                .execute_agent_shell_command(&primary, "budget claim transfer")
+                .unwrap();
+            let task = service.pending_agent_provider_tasks().remove(0);
+            let turn_id = task.turn_id;
+            let agent_id = AgentId::opaque(task.agent_id).unwrap();
+            service.enable_runtime_budget_membership_for_tests();
+            let enrollment = service
+                .prepare_runtime_budget_membership(&turn_id)
+                .unwrap()
+                .unwrap();
+            let outcome = tokio::task::spawn_blocking(move || enrollment.execute())
+                .await
+                .unwrap();
+            if service.apply_runtime_budget_membership(outcome).is_err() {
+                let choice = service
+                    .prepare_runtime_budget_legacy_resolution(
+                        &primary,
+                        "%1",
+                        RuntimeBudgetLegacyChoice::NewIndependent,
+                    )
+                    .unwrap();
+                service
+                    .confirm_runtime_budget_legacy_resolution(&primary, choice)
+                    .unwrap();
+            }
+            let work = service.prepare_agent_provider_work(&turn_id).unwrap();
+            let preparation = RuntimeSessionService::execute_agent_provider_preparation(work).await;
+            let mut actor =
+                AsyncRuntimeSessionActor::new(service, AsyncRuntimeActorConfig::default())
+                    .unwrap()
+                    .1;
+            if case == "timer_full" {
+                actor.side_effect_buffer = 1;
+                actor
+                    .queue_runtime_side_effects(vec![RuntimeSideEffect::DispatchAgentProvider {
+                        agent_id: agent_id.clone(),
+                        turn_id: "unrelated-queued-work".into(),
+                    }])
+                    .unwrap();
+            } else if case == "after_lease" {
+                actor
+                    .service
+                    .set_provider_handoff_fault_for_tests("after_lease");
+            }
+            let (reply, receive) = tokio::sync::oneshot::channel();
+            let receive = (case != "closed_reply").then_some(receive);
+            actor
+                .handle_request(
+                    super::super::AsyncRuntimeRequest::ClaimConfiguredAgentProviderTask {
+                        agent_id,
+                        turn_id: turn_id.clone(),
+                        preparation,
+                        reply,
+                    },
+                )
+                .await;
+            assert_eq!(
+                actor.timers.next_provider_claim_generation,
+                1,
+                "{case}: failure={:?}, readiness={:?}, budget hold={}",
+                actor.service.provider_failure_cause_for_tests(&turn_id),
+                actor
+                    .service
+                    .agent_turn_ledger()
+                    .turn(&turn_id)
+                    .map(|turn| (
+                        turn.state,
+                        actor.service.runtime_budget_membership_is_ready(turn),
+                        actor
+                            .service
+                            .canonical_message_pending_for_conversation(&turn.conversation_id),
+                    )),
+                actor.service.budget_activity_inhibits_turn(&turn_id),
+            );
+            let pin = actor
+                .service
+                .transferred_provider_budget_root_for_tests(&turn_id, 1);
+            assert_eq!(
+                actor.timers.provider_claim.contains_key(&turn_id),
+                case != "timer_full",
+                "{case}"
+            );
+            match case {
+                "accepted" => {
+                    let dispatch = receive.unwrap().await.unwrap().unwrap().unwrap();
+                    let member = &dispatch.budget_owner.as_ref().unwrap().member;
+                    assert_eq!(
+                        pin,
+                        Some(Some(&(
+                            member.namespace.clone(),
+                            member.root.as_str().to_owned()
+                        )))
+                    );
+                }
+                "timer_full" => {
+                    assert!(receive.unwrap().await.unwrap().unwrap().is_none());
+                    let (_, _, error) = actor.service.provider_lease_refusal_for_tests().unwrap();
+                    assert!(error.message().starts_with(SIDE_EFFECT_QUEUE_FULL_PREFIX));
+                    assert_eq!(pin, Some(None));
+                }
+                "after_lease" => {
+                    let error = receive.unwrap().await.unwrap().err().unwrap();
+                    assert_eq!(
+                        error.message(),
+                        "injected post-lease provider queue failure"
+                    );
+                    assert_eq!(pin, Some(None));
+                }
+                "closed_reply" => {
+                    assert!(actor.service.agent_provider_task_is_claimed(&turn_id));
+                    assert_eq!(pin, Some(None));
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
     /// Nested original-backing capture cannot remove a still-required live
     /// consumer context. A fault after entering that consumer stays secondary,
     /// and duplicate failure ingress must not repeat task/loop/routed effects.

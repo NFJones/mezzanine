@@ -1870,6 +1870,16 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
         stdio_mcp.then_some(stop_mcp_before_response),
     )
     .await;
+    if mode == CompletionCase::StopBeforeAdoption {
+        // This fixture drives the already-prepared dispatch directly into the
+        // monitor rather than receiving a claim reply. Record that transfer
+        // only for this control; Release must isolate the parked-wait pin.
+        service.record_transferred_provider_budget_root(
+            dispatch.turn.turn_id.clone(),
+            dispatch.claim_generation,
+            (member.namespace.clone(), member.root.as_str().to_owned()),
+        );
+    }
     let resume_gate = if matches!(
         mode,
         CompletionCase::Recross | CompletionCase::StopAfterResume
@@ -2489,12 +2499,19 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
                 }
                 if mode == CompletionCase::StopBeforeAdoption {
                     handle.execute_agent_shell_command(primary.clone(), "/stop".into()).await.unwrap();
+                    assert!(!handle.agent_turn_is_running(&turn).await.unwrap());
+                    assert!(handle.sweep_parked_provider_budget_activity_for_tests(member.clone()).await.unwrap(),
+                        "the original accounting owner must pin its root after Stop and before result ingress");
                 }
                 let mut batch = RuntimeEventBatch::new();
                 batch.push(event.clone());
                 let adopted = handle.submit_runtime_events(batch).await.map_err(|error| error.to_string())?;
                 let expected = mode != CompletionCase::StopBeforeAdoption;
                 if (adopted.applied > 0) != expected { return Err("original Completed adoption disposition changed".to_owned()); }
+                if !expected {
+                    assert!(!handle.sweep_parked_provider_budget_activity_for_tests(member.clone()).await.unwrap(),
+                        "late exact ingress must consume the original accounting owner without reviving the turn");
+                }
                 if let Some((instance, process)) = &pane {
                     if pane_patch_approval {
                         Box::pin(settle_external_fixture_bookkeeping(&handle)).await.map_err(|error| error.to_string())?;

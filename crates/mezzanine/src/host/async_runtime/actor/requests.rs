@@ -3931,7 +3931,20 @@ impl AsyncRuntimeSessionActor {
                 // owner or returned no work. Neither retains an unclaimed offer.
                 self.settle_provider_offer(&turn_id);
                 let should_notify = result.is_ok();
-                let _ = reply.send(result);
+                let budget_transfer = result.as_ref().ok().and_then(|dispatch| {
+                    let dispatch = dispatch.as_ref()?;
+                    let member = &dispatch.budget_owner.as_ref()?.member;
+                    Some((
+                        dispatch.claim_generation,
+                        (member.namespace.clone(), member.root.as_str().to_owned()),
+                    ))
+                });
+                if reply.send(result).is_ok()
+                    && let Some((generation, root)) = budget_transfer
+                {
+                    self.service
+                        .record_transferred_provider_budget_root(turn_id, generation, root);
+                }
                 if should_notify {
                     self.notify_event_delivery();
                 }
