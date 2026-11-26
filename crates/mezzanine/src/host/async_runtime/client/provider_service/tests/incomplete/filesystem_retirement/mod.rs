@@ -45,6 +45,18 @@ async fn fixture_with_config(
     RuntimeSessionService,
     Vec<RuntimeNativeFilesystemOffer>,
 ) {
+    Box::pin(fixture_with_budget(count, configure, false)).await
+}
+
+async fn fixture_with_budget(
+    count: usize,
+    configure: impl FnOnce(&mut RuntimeSessionService),
+    budget_enabled: bool,
+) -> (
+    Root,
+    RuntimeSessionService,
+    Vec<RuntimeNativeFilesystemOffer>,
+) {
     let (mut service, agent, turn_id) =
         Box::pin(prepared_fixture("qualify filesystem root ownership")).await;
     let base = service
@@ -65,6 +77,14 @@ async fn fixture_with_config(
     );
     service.replace_config_layers(layers).unwrap();
     service.permission_policy_mut().set_approval_bypass(true);
+    if budget_enabled {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&root.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+        service.enable_runtime_budget_membership_for_tests();
+        let work = service.prepare_agent_provider_work(&turn_id).unwrap();
+        let prepared = RuntimeSessionService::execute_agent_provider_preparation(work).await;
+        service.apply_agent_provider_preparation(prepared).unwrap();
+    }
     let dispatch = service
         .claim_configured_agent_provider_task(&agent, &turn_id)
         .unwrap()
@@ -231,6 +251,249 @@ async fn filesystem_root_registers_before_claim_and_removes_only_exact_ack() {
         service
             .retained_native_filesystem_producer(offers[0].attempt())
             .is_none()
+    );
+}
+
+/// Physical patch completion and a joined producer are not archive transfer.
+/// Hold the real writer off until an exhausted root observes that distinction.
+#[tokio::test(flavor = "current_thread")]
+async fn budget_filesystem_remains_charged_until_original_archive_transfer() {
+    Box::pin(qualify_budget_filesystem_archive_transfer(false)).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn budget_filesystem_failed_observation_still_retires_original_work() {
+    Box::pin(qualify_budget_filesystem_archive_transfer(true)).await;
+}
+
+async fn qualify_budget_filesystem_archive_transfer(fail_observation: bool) {
+    use crate::host::async_runtime::native_filesystem::{
+        retain_joined_native_filesystem_outcome, start_native_filesystem_producer,
+        transfer_joined_native_filesystem_producer,
+    };
+    use crate::storage::token_usage::TokenUsageStore;
+    use crate::storage::token_usage::budget::operations::BudgetPolicyOperation;
+    use crate::storage::token_usage::budget::policy_projection::{
+        BudgetConfigPolicy, BudgetPolicyPublication,
+    };
+    use mez_agent::token_budget::{BudgetLimits, BudgetOverride, BudgetReceiptId, TokenLimit};
+
+    let (root, service, offers) = Box::pin(fixture_with_budget(1, |_| {}, true)).await;
+    let original = service.agent_turn_ledger().turns().first().unwrap().clone();
+    let primary = service
+        .session()
+        .clients()
+        .iter()
+        .find(|client| service.session().is_attached_primary(&client.id))
+        .unwrap()
+        .id
+        .clone();
+    let store = TokenUsageStore::new(root.0.join("usage.sqlite"));
+    let (member, _) = store
+        .budget_membership(&original.conversation_id)
+        .unwrap()
+        .unwrap();
+    let policy = BudgetPolicyPublication {
+        namespace: member.namespace.clone(),
+        id: BudgetReceiptId::new("filesystem-initial-policy").unwrap(),
+        expected_revision: 0,
+        previous_digest: "a".repeat(64),
+        proposed: BudgetConfigPolicy {
+            source: "primary".into(),
+            digest: "b".repeat(64),
+            limits: BudgetLimits {
+                input: TokenLimit::Unlimited,
+                output: TokenLimit::Unlimited,
+            },
+        },
+        supersedes: None,
+    };
+    store.begin_budget_policy_publication(&policy).unwrap();
+    store
+        .reconcile_budget_policy_publication(&policy, &policy.proposed.digest)
+        .unwrap();
+    let producer = offers[0].attempt().root_producer().unwrap();
+    // Until retirement is positively observed, unwinding must not unlink a
+    // store a worker can still be using.
+    let root = std::mem::ManuallyDrop::new(root);
+    let (handle, actor) = actor(service);
+    let mut persistence = None;
+    use futures_util::FutureExt;
+    let probe = std::panic::AssertUnwindSafe(Box::pin(async {
+        assert!(
+            handle
+                .claim_native_filesystem_producer(producer.clone())
+                .await?
+        );
+        let operation = BudgetPolicyOperation {
+            id: "filesystem-exhaust-original-root".into(),
+            namespace: member.namespace.clone(),
+            root: member.root.clone(),
+            input: Some(BudgetOverride::Explicit(TokenLimit::Limited(0))),
+            output: None,
+        };
+        tokio::task::spawn_blocking(move || store.commit_budget_policy(&operation))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            start_native_filesystem_producer(handle.clone(), &producer)
+                .await
+                .unwrap()
+        );
+        let raw = retain_joined_native_filesystem_outcome(&handle, &producer)
+            .await
+            .unwrap()
+            .unwrap();
+        let before = raw.result.confirmed_effects.len();
+        if fail_observation {
+            return Err(crate::error::MezError::invalid_state(
+                "injected post-join observation failure",
+            ));
+        }
+        let pending = transfer_joined_native_filesystem_producer(&handle, &producer)
+            .await
+            .unwrap()
+            .is_none()
+            && producer.transfer_acknowledgement().unwrap().is_none();
+        for _ in 0..2 {
+            assert!(
+                handle
+                    .refresh_completion_budget_activity(&original.turn_id)
+                    .await
+                    .unwrap()
+            );
+        }
+        let view = handle
+            .render_client_view(
+                mez_mux::presentation::ClientViewRole::Primary,
+                mez_mux::layout::Size::new(160, 60).unwrap(),
+                crate::host::terminal::TerminalClientLoopConfig::default(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let text: String = view
+            .lines
+            .join("\n")
+            .chars()
+            .filter(|ch| !ch.is_whitespace() && *ch != '│')
+            .collect();
+        let expected = format!(
+            "sessiontokenbudgetdraining;root{};originalfilesystemsettlementpending",
+            member.root.as_str()
+        );
+        let pending = pending && text.matches(&expected).count() == 1;
+        handle
+            .execute_terminal_command(primary, "list-panes".into())
+            .await
+            .unwrap();
+        persistence = Some(writer(handle.clone()));
+        let transferred = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(ack) =
+                    transfer_joined_native_filesystem_producer(&handle, &producer).await?
+                {
+                    let repeated =
+                        transfer_joined_native_filesystem_producer(&handle, &producer).await?;
+                    break crate::error::Result::Ok(
+                        ack.acknowledges(&producer)
+                            && repeated.is_some_and(|ack| ack.acknowledges(&producer)),
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        Ok((before, pending, transferred))
+    }))
+    .catch_unwind()
+    .await;
+    // The probe may have failed before starting the writer or after handing
+    // it an append. Retire the same producer without replaying the patch.
+    let (stop, persistence) = persistence.unwrap_or_else(|| writer(handle.clone()));
+    let retired = tokio::time::timeout(
+        Duration::from_secs(10),
+        filesystem_ownership::retire_filesystem_owner(&handle, &producer),
+    )
+    .await;
+    stop.store(true, Ordering::Release);
+    let persisted = persistence.await;
+    let shutdown = handle.shutdown().await;
+    let exit = actor.await;
+    let mut exit =
+        exit.unwrap_or_else(|error| panic!("fixture retained at {}: {error}", root.0.display()));
+    let pane_retired = exit.service.terminate_all_pane_processes();
+    assert!(
+        matches!(retired, Ok(Ok(())))
+            && persisted.is_ok()
+            && shutdown.is_ok()
+            && pane_retired.is_ok(),
+        "fixture retained at {}: producer {retired:?}, writer {persisted:?}, actor {shutdown:?}, pane {pane_retired:?}",
+        root.0.display()
+    );
+    let root = std::mem::ManuallyDrop::into_inner(root);
+    let service = exit.service;
+    let probe = probe.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    if fail_observation {
+        assert_eq!(
+            probe.unwrap_err().message(),
+            "injected post-join observation failure"
+        );
+        assert!(
+            producer
+                .transfer_acknowledgement()
+                .unwrap()
+                .is_some_and(|ack| ack.acknowledges(&producer))
+        );
+        assert!(
+            service
+                .retained_native_filesystem_producer(offers[0].attempt())
+                .is_none()
+        );
+        let path = root.0.clone();
+        drop(service);
+        drop(root);
+        assert!(!path.exists());
+        return;
+    }
+    let (before, pending, transferred) = probe.unwrap();
+    assert_eq!(before, 1);
+    assert!(
+        pending,
+        "joining the original patch must not settle its archive"
+    );
+    assert!(transferred.unwrap().unwrap());
+    assert!(
+        service
+            .retained_native_filesystem_producer(offers[0].attempt())
+            .is_none()
+    );
+    assert_eq!(
+        std::fs::read(root.0.join("native-files/f0")).unwrap(),
+        b"root-0\n"
+    );
+    let rows = service
+        .agent_transcript_store()
+        .unwrap()
+        .inspect(&original.conversation_id)
+        .unwrap();
+    assert_eq!(
+        rows.iter()
+            .filter(|row| {
+                row.turn_id == original.turn_id
+                    && row.agent_id == original.agent_id.as_str()
+                    && row.pane_id == original.pane_id
+                    && row.role == mez_agent::transcript::TranscriptRole::Tool
+                    && row
+                        .content
+                        .contains("Native patch completed; 1 confirmed file endpoint(s).")
+                    && row.content.contains("confirmed_endpoints")
+                    && row.content.contains("native-files/f0")
+            })
+            .count(),
+        1,
+        "only the original patch result may appear in the archive"
     );
 }
 
