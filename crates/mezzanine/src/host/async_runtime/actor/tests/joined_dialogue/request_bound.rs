@@ -739,66 +739,136 @@ async fn assert_budget_held_reacquisition(
 }
 
 /// Original task completion must settle the spawn action without interpreting
-/// that dependency result as a grant to run its exhausted parent.
+/// that dependency result as a grant to run its exhausted parent or proof of
+/// native cleanup. Hold the exact PTY termination after child persistence.
 #[tokio::test(flavor = "current_thread")]
 async fn joined_dialogue_actor_exhausted_parent_settles_original_task() {
-    let (mut actor, parent, child, _, _) = Box::pin(actor_fixture_with_storage(
+    use crate::host::async_runtime::{AsyncPaneProcessDriver, AsyncPtyPaneProcessIo};
+    use crate::runtime::{PaneProcessEvent, PaneProcessIoEffect, ProcessEvent};
+    use futures_util::FutureExt;
+
+    let (mut actor, parent, child, _, primary) = Box::pin(actor_fixture_with_storage(
         2,
         Vec::new(),
         mez_agent::SubagentLifetime::Task,
         true,
     ))
     .await;
-    let dispatch = Box::pin(claim(&mut actor, &child)).await;
-    let execution = Box::pin(execute(
-        &dispatch,
-        &response(vec![done(
-            "budget-child-final",
-            "ORIGINAL_JOINED_RESULT_WHILE_EXHAUSTED",
-        )]),
-    ))
-    .await;
-    assert!(actor.service.has_joined_subagent_dependency(&child.turn_id));
-    Box::pin(exhaust_original_root(&mut actor, &parent)).await;
-    assert!(actor.service.has_joined_subagent_dependency(&child.turn_id));
-    assert_eq!(
-        Box::pin(complete(&mut actor, &dispatch, execution.clone())).await,
-        1
-    );
-    assert_eq!(
-        Box::pin(complete(&mut actor, &dispatch, execution)).await,
-        0
-    );
-    // In saved mode the accepted provider response still owns its original
-    // transcript/persistence handoff. Settlement must run while the hold stays active.
-    assert!(actor.service.has_joined_subagent_dependency(&child.turn_id));
-    let generation = actor
+    actor.2 = true;
+    let process = actor
         .service
-        .agent_provider_persistence_generation(&child.turn_id)
-        .expect("original child owns a pending persistence generation");
-    Box::pin(settle_provider_work_observing_child(
-        &mut actor,
-        Some((&child.turn_id, generation)),
-    ))
+        .take_running_pane_process_for_adapter(&child.pane_id)
+        .unwrap();
+    let pid = process.primary_pid();
+    let instance = actor
+        .service
+        .adapter_owned_pane_process_instance(&child.pane_id)
+        .unwrap();
+    let backend = AsyncPtyPaneProcessIo::new(child.pane_id.clone(), process).unwrap();
+    let mut driver =
+        AsyncPaneProcessDriver::new_for_instance(instance.clone(), backend, Default::default())
+            .unwrap();
+    let observation = std::panic::AssertUnwindSafe(Box::pin(async {
+        let dispatch = Box::pin(claim(&mut actor, &child)).await;
+        let execution = Box::pin(execute(
+            &dispatch,
+            &response(vec![done(
+                "budget-child-final",
+                "ORIGINAL_JOINED_RESULT_WHILE_EXHAUSTED",
+            )]),
+        ))
+        .await;
+        assert!(actor.service.has_joined_subagent_dependency(&child.turn_id));
+        Box::pin(exhaust_original_root(&mut actor, &parent)).await;
+        assert!(actor.service.has_joined_subagent_dependency(&child.turn_id));
+        assert_eq!(
+            Box::pin(complete(&mut actor, &dispatch, execution.clone())).await,
+            1
+        );
+        assert_eq!(
+            Box::pin(complete(&mut actor, &dispatch, execution)).await,
+            0
+        );
+        // In saved mode the accepted provider response still owns its original
+        // transcript/persistence handoff. Settlement must run while the hold stays active.
+        assert!(actor.service.has_joined_subagent_dependency(&child.turn_id));
+        let generation = actor
+            .service
+            .agent_provider_persistence_generation(&child.turn_id)
+            .expect("original child owns a pending persistence generation");
+        Box::pin(settle_provider_work_observing_child(
+            &mut actor,
+            Some((&child.turn_id, generation)),
+        ))
+        .await;
+        assert!(!actor.service.has_joined_subagent_dependency(&child.turn_id));
+        assert!(!actor.service.agent_provider_task_is_owned(&child.turn_id));
+        let context = &actor.service.agent_turn_contexts()[&parent.turn_id];
+        let results: Vec<_> = context
+            .blocks()
+            .iter()
+            .filter(|block| {
+                block.source == mez_agent::ContextSourceKind::ActionResult
+                    && block.label == "action result actor-spawn"
+            })
+            .collect();
+        assert_eq!(results.len(), 1);
+        assert!(
+            results[0]
+                .content
+                .contains("ORIGINAL_JOINED_RESULT_WHILE_EXHAUSTED")
+        );
+        Box::pin(assert_budget_held_reacquisition(&mut actor, &parent)).await;
+        actor
+            .queue_deferred_pane_io_side_effects_from_service()
+            .unwrap();
+        let effects = actor
+            .drain_pane_process_io_side_effects(&instance, 128)
+            .unwrap();
+        let mut terminations = effects.iter().filter_map(|effect| match effect {
+            RuntimeSideEffect::PaneProcessIo {
+                instance: owner,
+                effect: PaneProcessIoEffect::Terminate { force },
+            } if owner == &instance => Some(*force),
+            _ => None,
+        });
+        let force = terminations
+            .next()
+            .expect("original child must queue native termination");
+        assert!(terminations.next().is_none());
+        actor
+            .service
+            .execute_terminal_command(&primary, "list-panes")
+            .unwrap();
+        let pid = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+        assert_eq!(rustix::process::test_kill_process(pid), Ok(()));
+        force
+    }))
+    .catch_unwind()
     .await;
-    assert!(!actor.service.has_joined_subagent_dependency(&child.turn_id));
-    assert!(!actor.service.agent_provider_task_is_owned(&child.turn_id));
-    let context = &actor.service.agent_turn_contexts()[&parent.turn_id];
-    let results: Vec<_> = context
-        .blocks()
-        .iter()
-        .filter(|block| {
-            block.source == mez_agent::ContextSourceKind::ActionResult
-                && block.label == "action result actor-spawn"
-        })
-        .collect();
-    assert_eq!(results.len(), 1);
+
+    // Terminate only the transferred child, even if the observation failed.
+    // The backend observes the real wait status; task join also drops its PTY.
+    let force = observation.as_ref().copied().unwrap_or(true);
+    let reaped = tokio::spawn(async move { driver.terminate_event(force).await }).await;
+    let positively_reaped = matches!(&reaped, Ok(RuntimeEvent::PaneProcess {
+        instance: owner,
+        event: PaneProcessEvent::Process(ProcessEvent::Exited { primary_pid: Some(actual), .. }),
+    }) if owner == &instance && *actual == pid);
+    if let Err(panic) = observation {
+        std::panic::resume_unwind(panic);
+    }
     assert!(
-        results[0]
-            .content
-            .contains("ORIGINAL_JOINED_RESULT_WHILE_EXHAUSTED")
+        positively_reaped,
+        "original child retirement not verified: {reaped:?}"
+    );
+    assert!(
+        actor
+            .service
+            .budget_activity_has_only_numeric_hold_for_tests(&parent.turn_id)
     );
     Box::pin(assert_budget_held_reacquisition(&mut actor, &parent)).await;
+    actor.2 = false;
 }
 
 /// Requires successful useful work from the actual settled worker result,

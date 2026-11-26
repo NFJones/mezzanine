@@ -12,7 +12,7 @@ use crate::integrations::agent::provider::AsyncModelProvider;
 use mez_agent::{AgentAction, AgentActionPayload, AgentTurnState, ModelResponse};
 
 /// Owns every process created by this directly driven actor, including on panic.
-struct DialogueActor(AsyncRuntimeSessionActor, std::path::PathBuf);
+struct DialogueActor(AsyncRuntimeSessionActor, std::path::PathBuf, bool);
 
 impl std::ops::Deref for DialogueActor {
     type Target = AsyncRuntimeSessionActor;
@@ -30,8 +30,15 @@ impl std::ops::DerefMut for DialogueActor {
 impl Drop for DialogueActor {
     /// Retires only this fixture's pane resources on success and unwinding.
     fn drop(&mut self) {
-        let _ = self.0.service.terminate_all_pane_processes();
-        let _ = std::fs::remove_dir_all(&self.1);
+        let retired = self.0.service.terminate_all_pane_processes();
+        if self.2 || retired.is_err() {
+            eprintln!(
+                "retained joined-dialogue fixture at {}: native retirement not verified",
+                self.1.display()
+            );
+        } else {
+            let _ = std::fs::remove_dir_all(&self.1);
+        }
     }
 }
 
@@ -348,6 +355,7 @@ async fn actor_fixture_with_storage(
             .unwrap()
             .1,
         root,
+        false,
     );
     let mut generations = std::collections::BTreeSet::new();
     let mut actions = vec![AgentAction {
