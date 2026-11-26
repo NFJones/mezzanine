@@ -3064,7 +3064,7 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
                                 }).await.unwrap());
                                 handle.execute_agent_shell_command(primary.clone(), "/stop".into()).await.unwrap();
                                 handle.execute_terminal_command(primary.clone(), "list-panes".into()).await.unwrap();
-                                if !stdio_signal_failure {
+                                if !stdio_signal_failure && !archive_before_stdio {
                                     Box::pin(settle_independent_title(&handle, &drains, &member, independent_title.take().unwrap())).await;
                                 }
                                 if refuse_external_archive {
@@ -3092,6 +3092,12 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
                                     let rows = store.inspect(conversation).unwrap();
                                     assert_eq!(rows.iter().filter(|row| row.turn_id == late_key.0 && row.content.strip_prefix("[late external action result after interruption/v1]").is_some_and(|content| content.contains(&late_key.2))).count(), 1);
                                     assert_eq!(handle.detached_external_receipt_for_tests(late_key.clone(), root.clone()).await.unwrap(), Some((false, true)), "the original ACK cannot substitute for local cleanup");
+                                    assert!(!custody.has_clean_detached_stdio_retirement());
+                                    assert!(handle.refresh_completion_budget_activity(&turn).await.unwrap());
+                                    assert!(handle.budget_activity_has_only_numeric_hold_for_tests(&turn).await.unwrap());
+                                    handle.execute_terminal_command(primary.clone(), "list-panes".into()).await.unwrap();
+                                    Box::pin(settle_independent_title(&handle, &drains, &member, independent_title.take().unwrap())).await;
+                                    assert_eq!(handle.detached_external_receipt_for_tests(late_key.clone(), root.clone()).await.unwrap(), Some((false, true)), "independent progress must not release the original receipt");
                                     assert!(!custody.has_clean_detached_stdio_retirement());
                                 };
                                 let observation = std::panic::AssertUnwindSafe(observation).catch_unwind().await;
