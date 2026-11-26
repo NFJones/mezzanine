@@ -1093,6 +1093,44 @@ async fn budget_issued_mcp_stop_before_response_retains_uncertainty() {
     Box::pin(qualify(CompletionCase::McpStopBeforeResponse)).await;
 }
 
+#[tokio::test]
+async fn budget_issued_mcp_stdio_cleanup_alone_does_not_release_raw_result() {
+    Box::pin(qualify_with_stdio(
+        CompletionCase::McpStopBeforeHandoff,
+        true,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn budget_issued_mcp_stdio_archive_ack_alone_does_not_release_raw_result() {
+    Box::pin(qualify_with_stdio(
+        CompletionCase::McpStdioArchiveFirst,
+        true,
+    ))
+    .await;
+}
+
+/// A failed signal cannot qualify as clean even when the child exits on EOF.
+#[tokio::test]
+async fn budget_issued_mcp_stdio_signal_failure_survives_reap_and_archive_ack() {
+    Box::pin(qualify_with_stdio(
+        CompletionCase::McpStdioSignalFailure,
+        true,
+    ))
+    .await;
+}
+
+/// Reaping an unanswered exchange cannot synthesize a result or clear uncertainty.
+#[tokio::test]
+async fn budget_issued_mcp_stdio_stop_reaps_without_inventing_a_result() {
+    Box::pin(qualify_with_stdio(
+        CompletionCase::McpStopBeforeResponse,
+        true,
+    ))
+    .await;
+}
+
 /// Closing the final reply before actor admission must leave the offer unissued.
 #[tokio::test]
 async fn budget_external_claim_closed_reply_preserves_original_offer() {
@@ -1249,6 +1287,8 @@ enum CompletionCase {
     McpStopBeforeHandoff,
     McpStopArchiveRefused,
     McpStopBeforeResponse,
+    McpStdioArchiveFirst,
+    McpStdioSignalFailure,
     ExternalBeforeRecross,
     ExternalClaimDrop,
     ExternalClaimClosedReply,
@@ -1685,10 +1725,18 @@ async fn assert_late_native_delivery_inert(
 }
 
 async fn qualify(mode: CompletionCase) {
+    Box::pin(qualify_with_stdio(mode, false)).await;
+}
+
+async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
     // Share the policy and real worker setup with the budget-only control.
     let refuse_external_archive = mode == CompletionCase::McpStopArchiveRefused;
-    let stop_mcp_before_handoff =
-        mode == CompletionCase::McpStopBeforeHandoff || refuse_external_archive;
+    let archive_before_stdio = mode == CompletionCase::McpStdioArchiveFirst;
+    let stdio_signal_failure = mode == CompletionCase::McpStdioSignalFailure;
+    let stop_mcp_before_handoff = mode == CompletionCase::McpStopBeforeHandoff
+        || refuse_external_archive
+        || archive_before_stdio
+        || stdio_signal_failure;
     let stop_mcp_before_response = mode == CompletionCase::McpStopBeforeResponse;
     let pause_while_held = mode == CompletionCase::NativeHeldResultPause;
     let refuse_archive = mode == CompletionCase::NativeHeldResultArchiveRefused;
@@ -1708,9 +1756,9 @@ async fn qualify(mode: CompletionCase) {
             | CompletionCase::McpSchemaDrift
             | CompletionCase::McpStop
     );
-    let mcp_response_gate = (mode == CompletionCase::McpBeforeRecross)
+    let mcp_response_gate = (!stdio_mcp && mode == CompletionCase::McpBeforeRecross)
         .then(|| Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new())));
-    let mcp_fixture = if mcp {
+    let mcp_fixture = if mcp && !stdio_mcp {
         Some(super::mcp_claim::Fixture::start(mcp_response_gate.clone()).await)
     } else {
         None
@@ -1819,6 +1867,7 @@ async fn qualify(mode: CompletionCase) {
         },
         mcp_fixture.as_ref().map(|fixture| fixture.url.as_str()),
         mode == CompletionCase::McpBeforeRecross,
+        stdio_mcp.then_some(stop_mcp_before_response),
     )
     .await;
     let resume_gate = if matches!(
@@ -2922,11 +2971,33 @@ async fn qualify(mode: CompletionCase) {
                         )));
                         dispatch.result_handoff_gate_for_tests = handoff_gate.clone();
                         dispatch.accepted_result_for_tests = Some(accepted_external_result.clone());
+                        if stdio_signal_failure {
+                            let Some(crate::runtime::RuntimeMcpTransport::Stdio(connection)) =
+                                &mut dispatch.mcp.as_mut().unwrap().transport
+                            else {
+                                panic!("signal refusal must use the original stdio lease");
+                            };
+                            connection.refuse_retirement_signal_for_tests(libc::EPERM);
+                        }
                         let late_key = (turn.clone(), action.clone(), dispatch.attempt.clone());
                         let custody = dispatch.budget_custody.clone();
                         worker_ownership::spawn_owned_external_agent_worker(
                             &mut native_workers, &mut native_owners, handle.clone(), dispatch,
                         );
+                        if stdio_mcp && stop_mcp_before_response {
+                            let calls = counter.with_file_name("stdio-calls");
+                            Box::pin(async {
+                                tokio::time::timeout(Duration::from_secs(2), async {
+                                    while !std::fs::read(&calls).is_ok_and(|bytes| bytes == b"call") {
+                                        tokio::time::sleep(Duration::from_millis(5)).await;
+                                    }
+                                }).await.expect("the exact stdio request never reached the fixture");
+                                assert!(accepted_external_result.lock().unwrap().is_none());
+                                handle.execute_agent_shell_command(primary.clone(), "/stop".into()).await.unwrap();
+                                handle.execute_terminal_command(primary.clone(), "list-panes".into()).await.unwrap();
+                                settle_independent_title(&handle, &drains, &member, independent_title.take().unwrap()).await;
+                            }).await;
+                        }
                         if let Some((received, release)) = mcp_response_gate.as_deref() {
                             Box::pin(async {
                                 tokio::time::timeout(Duration::from_secs(5), received.notified())
@@ -2970,7 +3041,9 @@ async fn qualify(mode: CompletionCase) {
                                 }).await.unwrap());
                                 handle.execute_agent_shell_command(primary.clone(), "/stop".into()).await.unwrap();
                                 handle.execute_terminal_command(primary.clone(), "list-panes".into()).await.unwrap();
-                                Box::pin(settle_independent_title(&handle, &drains, &member, independent_title.take().unwrap())).await;
+                                if !stdio_signal_failure {
+                                    Box::pin(settle_independent_title(&handle, &drains, &member, independent_title.take().unwrap())).await;
+                                }
                                 if refuse_external_archive {
                                     // Drain Stop's own archive before faulting the late append.
                                     Box::pin(settle_external_fixture_bookkeeping(&handle)).await.unwrap();
@@ -2981,7 +3054,53 @@ async fn qualify(mode: CompletionCase) {
                         }
                         let result = tokio::time::timeout(Duration::from_secs(8), native_workers.join_next_with_id()).await
                             .map_err(|_| "original external monitor did not finish".to_owned())?.unwrap();
-                        record_owned_agent_provider_worker(result, &handle, &mut report, &mut native_owners, &drains).await.map_err(|error| error.to_string())?;
+                        if archive_before_stdio {
+                            let custody = custody.as_ref().unwrap();
+                            let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+                            custody.gate_stdio_retirement_for_tests(gate.clone());
+                            let root = (member.namespace.as_str().to_owned(), member.root.as_str().to_owned());
+                            let delivery = record_owned_agent_provider_worker(result, &handle, &mut report, &mut native_owners, &drains);
+                            let archive = async {
+                                let observation = async {
+                                    tokio::time::timeout(Duration::from_secs(5), gate.0.notified()).await.unwrap();
+                                    assert!(!custody.has_clean_detached_stdio_retirement());
+                                    settle_external_fixture_bookkeeping(&handle).await.unwrap();
+                                    let (store, conversation, _, _) = external_archive.as_ref().unwrap();
+                                    let rows = store.inspect(conversation).unwrap();
+                                    assert_eq!(rows.iter().filter(|row| row.turn_id == late_key.0 && row.content.strip_prefix("[late external action result after interruption/v1]").is_some_and(|content| content.contains(&late_key.2))).count(), 1);
+                                    assert_eq!(handle.detached_external_receipt_for_tests(late_key.clone(), root.clone()).await.unwrap(), Some((false, true)), "the original ACK cannot substitute for local cleanup");
+                                    assert!(!custody.has_clean_detached_stdio_retirement());
+                                };
+                                let observation = std::panic::AssertUnwindSafe(observation).catch_unwind().await;
+                                gate.1.notify_one();
+                                observation
+                            };
+                            let (delivery, observation) = tokio::join!(Box::pin(delivery), Box::pin(archive));
+                            delivery.map_err(|error| error.to_string())?;
+                            if let Err(panic) = observation {
+                                std::panic::resume_unwind(panic);
+                            }
+                            assert!(custody.has_clean_detached_stdio_retirement());
+                            assert_eq!(handle.detached_external_receipt_for_tests(late_key.clone(), root).await.unwrap(), None);
+                        } else {
+                            record_owned_agent_provider_worker(result, &handle, &mut report, &mut native_owners, &drains).await.map_err(|error| error.to_string())?;
+                        }
+                        if stdio_mcp && !archive_before_stdio {
+                            let custody = custody.as_ref().unwrap();
+                            assert!(!custody.detached_stdio_observation_pending(), "exact stdio reader joins and child wait were not observed");
+                            assert_eq!(custody.has_clean_detached_stdio_retirement(), !stdio_signal_failure);
+                            if stdio_signal_failure {
+                                assert!(custody.detached_stdio_failure().unwrap().message().contains("kill request failed"));
+                                // A first observation would record the failure and return true.
+                                // The delivery owner must already have done that on the actor.
+                                assert!(!handle.observe_budget_external_stdio_retirement(late_key.clone(), custody.clone()).await.unwrap());
+                                handle.execute_terminal_command(primary.clone(), "list-panes".into()).await.unwrap();
+                                Box::pin(settle_independent_title(&handle, &drains, &member, independent_title.take().unwrap())).await;
+                            }
+                            let root = (member.namespace.as_str().to_owned(), member.root.as_str().to_owned());
+                            let expected = if stop_mcp_before_response { (true, false) } else { (false, true) };
+                            assert_eq!(handle.detached_external_receipt_for_tests(late_key.clone(), root).await.unwrap(), Some(expected), "local cleanup cannot substitute for original result or archive evidence");
+                        }
                         if stop_mcp_before_handoff || stop_mcp_before_response {
                             Box::pin(async {
                                 assert!(!handle.complete_joined_budget_external_action(late_key.clone(), custody.unwrap()).await.unwrap());
@@ -3412,6 +3531,8 @@ async fn qualify(mode: CompletionCase) {
     exit.service.terminate_all_pane_processes().unwrap();
     let known = store.budget_account(&member.root).unwrap().known;
     let effects = std::fs::read(&counter).unwrap_or_default();
+    let stdio_calls =
+        stdio_mcp.then(|| std::fs::read(root.0.as_ref().unwrap().join("stdio-calls")));
     let outstanding: i64 = rusqlite::Connection::open(store.path()).unwrap().query_row(
         "SELECT COUNT(*) FROM (SELECT id FROM budget_attempts WHERE terminal=0 UNION SELECT attempt FROM budget_admissions WHERE retired_receipt IS NULL)", [], |row| row.get(0),
     ).unwrap();
@@ -3461,7 +3582,11 @@ async fn qualify(mode: CompletionCase) {
         })
     });
     drop((exit, handle, drains));
-    root.cleanup();
+    // The stdio cases prove the child's wait and both pump joins in the
+    // exercise itself. On a failed exercise, Drop is not that proof.
+    if !stdio_mcp || (matches!(&exercise, Ok(Ok(_))) && cleanup.is_ok() && mcp_cleanup.is_ok()) {
+        root.cleanup();
+    }
     cleanup.unwrap();
     mcp_cleanup.unwrap();
     assert!(server_result.unwrap_err().is_cancelled());
@@ -3529,8 +3654,12 @@ async fn qualify(mode: CompletionCase) {
                 .is_none()
         );
         assert!(
-            late_external_receipt.is_none(),
-            "positive append ACK must release raw custody"
+            if stdio_signal_failure {
+                matches!(late_external_receipt, Some((false, Some(Ok(_)))))
+            } else {
+                late_external_receipt.is_none()
+            },
+            "positive append ACK must release raw custody only after clean retirement"
         );
     } else if refuse_external_archive {
         assert!(archived_external_rows.unwrap().unwrap().is_empty());
@@ -3573,7 +3702,13 @@ async fn qualify(mode: CompletionCase) {
         }
     );
     assert_eq!(outstanding, 0);
-    if external && !search {
+    if let Some(calls) = stdio_calls {
+        assert_eq!(
+            calls.unwrap(),
+            b"call",
+            "the original stdio exchange must issue once"
+        );
+    } else if external && !search {
         assert_eq!(
             external_count.load(Ordering::SeqCst),
             usize::from(!matches!(

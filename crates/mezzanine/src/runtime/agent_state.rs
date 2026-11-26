@@ -149,8 +149,8 @@ impl Drop for RuntimeUnenrolledBudgetHttp {
 pub(crate) struct RuntimeApprovedMcpActionDispatch {
     /// Validated tool-call plan retained from the actor-owned registry.
     pub plan: mez_agent::mcp::McpToolCallPlan,
-    /// Exact live server transport moved out of actor state for the call.
-    pub transport: super::RuntimeMcpTransport,
+    /// Exact live transport, or None when the stdio lease is in budget custody.
+    pub transport: Option<super::RuntimeMcpTransport>,
     /// Environment exposed to the configured MCP transport.
     pub environment: std::collections::BTreeMap<String, String>,
     /// Optional credential store used by authenticated HTTP MCP transports.
@@ -176,20 +176,102 @@ pub(crate) struct RuntimeApprovedExternalActionOutcome {
 #[derive(Clone, Default)]
 pub(crate) struct RuntimeExternalBudgetCustody(
     std::sync::Arc<std::sync::Mutex<ExternalBudgetResult>>,
+    #[cfg(test)] std::sync::Arc<ExternalStdioRetirementGate>,
 );
+
+#[cfg(test)]
+type ExternalStdioRetirementGate =
+    std::sync::Mutex<Option<std::sync::Arc<(tokio::sync::Notify, tokio::sync::Notify)>>>;
 
 #[derive(Default)]
 enum ExternalBudgetResult {
     #[default]
     Pending,
+    PendingStdio(std::sync::Arc<DetachedBudgetStdio>),
     UnenrolledHttp,
     AbandonedBeforeEnrollment,
     Produced(Box<RuntimeApprovedExternalActionOutcome>),
     Joined(Option<Box<RuntimeApprovedExternalActionOutcome>>),
-    Consumed,
+    JoinedWithoutOutcomeStdio(std::sync::Arc<DetachedBudgetStdio>),
+    Consumed(Option<std::sync::Arc<DetachedBudgetStdio>>),
+}
+
+/// The original stopped connection remains owned even when the delivery task
+/// waiting on it is cancelled. The actor never locks the async transport slot.
+struct DetachedBudgetStdio {
+    connection: tokio::sync::Mutex<Option<crate::integrations::mcp::McpStdioConnection>>,
+    observed_all_handles: std::sync::atomic::AtomicBool,
+    failure: std::sync::OnceLock<crate::error::MezError>,
+}
+
+impl DetachedBudgetStdio {
+    fn new(connection: crate::integrations::mcp::McpStdioConnection) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            connection: tokio::sync::Mutex::new(Some(connection)),
+            observed_all_handles: std::sync::atomic::AtomicBool::new(false),
+            failure: std::sync::OnceLock::new(),
+        })
+    }
+
+    fn observed_all_handles(&self) -> bool {
+        self.observed_all_handles
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn clean(&self) -> bool {
+        self.observed_all_handles() && self.failure.get().is_none()
+    }
 }
 
 impl RuntimeExternalBudgetCustody {
+    /// Adopts the original stdio lease immediately before the host registers its
+    /// worker, with no suspension between binding and registration. Until then
+    /// a lost claim reply must not pin a live transport with no host reaper.
+    pub(crate) fn bind_stdio(&self, dispatch: &mut RuntimeApprovedMcpActionDispatch) {
+        if !matches!(
+            dispatch.transport,
+            Some(super::RuntimeMcpTransport::Stdio(_))
+        ) {
+            return;
+        }
+        let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        if matches!(*state, ExternalBudgetResult::Pending)
+            && let Some(super::RuntimeMcpTransport::Stdio(connection)) = dispatch.transport.take()
+        {
+            *state = ExternalBudgetResult::PendingStdio(DetachedBudgetStdio::new(connection));
+        }
+    }
+
+    /// Borrow the lease for one exchange. Dropping the call releases only the
+    /// borrow; a joined worker with no outcome leaves the transport for cleanup.
+    pub(crate) async fn call_stdio(
+        &self,
+        plan: &mez_agent::mcp::McpToolCallPlan,
+        convert: impl FnOnce(
+            crate::Result<mez_agent::mcp::McpToolCallResponse>,
+        ) -> crate::Result<mez_agent::ActionResult>,
+    ) -> crate::Result<(
+        crate::Result<mez_agent::ActionResult>,
+        super::RuntimeMcpTransport,
+    )> {
+        let missing = || {
+            crate::error::MezError::invalid_state("budget MCP worker lost its owned stdio lease")
+        };
+        let owner = {
+            let state = self.0.lock().unwrap_or_else(|error| error.into_inner());
+            match &*state {
+                ExternalBudgetResult::PendingStdio(owner) => owner.clone(),
+                _ => return Err(missing()),
+            }
+        };
+        let mut slot = owner.connection.lock().await;
+        let response = slot.as_mut().ok_or_else(missing)?.call_tool(plan).await;
+        let result = convert(response);
+        let connection = slot.take().ok_or_else(missing)?;
+        // The caller synchronously retains the outcome before another await.
+        Ok((result, super::RuntimeMcpTransport::Stdio(connection)))
+    }
+
     pub(crate) fn awaits_http_handoff_retirement(&self) -> bool {
         let state = self.0.lock().unwrap_or_else(|error| error.into_inner());
         matches!(
@@ -208,7 +290,10 @@ impl RuntimeExternalBudgetCustody {
         outcome: RuntimeApprovedExternalActionOutcome,
     ) -> crate::Result<()> {
         let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        if !matches!(*state, ExternalBudgetResult::Pending) {
+        if !matches!(
+            *state,
+            ExternalBudgetResult::Pending | ExternalBudgetResult::PendingStdio(_)
+        ) {
             return Err(crate::error::MezError::invalid_state(
                 "external budget worker result slot already used",
             ));
@@ -222,9 +307,12 @@ impl RuntimeExternalBudgetCustody {
         let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
         match &mut *state {
             ExternalBudgetResult::Pending => *state = ExternalBudgetResult::Joined(None),
+            ExternalBudgetResult::PendingStdio(owner) => {
+                *state = ExternalBudgetResult::JoinedWithoutOutcomeStdio(owner.clone());
+            }
             ExternalBudgetResult::Produced(_) => {
                 if let ExternalBudgetResult::Produced(outcome) =
-                    std::mem::replace(&mut *state, ExternalBudgetResult::Consumed)
+                    std::mem::replace(&mut *state, ExternalBudgetResult::Consumed(None))
                 {
                     *state = ExternalBudgetResult::Joined(Some(outcome));
                 }
@@ -232,7 +320,8 @@ impl RuntimeExternalBudgetCustody {
             ExternalBudgetResult::UnenrolledHttp
             | ExternalBudgetResult::AbandonedBeforeEnrollment
             | ExternalBudgetResult::Joined(_)
-            | ExternalBudgetResult::Consumed => {}
+            | ExternalBudgetResult::JoinedWithoutOutcomeStdio(_)
+            | ExternalBudgetResult::Consumed(_) => {}
         }
     }
 
@@ -263,11 +352,106 @@ impl RuntimeExternalBudgetCustody {
         let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
         if let ExternalBudgetResult::Joined(outcome) = &mut *state {
             let outcome = outcome.take();
-            *state = ExternalBudgetResult::Consumed;
+            *state = ExternalBudgetResult::Consumed(None);
             Some(outcome)
+        } else if let ExternalBudgetResult::JoinedWithoutOutcomeStdio(owner) = &*state {
+            *state = ExternalBudgetResult::Consumed(Some(owner.clone()));
+            Some(None)
         } else {
             None
         }
+    }
+
+    /// Actor-only transfer after it has consumed the exact joined result.
+    pub(crate) fn retain_detached_stdio(
+        &self,
+        connection: crate::integrations::mcp::McpStdioConnection,
+    ) {
+        let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        if let ExternalBudgetResult::Consumed(slot @ None) = &mut *state {
+            *slot = Some(DetachedBudgetStdio::new(connection));
+        }
+    }
+
+    /// Returns true only when a detached stdio transport actually joined its
+    /// readers and reaped its child. Cancellation leaves the same connection
+    /// available to the already registered delivery owner's shutdown drain.
+    pub(crate) async fn observe_detached_stdio_retirement(&self) -> crate::Result<bool> {
+        let owner = {
+            let state = self.0.lock().unwrap_or_else(|error| error.into_inner());
+            match &*state {
+                ExternalBudgetResult::Consumed(Some(owner)) => owner.clone(),
+                _ => return Ok(false),
+            }
+        };
+        #[cfg(test)]
+        {
+            let gate = self.1.lock().unwrap().take();
+            if let Some(gate) = gate {
+                gate.0.notify_one();
+                gate.1.notified().await;
+            }
+        }
+        let mut slot = owner.connection.lock().await;
+        if let Some(connection) = slot.as_mut() {
+            if let Err(error) = connection.observe_retirement().await {
+                let _ = owner.failure.set(error);
+            }
+            if connection.retirement_handles_observed() {
+                *slot = None;
+                owner
+                    .observed_all_handles
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+        owner
+            .failure
+            .get()
+            .map_or_else(|| Ok(owner.clean()), |error| Err(error.clone()))
+    }
+
+    /// Holds one observation without substituting any process or archive evidence.
+    #[cfg(test)]
+    pub(crate) fn gate_stdio_retirement_for_tests(
+        &self,
+        gate: std::sync::Arc<(tokio::sync::Notify, tokio::sync::Notify)>,
+    ) {
+        *self.1.lock().unwrap() = Some(gate);
+    }
+
+    /// Positive evidence, as opposed to the absence of a stdio obligation.
+    pub(crate) fn has_clean_detached_stdio_retirement(&self) -> bool {
+        let state = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        matches!(&*state, ExternalBudgetResult::Consumed(Some(owner)) if owner.clean())
+    }
+
+    /// The host keeps its reaper entry until these exact handles are observed.
+    pub(crate) fn detached_stdio_observation_pending(&self) -> bool {
+        let state = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        matches!(&*state, ExternalBudgetResult::JoinedWithoutOutcomeStdio(owner)
+            | ExternalBudgetResult::Consumed(Some(owner)) if !owner.observed_all_handles())
+    }
+
+    /// First bounded error from this slot, separate from archive refusal.
+    pub(crate) fn detached_stdio_failure(&self) -> Option<crate::error::MezError> {
+        let state = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        match &*state {
+            ExternalBudgetResult::Consumed(Some(owner)) => owner.failure.get().cloned(),
+            _ => None,
+        }
+    }
+
+    /// No stdio obligation is distinct from one without positive cleanup.
+    pub(crate) fn detached_stdio_is_settled(&self) -> bool {
+        let state = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        match &*state {
+            ExternalBudgetResult::Consumed(Some(owner)) => owner.clean(),
+            _ => true,
+        }
+    }
+
+    pub(crate) fn is_same_exchange(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
     }
 }
 

@@ -131,6 +131,8 @@ struct ExternalCompletionReceipt {
     raw: Option<Box<RuntimeApprovedExternalActionOutcome>>,
     /// Original typed diagnostic clone preserves policy/effect flags exactly.
     failure: Option<Box<MezError>>,
+    /// Local cleanup failure does not overwrite an independent archive refusal.
+    detached_stdio_failure: Option<Box<MezError>>,
     /// Optional installation failure is not required-gate acceptance/failure.
     publication_failure: Option<Box<MezError>>,
     /// Trace is optional and attempted once; entered is not an install receipt.
@@ -320,6 +322,7 @@ impl RuntimeSessionService {
                 phase: ExternalCompletionPhase::Issued,
                 raw: None,
                 failure: None,
+                detached_stdio_failure: None,
                 publication_failure: None,
                 trace_attempted: false,
             }),
@@ -425,8 +428,9 @@ impl RuntimeSessionService {
         retired
     }
 
-    /// Accepts only the registered join's first result. A stopped transport is
-    /// dropped here; the raw outcome remains under the frozen original owner.
+    /// Accepts only the registered join's first result. A stopped stdio
+    /// transport stays with the exact exchange as cleanup-only custody, never
+    /// returning to the live registry. Its raw result is retained separately.
     pub(crate) fn complete_joined_budget_external_action(
         &mut self,
         key: ExternalCompletionKey,
@@ -461,7 +465,11 @@ impl RuntimeSessionService {
             ));
         }
         if receipt.detached_budget_external {
-            drop(outcome.mcp_transport.take());
+            if let Some((_, crate::runtime::RuntimeMcpTransport::Stdio(connection))) =
+                outcome.mcp_transport.take()
+            {
+                delivered.retain_detached_stdio(connection);
+            }
             receipt.raw = Some(outcome);
             receipt.phase = ExternalCompletionPhase::OutcomeRetained;
             self.queue_detached_budget_external_archive(&key);
@@ -507,17 +515,58 @@ impl RuntimeSessionService {
         self.retire_archived_detached_budget_external_receipts();
     }
 
-    /// Only a positive append acknowledgement for this exact candidate releases
-    /// original raw custody. A checked read or duplicate delivery is not an ACK.
+    /// Rechecks only the original exchange after off-actor retirement.
+    /// No result application, scheduling, or reoffer occurs on this path.
+    pub(crate) fn observe_budget_external_stdio_retirement(
+        &mut self,
+        key: &ExternalCompletionKey,
+        delivered: &crate::runtime::RuntimeExternalBudgetCustody,
+    ) -> bool {
+        let Some(receipt) = self.agent.completion_settlements.external.get_mut(key) else {
+            return false;
+        };
+        if !receipt.detached_budget_external
+            || !receipt
+                .budget_custody
+                .as_ref()
+                .is_some_and(|custody| custody.is_same_exchange(delivered))
+        {
+            return false;
+        }
+        if let Some(error) = delivered.detached_stdio_failure() {
+            if receipt.detached_stdio_failure.is_some() {
+                return false;
+            }
+            receipt.detached_stdio_failure = Some(Box::new(error));
+            // This notice carries no tool result, server configuration, or
+            // current pane authority. The receipt retains the exact cause.
+            eprintln!(
+                "mezzanine: original budget MCP stdio cleanup failed; settlement remains pending"
+            );
+            return true;
+        }
+        if !delivered.has_clean_detached_stdio_retirement() {
+            return false;
+        }
+        self.retire_archived_detached_budget_external_receipts();
+        true
+    }
+
+    /// Releases original raw custody only after the exact positive append ACK
+    /// and, when present, local stdio reader joins and direct-child wait.
     pub(in crate::runtime) fn retire_archived_detached_budget_external_receipts(&mut self) {
         self.agent
             .completion_settlements
             .external
             .retain(|_, receipt| {
-                !receipt
+                !(receipt
                     .detached_archive_witness
                     .as_ref()
                     .is_some_and(|witness| witness.checked_source().append_settled())
+                    && receipt
+                        .budget_custody
+                        .as_ref()
+                        .is_none_or(|custody| custody.detached_stdio_is_settled()))
             });
     }
 

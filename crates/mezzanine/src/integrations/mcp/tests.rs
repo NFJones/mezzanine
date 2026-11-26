@@ -320,6 +320,38 @@ async fn stdio_retire_after_successful_exchange_is_clean() {
         .unwrap();
 }
 
+/// Dropping a pending observation must not drop a reader's join handle or
+/// leave the connection writable. The same connection must finish retirement.
+#[tokio::test]
+async fn stdio_retirement_observation_survives_cancellation() {
+    let mut registry = McpRegistry::default();
+    registry
+        .add_server(McpServerConfig::stdio(
+            "fixture",
+            "fixture",
+            "/bin/sh",
+            vec!["-c".into(), "while IFS= read -r line; do :; done".into()],
+        ))
+        .unwrap();
+    let plan = registry
+        .startup_plan("fixture", &BTreeMap::new(), 1)
+        .unwrap();
+    let mut connection = spawn_stdio_mcp_connection(&plan, &BTreeMap::new())
+        .await
+        .unwrap();
+
+    // Current-thread runtime: no pump can process its abort between this
+    // first poll and dropping the observer. No sleep or detached cleanup.
+    {
+        let mut observation = Box::pin(connection.observe_retirement());
+        assert!(futures_util::poll!(&mut observation).is_pending());
+    }
+    let notification = connection.send_notification("{}").await;
+    let retired = connection.observe_retirement().await;
+    assert!(notification.unwrap_err().message().contains("retiring"));
+    retired.expect("the original reader handles and child must still be observable");
+}
+
 /// Verifies stdio spawn passes only declared environment.
 ///
 /// This regression scenario documents the behavior being protected so a

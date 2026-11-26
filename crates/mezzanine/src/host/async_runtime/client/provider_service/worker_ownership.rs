@@ -370,6 +370,9 @@ pub(super) fn spawn_owned_external_agent_worker(
     mut dispatch: RuntimeApprovedExternalActionDispatch,
 ) {
     dispatch.disarm_unenrolled_budget_http();
+    if let (Some(custody), Some(mcp)) = (&dispatch.budget_custody, &mut dispatch.mcp) {
+        custody.bind_stdio(mcp);
+    }
     let owner = dispatch.budget_custody.clone().map(|custody| {
         OwnedAgentWork::External(ExternalWorkerOwner {
             key: (
@@ -644,7 +647,7 @@ async fn retire_native_owner(
     submit_authoritative_runtime_event(handle, RuntimeEvent::NativeShell(outcome)).await
 }
 
-/// No transport, projection, or result reconstruction occurs on retirement.
+/// Delivers the joined slot once and retires only its detached local transport.
 async fn deliver_joined_external_owner(
     handle: &AsyncRuntimeSessionHandle,
     owner: &ExternalWorkerOwner,
@@ -652,9 +655,31 @@ async fn deliver_joined_external_owner(
     owner.custody.observe_join();
     #[cfg(test)]
     let observation = owner.custody.joined_observation_for_tests();
-    let _accepted = handle
-        .complete_joined_budget_external_action(owner.key.clone(), owner.custody.clone())
-        .await?;
+    let delivery = handle
+        .submit_joined_budget_external_action(owner.key.clone(), owner.custody.clone())
+        .await;
+    let response = match delivery {
+        Ok((adoption, response)) => {
+            // A lost adoption signal is not cleanup or archive evidence. The
+            // retained slot, not the signal, determines what can be retired.
+            let _ = adoption.await;
+            Ok(response)
+        }
+        Err(error) => Err(error),
+    };
+    // Both a clean retirement and a sticky local failure belong to the actor's
+    // original receipt. Only RPC failure is a shared service error here.
+    if !matches!(
+        owner.custody.observe_detached_stdio_retirement().await,
+        Ok(false)
+    ) {
+        handle
+            .observe_budget_external_stdio_retirement(owner.key.clone(), owner.custody.clone())
+            .await?;
+    }
+    let _accepted = response?
+        .await
+        .map_err(|_| MezError::invalid_state("async runtime session actor reply was dropped"))??;
     #[cfg(test)]
     if _accepted && let Some(observer) = &owner.observer {
         *observer.lock().unwrap() = observation;
@@ -716,7 +741,7 @@ pub(super) async fn record_owned_agent_provider_worker(
         Ok((id, _)) => *id,
         Err(error) => error.id(),
     };
-    if let Some(OwnedAgentWork::ExternalDelivery(_)) = owners
+    if let Some(OwnedAgentWork::ExternalDelivery(owner)) = owners
         .get(&id)
         .and_then(|ownership| ownership.request.as_ref())
     {
@@ -724,7 +749,9 @@ pub(super) async fn record_owned_agent_provider_worker(
         // submit the same joined slot; actor consumption is single-use.
         return match joined {
             Ok((_, Ok(None))) => {
-                owners.remove(&id);
+                if !owner.custody.detached_stdio_observation_pending() {
+                    owners.remove(&id);
+                }
                 Ok(())
             }
             Err(error) if error.is_cancelled() => Ok(()),
@@ -770,7 +797,7 @@ pub(super) async fn record_owned_agent_provider_worker(
     {
         let owner = owner.clone();
         let delivery = deliver_joined_external_owner(handle, &owner).await;
-        if delivery.is_ok() {
+        if delivery.is_ok() && !owner.custody.detached_stdio_observation_pending() {
             owners.remove(&id);
         }
         let worker = match joined {
@@ -945,10 +972,18 @@ pub(super) async fn retire_agent_provider_workers(
         {
             let owner = owner.clone();
             let delivery = deliver_joined_external_owner(handle, &owner).await;
-            if delivery.is_ok() {
+            if delivery.is_ok() && !owner.custody.detached_stdio_observation_pending() {
                 owners.remove(&id);
             }
             keep_cleanup_error(failures, delivery);
+            if owner.custody.detached_stdio_observation_pending() {
+                keep_cleanup_error(
+                    failures,
+                    Err(MezError::invalid_state(
+                        "original budget MCP stdio still has unobserved retirement handles",
+                    )),
+                );
+            }
             continue;
         }
         let Some(ownership) = owners.remove(&id) else {

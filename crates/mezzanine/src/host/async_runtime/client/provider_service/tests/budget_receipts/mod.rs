@@ -100,16 +100,17 @@ struct Prepared {
 }
 
 async fn prepared_case(limits: BudgetLimits) -> Prepared {
-    prepared_case_with_mcp(limits, None, false).await
+    prepared_case_with_mcp(limits, None, false, None).await
 }
 
 async fn prepared_case_with_mcp(
     limits: BudgetLimits,
     mcp_url: Option<&str>,
     observe_mcp_completion: bool,
+    stdio_stall: Option<bool>,
 ) -> Prepared {
     let (mut service, agent, turn) = super::incomplete::prepared_fixture("durable wire ACK").await;
-    if let Some(url) = mcp_url {
+    if mcp_url.is_some() || stdio_stall.is_some() {
         let mut layers = service.config_layers().to_vec();
         assert_eq!(layers.len(), 1);
         layers[0].text = layers[0].text.replacen(
@@ -117,10 +118,48 @@ async fn prepared_case_with_mcp(
             "[agents]\nalways_exposed_mcp_servers=[\"fixture\"]\n",
             1,
         );
-        layers[0].text.push_str(&format!(
-            "\n[mcp_servers.fixture]\nurl={}\napproval=\"allow\"\ntool_timeout_ms=3000\n",
-            serde_json::to_string(url).unwrap()
-        ));
+        layers[0]
+            .text
+            .push_str("\n[mcp_servers.fixture]\napproval=\"allow\"\ntool_timeout_ms=3000\n");
+        if let Some(url) = mcp_url {
+            layers[0]
+                .text
+                .push_str(&format!("url={}\n", serde_json::to_string(url).unwrap()));
+        } else {
+            let calls = service
+                .agent_transcript_store()
+                .unwrap()
+                .root()
+                .parent()
+                .unwrap()
+                .join("stdio-calls");
+            let script = r#"
+while IFS= read -r line; do
+    case "$line" in
+        *'"method":"initialize"'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"fixture","version":"1"}}}';;
+        *'"method":"tools/list"'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","inputSchema":{"type":"object","properties":{"message":{"type":"string"}}}}]}}';;
+        *'"method":"tools/call"'*)
+            printf call >> "$1"
+            if [ "$2" = stall ]; then
+                # Keep the original request unanswered until stdin closes.
+                while IFS= read -r ignored; do :; done
+                exit 0
+            fi
+            printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"hello"}],"isError":false}}';;
+    esac
+done
+"#;
+            let behavior = if stdio_stall == Some(true) {
+                "stall"
+            } else {
+                "respond"
+            };
+            let args =
+                serde_json::json!(["-c", script, "fixture", calls.to_str().unwrap(), behavior]);
+            layers[0]
+                .text
+                .push_str(&format!("command=\"/bin/sh\"\nargs={args}\n"));
+        }
         if observe_mcp_completion {
             // Native basic-action incompatibility would mask the post-hook fence.
             assert!(layers[0].text.contains("shell_mode=\"native\""));

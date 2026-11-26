@@ -175,7 +175,7 @@ async fn inflight_cancellation_case() {
     let dispatch = claim_fixture_call(&mut service, "turn-2", "new-call", "new-work").await;
     let mcp = dispatch.mcp.unwrap();
     let mut transports = crate::runtime::RuntimeMcpTransportSet::default();
-    transports.insert("fixture".to_string(), mcp.transport);
+    transports.insert("fixture".to_string(), mcp.transport.unwrap());
     let response = transports
         .call_tool_async(&mcp.plan, &mcp.environment, mcp.auth_store.as_ref())
         .await

@@ -85,21 +85,40 @@ impl McpStdioReaderTask {
         self.handle.abort();
     }
 
-    /// Waits for the already-cancelled task to finish by one shared deadline.
-    async fn settle(self, deadline: tokio::time::Instant) -> Result<()> {
-        match tokio::time::timeout_at(deadline, self.handle).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) if error.is_cancelled() => Ok(()),
-            Ok(Err(error)) => Err(MezError::invalid_state(format!(
-                "MCP stdio {} reader task failed to join after cancellation: {error}",
-                self.label
-            ))),
-            Err(_) => Err(MezError::invalid_state(format!(
-                "MCP stdio {} reader task did not settle within the retirement budget",
-                self.label
+    /// A cancelled observer does not consume the handle. The slot is cleared
+    /// only once its join result has actually been observed.
+    async fn settle(slot: &mut Option<Self>, deadline: tokio::time::Instant) -> Result<()> {
+        let Some(reader) = slot.as_mut() else {
+            return Ok(());
+        };
+        let label = reader.label;
+        let joined = match tokio::time::timeout_at(deadline, &mut reader.handle).await {
+            Ok(joined) => joined,
+            Err(_) => {
+                return Err(MezError::invalid_state(format!(
+                    "MCP stdio {label} reader task did not settle within the retirement budget",
+                )));
+            }
+        };
+        *slot = None;
+        match joined {
+            Ok(()) => Ok(()),
+            Err(error) if error.is_cancelled() => Ok(()),
+            Err(error) => Err(MezError::invalid_state(format!(
+                "MCP stdio {label} reader task failed to join after cancellation: {error}",
             ))),
         }
     }
+}
+
+/// One fixed deadline and sticky stage errors for this connection only.
+struct StdioRetirement {
+    deadline: tokio::time::Instant,
+    kill_error: Option<std::io::Error>,
+    stdout_failure: Option<MezError>,
+    stderr_failure: Option<MezError>,
+    child_failure: Option<String>,
+    child_waited: bool,
 }
 
 /// Carries Mcp Stdio Connection state for this subsystem.
@@ -121,7 +140,7 @@ pub struct McpStdioConnection {
     ///
     /// The field is part of structured state exchanged across this module
     /// boundary and should remain aligned with the owning type invariant.
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     /// Stores the stdout rx value for this data structure.
     ///
     /// The field is part of structured state exchanged across this module
@@ -131,6 +150,11 @@ pub struct McpStdioConnection {
     stdout_reader: Option<McpStdioReaderTask>,
     /// Owns the stderr drain task for this connection's lifetime.
     stderr_reader: Option<McpStdioReaderTask>,
+    /// Once set, request input is permanently closed. Observer cancellation
+    /// cannot reset the deadline or forget a previously observed failure.
+    retirement: Option<Box<StdioRetirement>>,
+    #[cfg(test)]
+    retirement_signal_errno: Option<i32>,
     /// Stores the next request id value for this data structure.
     ///
     /// The field is part of structured state exchanged across this module
@@ -250,7 +274,10 @@ impl McpStdioConnection {
     ) -> Result<String> {
         let server_id = self.server_id.clone();
         let child = &mut self.child;
-        let stdin = &mut self.stdin;
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| MezError::invalid_state("MCP stdio connection is retiring"))?;
         let stdout_rx = &mut self.stdout_rx;
         write_stdio_message(stdin, request).await?;
         read_response(
@@ -269,7 +296,11 @@ impl McpStdioConnection {
     /// the owning module so callers receive typed results instead of relying
     /// on duplicated control-flow logic.
     pub async fn send_notification(&mut self, notification: &str) -> Result<()> {
-        write_stdio_message(&mut self.stdin, notification).await
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| MezError::invalid_state("MCP stdio connection is retiring"))?;
+        write_stdio_message(stdin, notification).await
     }
 
     /// Cancels this connection's transport and observes bounded local cleanup.
@@ -285,54 +316,105 @@ impl McpStdioConnection {
     /// already written to the server remains an outcome of unknown remote effect;
     /// callers must settle that uncertainty separately instead of retrying here.
     pub async fn retire(mut self) -> Result<()> {
-        let server_id = self.server_id.clone();
-        let deadline = tokio::time::Instant::now() + STDIO_RETIREMENT_SETTLEMENT_TIMEOUT;
-        let stdout_reader = self.stdout_reader.take();
-        let stderr_reader = self.stderr_reader.take();
-        if let Some(reader) = &stdout_reader {
-            reader.cancel();
-        }
-        if let Some(reader) = &stderr_reader {
-            reader.cancel();
-        }
-        let kill_request = self.child.start_kill();
+        self.observe_retirement().await
+    }
+
+    /// Observes the same retirement after cancellation without restarting its
+    /// deadline or sending more MCP traffic. The owner must retain `self`.
+    pub(crate) async fn observe_retirement(&mut self) -> Result<()> {
+        let retirement = self.retirement.get_or_insert_with(|| {
+            let deadline = tokio::time::Instant::now() + STDIO_RETIREMENT_SETTLEMENT_TIMEOUT;
+            self.stdin.take();
+            if let Some(reader) = &self.stdout_reader {
+                reader.cancel();
+            }
+            if let Some(reader) = &self.stderr_reader {
+                reader.cancel();
+            }
+            #[cfg(test)]
+            let injected = self
+                .retirement_signal_errno
+                .take()
+                .map(std::io::Error::from_raw_os_error);
+            #[cfg(not(test))]
+            let injected: Option<std::io::Error> = None;
+            Box::new(StdioRetirement {
+                deadline,
+                kill_error: injected.or_else(|| self.child.start_kill().err()),
+                stdout_failure: None,
+                stderr_failure: None,
+                child_failure: None,
+                child_waited: false,
+            })
+        });
+        let deadline = retirement.deadline;
 
         // Every safe cleanup stage runs even when an earlier stage is slow or
         // fails, so the reported uncertainty names all unresolved resources
         // instead of hiding later ones behind the first error.
-        let mut unresolved = Vec::new();
-        if let Some(reader) = stdout_reader
-            && let Err(error) = reader.settle(deadline).await
-        {
-            unresolved.push(format!("stdout reader: {}", error.message()));
+        if let Err(error) = McpStdioReaderTask::settle(&mut self.stdout_reader, deadline).await {
+            retirement.stdout_failure.get_or_insert(error);
         }
-        if let Some(reader) = stderr_reader
-            && let Err(error) = reader.settle(deadline).await
-        {
-            unresolved.push(format!("stderr reader: {}", error.message()));
+        if let Err(error) = McpStdioReaderTask::settle(&mut self.stderr_reader, deadline).await {
+            retirement.stderr_failure.get_or_insert(error);
         }
         let child_failure = match tokio::time::timeout_at(deadline, self.child.wait()).await {
-            Ok(Ok(_)) => None,
+            Ok(Ok(_)) => {
+                retirement.child_waited = true;
+                None
+            }
             Ok(Err(wait_error)) => Some(format!("direct child could not be reaped: {wait_error}")),
             Err(_) => Some("direct child did not exit within the retirement budget".to_string()),
         };
         if let Some(failure) = child_failure {
-            match kill_request {
-                Ok(()) => unresolved.push(failure),
-                Err(kill_error) => unresolved.push(format!(
-                    "{failure} (kill request also failed: {kill_error})"
-                )),
-            }
+            retirement.child_failure.get_or_insert(failure);
+        } else if retirement
+            .kill_error
+            .as_ref()
+            .is_some_and(|error| error.raw_os_error() == Some(libc::ESRCH))
+        {
+            // Only an observed wait on this child disambiguates the
+            // already-exited race. Other signal failures remain sticky.
+            retirement.kill_error = None;
         }
 
+        let unresolved: Vec<_> = retirement
+            .kill_error
+            .iter()
+            .map(|error| format!("direct child kill request failed: {error}"))
+            .chain(
+                retirement
+                    .stdout_failure
+                    .iter()
+                    .chain(&retirement.stderr_failure)
+                    .map(|error| error.message().to_owned()),
+            )
+            .chain(retirement.child_failure.iter().cloned())
+            .collect();
         if unresolved.is_empty() {
             Ok(())
         } else {
             Err(MezError::invalid_state(format!(
-                "MCP stdio server `{server_id}` retirement reported cleanup uncertainty: {}",
+                "MCP stdio server `{}` retirement reported cleanup uncertainty: {}",
+                self.server_id,
                 unresolved.join("; ")
             )))
         }
+    }
+
+    /// Handle consumption is separate from the absence of cleanup failures.
+    pub(crate) fn retirement_handles_observed(&self) -> bool {
+        self.stdout_reader.is_none()
+            && self.stderr_reader.is_none()
+            && self
+                .retirement
+                .as_ref()
+                .is_some_and(|state| state.child_waited)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn refuse_retirement_signal_for_tests(&mut self, errno: i32) {
+        self.retirement_signal_errno = Some(errno);
     }
 
     /// Runs the allocate id operation for this subsystem.
@@ -457,10 +539,13 @@ pub async fn spawn_stdio_mcp_connection_with_limit(
     let mut connection = McpStdioConnection {
         server_id: plan.server_id.clone(),
         child,
-        stdin,
+        stdin: Some(stdin),
         stdout_rx,
         stdout_reader: Some(stdout_reader),
         stderr_reader,
+        retirement: None,
+        #[cfg(test)]
+        retirement_signal_errno: None,
         next_request_id: 1,
     };
     reject_if_stdio_child_exited_during_startup(&mut connection.child, &plan.server_id).await?;

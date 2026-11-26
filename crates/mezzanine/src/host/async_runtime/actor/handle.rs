@@ -2010,19 +2010,56 @@ impl AsyncRuntimeSessionHandle {
     }
 
     /// Submits joined original custody, not caller-supplied result bytes.
+    #[cfg(test)]
     pub(crate) async fn complete_joined_budget_external_action(
         &self,
         key: (String, String, String),
         custody: crate::runtime::RuntimeExternalBudgetCustody,
     ) -> Result<bool> {
+        let (_, reply) = self
+            .submit_joined_budget_external_action(key, custody)
+            .await?;
+        reply
+            .await
+            .map_err(|_| MezError::invalid_state("async runtime session actor reply was dropped"))?
+    }
+
+    /// Starts one exact delivery. Reducer return and transcript admission are
+    /// distinct milestones, and neither is the archive append acknowledgement.
+    pub(crate) async fn submit_joined_budget_external_action(
+        &self,
+        key: (String, String, String),
+        custody: crate::runtime::RuntimeExternalBudgetCustody,
+    ) -> Result<(oneshot::Receiver<()>, oneshot::Receiver<Result<bool>>)> {
+        let (adopted, adoption) = oneshot::channel();
+        let (reply, response) = oneshot::channel();
+        self.sender
+            .send(AsyncRuntimeRequestEnvelope::new(
+                AsyncRuntimeRequest::CompleteJoinedBudgetExternalAction {
+                    key,
+                    custody,
+                    adopted,
+                    reply,
+                },
+            ))
+            .await?;
+        Ok((adoption, response))
+    }
+
+    /// Rechecks the original archive obligation after local stdio cleanup.
+    pub(crate) async fn observe_budget_external_stdio_retirement(
+        &self,
+        key: (String, String, String),
+        custody: crate::runtime::RuntimeExternalBudgetCustody,
+    ) -> Result<bool> {
         self.request(
-            |reply| AsyncRuntimeRequest::CompleteJoinedBudgetExternalAction {
+            |reply| AsyncRuntimeRequest::ObserveBudgetExternalStdioRetirement {
                 key,
                 custody,
                 reply,
             },
         )
-        .await?
+        .await
     }
 
     /// Checks whether an issued compaction still owns its original pane and

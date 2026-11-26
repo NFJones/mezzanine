@@ -1481,7 +1481,15 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
     CompleteJoinedBudgetExternalAction {
         key: (String, String, String),
         custody: crate::runtime::RuntimeExternalBudgetCustody,
+        /// The reducer has returned; this is not a transcript admission or append ACK.
+        adopted: oneshot::Sender<()>,
         reply: oneshot::Sender<Result<bool>>,
+    },
+    /// Rechecks an original detached action after off-actor stdio cleanup.
+    ObserveBudgetExternalStdioRetirement {
+        key: (String, String, String),
+        custody: crate::runtime::RuntimeExternalBudgetCustody,
+        reply: oneshot::Sender<bool>,
     },
     /// Claims one queued deferred slash command for off-actor execution.
     ClaimAgentCommandWork {
@@ -2067,6 +2075,7 @@ impl AsyncRuntimeRequest {
             | Self::ProjectNativeFilesystemCompletion { .. }
             | Self::CompleteApprovedExternalAction { .. }
             | Self::CompleteJoinedBudgetExternalAction { .. }
+            | Self::ObserveBudgetExternalStdioRetirement { .. }
             | Self::ClaimAgentCommandWork { .. }
             | Self::CompleteAgentCommandWork { .. }
             | Self::ClaimRecordBrowserRefresh { .. }

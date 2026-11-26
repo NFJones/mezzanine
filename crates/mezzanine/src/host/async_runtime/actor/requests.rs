@@ -4155,12 +4155,15 @@ impl AsyncRuntimeSessionActor {
                     AsyncRuntimeRequest::CompleteJoinedBudgetExternalAction {
                         key,
                         custody,
+                        adopted,
                         reply,
-                    } => (
-                        self.service
-                            .complete_joined_budget_external_action(key, custody),
-                        reply,
-                    ),
+                    } => {
+                        let result = self
+                            .service
+                            .complete_joined_budget_external_action(key, custody);
+                        let _ = adopted.send(());
+                        (result, reply)
+                    }
                     _ => unreachable!("matched external completion request"),
                 };
                 self.dispatch_bookkeeping_candidates();
@@ -4182,6 +4185,17 @@ impl AsyncRuntimeSessionActor {
                     self.notify_event_delivery();
                 }
                 self.notify_lifecycle_state_if_changed(previous_lifecycle_state);
+                false
+            }
+            AsyncRuntimeRequest::ObserveBudgetExternalStdioRetirement {
+                key,
+                custody,
+                reply,
+            } => {
+                let _ = reply.send(
+                    self.service
+                        .observe_budget_external_stdio_retirement(&key, &custody),
+                );
                 false
             }
             AsyncRuntimeRequest::ClaimAgentCommandWork {

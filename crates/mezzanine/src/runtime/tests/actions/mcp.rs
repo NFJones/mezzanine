@@ -1093,7 +1093,7 @@ async fn runtime_mcp_tool_error_waits_for_sibling_actions_before_continuation() 
                     action_id: actions[0].id.clone(),
                     attempt: first_attempt,
                     result: Ok(tool_error),
-                    mcp_transport: Some(("fixture".to_string(), first_transport)),
+                    mcp_transport: Some(("fixture".to_string(), first_transport.unwrap())),
                 },
             )
             .unwrap()
@@ -1124,7 +1124,7 @@ async fn runtime_mcp_tool_error_waits_for_sibling_actions_before_continuation() 
                     action_id: actions[1].id.clone(),
                     attempt: second_attempt,
                     result: Ok(success),
-                    mcp_transport: Some(("fixture".to_string(), second_transport)),
+                    mcp_transport: Some(("fixture".to_string(), second_transport.unwrap())),
                 },
             )
             .unwrap()
@@ -1256,7 +1256,10 @@ async fn runtime_failed_mcp_call_waits_for_queued_mcp_sibling() {
                     action_id: actions[0].id.clone(),
                     attempt: first.attempt.clone(),
                     result: Ok(failed),
-                    mcp_transport: Some(("fixture".to_string(), first.mcp.unwrap().transport)),
+                    mcp_transport: Some((
+                        "fixture".to_string(),
+                        first.mcp.unwrap().transport.unwrap()
+                    )),
                 }
             )
             .unwrap()
@@ -1289,7 +1292,10 @@ async fn runtime_failed_mcp_call_waits_for_queued_mcp_sibling() {
                         vec!["second tool result".to_string()],
                         None
                     )),
-                    mcp_transport: Some(("fixture".to_string(), second.mcp.unwrap().transport)),
+                    mcp_transport: Some((
+                        "fixture".to_string(),
+                        second.mcp.unwrap().transport.unwrap()
+                    )),
                 }
             )
             .unwrap()

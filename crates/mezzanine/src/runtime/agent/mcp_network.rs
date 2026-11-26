@@ -852,7 +852,7 @@ impl RuntimeSessionService {
                     })?;
                 Some(RuntimeApprovedMcpActionDispatch {
                     plan,
-                    transport,
+                    transport: Some(transport),
                     environment,
                     auth_store,
                 })

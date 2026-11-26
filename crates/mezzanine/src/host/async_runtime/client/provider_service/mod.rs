@@ -1601,6 +1601,7 @@ async fn produce_approved_external_outcome(
         action,
         attempt,
         mcp,
+        budget_custody,
         ..
     } = dispatch;
     let turn_id = turn.turn_id.clone();
@@ -1608,22 +1609,32 @@ async fn produce_approved_external_outcome(
     let (result, mcp_transport) = if let Some(mcp) = mcp {
         let server_id = mcp.plan.server_id.clone();
         let execution_request = mez_agent::McpExecutionRequest::from(&mcp.plan);
-        let mut transports = crate::runtime::RuntimeMcpTransportSet::default();
-        transports.insert(server_id.clone(), mcp.transport);
-        let response = transports
-            .call_tool_async(&mcp.plan, &mcp.environment, mcp.auth_store.as_ref())
-            .await;
-        let result = response.and_then(|response| {
-            Ok(mez_agent::mcp_response_to_action_result(
-                &turn,
-                &action,
-                &execution_request,
-                response.into(),
-            )?)
-        });
-        let transport = transports.take(&server_id).ok_or_else(|| {
-            MezError::invalid_state("approved MCP worker lost its owned transport")
-        })?;
+        let convert = |response: Result<mez_agent::mcp::McpToolCallResponse>| {
+            response.and_then(|response| {
+                Ok(mez_agent::mcp_response_to_action_result(
+                    &turn,
+                    &action,
+                    &execution_request,
+                    response.into(),
+                )?)
+            })
+        };
+        let (result, transport) = if let Some(transport) = mcp.transport {
+            let mut transports = crate::runtime::RuntimeMcpTransportSet::default();
+            transports.insert(server_id.clone(), transport);
+            let response = transports
+                .call_tool_async(&mcp.plan, &mcp.environment, mcp.auth_store.as_ref())
+                .await;
+            let transport = transports.take(&server_id).ok_or_else(|| {
+                MezError::invalid_state("approved MCP worker lost its owned transport")
+            })?;
+            (convert(response), transport)
+        } else {
+            let custody = budget_custody.ok_or_else(|| {
+                MezError::invalid_state("approved MCP worker has no budget stdio custody")
+            })?;
+            custody.call_stdio(&mcp.plan, convert).await?
+        };
         (result, Some((server_id, transport)))
     } else {
         let transport = ReqwestProviderHttpTransport;

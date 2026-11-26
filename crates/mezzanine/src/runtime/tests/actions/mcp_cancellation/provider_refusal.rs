@@ -55,7 +55,7 @@ async fn refusal_case() {
     let attempt = dispatch.attempt;
     let mcp = dispatch.mcp.unwrap();
     let mut transports = crate::runtime::RuntimeMcpTransportSet::default();
-    transports.insert("fixture".into(), mcp.transport);
+    transports.insert("fixture".into(), mcp.transport.unwrap());
     let response = transports
         .call_tool_async(&mcp.plan, &mcp.environment, mcp.auth_store.as_ref())
         .await
