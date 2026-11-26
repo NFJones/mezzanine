@@ -312,20 +312,30 @@ pub(crate) fn execute_for_tests(
     execute(dispatch, handle, runtime, progress_owner, || {})
 }
 
-/// Cancels an issued worker after a real endpoint receipt, never synthesizing one.
+/// Injects a fixture fault only after a real endpoint receipt is recorded.
 #[cfg(all(test, target_os = "linux"))]
-pub(crate) async fn start_partial_native_filesystem_producer_for_tests(
+pub(crate) async fn start_native_filesystem_producer_with_endpoint_fault_for_tests(
     handle: AsyncRuntimeSessionHandle,
     producer: &NativeFilesystemProducer,
+    panic_after_endpoint: bool,
 ) -> Result<bool> {
     let runtime = tokio::runtime::Handle::current();
     let recorder = producer.progress_recorder();
     producer
         .start(move |dispatch| {
             let fence = dispatch.fence.clone();
-            execute(dispatch, handle, runtime, recorder, || {
+            let mut endpoint_committed = false;
+            let outcome = execute(dispatch, handle, runtime, recorder, || {
+                endpoint_committed = true;
                 fence.cancel();
-            })
+            });
+            // Panic outside the descriptor executor's unwind boundary. The
+            // producer must recover the recorded endpoint, not this outcome.
+            assert!(
+                !panic_after_endpoint || !endpoint_committed,
+                "injected filesystem worker panic after endpoint commit"
+            );
+            outcome
         })
         .await
 }

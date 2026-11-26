@@ -270,24 +270,50 @@ async fn filesystem_root_registers_before_claim_and_removes_only_exact_ack() {
 /// Hold the real writer off until an exhausted root observes that distinction.
 #[tokio::test(flavor = "current_thread")]
 async fn budget_filesystem_remains_charged_until_original_archive_transfer() {
-    Box::pin(qualify_budget_filesystem_archive_transfer(false, false)).await;
+    Box::pin(qualify_budget_filesystem_archive_transfer(
+        BudgetFilesystemCase::Complete,
+    ))
+    .await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn budget_filesystem_failed_observation_still_retires_original_work() {
-    Box::pin(qualify_budget_filesystem_archive_transfer(true, false)).await;
+    Box::pin(qualify_budget_filesystem_archive_transfer(
+        BudgetFilesystemCase::ObservationFailure,
+    ))
+    .await;
 }
 
 /// A real destination commit is not a completed move; archive its partial result.
 #[tokio::test(flavor = "current_thread")]
 async fn budget_filesystem_partial_move_drains_until_original_archive_transfer() {
-    Box::pin(qualify_budget_filesystem_archive_transfer(false, true)).await;
+    Box::pin(qualify_budget_filesystem_archive_transfer(
+        BudgetFilesystemCase::PartialMove,
+    ))
+    .await;
 }
 
-async fn qualify_budget_filesystem_archive_transfer(fail_observation: bool, partial_move: bool) {
+/// A failed join cannot turn a confirmed destination into a completed move.
+#[tokio::test(flavor = "current_thread")]
+async fn budget_filesystem_lost_join_result_archives_uncertainty() {
+    Box::pin(qualify_budget_filesystem_archive_transfer(
+        BudgetFilesystemCase::LostResult,
+    ))
+    .await;
+}
+
+#[derive(Clone, Copy)]
+enum BudgetFilesystemCase {
+    Complete,
+    ObservationFailure,
+    PartialMove,
+    LostResult,
+}
+
+async fn qualify_budget_filesystem_archive_transfer(case: BudgetFilesystemCase) {
     use crate::host::async_runtime::native_filesystem::{
         retain_joined_native_filesystem_outcome, start_native_filesystem_producer,
-        start_partial_native_filesystem_producer_for_tests,
+        start_native_filesystem_producer_with_endpoint_fault_for_tests,
         transfer_joined_native_filesystem_producer,
     };
     use crate::storage::token_usage::TokenUsageStore;
@@ -297,6 +323,12 @@ async fn qualify_budget_filesystem_archive_transfer(fail_observation: bool, part
     };
     use mez_agent::token_budget::{BudgetLimits, BudgetOverride, BudgetReceiptId, TokenLimit};
 
+    let fail_observation = matches!(case, BudgetFilesystemCase::ObservationFailure);
+    let lost_result = matches!(case, BudgetFilesystemCase::LostResult);
+    let partial_move = matches!(
+        case,
+        BudgetFilesystemCase::PartialMove | BudgetFilesystemCase::LostResult
+    );
     let (root, service, offers) =
         Box::pin(fixture_with_budget(1, |_| {}, true, partial_move)).await;
     let original = service.agent_turn_ledger().turns().first().unwrap().clone();
@@ -357,7 +389,12 @@ async fn qualify_budget_filesystem_archive_transfer(fail_observation: bool, part
             .unwrap()
             .unwrap();
         let started = if partial_move {
-            start_partial_native_filesystem_producer_for_tests(handle.clone(), &producer).await?
+            start_native_filesystem_producer_with_endpoint_fault_for_tests(
+                handle.clone(),
+                &producer,
+                lost_result,
+            )
+            .await?
         } else {
             start_native_filesystem_producer(handle.clone(), &producer).await?
         };
@@ -370,7 +407,11 @@ async fn qualify_budget_filesystem_archive_transfer(fail_observation: bool, part
         if partial_move {
             assert_eq!(
                 raw.result.certainty,
-                mez_agent::native_action::NativeEffectCertainty::Partial
+                if lost_result {
+                    mez_agent::native_action::NativeEffectCertainty::Unknown
+                } else {
+                    mez_agent::native_action::NativeEffectCertainty::Partial
+                }
             );
             assert!(raw.result.confirmed_effects.is_empty());
             assert!(raw.completed_operations.is_empty());
@@ -517,25 +558,28 @@ async fn qualify_budget_filesystem_archive_transfer(fail_observation: bool, part
         .unwrap()
         .inspect(&original.conversation_id)
         .unwrap();
+    let original_results: Vec<_> = rows
+        .iter()
+        .filter(|row| {
+            row.turn_id == original.turn_id
+                && row.agent_id == original.agent_id.as_str()
+                && row.pane_id == original.pane_id
+                && row.role == mez_agent::transcript::TranscriptRole::Tool
+                && row.content.contains("confirmed_endpoints")
+        })
+        .collect();
     assert_eq!(
-        rows.iter()
-            .filter(|row| {
-                row.turn_id == original.turn_id
-                    && row.agent_id == original.agent_id.as_str()
-                    && row.pane_id == original.pane_id
-                    && row.role == mez_agent::transcript::TranscriptRole::Tool
-                    && row.content.contains(if partial_move {
-                        "native_patch_partial"
-                    } else {
-                        "Native patch completed; 1 confirmed file endpoint(s)."
-                    })
-                    && row.content.contains("confirmed_endpoints")
-                    && row.content.contains("native-files/f0")
-            })
-            .count(),
+        original_results.len(),
         1,
         "only the original patch result may appear in the archive"
     );
+    let result = &original_results[0].content;
+    assert!(result.contains(match case {
+        BudgetFilesystemCase::LostResult => "native_patch_unknown",
+        BudgetFilesystemCase::PartialMove => "native_patch_partial",
+        _ => "Native patch completed; 1 confirmed file endpoint(s).",
+    }));
+    assert!(result.contains("native-files/f0"));
 }
 
 /// A cancelled monitor and cancelled cleanup observer leave actual recovery
