@@ -83,9 +83,16 @@ impl RuntimeSessionService {
         reserved
     }
 
-    /// The first stale result may publish a local diagnostic, never adopt the
-    /// execution. No retry can regenerate a candidate after a refused append.
+    /// An interrupted owner may archive a stale result without adopting it.
+    /// Losing a generation or failing a successor does not establish Stop.
     pub(super) fn archive_stale_provider_persistence(&mut self, turn: &str, generation: u64) {
+        if !self
+            .agent_turn_ledger()
+            .turn(turn)
+            .is_some_and(|owner| owner.state == AgentTurnState::Interrupted)
+        {
+            return;
+        }
         let key = (turn.to_owned(), generation);
         let Some(slot) = self.agent.persistence_custody.slots.get_mut(&key) else {
             return;
