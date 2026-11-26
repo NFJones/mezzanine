@@ -8,6 +8,7 @@
 //! Entered failures retain first error and cannot authorize replay.
 
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// One real checked-source boundary, independent of candidate retention.
@@ -24,7 +25,7 @@ enum CheckedSourceState {
 
 /// Opaque actual checked-source allocation, never reconstructed from labels.
 #[derive(Clone)]
-pub(crate) struct RuntimeCompletionCheckedSource(Arc<Mutex<CheckedSourceState>>);
+pub(crate) struct RuntimeCompletionCheckedSource(Arc<Mutex<CheckedSourceState>>, Arc<AtomicBool>);
 
 impl PartialEq for RuntimeCompletionCheckedSource {
     /// Equal metadata cannot substitute for the actual retained allocation.
@@ -44,7 +45,21 @@ impl std::fmt::Debug for RuntimeCompletionCheckedSource {
 impl RuntimeCompletionCheckedSource {
     /// Creates pending evidence only. Construction grants no accepted gate.
     pub(crate) fn pending() -> Self {
-        Self(Arc::new(Mutex::new(CheckedSourceState::Pending)))
+        Self(
+            Arc::new(Mutex::new(CheckedSourceState::Pending)),
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    /// Records a successful inline append or exact adapter append settlement.
+    /// Checked read acceptance alone never sets this independent evidence.
+    pub(crate) fn observe_append_settlement(&self) {
+        self.1.store(true, Ordering::Release);
+    }
+
+    /// Both checked admission and positive append evidence must be present.
+    pub(crate) fn append_settled(&self) -> bool {
+        self.1.load(Ordering::Acquire) && self.accepted()
     }
 
     /// Reports actual checked admission; this is not physical persistence.

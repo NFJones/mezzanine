@@ -1122,6 +1122,11 @@ async fn budget_draining_native_result_allows_stop_before_worker_join() {
 }
 
 #[tokio::test]
+async fn budget_stopped_native_result_survives_archive_refusal() {
+    Box::pin(qualify(CompletionCase::NativeHeldResultArchiveRefused)).await;
+}
+
+#[tokio::test]
 async fn budget_completed_response_native_claim_cannot_revive_stopped_owner() {
     Box::pin(qualify(CompletionCase::NativeClaimStop)).await;
 }
@@ -1212,6 +1217,7 @@ enum CompletionCase {
     NativeClaimBeforeRecross,
     NativeHeldResultPause,
     NativeHeldResultStop,
+    NativeHeldResultArchiveRefused,
     NativeClaimDrop,
     NativeCaptureDrop,
     NativeClaimPause,
@@ -1239,6 +1245,13 @@ async fn budget_completed_response_native_monitor_error_retires_retained_writer(
 async fn settle_external_fixture_bookkeeping(
     handle: &crate::host::async_runtime::AsyncRuntimeSessionHandle,
 ) -> crate::Result<()> {
+    run_fixture_bookkeeping(handle, false).await
+}
+
+async fn run_fixture_bookkeeping(
+    handle: &AsyncRuntimeSessionHandle,
+    expect_failure: bool,
+) -> crate::Result<()> {
     let report = crate::host::async_runtime::run_async_persistence_side_effect_service(
         handle,
         crate::host::async_runtime::AsyncRuntimeSideEffectServiceConfig {
@@ -1249,9 +1262,9 @@ async fn settle_external_fixture_bookkeeping(
         |polls, _| polls >= 16,
     )
     .await?;
-    if report.failed != 0 {
+    if (report.failed != 0) != expect_failure {
         return Err(MezError::invalid_state(
-            "external fixture original bookkeeping failed",
+            "original bookkeeping did not have the expected writer outcome",
         ));
     }
     Ok(())
@@ -1293,6 +1306,35 @@ async fn assert_native_archive_after_join(
     settle_external_fixture_bookkeeping(handle).await?;
     assert_eq!(archived_native_result_count(store, conversation, turn)?, 1);
     assert!(handle.pending_agent_provider_tasks().await?.is_empty());
+    Ok(())
+}
+
+/// The stopped turn may gain diagnostic evidence, not a successor or a new
+/// native call/result pair. The emitted sentinel is absent from command text.
+async fn assert_stopped_native_archive_after_join(
+    handle: &AsyncRuntimeSessionHandle,
+    store: &crate::storage::transcript::AgentTranscriptStore,
+    conversation: &str,
+    turn: &str,
+    original: &crate::runtime::RuntimeNativeShellOutcome,
+    refuse_archive: bool,
+) -> crate::Result<()> {
+    run_fixture_bookkeeping(handle, refuse_archive).await?;
+    assert_original_native_turn_stopped(handle, turn).await;
+    let mut duplicate = RuntimeEventBatch::new();
+    duplicate.push(RuntimeEvent::NativeShell(original.clone()));
+    assert_eq!(handle.submit_runtime_events(duplicate).await?.applied, 0);
+    if !refuse_archive {
+        settle_external_fixture_bookkeeping(handle).await?;
+    }
+    let rows = store.inspect(conversation)?;
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.turn_id == turn && row.content.contains("budget-archive-result"))
+            .count(),
+        usize::from(!refuse_archive),
+        "late native result archive count disagrees with the writer outcome"
+    );
     Ok(())
 }
 
@@ -1579,7 +1621,8 @@ async fn assert_late_native_delivery_inert(
 async fn qualify(mode: CompletionCase) {
     // Share the policy and real worker setup with the budget-only control.
     let pause_while_held = mode == CompletionCase::NativeHeldResultPause;
-    let stop_while_held = mode == CompletionCase::NativeHeldResultStop;
+    let refuse_archive = mode == CompletionCase::NativeHeldResultArchiveRefused;
+    let stop_while_held = mode == CompletionCase::NativeHeldResultStop || refuse_archive;
     let mode = if pause_while_held || stop_while_held {
         CompletionCase::NativeClaimBeforeRecross
     } else {
@@ -1883,14 +1926,13 @@ async fn qualify(mode: CompletionCase) {
     let mut independent_title = (mode == CompletionCase::NativeClaimBeforeRecross)
         .then(|| queue_independent_title(&mut service, &primary));
     let turn = dispatch.turn.turn_id.clone();
-    let native_archive =
-        (mode == CompletionCase::NativeClaimBeforeRecross && !pause_while_held && !stop_while_held)
-            .then(|| {
-                (
-                    service.agent_transcript_store().unwrap().clone(),
-                    dispatch.turn.conversation_id.clone(),
-                )
-            });
+    let native_archive = (mode == CompletionCase::NativeClaimBeforeRecross && !pause_while_held)
+        .then(|| {
+            (
+                service.agent_transcript_store().unwrap().clone(),
+                dispatch.turn.conversation_id.clone(),
+            )
+        });
     let resolver_deadline = pane_bubblewrap.then(|| {
         let deadline = crate::runtime::current_unix_millis() + 9_000;
         service
@@ -2954,6 +2996,15 @@ async fn qualify(mode: CompletionCase) {
                             Box::pin(settle_independent_title(&handle, &drains, &member, independent_title.take().unwrap())).await;
                             if stop_while_held {
                                 Box::pin(assert_held_native_stop(&handle, &primary, &turn)).await;
+                                if refuse_archive {
+                                    // Drain the interruption first so the injected fault can
+                                    // only reach the late result's append after worker release.
+                                    Box::pin(settle_external_fixture_bookkeeping(&handle)).await
+                                        .map_err(|error| error.to_string())?;
+                                    // Keep refusal active across every retry in the bounded
+                                    // service run; two failures only deny a single poll.
+                                    native_archive.as_ref().unwrap().0.fail_transcript_append_attempts(u8::MAX);
+                                }
                                 assert!(!native_owners.is_empty(), "Stop retired host worker custody before join");
                                 let root = (member.namespace.clone(), member.root.as_str().to_owned());
                                 assert!(handle.native_shell_join_pending_for_tests(root).await.unwrap(),
@@ -3005,8 +3056,13 @@ async fn qualify(mode: CompletionCase) {
                         return Err("issued native shell claim admitted a new post-shell hook after recross".to_owned());
                     }
                     if let Some((transcripts, conversation)) = &native_archive {
-                        Box::pin(assert_native_archive_after_join(&handle, transcripts, conversation, &turn))
-                            .await.map_err(|error| error.to_string())?;
+                        if stop_while_held {
+                            Box::pin(assert_stopped_native_archive_after_join(&handle, transcripts, conversation, &turn, late_native_outcome.as_deref().unwrap(), refuse_archive))
+                                .await.map_err(|error| error.to_string())?;
+                        } else {
+                            Box::pin(assert_native_archive_after_join(&handle, transcripts, conversation, &turn))
+                                .await.map_err(|error| error.to_string())?;
+                        }
                     }
                     if handle.claim_native_shell_action(turn.clone(), action.clone()).await.unwrap().is_some() {
                         return Err("native candidate was claimable twice".to_owned());
@@ -3128,9 +3184,14 @@ async fn qualify(mode: CompletionCase) {
             outcome.action_id.clone(),
             outcome.marker.clone(),
         );
-        let mut expected = outcome.clone();
-        expected.budget_worker_join = None;
-        exit.service.retained_native_outcome_for_tests(&key) == Some(&expected)
+        let retained = exit.service.retained_native_outcome_for_tests(&key);
+        if refuse_archive {
+            let mut expected = outcome.clone();
+            expected.budget_worker_join = None;
+            retained == Some(&expected)
+        } else {
+            retained.is_none()
+        }
     });
     drop((exit, handle, drains));
     root.cleanup();
@@ -3160,7 +3221,7 @@ async fn qualify(mode: CompletionCase) {
     if stop_while_held {
         assert!(
             late_custody_matches,
-            "original joined native outcome has no retained custody after Stop"
+            "late result custody disagrees with the writer outcome"
         );
     }
     assert_eq!(

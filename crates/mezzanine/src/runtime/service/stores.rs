@@ -563,13 +563,15 @@ impl RuntimeSessionService {
         } else {
             self.append_runtime_diagnostic_event(payload)?;
         }
-        if let Some((conversation_id, first_sequence, path, entries)) = completed_transcript {
-            self.persistence.settle_transcript_write_at_path(
+        if let Some((conversation_id, first_sequence, path, entries)) = completed_transcript
+            && self.persistence.settle_transcript_write_at_path(
                 &conversation_id,
                 first_sequence,
                 &path,
                 &entries,
-            );
+            )
+        {
+            self.retire_archived_detached_budget_shell_receipts();
         }
         if let Some((batch, path)) = completed_initial {
             self.persistence

@@ -16728,9 +16728,13 @@ first qualified outcome, and ignore altered, duplicate or foreign deliveries.
 Settled probe history does not consume outstanding settlement capacity.
 A host-confirmed unstarted slot releases the settlement charge without recording
 executor output. A joined handle with no executor result MUST retain uncertainty
-instead of inventing output or claiming settlement. Runtime-local custody MUST
-NOT rewrite the interruption record, paint, run completion hooks, admit a
-successor, or stand in for settlement into the original archive.
+instead of inventing output or claiming settlement. A genuine late result MAY
+append bounded, ungrouped diagnostic evidence only to the archive target
+captured before issuance. It MUST NOT rewrite the interruption record, supply a
+provider-native result, paint, run completion hooks or admit a successor. Only
+the positive acknowledgment of the exact append may release archive-backed raw
+custody; a failed or uncertain write MUST NOT be reported as settled. Intentional
+no-save policy MUST NOT acquire an archive destination on late delivery.
 
 Deliveries cloned from one captured provider-persistence phase MUST share a
 permanent single-use issuance identity. Only one delivery MAY execute its

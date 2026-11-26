@@ -371,14 +371,18 @@ impl RuntimePersistenceComponent {
         batch: &crate::storage::transcript::TranscriptAppendBatch,
     ) {
         self.bookkeeping_candidates.retain(|candidate| {
-            !candidate
+            let settled = candidate
                 .terminal_append_proposal()
                 .is_some_and(|(store, proposal)| {
                     proposal == batch
                         && store
                             .transcript_path(batch.conversation_id())
                             .is_ok_and(|owned| owned == path)
-                })
+                });
+            if settled && let Some(source) = &candidate.checked_source {
+                source.observe_append_settlement();
+            }
+            !settled
         });
     }
 

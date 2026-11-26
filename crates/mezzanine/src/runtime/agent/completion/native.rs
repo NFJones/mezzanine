@@ -7,10 +7,13 @@
 //! retries a command/hook, or treats capability/read output as tool success.
 
 use super::*;
+use crate::runtime::agent::bookkeeping::RuntimeBookkeepingTranscriptReadWork;
 use crate::runtime::agent::token_budget::activity::RootKey;
+use crate::runtime::persistence::RuntimeCompletionCandidateWitness;
 use crate::runtime::{
     RuntimeNativeShellDispatch, RuntimeNativeShellOutcome, RuntimeNativeWorkerRetirement,
 };
+use retirement::CompletionTranscriptTarget;
 
 /// Exact actor marker generation within the original admitted group.
 pub(in crate::runtime::agent) type NativeCompletionKey = ExternalCompletionKey;
@@ -58,6 +61,9 @@ pub(super) struct NativeCompletionReceipt {
     /// Descriptive attribution frozen at the original writer-qualified claim.
     budget_root: Option<RootKey>,
     budget_worker_join: Option<crate::runtime::RuntimeNativeShellJoinWitness>,
+    /// Original archive target, captured before the dispatch leaves the actor.
+    detached_archive: Option<Box<(AgentTurnRecord, RuntimeBookkeepingTranscriptReadWork)>>,
+    detached_archive_witness: Option<RuntimeCompletionCandidateWitness>,
     /// Live projection authority has been revoked, not original result custody.
     pub(super) detached_budget_shell: bool,
     /// Frozen grammar from the admitted dispatch, never live pane/callback data.
@@ -253,12 +259,27 @@ impl RuntimeSessionService {
             &dispatch.action_id,
             &dispatch.marker,
         )?;
+        let detached_archive = budget_root.as_ref().and_then(|_| {
+            let group = self
+                .agent
+                .completion_settlements
+                .groups
+                .get(&dispatch.turn_id)?;
+            match &group.transcript {
+                CompletionTranscriptTarget::Original { read, .. } => {
+                    Some(Box::new((group.turn.clone(), read.as_ref().clone())))
+                }
+                CompletionTranscriptTarget::NoPersistencePolicy(_) => None,
+            }
+        });
         self.agent.completion_settlements.native.insert(
             key,
             Box::new(NativeCompletionReceipt {
                 owner,
                 budget_root,
                 budget_worker_join: dispatch.budget_worker_join.clone(),
+                detached_archive,
+                detached_archive_witness: None,
                 detached_budget_shell: false,
                 shell_classification: dispatch.context.classification(),
                 command_sha256: exact_command_sha256(
@@ -322,14 +343,68 @@ impl RuntimeSessionService {
             return;
         };
         if receipt.budget_root.is_some() {
+            let was_issued = receipt.phase == NativeCompletionPhase::Issued;
             receipt.accept_detached_delivery(outcome);
             if receipt.phase == NativeCompletionPhase::DetachedNotStarted {
                 // Detachment already revoked the original claim and pending
                 // dispatch. A duplicate cannot take the live path, so there
                 // is no need to keep a tombstone for a phase that never ran.
                 self.agent.completion_settlements.native.remove(key);
+            } else if was_issued && receipt.phase == NativeCompletionPhase::OutcomeRetained {
+                self.queue_detached_native_shell_archive(key);
             }
         }
+    }
+
+    /// Hands off only the late evidence, never the stopped execution or its
+    /// hooks, provider state, or original interruption record.
+    fn queue_detached_native_shell_archive(&mut self, key: &NativeCompletionKey) {
+        let Some(receipt) = self.agent.completion_settlements.native.get_mut(key) else {
+            return;
+        };
+        let (Some((turn, read)), Some(outcome)) =
+            (receipt.detached_archive.as_deref(), receipt.raw.as_deref())
+        else {
+            return;
+        };
+        let accepted = Self::detached_native_bookkeeping_candidate(turn, read.clone(), outcome)
+            .and_then(|candidate| {
+                self.persistence
+                    .retain_completion_bookkeeping_candidate(candidate)
+            });
+        let generation = match accepted {
+            Ok(accepted) => {
+                let witness = accepted.witness();
+                receipt.detached_archive_witness = Some(witness.clone());
+                receipt.detached_archive = None;
+                witness.generation()
+            }
+            Err(error) => {
+                receipt.failure = Some(Box::new(error));
+                return;
+            }
+        };
+        if !self.persistence.transcript_uses_adapter()
+            && let Err(error) = self.complete_completion_candidate_inline(generation)
+            && let Some(receipt) = self.agent.completion_settlements.native.get_mut(key)
+        {
+            receipt.failure = Some(Box::new(error));
+        }
+        self.retire_archived_detached_budget_shell_receipts();
+    }
+
+    /// Only the exact candidate's positive append acknowledgment can release
+    /// its original raw result. Failed/ambiguous appends keep their receipt.
+    pub(in crate::runtime) fn retire_archived_detached_budget_shell_receipts(&mut self) {
+        self.agent
+            .completion_settlements
+            .native
+            .retain(|_, receipt| {
+                !receipt
+                    .detached_archive_witness
+                    .as_ref()
+                    .is_some_and(|witness| witness.checked_source().append_settled())
+            });
     }
 
     /// The original root stays charged until its detached evidence transfers.
@@ -674,6 +749,8 @@ mod tests {
                     },
                     budget_root: Some(root.clone()),
                     budget_worker_join: Some(join.clone()),
+                    detached_archive: None,
+                    detached_archive_witness: None,
                     detached_budget_shell: true,
                     shell_classification: classification,
                     command_sha256: exact_command_sha256(classification.as_str(), command),
@@ -751,6 +828,8 @@ mod tests {
                 probe_only: false,
                 staged_budget_claim: false,
                 budget_worker_join: None,
+                detached_archive: None,
+                detached_archive_witness: None,
                 detached_budget_shell: false,
                 phase: NativeCompletionPhase::Issued,
                 raw: None,

@@ -31,6 +31,8 @@ mod projection;
 use crate::runtime::persistence::RuntimeBookkeepingClaimIdentity;
 use completion_archive::RuntimeCompletionArchiveRead;
 #[cfg(test)]
+mod detached_native_tests;
+#[cfg(test)]
 mod native_input_tests;
 pub(in crate::runtime::agent) use projection::{
     RuntimeTranscriptProjection, RuntimeTranscriptProjectionMetadata,
@@ -136,6 +138,8 @@ pub(crate) struct RuntimeBookkeepingCandidate {
     /// Original typed terminal source needs physical append settlement before
     /// another prompt/peer can acquire this conversation's history.
     terminal_append_required: bool,
+    /// Post-Stop diagnostic evidence cannot impose a session-wide admission fence.
+    detached_native_diagnostic: bool,
     /// Checked admission retains this same candidate as a receipt fence, not
     /// another read job. Only its exact original append completion retires it.
     pub(crate) awaiting_terminal_append: bool,
@@ -276,6 +280,7 @@ impl RuntimeBookkeepingCandidate {
             epoch: u64,
             committed_prefix_required: bool,
             frozen_completion: bool,
+            detached_native_diagnostic: bool,
             occurrences: &'a BTreeSet<mez_agent::ContextBlockOccurrenceId>,
             pending: Vec<Entry<'a>>,
             persistence_key: &'a (String, String),
@@ -297,6 +302,7 @@ impl RuntimeBookkeepingCandidate {
             epoch: self.read.compaction_epoch,
             committed_prefix_required: self.read.committed_prefix_required,
             frozen_completion: self.read.frozen_completion,
+            detached_native_diagnostic: self.detached_native_diagnostic,
             occurrences: &self.read.occurrences,
             pending: self
                 .read
@@ -495,6 +501,7 @@ impl RuntimeSessionService {
             && owner.persistence_key == work.candidate.persistence_key
             && owner.entries == work.candidate.entries
             && owner.directory == work.candidate.directory
+            && owner.detached_native_diagnostic == work.candidate.detached_native_diagnostic
             && owner.checked_source == work.candidate.checked_source;
         let still_bound = !frozen
             && self
@@ -639,6 +646,9 @@ impl RuntimeSessionService {
             if let Err(error) = appended {
                 return self.block_bookkeeping_after_error(candidate, error);
             }
+            if let Some(source) = &candidate.checked_source {
+                source.observe_append_settlement();
+            }
         } else if frozen {
             let batch = match candidate.append_proposal_for(&entries) {
                 Ok(batch) => batch,
@@ -720,8 +730,11 @@ impl RuntimeSessionService {
                 .publication_failure
                 .get_or_insert_with(|| Box::new(publication));
         }
+        let detached_native_diagnostic = candidate.detached_native_diagnostic;
         self.persistence.block_bookkeeping_candidate(candidate);
-        self.record_completion_archive_failure(&primary);
+        if !detached_native_diagnostic {
+            self.record_completion_archive_failure(&primary);
+        }
         Err(primary)
     }
 
@@ -1017,6 +1030,7 @@ impl RuntimeSessionService {
                             | mez_agent::AgentTurnState::Interrupted
                     ),
             )?,
+            detached_native_diagnostic: false,
             awaiting_terminal_append: false,
             directory,
             blocked: false,
@@ -1025,6 +1039,76 @@ impl RuntimeSessionService {
         };
         candidate.completion_snapshot_bytes()?;
         Ok(candidate)
+    }
+
+    /// Builds an ungrouped reference to a late result. It cannot complete a
+    /// native call, revise the interruption, or supply execution authority.
+    pub(in crate::runtime::agent) fn detached_native_bookkeeping_candidate(
+        turn: &AgentTurnRecord,
+        read: RuntimeBookkeepingTranscriptReadWork,
+        outcome: &crate::runtime::RuntimeNativeShellOutcome,
+    ) -> Result<RuntimeBookkeepingCandidate> {
+        if outcome.turn_id != turn.turn_id {
+            return Err(MezError::conflict("late shell result has a foreign turn"));
+        }
+        fn capture(value: &str) -> (&str, bool) {
+            const MAX_BYTES: usize = 32 * 1024;
+            let end = value.floor_char_boundary(MAX_BYTES.min(value.len()));
+            (&value[..end], end < value.len())
+        }
+        let evidence = match &outcome.result {
+            Ok(output) if !outcome.capability_probe_only => {
+                let (stdout, stdout_clipped) = capture(&output.stdout);
+                let (stderr, stderr_clipped) = capture(&output.stderr);
+                serde_json::json!({
+                    "exit_code": output.exit_code, "signal": output.signal,
+                    "timed_out": output.timed_out, "interrupted": output.interrupted,
+                    "stdout": stdout, "stderr": stderr,
+                    "stdout_clipped": stdout_clipped, "stderr_clipped": stderr_clipped,
+                })
+            }
+            Ok(_) => serde_json::json!({"capability_probe_completed": true}),
+            Err(_) => serde_json::json!({"executor_failed": true, "effects_uncertain": true}),
+        };
+        let content = serde_json::json!({
+            "action_id": outcome.action_id, "attempt": outcome.marker,
+            "automatic_replay": false, "result": evidence,
+            "direct_workload_cleanup_verified": outcome.direct_workload_cleanup_verified,
+        })
+        .to_string();
+        let source = ContextSourceKind::TranscriptTool;
+        let label = "late native shell result after interruption";
+        let block = mez_agent::ContextBlock::reference_event(source, label, content.clone());
+        let record = mez_agent::ContextBlockRecord::allocate(&block)?;
+        let event = TranscriptContextEvent::execution_block(source, label, content)
+            .ok_or_else(|| MezError::invalid_state("late shell evidence cannot be encoded"))?;
+        let entry = TranscriptEntry {
+            conversation_id: turn.conversation_id.clone(),
+            sequence: 1,
+            created_at_unix_seconds: current_unix_seconds().max(1),
+            role: TranscriptRole::System,
+            turn_id: turn.turn_id.clone(),
+            agent_id: turn.agent_id.clone(),
+            pane_id: turn.pane_id.clone(),
+            content: mez_agent::transcript::TranscriptContextRecord::new(event, record, None)?
+                .to_transcript_content()?,
+        };
+        Ok(RuntimeBookkeepingCandidate {
+            generation: 0,
+            checked_source: None,
+            turn: turn.clone(),
+            read,
+            persistence_key: (turn.conversation_id.clone(), turn.turn_id.clone()),
+            entries: vec![entry],
+            append_proposal: None,
+            terminal_append_required: true,
+            detached_native_diagnostic: true,
+            awaiting_terminal_append: false,
+            directory: None,
+            blocked: false,
+            failure: None,
+            publication_failure: None,
+        })
     }
 
     /// Adds fixed-schema safe runtime evidence through the existing typed SYSTEM
@@ -1177,6 +1261,7 @@ impl RuntimeSessionService {
                                     | mez_agent::AgentTurnState::Interrupted
                             ),
                     )?,
+                    detached_native_diagnostic: false,
                     awaiting_terminal_append: false,
                     directory,
                     blocked: false,
@@ -1244,6 +1329,7 @@ impl RuntimeSessionService {
                         entries: entries.clone(),
                         append_proposal: Some(batch.clone()),
                         terminal_append_required: true,
+                        detached_native_diagnostic: false,
                         awaiting_terminal_append: true,
                         directory: None,
                         blocked: false,
@@ -1463,6 +1549,7 @@ impl RuntimeSessionService {
                     append_proposal: None,
                     terminal_append_required: projection
                         .requires_terminal_append(&turn.conversation_id, true)?,
+                    detached_native_diagnostic: false,
                     awaiting_terminal_append: false,
                     directory: None,
                     blocked: false,
