@@ -634,12 +634,28 @@ impl RuntimeSessionService {
                 return Err(error);
             }
         };
-        let fence = self.claim_agent_remember_task_state(pane_id, task.clone());
+        let delivery = budget_owner
+            .as_ref()
+            .map(|_| crate::runtime::RuntimeCompactionDispatchDelivery::new());
+        let budget = budget_owner
+            .as_ref()
+            .zip(delivery.as_ref())
+            .map(|(owner, delivery)| {
+                (
+                    (
+                        owner.member.namespace.clone(),
+                        owner.member.root.as_str().to_owned(),
+                    ),
+                    delivery.observer(),
+                )
+            });
+        let fence = self.claim_agent_remember_task_state(pane_id, task.clone(), budget);
         if let Some(owner) = &mut budget_owner {
             owner.auxiliary_fence = Some(fence);
         }
         Ok(Some(RuntimeAgentRememberDispatch {
             budget_owner,
+            delivery,
             task,
             provider,
         }))

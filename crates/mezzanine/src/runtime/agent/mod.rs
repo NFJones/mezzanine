@@ -748,7 +748,7 @@ pub(crate) struct RuntimeAgentComponent {
     /// Durable-memory generation tasks claimed by provider workers.
     claimed_agent_remember_tasks: BTreeMap<String, token_budget::claim_fence::RememberClaim>,
     /// Issued memory expense is consumed by exact observation, never pane alone.
-    remember_accounting_owners: BTreeMap<String, project_accounting::AuxiliaryAccountingOwner>,
+    remember_accounting_owners: BTreeMap<String, project_accounting::RememberAccountingOwner>,
     /// Turn-less generated-title tasks waiting for provider dispatch.
     ///
     /// The map is keyed by conversation id, so at most one title request can be
@@ -4181,6 +4181,10 @@ impl RuntimeSessionService {
         &mut self,
         pane_id: impl Into<String>,
         task: RuntimeAgentRememberTask,
+        budget: Option<(
+            token_budget::activity::RootKey,
+            RuntimeCompactionDeliveryObserver,
+        )>,
     ) -> std::sync::Weak<std::sync::atomic::AtomicBool> {
         let pane_id = pane_id.into();
         if let Some(previous) = self.agent.claimed_agent_remember_tasks.get(&pane_id) {
@@ -4192,16 +4196,19 @@ impl RuntimeSessionService {
         self.agent
             .remember_accounting_owners
             .entry(task.observation_id.clone())
-            .or_insert_with(|| project_accounting::AuxiliaryAccountingOwner {
-                pane: task.pane_id.clone(),
-                conversation: task.conversation_id.clone(),
-                origin: task.accounting_origin.clone(),
-                model: ModelTokenUsageKey::new(
-                    &task.model_profile.provider,
-                    &task.model_profile.model,
-                ),
-                process,
-                observation: format!("remember:{}", task.observation_id),
+            .or_insert_with(|| project_accounting::RememberAccountingOwner {
+                provenance: project_accounting::AuxiliaryAccountingOwner {
+                    pane: task.pane_id.clone(),
+                    conversation: task.conversation_id.clone(),
+                    origin: task.accounting_origin.clone(),
+                    model: ModelTokenUsageKey::new(
+                        &task.model_profile.provider,
+                        &task.model_profile.model,
+                    ),
+                    process,
+                    observation: format!("remember:{}", task.observation_id),
+                },
+                budget,
             });
         self.agent.claimed_agent_remember_tasks.insert(
             pane_id,

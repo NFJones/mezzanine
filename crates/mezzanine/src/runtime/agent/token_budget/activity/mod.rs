@@ -736,6 +736,8 @@ impl RuntimeSessionService {
                 .values()
                 .any(|owner| owner.budget_root.as_ref() == Some(root))
             || self.agent.compaction_accounting_owners.values()
+                .any(|owner| owner.registered_budget_root() == Some(root))
+            || self.agent.remember_accounting_owners.values()
                 .any(|owner| owner.registered_budget_root() == Some(root));
         let filesystem = self.filesystem_budget_settlement_pending(root);
         let native_shell =
@@ -870,6 +872,12 @@ impl RuntimeSessionService {
                 .chain(
                     self.agent
                         .compaction_accounting_owners
+                        .values()
+                        .filter_map(|owner| owner.registered_budget_root()),
+                )
+                .chain(
+                    self.agent
+                        .remember_accounting_owners
                         .values()
                         .filter_map(|owner| owner.registered_budget_root()),
                 )

@@ -37,7 +37,7 @@ fn runtime_accounting_memory_cancelled_completion_retains_expense() {
         scope: mez_agent::memory::MemoryScope::Global,
         request: runtime_model_request_fixture_for_agent("memory", "agent-%1"),
     };
-    service.claim_agent_remember_task_state("%1", task);
+    service.claim_agent_remember_task_state("%1", task, None);
     service.fail_agent_remember_task("%1");
     service
         .agent_shell_store_mut()

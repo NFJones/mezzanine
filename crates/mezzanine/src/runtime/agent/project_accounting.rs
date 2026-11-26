@@ -49,6 +49,24 @@ pub(super) struct AuxiliaryAccountingOwner {
     pub(super) observation: String,
 }
 
+/// An exact remember observation with optional original budget provenance.
+#[derive(Debug, Clone)]
+pub(super) struct RememberAccountingOwner {
+    pub(super) provenance: AuxiliaryAccountingOwner,
+    pub(super) budget: Option<(
+        super::token_budget::activity::RootKey,
+        super::RuntimeCompactionDeliveryObserver,
+    )>,
+}
+
+impl RememberAccountingOwner {
+    /// Unregistered replies cannot supply positive settlement evidence.
+    pub(super) fn registered_budget_root(&self) -> Option<&super::token_budget::activity::RootKey> {
+        let (root, delivery) = self.budget.as_ref()?;
+        delivery.producer_registered().then_some(root)
+    }
+}
+
 /// One compaction dispatch's existing expense owner and reported wire prefix.
 /// Receipt IDs live only until this issued generation settles. The bounded
 /// compaction work graph bounds the number of concrete requests in a dispatch.
@@ -386,13 +404,13 @@ impl RuntimeSessionService {
             .agent
             .remember_accounting_owners
             .get(observation)
-            .filter(|task| task.pane == pane)
+            .filter(|owner| owner.provenance.pane == pane)
             .cloned()
         else {
             return;
         };
         self.agent.remember_accounting_owners.remove(observation);
-        self.record_auxiliary_usage(task, usage);
+        self.record_auxiliary_usage(task.provenance, usage);
     }
 
     /// Settles consumed auxiliary evidence without publishing response content.

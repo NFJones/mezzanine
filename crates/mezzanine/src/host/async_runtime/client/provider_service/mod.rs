@@ -2958,6 +2958,7 @@ async fn execute_runtime_agent_remember_dispatch_with_allowance(
         budget_owner: _budget_owner,
         task,
         provider,
+        ..
     } = dispatch;
     if let Some(owner) = &_budget_owner {
         owner.validate_request(&task.conversation_id)?;

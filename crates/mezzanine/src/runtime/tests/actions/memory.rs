@@ -358,7 +358,7 @@ fn runtime_agent_remember_usage_does_not_replace_execution_context_usage() {
     let task = service
         .take_pending_agent_remember_task("%1")
         .expect("queued remember task should be available before completion");
-    service.claim_agent_remember_task_state("%1", task);
+    service.claim_agent_remember_task_state("%1", task, None);
     let remember_usage = mez_agent::ModelTokenUsage {
         input_tokens: 40,
         output_tokens: 5,

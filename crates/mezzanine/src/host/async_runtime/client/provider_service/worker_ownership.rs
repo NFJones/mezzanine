@@ -56,7 +56,7 @@ pub(super) enum ProviderWorkerOwner {
     /// Exact completion and optional actual dispatch delivery witness.
     Compaction(String, u64, Option<RuntimeCompactionDeliveryObserver>),
     /// Exact memory completion destination.
-    Remember(String, String),
+    Remember(String, String, Option<RuntimeCompactionDeliveryObserver>),
     /// Exact optional title completion destination.
     Title(String, String),
 }
@@ -90,6 +90,10 @@ impl ProviderWorkerOwner {
         Self::Remember(
             dispatch.task.pane_id.clone(),
             dispatch.task.observation_id.clone(),
+            dispatch
+                .delivery
+                .as_ref()
+                .map(|delivery| delivery.observer()),
         )
     }
 
@@ -110,7 +114,7 @@ impl ProviderWorkerOwner {
             Self::Compaction(pane, generation, _) => {
                 ProviderObservationOwner::Compaction(pane.clone(), *generation)
             }
-            Self::Remember(_, observation) => {
+            Self::Remember(_, observation, _) => {
                 ProviderObservationOwner::Remember(observation.clone())
             }
             Self::Title(_, attempt) => ProviderObservationOwner::Title(attempt.clone()),
@@ -143,7 +147,7 @@ impl ProviderWorkerOwner {
                     provider_raw_text: None,
                 })
             }
-            Self::Remember(pane, observation) => {
+            Self::Remember(pane, observation, _) => {
                 RuntimeEvent::AgentRemember(AgentRememberEvent::Failed {
                     pane_id: pane.clone(),
                     observation_id: observation.clone(),
@@ -328,7 +332,8 @@ where
 {
     if let Some(
         ProviderWorkerOwner::Compaction(_, _, Some(delivery))
-        | ProviderWorkerOwner::Inference(_, _, _, Some(delivery)),
+        | ProviderWorkerOwner::Inference(_, _, _, Some(delivery))
+        | ProviderWorkerOwner::Remember(_, _, Some(delivery)),
     ) = request.as_ref()
     {
         let registration = delivery.reserve_producer()?;

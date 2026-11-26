@@ -99,6 +99,7 @@ async fn qualify(disposition: Disposition) {
         BudgetLimits::default()
     })
     .await;
+    let activity_turn = dispatch.turn.turn_id.clone();
     drop(dispatch);
     let primary = service
         .session()
@@ -263,7 +264,10 @@ async fn qualify(disposition: Disposition) {
         crate::host::async_runtime::AsyncRuntimeSessionActor::new(service, Default::default())
             .unwrap();
     let waiter = handle.clone();
-    let worker = tokio::spawn(monitor_runtime_agent_remember_dispatch(
+    let mut workers = tokio::task::JoinSet::new();
+    let mut owners = Default::default();
+    let owner = ProviderWorkerOwner::remember(&dispatch);
+    let monitor = monitor_runtime_agent_remember_dispatch(
         handle.clone(),
         "%1".into(),
         dispatch,
@@ -280,9 +284,10 @@ async fn qualify(disposition: Disposition) {
                 },
             )
         },
-    ));
+    );
+    let worker = spawn_owned_agent_provider_worker(&mut workers, &mut owners, Some(owner), monitor)
+        .expect("original remember monitor must register");
     let control = async {
-        let mut worker = worker;
         let retained_original = if held {
             let parked = tokio::time::timeout(
                 Duration::from_secs(if allowance_test { 10 } else { 5 }),
@@ -414,11 +419,36 @@ async fn qualify(disposition: Disposition) {
         } else {
             None
         };
-        let result = tokio::time::timeout(Duration::from_secs(15), &mut worker).await;
+        let result = tokio::time::timeout(Duration::from_secs(15), async {
+            workers
+                .join_next()
+                .await
+                .expect("original remember monitor missing")
+        })
+        .await;
         if result.is_err() {
-            worker.abort();
-            let _ = worker.await;
+            workers.abort_all();
+            let _ = workers.join_next().await;
         }
+        // Keep the actual joined response outside actor ingress while probing
+        // its original root. Report failures after the existing teardown.
+        let stopped_root = if disposition == Disposition::IssuedStop
+            && let Ok(Ok(Ok(Some((event, _))))) = &result
+        {
+            Some(
+                Box::pin(observe_stopped_remember_root(
+                    &handle,
+                    &store,
+                    &primary,
+                    &member,
+                    &activity_turn,
+                    event,
+                ))
+                .await,
+            )
+        } else {
+            None
+        };
         let retained: Vec<_> = drains.lock().unwrap().values().cloned().collect();
         let cleanup = tokio::time::timeout(Duration::from_secs(10), async {
             for drain in &retained {
@@ -440,9 +470,16 @@ async fn qualify(disposition: Disposition) {
             .await
             .unwrap();
         handle.shutdown().await.unwrap();
-        (result, cleanup, served, stop_result, retained_original)
+        (
+            result,
+            cleanup,
+            served,
+            stop_result,
+            retained_original,
+            stopped_root,
+        )
     };
-    let ((result, cleanup, served, stop_result, retained_original), mut exit) =
+    let ((result, cleanup, served, stop_result, retained_original, stopped_root), mut exit) =
         tokio::join!(control, actor.run());
     exit.service.terminate_all_pane_processes().unwrap();
     let known = store.budget_account(&member.root).unwrap().known;
@@ -464,6 +501,12 @@ async fn qualify(disposition: Disposition) {
     );
     if let Some(result) = stop_result {
         result.expect("physical send did not reach the server");
+    }
+    if let Some(probe) = stopped_root {
+        assert!(
+            probe.unwrap(),
+            "the stopped remember request owes original-root accounting until its joined result reaches the actor"
+        );
     }
     let completion = result
         .expect("original remember worker timed out")
@@ -540,6 +583,63 @@ async fn qualify(disposition: Disposition) {
             RuntimeEvent::AgentRemember(AgentRememberEvent::Completed { .. })
         ));
     }
+}
+
+async fn observe_stopped_remember_root(
+    handle: &AsyncRuntimeSessionHandle,
+    store: &TokenUsageStore,
+    primary: &mez_core::ids::ClientId,
+    member: &BudgetMembership,
+    turn: &str,
+    event: &RuntimeEvent,
+) -> Result<bool> {
+    let joined_usage = store.budget_account(&member.root)?.known;
+    publish_policy(
+        store,
+        "remember-joined-stop",
+        'c',
+        BudgetLimits {
+            input: mez_agent::token_budget::TokenLimit::Limited(joined_usage.input),
+            output: mez_agent::token_budget::TokenLimit::Unlimited,
+        },
+    )
+    .await;
+    let refreshed = handle.refresh_completion_budget_activity(turn).await?;
+    let exhausted = handle
+        .budget_activity_has_only_numeric_hold_for_tests(turn)
+        .await?;
+    handle
+        .execute_terminal_command(primary.clone(), "list-panes".into())
+        .await?;
+    let pinned = handle
+        .sweep_parked_provider_budget_activity_for_tests(member.clone())
+        .await?;
+    for _ in 0..2 {
+        let mut batch = crate::runtime::RuntimeEventBatch::default();
+        batch.push(event.clone());
+        if handle.submit_runtime_events(batch).await?.applied != 0 {
+            return Err(MezError::invalid_state(
+                "stopped remember result adopted content",
+            ));
+        }
+    }
+    let refreshed_after = handle.refresh_completion_budget_activity(turn).await?;
+    let still_pinned = handle
+        .sweep_parked_provider_budget_activity_for_tests(member.clone())
+        .await?;
+    if !refreshed
+        || !exhausted
+        || !refreshed_after
+        || still_pinned
+        || joined_usage.input != 11
+        || joined_usage.output != 3
+        || store.budget_account(&member.root)?.known != joined_usage
+    {
+        return Err(MezError::invalid_state(
+            "joined remember settlement control failed",
+        ));
+    }
+    Ok(pinned)
 }
 
 pub(super) async fn publish_policy(

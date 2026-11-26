@@ -1484,6 +1484,8 @@ pub struct RuntimeAgentRememberTask {
 pub struct RuntimeAgentRememberDispatch {
     /// Original account and actual binding holder retained until request retirement.
     pub(crate) budget_owner: Option<super::RuntimeBudgetRequestOwner>,
+    /// Original budgeted dispatch's pre-poll producer registration.
+    pub(crate) delivery: Option<super::RuntimeCompactionDispatchDelivery>,
     /// Remember task metadata and provider request.
     pub task: RuntimeAgentRememberTask,
     /// Provider used to execute the memory-generation request.
