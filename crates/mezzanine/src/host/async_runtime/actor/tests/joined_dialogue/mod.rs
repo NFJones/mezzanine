@@ -282,6 +282,25 @@ async fn actor_fixture_with_lifetime(
     std::collections::BTreeSet<u64>,
     mez_core::ids::ClientId,
 ) {
+    let saved = lifetime == mez_agent::SubagentLifetime::Persistent;
+    Box::pin(actor_fixture_with_storage(
+        capacity, siblings, lifetime, saved,
+    ))
+    .await
+}
+
+async fn actor_fixture_with_storage(
+    capacity: usize,
+    siblings: Vec<AgentAction>,
+    lifetime: mez_agent::SubagentLifetime,
+    saved: bool,
+) -> (
+    DialogueActor,
+    mez_agent::AgentTurnRecord,
+    mez_agent::AgentTurnRecord,
+    std::collections::BTreeSet<u64>,
+    mez_core::ids::ClientId,
+) {
     use crate::config::{ConfigFormat, ConfigLayer, ConfigScope};
     let mut service = crate::test_support::runtime::RuntimeServiceFixture::new().build();
     let root = std::env::temp_dir().join(format!(
@@ -289,7 +308,7 @@ async fn actor_fixture_with_lifetime(
         crate::storage::token_usage::new_token_usage_event_id()
     ));
     service.set_config_root(root.clone());
-    if lifetime == mez_agent::SubagentLifetime::Persistent {
+    if saved {
         service.set_agent_transcript_store(crate::storage::transcript::AgentTranscriptStore::new(
             root.join("transcripts"),
         ));

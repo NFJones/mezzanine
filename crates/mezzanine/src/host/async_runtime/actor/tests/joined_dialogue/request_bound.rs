@@ -364,6 +364,13 @@ async fn admit_receipts(actor: &mut DialogueActor) {
 /// fork preparation. Other persistence families are outside this worker seam;
 /// they cannot manufacture a provider settlement or grant a request dependency.
 pub(super) async fn settle_provider_work(actor: &mut DialogueActor) -> usize {
+    Box::pin(settle_provider_work_observing_child(actor, None)).await
+}
+
+async fn settle_provider_work_observing_child(
+    actor: &mut DialogueActor,
+    mut expected: Option<(&str, u64)>,
+) -> usize {
     let mut settled = 0;
     for _ in 0..8 {
         admit_receipts(actor).await;
@@ -378,6 +385,14 @@ pub(super) async fn settle_provider_work(actor: &mut DialogueActor) -> usize {
                 .await
                 .unwrap()
                 .unwrap();
+                let child = expected
+                    .filter(|(turn, generation)| {
+                        *turn == outcome.turn.turn_id && *generation == outcome.generation
+                    })
+                    .map(|(turn, _)| turn);
+                if let Some(turn) = child {
+                    assert!(actor.service.has_joined_subagent_dependency(turn));
+                }
                 let mut batch = RuntimeEventBatch::new();
                 batch.push(RuntimeEvent::AgentProvider(
                     AgentProviderEvent::PersistenceSettled {
@@ -392,10 +407,18 @@ pub(super) async fn settle_provider_work(actor: &mut DialogueActor) -> usize {
                         .applied,
                     1
                 );
+                if let Some(turn) = child {
+                    assert!(!actor.service.has_joined_subagent_dependency(turn));
+                    expected = None;
+                }
                 settled += 1;
             }
         }
         if !found {
+            assert!(
+                expected.is_none(),
+                "original child persistence event was not applied"
+            );
             return settled;
         }
     }
@@ -503,14 +526,7 @@ fn assert_outcome(
 /// Budget exhaustion fences reacquisition, not settlement of an accepted reply.
 #[tokio::test(flavor = "current_thread")]
 async fn request_bound_actor_exhausted_root_settles_original_reply_without_reacquiring() {
-    use crate::storage::token_usage::TokenUsageStore;
-    use crate::storage::token_usage::budget::operations::BudgetPolicyOperation;
-    use crate::storage::token_usage::budget::policy_projection::{
-        BudgetConfigPolicy, BudgetPolicyPublication,
-    };
     use mez_agent::messaging::{Envelope, MessageScope, Recipient};
-    use mez_agent::token_budget::{BudgetLimits, BudgetOverride, BudgetReceiptId, TokenLimit};
-    use std::os::unix::fs::PermissionsExt;
 
     let (mut actor, parent, _, mut generations, _) = Box::pin(actor_fixture_with_lifetime(
         2,
@@ -540,6 +556,72 @@ async fn request_bound_actor_exhausted_root_settles_original_reply_without_reacq
         actor.service.tracked_message_request_usage(),
         ((0, 0, 0), 0)
     );
+
+    Box::pin(exhaust_original_root(&mut actor, &parent)).await;
+    let now = async_runtime_current_unix_millis();
+    actor
+        .service
+        .message_service_mut()
+        .accept_at_with_scope(
+            &peer.agent_id,
+            Envelope {
+                protocol: "mmp/1",
+                id: "original-reply-under-budget-hold".into(),
+                message_type: "send".into(),
+                time: format!("fixture:{now}"),
+                sender: peer.clone(),
+                recipient: Recipient::Agent(AgentId::opaque(parent.agent_id.clone()).unwrap()),
+                correlation_id: Some(message),
+                ttl_ms: None,
+                content_type: "text/plain; charset=utf-8".into(),
+                payload: "ORIGINAL_ANSWER_WHILE_EXHAUSTED".into(),
+                extension_fields: Vec::new(),
+            },
+            MessageScope::Session,
+            now,
+        )
+        .unwrap();
+    for _ in 0..2 {
+        actor
+            .service
+            .deliver_pending_runtime_agent_messages(now)
+            .unwrap();
+    }
+    assert_outcome(&actor, &parent, "reply", true);
+    let context = &actor.service.agent_turn_contexts()[&parent.turn_id];
+    assert_eq!(
+        context
+            .blocks()
+            .iter()
+            .filter(|b| b.content.contains("ORIGINAL_ANSWER_WHILE_EXHAUSTED"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        context
+            .blocks()
+            .iter()
+            .filter(|b| b.label.starts_with("request-handoff:"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        actor.service.tracked_message_request_usage(),
+        ((0, 0, 0), 0)
+    );
+    Box::pin(assert_budget_held_reacquisition(&mut actor, &parent)).await;
+}
+
+/// Installs a real numeric hold without changing the original conversation or
+/// pretending that the work issued before test assembly was budget-accounted.
+async fn exhaust_original_root(actor: &mut DialogueActor, parent: &mez_agent::AgentTurnRecord) {
+    use crate::storage::token_usage::TokenUsageStore;
+    use crate::storage::token_usage::budget::operations::BudgetPolicyOperation;
+    use crate::storage::token_usage::budget::policy_projection::{
+        BudgetConfigPolicy, BudgetPolicyPublication,
+    };
+    use mez_agent::token_budget::{BudgetLimits, BudgetOverride, BudgetReceiptId, TokenLimit};
+    use std::os::unix::fs::PermissionsExt;
 
     std::fs::set_permissions(&actor.1, std::fs::Permissions::from_mode(0o700)).unwrap();
     let store = TokenUsageStore::new(actor.1.join("usage.sqlite"));
@@ -614,58 +696,12 @@ async fn request_bound_actor_exhausted_root_settles_original_reply_without_reacq
             output: TokenLimit::Unlimited
         })
     );
+}
 
-    let now = async_runtime_current_unix_millis();
-    actor
-        .service
-        .message_service_mut()
-        .accept_at_with_scope(
-            &peer.agent_id,
-            Envelope {
-                protocol: "mmp/1",
-                id: "original-reply-under-budget-hold".into(),
-                message_type: "send".into(),
-                time: format!("fixture:{now}"),
-                sender: peer.clone(),
-                recipient: Recipient::Agent(AgentId::opaque(parent.agent_id.clone()).unwrap()),
-                correlation_id: Some(message),
-                ttl_ms: None,
-                content_type: "text/plain; charset=utf-8".into(),
-                payload: "ORIGINAL_ANSWER_WHILE_EXHAUSTED".into(),
-                extension_fields: Vec::new(),
-            },
-            MessageScope::Session,
-            now,
-        )
-        .unwrap();
-    for _ in 0..2 {
-        actor
-            .service
-            .deliver_pending_runtime_agent_messages(now)
-            .unwrap();
-    }
-    assert_outcome(&actor, &parent, "reply", true);
-    let context = &actor.service.agent_turn_contexts()[&parent.turn_id];
-    assert_eq!(
-        context
-            .blocks()
-            .iter()
-            .filter(|b| b.content.contains("ORIGINAL_ANSWER_WHILE_EXHAUSTED"))
-            .count(),
-        1
-    );
-    assert_eq!(
-        context
-            .blocks()
-            .iter()
-            .filter(|b| b.label.starts_with("request-handoff:"))
-            .count(),
-        1
-    );
-    assert_eq!(
-        actor.service.tracked_message_request_usage(),
-        ((0, 0, 0), 0)
-    );
+async fn assert_budget_held_reacquisition(
+    actor: &mut DialogueActor,
+    parent: &mez_agent::AgentTurnRecord,
+) {
     assert_eq!(
         actor
             .service
@@ -692,14 +728,77 @@ async fn request_bound_actor_exhausted_root_settles_original_reply_without_reacq
     assert!(
         !Box::pin(
             actor.handle_request(AsyncRuntimeRequest::PrepareConfiguredAgentProviderTask {
-                agent_id: AgentId::opaque(parent.agent_id).unwrap(),
-                turn_id: parent.turn_id,
+                agent_id: AgentId::opaque(parent.agent_id.clone()).unwrap(),
+                turn_id: parent.turn_id.clone(),
                 reply,
             })
         )
         .await
     );
     assert!(receiver.await.unwrap().unwrap().is_none());
+}
+
+/// Original task completion must settle the spawn action without interpreting
+/// that dependency result as a grant to run its exhausted parent.
+#[tokio::test(flavor = "current_thread")]
+async fn joined_dialogue_actor_exhausted_parent_settles_original_task() {
+    let (mut actor, parent, child, _, _) = Box::pin(actor_fixture_with_storage(
+        2,
+        Vec::new(),
+        mez_agent::SubagentLifetime::Task,
+        true,
+    ))
+    .await;
+    let dispatch = Box::pin(claim(&mut actor, &child)).await;
+    let execution = Box::pin(execute(
+        &dispatch,
+        &response(vec![done(
+            "budget-child-final",
+            "ORIGINAL_JOINED_RESULT_WHILE_EXHAUSTED",
+        )]),
+    ))
+    .await;
+    assert!(actor.service.has_joined_subagent_dependency(&child.turn_id));
+    Box::pin(exhaust_original_root(&mut actor, &parent)).await;
+    assert!(actor.service.has_joined_subagent_dependency(&child.turn_id));
+    assert_eq!(
+        Box::pin(complete(&mut actor, &dispatch, execution.clone())).await,
+        1
+    );
+    assert_eq!(
+        Box::pin(complete(&mut actor, &dispatch, execution)).await,
+        0
+    );
+    // In saved mode the accepted provider response still owns its original
+    // transcript/persistence handoff. Settlement must run while the hold stays active.
+    assert!(actor.service.has_joined_subagent_dependency(&child.turn_id));
+    let generation = actor
+        .service
+        .agent_provider_persistence_generation(&child.turn_id)
+        .expect("original child owns a pending persistence generation");
+    Box::pin(settle_provider_work_observing_child(
+        &mut actor,
+        Some((&child.turn_id, generation)),
+    ))
+    .await;
+    assert!(!actor.service.has_joined_subagent_dependency(&child.turn_id));
+    assert!(!actor.service.agent_provider_task_is_owned(&child.turn_id));
+    let context = &actor.service.agent_turn_contexts()[&parent.turn_id];
+    let results: Vec<_> = context
+        .blocks()
+        .iter()
+        .filter(|block| {
+            block.source == mez_agent::ContextSourceKind::ActionResult
+                && block.label == "action result actor-spawn"
+        })
+        .collect();
+    assert_eq!(results.len(), 1);
+    assert!(
+        results[0]
+            .content
+            .contains("ORIGINAL_JOINED_RESULT_WHILE_EXHAUSTED")
+    );
+    Box::pin(assert_budget_held_reacquisition(&mut actor, &parent)).await;
 }
 
 /// Requires successful useful work from the actual settled worker result,
