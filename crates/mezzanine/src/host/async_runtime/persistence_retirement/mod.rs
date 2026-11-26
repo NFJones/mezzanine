@@ -341,6 +341,16 @@ impl PersistenceServiceRetirement {
     }
 
     #[cfg(test)]
+    pub(super) fn watch_provider_phase_offers_for_tests(&self, turn: String) {
+        self.0.work.provider_phase.watch_offers_for_tests(turn);
+    }
+
+    #[cfg(test)]
+    pub(super) fn provider_phase_offers_for_tests(&self) -> (Option<u64>, usize) {
+        self.0.work.provider_phase.offers_for_tests()
+    }
+
+    #[cfg(test)]
     pub(super) fn abort_provider_phase_for_tests(&self) {
         self.0.work.provider_phase.abort_for_tests();
     }

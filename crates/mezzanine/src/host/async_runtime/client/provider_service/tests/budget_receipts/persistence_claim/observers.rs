@@ -11,20 +11,20 @@ use crate::host::async_runtime::persistence_retirement::PersistenceServiceRetire
 #[tokio::test]
 async fn budget_persistence_observer_loss_preserves_reserved_query_and_execution() {
     for cancel in [false, true] {
-        Box::pin(qualify(cancel, false, false, false)).await;
+        Box::pin(qualify(cancel, false, false, false, false)).await;
     }
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn budget_persistence_driver_loss_does_not_abandon_reserved_query() {
-    Box::pin(qualify(false, true, false, false)).await;
+    Box::pin(qualify(false, true, false, false, false)).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn budget_persistence_driver_and_actor_loss_retain_issued_outcome() {
-    Box::pin(qualify(false, true, true, false)).await;
+    Box::pin(qualify(false, true, true, false, false)).await;
 }
 
 /// The enclosing phase can disappear after issuance, while the original
@@ -34,20 +34,44 @@ async fn budget_persistence_driver_and_actor_loss_retain_issued_outcome() {
 async fn budget_persistence_phase_loss_must_join_original_executor() {
     // Keep scenario construction out of this wrapper's poll frame: each
     // scenario already polls the real actor and original worker owners.
-    Box::pin(qualify(false, true, true, true)).await;
-    Box::pin(qualify(false, false, false, true)).await;
+    Box::pin(qualify(false, true, true, true, false)).await;
+    Box::pin(qualify(false, false, false, true, false)).await;
 }
 
-async fn qualify(cancel: bool, abort_driver: bool, lose_actor: bool, abort_phase: bool) {
+/// Stop revokes live adoption, not the SQLite action already owned by the writer.
+#[tokio::test]
+async fn budget_persistence_stop_drains_original_in_flight_executor() {
+    Box::pin(qualify(false, false, false, false, true)).await;
+}
+
+async fn qualify(
+    cancel: bool,
+    abort_driver: bool,
+    lose_actor: bool,
+    abort_phase: bool,
+    stop_issued: bool,
+) {
     let Prepared {
         mut service,
         dispatch,
         store,
-        member: _,
+        member,
         mut root,
     } = prepared_case(BudgetLimits::default()).await;
     let path = root.0.as_ref().unwrap().clone();
     service.set_config_root(path.clone());
+    let primary = stop_issued.then(|| {
+        // Keep archive retention from masking the issued SQLite pin.
+        service.set_storeless_turn_history_for_tests(dispatch.turn.turn_id.clone());
+        service
+            .session()
+            .clients()
+            .iter()
+            .find(|client| service.session().is_attached_primary(&client.id))
+            .unwrap()
+            .id
+            .clone()
+    });
     let response = execution(&dispatch).await;
     let (handle, mut actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
     let history = actor.retain_history_workers_for_tests();
@@ -94,6 +118,9 @@ async fn qualify(cancel: bool, abort_driver: bool, lose_actor: bool, abort_phase
             .await
             .unwrap();
         let writer = PersistenceServiceRetirement::new(handle.clone(), Default::default());
+        if stop_issued {
+            writer.watch_provider_phase_offers_for_tests(original.turn.turn_id.clone());
+        }
         let dependency = writer.dependency().unwrap();
         let observed = writer.clone();
         let mut wrapper = tokio::spawn(async move { observed.run_wrapper().await });
@@ -148,7 +175,7 @@ async fn qualify(cancel: bool, abort_driver: bool, lose_actor: bool, abort_phase
         .await;
         // Release the original transaction even after a caught assertion. Only
         // then return the other original descriptors and retire the SAME driver.
-        let executor_lock = (lose_actor || abort_phase).then(|| {
+        let executor_lock = (lose_actor || abort_phase || stop_issued).then(|| {
             let lock = rusqlite::Connection::open(path.join("memory.sqlite")).unwrap();
             lock.execute_batch("PRAGMA journal_mode=WAL; BEGIN IMMEDIATE;")
                 .unwrap();
@@ -158,6 +185,42 @@ async fn qualify(cancel: bool, abort_driver: bool, lose_actor: bool, abort_phase
         drop(lock);
         handle.queue_runtime_side_effects(effects).await.unwrap();
         let publication = std::panic::AssertUnwindSafe(async {
+            if let Some(primary) = &primary {
+                let turn = &dispatch.turn.turn_id;
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !original.issuance.claimed() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("original executor must issue before Stop");
+                limit(&store, &member, TokenLimit::Limited(0), TokenLimit::Unlimited).await;
+                handle
+                    .execute_agent_shell_command(primary.clone(), "/stop".into())
+                    .await
+                    .unwrap();
+                assert!(!handle.agent_turn_is_running(turn).await.unwrap());
+                for _ in 0..2 {
+                    assert!(handle.refresh_completion_budget_activity(turn).await.unwrap());
+                }
+                let notice = format!(
+                    "session token budget draining; root {}; original SQLite action settlement pending",
+                    member.root.as_str()
+                );
+                let rendered = super::super::waiting::budget_notice_text(&handle).await;
+                let normalized = rendered.split_whitespace().filter(|word| *word != "│")
+                    .collect::<Vec<_>>().join(" ");
+                assert_eq!(normalized.matches(&notice).count(), 1, "{rendered}");
+                assert!(handle.sweep_parked_provider_budget_activity_for_tests(member.clone()).await.unwrap());
+                handle.execute_terminal_command(primary.clone(), "list-panes".into()).await.unwrap();
+                assert!(!writer.provider_phase_joined_for_tests());
+                let lock = executor_lock.as_ref().unwrap();
+                // The held writer transaction excludes a committed action.
+                let table: i64 = lock.query_row(
+                    "SELECT COUNT(*) FROM sqlite_schema WHERE name = 'memory_records'", [], |row| row.get(0),
+                ).unwrap();
+                assert_eq!(table, 0);
+            }
             if lose_actor || abort_phase {
                 tokio::time::timeout(Duration::from_secs(5), async {
                     while original.issuance.unclaimed() {
@@ -232,7 +295,18 @@ async fn qualify(cancel: bool, abort_driver: bool, lose_actor: bool, abort_phase
                 .query_row("SELECT COUNT(*) FROM memory_records", [], |row| row.get(0))
                 .unwrap();
             assert_eq!(count, 1, "one original memory effect");
-            if abort_driver || abort_phase {
+            if stop_issued {
+                assert!(writer.provider_phase_joined_for_tests());
+                assert_eq!(
+                    writer.provider_phase_offers_for_tests(),
+                    (Some(original.generation), 1),
+                    "writer must receive only the original phase, including refused offers"
+                );
+                assert!(!path.join("issues.sqlite").exists());
+                assert!(!handle.drain_persistence_side_effects(128).await.unwrap().iter().any(|effect| matches!(effect,
+                    RuntimeSideEffect::SettleAgentProviderPersistence { work }
+                        if work.turn.turn_id == dispatch.turn.turn_id)));
+            } else if abort_driver || abort_phase {
                 // Only the admitted phase finishes. Driver loss cannot start
                 // the later unissued issue phase or infer a clean full drain.
                 assert!(!path.join("issues.sqlite").exists());
@@ -302,7 +376,7 @@ async fn qualify(cancel: bool, abort_driver: bool, lose_actor: bool, abort_phase
                                 if turn_id == &dispatch.turn.turn_id
                         ))
                         .count(),
-                    usize::from(!abort_driver && !abort_phase),
+                    usize::from(!abort_driver && !abort_phase && !stop_issued),
                     "original result adoption must produce exactly one continuation"
                 );
             }

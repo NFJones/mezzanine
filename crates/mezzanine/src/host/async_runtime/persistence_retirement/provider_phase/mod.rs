@@ -64,7 +64,17 @@ impl Phase {
 /// first await. A failed phase prevents replacement, retaining its exact source
 /// and publication evidence until this original writer owner is retired.
 #[derive(Default)]
-pub(in crate::host::async_runtime) struct ProviderPhaseCustody(Mutex<Option<Arc<Phase>>>);
+pub(in crate::host::async_runtime) struct ProviderPhaseCustody(
+    Mutex<Option<Arc<Phase>>>,
+    #[cfg(test)] Mutex<Option<PhaseOffers>>,
+);
+
+#[cfg(test)]
+struct PhaseOffers {
+    turn: String,
+    first_generation: Option<u64>,
+    count: usize,
+}
 
 impl ProviderPhaseCustody {
     pub(in crate::host::async_runtime) async fn execute(
@@ -72,6 +82,14 @@ impl ProviderPhaseCustody {
         handle: &AsyncRuntimeSessionHandle,
         work: Box<RuntimeAgentProviderPersistenceWork>,
     ) -> Result<PhaseReport> {
+        // Observe descriptors before admission can refuse them without an event.
+        #[cfg(test)]
+        if let Some(offers) = self.1.lock().unwrap().as_mut()
+            && offers.turn == work.turn.turn_id
+        {
+            offers.first_generation.get_or_insert(work.generation);
+            offers.count = offers.count.saturating_add(1);
+        }
         let phase = {
             let mut slot = self
                 .0
@@ -136,6 +154,24 @@ impl ProviderPhaseCustody {
     #[cfg(test)]
     pub(in crate::host::async_runtime) async fn retire_for_tests(&self) -> Result<()> {
         self.retire().await
+    }
+
+    #[cfg(test)]
+    pub(super) fn watch_offers_for_tests(&self, turn: String) {
+        let mut offers = self.1.lock().unwrap();
+        assert!(offers.is_none());
+        *offers = Some(PhaseOffers {
+            turn,
+            first_generation: None,
+            count: 0,
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn offers_for_tests(&self) -> (Option<u64>, usize) {
+        let offers = self.1.lock().unwrap();
+        let offers = offers.as_ref().expect("phase offer watcher not installed");
+        (offers.first_generation, offers.count)
     }
 
     #[cfg(test)]
