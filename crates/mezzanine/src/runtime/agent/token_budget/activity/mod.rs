@@ -838,6 +838,16 @@ impl RuntimeSessionService {
                 .chain(self.pending_budget_joined_result_roots())
                 .cloned(),
         );
+        // The retained response owns a result even after accounting reached
+        // its terminal receipt and while the same claim is reacquired.
+        roots.extend(
+            self.agent
+                .budget_memberships
+                .provider_waits
+                .values()
+                .filter_map(super::provider_wait::ProviderWait::settled_budget_member)
+                .map(key),
+        );
         let budgets = &mut self.agent.budget_memberships;
         budgets.activity.retain(|root, state| {
             roots.contains(root)

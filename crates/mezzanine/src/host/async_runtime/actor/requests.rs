@@ -3260,6 +3260,19 @@ impl AsyncRuntimeSessionActor {
                 false
             }
             #[cfg(test)]
+            AsyncRuntimeRequest::SweepParkedProviderBudgetActivityForTests { member, reply } => {
+                drop(self.service.fill_budget_activity_metadata_for_tests(false));
+                assert_eq!(
+                    self.service.budget_activity_metadata_count_for_tests(),
+                    4096
+                );
+                let retained = self
+                    .service
+                    .sweep_budget_activity_without_membership_for_tests(&member);
+                let _ = reply.send(retained);
+                false
+            }
+            #[cfg(test)]
             AsyncRuntimeRequest::BudgetActivityObservedLimitsForTests { turn_id, reply } => {
                 let _ = reply.send(
                     self.service

@@ -2275,6 +2275,11 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
                     assert_eq!(text.matches("session token budget hold").count(), usize::from(late_draining), "{text}");
                 }
             }
+            if mode == CompletionCase::Release {
+                assert!(Box::pin(handle.refresh_completion_budget_activity(&turn)).await.unwrap());
+                assert!(handle.sweep_parked_provider_budget_activity_for_tests(member.clone()).await.unwrap(),
+                    "the original parked result must pin its root independently of membership");
+            }
             if counter.exists() || handle.drain_runtime_side_effects(256).await.unwrap().iter().any(|effect| matches!(effect,
                 crate::runtime::RuntimeSideEffect::DispatchNativeShellAction { turn_id, .. } if turn_id == &turn
             )) {

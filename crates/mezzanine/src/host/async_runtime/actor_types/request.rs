@@ -1048,6 +1048,11 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
         reply: oneshot::Sender<bool>,
     },
     #[cfg(test)]
+    SweepParkedProviderBudgetActivityForTests {
+        member: crate::storage::token_usage::budget::membership::BudgetMembership,
+        reply: oneshot::Sender<bool>,
+    },
+    #[cfg(test)]
     BudgetActivityObservedLimitsForTests {
         turn_id: String,
         reply: oneshot::Sender<Option<mez_agent::token_budget::BudgetLimits>>,
@@ -2009,6 +2014,7 @@ impl AsyncRuntimeRequest {
             | Self::TakeRunningPaneProcessesForAdapter { .. } => Family::Terminal,
             #[cfg(test)]
             Self::BudgetActivityHasOnlyNumericHoldForTests { .. }
+            | Self::SweepParkedProviderBudgetActivityForTests { .. }
             | Self::BudgetActivityObservedLimitsForTests { .. }
             | Self::NativeShellJoinPendingForTests { .. }
             | Self::BudgetCapabilityLiftEvidenceForTests { .. }

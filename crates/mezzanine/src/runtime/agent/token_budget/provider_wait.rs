@@ -85,6 +85,19 @@ pub(super) struct ProviderWait {
     pump_failure: Option<MezError>,
 }
 
+impl ProviderWait {
+    /// Includes reacquisition and active delivery: neither settles the result.
+    /// A lost producer witness does not prove positive retirement either.
+    pub(super) fn settled_budget_member(&self) -> Option<&super::BudgetMembership> {
+        match &self.capture {
+            RuntimeBudgetProviderCapture::Settled(capture) => {
+                Some(capture.original_budget_member())
+            }
+            RuntimeBudgetProviderCapture::Inference(_) => None,
+        }
+    }
+}
+
 impl RuntimeSessionService {
     /// Fixed local presentation only, after current hold qualification and
     /// before wait mutation. No payload, policy authority or provider work.

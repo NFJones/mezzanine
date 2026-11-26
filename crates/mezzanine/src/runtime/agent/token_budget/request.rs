@@ -1139,6 +1139,12 @@ impl RuntimeBudgetSettledResponse {
             && Arc::ptr_eq(&self.receipt.0.attempt.0, &other.receipt.0.attempt.0)
             && self.receipt.0.receipt == other.receipt.0.receipt
     }
+
+    /// Original writer-qualified membership, even if the live pane changes.
+    /// This describes the retained response; it does not qualify adoption.
+    pub(super) fn original_budget_member(&self) -> &BudgetMembership {
+        &self.receipt.0.attempt.0.owner.member
+    }
 }
 
 impl RuntimeBudgetReceiptWork {

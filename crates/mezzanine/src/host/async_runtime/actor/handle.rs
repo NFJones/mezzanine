@@ -1460,6 +1460,20 @@ impl AsyncRuntimeSessionHandle {
     }
 
     #[cfg(test)]
+    pub(crate) async fn sweep_parked_provider_budget_activity_for_tests(
+        &self,
+        member: crate::storage::token_usage::budget::membership::BudgetMembership,
+    ) -> Result<bool> {
+        self.request(
+            |reply| AsyncRuntimeRequest::SweepParkedProviderBudgetActivityForTests {
+                member,
+                reply,
+            },
+        )
+        .await
+    }
+
+    #[cfg(test)]
     pub(crate) async fn budget_activity_observed_limits_for_tests(
         &self,
         turn_id: &str,
