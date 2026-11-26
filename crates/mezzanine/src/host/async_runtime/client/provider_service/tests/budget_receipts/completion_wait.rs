@@ -3120,7 +3120,9 @@ async fn qualify(mode: CompletionCase) {
                             if pause_while_held {
                                 Box::pin(assert_held_native_pause(&handle, &primary)).await;
                             }
-                            Box::pin(settle_independent_title(&handle, &drains, &member, independent_title.take().unwrap())).await;
+                            if pause_while_held || stop_while_held {
+                                Box::pin(settle_independent_title(&handle, &drains, &member, independent_title.take().unwrap())).await;
+                            }
                             if stop_while_held {
                                 Box::pin(assert_held_native_stop(&handle, &primary, &turn)).await;
                                 if refuse_archive {
@@ -3187,6 +3189,11 @@ async fn qualify(mode: CompletionCase) {
                             Box::pin(assert_stopped_native_archive_after_join(&handle, transcripts, conversation, &turn, late_native_outcome.as_deref().unwrap(), refuse_archive))
                                 .await.map_err(|error| error.to_string())?;
                         } else {
+                            // Root B must retire its physical request while the joined
+                            // original result still awaits A's transcript writer.
+                            assert_eq!(archived_native_result_count(transcripts, conversation, &turn).unwrap(), 0);
+                            Box::pin(settle_independent_title(&handle, &drains, &member, independent_title.take().unwrap())).await;
+                            assert!(handle.budget_activity_has_only_numeric_hold_for_tests(&turn).await.unwrap());
                             Box::pin(assert_native_archive_after_join(&handle, transcripts, conversation, &turn))
                                 .await.map_err(|error| error.to_string())?;
                         }
