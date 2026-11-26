@@ -599,11 +599,48 @@ async fn budget_persistence_activity_pin_requires_original_executor_issuance() {
             drop(service.fill_budget_activity_metadata_for_tests(false));
             let retained = service.sweep_budget_activity_without_membership_for_tests(&member);
             if let Some(outcome) = outcome {
+                assert!(!service.retained_persistence_outcome_matches_for_tests(&outcome));
+                // The same turn and generation are not sufficient: only the
+                // original executor's issuance allocation can populate the slot.
+                let mut foreign = outcome.clone();
+                foreign.issuance = Default::default();
+                assert!(foreign.issuance.claim());
                 let transition = service
-                    .apply_agent_provider_persistence_settled_transition(outcome)
+                    .apply_agent_provider_persistence_settled_transition(foreign.clone())
+                    .await
+                    .unwrap();
+                assert!(!transition.applied && transition.side_effects.is_empty());
+                assert!(!service.retained_persistence_outcome_matches_for_tests(&foreign));
+                let transition = service
+                    .apply_agent_provider_persistence_settled_transition(outcome.clone())
                     .await
                     .unwrap();
                 assert!(!transition.applied, "Stop must reject live adoption");
+                assert!(transition.side_effects.is_empty());
+                assert!(service.retained_persistence_outcome_matches_for_tests(&outcome));
+                let duplicate = service
+                    .apply_agent_provider_persistence_settled_transition(outcome.clone())
+                    .await
+                    .unwrap();
+                assert!(!duplicate.applied && duplicate.side_effects.is_empty());
+                assert!(service.retained_persistence_outcome_matches_for_tests(&outcome));
+                assert!(service.sweep_budget_activity_without_membership_for_tests(&member));
+                assert_eq!(
+                    service.agent_provider_persistence_generation(&dispatch.turn.turn_id),
+                    None,
+                    "late delivery must not install a successor generation"
+                );
+                assert!(
+                    !service
+                        .drain_provider_settlement_transition()
+                        .side_effects
+                        .iter()
+                        .any(|effect| matches!(effect,
+                            RuntimeSideEffect::SettleAgentProviderPersistence { work }
+                                if work.turn.turn_id == dispatch.turn.turn_id
+                        )),
+                    "late delivery must not queue a successor phase"
+                );
                 assert!(!path.join("issues.sqlite").exists());
             } else {
                 assert!(!path.join("memory.sqlite").exists());
