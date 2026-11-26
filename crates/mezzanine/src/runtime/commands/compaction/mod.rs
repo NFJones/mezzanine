@@ -567,8 +567,8 @@ impl RuntimeSessionService {
         task.compaction_request_shape = Some((provider_api, provider_options.clone(), stream));
         self.claim_agent_compaction_task_state(pane_id, task.clone());
         let delivery = crate::runtime::RuntimeCompactionDispatchDelivery::new();
-        self.track_compaction_dispatch_delivery(&task, delivery.observer())?;
         let budget_owner = self.claim_runtime_budget_compaction(&task)?;
+        self.track_compaction_dispatch_delivery(&task, delivery.observer(), budget_owner.as_ref())?;
         Ok(RuntimeAgentCompactionDispatch {
             budget_owner,
             delivery,

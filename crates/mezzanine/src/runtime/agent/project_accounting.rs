@@ -57,6 +57,8 @@ pub(super) struct CompactionAccountingOwner {
     /// A successful unread reply may disappear after logical cancellation.
     /// Only an unregistered dispatch's actual drop proves zero future expense.
     pub(super) delivery: Option<super::RuntimeCompactionDeliveryObserver>,
+    /// Original dispatch provenance; not itself evidence of registration.
+    pub(super) budget_root: Option<super::token_budget::activity::RootKey>,
     /// Immutable project/conversation/model and durable receipt namespace.
     pub(super) provenance: AuxiliaryAccountingOwner,
     /// Original request identity, independent of visible task state.
@@ -67,6 +69,18 @@ pub(super) struct CompactionAccountingOwner {
     pub(super) checkpoint_ids: std::collections::BTreeSet<String>,
     /// Disjoint reported amounts already charged under this owner.
     pub(super) checkpoint_usage: ModelTokenUsage,
+}
+
+impl CompactionAccountingOwner {
+    /// A registered producer can still owe actor settlement after its durable
+    /// usage receipt. This pin grants neither admission nor publication.
+    pub(super) fn registered_budget_root(&self) -> Option<&super::token_budget::activity::RootKey> {
+        self.budget_root.as_ref().filter(|_| {
+            self.delivery
+                .as_ref()
+                .is_some_and(super::RuntimeCompactionDeliveryObserver::producer_registered)
+        })
+    }
 }
 
 /// Adds a disjoint observation to one normalized project/model partition.
@@ -242,6 +256,7 @@ impl RuntimeSessionService {
         &mut self,
         task: &crate::runtime::RuntimeAgentCompactionTask,
         delivery: super::RuntimeCompactionDeliveryObserver,
+        budget_owner: Option<&super::token_budget::request::RuntimeBudgetRequestOwner>,
     ) -> crate::Result<()> {
         let request = task.request.as_ref().ok_or_else(|| {
             super::MezError::invalid_state("raw omission has no provider delivery")
@@ -263,6 +278,12 @@ impl RuntimeSessionService {
             ));
         }
         owner.delivery = Some(delivery);
+        owner.budget_root = budget_owner.map(|owner| {
+            (
+                owner.member.namespace.clone(),
+                owner.member.root.as_str().to_owned(),
+            )
+        });
         Ok(())
     }
 

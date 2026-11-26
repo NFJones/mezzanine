@@ -49,13 +49,17 @@ impl RuntimeCompactionDispatchDelivery {
     }
 
     pub(crate) fn producer_registered(&self) -> bool {
-        self.0.observer.0.load(Ordering::Acquire) == REGISTERED
+        self.0.observer.producer_registered()
     }
 }
 
 impl RuntimeCompactionDeliveryObserver {
     pub(crate) fn abandoned(&self) -> bool {
         self.0.load(Ordering::Acquire) == ABANDONED
+    }
+
+    pub(crate) fn producer_registered(&self) -> bool {
+        self.0.load(Ordering::Acquire) == REGISTERED
     }
 
     /// Reserves the sole producer admission before spawning its gated monitor.

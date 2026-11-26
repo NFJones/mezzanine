@@ -3900,6 +3900,7 @@ impl RuntimeSessionService {
                     checkpoint_ids: Default::default(),
                     checkpoint_usage: Default::default(),
                     delivery: None,
+                    budget_root: None,
                 });
         }
         let key = (task.pane_id.clone(), task.task_generation);

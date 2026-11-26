@@ -239,6 +239,7 @@ async fn qualify(stop_between: bool, limits: BudgetLimits, control: Option<HoldC
         .id
         .clone();
     let conversation = dispatch.turn.conversation_id.clone();
+    let activity_turn = dispatch.turn.turn_id.clone();
     service
         .execute_agent_shell_command(&primary, "/stop")
         .unwrap();
@@ -740,6 +741,21 @@ async fn qualify(stop_between: bool, limits: BudgetLimits, control: Option<HoldC
                         _ => None,
                     }
                 );
+                let unsettled_accounting = if stop_between {
+                    // This monitor has joined and its physical usage is durable,
+                    // but the exact outcome is still outside actor ingress.
+                    let outstanding: i64 = rusqlite::Connection::open(store.path())?
+                        .query_row("SELECT COUNT(*) FROM budget_admissions WHERE retired_receipt IS NULL", [], |row| row.get(0))?;
+                    let known = store.budget_account(&member.root)?.known;
+                    super::remember_retirement::publish_policy(&store, "compactor-after-join", 'c', crossing_limits()).await;
+                    let refreshed = handle.refresh_completion_budget_activity(&activity_turn).await?;
+                    let exhausted = handle.budget_activity_has_only_numeric_hold_for_tests(&activity_turn).await?;
+                    handle.execute_terminal_command(primary.clone(), "list-panes".into()).await?;
+                    let pinned = refreshed && handle.sweep_parked_provider_budget_activity_for_tests(member.clone()).await?;
+                    Some((outstanding, known, refreshed, exhausted, pinned))
+                } else {
+                    None
+                };
                 record_owned_agent_provider_worker(
                     joined,
                     &handle,
@@ -749,6 +765,15 @@ async fn qualify(stop_between: bool, limits: BudgetLimits, control: Option<HoldC
                 )
                 .await?;
                 waves += 1;
+                if let Some((outstanding, known, refreshed, exhausted, pinned)) = unsettled_accounting {
+                    assert_eq!(outstanding, 0);
+                    assert!(known.input > 0 && known.output > 0);
+                    assert!(refreshed && exhausted, "original root must be numerically exhausted before result ingress");
+                    assert!(pinned, "the joined compactor still owns actor accounting after durable receipts");
+                    assert!(handle.refresh_completion_budget_activity(&activity_turn).await?);
+                    assert!(!handle.sweep_parked_provider_budget_activity_for_tests(member.clone()).await?,
+                        "original result ingress must release the accounting pin");
+                }
                 if storage_exhaust {
                     assert_eq!(calls.load(Ordering::SeqCst), 0);
                     assert_eq!(rows(&store, "budget_attempts"), 0);
