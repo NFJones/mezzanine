@@ -18,7 +18,7 @@ pub enum SubagentWaitPolicy {
 }
 
 /// Tracks one spawned child turn that a parent turn is waiting to join.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct JoinedSubagentDependency {
     /// Parent turn that emitted the MAAP `spawn_agent` action.
     pub parent_turn_id: String,
@@ -30,7 +30,24 @@ pub(crate) struct JoinedSubagentDependency {
     pub child_agent_id: String,
     /// Human-readable display name assigned to the child subagent.
     pub child_display_name: Option<String>,
+    /// Frozen accounting provenance at issuance; never reconstructed from history.
+    pub(crate) budget_root: Option<(String, String)>,
 }
+
+// Accounting provenance describes the original issuance, not join identity.
+// Recovery can match a live redirection from exact history without proving
+// the root from those bytes. It must not settle the interrupted attempt early.
+impl PartialEq for JoinedSubagentDependency {
+    fn eq(&self, other: &Self) -> bool {
+        self.parent_turn_id == other.parent_turn_id
+            && self.parent_action_id == other.parent_action_id
+            && self.child_turn_id == other.child_turn_id
+            && self.child_agent_id == other.child_agent_id
+            && self.child_display_name == other.child_display_name
+    }
+}
+
+impl Eq for JoinedSubagentDependency {}
 
 /// Tracks runtime delegation lineage for an active spawned subagent.
 ///

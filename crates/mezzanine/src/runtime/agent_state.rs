@@ -1221,6 +1221,8 @@ pub struct RuntimeAgentLoopCompletion {
     pub child_agent_id: String,
     /// Human-readable display name assigned to the macro child.
     pub child_display_name: Option<String>,
+    /// Original parent accounting root, not the current iteration's binding.
+    pub(crate) budget_root: Option<(String, String)>,
 }
 
 /// Original NoStore parent policy, independent of its copied work conversation.

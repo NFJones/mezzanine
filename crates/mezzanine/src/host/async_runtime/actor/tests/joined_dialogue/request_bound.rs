@@ -892,6 +892,8 @@ async fn joined_dialogue_actor_exhausted_parent_settles_original_task() {
             .service
             .apply_runtime_budget_membership(prepared)
             .unwrap();
+        // A ready parent and child now cannot relabel the already-issued join.
+        assert!(!actor.service.budget_joined_result_pending_for_tests(&root));
         // The child already owns a membership slot. Terminal result and
         // cleanup must not need another allocation from the admission pool.
         actor

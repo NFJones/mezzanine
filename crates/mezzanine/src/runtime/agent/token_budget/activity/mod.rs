@@ -68,6 +68,7 @@ pub(super) struct RootActivity {
     external_drain_notified: bool,
     child_cleanup_drain_notified: bool,
     request_wait_drain_notified: bool,
+    joined_result_drain_notified: bool,
     // No dispatch or delivery authority survives here. Keep even an abandoned
     // witness until the host proves retirement; dropping it is not evidence.
     native_shell_joins: Vec<crate::runtime::RuntimeNativeShellJoinWitness>,
@@ -735,9 +736,19 @@ impl RuntimeSessionService {
         let request_wait = self
             .pending_budget_request_wait_roots()
             .any(|owner| owner == root);
+        let joined_result = self
+            .pending_budget_joined_result_roots()
+            .any(|owner| owner == root);
         self.present_budget_effect_drain(root, pane, request_wait, "targeted wait", |state| {
             &mut state.request_wait_drain_notified
         });
+        self.present_budget_effect_drain(
+            root,
+            pane,
+            joined_result,
+            "joined task result",
+            |state| &mut state.joined_result_drain_notified,
+        );
         self.present_budget_effect_drain(
             root,
             pane,
@@ -820,6 +831,7 @@ impl RuntimeSessionService {
                 .chain(self.pending_budget_filesystem_roots())
                 .chain(self.persistence.required_terminal_archive_roots())
                 .chain(self.pending_budget_request_wait_roots())
+                .chain(self.pending_budget_joined_result_roots())
                 .cloned(),
         );
         let budgets = &mut self.agent.budget_memberships;

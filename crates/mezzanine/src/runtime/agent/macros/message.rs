@@ -246,6 +246,7 @@ impl RuntimeSessionService {
             self.agent
                 .subagent_task_routes
                 .insert(child_turn_id.clone(), parent_turn.agent_id.clone());
+            let budget_root = self.capture_ready_budget_root(parent_turn);
             let loop_state = self
                 .agent_loop_state_mut(child_pane_id)
                 .ok_or_else(|| MezError::invalid_state("macro loop controller is unavailable"))?;
@@ -260,6 +261,7 @@ impl RuntimeSessionService {
                 child_turn_id: child_turn_id.clone(),
                 child_agent_id: child_agent_id.to_string(),
                 child_display_name: Some(child_display_name.clone()),
+                budget_root,
             });
             return Ok(Some(ActionResult::running(
                 parent_turn,
@@ -332,6 +334,7 @@ impl RuntimeSessionService {
                 child_turn_id: turn_id.clone(),
                 child_agent_id: child_agent_id.to_string(),
                 child_display_name: Some(child_display_name.clone()),
+                budget_root: self.capture_ready_budget_root(parent_turn),
             },
         );
         self.append_agent_user_prompt_to_terminal_buffer(child_pane_id, payload)?;

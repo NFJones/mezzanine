@@ -427,6 +427,27 @@ async fn budget_child_terminal_expense_refuses_original_parent_metadata_writer()
             assert!(service.budget_activity_has_only_numeric_hold_for_tests(&parent.turn_id));
             assert!(service.has_joined_subagent_dependency(&child.turn_id));
 
+            let root_key = (member.namespace.clone(), member.root.as_str().to_owned());
+            assert!(service.budget_joined_result_pending_for_tests(&root_key));
+            for _ in 0..2 {
+                let work = service.prepare_budget_activity_read(&parent.turn_id).unwrap().unwrap();
+                let read = tokio::task::spawn_blocking(move || work.execute()).await.unwrap();
+                assert!(service.apply_budget_activity_read(*read));
+            }
+            let notice = format!(
+                "sessiontokenbudgetdraining;root{};originaljoinedtaskresultsettlementpending",
+                root_key.1
+            );
+            let screen: String = service
+                .pane_screen(&parent.pane_id)
+                .unwrap()
+                .normal_content_lines()
+                .join("\n")
+                .chars()
+                .filter(|ch| !ch.is_whitespace() && *ch != '│')
+                .collect();
+            assert_eq!(screen.matches(&notice).count(), 1, "{screen}");
+
             policy(&store, &member, TokenLimit::Limited(12), limits.output).await;
             let RuntimeBudgetNativeClaimPreparation::Work(work) = service.prepare_budget_metadata_phase(&sibling) else {
                 panic!("the original sibling offer must survive refusal");

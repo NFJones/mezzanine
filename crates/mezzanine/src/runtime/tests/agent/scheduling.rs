@@ -2079,6 +2079,7 @@ fn runtime_joined_child_completion_starts_next_queued_child() {
             child_turn_id: child_one.turn_id.clone(),
             child_agent_id: child_one.agent_id.clone(),
             child_display_name: Some("child one".to_string()),
+            budget_root: None,
         },
     );
     service.insert_joined_subagent_dependency(
@@ -2089,6 +2090,7 @@ fn runtime_joined_child_completion_starts_next_queued_child() {
             child_turn_id: child_two.turn_id.clone(),
             child_agent_id: child_two.agent_id.clone(),
             child_display_name: Some("child two".to_string()),
+            budget_root: None,
         },
     );
     service.remove_pending_agent_provider_task(&parent.turn_id);
@@ -3491,6 +3493,7 @@ fn block_turn_on_joined_child(
             child_turn_id: child.turn_id.clone(),
             child_agent_id: child.agent_id.clone(),
             child_display_name: Some(child_name.to_string()),
+            budget_root: None,
         },
     );
     service.set_subagent_task_parent(child.turn_id.clone(), parent.agent_id.clone());
@@ -3571,6 +3574,29 @@ fn runtime_interrupted_subagent_redirects_without_premature_parent_handoff() {
         "spawn-redirectable-child",
         "redirectable child",
     );
+    // Model a live join with frozen provenance and the exact structured spawn
+    // result used by recovery. The root here is descriptive fixture data.
+    let root = ("test-namespace".to_string(), "original-root".to_string());
+    let mut dependency = service
+        .joined_subagent_dependency(&child.turn_id)
+        .unwrap()
+        .clone();
+    dependency.budget_root = Some(root.clone());
+    service.insert_joined_subagent_dependency(child.turn_id.clone(), dependency);
+    service
+        .agent_turn_executions_mut()
+        .get_mut(&parent.turn_id)
+        .unwrap()
+        .action_results[0]
+        .structured_content_json = Some(
+        serde_json::json!({
+            "join_policy": "join",
+            "child_turn_id": child.turn_id,
+            "child_agent_id": child.agent_id,
+            "child_display_name": "redirectable child",
+        })
+        .to_string(),
+    );
     let child_conversation = service
         .agent_shell_store()
         .get(child_pane.as_str())
@@ -3616,6 +3642,23 @@ fn runtime_interrupted_subagent_redirects_without_premature_parent_handoff() {
         Some(AgentTurnState::Blocked)
     );
 
+    service.remove_joined_subagent_dependencies_for_agent(&child.agent_id);
+    assert!(!service.has_joined_subagent_dependency(&child.turn_id));
+    assert!(service.interrupted_subagent_awaits_redirection(&child.turn_id));
+    assert!(service.budget_joined_result_pending_for_tests(&root));
+    assert_eq!(
+        service.recover_terminal_joined_subagent_results().unwrap(),
+        0
+    );
+    assert_eq!(
+        service
+            .agent_turn_ledger()
+            .turn(&parent.turn_id)
+            .unwrap()
+            .state,
+        AgentTurnState::Blocked
+    );
+
     let redirected = service
         .start_agent_prompt_turn(child_pane.as_str(), "redirected child task")
         .unwrap();
@@ -3635,6 +3678,14 @@ fn runtime_interrupted_subagent_redirects_without_premature_parent_handoff() {
     );
     assert!(!service.has_joined_subagent_dependency(&child.turn_id));
     assert!(service.has_joined_subagent_dependency(&redirected.turn_id));
+    assert_eq!(
+        service
+            .joined_subagent_dependency(&redirected.turn_id)
+            .unwrap()
+            .budget_root
+            .as_ref(),
+        Some(&root)
+    );
     let redirected_context = service
         .agent_turn_contexts()
         .get(&redirected.turn_id)

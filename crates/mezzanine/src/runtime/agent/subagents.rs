@@ -169,6 +169,7 @@ fn joined_dependency_from_loop_completion(
         child_turn_id: completion.child_turn_id,
         child_agent_id: completion.child_agent_id,
         child_display_name: completion.child_display_name,
+        budget_root: completion.budget_root,
     }
 }
 
@@ -253,6 +254,39 @@ impl RuntimeSessionService {
                     && dependency.child_turn_id != turn_id)
             });
         self.prune_joined_parent_execution_custody();
+    }
+
+    /// Projects only positively owned joined results, including live transfers.
+    /// This does not account for the parent's archive or the child's native
+    /// cleanup. Absence of a live result owner is not proof of settlement.
+    pub(in crate::runtime::agent) fn pending_budget_joined_result_roots(
+        &self,
+    ) -> impl Iterator<Item = &super::token_budget::activity::RootKey> {
+        let state = &self.agent;
+        state
+            .joined_subagent_dependencies
+            .values()
+            .chain(
+                state
+                    .pending_interrupted_subagent_redirections
+                    .values()
+                    .filter_map(|redirection| redirection.joined_dependency.as_ref()),
+            )
+            .filter_map(|dependency| dependency.budget_root.as_ref())
+            .chain(
+                state
+                    .agent_loops_by_id
+                    .values()
+                    .filter_map(|agent_loop| agent_loop.completion.as_ref())
+                    .chain(state.routed_loop_completions_by_parent_turn.values())
+                    .filter_map(|completion| completion.budget_root.as_ref()),
+            )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn budget_joined_result_pending_for_tests(&self, root: &(String, String)) -> bool {
+        self.pending_budget_joined_result_roots()
+            .any(|owner| owner == root)
     }
 
     /// Reports whether one joined dependency still has correlated child work.
@@ -400,7 +434,7 @@ impl RuntimeSessionService {
                 else {
                     continue;
                 };
-                let dependency = JoinedSubagentDependency {
+                let mut dependency = JoinedSubagentDependency {
                     parent_turn_id: parent.turn_id.clone(),
                     parent_action_id: result.action_id.clone(),
                     child_turn_id: child_turn_id.to_string(),
@@ -409,6 +443,7 @@ impl RuntimeSessionService {
                         .get("child_display_name")
                         .and_then(serde_json::Value::as_str)
                         .map(ToString::to_string),
+                    budget_root: None,
                 };
                 let key = (parent.turn_id.clone(), result.action_id.clone());
                 // Canonical source still repairs a stale volatile index. Only
@@ -418,6 +453,12 @@ impl RuntimeSessionService {
                     .get(&key)
                     .is_some_and(|current| self.joined_dependency_has_redirected_custody(current))
                 {
+                    if let Some(current) = dependencies.get(&key).filter(|current| {
+                        current.child_turn_id == dependency.child_turn_id
+                            && current.child_agent_id == dependency.child_agent_id
+                    }) {
+                        dependency.budget_root = current.budget_root.clone();
+                    }
                     dependencies.insert(key, dependency);
                 }
             }
@@ -718,6 +759,7 @@ impl RuntimeSessionService {
             child_turn_id: child_turn.turn_id.clone(),
             child_agent_id: child_turn.agent_id.clone(),
             child_display_name,
+            budget_root: None,
         };
         self.agent
             .joined_subagent_dependencies
@@ -1339,6 +1381,7 @@ impl RuntimeSessionService {
                     child_turn_id: child_turn_id.clone(),
                     child_agent_id: child_agent_id.clone(),
                     child_display_name: child_display_name.clone(),
+                    budget_root: self.capture_ready_budget_root(turn),
                 },
             );
             let child_label =
@@ -1517,13 +1560,7 @@ impl RuntimeSessionService {
             .unwrap_or_else(|| subagent_task_output_for_execution(execution));
         let loop_dependency = match loop_settlement {
             RuntimeAgentLoopSettlement::Terminal { completion } => {
-                completion.map(|completion| JoinedSubagentDependency {
-                    parent_turn_id: completion.parent_turn_id,
-                    parent_action_id: completion.parent_action_id,
-                    child_turn_id: completion.child_turn_id,
-                    child_agent_id: completion.child_agent_id,
-                    child_display_name: completion.child_display_name,
-                })
+                completion.map(joined_dependency_from_loop_completion)
             }
             RuntimeAgentLoopSettlement::NotOwned | RuntimeAgentLoopSettlement::Continued => None,
         };
@@ -1576,6 +1613,7 @@ impl RuntimeSessionService {
                     child_turn_id: dependency.child_turn_id.clone(),
                     child_agent_id: dependency.child_agent_id.clone(),
                     child_display_name: dependency.child_display_name.clone(),
+                    budget_root: dependency.budget_root.clone(),
                 },
             )?;
         }
@@ -1749,13 +1787,7 @@ impl RuntimeSessionService {
             .get_mut(&loop_id)?
             .completion
             .take()?;
-        Some(JoinedSubagentDependency {
-            parent_turn_id: completion.parent_turn_id,
-            parent_action_id: completion.parent_action_id,
-            child_turn_id: completion.child_turn_id,
-            child_agent_id: completion.child_agent_id,
-            child_display_name: completion.child_display_name,
-        })
+        Some(joined_dependency_from_loop_completion(completion))
     }
 
     /// Emits an intermediate MMP task-status update for a spawned subagent

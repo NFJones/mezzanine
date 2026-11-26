@@ -2437,6 +2437,7 @@ fn runtime_routed_worker_joined_child_failure_recovers_parent() {
             child_turn_id: child_turn.turn_id.clone(),
             child_agent_id: child_turn.agent_id.clone(),
             child_display_name: Some("joined descendant".to_string()),
+            budget_root: None,
         },
     );
     service.remove_pending_agent_provider_task(&worker_turn.turn_id);

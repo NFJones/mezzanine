@@ -1373,6 +1373,7 @@ fn runtime_joined_child_failure_without_shell_session_settles_parent() {
             child_turn_id: child.turn_id.clone(),
             child_agent_id: child.agent_id.clone(),
             child_display_name: Some("macro child".to_string()),
+            budget_root: None,
         },
     );
     service.remove_pending_agent_provider_task(&parent.turn_id);
