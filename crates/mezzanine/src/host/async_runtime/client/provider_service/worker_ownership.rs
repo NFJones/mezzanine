@@ -367,8 +367,9 @@ pub(super) fn spawn_owned_external_agent_worker(
     workers: &mut JoinSet<Result<AsyncAgentProviderWorkerResult>>,
     owners: &mut AgentProviderWorkerOwners,
     handle: AsyncRuntimeSessionHandle,
-    dispatch: RuntimeApprovedExternalActionDispatch,
+    mut dispatch: RuntimeApprovedExternalActionDispatch,
 ) {
+    dispatch.disarm_unenrolled_budget_http();
     let owner = dispatch.budget_custody.clone().map(|custody| {
         OwnedAgentWork::External(ExternalWorkerOwner {
             key: (

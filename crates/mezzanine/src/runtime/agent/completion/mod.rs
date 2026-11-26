@@ -383,6 +383,48 @@ impl RuntimeSessionService {
         }
     }
 
+    /// The existing cleanup timer observes detached HTTP handoffs even if
+    /// Stop preceded the loss. Ordinary joins and MCP leases are not eligible.
+    pub(in crate::runtime) fn detached_http_handoff_cleanup_needed(&self) -> bool {
+        self.agent
+            .completion_settlements
+            .external
+            .values()
+            .any(|receipt| {
+                receipt.detached_budget_external
+                    && receipt.phase == ExternalCompletionPhase::Issued
+                    && receipt
+                        .budget_custody
+                        .as_ref()
+                        .is_some_and(|custody| custody.awaits_http_handoff_retirement())
+            })
+    }
+
+    /// Retires only detached, positively abandoned attempts, without an
+    /// executor outcome, publication or permission to retry the action.
+    pub(in crate::runtime) fn retire_detached_abandoned_http_handoffs(&mut self) -> usize {
+        let abandoned: Vec<_> = self
+            .agent
+            .completion_settlements
+            .external
+            .iter()
+            .filter(|(_, receipt)| {
+                receipt.detached_budget_external
+                    && receipt.phase == ExternalCompletionPhase::Issued
+                    && receipt
+                        .budget_custody
+                        .as_ref()
+                        .is_some_and(|custody| custody.abandoned_before_enrollment())
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        let retired = abandoned.len();
+        for (turn, action, attempt) in abandoned {
+            self.discard_issued_external_completion(&turn, &action, &attempt);
+        }
+        retired
+    }
+
     /// Accepts only the registered join's first result. A stopped transport is
     /// dropped here; the raw outcome remains under the frozen original owner.
     pub(crate) fn complete_joined_budget_external_action(

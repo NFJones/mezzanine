@@ -92,6 +92,8 @@ pub(crate) struct RuntimeApprovedExternalActionDispatch {
     pub mcp: Option<RuntimeApprovedMcpActionDispatch>,
     /// Original budget claim's result slot, shared with the registered reaper.
     pub budget_custody: Option<RuntimeExternalBudgetCustody>,
+    /// Unique pre-enrollment guard, only for dispatches without a leased transport.
+    pub(crate) unenrolled_http: Option<RuntimeUnenrolledBudgetHttp>,
     /// Test barrier after a genuine result is produced but before actor handoff.
     #[cfg(test)]
     pub result_handoff_gate_for_tests:
@@ -100,6 +102,47 @@ pub(crate) struct RuntimeApprovedExternalActionDispatch {
     /// This witness cannot inject a result or grant dispatch/retirement authority.
     #[cfg(test)]
     pub accepted_result_for_tests: Option<RuntimeExternalAcceptedResultObserverForTests>,
+}
+
+/// Only dropping the original, unregistered HTTP dispatch can prove abandonment.
+/// There is no executor outcome, and this guard never writes actor state.
+pub(crate) struct RuntimeUnenrolledBudgetHttp(Option<RuntimeExternalBudgetCustody>);
+
+impl RuntimeApprovedExternalActionDispatch {
+    pub(crate) fn arm_unenrolled_budget_http(&mut self) {
+        if self.mcp.is_none()
+            && let Some(custody) = &self.budget_custody
+        {
+            let mut state = custody.0.lock().unwrap_or_else(|error| error.into_inner());
+            if matches!(*state, ExternalBudgetResult::Pending) {
+                *state = ExternalBudgetResult::UnenrolledHttp;
+                self.unenrolled_http = Some(RuntimeUnenrolledBudgetHttp(Some(custody.clone())));
+            }
+        }
+    }
+
+    /// The host calls this immediately before synchronously enrolling its worker.
+    pub(crate) fn disarm_unenrolled_budget_http(&mut self) {
+        if let Some(mut guard) = self.unenrolled_http.take()
+            && let Some(custody) = guard.0.take()
+        {
+            let mut state = custody.0.lock().unwrap_or_else(|error| error.into_inner());
+            if matches!(*state, ExternalBudgetResult::UnenrolledHttp) {
+                *state = ExternalBudgetResult::Pending;
+            }
+        }
+    }
+}
+
+impl Drop for RuntimeUnenrolledBudgetHttp {
+    fn drop(&mut self) {
+        if let Some(custody) = &self.0 {
+            let mut state = custody.0.lock().unwrap_or_else(|error| error.into_inner());
+            if matches!(*state, ExternalBudgetResult::UnenrolledHttp) {
+                *state = ExternalBudgetResult::AbandonedBeforeEnrollment;
+            }
+        }
+    }
 }
 
 /// MCP transport inputs moved into one approved-action worker.
@@ -139,12 +182,27 @@ pub(crate) struct RuntimeExternalBudgetCustody(
 enum ExternalBudgetResult {
     #[default]
     Pending,
+    UnenrolledHttp,
+    AbandonedBeforeEnrollment,
     Produced(Box<RuntimeApprovedExternalActionOutcome>),
     Joined(Option<Box<RuntimeApprovedExternalActionOutcome>>),
     Consumed,
 }
 
 impl RuntimeExternalBudgetCustody {
+    pub(crate) fn awaits_http_handoff_retirement(&self) -> bool {
+        let state = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        matches!(
+            *state,
+            ExternalBudgetResult::UnenrolledHttp | ExternalBudgetResult::AbandonedBeforeEnrollment
+        )
+    }
+
+    pub(crate) fn abandoned_before_enrollment(&self) -> bool {
+        let state = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        matches!(*state, ExternalBudgetResult::AbandonedBeforeEnrollment)
+    }
+
     pub(crate) fn retain(
         &self,
         outcome: RuntimeApprovedExternalActionOutcome,
@@ -171,7 +229,10 @@ impl RuntimeExternalBudgetCustody {
                     *state = ExternalBudgetResult::Joined(Some(outcome));
                 }
             }
-            ExternalBudgetResult::Joined(_) | ExternalBudgetResult::Consumed => {}
+            ExternalBudgetResult::UnenrolledHttp
+            | ExternalBudgetResult::AbandonedBeforeEnrollment
+            | ExternalBudgetResult::Joined(_)
+            | ExternalBudgetResult::Consumed => {}
         }
     }
 

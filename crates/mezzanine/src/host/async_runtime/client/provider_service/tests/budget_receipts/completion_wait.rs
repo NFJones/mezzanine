@@ -1099,6 +1099,18 @@ async fn budget_external_claim_closed_reply_preserves_original_offer() {
     Box::pin(qualify(CompletionCase::ExternalClaimClosedReply)).await;
 }
 
+/// An adopted HTTP dispatch dropped before enrollment never ran an exchange.
+#[tokio::test]
+async fn budget_external_abandoned_dispatch_retires_on_stop() {
+    Box::pin(qualify(CompletionCase::ExternalDispatchAbandoned)).await;
+}
+
+/// The original cleanup timer must also observe a loss after Stop.
+#[tokio::test]
+async fn budget_external_stopped_dispatch_retires_after_abandonment() {
+    Box::pin(qualify(CompletionCase::ExternalDispatchAbandonedAfterStop)).await;
+}
+
 #[tokio::test]
 async fn budget_completed_response_external_claim_boundary_and_withdrawal_are_once_only() {
     for mode in [
@@ -1240,6 +1252,8 @@ enum CompletionCase {
     ExternalBeforeRecross,
     ExternalClaimDrop,
     ExternalClaimClosedReply,
+    ExternalDispatchAbandoned,
+    ExternalDispatchAbandonedAfterStop,
     ExternalCaptureDrop,
     ExternalObserverDrop,
     ExternalPause,
@@ -1710,6 +1724,8 @@ async fn qualify(mode: CompletionCase) {
                 | CompletionCase::ExternalBeforeRecross
                 | CompletionCase::ExternalClaimDrop
                 | CompletionCase::ExternalClaimClosedReply
+                | CompletionCase::ExternalDispatchAbandoned
+                | CompletionCase::ExternalDispatchAbandonedAfterStop
                 | CompletionCase::ExternalCaptureDrop
                 | CompletionCase::ExternalObserverDrop
                 | CompletionCase::ExternalPause
@@ -1763,6 +1779,8 @@ async fn qualify(mode: CompletionCase) {
             | CompletionCase::ExternalBeforeRecross
             | CompletionCase::ExternalClaimDrop
             | CompletionCase::ExternalClaimClosedReply
+            | CompletionCase::ExternalDispatchAbandoned
+            | CompletionCase::ExternalDispatchAbandonedAfterStop
             | CompletionCase::ExternalCaptureDrop
             | CompletionCase::ExternalObserverDrop
             | CompletionCase::ExternalPause
@@ -2860,6 +2878,45 @@ async fn qualify(mode: CompletionCase) {
                             handle.claim_approved_external_action(turn.clone(), action.clone()).await.unwrap()
                                 .ok_or_else(|| "original external offer did not recover".to_owned())?
                         };
+                        if mode == CompletionCase::ExternalDispatchAbandoned {
+                            assert!(dispatch.mcp.is_none() && dispatch.budget_custody.is_some());
+                            late_external_key = Some((turn.clone(), action.clone(), dispatch.attempt.clone()));
+                            drop(dispatch);
+                            handle.execute_agent_shell_command(primary.clone(), "/stop".into()).await.unwrap();
+                            assert!(handle.claim_approved_external_action(turn.clone(), action.clone()).await.unwrap().is_none());
+                            return Ok(published);
+                        }
+                        if mode == CompletionCase::ExternalDispatchAbandonedAfterStop {
+                            assert!(dispatch.mcp.is_none() && dispatch.budget_custody.is_some());
+                            let attempt = (turn.clone(), action.clone(), dispatch.attempt.clone());
+                            let root = (member.namespace.as_str().to_owned(), member.root.as_str().to_owned());
+                            late_external_key = Some(attempt.clone());
+                            handle.execute_agent_shell_command(primary.clone(), "/stop".into()).await.unwrap();
+                            let observe = || handle.detached_external_receipt_for_tests(attempt.clone(), root.clone());
+                            let fire_idle_cleanup = async || {
+                                let key = handle.drain_timer_side_effects(128).await.unwrap().into_iter()
+                                    .find_map(|effect| match effect {
+                                        RuntimeSideEffect::ScheduleTimer { key, .. }
+                                            if key.kind == crate::runtime::RuntimeTimerKind::IdleCleanup => Some(key),
+                                        _ => None,
+                                    }).expect("the held handoff must keep idle cleanup scheduled");
+                                let mut events = RuntimeEventBatch::new();
+                                events.push(RuntimeEvent::Timer(crate::runtime::TimerEvent {
+                                    key,
+                                    now_ms: crate::runtime::current_unix_millis(),
+                                }));
+                                handle.submit_runtime_events(events).await.unwrap()
+                            };
+                            assert_eq!(observe().await.unwrap(), Some((false, false)));
+                            Box::pin(fire_idle_cleanup()).await;
+                            assert_eq!(observe().await.unwrap(), Some((false, false)));
+                            drop(dispatch);
+                            assert_eq!(observe().await.unwrap(), Some((false, false)));
+                            assert_eq!(Box::pin(fire_idle_cleanup()).await.applied, 1);
+                            assert_eq!(observe().await.unwrap(), None);
+                            assert!(handle.claim_approved_external_action(turn.clone(), action.clone()).await.unwrap().is_none());
+                            return Ok(published);
+                        }
                         let handoff_gate = stop_mcp_before_handoff.then(|| Arc::new((
                             tokio::sync::Notify::new(), tokio::sync::Notify::new(),
                         )));
@@ -3428,7 +3485,17 @@ async fn qualify(mode: CompletionCase) {
         Err(panic) => std::panic::resume_unwind(panic),
     };
     assert_eq!(published, !stop);
-    if stop_mcp_before_response {
+    if matches!(
+        mode,
+        CompletionCase::ExternalDispatchAbandoned
+            | CompletionCase::ExternalDispatchAbandonedAfterStop
+    ) {
+        assert!(late_external_key.is_some());
+        assert!(
+            late_external_receipt.is_none(),
+            "Stop retained a never-enrolled HTTP attempt"
+        );
+    } else if stop_mcp_before_response {
         assert!(
             matches!(late_external_receipt, Some((true, None))),
             "joined cancellation must retain uncertainty without a raw result"
@@ -3513,6 +3580,8 @@ async fn qualify(mode: CompletionCase) {
                 mode,
                 CompletionCase::ExternalPause
                     | CompletionCase::ExternalStop
+                    | CompletionCase::ExternalDispatchAbandoned
+                    | CompletionCase::ExternalDispatchAbandonedAfterStop
                     | CompletionCase::McpPostFence
                     | CompletionCase::McpSchemaDrift
                     | CompletionCase::McpStop

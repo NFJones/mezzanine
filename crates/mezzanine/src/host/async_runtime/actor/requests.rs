@@ -3581,6 +3581,17 @@ impl AsyncRuntimeSessionActor {
                 false
             }
             #[cfg(test)]
+            AsyncRuntimeRequest::DetachedExternalReceiptForTests { key, root, reply } => {
+                let _ = reply.send(
+                    self.service
+                        .detached_external_receipt_for_tests(&key, &root)
+                        .map(|(joined_without_outcome, raw)| {
+                            (joined_without_outcome, raw.is_some())
+                        }),
+                );
+                false
+            }
+            #[cfg(test)]
             AsyncRuntimeRequest::BudgetMcpSchemaProbeForTests {
                 turn,
                 action,

@@ -654,6 +654,7 @@ impl RuntimeSessionService {
             Ok(Some(mut dispatch)) => {
                 dispatch.budget_custody =
                     self.bind_external_budget_custody(turn_id, action_id, &attempt);
+                dispatch.arm_unenrolled_budget_http();
                 Ok(Some(dispatch))
             }
             Ok(None) => {
@@ -906,6 +907,7 @@ impl RuntimeSessionService {
             cancellation,
             mcp,
             budget_custody: None,
+            unenrolled_http: None,
             #[cfg(test)]
             result_handoff_gate_for_tests: None,
             #[cfg(test)]

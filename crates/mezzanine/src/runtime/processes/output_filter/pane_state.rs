@@ -1190,6 +1190,7 @@ impl RuntimeSessionService {
         ) {
             return Ok(0);
         }
+        let abandoned_http_handoffs = self.retire_detached_abandoned_http_handoffs();
         let missing_pane_failures = self.fail_agent_turns_for_missing_panes()?;
         self.reconcile_human_pauses()?;
         self.renew_connected_external_observers();
@@ -1203,6 +1204,7 @@ impl RuntimeSessionService {
         let unreachable_turn_failures =
             self.fail_unreachable_running_agent_turns_with_actor_progress(actor_progress_turn_ids)?;
         Ok(missing_pane_failures
+            .saturating_add(abandoned_http_handoffs)
             .saturating_add(external_transitions)
             .saturating_add(terminal_join_recoveries)
             .saturating_add(completion_publications)
@@ -1223,6 +1225,7 @@ impl RuntimeSessionService {
         actor_progress_turn_ids: &BTreeSet<String>,
     ) -> bool {
         self.external_agent_cleanup_needed()
+            || self.detached_http_handoff_cleanup_needed()
             || self.completion_publication_retry_needed()
             || self.budget_persistence_recovery_needed()
             || self.retained_config_continuation_recovery_needed()

@@ -1160,6 +1160,12 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
             oneshot::Sender<Result<Option<crate::runtime::RuntimeApprovedExternalActionDispatch>>>,
     },
     #[cfg(test)]
+    DetachedExternalReceiptForTests {
+        key: (String, String, String),
+        root: (String, String),
+        reply: oneshot::Sender<Option<(bool, bool)>>,
+    },
+    #[cfg(test)]
     BudgetMcpSchemaProbeForTests {
         turn: String,
         action: String,
@@ -2076,6 +2082,8 @@ impl AsyncRuntimeRequest {
             Self::BudgetTitleClaimIsQuiescent { .. } => Family::Provider,
             #[cfg(test)]
             Self::InjectBudgetActivityFault { .. } => Family::Provider,
+            #[cfg(test)]
+            Self::DetachedExternalReceiptForTests { .. } => Family::Provider,
             #[cfg(test)]
             Self::BudgetMcpSchemaProbeForTests { .. } => Family::Provider,
             #[cfg(test)]

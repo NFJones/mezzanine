@@ -1522,6 +1522,19 @@ impl AsyncRuntimeSessionHandle {
         }
     }
 
+    /// Observes (joined without outcome, raw present) for the exact detached attempt.
+    #[cfg(test)]
+    pub(crate) async fn detached_external_receipt_for_tests(
+        &self,
+        key: (String, String, String),
+        root: (String, String),
+    ) -> Result<Option<(bool, bool)>> {
+        self.request(
+            |reply| AsyncRuntimeRequest::DetachedExternalReceiptForTests { key, root, reply },
+        )
+        .await
+    }
+
     #[cfg(test)]
     pub(crate) async fn budget_mcp_schema_probe_for_tests(
         &self,
