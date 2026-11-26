@@ -38,7 +38,7 @@ impl BookkeepingOrder {
 /// checked read. This receipt neither selects a worker nor fences history.
 pub(super) struct BudgetCompletionAppend {
     root: (String, String),
-    source: RuntimeCompletionCheckedSource,
+    source: Option<RuntimeCompletionCheckedSource>,
     path: PathBuf,
     batch: TranscriptAppendBatch,
 }
@@ -282,6 +282,30 @@ impl RuntimePersistenceComponent {
             .any(|owner| owner == root)
     }
 
+    #[cfg(test)]
+    pub(crate) fn budget_completion_append_pending_for_tests(
+        &self,
+        root: &(String, String),
+        path: &Path,
+        batch: &TranscriptAppendBatch,
+    ) -> bool {
+        self.budget_completion_appends
+            .iter()
+            .any(|receipt| &receipt.root == root && receipt.path == path && &receipt.batch == batch)
+    }
+
+    /// Ordinary joined-child receipts have no checked-source witness. Their
+    /// actor ingress must still validate the tagged writer's current claim.
+    pub(crate) fn joined_archive_requires_transcript_claim(
+        &self,
+        path: &Path,
+        batch: &TranscriptAppendBatch,
+    ) -> bool {
+        self.budget_completion_appends.iter().any(|receipt| {
+            receipt.source.is_none() && receipt.path == path && &receipt.batch == batch
+        })
+    }
+
     /// Iterates original attribution across checked reads and actual appends.
     pub(crate) fn required_terminal_archive_roots(
         &self,
@@ -300,7 +324,7 @@ impl RuntimePersistenceComponent {
     pub(crate) fn retain_budget_completion_append(
         &mut self,
         root: (String, String),
-        source: RuntimeCompletionCheckedSource,
+        source: Option<RuntimeCompletionCheckedSource>,
         path: PathBuf,
         batch: TranscriptAppendBatch,
     ) {
@@ -457,7 +481,9 @@ impl RuntimePersistenceComponent {
     ) {
         self.budget_completion_appends.retain(|receipt| {
             if receipt.path == path && receipt.batch == *batch {
-                receipt.source.observe_append_settlement();
+                if let Some(source) = &receipt.source {
+                    source.observe_append_settlement();
+                }
                 false
             } else {
                 true

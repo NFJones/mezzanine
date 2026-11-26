@@ -57,6 +57,8 @@ pub(crate) struct RuntimeBookkeepingTranscriptReadWork {
     occurrences: BTreeSet<mez_agent::ContextBlockOccurrenceId>,
     /// Descriptive attribution captured with this source, never append authority.
     budget_root: Option<(String, String)>,
+    /// The saved terminal read matched a join with this root at issuance.
+    joined_terminal: bool,
     /// Completion handoff reads keep their original store/frontier/epoch even
     /// after the live pane moves. They confer no authority on a later binding.
     frozen_completion: bool,
@@ -237,7 +239,9 @@ impl RuntimeBookkeepingCandidate {
     /// A checked completion append is required settlement even without a
     /// typed terminal rewrite. Neither kind acquires a root after capture.
     pub(crate) fn required_terminal_archive_root(&self) -> Option<&(String, String)> {
-        if (self.terminal_append_required || self.read.frozen_completion)
+        if (self.terminal_append_required
+            || self.read.frozen_completion
+            || self.read.joined_terminal)
             && !self.detached_native_diagnostic
         {
             self.read.budget_root.as_ref()
@@ -428,6 +432,47 @@ impl RuntimeBookkeepingCandidateWork {
 }
 
 impl RuntimeSessionService {
+    pub(crate) fn joined_archive_requires_transcript_claim(
+        &self,
+        path: &std::path::Path,
+        batch: &crate::storage::transcript::TranscriptAppendBatch,
+    ) -> bool {
+        self.persistence
+            .joined_archive_requires_transcript_claim(path, batch)
+    }
+
+    /// Capture while the exact join still owns the child. Later read refresh
+    /// must not relabel it after the result has been handed to the parent.
+    fn qualify_joined_terminal_read(
+        &self,
+        read: &mut RuntimeBookkeepingTranscriptReadWork,
+        turn: &AgentTurnRecord,
+        terminal: bool,
+    ) {
+        read.joined_terminal = terminal
+            && read.budget_root().is_some_and(|root| {
+                self.agent
+                    .joined_subagent_dependencies
+                    .get(&turn.turn_id)
+                    .is_some_and(|join| {
+                        join.child_turn_id == turn.turn_id
+                            && join.child_agent_id == turn.agent_id
+                            && join.budget_root.as_ref() == Some(root)
+                    })
+            });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn budget_completion_append_pending_for_tests(
+        &self,
+        root: &(String, String),
+        path: &std::path::Path,
+        batch: &crate::storage::transcript::TranscriptAppendBatch,
+    ) -> bool {
+        self.persistence
+            .budget_completion_append_pending_for_tests(root, path, batch)
+    }
+
     /// Allocates after actual accepted rows at the original path. A prepared
     /// worker frontier avoids another disk read; a CID-only allocator cannot
     /// supply another repository's reservation. MAX fails before mutation.
@@ -487,6 +532,7 @@ impl RuntimeSessionService {
                     // producer's immutable occurrence selection.
                     read.occurrences.clone_from(&candidate.read.occurrences);
                     read.budget_root.clone_from(&candidate.read.budget_root);
+                    read.joined_terminal = candidate.read.joined_terminal;
                     read
                 }
                 Err(error) => {
@@ -745,13 +791,24 @@ impl RuntimeSessionService {
             }
             if let Some((root, source, path, batch)) = receipt {
                 self.persistence
-                    .retain_budget_completion_append(root, source, path, batch);
+                    .retain_budget_completion_append(root, Some(source), path, batch);
             }
         } else {
             let batch = match candidate.append_proposal_for(&entries) {
                 Ok(batch) => batch,
                 Err(error) => return self.block_bookkeeping_after_error(candidate, error),
             };
+            if candidate.read.joined_terminal
+                && !candidate.terminal_append_required
+                && let Some(root) = candidate.required_terminal_archive_root()
+            {
+                self.persistence.retain_budget_completion_append(
+                    root.clone(),
+                    None,
+                    path.clone(),
+                    batch.clone(),
+                );
+            }
             self.persistence
                 .queue_transcript(RuntimeSideEffect::PersistTranscriptEntries {
                     path,
@@ -995,6 +1052,7 @@ impl RuntimeSessionService {
             pane_id: turn.pane_id.clone(),
             turn_id: turn.turn_id.clone(),
             budget_root,
+            joined_terminal: false,
             transcript_entries: self
                 .agent_shell_store()
                 .get(&turn.pane_id)
@@ -1462,7 +1520,15 @@ impl RuntimeSessionService {
             return Ok(0);
         };
         let persistence_key = (conversation_id.clone(), turn.turn_id.clone());
+        let terminal = matches!(
+            execution.terminal_state,
+            mez_agent::AgentTurnState::Completed
+                | mez_agent::AgentTurnState::Failed
+                | mez_agent::AgentTurnState::Interrupted
+        );
         if prepared.is_none() && self.persistence.transcript_uses_adapter() {
+            let mut read = self.capture_bookkeeping_transcript_read(store.clone(), turn)?;
+            self.qualify_joined_terminal_read(&mut read, turn, terminal);
             let timestamp = current_unix_seconds().max(1);
             let entries = self.runtime_transcript_entries_for_execution(
                 &conversation_id,
@@ -1482,7 +1548,7 @@ impl RuntimeSessionService {
                     generation: 0,
                     checked_source: None,
                     turn: turn.clone(),
-                    read: self.capture_bookkeeping_transcript_read(store.clone(), turn)?,
+                    read,
                     persistence_key,
                     entries,
                     append_proposal: None,
@@ -1509,7 +1575,7 @@ impl RuntimeSessionService {
                 });
             return Ok(0);
         }
-        let (read, existing_entries, prepared_sequence) =
+        let (mut read, existing_entries, prepared_sequence) =
             if let Some((read, entries, sequence)) = prepared {
                 (read, entries, Some(sequence))
             } else {
@@ -1518,6 +1584,7 @@ impl RuntimeSessionService {
                 (read, entries, None)
             };
         read.check_owner(self)?;
+        self.qualify_joined_terminal_read(&mut read, turn, terminal);
         let created_at_unix_seconds = current_unix_seconds().max(1);
         let entries = if self.persistence.transcript_uses_adapter() {
             let first_sequence = self.original_transcript_next_sequence(
@@ -1543,6 +1610,7 @@ impl RuntimeSessionService {
             if entries.is_empty() {
                 return Ok(0);
             }
+            let path = store.transcript_path(&conversation_id)?;
             let batch =
                 crate::storage::transcript::TranscriptAppendBatch::owned_rows(entries.clone())?;
             if RuntimeTranscriptProjection::live(self, &turn.turn_id).requires_terminal_append(
@@ -1575,10 +1643,22 @@ impl RuntimeSessionService {
                         failure: None,
                         publication_failure: None,
                     });
+            } else if read.joined_terminal
+                && let Some(root) = read.budget_root()
+            {
+                // This ordinary append needs no replay-head fence. Keep its
+                // descriptive charge until the exact writer ACK, using both the
+                // saved read's writer qualification and the join's issued root.
+                self.persistence.retain_budget_completion_append(
+                    root.clone(),
+                    None,
+                    path.clone(),
+                    batch.clone(),
+                );
             }
             self.persistence
                 .queue_transcript(RuntimeSideEffect::PersistTranscriptEntries {
-                    path: store.transcript_path(&conversation_id)?,
+                    path,
                     store,
                     batch,
                 });

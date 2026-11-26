@@ -916,15 +916,24 @@ async fn assert_budget_held_reacquisition(
 /// native cleanup. Hold the exact PTY termination after child persistence.
 #[tokio::test(flavor = "current_thread")]
 async fn joined_dialogue_actor_exhausted_parent_settles_original_task() {
-    Box::pin(qualify_exhausted_parent(false)).await;
+    Box::pin(qualify_exhausted_parent(false, false)).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn joined_dialogue_actor_exhausted_parent_settles_writer_qualified_task() {
-    Box::pin(qualify_exhausted_parent(true)).await;
+    Box::pin(qualify_exhausted_parent(true, false)).await;
 }
 
-async fn qualify_exhausted_parent(enroll_before_spawn: bool) {
+/// A terminal provider error queues bookkeeping without a prepared read.
+#[tokio::test(flavor = "current_thread")]
+async fn joined_dialogue_actor_exhausted_parent_settles_failed_child_archive() {
+    Box::pin(qualify_exhausted_parent(true, true)).await;
+}
+
+async fn qualify_exhausted_parent(enroll_before_spawn: bool, failed: bool) {
+    use crate::host::async_runtime::client::{
+        queue_independent_title, settle_independent_title_in_fixture,
+    };
     use crate::host::async_runtime::pane_io::join_transferred_pane_for_tests;
     use crate::host::async_runtime::{AsyncPaneProcessIo, AsyncPtyPaneProcessIo};
     use futures_util::FutureExt;
@@ -947,16 +956,24 @@ async fn qualify_exhausted_parent(enroll_before_spawn: bool) {
         .service
         .adapter_owned_pane_process_instance(&child.pane_id)
         .unwrap();
+    let marker = if failed {
+        "ORIGINAL_JOINED_FAILURE_WHILE_EXHAUSTED"
+    } else {
+        "ORIGINAL_JOINED_RESULT_WHILE_EXHAUSTED"
+    };
     let observation = std::panic::AssertUnwindSafe(Box::pin(async {
         let dispatch = Box::pin(claim(&mut actor, &child)).await;
-        let execution = Box::pin(execute(
-            &dispatch,
-            &response(vec![done(
-                "budget-child-final",
-                "ORIGINAL_JOINED_RESULT_WHILE_EXHAUSTED",
-            )]),
-        ))
-        .await;
+        let execution = if failed {
+            None
+        } else {
+            Some(
+                Box::pin(execute(
+                    &dispatch,
+                    &response(vec![done("budget-child-final", marker)]),
+                ))
+                .await,
+            )
+        };
         assert!(actor.service.has_joined_subagent_dependency(&child.turn_id));
         let root = Box::pin(exhaust_original_root(&mut actor, &parent)).await;
         if !enroll_before_spawn {
@@ -992,26 +1009,55 @@ async fn qualify_exhausted_parent(enroll_before_spawn: bool) {
             .fill_runtime_budget_captures_for_tests(&child.conversation_id, false);
         assert_eq!(actor.service.runtime_budget_capture_count_for_tests(), 4096);
         assert!(actor.service.has_joined_subagent_dependency(&child.turn_id));
-        assert_eq!(
-            Box::pin(complete(&mut actor, &dispatch, execution.clone())).await,
-            1
-        );
-        assert_eq!(
-            Box::pin(complete(&mut actor, &dispatch, execution)).await,
-            0
-        );
-        // In saved mode the accepted provider response still owns its original
-        // transcript/persistence handoff. Settlement must run while the hold stays active.
-        assert!(actor.service.has_joined_subagent_dependency(&child.turn_id));
-        let generation = actor
-            .service
-            .agent_provider_persistence_generation(&child.turn_id)
-            .expect("original child owns a pending persistence generation");
-        Box::pin(settle_provider_work_observing_child(
-            &mut actor,
-            Some((&child.turn_id, generation, &root, enroll_before_spawn)),
-        ))
-        .await;
+        if let Some(execution) = execution {
+            assert_eq!(
+                Box::pin(complete(&mut actor, &dispatch, execution.clone())).await,
+                1
+            );
+            assert_eq!(
+                Box::pin(complete(&mut actor, &dispatch, execution)).await,
+                0
+            );
+            // Saved success settles the original checked read before handoff.
+            assert!(actor.service.has_joined_subagent_dependency(&child.turn_id));
+            let generation = actor
+                .service
+                .agent_provider_persistence_generation(&child.turn_id)
+                .expect("original child owns a pending persistence generation");
+            Box::pin(settle_provider_work_observing_child(
+                &mut actor,
+                Some((&child.turn_id, generation, &root, enroll_before_spawn)),
+            ))
+            .await;
+        } else {
+            let mut batch = RuntimeEventBatch::new();
+            batch.push(RuntimeEvent::AgentProvider(AgentProviderEvent::Failed {
+                agent_id: AgentId::opaque(child.agent_id.clone()).unwrap(),
+                turn_id: child.turn_id.clone(),
+                claim_generation: dispatch.claim_generation,
+                kind: "forbidden".into(),
+                message: marker.into(),
+                provider_failure_json: None,
+                provider_raw_text: None,
+                provider_output_limit_state: None,
+            }));
+            assert_eq!(
+                actor
+                    .apply_runtime_event_batch(batch.clone())
+                    .await
+                    .unwrap()
+                    .applied,
+                1
+            );
+            assert_eq!(
+                actor
+                    .apply_runtime_event_batch(batch)
+                    .await
+                    .unwrap()
+                    .applied,
+                0
+            );
+        }
         assert!(!actor.service.has_joined_subagent_dependency(&child.turn_id));
         assert!(!actor.service.budget_joined_result_pending_for_tests(&root));
         assert!(!actor.service.agent_provider_task_is_owned(&child.turn_id));
@@ -1026,9 +1072,9 @@ async fn qualify_exhausted_parent(enroll_before_spawn: bool) {
             .collect();
         assert_eq!(results.len(), 1);
         assert!(
-            results[0]
-                .content
-                .contains("ORIGINAL_JOINED_RESULT_WHILE_EXHAUSTED")
+            results[0].content.contains(marker),
+            "{}",
+            results[0].content
         );
         Box::pin(assert_budget_held_reacquisition(&mut actor, &parent)).await;
         actor
@@ -1049,7 +1095,7 @@ async fn qualify_exhausted_parent(enroll_before_spawn: bool) {
             actor
                 .service
                 .budget_child_cleanup_for_tests(&root, &child, &instance),
-            Some((true, false)),
+            (!failed).then_some((true, false)),
         );
         root
     }))
@@ -1068,51 +1114,225 @@ async fn qualify_exhausted_parent(enroll_before_spawn: bool) {
     let mut handle = actor.3.clone();
     handle.budget_activity_maintenance_enabled = true;
     let notify = actor.request_ingress_notify.clone();
-    let joined = Box::pin(join_transferred_pane_for_tests(
+    let custody =
+        crate::host::async_runtime::persistence_retirement::ProviderPhaseCustody::default();
+    let writer = crate::host::async_runtime::side_effects::run_async_persistence_side_effect_service_with_retirement(
         &handle,
-        instance.clone(),
-        process,
-    ));
-    tokio::pin!(joined);
-    let mut adopted = Vec::new();
-    let report = loop {
-        let notified = notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        let request = {
-            let mut ingress = actor.request_ingress.lock().unwrap();
-            ingress
-                .urgent_requests
-                .pop_front()
-                .or_else(|| ingress.interactive_requests.pop_front())
-                .or_else(|| ingress.dequeue_normal_request())
-                .or_else(|| ingress.maintenance_requests.pop_front())
-        };
-        if let Some(request) = request {
-            let request = request.envelope.request;
-            let receipt = matches!(
-                &request,
-                AsyncRuntimeRequest::AcceptJoinedNativePaneRetirement { .. }
-            );
-            let before = actor
-                .service
-                .budget_child_cleanup_for_tests(&root, &child, &instance);
-            assert!(!Box::pin(actor.handle_request(request)).await);
-            if receipt {
-                let after = actor
-                    .service
-                    .budget_child_cleanup_for_tests(&root, &child, &instance);
-                adopted.push((before, after));
-            }
-        } else {
-            tokio::select! {
-                report = &mut joined => break report.unwrap(),
-                _ = notified => {},
+        crate::host::async_runtime::AsyncRuntimeSideEffectServiceConfig {
+            drain_limit: 1,
+            max_polls: 128,
+            ..Default::default()
+        },
+        |_, _| true,
+        || true,
+        Some(&custody),
+    );
+    tokio::pin!(writer);
+    let mut child_ack = None;
+    let store = crate::storage::transcript::AgentTranscriptStore::new(actor.1.join("transcripts"));
+    let child_path = store.transcript_path(&child.conversation_id).unwrap();
+    let result_row = |row: &mez_agent::TranscriptEntry| {
+        row.turn_id == child.turn_id && row.content.contains(marker)
+    };
+    let archive = std::panic::AssertUnwindSafe(Box::pin(async {
+        {
+            // Process every predecessor normally. With a one-effect drain the
+            // exact child ACK is independent of other writer completions.
+            loop {
+                let request = tokio::select! {
+                    request = super::super::completion_source_handoff::next_completion(&mut actor) => request,
+                    report = &mut writer => panic!("writer finished without the original child ACK: {report:?}"),
+                };
+                if let AsyncRuntimeRequest::SubmitRuntimeEvents { batch, .. } = &request
+                    && let [RuntimeEvent::Persistence(PersistenceEvent::TranscriptClaim { claim_id, outcome })] = batch.events.as_slice()
+                    && let PersistenceEvent::TranscriptCompleted { path, batch, .. } = outcome.as_ref()
+                    && batch.conversation_id() == child.conversation_id
+                    && batch.entries().iter().any(&result_row)
+                {
+                    assert_eq!(path, &child_path);
+                    assert!(actor.side_effect_routes.owns_claimed_transcript_id(*claim_id, batch, path));
+                    assert!(store.inspect(&child.conversation_id).unwrap().iter().any(&result_row));
+                    let identity = (*claim_id, batch.clone());
+                    child_ack = Some((request, identity));
+                    break;
+                }
+                assert!(!Box::pin(actor.handle_request(request)).await);
             }
         }
-    };
-    assert_eq!(report.clean_native_joins, 1);
-    assert_eq!(adopted, vec![(Some((true, false)), None)]);
+    }))
+    .catch_unwind()
+    .await;
+    if let Err(panic) = archive {
+        if let Ok(mut backend) = AsyncPtyPaneProcessIo::new(child.pane_id.clone(), process) {
+            let _ = backend.terminate(true).await;
+        }
+        std::panic::resume_unwind(panic);
+    }
+    let pending_before_reap = child_ack.as_ref().map(|(_, (_, batch))| {
+        actor
+            .service
+            .budget_completion_append_pending_for_tests(&root, &child_path, batch)
+    });
+    if failed {
+        // A failed child leaves its pane open for inspection. This is owned
+        // fixture teardown, not evidence of an automatic production close.
+        let mut backend = AsyncPtyPaneProcessIo::new(child.pane_id.clone(), process).unwrap();
+        backend.terminate(true).await.unwrap();
+    } else {
+        let joined = Box::pin(join_transferred_pane_for_tests(
+            &handle,
+            instance.clone(),
+            process,
+        ));
+        tokio::pin!(joined);
+        let mut adopted = Vec::new();
+        let report = loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let request = {
+                let mut ingress = actor.request_ingress.lock().unwrap();
+                ingress
+                    .urgent_requests
+                    .pop_front()
+                    .or_else(|| ingress.interactive_requests.pop_front())
+                    .or_else(|| ingress.dequeue_normal_request())
+                    .or_else(|| ingress.maintenance_requests.pop_front())
+            };
+            if let Some(request) = request {
+                let request = request.envelope.request;
+                let receipt = matches!(
+                    &request,
+                    AsyncRuntimeRequest::AcceptJoinedNativePaneRetirement { .. }
+                );
+                let before = actor
+                    .service
+                    .budget_child_cleanup_for_tests(&root, &child, &instance);
+                assert!(!Box::pin(actor.handle_request(request)).await);
+                if receipt {
+                    let after = actor
+                        .service
+                        .budget_child_cleanup_for_tests(&root, &child, &instance);
+                    adopted.push((before, after));
+                }
+            } else {
+                tokio::select! {
+                    report = &mut joined => break report.unwrap(),
+                    _ = notified => {},
+                }
+            }
+        };
+        assert_eq!(report.clean_native_joins, 1);
+        assert_eq!(adopted, vec![(Some((true, false)), None)]);
+    }
+    if let Some((request, (claim_id, batch))) = child_ack {
+        let pending_after_reap =
+            actor
+                .service
+                .budget_completion_append_pending_for_tests(&root, &child_path, &batch);
+        let member =
+            crate::storage::token_usage::TokenUsageStore::new(actor.1.join("usage.sqlite"))
+                .budget_membership(&parent.conversation_id)
+                .unwrap()
+                .unwrap()
+                .0;
+        // A failed child deliberately keeps its pane slot for inspection.
+        // The success cases have a free slot for independent provider work.
+        let title = (!failed).then(|| queue_independent_title(&mut actor.service, &primary));
+        let independent = async {
+            handle
+                .execute_terminal_command(primary.clone(), "list-panes".into())
+                .await
+                .unwrap();
+            if let Some(title) = title {
+                settle_independent_title_in_fixture(&handle, &member, title).await;
+            }
+        };
+        tokio::pin!(independent);
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut independent => break,
+                request = super::super::completion_source_handoff::next_completion(&mut actor) => {
+                    assert!(!Box::pin(actor.handle_request(request)).await);
+                }
+            }
+        }
+        assert_eq!(
+            actor
+                .service
+                .budget_completion_append_pending_for_tests(&root, &child_path, &batch),
+            pending_after_reap
+        );
+        assert!(
+            actor
+                .side_effect_routes
+                .owns_claimed_transcript_id(claim_id, &batch, &child_path)
+        );
+        let AsyncRuntimeRequest::SubmitRuntimeEvents { batch: events, .. } = &request else {
+            unreachable!("held a tagged writer completion")
+        };
+        let duplicate = events.clone();
+        if enroll_before_spawn {
+            let [RuntimeEvent::Persistence(PersistenceEvent::TranscriptClaim { outcome, .. })] =
+                events.events.as_slice()
+            else {
+                unreachable!("held one tagged transcript completion")
+            };
+            let transition = actor
+                .apply_runtime_persistence_event(outcome.as_ref().clone())
+                .unwrap();
+            assert!(!transition.applied && transition.side_effects.is_empty());
+            assert!(actor.side_effect_routes.owns_claimed_transcript_id(
+                claim_id,
+                &batch,
+                &child_path
+            ));
+            assert!(actor.service.budget_completion_append_pending_for_tests(
+                &root,
+                &child_path,
+                &batch
+            ));
+        }
+        assert!(!Box::pin(actor.handle_request(request)).await);
+        assert!(!actor.side_effect_routes.owns_claimed_transcript_id(
+            claim_id,
+            &batch,
+            &child_path
+        ));
+        assert!(!actor.service.budget_completion_append_pending_for_tests(
+            &root,
+            &child_path,
+            &batch
+        ));
+        assert_eq!(
+            actor
+                .apply_runtime_event_batch(duplicate)
+                .await
+                .unwrap()
+                .applied,
+            0
+        );
+        let report = loop {
+            tokio::select! {
+                result = &mut writer => break result.unwrap(),
+                request = super::super::completion_source_handoff::next_completion(&mut actor) => {
+                    assert!(!Box::pin(actor.handle_request(request)).await);
+                }
+            }
+        };
+        assert_eq!(report.failed, 0, "{report:?}");
+        assert!(report.polls < 128, "writer reached its poll limit");
+        assert_eq!(
+            pending_before_reap,
+            Some(enroll_before_spawn),
+            "saved child append must use its issued join's root"
+        );
+        assert_eq!(
+            pending_after_reap, enroll_before_spawn,
+            "native retirement changed the child archive obligation"
+        );
+    }
     let pid = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
     assert_eq!(
         rustix::process::test_kill_process(pid),

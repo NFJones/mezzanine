@@ -1936,9 +1936,13 @@ impl AsyncRuntimeSessionActor {
             path,
             ..
         } = &persistence_event
-            && !self
+            && (!self
                 .side_effect_routes
                 .owns_claimed_transcript(entries, path)
+                || (claim_id.is_none()
+                    && self
+                        .service
+                        .joined_archive_requires_transcript_claim(path, entries)))
         {
             return Ok(RuntimeTransition::default());
         }
