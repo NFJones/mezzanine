@@ -344,6 +344,19 @@ impl RuntimeSessionService {
         first_error.map_or(Ok(changed), Err)
     }
 
+    /// Borrows original registered provenance before the final outcome consumes
+    /// the accounting owner. It is descriptive, not publication permission.
+    pub(in crate::runtime) fn registered_compaction_budget_root(
+        &self,
+        pane: &str,
+        generation: u64,
+    ) -> Option<&(String, String)> {
+        self.agent
+            .compaction_accounting_owners
+            .get(&(pane.to_owned(), generation))?
+            .registered_budget_root()
+    }
+
     /// Records reported compactor failure expense before exact generation retirement.
     pub(in crate::runtime) fn record_compaction_failure_usage(
         &mut self,

@@ -23,6 +23,8 @@ struct Publication {
     /// original frozen plan; newer source is retained, never summarized anew.
     publication_source: ReplayEpochContext,
     output: ReplayHeadPublication,
+    /// Original registered compactor's attribution, not a claim or lease.
+    budget_root: Option<(String, String)>,
     busy: AtomicBool,
     cancelled: AtomicBool,
     attempts: AtomicU8,
@@ -81,6 +83,7 @@ impl RuntimeReplayEpochPublication {
         source: Arc<RuntimeCompactionReplaySource>,
         publication_source: ReplayEpochContext,
         output: ReplayHeadPublication,
+        budget_root: Option<(String, String)>,
     ) -> Self {
         Self(Arc::new(Publication {
             pane,
@@ -88,6 +91,7 @@ impl RuntimeReplayEpochPublication {
             source,
             publication_source,
             output,
+            budget_root,
             busy: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
             attempts: AtomicU8::new(0),
@@ -101,6 +105,10 @@ impl RuntimeReplayEpochPublication {
     }
     pub(crate) fn generation(&self) -> u64 {
         self.0.generation
+    }
+    /// Identifies the original root while the actor owns this publication.
+    pub(crate) fn budget_root(&self) -> Option<&(String, String)> {
+        self.0.budget_root.as_ref()
     }
     pub(super) fn source(&self) -> &RuntimeCompactionReplaySource {
         &self.0.source

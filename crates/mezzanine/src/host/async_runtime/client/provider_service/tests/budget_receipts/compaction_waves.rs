@@ -867,6 +867,19 @@ async fn qualify(stop_between: bool, limits: BudgetLimits, control: Option<HoldC
                     generation = *next_generation;
                     continue;
                 }
+                let observe_publication = control.is_none() && !limits.requires_serial_inference();
+                let publication_pin = if observe_publication {
+                    // The final provider outcome has been applied, but the
+                    // replay writer has not yet received the original proposal.
+                    assert!(transcripts.load_replay_epoch(&conversation, mez_agent::AgentContext::empty())?.is_none());
+                    super::remember_retirement::publish_policy(&store, "compactor-publication-hold", 'c', crossing_limits()).await;
+                    assert!(handle.refresh_completion_budget_activity(&activity_turn).await?);
+                    assert!(handle.budget_activity_has_only_numeric_hold_for_tests(&activity_turn).await?);
+                    handle.execute_terminal_command(primary.clone(), "list-panes".into()).await?;
+                    Some(handle.sweep_parked_provider_budget_activity_for_tests(member.clone()).await?)
+                } else {
+                    None
+                };
                 for _ in 0..8 {
                     let persistence = run_async_persistence_side_effect_service(
                         &handle,
@@ -884,6 +897,12 @@ async fn qualify(stop_between: bool, limits: BudgetLimits, control: Option<HoldC
                         .is_some()
                         && accepted_heads(&handle).await? == 1
                     {
+                        if let Some(pinned) = publication_pin {
+                            assert!(pinned, "the original replay publication must pin its exhausted root before writer adoption");
+                            assert!(handle.refresh_completion_budget_activity(&activity_turn).await?);
+                            assert!(!handle.sweep_parked_provider_budget_activity_for_tests(member.clone()).await?,
+                                "accepted replay publication must release its own pin");
+                        }
                         // A second real drain must not adopt another head or
                         // admit an ordinary turn for this idle manual command.
                         let again = run_async_persistence_side_effect_service(

@@ -13,6 +13,7 @@ impl RuntimeSessionService {
         &mut self,
         task: &crate::runtime::RuntimeAgentCompactionTask,
         accepted: &mez_agent::epoch_compaction::AcceptedEpochCompaction,
+        budget_root: Option<(String, String)>,
     ) -> Result<()> {
         let source = task
             .replay_source
@@ -26,6 +27,7 @@ impl RuntimeSessionService {
         self.queue_replay_epoch_publication(
             task,
             ReplayHeadPublication::Summary(accepted.summary().to_owned()),
+            budget_root,
         )
     }
 
@@ -62,6 +64,7 @@ impl RuntimeSessionService {
         &mut self,
         task: &crate::runtime::RuntimeAgentCompactionTask,
         output: ReplayHeadPublication,
+        budget_root: Option<(String, String)>,
     ) -> Result<()> {
         self.validate_replay_compaction_task(task)?;
         let requires_summary = task.request.is_some();
@@ -93,6 +96,7 @@ impl RuntimeSessionService {
             source,
             publication_source,
             output,
+            budget_root,
         );
         let attempt = work
             .claim_attempt()

@@ -744,7 +744,12 @@ impl RuntimeSessionService {
         let transcript = self.persistence.required_terminal_archive_pending(root)
             || self
                 .pending_budget_group_archive_roots()
-                .any(|owner| owner == root);
+                .any(|owner| owner == root)
+            || self
+                .agent
+                .replay_epoch_publications
+                .values()
+                .any(|work| work.budget_root() == Some(root));
         let child_cleanup = self.budget_child_cleanup_pending(root);
         let request_wait = self
             .pending_budget_request_wait_roots()
@@ -866,6 +871,12 @@ impl RuntimeSessionService {
                         .compaction_accounting_owners
                         .values()
                         .filter_map(|owner| owner.registered_budget_root()),
+                )
+                .chain(
+                    self.agent
+                        .replay_epoch_publications
+                        .values()
+                        .filter_map(|work| work.budget_root()),
                 )
                 .cloned(),
         );

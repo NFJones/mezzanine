@@ -428,6 +428,7 @@ impl RuntimeSessionService {
             self.queue_replay_epoch_publication(
                 &task,
                 mez_agent::ReplayHeadPublication::IntentionalOmission,
+                None,
             )
             .map(|()| None)
         } else {
@@ -761,6 +762,9 @@ impl RuntimeSessionService {
             return Ok(false);
         }
         let current_conversation = self.agent_compaction_task_is_current(pane_id, task_generation);
+        let budget_root = self
+            .registered_compaction_budget_root(pane_id, task_generation)
+            .cloned();
         self.record_compaction_failure_usage(pane_id, task_generation, response.usage);
         let retained = self
             .claimed_agent_compaction_task(pane_id, task_generation)
@@ -797,7 +801,7 @@ impl RuntimeSessionService {
                     self.queue_agent_compaction_task(task.clone())
                 }
                 replay_epoch::WaveOutcome::Complete(accepted) => {
-                    self.queue_accepted_replay_epoch_publication(&task, &accepted)?;
+                    self.queue_accepted_replay_epoch_publication(&task, &accepted, budget_root)?;
                 }
             }
             Ok(())
