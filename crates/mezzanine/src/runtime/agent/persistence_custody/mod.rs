@@ -12,6 +12,7 @@ use crate::runtime::agent_state::{
     RuntimeAgentProviderPersistenceOutcome, RuntimeAgentProviderPersistenceWork,
     RuntimeProviderPersistenceIssuance,
 };
+use crate::runtime::persistence::RuntimeCompletionCandidateWitness;
 
 /// Count bound for reserved plus retained phases, not a new execution queue.
 const MAX_PHASES: usize = 128;
@@ -52,6 +53,79 @@ struct Slot {
     issuance: RuntimeProviderPersistenceIssuance,
     budget_root: Option<super::token_budget::activity::RootKey>,
     outcome: Option<Box<RuntimeAgentProviderPersistenceOutcome>>,
+    archive: Option<Result<bookkeeping::RuntimeBookkeepingTranscriptReadWork>>,
+    witness: Option<RuntimeCompletionCandidateWitness>,
+}
+
+impl RuntimeSessionService {
+    /// Freeze the saved destination before the first worker offer. A missing
+    /// or unreadable target is not evidence that an issued result can retire.
+    pub(super) fn reserve_provider_persistence_custody(
+        &mut self,
+        work: &RuntimeAgentProviderPersistenceWork,
+    ) -> Result<()> {
+        let archive = (self.runtime_budget_assembly_enabled()
+            && !self.agent_turn_transcript_is_ephemeral(&work.turn))
+        .then(|| self.agent_turn_transcript_store(&work.turn.turn_id))
+        .flatten()
+        .map(|store| self.capture_completion_transcript_read(store, &work.turn));
+        let reserved = self.agent.persistence_custody.reserve(work);
+        if reserved.is_err() {
+            self.clear_agent_provider_persistence_generation(&work.turn.turn_id, work.generation);
+        } else if let Some(slot) = self
+            .agent
+            .persistence_custody
+            .slots
+            .get_mut(&(work.turn.turn_id.clone(), work.generation))
+        {
+            slot.archive = archive;
+        }
+        reserved
+    }
+
+    /// The first stale result may publish a local diagnostic, never adopt the
+    /// execution. No retry can regenerate a candidate after a refused append.
+    pub(super) fn archive_stale_provider_persistence(&mut self, turn: &str, generation: u64) {
+        let key = (turn.to_owned(), generation);
+        let Some(slot) = self.agent.persistence_custody.slots.get_mut(&key) else {
+            return;
+        };
+        if slot.budget_root.is_none() || slot.witness.is_some() {
+            return;
+        }
+        let (Some(outcome), Some(Ok(read))) = (slot.outcome.as_deref(), slot.archive.as_ref())
+        else {
+            return;
+        };
+        let candidate =
+            Self::detached_sqlite_bookkeeping_candidate(&slot.turn, read.clone(), outcome);
+        let accepted = match self
+            .persistence
+            .retain_completion_bookkeeping_candidate(candidate)
+        {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                slot.archive = Some(Err(error));
+                return;
+            }
+        };
+        let witness = accepted.witness().clone();
+        let candidate_generation = witness.generation();
+        slot.witness = Some(witness);
+        slot.archive = None;
+        if !self.persistence.transcript_uses_adapter() {
+            let _ = self.complete_completion_candidate_inline(candidate_generation);
+        }
+    }
+
+    pub(in crate::runtime) fn retire_archived_detached_sqlite_receipts(&mut self) {
+        self.agent.persistence_custody.slots.retain(|_, slot| {
+            !slot
+                .witness
+                .as_ref()
+                .is_some_and(|witness| witness.checked_source().append_settled())
+        });
+    }
 }
 
 impl PersistenceCustody {
@@ -75,6 +149,8 @@ impl PersistenceCustody {
                 issuance: work.issuance.clone(),
                 budget_root: None,
                 outcome: None,
+                archive: None,
+                witness: None,
             },
         );
         Ok(())

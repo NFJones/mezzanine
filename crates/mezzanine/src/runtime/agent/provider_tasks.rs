@@ -825,8 +825,10 @@ impl RuntimeSessionService {
         if self.agent_is_compacting(&turn.pane_id) {
             return Ok(None);
         }
-        if self.persistence.bookkeeping_pending(&turn.conversation_id)
-            || self.canonical_message_pending_for_conversation(&turn.conversation_id)
+        if self.persistence.bookkeeping_pending_at(
+            &turn.conversation_id,
+            self.agent_turn_transcript_store(turn_id).as_ref(),
+        ) || self.canonical_message_pending_for_conversation(&turn.conversation_id)
         {
             return Ok(None);
         }
@@ -2076,8 +2078,10 @@ impl RuntimeSessionService {
                 self.agent_shell_store()
                     .get(&task.pane_id)
                     .is_none_or(|session| {
-                        !self.persistence.bookkeeping_pending(&session.session_id)
-                            && !self.canonical_message_pending_for_conversation(&session.session_id)
+                        !self.persistence.bookkeeping_pending_at(
+                            &session.session_id,
+                            self.agent_turn_transcript_store(&task.turn_id).as_ref(),
+                        ) && !self.canonical_message_pending_for_conversation(&session.session_id)
                     })
             })
             .filter(|task| {

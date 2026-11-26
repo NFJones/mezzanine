@@ -270,6 +270,7 @@ impl RuntimeSessionService {
             Some(&outcome.turn),
         )?
         else {
+            self.archive_stale_provider_persistence(&turn_id, outcome.generation);
             return Ok(crate::runtime::RuntimeTransition::default());
         };
         self.agent

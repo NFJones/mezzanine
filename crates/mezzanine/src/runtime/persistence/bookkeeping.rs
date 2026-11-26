@@ -10,8 +10,29 @@ use crate::runtime::RuntimeBookkeepingCandidate;
 use crate::runtime::agent::RuntimeCompletionCheckedSource;
 use crate::storage::transcript::TranscriptAppendBatch;
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// Prior candidates for one conversation. Required candidates also serialize
+/// with one another across stores; diagnostics serialize by destination.
+#[derive(Default)]
+struct BookkeepingOrder {
+    required: bool,
+    targets: BTreeSet<Option<PathBuf>>,
+}
+
+impl BookkeepingOrder {
+    fn record(&mut self, candidate: &RuntimeBookkeepingCandidate) -> bool {
+        let required = !candidate.is_detached_archive_diagnostic();
+        let target = candidate.bookkeeping_target();
+        let earlier = (required && self.required)
+            || self.targets.contains(&None)
+            || (target.is_none() && !self.targets.is_empty());
+        self.required |= required;
+        !self.targets.insert(target) || earlier
+    }
+}
 
 /// Only the new append's exact batch and bounded provenance survive the
 /// checked read. This receipt neither selects a worker nor fences history.
@@ -182,12 +203,12 @@ impl RuntimePersistenceComponent {
         self.bookkeeping_candidates.push(candidate);
     }
 
-    /// Claims the oldest unblocked candidate for each conversation.
+    /// Claims the oldest unblocked candidate for each ordering domain.
     pub(crate) fn claim_bookkeeping_candidates(
         &mut self,
         canonical_writers: &std::collections::BTreeSet<String>,
     ) -> Vec<RuntimeBookkeepingCandidate> {
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = BTreeMap::<&str, BookkeepingOrder>::new();
         self.bookkeeping_candidates
             .iter()
             .filter_map(|candidate| {
@@ -195,7 +216,10 @@ impl RuntimePersistenceComponent {
                     return None;
                 }
                 if canonical_writers.contains(&candidate.turn.conversation_id)
-                    || !seen.insert(candidate.turn.conversation_id.clone())
+                    || seen
+                        .entry(&candidate.turn.conversation_id)
+                        .or_default()
+                        .record(candidate)
                     || candidate.blocked
                     || self.bookkeeping_claims.contains_key(&candidate.generation)
                 {
@@ -228,21 +252,19 @@ impl RuntimePersistenceComponent {
             .bookkeeping_candidates
             .iter()
             .find(|candidate| candidate.generation == generation)?;
-        let conversation_id = &candidate.turn.conversation_id;
         if candidate.blocked
             || candidate.awaiting_terminal_append
             || self.bookkeeping_claims.contains_key(&generation)
             || self
                 .bookkeeping_candidates
                 .iter()
-                .find(|candidate| {
-                    &candidate.turn.conversation_id == conversation_id
-                        && !candidate.awaiting_terminal_append
+                .find(|other| {
+                    candidate.shares_bookkeeping_order(other) && !other.awaiting_terminal_append
                 })
                 .is_none_or(|candidate| candidate.generation != generation)
-            || self.bookkeeping_candidates.iter().any(|candidate| {
-                &candidate.turn.conversation_id == conversation_id
-                    && self.bookkeeping_claims.contains_key(&candidate.generation)
+            || self.bookkeeping_candidates.iter().any(|other| {
+                candidate.shares_bookkeeping_order(other)
+                    && self.bookkeeping_claims.contains_key(&other.generation)
             })
         {
             return None;
@@ -295,11 +317,20 @@ impl RuntimePersistenceComponent {
     /// for checked logical replay; a checked typed terminal candidate stays
     /// owned here until its actual ordinary source append completes.
     pub(crate) fn bookkeeping_pending(&self, conversation_id: &str) -> bool {
+        self.bookkeeping_pending_at(conversation_id, self.transcript_store())
+    }
+
+    /// A live turn can have a frozen store distinct from the installed store.
+    pub(crate) fn bookkeeping_pending_at(
+        &self,
+        conversation_id: &str,
+        store: Option<&crate::storage::transcript::AgentTranscriptStore>,
+    ) -> bool {
         self.initial_transcript_pending(conversation_id)
             || self
                 .bookkeeping_candidates
                 .iter()
-                .any(|candidate| candidate.turn.conversation_id == conversation_id)
+                .any(|candidate| candidate.fences_history_at(conversation_id, store))
             || self
                 .pending_transcript_entries(conversation_id)
                 .iter()
@@ -316,7 +347,7 @@ impl RuntimePersistenceComponent {
     pub(crate) fn bookkeeping_failure(&self, conversation: &str) -> Option<MezError> {
         self.bookkeeping_candidates
             .iter()
-            .filter(|candidate| candidate.turn.conversation_id == conversation)
+            .filter(|candidate| candidate.fences_history_at(conversation, self.transcript_store()))
             .find_map(|candidate| candidate.failure.as_deref().cloned())
     }
 

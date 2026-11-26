@@ -118,6 +118,15 @@ impl RuntimeSessionService {
         );
     }
 
+    /// Exercises offer discovery against a checked replacement archive while
+    /// leaving the already queued turn's accounting and scheduler state alone.
+    #[cfg(test)]
+    pub(crate) fn set_checked_turn_history_for_tests(&mut self, turn: &mez_agent::AgentTurnRecord) {
+        let work = self.prepare_runtime_agent_prompt_history_work(&turn.pane_id);
+        let history = crate::runtime::execute_runtime_agent_prompt_history_work(work).unwrap();
+        self.set_agent_turn_history_source(turn.turn_id.clone(), history.source);
+    }
+
     /// Records the original source accompanying an actually admitted chronology.
     pub(crate) fn set_agent_turn_history_source(
         &mut self,

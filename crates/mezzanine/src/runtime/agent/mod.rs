@@ -4345,13 +4345,8 @@ impl RuntimeSessionService {
         &mut self,
         mut work: super::agent_state::RuntimeAgentProviderPersistenceWork,
     ) -> Result<()> {
-        if !work.is_actor_phase()
-            && work.fork_read.is_none()
-            && work.bookkeeping_read.is_none()
-            && let Err(error) = self.agent.persistence_custody.reserve(&work)
-        {
-            self.clear_agent_provider_persistence_generation(&work.turn.turn_id, work.generation);
-            return Err(error);
+        if !work.is_actor_phase() && work.fork_read.is_none() && work.bookkeeping_read.is_none() {
+            self.reserve_provider_persistence_custody(&work)?;
         }
         if work.fork_read.is_none()
             && work.bookkeeping_read.is_none()

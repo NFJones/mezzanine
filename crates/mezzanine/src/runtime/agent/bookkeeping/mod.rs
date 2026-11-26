@@ -192,6 +192,48 @@ impl RuntimeBookkeepingCandidate {
         self.terminal_append_required = true;
     }
 
+    /// Required bookkeeping retains its existing conversation fence. An
+    /// optional detached diagnostic fences only the original physical target.
+    pub(crate) fn fences_history_at(
+        &self,
+        conversation: &str,
+        store: Option<&crate::storage::transcript::AgentTranscriptStore>,
+    ) -> bool {
+        self.turn.conversation_id == conversation
+            && (!self.detached_native_diagnostic
+                || store.is_some_and(|store| self.same_target(store)))
+    }
+
+    /// Preserve same-target order without letting diagnostic custody on an
+    /// old store block an ordinary candidate on its replacement.
+    pub(crate) fn shares_bookkeeping_order(&self, other: &Self) -> bool {
+        self.turn.conversation_id == other.turn.conversation_id
+            && (!(self.detached_native_diagnostic || other.detached_native_diagnostic)
+                || self.same_target(&other.read.store))
+    }
+
+    fn same_target(&self, other: &crate::storage::transcript::AgentTranscriptStore) -> bool {
+        let conversation = &self.turn.conversation_id;
+        match (
+            self.bookkeeping_target(),
+            other.transcript_path(conversation),
+        ) {
+            (Some(original), Ok(other)) => original == other,
+            _ => true, // An unqualified path cannot prove independence.
+        }
+    }
+
+    pub(crate) fn bookkeeping_target(&self) -> Option<std::path::PathBuf> {
+        self.read
+            .store
+            .transcript_path(&self.turn.conversation_id)
+            .ok()
+    }
+
+    pub(crate) fn is_detached_archive_diagnostic(&self) -> bool {
+        self.detached_native_diagnostic
+    }
+
     /// A checked completion append is required settlement even without a
     /// typed terminal rewrite. Neither kind acquires a root after capture.
     pub(crate) fn required_terminal_archive_root(&self) -> Option<&(String, String)> {
@@ -722,9 +764,12 @@ impl RuntimeSessionService {
             self.persistence
                 .retain_terminal_bookkeeping_candidate(candidate.clone());
         }
-        self.agent
-            .agent_persisted_execution_transcripts
-            .insert(candidate.persistence_key.clone());
+        // A diagnostic append is not publication of the original execution.
+        if !candidate.detached_native_diagnostic {
+            self.agent
+                .agent_persisted_execution_transcripts
+                .insert(candidate.persistence_key.clone());
+        }
         if still_bound && !work.read.frozen_completion {
             self.agent_shell_store_mut()
                 .record_transcript_append(&turn.pane_id, &entries)?;
@@ -744,6 +789,9 @@ impl RuntimeSessionService {
             && let Err(error) = source.accept(physical)
         {
             return self.block_bookkeeping_after_error(candidate, error);
+        }
+        if candidate.detached_native_diagnostic && !self.persistence.transcript_uses_adapter() {
+            self.retire_archived_detached_sqlite_receipts();
         }
         Ok(true)
     }
@@ -1219,6 +1267,79 @@ impl RuntimeSessionService {
             failure: None,
             publication_failure: None,
         })
+    }
+
+    /// A late SQLite result is local archive metadata, not an action result for
+    /// provider replay. A failed executor may have committed a partial effect.
+    pub(super) fn detached_sqlite_bookkeeping_candidate(
+        turn: &AgentTurnRecord,
+        read: RuntimeBookkeepingTranscriptReadWork,
+        outcome: &crate::runtime::RuntimeAgentProviderPersistenceOutcome,
+    ) -> RuntimeBookkeepingCandidate {
+        let results = outcome
+            .memory_results
+            .iter()
+            .chain(&outcome.issue_results)
+            .map(|(index, result)| {
+                serde_json::json!({
+                    "ordinal": index, "status": runtime_action_status_name(result.status),
+                    "executor_error": result.is_error,
+                })
+            })
+            .collect::<Vec<_>>();
+        let content = format!(
+            "[late SQLite action result after interruption/v1]{}",
+            serde_json::json!({
+                "generation": outcome.generation, "automatic_replay": false,
+                "results": results,
+                "failed_ordinal": outcome.execution_failure.as_ref().map(|failure| failure.result_index),
+            })
+        );
+        RuntimeBookkeepingCandidate {
+            generation: 0,
+            checked_source: None,
+            turn: turn.clone(),
+            read,
+            persistence_key: (turn.conversation_id.clone(), turn.turn_id.clone()),
+            entries: vec![TranscriptEntry {
+                conversation_id: turn.conversation_id.clone(),
+                sequence: 1,
+                created_at_unix_seconds: current_unix_seconds().max(1),
+                role: TranscriptRole::System,
+                turn_id: turn.turn_id.clone(),
+                agent_id: turn.agent_id.clone(),
+                pane_id: turn.pane_id.clone(),
+                content,
+            }],
+            append_proposal: None,
+            terminal_append_required: true,
+            detached_native_diagnostic: true,
+            awaiting_terminal_append: false,
+            directory: None,
+            blocked: false,
+            failure: None,
+            publication_failure: None,
+        }
+    }
+
+    /// Enrolls an ordinary checked append on the supplied fixture destination.
+    #[cfg(test)]
+    pub(crate) fn queue_sqlite_archive_test_predecessor(
+        &mut self,
+        turn: &AgentTurnRecord,
+        store: crate::storage::transcript::AgentTranscriptStore,
+        outcome: &crate::runtime::RuntimeAgentProviderPersistenceOutcome,
+    ) {
+        let read = self
+            .capture_completion_transcript_read(store, turn)
+            .unwrap();
+        let mut candidate = Self::detached_sqlite_bookkeeping_candidate(turn, read, outcome);
+        candidate.detached_native_diagnostic = false;
+        candidate.entries[0].role = TranscriptRole::System;
+        candidate.entries[0].content = "archive ordering fixture predecessor".into();
+        self.persistence
+            .retain_completion_bookkeeping_candidate(candidate)
+            .unwrap();
     }
 
     /// Adds fixed-schema safe runtime evidence through the existing typed SYSTEM
