@@ -101,7 +101,7 @@ impl RuntimeSessionService {
         let attempt = work
             .claim_attempt()
             .ok_or_else(|| MezError::invalid_state("canonical publication attempt unavailable"))?;
-        self.install_replay_epoch_publication(work);
+        self.install_replay_epoch_publication(work)?;
         self.persistence
             .queue_transcript(RuntimeSideEffect::PersistReplayEpoch { attempt });
         Ok(())

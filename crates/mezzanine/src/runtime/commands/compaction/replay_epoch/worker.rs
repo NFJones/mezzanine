@@ -25,7 +25,7 @@ struct Publication {
     output: ReplayHeadPublication,
     /// Original registered compactor's attribution, not a claim or lease.
     budget_root: Option<(String, String)>,
-    busy: AtomicBool,
+    busy: Arc<AtomicBool>,
     cancelled: AtomicBool,
     attempts: AtomicU8,
     handled: AtomicU8,
@@ -92,7 +92,7 @@ impl RuntimeReplayEpochPublication {
             publication_source,
             output,
             budget_root,
-            busy: AtomicBool::new(false),
+            busy: Arc::new(AtomicBool::new(false)),
             cancelled: AtomicBool::new(false),
             attempts: AtomicU8::new(0),
             handled: AtomicU8::new(0),
@@ -121,6 +121,15 @@ impl RuntimeReplayEpochPublication {
     }
     pub(crate) fn cancel(&self) {
         self.0.cancelled.store(true, Ordering::Release);
+    }
+
+    /// After cancellation no new attempt can set this flag. Observing it
+    /// retains neither a physical attempt guard nor the publication payload.
+    pub(crate) fn cancelled_budget_writer(&self) -> Option<((String, String), Arc<AtomicBool>)> {
+        self.cancel();
+        self.budget_root()
+            .filter(|_| self.busy())
+            .map(|root| (root.clone(), self.0.busy.clone()))
     }
 
     /// Admission retains capacity through all physical attempt guards, not task
@@ -184,6 +193,21 @@ impl RuntimeReplayEpochAttempt {
     /// Runs exclusively on a blocking worker. The proposal is retained before
     /// the first uncertain write and reused exactly after every storage failure.
     pub(crate) fn execute(self) -> RuntimeReplayEpochCompletion {
+        self.execute_with_before_publish(|| {})
+    }
+
+    #[cfg(test)]
+    pub(crate) fn execute_with_writer_probe(
+        self,
+        before_publish: impl FnOnce(),
+    ) -> RuntimeReplayEpochCompletion {
+        self.execute_with_before_publish(before_publish)
+    }
+
+    fn execute_with_before_publish(
+        self,
+        before_publish: impl FnOnce(),
+    ) -> RuntimeReplayEpochCompletion {
         let work = &self.0.work;
         let result = (|| {
             // Only complete immutable proposals/outcomes are assigned under
@@ -290,6 +314,7 @@ impl RuntimeReplayEpochAttempt {
                         let store = source.original.store.as_ref().ok_or_else(|| {
                             MezError::invalid_state("canonical publication original store missing")
                         })?;
+                        before_publish();
                         let ack = store
                             .publish_replay_epoch_unless_cancelled(proposal, &work.0.cancelled)?;
                         let history = Arc::new(ack.snapshot(store, proposal)?);

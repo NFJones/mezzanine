@@ -850,6 +850,7 @@ impl RuntimeSessionService {
     /// Existing qualified settlement owners pin the original slot even after
     /// membership departure. This is not a complete root drain inventory.
     fn reclaim_detached_budget_activity(&mut self) {
+        self.reclaim_retired_replay_writers();
         let mut roots = self.agent.budget_memberships.retained_activity_roots();
         roots.extend(
             self.pending_budget_shell_roots()

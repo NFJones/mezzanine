@@ -733,9 +733,8 @@ pub(crate) struct RuntimeAgentComponent {
     /// worker settles, including tasks superseded by a newer pane generation.
     claimed_agent_compaction_tasks:
         BTreeMap<(String, u64), token_budget::claim_fence::CompactionClaim>,
-    /// Exact prepared head/receipt retained until actor adoption or cancellation.
-    replay_epoch_publications:
-        BTreeMap<(String, u64), crate::runtime::RuntimeReplayEpochPublication>,
+    /// Exact active publication, or just its budget retirement observation.
+    replay_epoch_publications: BTreeMap<(String, u64), ReplayEpochPublicationSlot>,
     /// One immutable current NoStore view per pane; the target CID qualifies
     /// access and replacement drops the prior view rather than growing a log.
     frozen_replay_bindings: BTreeMap<String, crate::runtime::control::RuntimeFrozenReplayHistory>,
@@ -1037,6 +1036,30 @@ impl crate::host::power_inhibition::PowerInhibitionBackend for TestPowerInhibiti
     ) -> std::result::Result<Box<dyn crate::host::power_inhibition::PowerInhibitionLease>, String>
     {
         Ok(Box::new(TestPowerInhibitionLease))
+    }
+}
+
+// Budgeted publications reserve their retirement slot before handing off a
+// writer. Unbudgeted publications do not consume this descriptive capacity.
+const MAX_BUDGET_REPLAY_PUBLICATIONS: usize = 4096;
+
+#[derive(Debug)]
+enum ReplayEpochPublicationSlot {
+    Active(crate::runtime::RuntimeReplayEpochPublication),
+    Retiring {
+        root: (String, String),
+        busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    },
+}
+
+impl ReplayEpochPublicationSlot {
+    fn budget_root(&self) -> Option<&(String, String)> {
+        match self {
+            Self::Active(work) => work.budget_root(),
+            Self::Retiring { root, busy } => busy
+                .load(std::sync::atomic::Ordering::Acquire)
+                .then_some(root),
+        }
     }
 }
 
@@ -3808,10 +3831,28 @@ impl RuntimeSessionService {
     pub(crate) fn install_replay_epoch_publication(
         &mut self,
         work: crate::runtime::RuntimeReplayEpochPublication,
-    ) {
-        self.agent
-            .replay_epoch_publications
-            .insert((work.pane().to_owned(), work.generation()), work);
+    ) -> Result<()> {
+        self.reclaim_retired_replay_writers();
+        let slots = &mut self.agent.replay_epoch_publications;
+        if work.budget_root().is_some()
+            && slots
+                .values()
+                .filter_map(ReplayEpochPublicationSlot::budget_root)
+                .count()
+                >= MAX_BUDGET_REPLAY_PUBLICATIONS
+        {
+            return Err(MezError::invalid_state(
+                "budget replay writer capacity unavailable",
+            ));
+        }
+        let key = (work.pane().to_owned(), work.generation());
+        let std::collections::btree_map::Entry::Vacant(slot) = slots.entry(key) else {
+            return Err(MezError::conflict(
+                "canonical publication slot already owned",
+            ));
+        };
+        slot.insert(ReplayEpochPublicationSlot::Active(work));
+        Ok(())
     }
 
     pub(crate) fn replay_epoch_publication(
@@ -3819,10 +3860,35 @@ impl RuntimeSessionService {
         pane: &str,
         generation: u64,
     ) -> Option<crate::runtime::RuntimeReplayEpochPublication> {
-        self.agent
+        match self
+            .agent
             .replay_epoch_publications
-            .get(&(pane.to_owned(), generation))
-            .cloned()
+            .get(&(pane.to_owned(), generation))?
+        {
+            ReplayEpochPublicationSlot::Active(work) => Some(work.clone()),
+            ReplayEpochPublicationSlot::Retiring { .. } => None,
+        }
+    }
+
+    fn cancel_replay_epoch_publication(&mut self, pane: &str, generation: u64) {
+        let key = (pane.to_owned(), generation);
+        let slots = &mut self.agent.replay_epoch_publications;
+        if let std::collections::btree_map::Entry::Occupied(mut slot) = slots.entry(key)
+            && let ReplayEpochPublicationSlot::Active(work) = slot.get()
+        {
+            if let Some((root, busy)) = work.cancelled_budget_writer() {
+                slot.insert(ReplayEpochPublicationSlot::Retiring { root, busy });
+            } else {
+                slot.remove();
+            }
+        }
+    }
+
+    fn reclaim_retired_replay_writers(&mut self) {
+        self.agent.replay_epoch_publications.retain(|_, slot| {
+            !matches!(slot, ReplayEpochPublicationSlot::Retiring { .. })
+                || slot.budget_root().is_some()
+        });
     }
 
     /// Returns the generation currently claimed by a provider worker.
@@ -3945,13 +4011,7 @@ impl RuntimeSessionService {
         pane_id: &str,
         task_generation: u64,
     ) -> Option<RuntimeAgentCompactionTask> {
-        if let Some(work) = self
-            .agent
-            .replay_epoch_publications
-            .remove(&(pane_id.to_owned(), task_generation))
-        {
-            work.cancel();
-        }
+        self.cancel_replay_epoch_publication(pane_id, task_generation);
         let task = self.take_agent_compaction_claim(pane_id, task_generation);
         task.as_ref()?;
         if self
@@ -4012,13 +4072,7 @@ impl RuntimeSessionService {
         pane_id: &str,
         task_generation: u64,
     ) -> RuntimeAgentCompactionFailureState {
-        if let Some(work) = self
-            .agent
-            .replay_epoch_publications
-            .remove(&(pane_id.to_owned(), task_generation))
-        {
-            work.cancel();
-        }
+        self.cancel_replay_epoch_publication(pane_id, task_generation);
         let pending = self
             .agent
             .pending_agent_compaction_tasks

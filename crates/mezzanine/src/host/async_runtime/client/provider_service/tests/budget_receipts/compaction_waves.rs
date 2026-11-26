@@ -38,6 +38,16 @@ async fn budget_recursive_compaction_stop_between_waves_preserves_original_expen
     Box::pin(qualify(true, BudgetLimits::default(), None)).await;
 }
 
+#[tokio::test]
+async fn budget_recursive_compaction_stop_retains_root_until_replay_writer_retires() {
+    Box::pin(qualify(
+        false,
+        BudgetLimits::default(),
+        Some(HoldControl::StopPublication),
+    ))
+    .await;
+}
+
 /// A generous finite threshold must serialize real sibling requests without
 /// discarding a nonwriting sibling or renewing the original compaction lease.
 #[tokio::test]
@@ -94,6 +104,7 @@ enum HoldControl {
     StorageRelease,
     StorageExhaust,
     StopRetry,
+    StopPublication,
 }
 
 /// Stop races with the real committed retry result, not merely a future
@@ -194,6 +205,7 @@ async fn budget_recursive_compaction_stop_during_prefix_ack_retires_original_lan
 
 async fn qualify(stop_between: bool, limits: BudgetLimits, control: Option<HoldControl>) {
     let stop_retry = matches!(control, Some(HoldControl::StopRetry));
+    let stop_publication = matches!(control, Some(HoldControl::StopPublication));
     let storage_case = matches!(
         control,
         Some(HoldControl::StorageRelease | HoldControl::StorageExhaust)
@@ -324,6 +336,8 @@ async fn qualify(stop_between: bool, limits: BudgetLimits, control: Option<HoldC
     };
     let before = transcripts.inspect(&conversation).unwrap();
     service.use_transcript_effect_adapter();
+    let mut independent_title =
+        stop_publication.then(|| queue_independent_title(&mut service, &primary));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
     let calls = Arc::new(AtomicUsize::new(0));
@@ -756,6 +770,21 @@ async fn qualify(stop_between: bool, limits: BudgetLimits, control: Option<HoldC
                 } else {
                     None
                 };
+                if stop_publication {
+                    // Service the pre-publication queue in order. Only the
+                    // upcoming original result can enqueue the replay writer.
+                    let persistence = run_async_persistence_side_effect_service(
+                        &handle,
+                        AsyncRuntimeSideEffectServiceConfig {
+                            max_polls: 16,
+                            drain_limit: 64,
+                            idle_interval: Duration::from_millis(1),
+                        },
+                        |_, _| true,
+                    )
+                    .await?;
+                    assert_eq!(persistence.failed, 0);
+                }
                 record_owned_agent_provider_worker(
                     joined,
                     &handle,
@@ -866,6 +895,13 @@ async fn qualify(stop_between: bool, limits: BudgetLimits, control: Option<HoldC
                     assert_ne!(generation, *next_generation);
                     generation = *next_generation;
                     continue;
+                }
+                if let Some(title) = independent_title.take() {
+                    Box::pin(cancel_replay_writer(
+                        &handle, &store, &transcripts, &primary, &member,
+                        &activity_turn, &conversation, generation, title,
+                    )).await?;
+                    return Ok((waves, member.root, false));
                 }
                 let observe_publication = control.is_none() && !limits.requires_serial_inference();
                 let publication_pin = if observe_publication {
@@ -1057,8 +1093,13 @@ async fn qualify(stop_between: bool, limits: BudgetLimits, control: Option<HoldC
             && !stop_prefix
             && !storage_exhaust
             && !stop_retry
+            && !stop_publication
     );
-    assert_eq!(claims as usize, count + usize::from(stop_retry));
+    // This arm also settles one real title request on a different loopback server.
+    assert_eq!(
+        claims as usize,
+        count + usize::from(stop_retry) + usize::from(stop_publication)
+    );
     if storage_exhaust {
         assert_eq!(count, 0);
     } else {
@@ -1120,6 +1161,9 @@ async fn qualify(stop_between: bool, limits: BudgetLimits, control: Option<HoldC
     {
         assert_eq!(waves, 1);
         assert!(restored.is_none());
+    } else if stop_publication {
+        assert!(waves > 1 && count > 4);
+        assert!(restored.is_none());
     } else {
         assert!(
             waves > 1 && count > 4,
@@ -1135,6 +1179,147 @@ async fn qualify(stop_between: bool, limits: BudgetLimits, control: Option<HoldC
     // timeout or uncertain retirement FixtureRoot diagnoses and retains.
     drop((exit, handle, drains, owners, transcripts, store, server));
     root.cleanup();
+}
+
+/// Stop revokes adoption, not the original writer's physical custody. Hold
+/// the conversation lock until the pre-commit worker and actor checks complete.
+#[allow(clippy::too_many_arguments)]
+async fn cancel_replay_writer(
+    handle: &AsyncRuntimeSessionHandle,
+    store: &TokenUsageStore,
+    transcripts: &crate::storage::transcript::AgentTranscriptStore,
+    primary: &mez_core::ids::ClientId,
+    member: &BudgetMembership,
+    activity_turn: &str,
+    conversation: &str,
+    generation: u64,
+    title: (String, String),
+) -> Result<()> {
+    use crate::runtime::{PersistenceEvent, RuntimeEventBatch};
+
+    super::remember_retirement::publish_policy(
+        store,
+        "compactor-publication-stop",
+        'd',
+        crossing_limits(),
+    )
+    .await;
+    assert!(
+        handle
+            .refresh_completion_budget_activity(activity_turn)
+            .await?
+    );
+    assert!(
+        handle
+            .budget_activity_has_only_numeric_hold_for_tests(activity_turn)
+            .await?
+    );
+    let mut effects = handle.drain_persistence_claims(1).await?;
+    let Some((RuntimeSideEffect::PersistReplayEpoch { attempt }, None)) = effects.pop() else {
+        return Err(MezError::invalid_state(
+            "missing original replay writer claim",
+        ));
+    };
+    assert_eq!(attempt.work().pane(), "%1");
+    assert_eq!(attempt.work().generation(), generation);
+    let lock = std::fs::OpenOptions::new().read(true).write(true).open(
+        transcripts
+            .root()
+            .join(".conversation-locks")
+            .join(format!("{conversation}.lock")),
+    )?;
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (release, proceed) = tokio::sync::oneshot::channel();
+    let mut writer = tokio::task::spawn_blocking(move || {
+        attempt.execute_with_writer_probe(|| {
+            let _ = started.send(());
+            let _ = proceed.blocking_recv();
+        })
+    });
+    let checked = std::panic::AssertUnwindSafe(async {
+        tokio::time::timeout(Duration::from_secs(10), ready)
+            .await
+            .unwrap()
+            .unwrap();
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+            .map_err(std::io::Error::from)?;
+        release.send(()).unwrap();
+        handle
+            .execute_agent_shell_command(primary.clone(), "/stop".into())
+            .await?;
+        assert!(
+            handle
+                .refresh_completion_budget_activity(activity_turn)
+                .await?
+        );
+        assert!(
+            handle
+                .budget_activity_has_only_numeric_hold_for_tests(activity_turn)
+                .await?
+        );
+        handle
+            .execute_terminal_command(primary.clone(), "list-panes".into())
+            .await?;
+        settle_independent_title_in_fixture(handle, member, title).await;
+        assert!(
+            !writer.is_finished(),
+            "the exact writer is still behind the conversation lock"
+        );
+        handle
+            .sweep_parked_provider_budget_activity_for_tests(member.clone())
+            .await
+    })
+    .catch_unwind()
+    .await;
+    drop(lock);
+    let completion = tokio::time::timeout(Duration::from_secs(15), &mut writer)
+        .await
+        .unwrap()
+        .unwrap();
+    let pinned = checked.unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+    assert_eq!(
+        completion.error().unwrap().message(),
+        "canonical publication cancelled before commit"
+    );
+    assert!(
+        handle
+            .refresh_completion_budget_activity(activity_turn)
+            .await?
+    );
+    assert!(
+        !handle
+            .sweep_parked_provider_budget_activity_for_tests(member.clone())
+            .await?,
+        "physical retirement must release the publication pin even before callback delivery"
+    );
+    for _ in 0..2 {
+        let mut batch = RuntimeEventBatch::default();
+        batch.push(RuntimeEvent::Persistence(
+            PersistenceEvent::ReplayEpochCompleted {
+                completion: completion.clone(),
+            },
+        ));
+        assert_eq!(handle.submit_runtime_events(batch).await?.applied, 0);
+    }
+    assert_eq!(accepted_heads(handle).await?, 0);
+    assert!(
+        handle
+            .claim_agent_compaction_task("%1".into(), generation)
+            .await?
+            .is_none()
+    );
+    assert!(
+        !handle
+            .drain_persistence_claims(64)
+            .await?
+            .into_iter()
+            .any(|(effect, _)| matches!(effect, RuntimeSideEffect::PersistReplayEpoch { .. }))
+    );
+    assert!(
+        pinned,
+        "Stop discarded the original root pin while its replay writer still owned the guard"
+    );
+    Ok(())
 }
 
 /// This status is emitted only after the original publication receipt has

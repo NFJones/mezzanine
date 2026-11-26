@@ -1854,13 +1854,20 @@ impl AsyncRuntimeSessionActor {
                 }
                 let pane = completion.pane().to_owned();
                 let generation = completion.generation();
+                if self
+                    .service
+                    .replay_epoch_publication(&pane, generation)
+                    .is_none()
+                {
+                    return Ok(RuntimeTransition::default());
+                }
                 let mut transition = self.service.apply_persistence_transition(
                     PersistenceEvent::ReplayEpochCompleted { completion },
                 )?;
-                transition
-                    .side_effects
-                    .extend(self.refresh_replay_epoch_publication_timer(&pane, generation));
                 if transition.applied {
+                    transition
+                        .side_effects
+                        .extend(self.refresh_replay_epoch_publication_timer(&pane, generation));
                     transition
                         .side_effects
                         .extend(self.pending_provider_dispatch_side_effects()?);
