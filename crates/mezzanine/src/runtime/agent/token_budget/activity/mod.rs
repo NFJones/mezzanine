@@ -63,6 +63,7 @@ pub(super) struct RootActivity {
     failure: Option<MezError>,
     filesystem_drain_notified: bool,
     native_shell_drain_notified: bool,
+    external_drain_notified: bool,
     // No dispatch or delivery authority survives here. Keep even an abandoned
     // witness until the host proves retirement; dropping it is not evidence.
     native_shell_joins: Vec<crate::runtime::RuntimeNativeShellJoinWitness>,
@@ -695,11 +696,15 @@ impl RuntimeSessionService {
         let filesystem = self.filesystem_budget_settlement_pending(root);
         let native_shell =
             self.native_budget_settlement_pending(root) || self.native_shell_join_pending(root);
+        let external = self.external_budget_settlement_pending(root);
         self.present_budget_effect_drain(root, pane, filesystem, "filesystem", |state| {
             &mut state.filesystem_drain_notified
         });
         self.present_budget_effect_drain(root, pane, native_shell, "native shell", |state| {
             &mut state.native_shell_drain_notified
+        });
+        self.present_budget_effect_drain(root, pane, external, "external action", |state| {
+            &mut state.external_drain_notified
         });
     }
 

@@ -13,7 +13,9 @@ pub(super) struct Fixture {
 }
 
 impl Fixture {
-    pub(super) async fn start() -> Self {
+    pub(super) async fn start(
+        response_gate: Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>,
+    ) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/mcp", listener.local_addr().unwrap());
         let calls = Arc::new(AtomicUsize::new(0));
@@ -65,6 +67,12 @@ impl Fixture {
                             serde_json::json!({"message":"original"})
                         );
                         count.fetch_add(1, Ordering::SeqCst);
+                        if let Some((received, release)) = response_gate.as_deref() {
+                            received.notify_one();
+                            tokio::time::timeout(Duration::from_secs(8), release.notified())
+                                .await
+                                .expect("held MCP response was not released");
+                        }
                         serde_json::json!({"content":[{"type":"text","text":"original MCP result"}],"isError":false})
                     }
                     method => panic!("unexpected MCP fixture method: {method}"),

@@ -1636,8 +1636,10 @@ async fn qualify(mode: CompletionCase) {
             | CompletionCase::McpSchemaDrift
             | CompletionCase::McpStop
     );
+    let mcp_response_gate = (mode == CompletionCase::McpBeforeRecross)
+        .then(|| Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new())));
     let mcp_fixture = if mcp {
-        Some(super::mcp_claim::Fixture::start().await)
+        Some(super::mcp_claim::Fixture::start(mcp_response_gate.clone()).await)
     } else {
         None
     };
@@ -1923,8 +1925,11 @@ async fn qualify(mode: CompletionCase) {
         .unwrap()
         .id
         .clone();
-    let mut independent_title = (mode == CompletionCase::NativeClaimBeforeRecross)
-        .then(|| queue_independent_title(&mut service, &primary));
+    let mut independent_title = matches!(
+        mode,
+        CompletionCase::NativeClaimBeforeRecross | CompletionCase::McpBeforeRecross
+    )
+    .then(|| queue_independent_title(&mut service, &primary));
     let turn = dispatch.turn.turn_id.clone();
     let native_archive = (mode == CompletionCase::NativeClaimBeforeRecross && !pause_while_held)
         .then(|| {
@@ -2752,7 +2757,19 @@ async fn qualify(mode: CompletionCase) {
                                     }
                                     return Ok(published);
                                 } else {
-                                    if matches!(mode, CompletionCase::ExternalBeforeRecross | CompletionCase::McpBeforeRecross) {
+                                    if mode == CompletionCase::McpBeforeRecross {
+                                        Box::pin(async {
+                                            let store = store.clone();
+                                            let operation = crate::storage::token_usage::budget::operations::BudgetPolicyOperation {
+                                                id: "post-mcp-claim-root-a".into(),
+                                                namespace: member.namespace.clone(),
+                                                root: member.root.clone(),
+                                                input: Some(mez_agent::token_budget::BudgetOverride::Explicit(TokenLimit::Limited(0))),
+                                                output: Some(mez_agent::token_budget::BudgetOverride::Explicit(TokenLimit::Limited(0))),
+                                            };
+                                            tokio::task::spawn_blocking(move || store.commit_budget_policy(&operation)).await.unwrap().unwrap();
+                                        }).await;
+                                    } else if mode == CompletionCase::ExternalBeforeRecross {
                                         super::remember_retirement::publish_policy(&store, "post-external-claim", 'e', BudgetLimits {
                                             input: TokenLimit::Limited(0), output: TokenLimit::Limited(0),
                                         }).await;
@@ -2769,6 +2786,24 @@ async fn qualify(mode: CompletionCase) {
                         dispatch.accepted_result_for_tests = Some(accepted_external_result.clone());
                         spawn_owned_agent_provider_worker(&mut native_workers, &mut native_owners, None,
                             execute_approved_external_action(handle.clone(), dispatch));
+                        if let Some((received, release)) = mcp_response_gate.as_deref() {
+                            Box::pin(async {
+                                tokio::time::timeout(Duration::from_secs(5), received.notified())
+                                    .await.expect("original MCP request did not reach fixture");
+                                for _ in 0..2 {
+                                    assert!(handle.refresh_completion_budget_activity(&turn).await.unwrap());
+                                    let text = waiting::budget_notice_text(&handle).await;
+                                    // A narrow split may wrap even inside the root ID.
+                                    let notice: String = text.chars().filter(|c| !c.is_whitespace() && *c != '│').collect();
+                                    let expected = format!("sessiontokenbudgetdraining;root{};originalexternalactionsettlementpending", member.root.as_str());
+                                    assert_eq!(notice.matches(&expected).count(), 1, "{text}");
+                                }
+                                assert!(accepted_external_result.lock().unwrap().is_none());
+                                handle.execute_terminal_command(primary.clone(), "list-panes".into()).await.unwrap();
+                                Box::pin(settle_independent_title(&handle, &drains, &member, independent_title.take().unwrap())).await;
+                            }).await;
+                            release.notify_one();
+                        }
                         let result = tokio::time::timeout(Duration::from_secs(8), native_workers.join_next_with_id()).await
                             .map_err(|_| "original external monitor did not finish".to_owned())?.unwrap();
                         record_owned_agent_provider_worker(result, &handle, &mut report, &mut native_owners, &drains).await.map_err(|error| error.to_string())?;

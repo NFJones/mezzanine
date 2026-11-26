@@ -8,6 +8,7 @@
 use super::completion::{CompletionScope, ExternalCompletionKey, ExternalCompletionPhase};
 #[cfg(test)]
 use super::execute_mcp_action_through_runtime;
+use super::token_budget::activity::RootKey;
 use super::{
     ActionResult, ActionStatus, AgentAction, AgentActionPayload, AgentTurnExecution,
     AgentTurnRecord, AgentTurnState, AuditActor, AuditRecord, BTreeMap, HookEvent,
@@ -518,7 +519,7 @@ impl RuntimeSessionService {
         if self.runtime_budget_assembly_enabled() {
             return Ok(None);
         }
-        self.claim_approved_external_action_inner(turn_id, action_id, false)
+        self.claim_approved_external_action_inner(turn_id, action_id, None)
     }
 
     /// Capture only the current unissued offer; do not run hooks, reserve a
@@ -551,6 +552,7 @@ impl RuntimeSessionService {
         action: &str,
         offer: &std::sync::Weak<()>,
         claim: &crate::runtime::RuntimeBudgetEffectClaim,
+        budget_root: RootKey,
     ) -> Result<Option<RuntimeApprovedExternalActionDispatch>> {
         if !claim.transferred()
             || !self.budget_external_candidate(turn, action)
@@ -568,15 +570,16 @@ impl RuntimeSessionService {
         {
             return Ok(None);
         }
-        self.claim_approved_external_action_inner(turn, action, true)
+        self.claim_approved_external_action_inner(turn, action, Some(budget_root))
     }
 
     fn claim_approved_external_action_inner(
         &mut self,
         turn_id: &str,
         action_id: &str,
-        budget_claimed: bool,
+        budget_root: Option<RootKey>,
     ) -> Result<Option<RuntimeApprovedExternalActionDispatch>> {
+        let budget_claimed = budget_root.is_some();
         if self.agent_provider_failure_is_refused(turn_id) {
             return Ok(None);
         }
@@ -623,7 +626,13 @@ impl RuntimeSessionService {
             .agent
             .next_approved_external_action_attempt
             .saturating_add(1);
-        self.reserve_external_completion(turn_id, action_id, &attempt, budget_claimed)?;
+        self.reserve_external_completion(
+            turn_id,
+            action_id,
+            &attempt,
+            budget_claimed,
+            budget_root,
+        )?;
         if self
             .agent
             .claimed_approved_external_actions

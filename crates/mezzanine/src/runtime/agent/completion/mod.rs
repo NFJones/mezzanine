@@ -14,6 +14,7 @@
 //! Publication-only recovery never re-enters outcome projection or required
 //! gates; native nonterminal handoff stays with its exact next-phase owner.
 
+use super::token_budget::activity::RootKey;
 use super::*;
 use std::fmt;
 
@@ -113,6 +114,8 @@ struct ExternalCompletionReceipt {
     owner: ExternalCompletionOwner,
     /// Captured at actor issuance, never inferred from the callback or pane mode.
     staged_budget_claim: bool,
+    /// Original writer-qualified root, independent of the live pane binding.
+    budget_root: Option<RootKey>,
     phase: ExternalCompletionPhase,
     raw: Option<Box<RuntimeApprovedExternalActionOutcome>>,
     /// Original typed diagnostic clone preserves policy/effect flags exactly.
@@ -252,6 +255,7 @@ impl RuntimeSessionService {
         action_id: &str,
         attempt: &str,
         staged_budget_claim: bool,
+        budget_root: Option<RootKey>,
     ) -> Result<()> {
         let owner = self.external_completion_owner(turn_id, action_id, attempt)?;
         self.reserve_completion_group(turn_id, &owner.group)?;
@@ -287,6 +291,7 @@ impl RuntimeSessionService {
             Box::new(ExternalCompletionReceipt {
                 owner,
                 staged_budget_claim,
+                budget_root,
                 phase: ExternalCompletionPhase::Issued,
                 raw: None,
                 failure: None,
@@ -295,6 +300,19 @@ impl RuntimeSessionService {
             }),
         );
         Ok(())
+    }
+
+    /// Positive evidence only: a retained original external receipt still owns
+    /// settlement. Absence proves neither transport retirement nor archive ACK.
+    pub(in crate::runtime::agent) fn external_budget_settlement_pending(
+        &self,
+        root: &RootKey,
+    ) -> bool {
+        self.agent
+            .completion_settlements
+            .external
+            .values()
+            .any(|receipt| receipt.budget_root.as_ref() == Some(root))
     }
 
     /// Reads the issuance domain from the exact original attempt.
@@ -332,7 +350,7 @@ impl RuntimeSessionService {
         key: &ExternalCompletionKey,
         error: MezError,
     ) -> Result<()> {
-        self.reserve_external_completion(&key.0, &key.1, &key.2, true)?;
+        self.reserve_external_completion(&key.0, &key.1, &key.2, true, None)?;
         self.note_external_completion_diagnostic_error(key, Err(error));
         Ok(())
     }

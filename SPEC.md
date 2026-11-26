@@ -16736,6 +16736,11 @@ the positive acknowledgment of the exact append may release archive-backed raw
 custody; a failed or uncertain write MUST NOT be reported as settled. Intentional
 no-save policy MUST NOT acquire an archive destination on late delivery.
 
+An issued staged external-action receipt MUST retain the root captured by its
+original writer-qualified claim. While that receipt still owns settlement, an
+exhausted root MAY report a deduplicated local draining notice without implying
+transport retirement, durable archive acknowledgment, or whole-root quiescence.
+
 Deliveries cloned from one captured provider-persistence phase MUST share a
 permanent single-use issuance identity. Only one delivery MAY execute its
 captured reads or writes. Duplicate deliveries MUST emit neither settlement nor
