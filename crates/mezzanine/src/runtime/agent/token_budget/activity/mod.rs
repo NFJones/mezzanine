@@ -63,6 +63,7 @@ pub(super) struct RootActivity {
     failure: Option<MezError>,
     accounting_drain_notified: bool,
     transcript_drain_notified: bool,
+    sqlite_drain_notified: bool,
     filesystem_drain_notified: bool,
     native_shell_drain_notified: bool,
     external_drain_notified: bool,
@@ -764,6 +765,14 @@ impl RuntimeSessionService {
         });
         self.present_budget_effect_drain(root, pane, accounting, "provider accounting", |state| {
             &mut state.accounting_drain_notified
+        });
+        let sqlite = self
+            .agent
+            .persistence_custody
+            .issued_budget_roots()
+            .any(|owner| owner == root);
+        self.present_budget_effect_drain(root, pane, sqlite, "SQLite action", |state| {
+            &mut state.sqlite_drain_notified
         });
         self.present_budget_effect_drain(root, pane, filesystem, "filesystem", |state| {
             &mut state.filesystem_drain_notified

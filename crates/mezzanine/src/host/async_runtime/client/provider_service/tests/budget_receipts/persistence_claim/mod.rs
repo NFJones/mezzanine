@@ -553,6 +553,49 @@ async fn budget_persistence_activity_pin_requires_original_executor_issuance() {
                 None
             );
             assert_eq!(first.issuance.withdrawn(), !issued);
+            limit(
+                &store,
+                &member,
+                TokenLimit::Limited(0),
+                TokenLimit::Unlimited,
+            )
+            .await;
+            for _ in 0..2 {
+                let read = service
+                    .prepare_budget_activity_read(&dispatch.turn.turn_id)
+                    .unwrap()
+                    .unwrap();
+                let outcome = tokio::task::spawn_blocking(move || read.execute())
+                    .await
+                    .unwrap();
+                assert!(service.apply_budget_activity_read(*outcome));
+            }
+            assert!(
+                service.budget_activity_has_only_numeric_hold_for_tests(&dispatch.turn.turn_id)
+            );
+            let view = service
+                .render_client_view(
+                    mez_mux::presentation::ClientViewRole::Primary,
+                    mez_mux::layout::Size::new(160, 60).unwrap(),
+                    &crate::host::terminal::TerminalClientLoopConfig::default(),
+                )
+                .unwrap()
+                .unwrap();
+            let notice = format!(
+                "session token budget draining; root {}; original SQLite action settlement pending",
+                member.root.as_str()
+            );
+            let rendered = view.lines.join("\n");
+            let normalized = rendered
+                .split_whitespace()
+                .filter(|word| *word != "│")
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert_eq!(
+                normalized.matches(&notice).count(),
+                usize::from(issued),
+                "{rendered}"
+            );
             drop(service.fill_budget_activity_metadata_for_tests(false));
             let retained = service.sweep_budget_activity_without_membership_for_tests(&member);
             if let Some(outcome) = outcome {
