@@ -3562,6 +3562,15 @@ impl AsyncRuntimeSessionActor {
             AsyncRuntimeRequest::FinishBudgetExternalClaim { claim, reply } => {
                 let (turn, action) = claim.subject();
                 let (turn, action) = (turn.to_owned(), action.to_owned());
+                if reply.is_closed() {
+                    // No caller can receive this dispatch. Drop the original
+                    // writer reservation without leasing a transport or issuing
+                    // an attempt; normal readiness must qualify any later claim.
+                    drop(claim);
+                    self.settle_source_offer(super::SourceDispatch::External(turn, action));
+                    self.notify_event_delivery();
+                    return false;
+                }
                 let result = self.service.finish_budget_external_claim(*claim);
                 self.settle_source_offer(super::SourceDispatch::External(turn, action));
                 let should_notify = result.is_ok();

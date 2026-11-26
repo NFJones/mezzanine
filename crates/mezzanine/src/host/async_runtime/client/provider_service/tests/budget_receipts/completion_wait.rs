@@ -1093,6 +1093,12 @@ async fn budget_issued_mcp_stop_before_response_retains_uncertainty() {
     Box::pin(qualify(CompletionCase::McpStopBeforeResponse)).await;
 }
 
+/// Closing the final reply before actor admission must leave the offer unissued.
+#[tokio::test]
+async fn budget_external_claim_closed_reply_preserves_original_offer() {
+    Box::pin(qualify(CompletionCase::ExternalClaimClosedReply)).await;
+}
+
 #[tokio::test]
 async fn budget_completed_response_external_claim_boundary_and_withdrawal_are_once_only() {
     for mode in [
@@ -1233,6 +1239,7 @@ enum CompletionCase {
     McpStopBeforeResponse,
     ExternalBeforeRecross,
     ExternalClaimDrop,
+    ExternalClaimClosedReply,
     ExternalCaptureDrop,
     ExternalObserverDrop,
     ExternalPause,
@@ -1702,6 +1709,7 @@ async fn qualify(mode: CompletionCase) {
             CompletionCase::ExternalWriterContention
                 | CompletionCase::ExternalBeforeRecross
                 | CompletionCase::ExternalClaimDrop
+                | CompletionCase::ExternalClaimClosedReply
                 | CompletionCase::ExternalCaptureDrop
                 | CompletionCase::ExternalObserverDrop
                 | CompletionCase::ExternalPause
@@ -1754,6 +1762,7 @@ async fn qualify(mode: CompletionCase) {
             | CompletionCase::McpStop
             | CompletionCase::ExternalBeforeRecross
             | CompletionCase::ExternalClaimDrop
+            | CompletionCase::ExternalClaimClosedReply
             | CompletionCase::ExternalCaptureDrop
             | CompletionCase::ExternalObserverDrop
             | CompletionCase::ExternalPause
@@ -2798,6 +2807,14 @@ async fn qualify(mode: CompletionCase) {
                                 }
                                 if mode == CompletionCase::ExternalClaimDrop {
                                     drop(claim);
+                                    None
+                                } else if mode == CompletionCase::ExternalClaimClosedReply {
+                                    use crate::host::async_runtime::{AsyncRuntimeRequest, AsyncRuntimeRequestEnvelope};
+                                    let (reply, receiver) = tokio::sync::oneshot::channel();
+                                    drop(receiver);
+                                    handle.sender.send(AsyncRuntimeRequestEnvelope::new(
+                                        AsyncRuntimeRequest::FinishBudgetExternalClaim { claim, reply },
+                                    )).await.unwrap();
                                     None
                                 } else if matches!(mode, CompletionCase::ExternalPause | CompletionCase::ExternalStop | CompletionCase::McpStop) {
                                     if mode == CompletionCase::ExternalPause {
