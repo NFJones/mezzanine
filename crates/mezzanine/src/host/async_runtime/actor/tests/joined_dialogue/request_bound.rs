@@ -369,7 +369,7 @@ pub(super) async fn settle_provider_work(actor: &mut DialogueActor) -> usize {
 
 async fn settle_provider_work_observing_child(
     actor: &mut DialogueActor,
-    mut expected: Option<(&str, u64)>,
+    mut expected: Option<(&str, u64, &(String, String), bool)>,
 ) -> usize {
     let mut settled = 0;
     for _ in 0..8 {
@@ -385,13 +385,15 @@ async fn settle_provider_work_observing_child(
                 .await
                 .unwrap()
                 .unwrap();
-                let child = expected
-                    .filter(|(turn, generation)| {
-                        *turn == outcome.turn.turn_id && *generation == outcome.generation
-                    })
-                    .map(|(turn, _)| turn);
-                if let Some(turn) = child {
+                let child = expected.filter(|(turn, generation, _, _)| {
+                    *turn == outcome.turn.turn_id && *generation == outcome.generation
+                });
+                if let Some((turn, _, root, attributed)) = child {
                     assert!(actor.service.has_joined_subagent_dependency(turn));
+                    assert_eq!(
+                        actor.service.budget_joined_result_pending_for_tests(root),
+                        attributed
+                    );
                 }
                 let mut batch = RuntimeEventBatch::new();
                 batch.push(RuntimeEvent::AgentProvider(
@@ -407,8 +409,9 @@ async fn settle_provider_work_observing_child(
                         .applied,
                     1
                 );
-                if let Some(turn) = child {
+                if let Some((turn, _, root, _)) = child {
                     assert!(!actor.service.has_joined_subagent_dependency(turn));
+                    assert!(!actor.service.budget_joined_result_pending_for_tests(root));
                     expected = None;
                 }
                 settled += 1;
@@ -705,10 +708,7 @@ async fn exhaust_original_root(
 ) -> (String, String) {
     use crate::storage::token_usage::TokenUsageStore;
     use crate::storage::token_usage::budget::operations::BudgetPolicyOperation;
-    use crate::storage::token_usage::budget::policy_projection::{
-        BudgetConfigPolicy, BudgetPolicyPublication,
-    };
-    use mez_agent::token_budget::{BudgetLimits, BudgetOverride, BudgetReceiptId, TokenLimit};
+    use mez_agent::token_budget::{BudgetLimits, BudgetOverride, TokenLimit};
     let store = TokenUsageStore::new(actor.1.join("usage.sqlite"));
     if !actor.service.runtime_budget_assembly_enabled() {
         Box::pin(enroll_original_root(actor, parent)).await;
@@ -717,25 +717,14 @@ async fn exhaust_original_root(
         .budget_membership(&parent.conversation_id)
         .unwrap()
         .unwrap();
-    let initial = BudgetPolicyPublication {
-        namespace: member.namespace.clone(),
-        id: BudgetReceiptId::new("wait-fixture-initial-policy").unwrap(),
-        expected_revision: 0,
-        previous_digest: "a".repeat(64),
-        proposed: BudgetConfigPolicy {
-            source: "primary".into(),
-            digest: "b".repeat(64),
-            limits: BudgetLimits {
-                input: TokenLimit::Unlimited,
-                output: TokenLimit::Unlimited,
-            },
-        },
-        supersedes: None,
-    };
-    store.begin_budget_policy_publication(&initial).unwrap();
-    store
-        .reconcile_budget_policy_publication(&initial, &initial.proposed.digest)
-        .unwrap();
+    if store
+        .budget_policy_projection()
+        .unwrap()
+        .committed
+        .is_none()
+    {
+        publish_initial_policy(actor, parent);
+    }
     let limit = TokenLimit::Limited(store.budget_account(&member.root).unwrap().known.input);
     let root = (member.namespace.clone(), member.root.as_str().to_owned());
     store
@@ -773,7 +762,93 @@ async fn exhaust_original_root(
     root
 }
 
-async fn enroll_original_root(actor: &mut DialogueActor, parent: &mez_agent::AgentTurnRecord) {
+pub(super) fn publish_initial_policy(actor: &DialogueActor, parent: &mez_agent::AgentTurnRecord) {
+    use crate::storage::token_usage::TokenUsageStore;
+    use crate::storage::token_usage::budget::policy_projection::{
+        BudgetConfigPolicy, BudgetPolicyPublication,
+    };
+    use mez_agent::token_budget::{BudgetLimits, BudgetReceiptId};
+
+    let store = TokenUsageStore::new(actor.1.join("usage.sqlite"));
+    let (member, _) = store
+        .budget_membership(&parent.conversation_id)
+        .unwrap()
+        .unwrap();
+    let initial = BudgetPolicyPublication {
+        namespace: member.namespace,
+        id: BudgetReceiptId::new("wait-fixture-initial-policy").unwrap(),
+        expected_revision: 0,
+        previous_digest: "a".repeat(64),
+        proposed: BudgetConfigPolicy {
+            source: "primary".into(),
+            digest: "b".repeat(64),
+            limits: BudgetLimits::default(),
+        },
+        supersedes: None,
+    };
+    store.begin_budget_policy_publication(&initial).unwrap();
+    store
+        .reconcile_budget_policy_publication(&initial, &initial.proposed.digest)
+        .unwrap();
+}
+
+pub(super) async fn settle_original_spawn(
+    actor: &mut DialogueActor,
+    parent: &mez_agent::AgentTurnRecord,
+) {
+    use crate::host::async_runtime::AsyncRuntimeSideEffectServiceConfig;
+    use crate::host::async_runtime::persistence_retirement::ProviderPhaseCustody;
+    use crate::host::async_runtime::side_effects::run_async_persistence_side_effect_service_with_retirement;
+
+    assert!(
+        actor
+            .service
+            .agent_provider_persistence_generation(&parent.turn_id)
+            .is_some()
+    );
+    let handle = actor.3.clone();
+    let notify = actor.request_ingress_notify.clone();
+    let custody = ProviderPhaseCustody::default();
+    let mut writer = Box::pin(run_async_persistence_side_effect_service_with_retirement(
+        &handle,
+        AsyncRuntimeSideEffectServiceConfig {
+            max_polls: 16,
+            ..Default::default()
+        },
+        |_, _| true,
+        || true,
+        Some(&custody),
+    ));
+    let report = loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let request = {
+            let mut ingress = actor.request_ingress.lock().unwrap();
+            ingress
+                .urgent_requests
+                .pop_front()
+                .or_else(|| ingress.interactive_requests.pop_front())
+                .or_else(|| ingress.dequeue_normal_request())
+                .or_else(|| ingress.maintenance_requests.pop_front())
+        };
+        if let Some(request) = request {
+            assert!(!Box::pin(actor.handle_request(request.envelope.request)).await);
+        } else {
+            tokio::select! {
+                result = &mut writer => break result.unwrap(),
+                _ = notified => {},
+            }
+        }
+    };
+    assert_eq!(report.failed, 0, "{report:?}");
+    assert!(report.polls < 16, "startup writer reached its poll limit");
+}
+
+pub(super) async fn enroll_original_root(
+    actor: &mut DialogueActor,
+    parent: &mez_agent::AgentTurnRecord,
+) {
     use crate::storage::token_usage::TokenUsageStore;
     use std::os::unix::fs::PermissionsExt;
 
@@ -841,6 +916,15 @@ async fn assert_budget_held_reacquisition(
 /// native cleanup. Hold the exact PTY termination after child persistence.
 #[tokio::test(flavor = "current_thread")]
 async fn joined_dialogue_actor_exhausted_parent_settles_original_task() {
+    Box::pin(qualify_exhausted_parent(false)).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn joined_dialogue_actor_exhausted_parent_settles_writer_qualified_task() {
+    Box::pin(qualify_exhausted_parent(true)).await;
+}
+
+async fn qualify_exhausted_parent(enroll_before_spawn: bool) {
     use crate::host::async_runtime::pane_io::join_transferred_pane_for_tests;
     use crate::host::async_runtime::{AsyncPaneProcessIo, AsyncPtyPaneProcessIo};
     use futures_util::FutureExt;
@@ -850,6 +934,7 @@ async fn joined_dialogue_actor_exhausted_parent_settles_original_task() {
         Vec::new(),
         mez_agent::SubagentLifetime::Task,
         true,
+        enroll_before_spawn,
     ))
     .await;
     actor.2 = true;
@@ -874,26 +959,32 @@ async fn joined_dialogue_actor_exhausted_parent_settles_original_task() {
         .await;
         assert!(actor.service.has_joined_subagent_dependency(&child.turn_id));
         let root = Box::pin(exhaust_original_root(&mut actor, &parent)).await;
-        // This fixture enables budgeting after the child claim. Publish the
-        // inherited membership through its actual capture/adoption port.
-        actor
-            .service
-            .capture_runtime_budget_inheritance(&parent.conversation_id, &child.pane_id)
-            .unwrap();
-        let membership = actor
-            .service
-            .prepare_runtime_budget_membership(&child.turn_id)
-            .unwrap()
-            .unwrap();
-        let prepared = tokio::task::spawn_blocking(move || membership.execute())
-            .await
-            .unwrap();
-        actor
-            .service
-            .apply_runtime_budget_membership(prepared)
-            .unwrap();
-        // A ready parent and child now cannot relabel the already-issued join.
-        assert!(!actor.service.budget_joined_result_pending_for_tests(&root));
+        if !enroll_before_spawn {
+            // This fixture enables budgeting after the child claim. Publish the
+            // inherited membership through its actual capture/adoption port.
+            actor
+                .service
+                .capture_runtime_budget_inheritance(&parent.conversation_id, &child.pane_id)
+                .unwrap();
+            let membership = actor
+                .service
+                .prepare_runtime_budget_membership(&child.turn_id)
+                .unwrap()
+                .unwrap();
+            let prepared = tokio::task::spawn_blocking(move || membership.execute())
+                .await
+                .unwrap();
+            actor
+                .service
+                .apply_runtime_budget_membership(prepared)
+                .unwrap();
+        }
+        // A ready parent and child now cannot relabel a previously unowned join.
+        assert!(actor.service.runtime_budget_membership_is_ready(&child));
+        assert_eq!(
+            actor.service.budget_joined_result_pending_for_tests(&root),
+            enroll_before_spawn
+        );
         // The child already owns a membership slot. Terminal result and
         // cleanup must not need another allocation from the admission pool.
         actor
@@ -918,10 +1009,11 @@ async fn joined_dialogue_actor_exhausted_parent_settles_original_task() {
             .expect("original child owns a pending persistence generation");
         Box::pin(settle_provider_work_observing_child(
             &mut actor,
-            Some((&child.turn_id, generation)),
+            Some((&child.turn_id, generation, &root, enroll_before_spawn)),
         ))
         .await;
         assert!(!actor.service.has_joined_subagent_dependency(&child.turn_id));
+        assert!(!actor.service.budget_joined_result_pending_for_tests(&root));
         assert!(!actor.service.agent_provider_task_is_owned(&child.turn_id));
         let context = &actor.service.agent_turn_contexts()[&parent.turn_id];
         let results: Vec<_> = context
@@ -1039,6 +1131,13 @@ async fn joined_dialogue_actor_exhausted_parent_settles_original_task() {
             .budget_activity_has_only_numeric_hold_for_tests(&parent.turn_id)
     );
     Box::pin(assert_budget_held_reacquisition(&mut actor, &parent)).await;
+    // This actor is driven directly; no request dispatch or worker registration
+    // follows this point. Join the history tasks while their store still exists.
+    let history = actor.history_workers_for_tests.take().unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), history.join())
+        .await
+        .expect("fixture history retirement timed out")
+        .unwrap();
     actor.2 = false;
 }
 

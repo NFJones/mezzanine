@@ -296,7 +296,7 @@ async fn actor_fixture_with_lifetime(
 ) {
     let saved = lifetime == mez_agent::SubagentLifetime::Persistent;
     Box::pin(actor_fixture_with_storage(
-        capacity, siblings, lifetime, saved,
+        capacity, siblings, lifetime, saved, false,
     ))
     .await
 }
@@ -306,6 +306,7 @@ async fn actor_fixture_with_storage(
     siblings: Vec<AgentAction>,
     lifetime: mez_agent::SubagentLifetime,
     saved: bool,
+    enroll_before_spawn: bool,
 ) -> (
     DialogueActor,
     mez_agent::AgentTurnRecord,
@@ -358,6 +359,16 @@ async fn actor_fixture_with_storage(
     let (handle, actor) =
         AsyncRuntimeSessionActor::new(service, AsyncRuntimeActorConfig::default()).unwrap();
     let mut actor = DialogueActor(actor, root, false, handle);
+    if saved && lifetime == mez_agent::SubagentLifetime::Task {
+        // Both enrollment orders use this saved fixture. Keep the root on
+        // failure and observe the original history handles before deletion.
+        actor.2 = true;
+        actor.retain_history_workers_for_tests();
+    }
+    if enroll_before_spawn {
+        Box::pin(request_bound::enroll_original_root(&mut actor, &parent)).await;
+        request_bound::publish_initial_policy(&actor, &parent);
+    }
     let mut generations = std::collections::BTreeSet::new();
     let mut actions = vec![AgentAction {
         id: "actor-spawn".into(),
@@ -382,6 +393,9 @@ async fn actor_fixture_with_storage(
     generations.insert(dispatch.claim_generation);
     let execution = execute(&dispatch, &spawn).await;
     assert_eq!(complete(&mut actor, &dispatch, execution).await, 1);
+    if enroll_before_spawn {
+        Box::pin(request_bound::settle_original_spawn(&mut actor, &parent)).await;
+    }
     if lifetime == mez_agent::SubagentLifetime::Persistent {
         request_bound::settle_provider_work(&mut actor).await;
     }
