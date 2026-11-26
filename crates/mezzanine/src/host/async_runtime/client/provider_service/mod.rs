@@ -2640,6 +2640,7 @@ async fn execute_runtime_agent_provider_dispatch_with_waiter(
         turn_limits,
         accounting_origin: _,
         budget_owner: _budget_owner,
+        delivery: _,
         turn,
         context,
         allowed_actions,

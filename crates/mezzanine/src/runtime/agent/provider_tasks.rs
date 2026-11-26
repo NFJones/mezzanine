@@ -1410,6 +1410,7 @@ impl RuntimeSessionService {
         Ok(Some(RuntimeAgentProviderDispatch {
             accounting_origin: self.capture_agent_accounting_origin_for_pane(&turn.pane_id),
             budget_owner,
+            delivery: None,
             macro_bridge_recipients: self.macro_bridge_message_recipient_ids(&turn.turn_id),
             claim_generation: 0,
             turn_limits: mez_agent::AgentTurnLimits {
@@ -2196,6 +2197,7 @@ impl RuntimeSessionService {
             super::project_accounting::ProviderAccountingOwner {
                 turn: turn.clone(),
                 budget_root: None,
+                delivery: None,
                 profile: dispatch
                     .auto_sizing
                     .as_ref()
@@ -2234,13 +2236,16 @@ impl RuntimeSessionService {
         turn_id: String,
         generation: u64,
         root: (String, String),
+        delivery: Option<super::RuntimeCompactionDeliveryObserver>,
     ) {
         if let Some(owner) = self
             .agent
             .provider_accounting_owners
             .get_mut(&(turn_id, generation))
+            && owner.budget_root.is_none()
         {
-            owner.budget_root.get_or_insert(root);
+            owner.budget_root = Some(root);
+            owner.delivery = delivery;
         }
     }
 

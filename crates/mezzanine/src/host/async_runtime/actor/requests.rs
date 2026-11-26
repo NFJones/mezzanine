@@ -3860,7 +3860,7 @@ impl AsyncRuntimeSessionActor {
                         .fail_configured_agent_provider_task(&turn_id, &error)
                         .map(|_| None),
                 };
-                let result = result.and_then(|dispatch| {
+                let mut result = result.and_then(|dispatch| {
                     if let Some(mut dispatch) = dispatch {
                         self.timers.next_provider_claim_generation =
                             self.timers.next_provider_claim_generation.saturating_add(1);
@@ -3931,19 +3931,27 @@ impl AsyncRuntimeSessionActor {
                 // owner or returned no work. Neither retains an unclaimed offer.
                 self.settle_provider_offer(&turn_id);
                 let should_notify = result.is_ok();
-                let budget_transfer = result.as_ref().ok().and_then(|dispatch| {
-                    let dispatch = dispatch.as_ref()?;
+                let budget_transfer = result.as_mut().ok().and_then(|dispatch| {
+                    let dispatch = dispatch.as_mut()?;
                     let member = &dispatch.budget_owner.as_ref()?.member;
+                    let delivery = crate::runtime::RuntimeCompactionDispatchDelivery::new();
+                    let observer = delivery.observer();
+                    dispatch.delivery = Some(delivery);
                     Some((
                         dispatch.claim_generation,
                         (member.namespace.clone(), member.root.as_str().to_owned()),
+                        observer,
                     ))
                 });
                 if reply.send(result).is_ok()
-                    && let Some((generation, root)) = budget_transfer
+                    && let Some((generation, root, observer)) = budget_transfer
                 {
-                    self.service
-                        .record_transferred_provider_budget_root(turn_id, generation, root);
+                    self.service.record_transferred_provider_budget_root(
+                        turn_id,
+                        generation,
+                        root,
+                        Some(observer),
+                    );
                 }
                 if should_notify {
                     self.notify_event_delivery();

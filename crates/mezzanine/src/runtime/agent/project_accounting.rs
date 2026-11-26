@@ -16,6 +16,8 @@ pub(super) struct ProviderAccountingOwner {
     /// Descriptive original root captured from the dispatch. This owner may
     /// outlive the live claim and does not prove a wire send or result adoption.
     pub(super) budget_root: Option<super::token_budget::activity::RootKey>,
+    /// Observer only: accounting does not prolong the lifetime of a reply.
+    pub(super) delivery: Option<super::RuntimeCompactionDeliveryObserver>,
     /// Request-selected profile before routing may choose an execution model.
     pub(super) profile: mez_agent::ModelProfile,
     /// Project captured when dispatch was frozen.
@@ -478,6 +480,25 @@ impl RuntimeSessionService {
             generation,
             state.map(|state| state.usage).unwrap_or_default(),
         )
+    }
+
+    /// A detached claim can release accounting custody only on positive drop
+    /// evidence before producer enrollment. A registered worker, an accounting
+    /// checkpoint, or a still-live lease must use its ordinary settlement path.
+    pub(crate) fn retire_abandoned_provider_dispatches(&mut self) {
+        let claims = &self.agent.claimed_agent_provider_tasks;
+        self.agent
+            .provider_accounting_owners
+            .retain(|(turn, generation), owner| {
+                !owner
+                    .delivery
+                    .as_ref()
+                    .is_some_and(super::RuntimeCompactionDeliveryObserver::abandoned)
+                    || !owner.checkpoint_ids.is_empty()
+                    || claims
+                        .get(turn)
+                        .is_some_and(|claim| claim.generation == *generation)
+            });
     }
 
     /// Charges cumulative canonical error expense using the immutable issued

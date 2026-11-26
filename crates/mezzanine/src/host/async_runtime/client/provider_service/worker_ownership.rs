@@ -47,7 +47,12 @@ pub(super) enum ProviderObservationOwner {
 #[derive(Debug, Clone)]
 pub(super) enum ProviderWorkerOwner {
     /// Inference retains its validated agent and actual issued claim.
-    Inference(AgentId, String, u64),
+    Inference(
+        AgentId,
+        String,
+        u64,
+        Option<RuntimeCompactionDeliveryObserver>,
+    ),
     /// Exact completion and optional actual dispatch delivery witness.
     Compaction(String, u64, Option<RuntimeCompactionDeliveryObserver>),
     /// Exact memory completion destination.
@@ -64,6 +69,10 @@ impl ProviderWorkerOwner {
             agent_id,
             dispatch.turn.turn_id.clone(),
             dispatch.claim_generation,
+            dispatch
+                .delivery
+                .as_ref()
+                .map(|delivery| delivery.observer()),
         )
     }
 
@@ -95,7 +104,7 @@ impl ProviderWorkerOwner {
     /// Locates the producer retained independently of monitor cancellation.
     fn key(&self) -> ProviderObservationOwner {
         match self {
-            Self::Inference(_, turn, generation) => {
+            Self::Inference(_, turn, generation, _) => {
                 ProviderObservationOwner::Inference(turn.clone(), *generation)
             }
             Self::Compaction(pane, generation, _) => {
@@ -111,7 +120,7 @@ impl ProviderWorkerOwner {
     /// Builds failure against the captured owner with only actually reported cost.
     fn event(&self, cause: RetirementCause, usage: mez_agent::ModelTokenUsage) -> RuntimeEvent {
         match self {
-            Self::Inference(agent, turn, generation) => {
+            Self::Inference(agent, turn, generation, _) => {
                 RuntimeEvent::AgentProvider(AgentProviderEvent::Failed {
                     agent_id: agent.clone(),
                     turn_id: turn.clone(),
@@ -306,7 +315,7 @@ pub(super) type AgentProviderJoined = std::result::Result<
     tokio::task::JoinError,
 >;
 
-/// Registers identity before a compaction monitor's first poll. A delivery
+/// Registers identity before an inference or compaction monitor's first poll. A delivery
 /// reservation prevents duplicate roots from retiring a live original owner.
 pub(super) fn spawn_owned_agent_provider_worker<F>(
     workers: &mut JoinSet<Result<AsyncAgentProviderWorkerResult>>,
@@ -317,7 +326,11 @@ pub(super) fn spawn_owned_agent_provider_worker<F>(
 where
     F: Future<Output = Result<AsyncAgentProviderWorkerResult>> + Send + 'static,
 {
-    if let Some(ProviderWorkerOwner::Compaction(_, _, Some(delivery))) = request.as_ref() {
+    if let Some(
+        ProviderWorkerOwner::Compaction(_, _, Some(delivery))
+        | ProviderWorkerOwner::Inference(_, _, _, Some(delivery)),
+    ) = request.as_ref()
+    {
         let registration = delivery.reserve_producer()?;
         let (release, registered) = tokio::sync::oneshot::channel();
         let task = spawn_owned_worker(
@@ -1054,6 +1067,43 @@ mod tests {
     use super::*;
     use crate::error::MezErrorKind;
     use crate::runtime::RuntimeLifecycleState;
+
+    /// The inference branch must commit ownership before polling its monitor.
+    /// Dropping the last dispatch value after that point is not abandonment.
+    #[tokio::test]
+    async fn registered_inference_dispatch_drop_is_not_abandonment() {
+        let delivery = crate::runtime::RuntimeCompactionDispatchDelivery::new();
+        let observer = delivery.observer();
+        let owner = ProviderWorkerOwner::Inference(
+            AgentId::opaque("agent-%1").unwrap(),
+            "turn-1".into(),
+            1,
+            Some(observer.clone()),
+        );
+        let mut workers = JoinSet::new();
+        let mut owners = AgentProviderWorkerOwners::default();
+        let task = spawn_owned_agent_provider_worker(
+            &mut workers,
+            &mut owners,
+            Some(owner.clone()),
+            async move {
+                assert!(delivery.producer_registered());
+                Ok(None)
+            },
+        )
+        .expect("original inference must register");
+        assert!(
+            spawn_owned_agent_provider_worker(&mut workers, &mut owners, Some(owner), async {
+                panic!("duplicate inference must never be polled")
+            },)
+            .is_none()
+        );
+        let (joined, result) = workers.join_next_with_id().await.unwrap().unwrap();
+        assert_eq!(joined, task.id());
+        assert!(result.unwrap().is_none());
+        assert!(workers.is_empty());
+        assert!(!observer.abandoned());
+    }
 
     /// Hold the completion RPC at ingress, not the actor. The same driver
     /// must issue independent title work before the external RPC gets a reply.

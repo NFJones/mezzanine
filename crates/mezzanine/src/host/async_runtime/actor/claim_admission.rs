@@ -212,7 +212,13 @@ mod tests {
         use crate::storage::{token_usage::TokenUsageStore, transcript::AgentTranscriptStore};
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
-        for case in ["accepted", "timer_full", "after_lease", "closed_reply"] {
+        for case in [
+            "accepted",
+            "timer_full",
+            "after_lease",
+            "closed_reply",
+            "unread_reply",
+        ] {
             let path = std::env::temp_dir().join(format!(
                 "mez-budget-claim-transfer-{}",
                 crate::storage::token_usage::new_token_usage_event_id()
@@ -359,6 +365,33 @@ mod tests {
                 "closed_reply" => {
                     assert!(actor.service.agent_provider_task_is_claimed(&turn_id));
                     assert_eq!(pin, Some(None));
+                }
+                "unread_reply" => {
+                    assert!(matches!(pin, Some(Some(_))));
+                    actor
+                        .service
+                        .execute_agent_shell_command(&primary, "/stop")
+                        .unwrap();
+                    assert!(!actor.service.agent_provider_task_is_claimed(&turn_id));
+                    let _ = actor
+                        .drain_agent_provider_dispatch_side_effects(16)
+                        .unwrap();
+                    assert!(matches!(
+                        actor
+                            .service
+                            .transferred_provider_budget_root_for_tests(&turn_id, 1),
+                        Some(Some(_))
+                    ));
+                    drop(receive);
+                    let _ = actor
+                        .drain_agent_provider_dispatch_side_effects(16)
+                        .unwrap();
+                    assert_eq!(
+                        actor
+                            .service
+                            .transferred_provider_budget_root_for_tests(&turn_id, 1),
+                        None
+                    );
                 }
                 _ => unreachable!(),
             }

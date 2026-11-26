@@ -20,7 +20,8 @@ use super::{
 impl AsyncRuntimeSessionActor {
     /// Observes only actual dropped dispatch values. Queue refusal keeps newly
     /// ready work in existing source recovery until this drain frees capacity.
-    fn settle_abandoned_compaction_deliveries(&mut self) -> Result<()> {
+    fn settle_abandoned_provider_deliveries(&mut self) -> Result<()> {
+        self.service.retire_abandoned_provider_dispatches();
         // An empty provider lane must still observe cancelled preparation
         // retirement. Refill only on this actual ownership change, not every
         // empty poll; no unrelated timer/input is needed to recover the source.
@@ -53,7 +54,7 @@ impl AsyncRuntimeSessionActor {
                 "async runtime side-effect drain limit must be greater than zero",
             ));
         }
-        self.settle_abandoned_compaction_deliveries()?;
+        self.settle_abandoned_provider_deliveries()?;
         // Provider dispatches previously shared this queue and therefore
         // remained observable before later repaint work to generic test
         // adapters. Claim that dedicated route first so moving the provider
@@ -162,7 +163,7 @@ impl AsyncRuntimeSessionActor {
                 "async runtime provider dispatch drain limit must be greater than zero",
             ));
         }
-        self.settle_abandoned_compaction_deliveries()?;
+        self.settle_abandoned_provider_deliveries()?;
         let drained = self.side_effect_routes.drain_provider(limit);
         self.record_provider_offers(&drained);
         self.record_side_effect_drain(drained.len())?;

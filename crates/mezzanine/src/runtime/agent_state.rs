@@ -812,6 +812,8 @@ pub struct RuntimeAgentProviderDispatch {
     /// Kernel-backed original binding custody, retained through actual worker
     /// retirement independently of actor replacement or observer cancellation.
     pub(crate) budget_owner: Option<super::RuntimeBudgetRequestOwner>,
+    /// Drop and registration witness for an actor-transferred budget dispatch.
+    pub(crate) delivery: Option<super::RuntimeCompactionDispatchDelivery>,
     /// Stores the turn value for this data structure.
     ///
     /// The field is part of the structured state exchanged across this module

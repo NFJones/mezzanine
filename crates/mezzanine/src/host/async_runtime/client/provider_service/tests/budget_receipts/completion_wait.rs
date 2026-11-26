@@ -1878,6 +1878,7 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
             dispatch.turn.turn_id.clone(),
             dispatch.claim_generation,
             (member.namespace.clone(), member.root.as_str().to_owned()),
+            None,
         );
     }
     let resume_gate = if matches!(
