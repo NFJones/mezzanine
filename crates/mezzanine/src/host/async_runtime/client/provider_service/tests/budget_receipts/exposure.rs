@@ -394,6 +394,28 @@ async fn qualify(limits: BudgetLimits, producer_panic: bool) {
                     limits.output.exhausted(observed.known.output),
                     limits.output == TokenLimit::Limited(3),
                 );
+                for _ in 0..2 {
+                    assert!(
+                        handle
+                            .refresh_completion_budget_activity(&dispatch.turn.turn_id)
+                            .await
+                            .unwrap()
+                    );
+                }
+                let rendered: String = waiting::budget_notice_text(&handle)
+                    .await
+                    .chars()
+                    .filter(|ch| !ch.is_whitespace() && *ch != '│')
+                    .collect();
+                let notice = format!(
+                    "sessiontokenbudgetdraining;root{};originalprovideraccountingsettlementpending",
+                    member.root.as_str()
+                );
+                assert_eq!(
+                    rendered.matches(&notice).count(),
+                    usize::from(limits.output == TokenLimit::Limited(3)),
+                    "{rendered}"
+                );
             }
             if limits.output == TokenLimit::Limited(3) {
                 // Draining provider exposure did not clear numeric exhaustion.

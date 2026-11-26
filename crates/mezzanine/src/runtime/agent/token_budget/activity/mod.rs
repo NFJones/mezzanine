@@ -61,6 +61,7 @@ pub(super) struct RootActivity {
     pending: Option<Weak<()>>,
     observed: Option<BudgetAdmissionWaitState>,
     failure: Option<MezError>,
+    accounting_drain_notified: bool,
     filesystem_drain_notified: bool,
     native_shell_drain_notified: bool,
     external_drain_notified: bool,
@@ -693,10 +694,20 @@ impl RuntimeSessionService {
     /// Positive component evidence only; missing receipts cannot establish
     /// physical retirement, required bookkeeping, or whole-root quiescence.
     fn present_budget_effect_drains(&mut self, root: &RootKey, pane: &str) {
+        let accounting = self
+            .agent
+            .budget_memberships
+            .activity
+            .get(root)
+            .and_then(|state| state.observed.as_ref())
+            .is_some_and(|state| state.root_outstanding);
         let filesystem = self.filesystem_budget_settlement_pending(root);
         let native_shell =
             self.native_budget_settlement_pending(root) || self.native_shell_join_pending(root);
         let external = self.external_budget_settlement_pending(root);
+        self.present_budget_effect_drain(root, pane, accounting, "provider accounting", |state| {
+            &mut state.accounting_drain_notified
+        });
         self.present_budget_effect_drain(root, pane, filesystem, "filesystem", |state| {
             &mut state.filesystem_drain_notified
         });
