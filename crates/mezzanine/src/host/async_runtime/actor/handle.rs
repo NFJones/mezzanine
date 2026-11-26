@@ -1996,6 +1996,22 @@ impl AsyncRuntimeSessionHandle {
             .await?
     }
 
+    /// Submits joined original custody, not caller-supplied result bytes.
+    pub(crate) async fn complete_joined_budget_external_action(
+        &self,
+        key: (String, String, String),
+        custody: crate::runtime::RuntimeExternalBudgetCustody,
+    ) -> Result<bool> {
+        self.request(
+            |reply| AsyncRuntimeRequest::CompleteJoinedBudgetExternalAction {
+                key,
+                custody,
+                reply,
+            },
+        )
+        .await?
+    }
+
     /// Checks whether an issued compaction still owns its original pane and
     /// conversation. This read does not claim work or authorize publication;
     /// the worker owner still retires the producer and settles known expense.

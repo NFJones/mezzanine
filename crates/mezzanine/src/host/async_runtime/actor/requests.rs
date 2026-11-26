@@ -4123,17 +4123,31 @@ impl AsyncRuntimeSessionActor {
                 let _ = reply.send(result);
                 false
             }
-            AsyncRuntimeRequest::CompleteApprovedExternalAction { outcome, reply } => {
+            request @ (AsyncRuntimeRequest::CompleteApprovedExternalAction { .. }
+            | AsyncRuntimeRequest::CompleteJoinedBudgetExternalAction { .. }) => {
                 let previous_lifecycle_state = self.service.lifecycle_state();
                 let previous_id = self.side_effect_routes.next_transcript_claim_id();
-                let result = self
-                    .service
-                    .complete_approved_external_action(outcome)
-                    .and_then(|applied| {
-                        self.queue_deferred_pane_io_side_effects_from_service()?;
-                        self.queue_pending_provider_dispatch_side_effects()?;
-                        Ok(applied)
-                    });
+                let (result, reply) = match request {
+                    AsyncRuntimeRequest::CompleteApprovedExternalAction { outcome, reply } => (
+                        self.service.complete_approved_external_action(outcome),
+                        reply,
+                    ),
+                    AsyncRuntimeRequest::CompleteJoinedBudgetExternalAction {
+                        key,
+                        custody,
+                        reply,
+                    } => (
+                        self.service
+                            .complete_joined_budget_external_action(key, custody),
+                        reply,
+                    ),
+                    _ => unreachable!("matched external completion request"),
+                };
+                let result = result.and_then(|applied| {
+                    self.queue_deferred_pane_io_side_effects_from_service()?;
+                    self.queue_pending_provider_dispatch_side_effects()?;
+                    Ok(applied)
+                });
                 let should_notify = result.is_ok();
                 if let Some(TranscriptReceiptReply::Applied(reply, result)) = self
                     .start_transcript_receipt_admission(

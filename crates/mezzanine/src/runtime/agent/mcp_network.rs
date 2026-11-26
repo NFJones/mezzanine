@@ -586,6 +586,9 @@ impl RuntimeSessionService {
         self.ensure_completion_admission_open()?;
         if self.agent_turn_is_human_paused(turn_id)
             || (!budget_claimed && self.budget_activity_inhibits_turn(turn_id))
+            || budget_root
+                .as_ref()
+                .is_some_and(|root| !self.external_budget_custody_available(root))
         {
             return Ok(None);
         }
@@ -648,7 +651,11 @@ impl RuntimeSessionService {
             &attempt,
             budget_claimed,
         ) {
-            Ok(Some(dispatch)) => Ok(Some(dispatch)),
+            Ok(Some(mut dispatch)) => {
+                dispatch.budget_custody =
+                    self.bind_external_budget_custody(turn_id, action_id, &attempt);
+                Ok(Some(dispatch))
+            }
             Ok(None) => {
                 self.discard_issued_external_completion(turn_id, action_id, &attempt);
                 self.agent
@@ -898,6 +905,9 @@ impl RuntimeSessionService {
             attempt: attempt.to_string(),
             cancellation,
             mcp,
+            budget_custody: None,
+            #[cfg(test)]
+            result_handoff_gate_for_tests: None,
             #[cfg(test)]
             accepted_result_for_tests: None,
         }))
@@ -905,6 +915,17 @@ impl RuntimeSessionService {
 
     /// Applies one approved external worker result through actor-owned state.
     pub(crate) fn complete_approved_external_action(
+        &mut self,
+        outcome: RuntimeApprovedExternalActionOutcome,
+    ) -> Result<bool> {
+        if self.external_completion_requires_join(&outcome) {
+            return Ok(false);
+        }
+        self.apply_approved_external_worker_outcome(outcome)
+    }
+
+    /// Applies ordinary or already-qualified joined evidence to live custody.
+    pub(super) fn apply_approved_external_worker_outcome(
         &mut self,
         mut outcome: RuntimeApprovedExternalActionOutcome,
     ) -> Result<bool> {

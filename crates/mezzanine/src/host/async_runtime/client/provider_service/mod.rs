@@ -41,12 +41,14 @@ use std::time::{Duration, Instant};
 )]
 mod budget_admission;
 mod worker_ownership;
+#[cfg(test)]
+use worker_ownership::record_owned_agent_provider_worker;
 use worker_ownership::{
     AgentProviderJoined, AgentProviderWorkerOwners, ProviderCleanupFailures,
     ProviderObservationOwner, ProviderWorkerOwner, finish_provider_service_result,
-    record_owned_agent_provider_worker, retire_agent_provider_workers,
-    spawn_owned_agent_provider_worker, spawn_owned_native_agent_worker,
-    take_completed_auxiliary_usage, with_reported_auxiliary_failure_usage,
+    retire_agent_provider_workers, spawn_owned_agent_provider_worker,
+    spawn_owned_native_agent_worker, take_completed_auxiliary_usage,
+    with_reported_auxiliary_failure_usage,
 };
 
 #[cfg_attr(
@@ -553,8 +555,15 @@ where
                 )
                 .await
                 {
-                    record_owned_agent_provider_worker(joined, handle, &mut report, owners, drains)
-                        .await?;
+                    worker_ownership::record_agent_provider_driver_join(
+                        joined,
+                        handle,
+                        &mut report,
+                        owners,
+                        drains,
+                        workers,
+                    )
+                    .await?;
                 }
             } else {
                 dispatch_agent_provider_side_effects(handle, dispatches, workers, drains, owners)
@@ -987,7 +996,10 @@ async fn drain_completed_agent_provider_workers(
     drains: &ProviderObservationDrains,
 ) -> Result<()> {
     while let Some(joined) = workers.try_join_next_with_id() {
-        record_owned_agent_provider_worker(joined, handle, report, owners, drains).await?;
+        worker_ownership::record_agent_provider_driver_join(
+            joined, handle, report, owners, drains, workers,
+        )
+        .await?;
     }
     worker_ownership::drain_filesystem_recoveries(handle, owners).await?;
     Ok(())
@@ -1168,11 +1180,11 @@ async fn dispatch_agent_provider_side_effects(
                 else {
                     continue;
                 };
-                spawn_owned_agent_provider_worker(
+                worker_ownership::spawn_owned_external_agent_worker(
                     workers,
                     owners,
-                    None,
-                    execute_approved_external_action(handle.clone(), dispatch),
+                    handle.clone(),
+                    dispatch,
                 );
             }
             RuntimeSideEffect::DispatchNativeFilesystemAction { offer } => {
@@ -1532,29 +1544,64 @@ pub(crate) async fn execute_approved_external_action(
     dispatch: RuntimeApprovedExternalActionDispatch,
 ) -> Result<AsyncAgentProviderWorkerResult> {
     let cancellation = dispatch.cancellation.clone();
+    let custody = dispatch.budget_custody.clone();
     let _owner = cancellation.cancel_on_drop();
-    tokio::select! {
+    #[cfg(test)]
+    let result_handoff_gate_for_tests = dispatch.result_handoff_gate_for_tests.clone();
+    #[cfg(test)]
+    let accepted_result_for_tests = dispatch.accepted_result_for_tests.clone();
+    let outcome = tokio::select! {
         biased;
-        _ = cancellation.cancelled() => Ok(None),
-        result = execute_approved_external_action_inner(handle, dispatch) => result,
+        _ = cancellation.cancelled() => return Ok(None),
+        result = produce_approved_external_outcome(&handle, dispatch) => result?,
+    };
+    #[cfg(test)]
+    let observation = outcome.result.as_ref().ok().map(|result| {
+        (
+            result.turn_id.clone(),
+            result.action_id.clone(),
+            result.status,
+        )
+    });
+    if let Some(custody) = custody {
+        custody.retain(outcome)?;
+        #[cfg(test)]
+        if let Some(gate) = result_handoff_gate_for_tests {
+            assert_eq!(
+                observation.as_ref().map(|(_, _, status)| *status),
+                Some(mez_agent::ActionStatus::Succeeded),
+                "the handoff gate must hold a genuine successful result"
+            );
+            gate.0.notify_one();
+            gate.1.notified().await;
+        }
+        return Ok(None);
     }
+    let _accepted = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => return Ok(None),
+        result = handle.complete_approved_external_action(outcome) => result?,
+    };
+    #[cfg(test)]
+    if _accepted && let Some(observer) = accepted_result_for_tests {
+        *observer.lock().unwrap() = observation;
+    }
+    Ok(None)
 }
 
-/// Executes an owned external attempt. Dropping this future retires its exact
-/// transport, but cannot prove that a remote effect did not happen.
-async fn execute_approved_external_action_inner(
-    handle: AsyncRuntimeSessionHandle,
+/// Runs only the physical exchange and optional progress forwarding. Dropping
+/// this future retires its local transport owner, not the remote effect.
+async fn produce_approved_external_outcome(
+    handle: &AsyncRuntimeSessionHandle,
     dispatch: RuntimeApprovedExternalActionDispatch,
-) -> Result<AsyncAgentProviderWorkerResult> {
+) -> Result<RuntimeApprovedExternalActionOutcome> {
     let progress_feedback = ExecutorProgressFeedback::new(ExecutorProgressFamily::ExternalAction);
     let RuntimeApprovedExternalActionDispatch {
         turn,
         action,
         attempt,
-        cancellation: _,
         mcp,
-        #[cfg(test)]
-        accepted_result_for_tests,
+        ..
     } = dispatch;
     let turn_id = turn.turn_id.clone();
     let action_id = action.id.clone();
@@ -1612,34 +1659,19 @@ async fn execute_approved_external_action_inner(
                         ),
                     },
                 ));
-                submit_executor_progress_batch(&handle, batch, &progress_feedback)
+                submit_executor_progress_batch(handle, batch, &progress_feedback)
             },
         )
         .await;
         (result, None)
     };
-    #[cfg(test)]
-    let observation = result.as_ref().ok().map(|result| {
-        (
-            result.turn_id.clone(),
-            result.action_id.clone(),
-            result.status,
-        )
-    });
-    let _accepted = handle
-        .complete_approved_external_action(RuntimeApprovedExternalActionOutcome {
-            turn_id,
-            action_id,
-            attempt,
-            result,
-            mcp_transport,
-        })
-        .await?;
-    #[cfg(test)]
-    if _accepted && let Some(observer) = accepted_result_for_tests {
-        *observer.lock().unwrap() = observation;
-    }
-    Ok(None)
+    Ok(RuntimeApprovedExternalActionOutcome {
+        turn_id,
+        action_id,
+        attempt,
+        result,
+        mcp_transport,
+    })
 }
 
 /// Drives only approved-network execution and its provisional watch snapshots.
@@ -3192,10 +3224,10 @@ mod tests {
 
     mod auxiliary_actor_faults;
     mod auxiliary_containment;
-    mod budget_custody;
+    pub(super) mod budget_custody;
     mod budget_receipts;
     mod compaction_waves;
-    mod incomplete;
+    pub(super) mod incomplete;
     mod network_progress;
     mod request_validation;
 

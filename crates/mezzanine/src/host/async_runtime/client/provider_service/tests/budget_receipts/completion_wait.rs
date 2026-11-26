@@ -1073,6 +1073,20 @@ async fn budget_completed_response_mcp_claim_uses_physical_discovery_and_writer_
     }
 }
 
+/// Stop must not discard the result of an already-issued physical call after
+/// it has completed but before the actor has received its outcome.
+#[tokio::test]
+async fn budget_issued_mcp_result_is_retained_when_stopped_before_handoff() {
+    Box::pin(qualify(CompletionCase::McpStopBeforeHandoff)).await;
+}
+
+/// A physical request interrupted while awaiting its response is not a result
+/// or evidence that the remote operation did not happen.
+#[tokio::test]
+async fn budget_issued_mcp_stop_before_response_retains_uncertainty() {
+    Box::pin(qualify(CompletionCase::McpStopBeforeResponse)).await;
+}
+
 #[tokio::test]
 async fn budget_completed_response_external_claim_boundary_and_withdrawal_are_once_only() {
     for mode in [
@@ -1208,6 +1222,8 @@ enum CompletionCase {
     McpPostFence,
     McpSchemaDrift,
     McpStop,
+    McpStopBeforeHandoff,
+    McpStopBeforeResponse,
     ExternalBeforeRecross,
     ExternalClaimDrop,
     ExternalCaptureDrop,
@@ -1620,11 +1636,15 @@ async fn assert_late_native_delivery_inert(
 
 async fn qualify(mode: CompletionCase) {
     // Share the policy and real worker setup with the budget-only control.
+    let stop_mcp_before_handoff = mode == CompletionCase::McpStopBeforeHandoff;
+    let stop_mcp_before_response = mode == CompletionCase::McpStopBeforeResponse;
     let pause_while_held = mode == CompletionCase::NativeHeldResultPause;
     let refuse_archive = mode == CompletionCase::NativeHeldResultArchiveRefused;
     let stop_while_held = mode == CompletionCase::NativeHeldResultStop || refuse_archive;
     let mode = if pause_while_held || stop_while_held {
         CompletionCase::NativeClaimBeforeRecross
+    } else if stop_mcp_before_handoff || stop_mcp_before_response {
+        CompletionCase::McpBeforeRecross
     } else {
         mode
     };
@@ -2064,6 +2084,7 @@ async fn qualify(mode: CompletionCase) {
         // Keep the large exercise frame behind the pointer before the unwind
         // adapter captures it. Cleanup still owns and polls the same exercise.
         let mut late_native_outcome = None;
+        let mut late_external_key = None;
         let exercise = std::panic::AssertUnwindSafe(Box::pin(async {
             // Begin publication only after the original request issued. Keep
             // policy unavailable through the first park and its rendered hold.
@@ -2783,9 +2804,16 @@ async fn qualify(mode: CompletionCase) {
                             handle.claim_approved_external_action(turn.clone(), action.clone()).await.unwrap()
                                 .ok_or_else(|| "original external offer did not recover".to_owned())?
                         };
+                        let handoff_gate = stop_mcp_before_handoff.then(|| Arc::new((
+                            tokio::sync::Notify::new(), tokio::sync::Notify::new(),
+                        )));
+                        dispatch.result_handoff_gate_for_tests = handoff_gate.clone();
                         dispatch.accepted_result_for_tests = Some(accepted_external_result.clone());
-                        spawn_owned_agent_provider_worker(&mut native_workers, &mut native_owners, None,
-                            execute_approved_external_action(handle.clone(), dispatch));
+                        let late_key = (turn.clone(), action.clone(), dispatch.attempt.clone());
+                        let custody = dispatch.budget_custody.clone();
+                        worker_ownership::spawn_owned_external_agent_worker(
+                            &mut native_workers, &mut native_owners, handle.clone(), dispatch,
+                        );
                         if let Some((received, release)) = mcp_response_gate.as_deref() {
                             Box::pin(async {
                                 tokio::time::timeout(Duration::from_secs(5), received.notified())
@@ -2799,15 +2827,57 @@ async fn qualify(mode: CompletionCase) {
                                     assert_eq!(notice.matches(&expected).count(), 1, "{text}");
                                 }
                                 assert!(accepted_external_result.lock().unwrap().is_none());
+                                if !stop_mcp_before_handoff {
+                                    if stop_mcp_before_response {
+                                        handle.execute_agent_shell_command(primary.clone(), "/stop".into()).await.unwrap();
+                                    }
+                                    handle.execute_terminal_command(primary.clone(), "list-panes".into()).await.unwrap();
+                                    Box::pin(settle_independent_title(&handle, &drains, &member, independent_title.take().unwrap())).await;
+                                }
+                            }).await;
+                            if !stop_mcp_before_response {
+                                release.notify_one();
+                            }
+                        }
+                        if let Some(gate) = handoff_gate {
+                            Box::pin(async {
+                                tokio::time::timeout(Duration::from_secs(5), gate.0.notified())
+                                    .await.expect("physical MCP result did not reach handoff");
+                                assert!(accepted_external_result.lock().unwrap().is_none());
+                                let mut foreign = late_key.clone();
+                                foreign.2.push_str("-foreign");
+                                assert!(!handle.complete_joined_budget_external_action(foreign, custody.clone().unwrap()).await.unwrap());
+                                assert!(!handle.complete_joined_budget_external_action(late_key.clone(), custody.clone().unwrap()).await.unwrap());
+                                assert!(!handle.complete_approved_external_action(crate::runtime::RuntimeApprovedExternalActionOutcome {
+                                    turn_id: late_key.0.clone(),
+                                    action_id: late_key.1.clone(),
+                                    attempt: late_key.2.clone(),
+                                    result: Err(MezError::invalid_state("substituted external outcome")),
+                                    mcp_transport: None,
+                                }).await.unwrap());
+                                handle.execute_agent_shell_command(primary.clone(), "/stop".into()).await.unwrap();
                                 handle.execute_terminal_command(primary.clone(), "list-panes".into()).await.unwrap();
                                 Box::pin(settle_independent_title(&handle, &drains, &member, independent_title.take().unwrap())).await;
                             }).await;
-                            release.notify_one();
+                            gate.1.notify_one();
                         }
                         let result = tokio::time::timeout(Duration::from_secs(8), native_workers.join_next_with_id()).await
                             .map_err(|_| "original external monitor did not finish".to_owned())?.unwrap();
                         record_owned_agent_provider_worker(result, &handle, &mut report, &mut native_owners, &drains).await.map_err(|error| error.to_string())?;
-                        if !accepted_external_result.lock().unwrap().as_ref().is_some_and(|(owner, id, status)| owner == &turn && id == action && *status == mez_agent::ActionStatus::Succeeded) {
+                        if stop_mcp_before_handoff || stop_mcp_before_response {
+                            Box::pin(async {
+                                assert!(!handle.complete_joined_budget_external_action(late_key.clone(), custody.unwrap()).await.unwrap());
+                                let (transport_owned, _) = handle.budget_mcp_schema_probe_for_tests(turn.clone(), action.clone(), "fixture".into(), false).await.unwrap();
+                                assert!(!transport_owned, "stopped transport was returned for reuse");
+                            }).await;
+                            late_external_key = Some(late_key);
+                        }
+                        if stop_mcp_before_response {
+                            assert!(accepted_external_result.lock().unwrap().is_none());
+                        } else if !accepted_external_result.lock().unwrap().as_ref().is_some_and(|(owner, id, status)| owner == &turn && id == action && *status == mez_agent::ActionStatus::Succeeded) {
+                            if stop_mcp_before_handoff {
+                                return Err("Stop discarded the successful original MCP result before actor handoff".to_owned());
+                            }
                             return Err("original external result was not successfully actor-accepted".to_owned());
                         }
                         if mode == CompletionCase::McpBeforeRecross
@@ -3191,13 +3261,20 @@ async fn qualify(mode: CompletionCase) {
             cleanup.and(native_cleanup_error.map_or(Ok(()), Err)),
             retired_without_fallback,
             late_native_outcome,
+            late_external_key,
         )
     });
     // Poll the actor independently rather than composing both large fixture
     // futures in one stack frame. The control path still shuts it down first.
     let actor = tokio::spawn(actor.run());
-    let (exercise, server_result, cleanup, retired_without_fallback, late_native_outcome) =
-        control.await;
+    let (
+        exercise,
+        server_result,
+        cleanup,
+        retired_without_fallback,
+        late_native_outcome,
+        late_external_key,
+    ) = control.await;
     let mut exit = actor.await.unwrap();
     if let Some((_, process)) = &mut pane {
         process.terminate(Duration::from_millis(100)).unwrap();
@@ -3228,6 +3305,15 @@ async fn qualify(mode: CompletionCase) {
             retained.is_none()
         }
     });
+    let late_external_receipt = late_external_key.as_ref().and_then(|key| {
+        exit.service.detached_external_receipt_for_tests(
+            key,
+            &(
+                member.namespace.as_str().to_owned(),
+                member.root.as_str().to_owned(),
+            ),
+        )
+    });
     drop((exit, handle, drains));
     root.cleanup();
     cleanup.unwrap();
@@ -3253,6 +3339,32 @@ async fn qualify(mode: CompletionCase) {
         Err(panic) => std::panic::resume_unwind(panic),
     };
     assert_eq!(published, !stop);
+    if stop_mcp_before_response {
+        assert!(
+            matches!(late_external_receipt, Some((true, None))),
+            "joined cancellation must retain uncertainty without a raw result"
+        );
+    } else if stop_mcp_before_handoff {
+        let Some((false, Some(Ok(result)))) = late_external_receipt else {
+            panic!("original joined result is missing from actor custody");
+        };
+        let key = late_external_key.unwrap();
+        assert_eq!(
+            (result.turn_id.as_str(), result.action_id.as_str()),
+            (key.0.as_str(), key.1.as_str())
+        );
+        assert_eq!(result.status, mez_agent::ActionStatus::Succeeded);
+        let payload: serde_json::Value =
+            serde_json::from_str(result.structured_content_json.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            payload,
+            serde_json::json!({
+                "server": "fixture", "tool": "echo", "is_error": false,
+                "content": [{"type": "text", "text": "original MCP result"}],
+                "structured_content": null,
+            })
+        );
+    }
     if stop_while_held {
         assert!(
             late_custody_matches,

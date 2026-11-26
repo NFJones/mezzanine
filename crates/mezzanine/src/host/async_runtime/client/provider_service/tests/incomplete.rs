@@ -112,7 +112,8 @@ pub(super) async fn prepared_fixture(prompt: &str) -> (RuntimeSessionService, Ag
 
 /// Starts the isolated service without submitting a prompt. Macro tests need
 /// the first turn to come from the macro controller, not an ordinary prompt.
-pub(super) fn offline_service_fixture() -> (RuntimeSessionService, mez_core::ids::ClientId) {
+pub(in super::super) fn offline_service_fixture() -> (RuntimeSessionService, mez_core::ids::ClientId)
+{
     use crate::config::{ConfigFormat, ConfigLayer, ConfigScope};
     let mut service = crate::test_support::runtime::RuntimeServiceFixture::new().build();
     let root = std::env::temp_dir().join(format!(

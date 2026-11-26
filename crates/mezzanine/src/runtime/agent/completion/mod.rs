@@ -116,6 +116,9 @@ struct ExternalCompletionReceipt {
     staged_budget_claim: bool,
     /// Original writer-qualified root, independent of the live pane binding.
     budget_root: Option<RootKey>,
+    budget_custody: Option<crate::runtime::RuntimeExternalBudgetCustody>,
+    detached_budget_external: bool,
+    joined_without_outcome: bool,
     phase: ExternalCompletionPhase,
     raw: Option<Box<RuntimeApprovedExternalActionOutcome>>,
     /// Original typed diagnostic clone preserves policy/effect flags exactly.
@@ -292,6 +295,9 @@ impl RuntimeSessionService {
                 owner,
                 staged_budget_claim,
                 budget_root,
+                budget_custody: None,
+                detached_budget_external: false,
+                joined_without_outcome: false,
                 phase: ExternalCompletionPhase::Issued,
                 raw: None,
                 failure: None,
@@ -313,6 +319,109 @@ impl RuntimeSessionService {
             .external
             .values()
             .any(|receipt| receipt.budget_root.as_ref() == Some(root))
+    }
+
+    /// Bound original claims including stopped attempts whose effects remain unresolved.
+    pub(super) fn external_budget_custody_available(&self, root: &RootKey) -> bool {
+        const MAX_EXTERNAL_BUDGET_RECEIPTS_PER_ROOT: usize = 64;
+        self.agent
+            .completion_settlements
+            .external
+            .values()
+            .filter(|receipt| receipt.budget_root.as_ref() == Some(root))
+            .take(MAX_EXTERNAL_BUDGET_RECEIPTS_PER_ROOT)
+            .count()
+            < MAX_EXTERNAL_BUDGET_RECEIPTS_PER_ROOT
+    }
+
+    /// Creates custody only for a dispatch actually transferred to the host.
+    pub(super) fn bind_external_budget_custody(
+        &mut self,
+        turn_id: &str,
+        action_id: &str,
+        attempt: &str,
+    ) -> Option<crate::runtime::RuntimeExternalBudgetCustody> {
+        let receipt = self.agent.completion_settlements.external.get_mut(&(
+            turn_id.to_owned(),
+            action_id.to_owned(),
+            attempt.to_owned(),
+        ))?;
+        receipt.budget_root.as_ref()?;
+        let custody = crate::runtime::RuntimeExternalBudgetCustody::default();
+        receipt.budget_custody = Some(custody.clone());
+        Some(custody)
+    }
+
+    /// Revoke projection separately from the original exchange's result owner.
+    pub(super) fn detach_issued_budget_external_receipts(&mut self, turn_id: &str) {
+        for receipt in self.agent.completion_settlements.external.values_mut() {
+            if receipt.owner.turn_id == turn_id
+                && receipt.phase == ExternalCompletionPhase::Issued
+                && receipt.budget_custody.is_some()
+            {
+                receipt.detached_budget_external = true;
+            }
+        }
+    }
+
+    /// Accepts only the registered join's first result. A stopped transport is
+    /// dropped here; the raw outcome remains under the frozen original owner.
+    pub(crate) fn complete_joined_budget_external_action(
+        &mut self,
+        key: ExternalCompletionKey,
+        delivered: crate::runtime::RuntimeExternalBudgetCustody,
+    ) -> Result<bool> {
+        let Some(receipt) = self.agent.completion_settlements.external.get_mut(&key) else {
+            return Ok(false);
+        };
+        if receipt.phase != ExternalCompletionPhase::Issued {
+            return Ok(false);
+        }
+        let Some(outcome) = receipt
+            .budget_custody
+            .as_ref()
+            .and_then(|custody| custody.take_joined(&delivered))
+        else {
+            return Ok(false);
+        };
+        let Some(mut outcome) = outcome else {
+            receipt.joined_without_outcome = true;
+            return Ok(false);
+        };
+        if (
+            outcome.turn_id.as_str(),
+            outcome.action_id.as_str(),
+            outcome.attempt.as_str(),
+        ) != (key.0.as_str(), key.1.as_str(), key.2.as_str())
+        {
+            receipt.joined_without_outcome = true;
+            return Err(MezError::invalid_state(
+                "joined external result has a foreign attempt",
+            ));
+        }
+        if receipt.detached_budget_external {
+            drop(outcome.mcp_transport.take());
+            receipt.raw = Some(outcome);
+            receipt.phase = ExternalCompletionPhase::OutcomeRetained;
+            return Ok(true);
+        }
+        self.apply_approved_external_worker_outcome(*outcome)
+    }
+
+    /// The ordinary callback cannot substitute result bytes for a joined exchange.
+    pub(super) fn external_completion_requires_join(
+        &self,
+        outcome: &RuntimeApprovedExternalActionOutcome,
+    ) -> bool {
+        self.agent
+            .completion_settlements
+            .external
+            .get(&(
+                outcome.turn_id.clone(),
+                outcome.action_id.clone(),
+                outcome.attempt.clone(),
+            ))
+            .is_some_and(|receipt| receipt.budget_custody.is_some())
     }
 
     /// Reads the issuance domain from the exact original attempt.
@@ -672,6 +781,23 @@ impl RuntimeSessionService {
             .and_then(|receipt| receipt.raw.as_ref())
             .and_then(|outcome| outcome.result.as_ref().ok())
             .cloned()
+    }
+
+    /// Reads the original detached receipt, without consuming it or acknowledging settlement.
+    #[cfg(test)]
+    pub(crate) fn detached_external_receipt_for_tests(
+        &self,
+        key: &ExternalCompletionKey,
+        root: &RootKey,
+    ) -> Option<(bool, Option<Result<ActionResult>>)> {
+        let receipt = self.agent.completion_settlements.external.get(key)?;
+        if !receipt.detached_budget_external || receipt.budget_root.as_ref() != Some(root) {
+            return None;
+        }
+        Some((
+            receipt.joined_without_outcome,
+            receipt.raw.as_ref().map(|outcome| outcome.result.clone()),
+        ))
     }
 
     /// Returns raw result by borrow; failed projection cannot consume its owner.

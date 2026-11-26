@@ -1501,6 +1501,14 @@ impl AsyncRuntimeSessionActor {
         Ok(count)
     }
 
+    /// Publishes fixture-seeded offers through the production queue.
+    #[cfg(test)]
+    pub(in crate::host::async_runtime) fn queue_provider_offers_for_tests(
+        &mut self,
+    ) -> Result<usize> {
+        self.queue_pending_provider_dispatch_side_effects()
+    }
+
     /// Queues worker-claimed effects for deferred slash commands drained here.
     ///
     /// Prompt submission only records the dispatch: the display for a deferred

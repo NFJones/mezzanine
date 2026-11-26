@@ -1725,6 +1725,7 @@ impl RuntimeSessionService {
         self.request_agent_worker_cancellation_for_turn(turn_id);
         self.retire_cancelled_mcp_leases_for_turn(turn_id);
         self.detach_issued_budget_shell_receipts(turn_id);
+        self.detach_issued_budget_external_receipts(turn_id);
         self.agent
             .pending_approved_external_actions
             .retain(|(owner, _), _| owner != turn_id);
@@ -2080,7 +2081,9 @@ impl RuntimeSessionService {
             .completion_settlements
             .external
             .retain(|_, receipt| {
-                receipt.owner.turn_id != turn_id || receipt.owner.group != group_id
+                receipt.owner.turn_id != turn_id
+                    || receipt.owner.group != group_id
+                    || receipt.detached_budget_external
             });
         self.agent
             .completion_settlements

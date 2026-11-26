@@ -22,7 +22,8 @@ use crate::runtime::{
     AgentCompactionEvent, AgentProviderEvent, AgentRememberEvent, AgentSessionTitleEvent,
     AgentSessionTitleOutcome, RuntimeAgentCompactionDispatch, RuntimeAgentProviderDispatch,
     RuntimeAgentRememberDispatch, RuntimeAgentSessionTitleDispatch,
-    RuntimeCompactionDeliveryObserver, RuntimeEvent,
+    RuntimeApprovedExternalActionDispatch, RuntimeCompactionDeliveryObserver, RuntimeEvent,
+    RuntimeExternalBudgetCustody,
 };
 use mez_core::ids::AgentId;
 use std::collections::{BTreeMap, HashMap};
@@ -196,6 +197,18 @@ enum OwnedAgentWork {
     Native(NativeWorkerOwner),
     /// Actual filesystem producer retained before its first actor claim poll.
     Filesystem(super::filesystem_ownership::FilesystemRootOwner),
+    /// Original budget external result slot, qualified only at actual task join.
+    External(ExternalWorkerOwner),
+    /// Already joined exchange, with its actor delivery running independently.
+    ExternalDelivery(ExternalWorkerOwner),
+}
+
+#[derive(Clone)]
+struct ExternalWorkerOwner {
+    key: (String, String, String),
+    custody: RuntimeExternalBudgetCustody,
+    #[cfg(test)]
+    observer: Option<crate::runtime::RuntimeExternalAcceptedResultObserverForTests>,
 }
 
 /// One registered task, including explicit non-request ownership.
@@ -346,6 +359,34 @@ where
         Some(OwnedAgentWork::Native(request)),
         future,
     )
+}
+
+/// Registers the budget exchange under the same task identity whose join
+/// qualifies the outcome. Unbudgeted work keeps its ordinary callback path.
+pub(super) fn spawn_owned_external_agent_worker(
+    workers: &mut JoinSet<Result<AsyncAgentProviderWorkerResult>>,
+    owners: &mut AgentProviderWorkerOwners,
+    handle: AsyncRuntimeSessionHandle,
+    dispatch: RuntimeApprovedExternalActionDispatch,
+) {
+    let owner = dispatch.budget_custody.clone().map(|custody| {
+        OwnedAgentWork::External(ExternalWorkerOwner {
+            key: (
+                dispatch.turn.turn_id.clone(),
+                dispatch.action.id.clone(),
+                dispatch.attempt.clone(),
+            ),
+            custody,
+            #[cfg(test)]
+            observer: dispatch.accepted_result_for_tests.clone(),
+        })
+    });
+    spawn_owned_worker(
+        workers,
+        owners,
+        owner,
+        super::execute_approved_external_action(handle, dispatch),
+    );
 }
 
 /// Registers the exact producer in its original source and host root before
@@ -546,6 +587,11 @@ async fn retire_request_owner(
     let owner = match owner {
         OwnedAgentWork::Provider(owner) => owner,
         OwnedAgentWork::Native(owner) => return retire_native_owner(handle, owner, cause).await,
+        OwnedAgentWork::External(_) | OwnedAgentWork::ExternalDelivery(_) => {
+            return Err(MezError::invalid_state(
+                "external retirement must retain its registered custody",
+            ));
+        }
         OwnedAgentWork::Filesystem(_) => {
             return Err(MezError::invalid_state(
                 "filesystem retirement must retain root map custody",
@@ -597,6 +643,64 @@ async fn retire_native_owner(
     submit_authoritative_runtime_event(handle, RuntimeEvent::NativeShell(outcome)).await
 }
 
+/// No transport, projection, or result reconstruction occurs on retirement.
+async fn deliver_joined_external_owner(
+    handle: &AsyncRuntimeSessionHandle,
+    owner: &ExternalWorkerOwner,
+) -> Result<()> {
+    owner.custody.observe_join();
+    #[cfg(test)]
+    let observation = owner.custody.joined_observation_for_tests();
+    let _accepted = handle
+        .complete_joined_budget_external_action(owner.key.clone(), owner.custody.clone())
+        .await?;
+    #[cfg(test)]
+    if _accepted && let Some(observer) = &owner.observer {
+        *observer.lock().unwrap() = observation;
+    }
+    Ok(())
+}
+
+/// A healthy exchange join can hand the slot to a registered delivery task.
+/// The driver must not await transcript admission on behalf of that task.
+pub(super) async fn record_agent_provider_driver_join(
+    joined: AgentProviderJoined,
+    handle: &AsyncRuntimeSessionHandle,
+    report: &mut AsyncAgentProviderPollReport,
+    owners: &mut AgentProviderWorkerOwners,
+    drains: &ProviderObservationDrains,
+    workers: &mut JoinSet<Result<AsyncAgentProviderWorkerResult>>,
+) -> Result<()> {
+    let id = match &joined {
+        Ok((id, _)) => *id,
+        Err(error) => error.id(),
+    };
+    let ordinary_join = matches!(&joined, Ok((_, Ok(None))))
+        || matches!(&joined, Err(error) if error.is_cancelled());
+    if ordinary_join
+        && let Some(OwnedAgentWork::External(owner)) = owners
+            .get(&id)
+            .and_then(|ownership| ownership.request.as_ref())
+    {
+        let owner = owner.clone();
+        owner.custody.observe_join();
+        let delivery_owner = owner.clone();
+        let handle = handle.clone();
+        spawn_owned_worker(
+            workers,
+            owners,
+            Some(OwnedAgentWork::ExternalDelivery(owner)),
+            async move {
+                deliver_joined_external_owner(&handle, &delivery_owner).await?;
+                Ok(None)
+            },
+        );
+        owners.remove(&id);
+        return Ok(());
+    }
+    record_owned_agent_provider_worker(joined, handle, report, owners, drains).await
+}
+
 /// Preserves fatal shared errors while retaining their cleanup-only identity.
 /// A normal returned event is removed before submission, so an unknown/applied
 /// actor error can never trigger replay or a fabricated cancellation over it.
@@ -611,6 +715,27 @@ pub(super) async fn record_owned_agent_provider_worker(
         Ok((id, _)) => *id,
         Err(error) => error.id(),
     };
+    if let Some(OwnedAgentWork::ExternalDelivery(_)) = owners
+        .get(&id)
+        .and_then(|ownership| ownership.request.as_ref())
+    {
+        // Keep custody during shutdown cancellation. The retirement pass can
+        // submit the same joined slot; actor consumption is single-use.
+        return match joined {
+            Ok((_, Ok(None))) => {
+                owners.remove(&id);
+                Ok(())
+            }
+            Err(error) if error.is_cancelled() => Ok(()),
+            Ok((_, Ok(Some(_)))) => Err(MezError::invalid_state(
+                "external delivery task returned an unrelated runtime event",
+            )),
+            other => {
+                record_joined_agent_provider_worker(other.map(|(_, result)| result), handle, report)
+                    .await
+            }
+        };
+    }
     if let Some(owner) = owners.get(&id).and_then(filesystem_owner) {
         // Keep map custody while starting recovery. Its actual task handle is
         // retained separately; serial monitor draining must not wait on siblings.
@@ -637,6 +762,28 @@ pub(super) async fn record_owned_agent_provider_worker(
             owners.remove_filesystem(id);
         }
         return result;
+    }
+    if let Some(OwnedAgentWork::External(owner)) = owners
+        .get(&id)
+        .and_then(|ownership| ownership.request.as_ref())
+    {
+        let owner = owner.clone();
+        let delivery = deliver_joined_external_owner(handle, &owner).await;
+        if delivery.is_ok() {
+            owners.remove(&id);
+        }
+        let worker = match joined {
+            Err(error) if error.is_cancelled() => Ok(()),
+            Ok((_, Ok(None))) => Ok(()),
+            Ok((_, Ok(Some(_)))) => Err(MezError::invalid_state(
+                "external worker returned an unrelated runtime event",
+            )),
+            other => {
+                record_joined_agent_provider_worker(other.map(|(_, result)| result), handle, report)
+                    .await
+            }
+        };
+        return finish_provider_service_result(worker, delivery);
     }
     let mut ownership = owners.remove(&id).ok_or_else(|| {
         MezError::invalid_state("provider worker completion has no retained ownership")
@@ -790,6 +937,19 @@ pub(super) async fn retire_agent_provider_workers(
             keep_cleanup_error(failures, finish_provider_service_result(retired, released));
             continue;
         }
+        if let Some(OwnedAgentWork::External(owner) | OwnedAgentWork::ExternalDelivery(owner)) =
+            owners
+                .get(&id)
+                .and_then(|ownership| ownership.request.as_ref())
+        {
+            let owner = owner.clone();
+            let delivery = deliver_joined_external_owner(handle, &owner).await;
+            if delivery.is_ok() {
+                owners.remove(&id);
+            }
+            keep_cleanup_error(failures, delivery);
+            continue;
+        }
         let Some(ownership) = owners.remove(&id) else {
             continue;
         };
@@ -799,6 +959,9 @@ pub(super) async fn retire_agent_provider_workers(
                     failures,
                     retire_native_owner(handle, owner, ownership.cause).await,
                 );
+            }
+            Some(OwnedAgentWork::External(_) | OwnedAgentWork::ExternalDelivery(_)) => {
+                unreachable!("external join delivery retains its map entry")
             }
             Some(OwnedAgentWork::Provider(owner)) => {
                 let usage = reported.remove(&owner.key()).unwrap_or_default();
@@ -855,6 +1018,168 @@ mod tests {
     use super::*;
     use crate::error::MezErrorKind;
     use crate::runtime::RuntimeLifecycleState;
+
+    /// Hold the completion RPC at ingress, not the actor. The same driver
+    /// must issue independent title work before the external RPC gets a reply.
+    #[tokio::test]
+    async fn joined_external_reply_does_not_park_provider_driver() {
+        use crate::host::async_runtime::{AsyncRuntimeRequest, AsyncRuntimeSessionActor};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (mut service, primary) = super::super::tests::incomplete::offline_service_fixture();
+        let mut root = super::super::tests::budget_custody::FixtureRoot(Some(
+            service
+                .agent_transcript_store()
+                .unwrap()
+                .root()
+                .parent()
+                .unwrap()
+                .to_owned(),
+        ));
+        let mut layers = service.config_layers().to_vec();
+        layers[0].text = layers[0].text.replace("http://127.0.0.1:1/v1", &endpoint);
+        service.replace_config_layers(layers).unwrap();
+        let (handle, mut actor) =
+            AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+        let retirement = super::super::AgentProviderWorkRetirement::new(handle.clone());
+        let producer = {
+            let mut state = retirement.state.lock().await;
+            let super::super::ProviderServiceState {
+                workers, owners, ..
+            } = &mut *state;
+            spawn_owned_worker(
+                workers,
+                owners,
+                Some(OwnedAgentWork::External(ExternalWorkerOwner {
+                    key: (
+                        "fixture-turn".into(),
+                        "fixture-action".into(),
+                        "fixture-attempt".into(),
+                    ),
+                    custody: RuntimeExternalBudgetCustody::default(),
+                    observer: None,
+                })),
+                async { Ok(None) },
+            )
+        };
+        let deadline = Duration::from_secs(5);
+        tokio::time::timeout(deadline, async {
+            while !producer.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let driver_stop = stop.clone();
+        let driver_handle = handle.clone();
+        let driver = tokio::spawn(async move {
+            super::super::run_async_agent_provider_service_owned(
+                &driver_handle,
+                Default::default(),
+                |_, _| driver_stop.load(Ordering::Acquire),
+                retirement,
+            )
+            .await
+        });
+        // Keep the genuine, unanswered RPC alive while the actor serves all
+        // other requests. This tests provider-loop liveness, not disk writes.
+        let held = tokio::time::timeout(deadline, async {
+            loop {
+                actor.request_ingress_notify.notified().await;
+                let mut ingress = actor.request_ingress.lock().unwrap();
+                let requests = &mut *ingress;
+                for queue in [
+                    &mut requests.normal_requests,
+                    &mut requests.interactive_requests,
+                    &mut requests.urgent_requests,
+                    &mut requests.maintenance_requests,
+                ] {
+                    // The driver queries recovery before observing any worker
+                    // joins. This empty fixture has no filesystem producers.
+                    if let Some(index) = queue.iter().position(|queued| {
+                        matches!(
+                            queued.envelope.request,
+                            AsyncRuntimeRequest::RecoverNativeFilesystemProducers { .. }
+                        )
+                    }) {
+                        let AsyncRuntimeRequest::RecoverNativeFilesystemProducers { reply } =
+                            queue.remove(index).unwrap().envelope.request
+                        else {
+                            unreachable!()
+                        };
+                        let _ = reply.send(Vec::new());
+                    }
+                    if let Some(index) = queue.iter().position(|queued| {
+                        matches!(
+                            queued.envelope.request,
+                            AsyncRuntimeRequest::CompleteJoinedBudgetExternalAction { .. }
+                        )
+                    }) {
+                        return queue.remove(index).unwrap().envelope.request;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let pane = actor
+            .service
+            .session_mut_for_tests()
+            .split_active_pane(&primary, mez_mux::layout::SplitDirection::Vertical)
+            .unwrap();
+        let conversation = actor
+            .service
+            .agent_shell_store_mut()
+            .enter_or_resume(pane.as_str())
+            .unwrap()
+            .session_id
+            .clone();
+        actor.service.cancel_agent_session_title_task(&conversation);
+        actor
+            .service
+            .schedule_runtime_agent_session_title(&conversation, Some("Independent title witness"))
+            .unwrap();
+        assert_eq!(actor.queue_provider_offers_for_tests().unwrap(), 1);
+        let actor = tokio::spawn(actor.run());
+        let live = tokio::time::timeout(deadline, async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            while !bytes.windows(b"Independent title witness".len()).any(|bytes| bytes == b"Independent title witness") {
+                let mut chunk = [0; 4096];
+                let read = socket.read(&mut chunk).await.unwrap();
+                assert!(read > 0 && bytes.len() + read < 1024 * 1024);
+                bytes.extend_from_slice(&chunk[..read]);
+            }
+            let body = r#"{"model":"test-model","choices":[{"index":0,"message":{"role":"assistant","content":"Independent title"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1}}"#;
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        }).await;
+        let AsyncRuntimeRequest::CompleteJoinedBudgetExternalAction { reply, .. } = held else {
+            unreachable!("only the joined delivery request was removed");
+        };
+        // There is no actor receipt for this synthetic task; false is the
+        // ordinary stale delivery reply, not a fabricated accepted outcome.
+        let _ = reply.send(Ok(false));
+        stop.store(true, Ordering::Release);
+        let report = tokio::time::timeout(deadline, driver).await;
+        handle.shutdown().await.unwrap();
+        let mut exit = actor.await.unwrap();
+        exit.service.terminate_all_pane_processes().unwrap();
+        drop((exit, handle));
+        root.cleanup();
+        report.unwrap().unwrap().unwrap();
+        assert!(
+            live.is_ok(),
+            "independent title did not issue before the external completion reply"
+        );
+    }
 
     /// Missing retained identity must fail even for a nominally successful task;
     /// optional cleanup cannot turn corrupted ownership into a silent success.

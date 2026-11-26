@@ -90,6 +90,12 @@ pub(crate) struct RuntimeApprovedExternalActionDispatch {
     pub cancellation: crate::runtime::processes::native_cancellation::NativeActionCancellation,
     /// MCP-specific transport state when the action is an MCP call.
     pub mcp: Option<RuntimeApprovedMcpActionDispatch>,
+    /// Original budget claim's result slot, shared with the registered reaper.
+    pub budget_custody: Option<RuntimeExternalBudgetCustody>,
+    /// Test barrier after a genuine result is produced but before actor handoff.
+    #[cfg(test)]
+    pub result_handoff_gate_for_tests:
+        Option<std::sync::Arc<(tokio::sync::Notify, tokio::sync::Notify)>>,
     /// Test-only observation after the real original result is actor-accepted.
     /// This witness cannot inject a result or grant dispatch/retirement authority.
     #[cfg(test)]
@@ -120,6 +126,88 @@ pub(crate) struct RuntimeApprovedExternalActionOutcome {
     pub result: crate::error::Result<mez_agent::ActionResult>,
     /// MCP transport returned to actor ownership after the call.
     pub mcp_transport: Option<(String, super::RuntimeMcpTransport)>,
+}
+
+/// One original exchange, separate from its monitor and actor reply. A join
+/// qualifies the first stored result, or records that no outcome was observed.
+#[derive(Clone, Default)]
+pub(crate) struct RuntimeExternalBudgetCustody(
+    std::sync::Arc<std::sync::Mutex<ExternalBudgetResult>>,
+);
+
+#[derive(Default)]
+enum ExternalBudgetResult {
+    #[default]
+    Pending,
+    Produced(Box<RuntimeApprovedExternalActionOutcome>),
+    Joined(Option<Box<RuntimeApprovedExternalActionOutcome>>),
+    Consumed,
+}
+
+impl RuntimeExternalBudgetCustody {
+    pub(crate) fn retain(
+        &self,
+        outcome: RuntimeApprovedExternalActionOutcome,
+    ) -> crate::Result<()> {
+        let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        if !matches!(*state, ExternalBudgetResult::Pending) {
+            return Err(crate::error::MezError::invalid_state(
+                "external budget worker result slot already used",
+            ));
+        }
+        *state = ExternalBudgetResult::Produced(Box::new(outcome));
+        Ok(())
+    }
+
+    /// Called by the registered host reaper only after observing its task join.
+    pub(crate) fn observe_join(&self) {
+        let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        match &mut *state {
+            ExternalBudgetResult::Pending => *state = ExternalBudgetResult::Joined(None),
+            ExternalBudgetResult::Produced(_) => {
+                if let ExternalBudgetResult::Produced(outcome) =
+                    std::mem::replace(&mut *state, ExternalBudgetResult::Consumed)
+                {
+                    *state = ExternalBudgetResult::Joined(Some(outcome));
+                }
+            }
+            ExternalBudgetResult::Joined(_) | ExternalBudgetResult::Consumed => {}
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn joined_observation_for_tests(
+        &self,
+    ) -> Option<(String, String, mez_agent::ActionStatus)> {
+        let state = self.0.lock().unwrap();
+        let ExternalBudgetResult::Joined(Some(outcome)) = &*state else {
+            return None;
+        };
+        let result = outcome.result.as_ref().ok()?;
+        Some((
+            result.turn_id.clone(),
+            result.action_id.clone(),
+            result.status,
+        ))
+    }
+
+    /// Only the actor's original allocation can consume the joined fact.
+    pub(crate) fn take_joined(
+        &self,
+        delivered: &Self,
+    ) -> Option<Option<Box<RuntimeApprovedExternalActionOutcome>>> {
+        if !std::sync::Arc::ptr_eq(&self.0, &delivered.0) {
+            return None;
+        }
+        let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        if let ExternalBudgetResult::Joined(outcome) = &mut *state {
+            let outcome = outcome.take();
+            *state = ExternalBudgetResult::Consumed;
+            Some(outcome)
+        } else {
+            None
+        }
+    }
 }
 
 /// One bounded presentation update observed by an approved external worker.

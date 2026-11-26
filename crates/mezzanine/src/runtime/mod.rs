@@ -502,6 +502,8 @@ pub(crate) use agent::{RuntimeProviderLogInput, execute_agent_provider_persisten
 pub(crate) use agent::{SessionTitleDenial, session_title_task_id};
 #[cfg(test)]
 pub(crate) use agent_state::RuntimeActiveTurnCompactionTrigger;
+#[cfg(test)]
+pub(crate) use agent_state::RuntimeExternalAcceptedResultObserverForTests;
 pub(crate) use agent_state::RuntimeNativeShellJoinWitness;
 pub use agent_state::{
     RuntimeAgentCompactionDispatch, RuntimeAgentCompactionTask, RuntimeAgentLoopContinuation,
@@ -514,8 +516,9 @@ pub(crate) use agent_state::{
     RuntimeAgentProviderPersistenceOutcome, RuntimeAgentProviderPersistenceWork,
     RuntimeApprovedExternalActionDispatch, RuntimeApprovedExternalActionOutcome,
     RuntimeApprovedExternalActionProgress, RuntimeApprovedMcpActionDispatch,
-    RuntimeNativeShellDispatch, RuntimeNativeShellFailure, RuntimeNativeShellOutcome,
-    RuntimeNativeShellProgress, RuntimeNativeShellWorkerProgress, RuntimeNativeWorkerRetirement,
+    RuntimeExternalBudgetCustody, RuntimeNativeShellDispatch, RuntimeNativeShellFailure,
+    RuntimeNativeShellOutcome, RuntimeNativeShellProgress, RuntimeNativeShellWorkerProgress,
+    RuntimeNativeWorkerRetirement,
 };
 pub(crate) use commands::SAVED_SESSION_OVERLAY_REFRESH_KEY;
 pub(crate) use commands::{

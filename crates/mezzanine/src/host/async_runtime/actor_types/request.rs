@@ -1471,6 +1471,12 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
         /// Reports whether the active turn accepted the result.
         reply: oneshot::Sender<Result<bool>>,
     },
+    /// Delivers the original budget exchange after the host observes its join.
+    CompleteJoinedBudgetExternalAction {
+        key: (String, String, String),
+        custody: crate::runtime::RuntimeExternalBudgetCustody,
+        reply: oneshot::Sender<Result<bool>>,
+    },
     /// Claims one queued deferred slash command for off-actor execution.
     ClaimAgentCommandWork {
         /// Primary client that submitted the command.
@@ -2048,6 +2054,7 @@ impl AsyncRuntimeRequest {
             | Self::RetainNativeFilesystemOutcome { .. }
             | Self::ProjectNativeFilesystemCompletion { .. }
             | Self::CompleteApprovedExternalAction { .. }
+            | Self::CompleteJoinedBudgetExternalAction { .. }
             | Self::ClaimAgentCommandWork { .. }
             | Self::CompleteAgentCommandWork { .. }
             | Self::ClaimRecordBrowserRefresh { .. }
