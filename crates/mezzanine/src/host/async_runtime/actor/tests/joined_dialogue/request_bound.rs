@@ -500,6 +500,208 @@ fn assert_outcome(
     assert_eq!(value["progress_witness"], progress);
 }
 
+/// Budget exhaustion fences reacquisition, not settlement of an accepted reply.
+#[tokio::test(flavor = "current_thread")]
+async fn request_bound_actor_exhausted_root_settles_original_reply_without_reacquiring() {
+    use crate::storage::token_usage::TokenUsageStore;
+    use crate::storage::token_usage::budget::operations::BudgetPolicyOperation;
+    use crate::storage::token_usage::budget::policy_projection::{
+        BudgetConfigPolicy, BudgetPolicyPublication,
+    };
+    use mez_agent::messaging::{Envelope, MessageScope, Recipient};
+    use mez_agent::token_budget::{BudgetLimits, BudgetOverride, BudgetReceiptId, TokenLimit};
+    use std::os::unix::fs::PermissionsExt;
+
+    let (mut actor, parent, _, mut generations, _) = Box::pin(actor_fixture_with_lifetime(
+        2,
+        Vec::new(),
+        mez_agent::SubagentLifetime::Persistent,
+    ))
+    .await;
+    let peer = actor
+        .service
+        .ensure_runtime_message_identity(
+            "agent-independent-budget-answerer",
+            None,
+            "worker",
+            &[],
+            async_runtime_current_unix_millis(),
+        )
+        .unwrap();
+    let message = Box::pin(request(
+        &mut actor,
+        &parent,
+        peer.agent_id.as_str(),
+        &mut generations,
+    ))
+    .await;
+    Box::pin(park(&mut actor, &parent, &message, &mut generations)).await;
+    assert_ne!(
+        actor.service.tracked_message_request_usage(),
+        ((0, 0, 0), 0)
+    );
+
+    std::fs::set_permissions(&actor.1, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = TokenUsageStore::new(actor.1.join("usage.sqlite"));
+    store.initialize(1).unwrap();
+    actor.service.set_token_usage_store(store.clone());
+    actor.service.enable_runtime_budget_membership_for_tests();
+    let membership = actor
+        .service
+        .prepare_runtime_budget_membership(&parent.turn_id)
+        .unwrap()
+        .expect("original parked turn has a membership source");
+    let prepared = tokio::task::spawn_blocking(move || membership.execute())
+        .await
+        .unwrap();
+    actor
+        .service
+        .apply_runtime_budget_membership(prepared)
+        .unwrap();
+    let (member, _) = store
+        .budget_membership(&parent.conversation_id)
+        .unwrap()
+        .unwrap();
+    let initial = BudgetPolicyPublication {
+        namespace: member.namespace.clone(),
+        id: BudgetReceiptId::new("wait-fixture-initial-policy").unwrap(),
+        expected_revision: 0,
+        previous_digest: "a".repeat(64),
+        proposed: BudgetConfigPolicy {
+            source: "primary".into(),
+            digest: "b".repeat(64),
+            limits: BudgetLimits {
+                input: TokenLimit::Unlimited,
+                output: TokenLimit::Unlimited,
+            },
+        },
+        supersedes: None,
+    };
+    store.begin_budget_policy_publication(&initial).unwrap();
+    store
+        .reconcile_budget_policy_publication(&initial, &initial.proposed.digest)
+        .unwrap();
+    let limit = TokenLimit::Limited(store.budget_account(&member.root).unwrap().known.input);
+    store
+        .commit_budget_policy(&BudgetPolicyOperation {
+            id: "wait-fixture-exhaust-original".into(),
+            namespace: member.namespace,
+            root: member.root,
+            input: Some(BudgetOverride::Explicit(limit)),
+            output: None,
+        })
+        .unwrap();
+    let work = actor
+        .service
+        .prepare_budget_activity_read(&parent.turn_id)
+        .unwrap()
+        .unwrap();
+    let read = tokio::task::spawn_blocking(move || work.execute())
+        .await
+        .unwrap();
+    assert!(actor.service.apply_budget_activity_read(*read));
+    assert!(
+        actor
+            .service
+            .budget_activity_has_only_numeric_hold_for_tests(&parent.turn_id)
+    );
+    assert_eq!(
+        actor
+            .service
+            .budget_activity_observed_limits_for_tests(&parent.turn_id),
+        Some(BudgetLimits {
+            input: limit,
+            output: TokenLimit::Unlimited
+        })
+    );
+
+    let now = async_runtime_current_unix_millis();
+    actor
+        .service
+        .message_service_mut()
+        .accept_at_with_scope(
+            &peer.agent_id,
+            Envelope {
+                protocol: "mmp/1",
+                id: "original-reply-under-budget-hold".into(),
+                message_type: "send".into(),
+                time: format!("fixture:{now}"),
+                sender: peer.clone(),
+                recipient: Recipient::Agent(AgentId::opaque(parent.agent_id.clone()).unwrap()),
+                correlation_id: Some(message),
+                ttl_ms: None,
+                content_type: "text/plain; charset=utf-8".into(),
+                payload: "ORIGINAL_ANSWER_WHILE_EXHAUSTED".into(),
+                extension_fields: Vec::new(),
+            },
+            MessageScope::Session,
+            now,
+        )
+        .unwrap();
+    for _ in 0..2 {
+        actor
+            .service
+            .deliver_pending_runtime_agent_messages(now)
+            .unwrap();
+    }
+    assert_outcome(&actor, &parent, "reply", true);
+    let context = &actor.service.agent_turn_contexts()[&parent.turn_id];
+    assert_eq!(
+        context
+            .blocks()
+            .iter()
+            .filter(|b| b.content.contains("ORIGINAL_ANSWER_WHILE_EXHAUSTED"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        context
+            .blocks()
+            .iter()
+            .filter(|b| b.label.starts_with("request-handoff:"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        actor.service.tracked_message_request_usage(),
+        ((0, 0, 0), 0)
+    );
+    assert_eq!(
+        actor
+            .service
+            .agent_scheduler()
+            .reacquiring_turns()
+            .filter(|work| work.turn_id == parent.turn_id
+                && work.conversation_id == parent.conversation_id)
+            .count(),
+        1,
+        "settlement must preserve the original turn's queued reacquisition"
+    );
+    // Reacquisition changes scheduler ownership, not the ledger state. Only
+    // the subsequent eligible scheduler start can advance the ledger.
+    assert_eq!(
+        actor
+            .service
+            .agent_turn_ledger()
+            .turn(&parent.turn_id)
+            .unwrap()
+            .state,
+        AgentTurnState::Blocked
+    );
+    let (reply, receiver) = tokio::sync::oneshot::channel();
+    assert!(
+        !Box::pin(
+            actor.handle_request(AsyncRuntimeRequest::PrepareConfiguredAgentProviderTask {
+                agent_id: AgentId::opaque(parent.agent_id).unwrap(),
+                turn_id: parent.turn_id,
+                reply,
+            })
+        )
+        .await
+    );
+    assert!(receiver.await.unwrap().unwrap().is_none());
+}
+
 /// Requires successful useful work from the actual settled worker result,
 /// rather than interpreting the existence of a persistence event as success.
 fn assert_memory_saved(actor: &DialogueActor, parent: &mez_agent::AgentTurnRecord) {
