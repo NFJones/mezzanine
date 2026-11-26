@@ -785,6 +785,15 @@ impl PaneProcess {
         self.exit_status
     }
 
+    /// Observes an exact native wait with no latched cleanup failure. This
+    /// does not poll, signal, attest PTY closure, or prove an adapter joined.
+    pub fn clean_native_wait_status(&self) -> Option<PaneExitStatus> {
+        self.child
+            .clean_wait_status()
+            .cloned()
+            .map(PaneExitStatus::from_portable_exit_status)
+    }
+
     /// Duplicates the PTY master fd for registration with Tokio readiness.
     ///
     /// The duplicated descriptor refers to the same nonblocking open file

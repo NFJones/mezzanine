@@ -187,6 +187,7 @@ async fn native_supervisor_stop_and_poll_limit_reap_before_return() {
         .await
         .unwrap();
         assert_eq!(report.completed_workers, 1);
+        assert_eq!(report.clean_native_joins, 1);
         assert_native_retired(witness);
         assert_eq!(native.outstanding(), 0);
         handle.shutdown().await.unwrap();
@@ -481,6 +482,93 @@ async fn expired_native_backend_plan_does_not_signal_original_live_root() {
     assert_native_retired(witness);
     assert_eq!(native.outstanding(), 0);
     drop(backend);
+}
+
+/// A queued termination can fail before native polling, yet the same worker
+/// can later observe an exact wait. The reported failure must survive that join.
+#[tokio::test]
+async fn pane_supervision_late_reap_after_termination_timeout_is_not_clean() {
+    let mut service = test_service_with_event_log();
+    service
+        .attach_primary("primary", true, Size::new(80, 24).unwrap(), 10)
+        .unwrap();
+    let start = service
+        .start_initial_pane_process(Some(
+            r#"/bin/sh -c 'IFS= read -r line; test "$line" = finish-fixture'"#,
+        ))
+        .unwrap();
+    let witness = native_retirement_witness(start.primary_pid);
+    let native = service.native_pane_retirement_owner();
+    let (mut instance, mut process) = service
+        .take_running_pane_process_instances_for_adapter(1)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let deadline = process.begin_native_termination(true).unwrap();
+    service
+        .restore_running_pane_process_from_adapter(instance.pane_id.clone(), process)
+        .unwrap();
+    // No other pane is launched in this fixture. The production supervisor's
+    // next handoff advances the generation once for this same child.
+    instance.generation += 1;
+    for effect in [
+        PaneProcessIoEffect::Terminate { force: true },
+        PaneProcessIoEffect::WriteInput {
+            bytes: b"finish-fixture\n".to_vec(),
+        },
+    ] {
+        service.queue_deferred_pane_input_for_tests(RuntimeSideEffect::PaneProcessIo {
+            instance: instance.clone(),
+            effect,
+        });
+    }
+    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+    let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
+        .build()
+        .unwrap();
+    let supervisor = async {
+        let report = run_async_pane_process_supervisor_service(
+            handle.clone(),
+            AsyncPaneProcessSupervisorServiceConfig {
+                max_polls: 20,
+                idle_interval: Duration::from_millis(20),
+                ..Default::default()
+            },
+            |_, _| false,
+        )
+        .await;
+        let shutdown = handle.shutdown().await;
+        (report, shutdown)
+    };
+    let ((report, shutdown), exit) = tokio::join!(supervisor, actor.run());
+    shutdown.unwrap();
+    let report = report.unwrap();
+    assert_native_retired(witness);
+    assert_eq!(native.outstanding(), 0);
+    let events = exit
+        .service
+        .event_log()
+        .unwrap()
+        .replay_for(&EventAudience::AllPrimaries);
+    let failure = events
+        .iter()
+        .position(|event| {
+            event.payload.contains(r#""process_state":"failed""#)
+                && event
+                    .payload
+                    .contains("native termination deadline expired")
+        })
+        .expect("missing original termination diagnostic");
+    assert!(
+        events[failure + 1..].iter().any(|event| {
+            event.payload.contains(r#""process_state":"exited""#)
+                && event.payload.contains(r#""exit_code":0"#)
+        }),
+        "the original child must exit normally after the timeout: {events:?}"
+    );
+    assert_eq!(report.spawned_workers, 1);
+    assert_eq!(report.completed_workers, 1);
+    assert_eq!(report.clean_native_joins, 0);
 }
 
 /// Verifies that the dynamic pane-process supervisor can claim a live

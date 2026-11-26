@@ -217,6 +217,7 @@ pub(super) fn spawn_owned_pane_process_worker(
             driver,
             config,
             Some(stop),
+            AsyncPtyPaneProcessIo::finish_native_io,
         )
         .await
     });
@@ -235,7 +236,10 @@ pub(crate) async fn run_owned_pane_process_worker<B>(
 where
     B: AsyncPaneProcessIo + Send + 'static,
 {
-    run_owned_pane_process_worker_until(handle, instance, primary_pid, driver, config, None).await
+    run_owned_pane_process_worker_until(handle, instance, primary_pid, driver, config, None, |_| {
+        None
+    })
+    .await
 }
 
 /// Stops I/O cooperatively, then settles the exact backend before returning it.
@@ -246,6 +250,7 @@ async fn run_owned_pane_process_worker_until<B>(
     mut driver: AsyncPaneProcessDriver<B>,
     config: AsyncPaneProcessServiceConfig,
     stop: Option<watch::Receiver<bool>>,
+    finish_native_io: impl FnOnce(B) -> Option<super::PaneExitStatus>,
 ) -> Result<(PaneProcessInstance, AsyncPaneProcessWorkerOutcome)>
 where
     B: AsyncPaneProcessIo + Send + 'static,
@@ -269,7 +274,13 @@ where
         });
     }
     match result {
-        Ok(report) => Ok((instance, AsyncPaneProcessWorkerOutcome::Completed(report))),
+        Ok(report) => {
+            let outcome = match finish_native_io(driver.into_backend()) {
+                Some(status) => AsyncPaneProcessWorkerOutcome::NativeCompleted(report, status),
+                None => AsyncPaneProcessWorkerOutcome::Completed(report),
+            };
+            Ok((instance, outcome))
+        }
         Err(error) if is_terminal_pane_supervisor_error(&error) => Err(error),
         Err(error) if error.is_pane_backend_failure() => {
             drop(driver);
@@ -399,6 +410,11 @@ pub(super) fn record_joined_pane_process_worker(
                 AsyncPaneProcessWorkerOutcome::Completed(worker_report) => {
                     report.terminal_state = worker_report.terminal_state;
                     report.completed_workers = report.completed_workers.saturating_add(1);
+                }
+                AsyncPaneProcessWorkerOutcome::NativeCompleted(worker_report, _status) => {
+                    report.terminal_state = worker_report.terminal_state;
+                    report.completed_workers = report.completed_workers.saturating_add(1);
+                    report.clean_native_joins = report.clean_native_joins.saturating_add(1);
                 }
                 AsyncPaneProcessWorkerOutcome::Failed => {
                     report.failed_workers = report.failed_workers.saturating_add(1);

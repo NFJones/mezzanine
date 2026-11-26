@@ -245,6 +245,9 @@ pub struct AsyncPaneProcessSupervisorServiceReport {
     pub spawned_workers: u64,
     /// Number of pane workers that completed successfully.
     pub completed_workers: u64,
+    /// Joined native workers with a clean exact-child wait and closed PTY I/O.
+    /// This does not acknowledge actor-side pane cleanup.
+    pub clean_native_joins: u64,
     /// Number of pane workers retired after a pane-local I/O failure.
     pub failed_workers: u64,
     /// Last observed runtime lifecycle state.
@@ -256,6 +259,9 @@ pub struct AsyncPaneProcessSupervisorServiceReport {
 pub(crate) enum AsyncPaneProcessWorkerOutcome {
     /// The pane I/O loop ended normally.
     Completed(AsyncPaneProcessServiceReport),
+    /// The production backend also observed a clean exact-child wait and
+    /// consumed its PTY I/O. The enclosing JoinSet still has to observe this.
+    NativeCompleted(AsyncPaneProcessServiceReport, super::PaneExitStatus),
     /// Pane-local failure was reported and the exact process generation retired.
     Failed,
 }
@@ -271,6 +277,7 @@ impl AsyncPaneProcessSupervisorServiceReport {
             polls: 0,
             spawned_workers: 0,
             completed_workers: 0,
+            clean_native_joins: 0,
             failed_workers: 0,
             terminal_state: initial_state,
         }

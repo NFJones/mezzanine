@@ -194,9 +194,9 @@ impl<B> AsyncPaneProcessDriver<B> {
         self.backend.supports_shell_input_acknowledgements()
     }
 
-    /// Returns the wrapped backend after test or migration use.
-    #[cfg(test)]
-    pub fn into_backend(self) -> B {
+    /// Consumes the driver after I/O settlement so its owner can inspect and
+    /// close the concrete backend before returning from the worker task.
+    pub(in crate::host::async_runtime) fn into_backend(self) -> B {
         self.backend
     }
 }

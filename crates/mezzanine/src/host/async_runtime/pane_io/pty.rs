@@ -24,6 +24,9 @@ pub struct AsyncPtyPaneProcessIo {
     /// The field is part of structured state exchanged across this module
     /// boundary and should remain aligned with the owning type invariant.
     process: super::PaneProcess,
+    /// Sticky for this exact backend: a later wait does not undo a reported
+    /// termination error, including an adapter deadline before native polling.
+    termination_failed: bool,
     /// Stores the pty value for this data structure.
     ///
     /// The field is part of structured state exchanged across this module
@@ -55,8 +58,18 @@ impl AsyncPtyPaneProcessIo {
         Ok(Self {
             pane_id,
             process,
+            termination_failed: false,
             pty,
         })
+    }
+
+    /// Consumes the I/O backend, closing both PTY descriptors before the
+    /// worker returns. A lifecycle event alone is not a native wait receipt.
+    pub(super) fn finish_native_io(self) -> Option<super::PaneExitStatus> {
+        if self.termination_failed {
+            return None;
+        }
+        self.process.clean_native_wait_status()
     }
 }
 
@@ -216,7 +229,9 @@ impl AsyncPaneProcessIo for AsyncPtyPaneProcessIo {
     fn terminate<'a>(&'a mut self, force: bool) -> AsyncPaneIoFuture<'a, ProcessEvent> {
         let pane_id = self.pane_id.clone();
         Box::pin(async move {
-            let status = terminate_pane_process_async(&mut self.process, force).await?;
+            let status = terminate_pane_process_async(&mut self.process, force)
+                .await
+                .inspect_err(|_| self.termination_failed = true)?;
             Ok(ProcessEvent::Exited {
                 pane_id,
                 primary_pid: Some(self.process.primary_pid()),

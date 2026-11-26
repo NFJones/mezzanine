@@ -668,6 +668,15 @@ impl RetainedPaneChild {
         self.raw.as_ref().and_then(|raw| raw.child.process_id())
     }
 
+    /// Returns the cached exact-child wait only if its native cleanup never
+    /// reported a failure. A sibling's failure does not qualify this child.
+    pub(super) fn clean_wait_status(&self) -> Option<&ExitStatus> {
+        if self.raw.as_ref()?.failure_latched {
+            return None;
+        }
+        self.status.as_ref()
+    }
+
     /// Caches successful native wait and immediately releases its slot.
     fn record_wait(&mut self, status: ExitStatus) -> ExitStatus {
         if let Some((owner, index)) = self.reservation.take() {
@@ -736,14 +745,14 @@ impl RetainedPaneChild {
     /// Records one bounded native-stage failure before any future can yield.
     /// The raw flag travels with the child, so retry/cancel cannot double-count.
     pub(super) fn record_failure(&mut self, stage: &'static str, error: &impl std::fmt::Display) {
-        let Some((owner, _)) = &self.reservation else {
-            return;
-        };
         let Some(raw) = self.raw.as_mut() else {
             return;
         };
         let first_for_child = !raw.failure_latched;
         raw.failure_latched = true;
+        let Some((owner, _)) = &self.reservation else {
+            return;
+        };
         let mut state = owner.state();
         state.failed_children += usize::from(first_for_child);
         if state.first_failure.is_none() {
@@ -1315,6 +1324,7 @@ mod tests {
         let mut child = drain.take_returned().unwrap();
         state.exited.store(true, Ordering::SeqCst);
         assert!(child.try_wait().unwrap().is_some());
+        assert!(child.clean_wait_status().is_some());
         let polls = state.polls.load(Ordering::SeqCst);
         assert!(child.try_wait().unwrap().is_some());
         assert!(child.signal_group(Signal::HUP).is_ok());
@@ -1586,6 +1596,7 @@ mod tests {
             let pid = rustix::process::Pid::from_raw(i32::try_from(process.primary_pid()).unwrap())
                 .unwrap();
             let held_master = process.duplicate_master_fd().unwrap();
+            assert!(process.clean_native_wait_status().is_none());
             process.child.raw.as_mut().unwrap().group = group;
             let original = process.child.force_retirement();
             assert!(
@@ -1608,6 +1619,7 @@ mod tests {
                 );
                 std::thread::sleep(Duration::from_millis(5));
             }
+            assert!(child.clean_wait_status().is_none());
             assert_eq!(
                 rustix::process::test_kill_process(pid),
                 Err(rustix::io::Errno::SRCH)
