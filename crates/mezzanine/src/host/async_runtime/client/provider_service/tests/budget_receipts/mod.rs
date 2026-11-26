@@ -14,6 +14,7 @@ pub(in crate::host::async_runtime) use completion_wait::{
 mod config_claim;
 mod dispatch;
 mod exposure;
+mod inference_stop;
 mod internal_retry;
 mod macro_judge;
 mod mcp_claim;

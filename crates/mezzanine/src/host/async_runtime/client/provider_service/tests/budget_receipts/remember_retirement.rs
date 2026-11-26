@@ -548,6 +548,18 @@ pub(super) async fn publish_policy(
     digest: char,
     limits: BudgetLimits,
 ) {
+    spawn_policy_publication(store, id, digest, limits)
+        .await
+        .unwrap();
+}
+
+/// Give cancellable fixtures custody of the actual blocking writer join.
+pub(super) fn spawn_policy_publication(
+    store: &TokenUsageStore,
+    id: &str,
+    digest: char,
+    limits: BudgetLimits,
+) -> tokio::task::JoinHandle<()> {
     let writer = store.clone();
     let id = id.to_owned();
     tokio::task::spawn_blocking(move || {
@@ -570,6 +582,4 @@ pub(super) async fn publish_policy(
             .reconcile_budget_policy_publication(&operation, &operation.proposed.digest)
             .unwrap();
     })
-    .await
-    .unwrap();
 }
