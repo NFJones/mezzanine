@@ -836,6 +836,7 @@ impl RuntimeSessionService {
                 .chain(self.pending_budget_group_archive_roots())
                 .chain(self.pending_budget_request_wait_roots())
                 .chain(self.pending_budget_joined_result_roots())
+                .chain(self.agent.persistence_custody.issued_budget_roots())
                 .chain(
                     self.agent
                         .provider_accounting_owners

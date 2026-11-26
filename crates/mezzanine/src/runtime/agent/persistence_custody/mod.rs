@@ -50,6 +50,7 @@ impl std::fmt::Debug for PersistenceCustody {
 struct Slot {
     turn: AgentTurnRecord,
     issuance: RuntimeProviderPersistenceIssuance,
+    budget_root: Option<super::token_budget::activity::RootKey>,
     outcome: Option<Box<RuntimeAgentProviderPersistenceOutcome>>,
 }
 
@@ -72,10 +73,39 @@ impl PersistenceCustody {
             Slot {
                 turn: work.turn.clone(),
                 issuance: work.issuance.clone(),
+                budget_root: None,
                 outcome: None,
             },
         );
         Ok(())
+    }
+
+    /// Attribution only: a writer grant supplies the original root, while the
+    /// separate issuance cell determines whether an executor owns settlement.
+    pub(super) fn bind_budget_root(
+        &mut self,
+        turn: &str,
+        generation: u64,
+        issuance: &RuntimeProviderPersistenceIssuance,
+        root: super::token_budget::activity::RootKey,
+    ) {
+        if let Some(slot) = self.slots.get_mut(&(turn.to_owned(), generation))
+            && &slot.issuance == issuance
+        {
+            slot.budget_root.get_or_insert(root);
+        }
+    }
+
+    pub(super) fn issued_budget_roots(
+        &self,
+    ) -> impl Iterator<Item = &super::token_budget::activity::RootKey> {
+        self.slots.values().filter_map(|slot| {
+            if slot.issuance.claimed() {
+                slot.budget_root.as_ref()
+            } else {
+                None
+            }
+        })
     }
 
     /// False rejects a report that conflicts with a reserved original source.

@@ -484,6 +484,103 @@ async fn budget_persistence_writer_orders_each_original_action_and_retains_input
     }
 }
 
+/// A writer grant is not executor issuance. Stop withdraws an unclaimed
+/// phase, but must preserve the original root of an already issued phase.
+#[tokio::test]
+async fn budget_persistence_activity_pin_requires_original_executor_issuance() {
+    for issued in [false, true] {
+        let Prepared {
+            mut service,
+            dispatch,
+            store,
+            member,
+            mut root,
+        } = prepared_case(BudgetLimits::default()).await;
+        let path = root.0.as_ref().unwrap().clone();
+        let primary = service
+            .session()
+            .clients()
+            .iter()
+            .find(|client| service.session().is_attached_primary(&client.id))
+            .unwrap()
+            .id
+            .clone();
+        service.set_config_root(path.clone());
+        service.use_provider_settlement_effect_adapter();
+        // Deliberately omit turn history so a required archive cannot mask the
+        // persistence pin. Budget membership still uses its real repositories.
+        service.set_storeless_turn_history_for_tests(dispatch.turn.turn_id.clone());
+        let checks = std::panic::AssertUnwindSafe(async {
+            let response = execution(&dispatch).await;
+            service
+                .apply_agent_provider_execution_async_for_tests(
+                    &dispatch.turn,
+                    &dispatch.model_profile,
+                    response,
+                )
+                .await
+                .unwrap();
+            let first = next(&mut service);
+            let claim = writer(&mut service, &first).await;
+            let claim = tokio::task::spawn_blocking(move || claim.execute())
+                .await
+                .unwrap();
+            let granted = service.finish_budget_persistence_claim(*claim).unwrap();
+            assert!(first.issuance.unclaimed());
+            let outcome = if issued {
+                let outcome = tokio::task::spawn_blocking(move || {
+                    crate::runtime::execute_agent_provider_persistence_work(*granted)
+                })
+                .await
+                .unwrap()
+                .unwrap();
+                assert!(first.issuance.claimed());
+                assert_eq!(outcome.memory_results.len(), 1);
+                assert_eq!(
+                    outcome.memory_results[0].1.status,
+                    mez_agent::ActionStatus::Succeeded
+                );
+                Some(outcome)
+            } else {
+                drop(granted);
+                None
+            };
+            service
+                .execute_agent_shell_command(&primary, "/stop")
+                .unwrap();
+            assert_eq!(
+                service.agent_provider_persistence_generation(&dispatch.turn.turn_id),
+                None
+            );
+            assert_eq!(first.issuance.withdrawn(), !issued);
+            drop(service.fill_budget_activity_metadata_for_tests(false));
+            let retained = service.sweep_budget_activity_without_membership_for_tests(&member);
+            if let Some(outcome) = outcome {
+                let transition = service
+                    .apply_agent_provider_persistence_settled_transition(outcome)
+                    .await
+                    .unwrap();
+                assert!(!transition.applied, "Stop must reject live adoption");
+                assert!(!path.join("issues.sqlite").exists());
+            } else {
+                assert!(!path.join("memory.sqlite").exists());
+            }
+            assert_eq!(
+                retained, issued,
+                "only the original issued SQLite phase may pin this root"
+            );
+        })
+        .catch_unwind()
+        .await;
+        service.terminate_all_pane_processes().unwrap();
+        drop((service, dispatch, store));
+        root.cleanup();
+        if let Err(panic) = checks {
+            std::panic::resume_unwind(panic);
+        }
+    }
+}
+
 /// Dropped writer work/results, capture/join faults, human Pause, Stop and
 /// conversation replacement never convert an unissued phase into an effect.
 #[tokio::test]

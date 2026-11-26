@@ -932,6 +932,7 @@ impl RuntimeSessionService {
             return None;
         };
         let turn = read.work.turn.clone();
+        let budget_root = super::key(&read.work.owner.member);
         let transaction_ok = read.observed.is_ok();
         let numerically_denied = read.observed.as_ref().is_ok_and(|state| {
             state.limits.is_some_and(|limits| {
@@ -987,7 +988,14 @@ impl RuntimeSessionService {
             return None;
         }
         reservation.handed_off = true;
-        Some(work.clone())
+        let work = work.clone();
+        self.agent.persistence_custody.bind_budget_root(
+            &turn.turn_id,
+            generation,
+            &issuance,
+            budget_root,
+        );
+        Some(work)
     }
 
     /// Current human/turn/session gates are independent of numeric permission.
