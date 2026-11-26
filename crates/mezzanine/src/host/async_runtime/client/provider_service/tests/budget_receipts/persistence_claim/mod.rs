@@ -490,6 +490,21 @@ async fn budget_persistence_writer_orders_each_original_action_and_retains_input
 #[tokio::test]
 async fn budget_persistence_activity_pin_requires_original_executor_issuance() {
     for issued in [false, true] {
+        Box::pin(qualify_stopped_sqlite_pin(issued, false, false)).await;
+    }
+}
+
+/// A successful issued result may settle without an append only with explicit
+/// no-save policy. A panic after the write retains the original uncertainty.
+#[tokio::test]
+async fn budget_persistence_ephemeral_stop_retires_only_confirmed_success() {
+    for panic_after_write in [true, false] {
+        Box::pin(qualify_stopped_sqlite_pin(true, true, panic_after_write)).await;
+    }
+}
+
+async fn qualify_stopped_sqlite_pin(issued: bool, ephemeral: bool, panic_after_write: bool) {
+    {
         let Prepared {
             mut service,
             dispatch,
@@ -510,8 +525,16 @@ async fn budget_persistence_activity_pin_requires_original_executor_issuance() {
         service.use_provider_settlement_effect_adapter();
         // Deliberately omit turn history so a required archive cannot mask the
         // persistence pin. Budget membership still uses its real repositories.
-        service.set_storeless_turn_history_for_tests(dispatch.turn.turn_id.clone());
+        if ephemeral {
+            service.set_ephemeral_turn_history_for_tests(dispatch.turn.turn_id.clone());
+        } else {
+            service.set_storeless_turn_history_for_tests(dispatch.turn.turn_id.clone());
+        }
         let checks = std::panic::AssertUnwindSafe(async {
+            assert_eq!(
+                service.agent_turn_transcript_is_ephemeral(&dispatch.turn),
+                ephemeral
+            );
             let response = execution(&dispatch).await;
             service
                 .apply_agent_provider_execution_async_for_tests(
@@ -526,9 +549,10 @@ async fn budget_persistence_activity_pin_requires_original_executor_issuance() {
             let claim = tokio::task::spawn_blocking(move || claim.execute())
                 .await
                 .unwrap();
-            let granted = service.finish_budget_persistence_claim(*claim).unwrap();
+            let mut granted = service.finish_budget_persistence_claim(*claim).unwrap();
             assert!(first.issuance.unclaimed());
             let outcome = if issued {
+                granted.panic_at_effect_for_tests = panic_after_write.then_some(true);
                 let outcome = tokio::task::spawn_blocking(move || {
                     crate::runtime::execute_agent_provider_persistence_work(*granted)
                 })
@@ -536,10 +560,26 @@ async fn budget_persistence_activity_pin_requires_original_executor_issuance() {
                 .unwrap()
                 .unwrap();
                 assert!(first.issuance.claimed());
-                assert_eq!(outcome.memory_results.len(), 1);
+                assert_eq!(outcome.execution_failure.is_some(), panic_after_write);
+                if panic_after_write {
+                    assert!(outcome.memory_results.is_empty());
+                } else {
+                    assert_eq!(outcome.memory_results.len(), 1);
+                    assert_eq!(
+                        outcome.memory_results[0].1.status,
+                        mez_agent::ActionStatus::Succeeded
+                    );
+                }
+                let db = rusqlite::Connection::open_with_flags(
+                    path.join("memory.sqlite"),
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .unwrap();
                 assert_eq!(
-                    outcome.memory_results[0].1.status,
-                    mez_agent::ActionStatus::Succeeded
+                    db.query_row("SELECT COUNT(*) FROM memory_records", [], |row| row
+                        .get::<_, i64>(0))
+                        .unwrap(),
+                    1
                 );
                 Some(outcome)
             } else {
@@ -612,20 +652,31 @@ async fn budget_persistence_activity_pin_requires_original_executor_issuance() {
                     .unwrap();
                 assert!(!transition.applied && transition.side_effects.is_empty());
                 assert!(!service.retained_persistence_outcome_matches_for_tests(&foreign));
+                assert!(service.sweep_budget_activity_without_membership_for_tests(&member));
+                let remains_pending = !ephemeral || panic_after_write;
                 let transition = service
                     .apply_agent_provider_persistence_settled_transition(outcome.clone())
                     .await
                     .unwrap();
                 assert!(!transition.applied, "Stop must reject live adoption");
                 assert!(transition.side_effects.is_empty());
-                assert!(service.retained_persistence_outcome_matches_for_tests(&outcome));
+                assert_eq!(
+                    service.retained_persistence_outcome_matches_for_tests(&outcome),
+                    remains_pending
+                );
                 let duplicate = service
                     .apply_agent_provider_persistence_settled_transition(outcome.clone())
                     .await
                     .unwrap();
                 assert!(!duplicate.applied && duplicate.side_effects.is_empty());
-                assert!(service.retained_persistence_outcome_matches_for_tests(&outcome));
-                assert!(service.sweep_budget_activity_without_membership_for_tests(&member));
+                assert_eq!(
+                    service.retained_persistence_outcome_matches_for_tests(&outcome),
+                    remains_pending
+                );
+                assert_eq!(
+                    service.sweep_budget_activity_without_membership_for_tests(&member),
+                    remains_pending
+                );
                 assert_eq!(
                     service.agent_provider_persistence_generation(&dispatch.turn.turn_id),
                     None,

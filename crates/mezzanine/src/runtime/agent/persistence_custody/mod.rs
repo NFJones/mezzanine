@@ -53,6 +53,7 @@ struct Slot {
     issuance: RuntimeProviderPersistenceIssuance,
     budget_root: Option<super::token_budget::activity::RootKey>,
     outcome: Option<Box<RuntimeAgentProviderPersistenceOutcome>>,
+    original_ephemeral: bool,
     archive: Option<Result<bookkeeping::RuntimeBookkeepingTranscriptReadWork>>,
     witness: Option<RuntimeCompletionCandidateWitness>,
 }
@@ -64,6 +65,13 @@ impl RuntimeSessionService {
         &mut self,
         work: &RuntimeAgentProviderPersistenceWork,
     ) -> Result<()> {
+        // A frozen target policy is positive evidence. An absent source,
+        // missing store or current pane flag is not a no-save witness.
+        let original_ephemeral = self.runtime_budget_assembly_enabled()
+            && self
+                .agent_turn_history_source(&work.turn.turn_id)
+                .and_then(|source| source.ephemeral())
+                == Some(true);
         let archive = (self.runtime_budget_assembly_enabled()
             && !self.agent_turn_transcript_is_ephemeral(&work.turn))
         .then(|| self.agent_turn_transcript_store(&work.turn.turn_id))
@@ -78,12 +86,13 @@ impl RuntimeSessionService {
             .slots
             .get_mut(&(work.turn.turn_id.clone(), work.generation))
         {
+            slot.original_ephemeral = original_ephemeral;
             slot.archive = archive;
         }
         reserved
     }
 
-    /// An interrupted owner may archive a stale result without adopting it.
+    /// An interrupted owner may settle a stale result without adopting it.
     /// Losing a generation or failing a successor does not establish Stop.
     pub(super) fn archive_stale_provider_persistence(&mut self, turn: &str, generation: u64) {
         if !self
@@ -100,8 +109,24 @@ impl RuntimeSessionService {
         if slot.budget_root.is_none() || slot.witness.is_some() {
             return;
         }
-        let (Some(outcome), Some(Ok(read))) = (slot.outcome.as_deref(), slot.archive.as_ref())
-        else {
+        let Some(outcome) = slot.outcome.as_deref() else {
+            return;
+        };
+        // Only the first retained result of this single issued action can
+        // establish success. No-save waives the append, not the result.
+        if slot.original_ephemeral
+            && outcome.execution_failure.is_none()
+            && outcome.memory_results.len() + outcome.issue_results.len() == 1
+            && outcome
+                .memory_results
+                .iter()
+                .chain(&outcome.issue_results)
+                .all(|(_, result)| result.status == ActionStatus::Succeeded && !result.is_error)
+        {
+            self.agent.persistence_custody.slots.remove(&key);
+            return;
+        }
+        let Some(Ok(read)) = slot.archive.as_ref() else {
             return;
         };
         let candidate =
@@ -156,6 +181,7 @@ impl PersistenceCustody {
                 issuance: work.issuance.clone(),
                 budget_root: None,
                 outcome: None,
+                original_ephemeral: false,
                 archive: None,
                 witness: None,
             },

@@ -118,6 +118,20 @@ impl RuntimeSessionService {
         );
     }
 
+    /// Freezes explicit no-save policy independently of the accounting store.
+    #[cfg(test)]
+    pub(crate) fn set_ephemeral_turn_history_for_tests(&mut self, turn_id: String) {
+        use crate::runtime::control::RuntimeAgentHistorySource;
+        let source = RuntimeAgentHistorySource::with_target_policy(
+            RuntimeAgentHistorySource::absent(),
+            true,
+        );
+        // The normal setter preserves the already admitted target policy.
+        // This fixture replaces it before reserving the original SQLite work.
+        self.set_agent_turn_history_source(turn_id.clone(), None);
+        self.set_agent_turn_history_source(turn_id, Some(source));
+    }
+
     /// Exercises offer discovery against a checked replacement archive while
     /// leaving the already queued turn's accounting and scheduler state alone.
     #[cfg(test)]
