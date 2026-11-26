@@ -8,6 +8,9 @@ mod cold_summary;
 mod compaction_wait;
 mod compaction_waves;
 mod completion_wait;
+pub(in crate::host::async_runtime) use completion_wait::{
+    queue_independent_title, settle_independent_title_in_fixture,
+};
 mod config_claim;
 mod dispatch;
 mod exposure;

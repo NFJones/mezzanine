@@ -1422,7 +1422,7 @@ fn is_original_search(payload: &mez_agent::AgentActionPayload) -> bool {
 
 /// Queue real auxiliary work for a separate root. Do not claim it until the
 /// original shell result is held and its root is observed exhausted.
-fn queue_independent_title(
+pub(in crate::host::async_runtime) fn queue_independent_title(
     service: &mut RuntimeSessionService,
     primary: &mez_core::ids::ClientId,
 ) -> (String, String) {
@@ -1450,6 +1450,16 @@ fn queue_independent_title(
     (conversation, id)
 }
 
+pub(in crate::host::async_runtime) async fn settle_independent_title_in_fixture(
+    handle: &crate::host::async_runtime::AsyncRuntimeSessionHandle,
+    root: &BudgetMembership,
+    title: (String, String),
+) {
+    let drains = ProviderObservationDrains::default();
+    settle_independent_title(handle, &drains, root, title).await;
+    assert!(drains.lock().unwrap().is_empty());
+}
+
 async fn settle_independent_title(
     handle: &crate::host::async_runtime::AsyncRuntimeSessionHandle,
     drains: &ProviderObservationDrains,
@@ -1467,7 +1477,10 @@ async fn settle_independent_title(
     assert_ne!(owner.member.root, root_a.root);
     let witness = owner
         .prepare_attempt(
-            mez_agent::ModelTokenUsageKey::new("local-chat", &title.task.request.model),
+            mez_agent::ModelTokenUsageKey::new(
+                &title.task.request.provider,
+                &title.task.request.model,
+            ),
             BudgetAttemptPurpose::Title,
         )
         .unwrap();
@@ -1476,7 +1489,7 @@ async fn settle_independent_title(
     title.provider = crate::runtime::RuntimeAgentProviderDispatchProvider::OpenAiCompatible(
         OpenAiCompatibleChatCompletionsProvider::without_auth(ReqwestProviderHttpTransport)
             .unwrap()
-            .with_provider_id("local-chat")
+            .with_provider_id(&title.task.request.provider)
             .unwrap()
             .with_streaming_options_for_test(false)
             .unwrap()
@@ -1526,18 +1539,27 @@ async fn settle_independent_title(
         drains.clone(),
         execute_runtime_agent_session_title_dispatch,
     );
-    let ((), settled) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(reply, worker)
+    let (settled, replied) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::pin!(reply, worker);
+        tokio::select! {
+            biased;
+            () = &mut reply => (worker.await, true),
+            settled = &mut worker => (settled, false),
+        }
     })
     .await
     .expect("root B did not settle while root A's result was held");
     let (event, _) = settled.unwrap().unwrap();
-    assert!(matches!(
-        &event,
-        RuntimeEvent::AgentSessionTitle(AgentSessionTitleEvent::WorkerSettled {
-            conversation_id, attempt_id, outcome: AgentSessionTitleOutcome::Generated(title), ..
-        }) if conversation_id == &conversation && attempt_id == &attempt && title == "Independent root progress"
-    ));
+    assert!(
+        matches!(
+            &event,
+            RuntimeEvent::AgentSessionTitle(AgentSessionTitleEvent::WorkerSettled {
+                conversation_id, attempt_id, outcome: AgentSessionTitleOutcome::Generated(title), ..
+            }) if conversation_id == &conversation && attempt_id == &attempt && title == "Independent root progress"
+        ),
+        "unexpected title outcome: {event:?}"
+    );
+    assert!(replied, "title settled without the physical response");
     // The monitor has joined the original producer and flushed its receipts.
     // Check the original root itself, not just a generated title or ingress OK.
     let observed = tokio::task::spawn_blocking(move || witness.observe_admission_wait())

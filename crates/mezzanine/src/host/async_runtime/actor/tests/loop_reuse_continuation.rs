@@ -5,8 +5,12 @@
 use super::super::*;
 use super::loop_source_admission::Lease;
 use super::replay_epoch_publication::setup;
+use crate::host::async_runtime::client::{
+    queue_independent_title, settle_independent_title_in_fixture,
+};
 use crate::integrations::agent::provider::ModelProvider;
 use crate::runtime::{RuntimeAgentHistoryPreparationDispatch, RuntimeSessionService};
+use futures_util::FutureExt;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -297,10 +301,11 @@ async fn budget_terminal_append_before_enrollment_is_not_attributed() {
 async fn qualify_budget_terminal_append(enroll_before_archive: bool) {
     use crate::runtime::RuntimeBudgetLegacyChoice;
     use crate::storage::token_usage::TokenUsageStore;
+    use crate::storage::token_usage::budget::operations::BudgetPolicyOperation;
     use crate::storage::token_usage::budget::policy_projection::{
         BudgetConfigPolicy, BudgetPolicyPublication,
     };
-    use mez_agent::token_budget::{BudgetLimits, BudgetReceiptId, TokenLimit};
+    use mez_agent::token_budget::{BudgetLimits, BudgetOverride, BudgetReceiptId, TokenLimit};
     use std::os::unix::fs::PermissionsExt;
 
     let (fixture, mut service, primary, predecessor) = start_bookkeeping_turn();
@@ -354,10 +359,7 @@ async fn qualify_budget_terminal_append(enroll_before_archive: bool) {
         proposed: BudgetConfigPolicy {
             source: "primary".into(),
             digest: "b".repeat(64),
-            limits: BudgetLimits {
-                input: TokenLimit::Limited(0),
-                output: TokenLimit::Unlimited,
-            },
+            limits: BudgetLimits::default(),
         },
         supersedes: None,
     };
@@ -365,79 +367,204 @@ async fn qualify_budget_terminal_append(enroll_before_archive: bool) {
     usage
         .reconcile_budget_policy_publication(&policy, &policy.proposed.digest)
         .unwrap();
-    let (_, mut actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
-    let (store, path, batch, claim_id) = Box::pin(hold_waiting_append(&mut actor)).await;
-    let worker = store.clone();
-    let proposal = batch.clone();
-    let bytes = tokio::task::spawn_blocking(move || {
-        worker.commit_accounted_transcript_batch(&proposal, claim_id)
-    })
-    .await
-    .unwrap()
-    .unwrap();
-    assert!(
-        store
-            .inspect(batch.conversation_id())
-            .unwrap()
-            .iter()
-            .any(|row| {
-                row.turn_id == predecessor && row.content.contains("one actual completed iteration")
-            })
-    );
-    for _ in 0..2 {
-        let work = actor
+    usage
+        .commit_budget_policy(&BudgetPolicyOperation {
+            id: "terminal-append-root-a-limit".into(),
+            namespace: member.namespace.clone(),
+            root: member.root.clone(),
+            input: Some(BudgetOverride::Explicit(TokenLimit::Limited(0))),
+            output: None,
+        })
+        .unwrap();
+    let title = enroll_before_archive.then(|| queue_independent_title(&mut service, &primary));
+    let (handle, mut actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+    let history_workers = actor.retain_history_workers_for_tests();
+    // A failed probe can leave the exact claim or a producer in flight. Keep
+    // the archive in that case rather than unlinking a live worker's store.
+    let fixture = std::mem::ManuallyDrop::new(fixture);
+    let observation = std::panic::AssertUnwindSafe(async {
+        let (store, path, batch, claim_id) = Box::pin(hold_waiting_append(&mut actor)).await;
+        let owns_claim = |actor: &AsyncRuntimeSessionActor| {
+            actor
+                .side_effect_routes
+                .owns_claimed_transcript_id(claim_id, &batch, &path)
+        };
+        assert!(owns_claim(&actor));
+        assert!(actor.service.check_agent_history_admission("%1").is_err());
+        let saved_rows = || {
+            store
+                .inspect(batch.conversation_id())
+                .unwrap()
+                .iter()
+                .filter(|row| {
+                    row.turn_id == predecessor
+                        && row.content.contains("one actual completed iteration")
+                })
+                .count()
+        };
+        assert_eq!(saved_rows(), 0);
+        let worker = store.clone();
+        let proposal = batch.clone();
+        let bytes = tokio::task::spawn_blocking(move || {
+            worker.commit_accounted_transcript_batch(&proposal, claim_id)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(saved_rows() > 0);
+        assert!(owns_claim(&actor));
+        for _ in 0..2 {
+            let work = actor
+                .service
+                .prepare_budget_activity_read(&predecessor)
+                .unwrap()
+                .unwrap();
+            let read = tokio::task::spawn_blocking(move || work.execute())
+                .await
+                .unwrap();
+            assert!(actor.service.apply_budget_activity_read(*read));
+        }
+        assert!(
+            actor
+                .service
+                .budget_activity_has_only_numeric_hold_for_tests(&predecessor)
+        );
+        let notice = format!(
+            "sessiontokenbudgetdraining;root{};originalrequiredtranscriptsettlementpending",
+            member.root.as_str()
+        );
+        let screen: String = actor
             .service
-            .prepare_budget_activity_read(&predecessor)
+            .pane_screen("%1")
             .unwrap()
-            .unwrap();
-        let read = tokio::task::spawn_blocking(move || work.execute())
+            .normal_content_lines()
+            .join("\n")
+            .chars()
+            .filter(|ch| !ch.is_whitespace() && *ch != '│')
+            .collect();
+        assert_eq!(
+            screen.matches(&notice).count(),
+            usize::from(enroll_before_archive),
+            "{screen}"
+        );
+        assert!(actor.service.check_agent_history_admission("%1").is_err());
+        if let Some(title) = title {
+            // Pump ordinary ingress on this same actor but never run the writer:
+            // the exact claim is held outside the actor after the disk commit.
+            let control_and_title = async {
+                handle
+                    .execute_terminal_command(primary.clone(), "list-panes".into())
+                    .await
+                    .unwrap();
+                settle_independent_title_in_fixture(&handle, &member, title).await;
+            };
+            tokio::pin!(control_and_title);
+            loop {
+                tokio::select! {
+                    biased;
+                    () = &mut control_and_title => break,
+                    request = super::completion_source_handoff::next_completion(&mut actor) => {
+                        assert!(!Box::pin(actor.handle_request(request)).await);
+                    }
+                }
+            }
+            assert!(owns_claim(&actor));
+            assert!(actor.service.check_agent_history_admission("%1").is_err());
+            assert_eq!(actor.service.agent_turn_ledger().turns().len(), 1);
+        }
+        let event = PersistenceEvent::TranscriptClaim {
+            claim_id,
+            outcome: Box::new(PersistenceEvent::TranscriptCompleted {
+                conversation_id: batch.conversation_id().into(),
+                first_sequence: batch.first_sequence(),
+                batch: batch.clone(),
+                path: path.clone(),
+                bytes,
+            }),
+        };
+        let PersistenceEvent::TranscriptClaim { outcome, .. } = &event else {
+            unreachable!();
+        };
+        let foreign = PersistenceEvent::TranscriptClaim {
+            claim_id: claim_id.checked_add(1).unwrap(),
+            outcome: outcome.clone(),
+        };
+        let rejected = Box::pin(actor.apply_runtime_event(RuntimeEvent::Persistence(foreign)))
             .await
             .unwrap();
-        assert!(actor.service.apply_budget_activity_read(*read));
+        assert!(!rejected.applied && rejected.side_effects.is_empty());
+        assert!(owns_claim(&actor));
+        assert!(actor.service.check_agent_history_admission("%1").is_err());
+
+        let accepted =
+            Box::pin(actor.apply_runtime_event(RuntimeEvent::Persistence(event.clone())))
+                .await
+                .unwrap();
+        assert!(accepted.applied);
+        assert!(!owns_claim(&actor));
+        assert!(actor.service.check_agent_history_admission("%1").is_ok());
+        let completion = super::completion_source_handoff::next_completion(&mut actor).await;
+        assert!(matches!(
+            &completion,
+            AsyncRuntimeRequest::CompleteLoopContinuationSource { result, .. } if result.is_ok()
+        ));
+        Box::pin(actor.handle_request(completion)).await;
+        let duplicate = Box::pin(actor.apply_runtime_event(RuntimeEvent::Persistence(event)))
+            .await
+            .unwrap();
+        assert!(!duplicate.applied && duplicate.side_effects.is_empty());
+        assert!(!owns_claim(&actor));
+        let turns = actor.service.agent_turn_ledger().turns();
+        assert_eq!(turns.len(), 2, "the exact ACK wakes one continuation");
+        let successor = turns
+            .iter()
+            .find(|turn| turn.turn_id != predecessor)
+            .unwrap();
+        assert_eq!(successor.conversation_id, batch.conversation_id());
+        let (reply, response) = tokio::sync::oneshot::channel();
+        let request = AsyncRuntimeRequest::PrepareConfiguredAgentProviderTask {
+            agent_id: mez_core::ids::AgentId::opaque(successor.agent_id.clone()).unwrap(),
+            turn_id: successor.turn_id.clone(),
+            reply,
+        };
+        assert!(!Box::pin(actor.handle_request(request)).await);
+        assert!(
+            response.await.unwrap().unwrap().is_none(),
+            "terminal ACK admitted inference for an exhausted root"
+        );
+        let saved = store.inspect(batch.conversation_id()).unwrap();
+        for row in batch.entries() {
+            assert_eq!(
+                saved
+                    .iter()
+                    .filter(|saved| saved.sequence == row.sequence)
+                    .count(),
+                1
+            );
+        }
+        assert!(
+            actor
+                .service
+                .budget_activity_has_only_numeric_hold_for_tests(&predecessor)
+        );
+    })
+    .catch_unwind()
+    .await;
+    actor.sender.close();
+    drop(actor);
+    let joined = tokio::time::timeout(Duration::from_secs(5), history_workers.join()).await;
+    if observation.is_err() || !matches!(&joined, Ok(Ok(2..))) {
+        eprintln!(
+            "retained terminal append fixture at {}: history join {joined:?}",
+            fixture.root.display()
+        );
+    } else {
+        drop(std::mem::ManuallyDrop::into_inner(fixture));
     }
-    assert!(
-        actor
-            .service
-            .budget_activity_has_only_numeric_hold_for_tests(&predecessor)
-    );
-    let notice = format!(
-        "sessiontokenbudgetdraining;root{};originalrequiredtranscriptsettlementpending",
-        member.root.as_str()
-    );
-    let screen: String = actor
-        .service
-        .pane_screen("%1")
-        .unwrap()
-        .normal_content_lines()
-        .join("\n")
-        .chars()
-        .filter(|ch| !ch.is_whitespace() && *ch != '│')
-        .collect();
-    assert_eq!(
-        screen.matches(&notice).count(),
-        usize::from(enroll_before_archive),
-        "{screen}"
-    );
-    assert!(actor.service.check_agent_history_admission("%1").is_err());
-    let event = PersistenceEvent::TranscriptClaim {
-        claim_id,
-        outcome: Box::new(PersistenceEvent::TranscriptCompleted {
-            conversation_id: batch.conversation_id().into(),
-            first_sequence: batch.first_sequence(),
-            batch,
-            path,
-            bytes,
-        }),
-    };
-    Box::pin(actor.apply_runtime_event(RuntimeEvent::Persistence(event)))
-        .await
-        .unwrap();
-    assert!(actor.service.check_agent_history_admission("%1").is_ok());
-    assert!(
-        actor
-            .service
-            .budget_activity_has_only_numeric_hold_for_tests(&predecessor)
-    );
+    if let Err(panic) = observation {
+        std::panic::resume_unwind(panic);
+    }
+    assert!(matches!(joined, Ok(Ok(2..))), "{joined:?}");
 }
 
 #[tokio::test(flavor = "current_thread")]

@@ -3219,13 +3219,18 @@ fn provider_worker_error_kind(error: &MezError) -> &'static str {
 }
 
 #[cfg(test)]
+pub(in crate::host::async_runtime) use tests::budget_receipts::{
+    queue_independent_title, settle_independent_title_in_fixture,
+};
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     mod auxiliary_actor_faults;
     mod auxiliary_containment;
     pub(super) mod budget_custody;
-    mod budget_receipts;
+    pub(super) mod budget_receipts;
     mod compaction_waves;
     pub(super) mod incomplete;
     mod network_progress;

@@ -45,6 +45,9 @@ mod provider_service;
 mod saved_fork_retirement;
 mod terminal_service;
 
+#[cfg(test)]
+pub(super) use provider_service::{queue_independent_title, settle_independent_title_in_fixture};
+
 pub(super) use provider_service::run_async_agent_command_service_owned;
 pub(super) use provider_service::{
     AgentProviderServiceRetirement, run_async_agent_provider_service_owned,
