@@ -47,6 +47,7 @@ impl RuntimeSessionService {
             .entries
             .retain(|conversation, entry| {
                 protected.contains(conversation)
+                    || entry.child_cleanup.is_some()
                     || entry.member.is_none()
                     || Arc::strong_count(&entry.identity) != 1
                     || Arc::strong_count(&entry.preparation) != 1

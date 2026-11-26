@@ -614,7 +614,10 @@ async fn request_bound_actor_exhausted_root_settles_original_reply_without_reacq
 
 /// Installs a real numeric hold without changing the original conversation or
 /// pretending that the work issued before test assembly was budget-accounted.
-async fn exhaust_original_root(actor: &mut DialogueActor, parent: &mez_agent::AgentTurnRecord) {
+async fn exhaust_original_root(
+    actor: &mut DialogueActor,
+    parent: &mez_agent::AgentTurnRecord,
+) -> (String, String) {
     use crate::storage::token_usage::TokenUsageStore;
     use crate::storage::token_usage::budget::operations::BudgetPolicyOperation;
     use crate::storage::token_usage::budget::policy_projection::{
@@ -664,6 +667,7 @@ async fn exhaust_original_root(actor: &mut DialogueActor, parent: &mez_agent::Ag
         .reconcile_budget_policy_publication(&initial, &initial.proposed.digest)
         .unwrap();
     let limit = TokenLimit::Limited(store.budget_account(&member.root).unwrap().known.input);
+    let root = (member.namespace.clone(), member.root.as_str().to_owned());
     store
         .commit_budget_policy(&BudgetPolicyOperation {
             id: "wait-fixture-exhaust-original".into(),
@@ -696,6 +700,7 @@ async fn exhaust_original_root(actor: &mut DialogueActor, parent: &mez_agent::Ag
             output: TokenLimit::Unlimited
         })
     );
+    root
 }
 
 async fn assert_budget_held_reacquisition(
@@ -743,8 +748,8 @@ async fn assert_budget_held_reacquisition(
 /// native cleanup. Hold the exact PTY termination after child persistence.
 #[tokio::test(flavor = "current_thread")]
 async fn joined_dialogue_actor_exhausted_parent_settles_original_task() {
-    use crate::host::async_runtime::{AsyncPaneProcessDriver, AsyncPtyPaneProcessIo};
-    use crate::runtime::{PaneProcessEvent, PaneProcessIoEffect, ProcessEvent};
+    use crate::host::async_runtime::pane_io::join_transferred_pane_for_tests;
+    use crate::host::async_runtime::{AsyncPaneProcessIo, AsyncPtyPaneProcessIo};
     use futures_util::FutureExt;
 
     let (mut actor, parent, child, _, primary) = Box::pin(actor_fixture_with_storage(
@@ -764,10 +769,6 @@ async fn joined_dialogue_actor_exhausted_parent_settles_original_task() {
         .service
         .adapter_owned_pane_process_instance(&child.pane_id)
         .unwrap();
-    let backend = AsyncPtyPaneProcessIo::new(child.pane_id.clone(), process).unwrap();
-    let mut driver =
-        AsyncPaneProcessDriver::new_for_instance(instance.clone(), backend, Default::default())
-            .unwrap();
     let observation = std::panic::AssertUnwindSafe(Box::pin(async {
         let dispatch = Box::pin(claim(&mut actor, &child)).await;
         let execution = Box::pin(execute(
@@ -779,7 +780,31 @@ async fn joined_dialogue_actor_exhausted_parent_settles_original_task() {
         ))
         .await;
         assert!(actor.service.has_joined_subagent_dependency(&child.turn_id));
-        Box::pin(exhaust_original_root(&mut actor, &parent)).await;
+        let root = Box::pin(exhaust_original_root(&mut actor, &parent)).await;
+        // This fixture enables budgeting after the child claim. Publish the
+        // inherited membership through its actual capture/adoption port.
+        actor
+            .service
+            .capture_runtime_budget_inheritance(&parent.conversation_id, &child.pane_id)
+            .unwrap();
+        let membership = actor
+            .service
+            .prepare_runtime_budget_membership(&child.turn_id)
+            .unwrap()
+            .unwrap();
+        let prepared = tokio::task::spawn_blocking(move || membership.execute())
+            .await
+            .unwrap();
+        actor
+            .service
+            .apply_runtime_budget_membership(prepared)
+            .unwrap();
+        // The child already owns a membership slot. Terminal result and
+        // cleanup must not need another allocation from the admission pool.
+        actor
+            .service
+            .fill_runtime_budget_captures_for_tests(&child.conversation_id, false);
+        assert_eq!(actor.service.runtime_budget_capture_count_for_tests(), 4096);
         assert!(actor.service.has_joined_subagent_dependency(&child.turn_id));
         assert_eq!(
             Box::pin(complete(&mut actor, &dispatch, execution.clone())).await,
@@ -822,45 +847,96 @@ async fn joined_dialogue_actor_exhausted_parent_settles_original_task() {
         actor
             .queue_deferred_pane_io_side_effects_from_service()
             .unwrap();
-        let effects = actor
-            .drain_pane_process_io_side_effects(&instance, 128)
-            .unwrap();
-        let mut terminations = effects.iter().filter_map(|effect| match effect {
-            RuntimeSideEffect::PaneProcessIo {
-                instance: owner,
-                effect: PaneProcessIoEffect::Terminate { force },
-            } if owner == &instance => Some(*force),
-            _ => None,
-        });
-        let force = terminations
-            .next()
-            .expect("original child must queue native termination");
-        assert!(terminations.next().is_none());
         actor
             .service
             .execute_terminal_command(&primary, "list-panes")
             .unwrap();
         let pid = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
         assert_eq!(rustix::process::test_kill_process(pid), Ok(()));
-        force
+        // Negative reducer control only: the real worker must still supply
+        // the matching generation through the actor request below.
+        let mut foreign = instance.clone();
+        foreign.generation += 1;
+        actor.service.record_budget_child_native_join(&foreign);
+        assert_eq!(
+            actor
+                .service
+                .budget_child_cleanup_for_tests(&root, &child, &instance),
+            Some((true, false)),
+        );
+        root
     }))
     .catch_unwind()
     .await;
 
-    // Terminate only the transferred child, even if the observation failed.
-    // The backend observes the real wait status; task join also drops its PTY.
-    let force = observation.as_ref().copied().unwrap_or(true);
-    let reaped = tokio::spawn(async move { driver.terminate_event(force).await }).await;
-    let positively_reaped = matches!(&reaped, Ok(RuntimeEvent::PaneProcess {
-        instance: owner,
-        event: PaneProcessEvent::Process(ProcessEvent::Exited { primary_pid: Some(actual), .. }),
-    }) if owner == &instance && *actual == pid);
-    if let Err(panic) = observation {
-        std::panic::resume_unwind(panic);
-    }
-    assert!(
-        positively_reaped,
-        "original child retirement not verified: {reaped:?}"
+    let root = match observation {
+        Ok(root) => root,
+        Err(panic) => {
+            if let Ok(mut backend) = AsyncPtyPaneProcessIo::new(child.pane_id.clone(), process) {
+                let _ = backend.terminate(true).await;
+            }
+            std::panic::resume_unwind(panic);
+        }
+    };
+    let mut handle = actor.3.clone();
+    handle.budget_activity_maintenance_enabled = true;
+    let notify = actor.request_ingress_notify.clone();
+    let joined = Box::pin(join_transferred_pane_for_tests(
+        &handle,
+        instance.clone(),
+        process,
+    ));
+    tokio::pin!(joined);
+    let mut adopted = Vec::new();
+    let report = loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let request = {
+            let mut ingress = actor.request_ingress.lock().unwrap();
+            ingress
+                .urgent_requests
+                .pop_front()
+                .or_else(|| ingress.interactive_requests.pop_front())
+                .or_else(|| ingress.dequeue_normal_request())
+                .or_else(|| ingress.maintenance_requests.pop_front())
+        };
+        if let Some(request) = request {
+            let request = request.envelope.request;
+            let receipt = matches!(
+                &request,
+                AsyncRuntimeRequest::AcceptJoinedNativePaneRetirement { .. }
+            );
+            let before = actor
+                .service
+                .budget_child_cleanup_for_tests(&root, &child, &instance);
+            assert!(!Box::pin(actor.handle_request(request)).await);
+            if receipt {
+                let after = actor
+                    .service
+                    .budget_child_cleanup_for_tests(&root, &child, &instance);
+                adopted.push((before, after));
+            }
+        } else {
+            tokio::select! {
+                report = &mut joined => break report.unwrap(),
+                _ = notified => {},
+            }
+        }
+    };
+    assert_eq!(report.clean_native_joins, 1);
+    assert_eq!(adopted, vec![(Some((true, false)), None)]);
+    let pid = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+    assert_eq!(
+        rustix::process::test_kill_process(pid),
+        Err(rustix::io::Errno::SRCH)
+    );
+    actor.service.record_budget_child_native_join(&instance);
+    assert_eq!(
+        actor
+            .service
+            .budget_child_cleanup_for_tests(&root, &child, &instance),
+        None
     );
     assert!(
         actor

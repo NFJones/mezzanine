@@ -36,6 +36,7 @@ mod driver_service;
 #[cfg(test)]
 mod fake;
 mod helpers;
+pub(in crate::host::async_runtime) use helpers::JoinedNativePaneRetirement;
 pub(super) use helpers::submit_pane_runtime_events_bounded;
 mod process_service;
 mod pty;
@@ -56,6 +57,8 @@ pub use driver_service::{
 };
 #[cfg(test)]
 pub use fake::AsyncFakePaneProcessIo;
+#[cfg(test)]
+pub(in crate::host::async_runtime) use helpers::join_transferred_pane_for_tests;
 #[cfg(test)]
 pub(crate) use helpers::run_owned_pane_process_worker;
 #[cfg(test)]

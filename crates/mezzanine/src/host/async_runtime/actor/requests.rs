@@ -4734,6 +4734,12 @@ impl AsyncRuntimeSessionActor {
                 let _ = reply.send(self.drain_pane_process_io_side_effects(&instance, limit));
                 false
             }
+            AsyncRuntimeRequest::AcceptJoinedNativePaneRetirement { receipt, reply } => {
+                self.service
+                    .record_budget_child_native_join(receipt.instance());
+                let _ = reply.send(());
+                false
+            }
             AsyncRuntimeRequest::TakeExactShellInputCancellation {
                 instance,
                 marker,

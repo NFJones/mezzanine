@@ -66,6 +66,7 @@ pub(super) struct RootActivity {
     filesystem_drain_notified: bool,
     native_shell_drain_notified: bool,
     external_drain_notified: bool,
+    child_cleanup_drain_notified: bool,
     // No dispatch or delivery authority survives here. Keep even an abandoned
     // witness until the host proves retirement; dropping it is not evidence.
     native_shell_joins: Vec<crate::runtime::RuntimeNativeShellJoinWitness>,
@@ -707,6 +708,14 @@ impl RuntimeSessionService {
             self.native_budget_settlement_pending(root) || self.native_shell_join_pending(root);
         let external = self.external_budget_settlement_pending(root);
         let transcript = self.persistence.required_terminal_archive_pending(root);
+        let child_cleanup = self.budget_child_cleanup_pending(root);
+        self.present_budget_effect_drain(
+            root,
+            pane,
+            child_cleanup,
+            "child pane cleanup",
+            |state| &mut state.child_cleanup_drain_notified,
+        );
         self.present_budget_effect_drain(root, pane, transcript, "required transcript", |state| {
             &mut state.transcript_drain_notified
         });
@@ -952,6 +961,12 @@ impl super::RuntimeBudgetMemberships {
         self.entries
             .values()
             .filter_map(entry_activity_root)
+            .chain(
+                self.entries
+                    .values()
+                    .filter_map(|entry| entry.child_cleanup.as_ref())
+                    .map(|cleanup| cleanup.root.clone()),
+            )
             .collect()
     }
 }

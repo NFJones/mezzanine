@@ -2590,6 +2590,17 @@ impl AsyncRuntimeSessionHandle {
         .await?
     }
 
+    /// Submits the exact supervisor-owned receipt without running pane actions.
+    pub(in crate::host::async_runtime) async fn accept_joined_native_pane_retirement(
+        &self,
+        receipt: crate::host::async_runtime::pane_io::JoinedNativePaneRetirement,
+    ) -> Result<()> {
+        self.request(
+            |reply| AsyncRuntimeRequest::AcceptJoinedNativePaneRetirement { receipt, reply },
+        )
+        .await
+    }
+
     /// Checks for an exact cancellation before the worker starts another write.
     pub(in crate::host::async_runtime) async fn take_exact_shell_input_cancellation(
         &self,

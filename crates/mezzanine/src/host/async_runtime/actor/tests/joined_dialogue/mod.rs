@@ -12,7 +12,12 @@ use crate::integrations::agent::provider::AsyncModelProvider;
 use mez_agent::{AgentAction, AgentActionPayload, AgentTurnState, ModelResponse};
 
 /// Owns every process created by this directly driven actor, including on panic.
-struct DialogueActor(AsyncRuntimeSessionActor, std::path::PathBuf, bool);
+struct DialogueActor(
+    AsyncRuntimeSessionActor,
+    std::path::PathBuf,
+    bool,
+    crate::host::async_runtime::AsyncRuntimeSessionHandle,
+);
 
 impl std::ops::Deref for DialogueActor {
     type Target = AsyncRuntimeSessionActor;
@@ -350,13 +355,9 @@ async fn actor_fixture_with_storage(
         .turn(&task.turn_id)
         .unwrap()
         .clone();
-    let mut actor = DialogueActor(
-        AsyncRuntimeSessionActor::new(service, AsyncRuntimeActorConfig::default())
-            .unwrap()
-            .1,
-        root,
-        false,
-    );
+    let (handle, actor) =
+        AsyncRuntimeSessionActor::new(service, AsyncRuntimeActorConfig::default()).unwrap();
+    let mut actor = DialogueActor(actor, root, false, handle);
     let mut generations = std::collections::BTreeSet::new();
     let mut actions = vec![AgentAction {
         id: "actor-spawn".into(),

@@ -1865,6 +1865,11 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
         /// Completion channel for the drained effects.
         reply: oneshot::Sender<Result<Vec<RuntimeSideEffect>>>,
     },
+    /// Observes a clean native wait and PTY closure after the supervisor join.
+    AcceptJoinedNativePaneRetirement {
+        receipt: crate::host::async_runtime::pane_io::JoinedNativePaneRetirement,
+        reply: oneshot::Sender<()>,
+    },
     /// Consumes only cancellation for one marked exact-process delivery.
     TakeExactShellInputCancellation {
         /// Original worker target, including its generation.
@@ -1992,6 +1997,7 @@ impl AsyncRuntimeRequest {
             | Self::ExecuteTerminalCommand { .. }
             | Self::ShowPrimaryDisplayOverlay { .. }
             | Self::ShowPrimaryErrorOverlay { .. }
+            | Self::AcceptJoinedNativePaneRetirement { .. }
             | Self::TakeRunningPaneProcessesForAdapter { .. } => Family::Terminal,
             #[cfg(test)]
             Self::BudgetActivityHasOnlyNumericHoldForTests { .. }

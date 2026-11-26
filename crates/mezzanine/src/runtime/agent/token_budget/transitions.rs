@@ -65,6 +65,7 @@ impl RuntimeSessionService {
                 source,
                 member: None,
                 lease: None,
+                child_cleanup: None,
             },
         );
         Ok(())

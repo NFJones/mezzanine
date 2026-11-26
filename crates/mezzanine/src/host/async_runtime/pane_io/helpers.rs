@@ -343,13 +343,16 @@ pub(super) async fn retire_failed_pane_process(
 /// The function keeps parsing, state changes, and error propagation in
 /// the owning module so callers receive typed results instead of relying
 /// on duplicated control-flow logic.
-pub(super) fn drain_completed_pane_process_workers(
+pub(super) async fn drain_completed_pane_process_workers(
     workers: &mut JoinSet<Result<(PaneProcessInstance, AsyncPaneProcessWorkerOutcome)>>,
     active_panes: &mut HashSet<PaneProcessInstance>,
     report: &mut AsyncPaneProcessSupervisorServiceReport,
+    handle: &AsyncRuntimeSessionHandle,
 ) -> Result<()> {
     while let Some(joined) = workers.try_join_next() {
-        record_joined_pane_process_worker(joined, active_panes, report)?;
+        if let Some(receipt) = record_joined_pane_process_worker(joined, active_panes, report)? {
+            deliver_joined_pane_retirement(handle, receipt).await?;
+        }
     }
     Ok(())
 }
@@ -361,15 +364,38 @@ pub(super) async fn drain_pane_process_workers(
     workers: &mut JoinSet<Result<(PaneProcessInstance, AsyncPaneProcessWorkerOutcome)>>,
     active_panes: &mut HashSet<PaneProcessInstance>,
     report: &mut AsyncPaneProcessSupervisorServiceReport,
+    handle: Option<&AsyncRuntimeSessionHandle>,
 ) -> Result<()> {
     let deadline = super::Instant::now() + Duration::from_secs(2);
     let mut first_error = None;
     while !workers.is_empty() {
         match tokio::time::timeout_at(deadline, workers.join_next()).await {
             Ok(Some(joined)) => {
-                if let Err(error) = record_joined_pane_process_worker(joined, active_panes, report)
-                {
-                    first_error.get_or_insert(error);
+                match record_joined_pane_process_worker(joined, active_panes, report) {
+                    Ok(Some(receipt)) if let Some(handle) = handle => {
+                        match tokio::time::timeout_at(
+                            deadline,
+                            deliver_joined_pane_retirement(handle, receipt),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => {
+                                first_error.get_or_insert(error);
+                            }
+                            Err(_) => {
+                                first_error.get_or_insert_with(|| {
+                                    MezError::invalid_state(
+                                        "pane retirement acknowledgement deadline expired",
+                                    )
+                                });
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                    }
                 }
             }
             Ok(None) => break,
@@ -390,11 +416,51 @@ pub(super) async fn drain_pane_process_workers(
     first_error.map_or(Ok(()), Err)
 }
 
-/// Runs the record joined pane process worker operation for this subsystem.
-///
-/// The function keeps parsing, state changes, and error propagation in
-/// the owning module so callers receive typed results instead of relying
-/// on duplicated control-flow logic.
+/// Runs the production worker and join drain for a fixture that had to
+/// transfer the original child before driving its terminal persistence.
+#[cfg(test)]
+pub(in crate::host::async_runtime) async fn join_transferred_pane_for_tests(
+    handle: &AsyncRuntimeSessionHandle,
+    instance: PaneProcessInstance,
+    process: super::PaneProcess,
+) -> Result<AsyncPaneProcessSupervisorServiceReport> {
+    let (_stop, stop_rx) = watch::channel(false);
+    let mut active = HashSet::from([instance.clone()]);
+    let mut workers = JoinSet::new();
+    let mut report = AsyncPaneProcessSupervisorServiceReport::new(RuntimeLifecycleState::Running);
+    spawn_owned_pane_process_worker(
+        &mut workers,
+        handle.clone(),
+        instance,
+        process,
+        AsyncPaneProcessServiceConfig::default(),
+        stop_rx,
+    )?;
+    drain_pane_process_workers(&mut workers, &mut active, &mut report, Some(handle)).await?;
+    Ok(report)
+}
+
+/// Opaque evidence minted by the supervisor, never by an exit event or worker
+/// that has not yet joined. It carries no pane mutation authority.
+#[derive(Debug)]
+pub(crate) struct JoinedNativePaneRetirement(PaneProcessInstance);
+
+impl JoinedNativePaneRetirement {
+    pub(crate) fn instance(&self) -> &PaneProcessInstance {
+        &self.0
+    }
+}
+
+pub(super) async fn deliver_joined_pane_retirement(
+    handle: &AsyncRuntimeSessionHandle,
+    receipt: JoinedNativePaneRetirement,
+) -> Result<()> {
+    if handle.budget_activity_maintenance_enabled {
+        handle.accept_joined_native_pane_retirement(receipt).await?;
+    }
+    Ok(())
+}
+
 pub(super) fn record_joined_pane_process_worker(
     joined: std::result::Result<
         Result<(PaneProcessInstance, AsyncPaneProcessWorkerOutcome)>,
@@ -402,10 +468,10 @@ pub(super) fn record_joined_pane_process_worker(
     >,
     active_panes: &mut HashSet<PaneProcessInstance>,
     report: &mut AsyncPaneProcessSupervisorServiceReport,
-) -> Result<()> {
+) -> Result<Option<JoinedNativePaneRetirement>> {
     match joined {
         Ok(Ok((instance, outcome))) => {
-            active_panes.remove(&instance);
+            let owned = active_panes.remove(&instance);
             match outcome {
                 AsyncPaneProcessWorkerOutcome::Completed(worker_report) => {
                     report.terminal_state = worker_report.terminal_state;
@@ -414,13 +480,16 @@ pub(super) fn record_joined_pane_process_worker(
                 AsyncPaneProcessWorkerOutcome::NativeCompleted(worker_report, _status) => {
                     report.terminal_state = worker_report.terminal_state;
                     report.completed_workers = report.completed_workers.saturating_add(1);
-                    report.clean_native_joins = report.clean_native_joins.saturating_add(1);
+                    if owned {
+                        report.clean_native_joins = report.clean_native_joins.saturating_add(1);
+                        return Ok(Some(JoinedNativePaneRetirement(instance)));
+                    }
                 }
                 AsyncPaneProcessWorkerOutcome::Failed => {
                     report.failed_workers = report.failed_workers.saturating_add(1);
                 }
             }
-            Ok(())
+            Ok(None)
         }
         Ok(Err(error)) => Err(error),
         Err(error) if error.is_cancelled() => Err(MezError::invalid_state(
@@ -907,7 +976,7 @@ mod tests {
         entered_rx.await.unwrap();
 
         let (early, completed, alive_while_gated) = {
-            let drain = drain_pane_process_workers(&mut workers, &mut active, &mut report);
+            let drain = drain_pane_process_workers(&mut workers, &mut active, &mut report, None);
             tokio::pin!(drain);
             let early = tokio::time::timeout(Duration::from_millis(30), &mut drain).await;
             let alive_while_gated = test_kill_process(pid);

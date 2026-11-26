@@ -1967,6 +1967,9 @@ impl RuntimeSessionService {
                 .agent
                 .macro_managed_subagent_agents
                 .contains_key(&turn.agent_id);
+        if success && !is_persistent_macro_step && !is_persistent_agent {
+            self.retain_budget_terminal_child_cleanup(turn);
+        }
         let parent_result_attached = dependency.is_some();
         let settlement_error = if let Some(dependency) = dependency.as_ref() {
             self.resolve_joined_subagent_dependency_record(
@@ -2482,6 +2485,7 @@ impl RuntimeSessionService {
         } else {
             PaneCloseLifecycleOrigin::Ordinary
         };
+        let original_instance = self.adapter_owned_pane_process_instance(&turn.pane_id);
         if let Err(error) =
             self.dispatch_runtime_pane_close_for_settlement_with_origin(&primary, &params, origin)
         {
@@ -2491,6 +2495,9 @@ impl RuntimeSessionService {
                 .pending_terminal_subagent_pane_closes
                 .insert(turn.pane_id.clone());
             return Err(error);
+        }
+        if self.find_pane_descriptor(&turn.pane_id).is_none() {
+            self.record_budget_terminal_child_close(turn, original_instance.as_ref());
         }
         let live_windows = self
             .session

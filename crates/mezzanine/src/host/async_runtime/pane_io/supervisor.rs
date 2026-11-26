@@ -8,9 +8,10 @@
 //! is never presented as native reap evidence.
 
 use super::helpers::{
-    drain_completed_pane_process_workers, drain_pane_process_workers,
-    is_terminal_pane_supervisor_error, record_joined_pane_process_worker,
-    spawn_owned_pane_process_worker, wait_for_pane_process_supervisor_wakeup,
+    deliver_joined_pane_retirement, drain_completed_pane_process_workers,
+    drain_pane_process_workers, is_terminal_pane_supervisor_error,
+    record_joined_pane_process_worker, spawn_owned_pane_process_worker,
+    wait_for_pane_process_supervisor_wakeup,
 };
 #[cfg(test)]
 use super::{
@@ -118,7 +119,13 @@ where
         while report.polls < config.max_polls {
             let state = *lifecycle_watcher.borrow_and_update();
             report.terminal_state = state;
-            drain_completed_pane_process_workers(&mut workers, &mut active_panes, &mut report)?;
+            drain_completed_pane_process_workers(
+                &mut workers,
+                &mut active_panes,
+                &mut report,
+                &handle,
+            )
+            .await?;
             if is_terminal_runtime_lifecycle_state(state) || should_stop(report.polls, state) {
                 break;
             }
@@ -145,7 +152,13 @@ where
                 report.spawned_workers = report.spawned_workers.saturating_add(1);
                 made_progress = true;
             }
-            drain_completed_pane_process_workers(&mut workers, &mut active_panes, &mut report)?;
+            drain_completed_pane_process_workers(
+                &mut workers,
+                &mut active_panes,
+                &mut report,
+                &handle,
+            )
+            .await?;
             if is_terminal_runtime_lifecycle_state(report.terminal_state) {
                 break;
             }
@@ -162,8 +175,11 @@ where
                 let joined = wait_for_fixture_supervisor_event_or_stop(stop_wake, event).await;
                 #[cfg(not(test))]
                 let joined = event.await;
-                if let Some(joined) = joined {
-                    record_joined_pane_process_worker(joined, &mut active_panes, &mut report)?;
+                if let Some(joined) = joined
+                    && let Some(receipt) =
+                        record_joined_pane_process_worker(joined, &mut active_panes, &mut report)?
+                {
+                    deliver_joined_pane_retirement(&handle, receipt).await?;
                 }
             }
         }
@@ -171,7 +187,9 @@ where
     }
     .await;
     let _ = stop.send(true);
-    let settled = drain_pane_process_workers(&mut workers, &mut active_panes, &mut report).await;
+    let settled =
+        drain_pane_process_workers(&mut workers, &mut active_panes, &mut report, Some(&handle))
+            .await;
     match (result, settled) {
         (Ok(()), Ok(())) => {}
         (Err(primary), Ok(())) => return Err(primary),

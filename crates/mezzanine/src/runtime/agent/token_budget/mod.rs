@@ -28,6 +28,7 @@ pub(crate) mod activity;
 )]
 pub(crate) mod admission_work;
 pub(crate) mod auxiliary;
+mod child_cleanup;
 pub(crate) mod claim_fence;
 mod compaction_wait;
 #[cfg_attr(
@@ -121,6 +122,8 @@ struct Entry {
     source: Source,
     member: Option<BudgetMembership>,
     lease: Option<BudgetBindingLease>,
+    /// Original terminal cleanup uses this already reserved membership slot.
+    child_cleanup: Option<child_cleanup::ChildCleanup>,
 }
 
 /// Bounded retained ownership, not a second work queue or scheduler.
@@ -447,6 +450,7 @@ impl RuntimeSessionService {
                     source,
                     member: None,
                     lease: None,
+                    child_cleanup: None,
                 },
             );
         }
@@ -723,6 +727,7 @@ impl RuntimeSessionService {
                 },
                 member: None,
                 lease: None,
+                child_cleanup: None,
             },
         );
         Ok(())
@@ -837,6 +842,12 @@ impl RuntimeSessionService {
         {
             self.reserve_runtime_budget_capture_capacity(1)?;
         }
+        let child_cleanup = self
+            .agent
+            .budget_memberships
+            .entries
+            .get_mut(&work.member.conversation)
+            .and_then(|entry| entry.child_cleanup.take());
         self.agent.budget_memberships.entries.insert(
             work.member.conversation.clone(),
             Entry {
@@ -852,6 +863,7 @@ impl RuntimeSessionService {
                 source: Source::Existing,
                 member: Some(work.member),
                 lease: Some(work.lease),
+                child_cleanup,
             },
         );
         Ok(())
@@ -901,6 +913,7 @@ impl RuntimeSessionService {
         template.lease = None;
         template.ready = false;
         template.source = Source::Existing;
+        template.child_cleanup = None;
         if unresolved {
             self.agent
                 .budget_memberships
@@ -910,7 +923,9 @@ impl RuntimeSessionService {
                 .member = None;
             template.member = None;
         }
-        for index in 1..4096 {
+        let remaining = RUNTIME_BUDGET_MEMBERSHIP_LIMIT
+            .saturating_sub(self.agent.budget_memberships.entries.len());
+        for index in 1..=remaining {
             let key = format!("synthetic-retired-budget-{index}");
             let mut entry = template.clone();
             entry.identity = Arc::new(());
