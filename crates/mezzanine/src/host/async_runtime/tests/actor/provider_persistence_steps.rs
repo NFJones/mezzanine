@@ -6,9 +6,9 @@ use super::super::*;
 
 #[tokio::test(flavor = "current_thread")]
 async fn async_actor_persistence_actions_return_between_original_effects() {
-    qualify(false, false).await;
-    qualify(true, false).await;
-    qualify(false, true).await;
+    Box::pin(qualify(false, false)).await;
+    Box::pin(qualify(true, false)).await;
+    Box::pin(qualify(false, true)).await;
 }
 
 async fn qualify(stop_after_memory: bool, failed_issue: bool) {
@@ -274,13 +274,15 @@ async fn qualify(stop_after_memory: bool, failed_issue: bool) {
             RuntimeLifecycleState::Running
         );
     });
+    // Keep the actor future and its large exit value out of the join frame.
+    let actor = Box::pin(async move { Box::new(actor.run().await) });
     let (result, mut exit) = tokio::join!(
         async {
             let result = client.await;
             shutdown.shutdown().await.unwrap();
             result
         },
-        actor.run()
+        actor
     );
     let history_result =
         tokio::time::timeout(Duration::from_secs(10), history_workers.join()).await;
