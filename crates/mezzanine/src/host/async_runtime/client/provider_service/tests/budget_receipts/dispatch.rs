@@ -659,7 +659,9 @@ async fn qualify_retirement(input_limit: u64, case: RequestCase, retirement: Com
     let (handle, actor) =
         crate::host::async_runtime::AsyncRuntimeSessionActor::new(service, Default::default())
             .unwrap();
-    let client = async {
+    // Keep client, timeout and actor polling state out of the enclosing
+    // fixture future, without changing the order of shutdown and join.
+    let client = Box::pin(async {
         let mut observed = Vec::new();
         let observer = ProviderWireRequestObserver::new(&member.conversation, "%1", sender.clone())
             .with_pending_observations(pending.clone());
@@ -740,8 +742,8 @@ async fn qualify_retirement(input_limit: u64, case: RequestCase, retirement: Com
             rows(&store, "budget_receipts"),
             observed,
         )
-    };
-    let control = async {
+    });
+    let control = Box::pin(async {
         let result = tokio::time::timeout(
             Duration::from_secs(15),
             std::panic::AssertUnwindSafe(client).catch_unwind(),
@@ -759,8 +761,9 @@ async fn qualify_retirement(input_limit: u64, case: RequestCase, retirement: Com
         };
         handle.shutdown().await.unwrap();
         (result, served)
-    };
-    let ((result, served), mut exit) = tokio::join!(control, actor.run());
+    });
+    let actor = Box::pin(async move { Box::new(actor.run().await) });
+    let ((result, served), mut exit) = tokio::join!(control, actor);
     exit.service.terminate_all_pane_processes().unwrap();
     let outstanding: i64 = rusqlite::Connection::open(store.path()).unwrap().query_row(
         "SELECT COUNT(*) FROM (SELECT id FROM budget_attempts WHERE terminal=0 UNION SELECT attempt FROM budget_admissions WHERE retired_receipt IS NULL)",
