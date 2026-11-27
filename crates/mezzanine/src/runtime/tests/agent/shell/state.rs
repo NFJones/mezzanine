@@ -2989,6 +2989,7 @@ fn settle_bubblewrap_probe_for_preparation_test(
         )
         .unwrap();
     service.set_pane_environment_signature_for_tests("%1", path_resolution_environment(root));
+    service.set_pane_process_executable_for_tests("%1", "/bin/sh");
     cache_path_resolution_maximum(service, root);
     mark_test_pane_ready(service, "%1");
     let turn = service
