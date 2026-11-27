@@ -7112,6 +7112,7 @@ fn runtime_bubblewrap_probe_contaminated_sentinel_fails_closed() {
     let (mut service, turn_id, action_id) = sandbox_fallback_execution_service();
     configure_path_resolution_bubblewrap(&mut service);
     service.set_pane_environment_signature_for_tests("%1", path_resolution_environment(&root));
+    service.set_pane_process_executable_for_tests("%1", "/bin/sh");
     mark_test_pane_ready(&mut service, "%1");
     let turn = service
         .agent_turn_ledger()
