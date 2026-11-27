@@ -1728,6 +1728,20 @@ async fn qualify(mode: CompletionCase) {
     Box::pin(qualify_with_stdio(mode, false)).await;
 }
 
+/// Keep the actor and its large exit value off the fixture's polling stack.
+fn spawn_completion_actor(
+    service: crate::runtime::RuntimeSessionService,
+) -> (
+    AsyncRuntimeSessionHandle,
+    tokio::task::JoinHandle<Box<crate::host::async_runtime::AsyncRuntimeActorExit>>,
+) {
+    let (handle, actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+    (
+        handle,
+        tokio::spawn(async move { Box::new(actor.run().await) }),
+    )
+}
+
 async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
     // Share the policy and real worker setup with the budget-only control.
     let refuse_external_archive = mode == CompletionCase::McpStopArchiveRefused;
@@ -2186,7 +2200,7 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
             let _ = extra.shutdown().await;
         }
     });
-    let (handle, actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+    let (handle, actor) = spawn_completion_actor(service);
     let drains = ProviderObservationDrains::default();
     let native_finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let control = Box::pin(async {
@@ -2211,6 +2225,13 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
         // adapter captures it. Cleanup still owns and polls the same exercise.
         let mut late_native_outcome = None;
         let mut late_external_key = None;
+        // Construct and pin the ingress future in one small frame instead of
+        // reserving an inline copy at each submission in the exercise.
+        let submit = |batch| Box::pin(handle.submit_runtime_events(batch));
+        let claim_native = |turn, action| Box::pin(handle.claim_native_shell_action(turn, action));
+        let prepare_native =
+            |turn, action| Box::pin(handle.prepare_budget_native_shell_claim(turn, action));
+        let finish_native = |claim| Box::pin(handle.finish_budget_native_shell_claim(claim));
         let exercise = std::panic::AssertUnwindSafe(Box::pin(async {
             // Begin publication only after the original request issued. Keep
             // policy unavailable through the first park and its rendered hold.
@@ -2490,7 +2511,7 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
                     malformed.push(RuntimeEvent::AgentProvider(AgentProviderEvent::BudgetSettled {
                         completion: Box::new(original), settlement: settlement.clone(),
                     }));
-                    if handle.submit_runtime_events(malformed).await.is_ok() {
+                    if submit(malformed).await.is_ok() {
                         return Err("nested settlement was accepted".to_owned());
                     }
                     let premature = handle.drain_runtime_side_effects(256).await.unwrap();
@@ -2506,7 +2527,7 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
                 }
                 let mut batch = RuntimeEventBatch::new();
                 batch.push(event.clone());
-                let adopted = handle.submit_runtime_events(batch).await.map_err(|error| error.to_string())?;
+                let adopted = submit(batch).await.map_err(|error| error.to_string())?;
                 let expected = mode != CompletionCase::StopBeforeAdoption;
                 if (adopted.applied > 0) != expected { return Err("original Completed adoption disposition changed".to_owned()); }
                 if !expected {
@@ -2592,7 +2613,7 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
                     }
                     let mut duplicate = RuntimeEventBatch::new();
                     duplicate.push(event);
-                    if handle.submit_runtime_events(duplicate).await.unwrap().applied != 0 {
+                    if submit(duplicate).await.unwrap().applied != 0 {
                         return Err("duplicate Completed reapplied retained pane response".to_owned());
                     }
                     if handle.drain_runtime_side_effects(256).await.unwrap().iter().any(|effect| matches!(effect,
@@ -2645,7 +2666,7 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
                                 client_id: primary.clone(),
                                 reason: "approval fixture disconnect".into(),
                             }));
-                            assert_eq!(handle.submit_runtime_events(batch).await.unwrap().applied, 1);
+                            assert_eq!(submit(batch).await.unwrap().applied, 1);
                             Box::pin(handle.refresh_completion_budget_activity(&turn)).await.unwrap();
                             assert!(handle.budget_capability_lift_evidence_for_tests(&turn).await.unwrap().0);
                             assert!(handle.agent_turn_is_running(&turn).await.unwrap());
@@ -2734,7 +2755,7 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
                                     error: "fixture delayed write failure".into(),
                                 },
                             });
-                            let report = handle.submit_runtime_events(failed).await.unwrap();
+                            let report = submit(failed).await.unwrap();
                             assert_eq!((report.accepted, report.applied), (1, 0));
                             let mut unmarked = RuntimeEventBatch::new();
                             unmarked.push(RuntimeEvent::PaneProcess {
@@ -2744,7 +2765,7 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
                                     error: "fixture ordinary input failure".into(),
                                 }),
                             });
-                            let report = handle.submit_runtime_events(unmarked).await.unwrap();
+                            let report = submit(unmarked).await.unwrap();
                             assert_eq!((report.accepted, report.applied), (1, 1), "ordinary diagnostics still apply");
                             let still_live = handle.pane_certification_snapshot("%1").await.unwrap();
                             assert_eq!(still_live.readiness, readiness);
@@ -3207,7 +3228,7 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
                         super::remember_retirement::publish_policy(&store, "claim-sufficient", 'a', BudgetLimits::default()).await;
                     }
                     if mode == CompletionCase::NativeCaptureDrop {
-                        let crate::runtime::RuntimeBudgetNativeClaimPreparation::Work(work) = handle.prepare_budget_native_shell_claim(turn.clone(), action.clone()).await.unwrap() else {
+                        let crate::runtime::RuntimeBudgetNativeClaimPreparation::Work(work) = prepare_native(turn.clone(), action.clone()).await.unwrap() else {
                             return Err("original offer did not capture native claim work".to_owned());
                         };
                         drop(work);
@@ -3216,7 +3237,7 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
                     // futures that pane-approval cases never need to poll.
                     let finished_early = Box::pin(async {
                     let preclaimed = if matches!(mode, CompletionCase::NativeClaimBeforeRecross | CompletionCase::NativeClaimDrop | CompletionCase::NativeClaimPause | CompletionCase::NativeClaimStop | CompletionCase::NativeReadObserverDrop) {
-                        let crate::runtime::RuntimeBudgetNativeClaimPreparation::Work(mut work) = handle.prepare_budget_native_shell_claim(turn.clone(), action.clone()).await.unwrap() else {
+                        let crate::runtime::RuntimeBudgetNativeClaimPreparation::Work(mut work) = prepare_native(turn.clone(), action.clone()).await.unwrap() else {
                             return Err("original offer did not prepare a native claim".to_owned());
                         };
                         let claim = if mode == CompletionCase::NativeReadObserverDrop {
@@ -3226,13 +3247,13 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
                             let mut borrowed = Box::pin(async { (&mut writer).await });
                             let pending = borrowed.as_mut().now_or_never().is_none();
                             drop(borrowed);
-                            let coalesced = matches!(handle.prepare_budget_native_shell_claim(turn.clone(), action.clone()).await.unwrap(), crate::runtime::RuntimeBudgetNativeClaimPreparation::Refused);
+                            let coalesced = matches!(prepare_native(turn.clone(), action.clone()).await.unwrap(), crate::runtime::RuntimeBudgetNativeClaimPreparation::Refused);
                             release.send(()).unwrap();
                             let claim = writer.await.unwrap();
                             if !pending || !coalesced { return Err("borrowed observer cancellation released a live original writer".to_owned()); }
                             claim
                         } else { tokio::task::spawn_blocking(move || work.execute()).await.unwrap() };
-                        if !matches!(handle.prepare_budget_native_shell_claim(turn.clone(), action.clone()).await.unwrap(), crate::runtime::RuntimeBudgetNativeClaimPreparation::Refused) {
+                        if !matches!(prepare_native(turn.clone(), action.clone()).await.unwrap(), crate::runtime::RuntimeBudgetNativeClaimPreparation::Refused) {
                             return Err("a second query borrowed the original native claim".to_owned());
                         }
                         if mode == CompletionCase::NativeClaimDrop {
@@ -3240,7 +3261,7 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
                             None
                         } else if mode == CompletionCase::NativeClaimStop {
                             handle.execute_agent_shell_command(primary.clone(), "/stop".into()).await.unwrap();
-                            if handle.finish_budget_native_shell_claim(claim).await.unwrap().is_some() || counter.exists() {
+                            if finish_native(claim).await.unwrap().is_some() || counter.exists() {
                                 return Err("native budget claim revived a stopped owner".to_owned());
                             }
                             return Ok(true);
@@ -3248,14 +3269,14 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
                             waiting::browser_input(&handle, &primary, b"/list-agents --all\r").await;
                             waiting::browser_input(&handle, &primary, b"p").await;
                             waiting::assert_browser_paused(&handle, "%1", true).await;
-                            if handle.finish_budget_native_shell_claim(claim).await.unwrap().is_some() || counter.exists() {
+                            if finish_native(claim).await.unwrap().is_some() || counter.exists() {
                                 return Err("native budget claim bypassed human pause".to_owned());
                             }
                             waiting::browser_input(&handle, &primary, b"p").await;
                             waiting::assert_browser_paused(&handle, "%1", false).await;
                             // Explicit human Resume intentionally supersedes
                             // unissued candidates; it must not revive this offer.
-                            if handle.claim_native_shell_action(turn.clone(), action.clone()).await.unwrap().is_some() || counter.exists() {
+                            if claim_native(turn.clone(), action.clone()).await.unwrap().is_some() || counter.exists() {
                                 return Err("human Resume revived a superseded native offer".to_owned());
                             }
                             return Ok(true);
@@ -3277,12 +3298,12 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
                                     input: TokenLimit::Limited(0), output: TokenLimit::Limited(0),
                                 }).await;
                             }
-                            Some(handle.finish_budget_native_shell_claim(claim).await.unwrap()
+                            Some(finish_native(claim).await.unwrap()
                                 .ok_or_else(|| "later budget edit revoked an already native-claimed effect".to_owned())?)
                         }
                     } else { None };
                     let native = if let Some(native) = preclaimed { native } else {
-                        handle.claim_native_shell_action(turn.clone(), action.clone()).await.unwrap()
+                        claim_native(turn.clone(), action.clone()).await.unwrap()
                             .ok_or_else(|| "original native offer did not claim".to_owned())?
                     };
                     if mode == CompletionCase::MonitorError {
@@ -3364,7 +3385,7 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
                             }
                             assert!(handle.budget_activity_has_only_numeric_hold_for_tests(&turn).await.unwrap());
                             assert!(handle.agent_turn_is_running(&turn).await.unwrap());
-                            assert!(handle.claim_native_shell_action(turn.clone(), action.clone()).await.unwrap().is_none());
+                            assert!(claim_native(turn.clone(), action.clone()).await.unwrap().is_none());
                             if pause_while_held {
                                 Box::pin(assert_held_native_pause(&handle, &primary)).await;
                             }
@@ -3457,7 +3478,7 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
                 }
                 let mut duplicate = RuntimeEventBatch::new();
                 duplicate.push(event);
-                if handle.submit_runtime_events(duplicate).await.unwrap().applied != 0 {
+                if submit(duplicate).await.unwrap().applied != 0 {
                     return Err("duplicate Completed reapplied response".to_owned());
                 }
             }
@@ -3541,9 +3562,6 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
             late_external_key,
         )
     });
-    // Poll the actor independently rather than composing both large fixture
-    // futures in one stack frame. The control path still shuts it down first.
-    let actor = tokio::spawn(actor.run());
     let (
         exercise,
         server_result,
