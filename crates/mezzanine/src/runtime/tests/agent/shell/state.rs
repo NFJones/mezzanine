@@ -6568,6 +6568,8 @@ fn runtime_bubblewrap_probe_failure_settles_all_waiters() {
     let (mut service, turn_id, action_id) = sandbox_fallback_execution_service();
     configure_path_resolution_bubblewrap(&mut service);
     service.set_pane_environment_signature_for_tests("%1", path_resolution_environment(&root));
+    // Exercise waiter settlement, not the sink shell's startup executable transition.
+    service.set_pane_process_executable_for_tests("%1", "/bin/sh");
     mark_test_pane_ready(&mut service, "%1");
     add_sandbox_fallback_probe_waiter(&mut service, &turn_id, "second-waiter");
     let turn = service
@@ -7051,6 +7053,7 @@ fn runtime_bubblewrap_probe_nonzero_exit_retains_typed_evidence() {
     let (mut service, turn_id, action_id) = sandbox_fallback_execution_service();
     configure_path_resolution_bubblewrap(&mut service);
     service.set_pane_environment_signature_for_tests("%1", path_resolution_environment(&root));
+    service.set_pane_process_executable_for_tests("%1", "/bin/sh");
     mark_test_pane_ready(&mut service, "%1");
     let turn = service
         .agent_turn_ledger()
@@ -7827,6 +7830,7 @@ fn runtime_path_resolution_success_resumes_all_waiters() {
     let (mut service, turn_id, action_id) = sandbox_fallback_execution_service();
     configure_path_resolution_bubblewrap(&mut service);
     service.set_pane_environment_signature_for_tests("%1", path_resolution_environment(&root));
+    service.set_pane_process_executable_for_tests("%1", "/bin/sh");
     mark_test_pane_ready(&mut service, "%1");
     add_sandbox_fallback_probe_waiter(&mut service, &turn_id, "second-waiter");
     let turn = service
@@ -7944,6 +7948,7 @@ fn runtime_path_resolution_failure_resumes_all_live_waiters() {
     let (mut service, turn_id, action_id) = sandbox_fallback_execution_service();
     configure_path_resolution_bubblewrap(&mut service);
     service.set_pane_environment_signature_for_tests("%1", path_resolution_environment(&root));
+    service.set_pane_process_executable_for_tests("%1", "/bin/sh");
     mark_test_pane_ready(&mut service, "%1");
     add_sandbox_fallback_probe_waiter(&mut service, &turn_id, "second-waiter");
     let turn = service
@@ -8122,6 +8127,7 @@ fn runtime_complete_effects_request_action_specific_path_resolution() {
         .unwrap();
     configure_path_resolution_bubblewrap(&mut service);
     service.set_pane_environment_signature_for_tests("%1", path_resolution_environment(&root));
+    service.set_pane_process_executable_for_tests("%1", "/bin/sh");
     mark_test_pane_ready(&mut service, "%1");
 
     let mut effects = path_resolution_effects();
