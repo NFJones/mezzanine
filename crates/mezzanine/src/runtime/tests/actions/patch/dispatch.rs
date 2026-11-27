@@ -1,9 +1,6 @@
 //! Runtime tests for actions patch dispatch behavior.
 
-use crate::runtime::processes::{
-    RuntimeAgentSubshellCertificationRejection, RuntimePaneProcessIdentityInjection,
-    RuntimePaneProcessRole,
-};
+use crate::runtime::processes::RuntimeAgentSubshellCertificationRejection;
 
 use super::*;
 
@@ -277,23 +274,22 @@ fn runtime_shell_dispatch_recovers_stale_interactive_blocked_with_shell_process_
         .foreground_process_group_id("%1")
         .unwrap();
     let primary_pid = service.pane_processes().primary_pid("%1").unwrap();
+    let synthetic_pid = (1..=3)
+        .find(|pid| *pid != primary_pid && *pid != foreground_group)
+        .unwrap();
     service
         .pane_processes_mut()
         .set_process_group_leader_for_test("%1", i32::try_from(foreground_group).ok());
     service
         .pane_processes_mut()
-        .set_primary_pid_for_test("%1", primary_pid.saturating_add(1));
-    service.inject_pane_process_identity_for_tests(
-        "%1",
-        RuntimePaneProcessIdentityInjection::Identity {
-            role: RuntimePaneProcessRole::AdapterOwnedRoot,
-            generation: None,
-            process_id: primary_pid.saturating_add(1),
-            start_token: 1,
-            executable_path: PathBuf::from("/bin/sh"),
-            live_start_token: None,
-        },
+        .set_primary_pid_for_test("%1", synthetic_pid);
+    assert_ne!(
+        service.pane_processes().primary_pid("%1"),
+        Some(foreground_group),
+        "the regression must take the group comparison, not PID equality"
     );
+    // The synthetic primary stays the same across preparation and transfer.
+    service.set_pane_process_executable_for_tests("%1", "/bin/sh");
     service
         .agent_shell_store_mut()
         .enter_or_resume("%1")
@@ -363,7 +359,17 @@ fn runtime_shell_dispatch_recovers_stale_interactive_blocked_with_shell_process_
     assert!(execution_after_dispatch.is_some());
     assert_eq!(
         service.pane_readiness_state("%1"),
-        PaneReadinessState::Probing
+        PaneReadinessState::Probing,
+        "action error: {:?}; running transactions: {:?}",
+        execution_after_dispatch
+            .as_ref()
+            .and_then(|execution| execution.action_results.first())
+            .and_then(|result| result.error.as_ref()),
+        service
+            .running_shell_transactions_for_tests()
+            .values()
+            .map(|tx| &tx.kind)
+            .collect::<Vec<_>>(),
     );
     assert!(
         service
