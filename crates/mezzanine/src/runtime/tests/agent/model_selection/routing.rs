@@ -2013,6 +2013,8 @@ fn runtime_routed_parent_continuation_reacquires_trusted_project_authority() {
         "%1",
         routed_path_resolution_environment(&project_root),
     );
+    // The disposable sink supplies transport, not shell executable evidence.
+    service.set_pane_process_executable_for_tests("%1", "/bin/sh");
     mark_test_pane_ready(&mut service, "%1");
 
     service
