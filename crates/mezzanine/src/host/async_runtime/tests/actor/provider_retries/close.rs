@@ -158,8 +158,13 @@ async fn async_actor_unavailable_close_dispatches_correction_immediately() {
         );
         handle.shutdown().await.unwrap();
     };
+    // Keep the actor, client and exit out of the timeout's inline join frame.
+    let (client, actor) = (
+        Box::pin(client),
+        Box::pin(async move { Box::new(actor.run().await) }),
+    );
     let ((), mut exit) = tokio::time::timeout(Duration::from_secs(15), async {
-        tokio::join!(client, actor.run())
+        tokio::join!(client, actor)
     })
     .await
     .unwrap();
