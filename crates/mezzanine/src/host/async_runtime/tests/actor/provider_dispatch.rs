@@ -1184,6 +1184,8 @@ async fn async_actor_queues_shell_transaction_timer_after_provider_completion() 
         service.terminate_all_pane_processes().unwrap();
         panic!("timer fixture's disposable pane must start without pending bootstrap");
     }
+    // The sink supplies pane I/O, not the shell identity used for dispatch.
+    service.set_pane_process_executable_for_tests("%1", "/bin/sh");
     service
         .agent_shell_store_mut()
         .enter_or_resume("%1")
