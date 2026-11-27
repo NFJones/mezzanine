@@ -468,8 +468,9 @@ async fn qualify(stop_between: bool, limits: BudgetLimits, control: Option<HoldC
     let drains = ProviderObservationDrains::default();
     let mut workers = tokio::task::JoinSet::new();
     let mut owners = Default::default();
-    let control = async {
-        let exercise = std::panic::AssertUnwindSafe(async {
+    // Pin the exercise before the unwind adapter captures its polling state.
+    let control = Box::pin(async {
+        let exercise = std::panic::AssertUnwindSafe(Box::pin(async {
             let mut generation = first;
             let mut root_id = None;
             let mut waves = 0;
@@ -1028,7 +1029,7 @@ async fn qualify(stop_between: bool, limits: BudgetLimits, control: Option<HoldC
                 ));
             }
             Err(MezError::invalid_state("recursive wave bound"))
-        })
+        }))
         .catch_unwind()
         .await;
         let mut failures = ProviderCleanupFailures::default();
@@ -1056,9 +1057,11 @@ async fn qualify(stop_between: bool, limits: BudgetLimits, control: Option<HoldC
         .await;
         let shutdown = tokio::time::timeout(Duration::from_secs(5), handle.shutdown()).await;
         (exercise, cleanup, server_join, stop, shutdown)
-    };
+    });
+    // Keep the joined actor exit off the parent fixture's polling stack too.
+    let actor = Box::pin(async move { Box::new(actor.run().await) });
     let joined = tokio::time::timeout(Duration::from_secs(90), async {
-        tokio::join!(Box::pin(control), Box::pin(actor.run()))
+        tokio::join!(control, actor)
     })
     .await;
     let ((exercise, cleanup, server_join, stop, shutdown), mut exit) =
@@ -1236,7 +1239,8 @@ async fn cancel_replay_writer(
             let _ = proceed.blocking_recv();
         })
     });
-    let checked = std::panic::AssertUnwindSafe(async {
+    // Keep the lock-held checks out of the unwind adapter's inline state.
+    let checked = std::panic::AssertUnwindSafe(Box::pin(async {
         tokio::time::timeout(Duration::from_secs(10), ready)
             .await
             .unwrap()
@@ -1268,7 +1272,7 @@ async fn cancel_replay_writer(
         handle
             .sweep_parked_provider_budget_activity_for_tests(member.clone())
             .await
-    })
+    }))
     .catch_unwind()
     .await;
     drop(lock);
