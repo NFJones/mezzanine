@@ -1063,6 +1063,18 @@ impl AsyncRuntimeSessionActor {
                 );
                 false
             }
+            #[cfg(test)]
+            AsyncRuntimeRequest::HasReadyTranscriptAppendForTests {
+                limit,
+                matches,
+                reply,
+            } => {
+                let _ = reply.send(
+                    self.side_effect_routes
+                        .has_ready_transcript_append_for_tests(limit, matches.as_ref()),
+                );
+                false
+            }
             AsyncRuntimeRequest::SetHostRoutedIrohDiagnostics { diagnostics, reply } => {
                 self.service.set_host_routed_iroh_diagnostics(diagnostics);
                 let _ = reply.send(());

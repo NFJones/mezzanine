@@ -134,6 +134,13 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
         path: std::path::PathBuf,
         reply: oneshot::Sender<bool>,
     },
+    /// Observes matching work in the next writer drain without claiming it.
+    #[cfg(test)]
+    HasReadyTranscriptAppendForTests {
+        limit: usize,
+        matches: Box<dyn Fn(&mez_agent::transcript::TranscriptEntry) -> bool + Send>,
+        reply: oneshot::Sender<bool>,
+    },
     /// Installs the shared diagnostics registry for one host-routed Iroh connection.
     SetHostRoutedIrohDiagnostics {
         /// Privacy-safe registry populated by the host-owned path sampler.
@@ -2096,7 +2103,8 @@ impl AsyncRuntimeRequest {
             #[cfg(test)]
             Self::PanicForTests { .. } => Family::Control,
             #[cfg(test)]
-            Self::OwnsTranscriptClaimForTests { .. } => Family::SideEffect,
+            Self::OwnsTranscriptClaimForTests { .. }
+            | Self::HasReadyTranscriptAppendForTests { .. } => Family::SideEffect,
             #[cfg(test)]
             Self::RecordClaimedAgentProviderTaskForTests { .. } => Family::Provider,
             #[cfg(test)]
