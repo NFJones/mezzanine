@@ -1808,6 +1808,7 @@ fn runtime_semantic_patch_with_env_whitelist_uses_no_forwarding_profile() {
         .unwrap();
     configure_path_resolution_bubblewrap_with_environment(&mut service);
     service.set_pane_environment_signature_for_tests("%1", path_resolution_environment(&root));
+    service.set_pane_process_executable_for_tests("%1", "/bin/sh");
     cache_path_resolution_maximum(&mut service, &root);
     mark_test_pane_ready(&mut service, "%1");
     service.permission_policy_mut().set_approval_bypass(true);
