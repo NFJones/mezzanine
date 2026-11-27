@@ -456,8 +456,10 @@ async fn qualify(
         .unwrap();
         handle.shutdown().await.unwrap();
     };
+    // Keep the actor and its exit out of the inline join and timeout frames.
+    let actor = Box::pin(async move { Box::new(actor.run().await) });
     let ((), report, (requests, corrected, extra_summaries), mut exit) = tokio::time::timeout(Duration::from_secs(30), async {
-        tokio::join!(Box::pin(client), Box::pin(provider), Box::pin(server), actor.run())
+        tokio::join!(Box::pin(client), Box::pin(provider), Box::pin(server), actor)
     }).await.unwrap_or_else(|_| panic!("canonical fixture deadline: manual={manual} streaming={streaming} allocation={allocation} phase={}", phase.load(Ordering::SeqCst)));
     assert_eq!(
         requests.len(),
