@@ -277,9 +277,9 @@ async fn native_filesystem_budget_drain_keeps_original_archive_obligation() {
     .await;
     producer.retire().await.unwrap();
     let fixture = actor.finish().await;
-    if exercised.is_err() {
+    if let Err(panic) = exercised {
         // Do not remove the original archive if its transfer was never proved.
-        exercised.unwrap();
+        std::panic::resume_unwind(panic);
     }
     let contents = fs::read(fixture.root.join("file")).unwrap();
     let still_owned = fixture

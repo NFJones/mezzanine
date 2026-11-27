@@ -1031,11 +1031,11 @@ impl AsyncRuntimeSessionActor {
             }
             RuntimeTimerKind::ProviderPersistence => {
                 self.reconcile_persistence_budget_clock(&timer.key.owner_id);
-                if !self
+                if self
                     .timers
                     .provider_persistence
                     .get(&timer.key.owner_id)
-                    .is_some_and(|clock| clock.key == timer.key)
+                    .is_none_or(|clock| clock.key != timer.key)
                 {
                     self.record_ignored_timer_event();
                     return Ok(RuntimeTransition::default());
