@@ -536,6 +536,12 @@ async fn qualify(stop_between: bool, limits: BudgetLimits, control: Option<HoldC
                     db.execute_batch("BEGIN IMMEDIATE")?;
                     Some(db)
                 } else { None };
+                // The spawn/join/settlement body is one heap-pinned frame per
+                // wave so the default 1.95.0 test stack does not reserve one
+                // combined frame for every phase. The wave member is returned
+                // for the post-wave assertions; no wait, notification, lock
+                // lifetime or cleanup order is changed.
+                let (member, unsettled_accounting) = Box::pin(async {
                 let admitted = spawn_owned_agent_provider_worker(
                     &mut workers,
                     &mut owners,
@@ -795,6 +801,8 @@ async fn qualify(stop_between: bool, limits: BudgetLimits, control: Option<HoldC
                 )
                 .await?;
                 waves += 1;
+                Ok::<_, MezError>((member, unsettled_accounting))
+            }).await?;
                 if let Some((outstanding, known, refreshed, exhausted, pinned)) = unsettled_accounting {
                     assert_eq!(outstanding, 0);
                     assert!(known.input > 0 && known.output > 0);
