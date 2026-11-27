@@ -133,7 +133,24 @@ impl AsyncProviderHttpTransport for GateTransport {
     }
 }
 
-async fn boundary(
+fn boundary(
+    responses: bool,
+    stream: bool,
+    held: bool,
+    request_scoped: bool,
+    identity: Option<(BudgetAttemptPurpose, &str, Option<u64>)>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + '_>> {
+    // Keep the shared fixture's state out of the calling test's async frame.
+    Box::pin(boundary_inner(
+        responses,
+        stream,
+        held,
+        request_scoped,
+        identity,
+    ))
+}
+
+async fn boundary_inner(
     responses: bool,
     stream: bool,
     held: bool,
