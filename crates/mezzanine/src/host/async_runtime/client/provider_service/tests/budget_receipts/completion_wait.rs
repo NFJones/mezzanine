@@ -2325,6 +2325,12 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
         let exercise = std::panic::AssertUnwindSafe(Box::pin(async {
             // Begin publication only after the original request issued. Keep
             // policy unavailable through the first park and its rendered hold.
+            // The pre-settlement waits through the original monitor
+            // settlement live in their own heap frame so the default test
+            // stack does not reserve their combined size. They borrow the
+            // monitor handle and consumption flag and return the settled
+            // envelope after marking the handle consumed.
+            let event = Box::pin(async {
             let pending_policy = if late_draining {
                 Some(Box::pin(async {
                 tokio::time::timeout(Duration::from_secs(5), wire_started).await.unwrap().unwrap();
@@ -2498,6 +2504,12 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
             joined = true;
             let event = event
                 .map_err(|error| error.to_string())?.map_err(|error| error.to_string())?;
+            Ok(event)
+            }).await?;
+            // The adoption and mode-specific tail live in a second heap frame
+            // for the same reason; the exercise frame only sequences the two
+            // phases, and control keeps the monitor handle for its final join.
+            Box::pin(async {
             if mode == CompletionCase::StopAfterResume {
                 // Either the monitor notices Stop, or its authentic completed
                 // envelope loses current adoption. Neither can offer an effect.
@@ -3580,6 +3592,7 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
                 }
             }
             Ok(published)
+            }).await
         })).catch_unwind().await;
         // Own and join the actual monitor before collecting producer drains.
         if !joined {
