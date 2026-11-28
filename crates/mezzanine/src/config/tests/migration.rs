@@ -3878,6 +3878,39 @@ fn migrates_schema_96_without_materializing_env_whitelist_defaults() {
     }
 }
 
+/// Schema 105 preserves authored values and leaves omitted limits to defaults.
+#[test]
+fn schema_105_preserves_maap_repair_attempt_limit() {
+    for (format, missing, authored) in [
+        (
+            ConfigFormat::Toml,
+            "version = 104\n",
+            "version = 104\n[agents]\nmaap_repair_attempt_limit = 0\n",
+        ),
+        (
+            ConfigFormat::Json,
+            r#"{"version":104}"#,
+            r#"{"version":104,"agents":{"maap_repair_attempt_limit":0}}"#,
+        ),
+        (
+            ConfigFormat::Yaml,
+            "version: 104\n",
+            "version: 104\nagents:\n  maap_repair_attempt_limit: 0\n",
+        ),
+    ] {
+        for (text, expected) in [(missing, None), (authored, Some(serde_json::json!(0)))] {
+            let migrated = migrate_config_text(format, text).unwrap();
+            let root = parse_config_json_value(format, &migrated.text).unwrap();
+            assert_eq!(migrated.from_version, 104);
+            assert_eq!(root["version"], 105);
+            assert_eq!(
+                root.pointer("/agents/maap_repair_attempt_limit"),
+                expected.as_ref()
+            );
+        }
+    }
+}
+
 /// Verifies schema-v97 migration removes the retired remote-lease recovery
 /// policy from each supported format while preserving unrelated host settings.
 #[test]

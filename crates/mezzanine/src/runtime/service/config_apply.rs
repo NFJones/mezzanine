@@ -665,6 +665,11 @@ impl RuntimeSessionService {
             let max_queued_agent_bytes = runtime_max_queued_agent_bytes_from_config(&structured)?;
             let provider_retry_policy =
                 runtime_provider_error_retry_policy_from_config(&structured)?;
+            let maap_repair_attempt_limit = structured
+                .pointer("/agents/maap_repair_attempt_limit")
+                .map(crate::config::parse_maap_repair_attempt_limit)
+                .transpose()?
+                .unwrap_or(mez_agent::DEFAULT_MAAP_REPAIR_ATTEMPT_LIMIT);
             self.configure_subagent_policy(
                 runtime_max_subagent_panes_per_window_from_config(&structured)?,
                 runtime_max_root_subagents_from_config(&structured)?,
@@ -709,6 +714,7 @@ impl RuntimeSessionService {
                 max_queued_agent_turns,
                 max_queued_agent_bytes,
             )?;
+            self.set_agent_maap_repair_attempt_limit(maap_repair_attempt_limit);
             self.configure_provider_retry_policy(provider_retry_policy);
             self.start_ready_agent_turns()?;
             self.integration

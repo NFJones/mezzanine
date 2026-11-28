@@ -644,6 +644,7 @@ impl RuntimeSessionService {
                 allowed_actions.clone(),
                 interaction_kind,
                 mez_agent::AgentTurnLimits {
+                    maap_repair_attempt_limit: self.agent_maap_repair_attempt_limit(),
                     provider_retry_policy: self.provider_retry_policy(),
                     provider_retry_attempt_offset: u64::from(context_limit_recovery_attempts),
                     ..Default::default()
@@ -994,6 +995,7 @@ impl RuntimeSessionService {
                 allowed_actions.clone(),
                 interaction_kind,
                 mez_agent::AgentTurnLimits {
+                    maap_repair_attempt_limit: self.agent_maap_repair_attempt_limit(),
                     provider_retry_policy: self.provider_retry_policy(),
                     provider_retry_attempt_offset: u64::from(context_limit_recovery_attempts),
                     ..Default::default()

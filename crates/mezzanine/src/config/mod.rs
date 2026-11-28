@@ -75,6 +75,21 @@ mod validation;
 
 pub use defaults::{DEFAULT_CONFIG_TOML, DEFAULT_PROJECT_CONFIG_TOML};
 pub(crate) use defaults::{initial_config_toml, provider_default_config_toml};
+
+/// Validates the configured phase-local allowance independently of transport retries.
+pub(crate) fn parse_maap_repair_attempt_limit(value: &serde_json::Value) -> Result<usize> {
+    let max = mez_agent::DEFAULT_AGENT_TURN_INTERACTION_LIMIT - 1;
+    value
+        .as_u64()
+        .and_then(|limit| usize::try_from(limit).ok())
+        .filter(|&limit| limit <= max)
+        .ok_or_else(|| {
+            MezError::config(format!(
+                "agents.maap_repair_attempt_limit must be an integer from 0 to {max}"
+            ))
+        })
+}
+
 #[cfg(test)]
 pub use migration::migrate_config_text;
 pub use migration::{CURRENT_CONFIG_SCHEMA_VERSION, migrate_config_file};

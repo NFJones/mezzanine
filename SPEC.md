@@ -6626,7 +6626,7 @@ The top-level configuration object MUST support the following keys:
 - `extensions`
 
 The `version` key MUST identify the configuration schema version. Mezzanine
-schema version 104 is the current implemented configuration schema version for this
+schema version 105 is the current implemented configuration schema version for this
 specification revision. Implementations MUST reject a configuration file whose
 declared schema version is greater than the newest schema version understood by
 the binary.
@@ -6643,6 +6643,9 @@ in TOML (including inline tables), YAML and JSON. Absent format values inherit
 The `103 -> 104` migration MUST preserve authored `agents.compaction_mode` and
 neighboring settings in TOML, JSON and YAML. Absence MUST inherit `summary`;
 migration MUST NOT materialize a choice or normalize invalid authored values.
+
+The `104 -> 105` migration MUST advance the version without changing authored
+settings. An omitted `agents.maap_repair_attempt_limit` MUST inherit `5`.
 
 The `91 -> 92` migration MUST remove every authored
 `frames.window.pills.<name>.style` leaf while preserving all other window-pill
@@ -8310,7 +8313,7 @@ The `issues` table MUST support `enabled` and `database_path`.
 
 The `agents` table MUST support `default_provider`, `default_model_profile`,
 `active_turn_sleep_inhibition`, `shell_only`, `compaction_mode`, `compaction_raw_retention_percent`, `routing`,
-`shell_mode`, `action_failure_retry_limit`, `provider_error_retry_limit`,
+`shell_mode`, `action_failure_retry_limit`, `maap_repair_attempt_limit`, `provider_error_retry_limit`,
 `provider_error_retry_unlimited`, `turn_timeout_ms`, `native_shell_timeout_ms`, `loop_limit`, `peer_message_loop_limit`, `custom_system_prompt`,
 `default_personality`, `subagent_placement`,
 `max_concurrent_agents`, `max_queued_turns`, `max_queued_bytes`,
@@ -8403,6 +8406,11 @@ excluded from this bounded recovery budget and MAY be retried until they succeed
 or some other blocker ends the turn. Non-hunk `apply_patch` validation,
 transport, readiness, and precondition failures MUST remain bounded by the
 normal failed-action correction budget.
+`agents.maap_repair_attempt_limit` MUST be an integer from `0` through `15`
+and MUST default to `5`. It bounds corrective requests per MAAP negotiation
+phase independently of transport retries and the canonical 16-provider-call
+ceiling. Zero disables MAAP correction. Reloads MUST affect subsequent
+dispatches without changing the budget captured by an in-flight invocation.
 `agents.provider_error_retry_limit` MUST be a non-negative integer no greater
 than `4294967295` and MUST default to `5`; zero disables finite retries.
 `agents.provider_error_retry_unlimited` MUST be a boolean and MUST default to

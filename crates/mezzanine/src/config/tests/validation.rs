@@ -782,6 +782,39 @@ fn rejects_invalid_action_failure_retry_limit_values() {
     );
 }
 
+/// Rejects invalid scalar types and values outside the phase-local repair bound.
+#[test]
+fn validates_maap_repair_attempt_limit_values() {
+    for (value, valid) in [
+        ("0", true),
+        ("5", true),
+        ("15", true),
+        ("16", false),
+        ("-1", false),
+        ("1.5", false),
+        ("\"5\"", false),
+    ] {
+        let validation = validate_config_text(
+            ConfigFormat::Toml,
+            &format!("[agents]\nmaap_repair_attempt_limit = {value}\n"),
+            ConfigScope::Primary,
+        );
+        assert_eq!(
+            validation.valid, valid,
+            "{value}: {:?}",
+            validation.diagnostics
+        );
+        if !valid {
+            assert!(
+                validation
+                    .diagnostics
+                    .iter()
+                    .any(|diagnostic| { diagnostic.path == "agents.maap_repair_attempt_limit" })
+            );
+        }
+    }
+}
+
 /// Verifies provider retry count accepts zero as an explicit disable while
 /// rejecting negative, fractional, quoted, or out-of-range values.
 #[test]

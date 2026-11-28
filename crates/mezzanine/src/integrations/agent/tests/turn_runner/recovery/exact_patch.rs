@@ -294,7 +294,19 @@ async fn qualify_exhaustion(hostile_summary: bool, mixed_errors: bool) {
     };
     let mut ledger = AgentTurnLedger::new(false);
     let execution = runner
-        .run_turn_async(&mut ledger, turn(), context())
+        .run_turn_async_ref_with_previous_request_and_progress(
+            &mut ledger,
+            turn(),
+            &context(),
+            None,
+            None,
+            None,
+            None,
+            mez_agent::AgentTurnLimits {
+                maap_repair_attempt_limit: 2,
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
     assert_eq!(execution.terminal_state, AgentTurnState::Failed);
@@ -439,7 +451,19 @@ async fn async_turn_runner_omitted_summary_usage_retains_concrete_request_sample
         };
         let mut ledger = AgentTurnLedger::new(false);
         let execution = runner
-            .run_turn_async(&mut ledger, turn(), context())
+            .run_turn_async_ref_with_previous_request_and_progress(
+                &mut ledger,
+                turn(),
+                &context(),
+                None,
+                None,
+                None,
+                None,
+                mez_agent::AgentTurnLimits {
+                    maap_repair_attempt_limit: 2,
+                    ..Default::default()
+                },
+            )
             .await
             .unwrap();
         assert_eq!(execution.terminal_state, AgentTurnState::Failed);

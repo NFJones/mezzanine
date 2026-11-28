@@ -173,7 +173,7 @@ pub const DEFAULT_CONFIG_TOML: &str = r##"# Mezzanine default configuration.
 # Provider connections, model profiles, and provider presets are intentionally
 # absent from first-launch output; `mez auth login` adds those after login.
 # Schema version used for migrations. Change only through a supported migration.
-version = 104
+version = 105
 
 # Model-selected skills remain default-off when policy is absent. Explicit false
 # is a global veto; omission permits individual document/operator opt-ins.
@@ -635,6 +635,8 @@ compaction_raw_retention_percent = 10
 routing = false
 # Maximum recovery attempts after action execution failures.
 action_failure_retry_limit = 5
+# Maximum corrective requests per MAAP negotiation phase; 0 disables them.
+maap_repair_attempt_limit = 5
 # Maximum retries after retryable provider errors.
 provider_error_retry_limit = 5
 # Retry transient provider outages indefinitely at the 15-minute delay cap.

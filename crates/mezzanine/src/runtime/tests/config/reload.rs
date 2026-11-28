@@ -689,6 +689,30 @@ fn runtime_config_reload_applies_action_failure_retry_limit() {
     let _ = fs::remove_dir_all(root);
 }
 
+/// The MAAP allowance can be disabled explicitly and returns to five on removal.
+#[test]
+fn runtime_config_reload_applies_maap_repair_attempt_limit() {
+    let mut service = test_runtime_service();
+    assert_eq!(service.agent_maap_repair_attempt_limit(), 5);
+    for (text, expected) in [
+        ("[agents]\nmaap_repair_attempt_limit = 0\n", 0),
+        ("[agents]\nmaap_repair_attempt_limit = 9\n", 9),
+        ("[agents]\n", 5),
+    ] {
+        service
+            .replace_config_layers(vec![ConfigLayer {
+                name: "primary".to_string(),
+                path: None,
+                format: ConfigFormat::Toml,
+                scope: ConfigScope::Primary,
+                trusted: true,
+                text: text.to_string(),
+            }])
+            .unwrap();
+        assert_eq!(service.agent_maap_repair_attempt_limit(), expected);
+    }
+}
+
 /// Verifies runtime config reload updates provider retry count and unlimited
 /// mode independently without replacing the scheduler or its delay bounds.
 #[test]

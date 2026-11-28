@@ -65,7 +65,7 @@ copy/replace examples such as command-rule arrays, or provider catalog fields
 that are materialized only after authentication; they are not activation
 markers.
 
-The current config schema version is `104`. On launch, Mezzanine migrates an
+The current config schema version is `105`. On launch, Mezzanine migrates an
 older supported primary user config to the current schema before validation,
 backfilling missing defaults, rewriting renamed settings, and removing settings
 that no longer exist. Config files declaring a schema version newer than the
@@ -82,6 +82,9 @@ setting in all formats. Absent formats inherit `%H:%M:%S` without enabling displ
 The v103-to-v104 migration preserves authored `agents.compaction_mode` in all
 formats. Absence inherits `summary`; migration does not materialize a choice or
 normalize invalid authored values.
+
+The v104-to-v105 migration advances only the schema version. An omitted
+`agents.maap_repair_attempt_limit` inherits `5`.
 
 The v94-to-v95 primary-config migration removes retired
 `agent_transcript_peer_receiver_fg` and `agent_transcript_peer_receiver_bg`
@@ -192,7 +195,7 @@ shown.
 
 | Field | Type | Default declaration | Description |
 | --- | --- | --- | --- |
-| `version` | integer | `104` | Config schema version. Do not change this. |
+| `version` | integer | `105` | Config schema version. Do not change this. |
 | `host` | table | see below | Disabled-by-default persistent host, recovery, and durable-lease policy. |
 | `runtime` | table | see below | Process runtime settings. |
 | `terminal` | table | see below | Terminal compatibility and presentation. |
@@ -952,6 +955,7 @@ description.
 | `agents.compaction_raw_retention_percent` | integer | `10` | Optional newest complete raw suffix for all three triggers; 1 to 100. Raw mode reserves fixed/protected input first, never backfills past a newer oversized group, and can prune further whole optional groups only after actual provider input rejection. |
 | `agents.routing` | boolean | `false` | Enable pane-local routing selection by default. |
 | `agents.action_failure_retry_limit` | integer | `5` | Self-correction attempts per repeated correctable action failure signature other than `apply_patch`. |
+| `agents.maap_repair_attempt_limit` | integer | `5` | Corrective requests per MAAP negotiation phase before an action batch is accepted. Accepts `0` (disable) through `15`; the separate 16-provider-call ceiling still applies. |
 | `agents.provider_error_retry_limit` | integer | `5` | Retries after eligible transient provider failures; accepts `0` to disable finite retries and values through `4294967295`. Delays begin at one second and use exponential backoff capped at 15 minutes. |
 | `agents.provider_error_retry_unlimited` | boolean | `false` | Continue eligible transport failures, rate limits, retry hints, 5xx responses, and transient provider outages beyond the finite retry count. Context/output-limit recovery and non-retryable failures remain bounded. Stop, cancellation, and runtime shutdown still terminate retry work. |
 | `agents.turn_timeout_ms` | integer | `1800000` | Total wall-clock deadline, in milliseconds, snapshotted for each new agent turn; must be positive. |

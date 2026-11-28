@@ -294,8 +294,8 @@ impl RuntimeSessionService {
         error: &MezError,
     ) -> Result<Option<RuntimeTransition>> {
         let attempt = self.next_agent_maap_repair_attempt(turn_id);
-        if attempt > u32::try_from(mez_agent::DEFAULT_MAAP_REPAIR_ATTEMPT_LIMIT).unwrap_or(u32::MAX)
-        {
+        let limit = self.agent_maap_repair_attempt_limit();
+        if attempt > u32::try_from(limit).unwrap_or(u32::MAX) {
             return Ok(None);
         }
         let Some(turn) = self
@@ -378,9 +378,8 @@ impl RuntimeSessionService {
         self.append_agent_status_text_to_terminal_buffer(
             &turn.pane_id,
             &format!(
-                "agent: provider {} MAAP output malformed; asking model to repair (attempt {attempt}/{})",
+                "agent: provider {} MAAP output malformed; asking model to repair (attempt {attempt}/{limit})",
                 model_profile.provider,
-                mez_agent::DEFAULT_MAAP_REPAIR_ATTEMPT_LIMIT,
             ),
         )?;
         self.append_lifecycle_event(
@@ -1416,6 +1415,7 @@ impl RuntimeSessionService {
             macro_bridge_recipients: self.macro_bridge_message_recipient_ids(&turn.turn_id),
             claim_generation: 0,
             turn_limits: mez_agent::AgentTurnLimits {
+                maap_repair_attempt_limit: self.agent_maap_repair_attempt_limit(),
                 provider_call_offset: self.agent.provider_retry_scheduler.provider_calls(turn_id),
                 incomplete_sequence_active: self
                     .agent

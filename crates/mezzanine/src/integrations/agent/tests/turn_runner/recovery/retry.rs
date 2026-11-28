@@ -193,7 +193,7 @@ fn turn_runner_repairs_malformed_provider_maap_output_without_raw_excerpt() {
 #[test]
 /// Verifies exhausted malformed-output repairs still report the provider cause.
 ///
-/// The bounded MAAP repair budget accepts two corrective requests. When the
+/// The default MAAP repair budget accepts five corrective requests. When the
 /// model repeats the same malformed action batch, the terminal failure summary
 /// must still surface the recorded provider diagnostic, including the location
 /// of the malformed action, instead of collapsing to the generic missing-cause
@@ -209,6 +209,9 @@ fn turn_runner_reports_provider_cause_after_exhausted_maap_repairs() {
         )
     };
     let provider = SequencedProvider::new(vec![
+        Err(malformed()),
+        Err(malformed()),
+        Err(malformed()),
         Err(malformed()),
         Err(malformed()),
         Err(malformed()),
@@ -268,7 +271,12 @@ fn turn_runner_reports_provider_cause_after_exhausted_maap_repairs() {
         .unwrap();
 
     assert_eq!(execution.terminal_state, AgentTurnState::Failed);
-    assert_eq!(provider.requests().len(), 4);
+    assert_eq!(provider.requests().len(), 7);
+    let facts = execution.recovery_facts().unwrap();
+    assert_eq!(facts.attempt_limit, 5);
+    assert_eq!(facts.repair_calls_started, 5);
+    assert_eq!(facts.provider_calls_started, 6);
+    assert!(!facts.batch_planned);
     assert!(
         provider.requests()[1]
             .messages

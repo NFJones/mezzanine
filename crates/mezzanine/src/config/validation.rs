@@ -1820,6 +1820,14 @@ fn validate_provider_retry_config(root: &serde_json::Value) -> Vec<ConfigDiagnos
         return Vec::new();
     };
     let mut diagnostics = Vec::new();
+    if let Some(value) = agents.get("maap_repair_attempt_limit")
+        && let Err(error) = super::parse_maap_repair_attempt_limit(value)
+    {
+        diagnostics.push(ConfigDiagnostic {
+            path: "agents.maap_repair_attempt_limit".to_string(),
+            message: error.message().to_string(),
+        });
+    }
     if let Some(value) = agents.get("provider_error_retry_limit")
         && value
             .as_u64()

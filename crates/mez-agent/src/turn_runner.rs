@@ -22,16 +22,18 @@ use crate::{
 };
 
 /// Default number of ephemeral repairs accepted during one provider negotiation phase.
-pub const DEFAULT_MAAP_REPAIR_ATTEMPT_LIMIT: usize = 2;
+pub const DEFAULT_MAAP_REPAIR_ATTEMPT_LIMIT: usize = 5;
 
 /// Maximum provider interactions accepted during one canonical agent turn.
 pub const DEFAULT_AGENT_TURN_INTERACTION_LIMIT: usize = 16;
 
-/// Turn-wide bounds independent of phase-local MAAP repair accounting.
+/// Turn-wide bounds and the independent phase-local MAAP repair allowance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AgentTurnLimits {
     /// Maximum provider requests sent during one turn.
     pub max_provider_interactions: usize,
+    /// Corrective calls allowed per MAAP negotiation phase; zero disables them.
+    pub maap_repair_attempt_limit: usize,
     /// Maximum elapsed time for the complete turn, enforced by async adapters.
     pub timeout_ms: u64,
     /// Finite replacement retry budget and backoff, captured at dispatch.
@@ -50,6 +52,7 @@ impl Default for AgentTurnLimits {
     fn default() -> Self {
         Self {
             max_provider_interactions: DEFAULT_AGENT_TURN_INTERACTION_LIMIT,
+            maap_repair_attempt_limit: DEFAULT_MAAP_REPAIR_ATTEMPT_LIMIT,
             timeout_ms: crate::DEFAULT_AGENT_TURN_TIMEOUT_MS,
             provider_retry_policy: crate::DEFAULT_PROVIDER_RETRY_POLICY,
             provider_retry_attempt_offset: 0,
@@ -302,7 +305,7 @@ async fn run_agent_turn_inner<E: AgentTurnEnvironment>(
         environment.issue_actions_enabled(),
     );
     let mut negotiation =
-        AgentTurnNegotiation::new(request.clone(), DEFAULT_MAAP_REPAIR_ATTEMPT_LIMIT);
+        AgentTurnNegotiation::new(request.clone(), limits.maap_repair_attempt_limit);
     let mut provider_interactions = 0usize;
     let mut incomplete_retry_attempts = 0u64;
     let mut incomplete_sequence = limits.incomplete_sequence_active;

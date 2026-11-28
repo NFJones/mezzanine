@@ -474,6 +474,8 @@ pub(crate) struct RuntimeAgentComponent {
     agent_loop_continuations: BTreeMap<String, super::agent_state::RuntimeDeferredLoopContinuation>,
     /// Per-signature correction retry limit for failed model actions.
     agent_action_failure_retry_limit: usize,
+    /// Phase-local MAAP correction allowance for newly dispatched requests.
+    agent_maap_repair_attempt_limit: usize,
     /// Total wall-clock budget snapshotted when each new agent turn is created.
     agent_turn_timeout_ms: u64,
     /// Default native shell action deadline applied before dispatch.
@@ -1536,6 +1538,7 @@ impl RuntimeAgentComponent {
             agent_loop_limit,
             agent_peer_message_loop_limit,
             agent_action_failure_retry_limit,
+            agent_maap_repair_attempt_limit: mez_agent::DEFAULT_MAAP_REPAIR_ATTEMPT_LIMIT,
             agent_turn_timeout_ms,
             agent_native_shell_timeout_ms: mez_agent::DEFAULT_NATIVE_SHELL_TIMEOUT_MS,
             max_subagent_panes_per_window: DEFAULT_MAX_SUBAGENT_PANES_PER_WINDOW,
@@ -4856,6 +4859,16 @@ impl RuntimeSessionService {
     /// Replaces the bounded model-correction retry limit.
     pub(crate) fn set_agent_action_failure_retry_limit(&mut self, limit: usize) {
         self.agent.agent_action_failure_retry_limit = limit;
+    }
+
+    /// Returns the MAAP correction allowance, including zero to disable repair.
+    pub(crate) fn agent_maap_repair_attempt_limit(&self) -> usize {
+        self.agent.agent_maap_repair_attempt_limit
+    }
+
+    /// Applies the configured allowance to subsequent provider dispatches.
+    pub(crate) fn set_agent_maap_repair_attempt_limit(&mut self, limit: usize) {
+        self.agent.agent_maap_repair_attempt_limit = limit;
     }
 
     /// Returns the total wall-clock budget snapshotted for each new turn.

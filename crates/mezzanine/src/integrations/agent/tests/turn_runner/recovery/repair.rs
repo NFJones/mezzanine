@@ -844,17 +844,24 @@ fn turn_runner_settles_once_after_exhausted_malformed_apply_patch_hunk_repairs()
         issue_actions_enabled: true,
     };
 
+    let context = AgentContext::new(vec![ContextBlock {
+        source: ContextSourceKind::UserInstruction,
+        placement: mez_agent::ContextPlacement::ConversationAppend,
+        label: "user".to_string(),
+        content: "replace the note".to_string(),
+    }])
+    .unwrap();
     let execution = runner
-        .run_turn(
+        .run_turn_ref_with_allowed_actions(
             &mut ledger,
             turn,
-            AgentContext::new(vec![ContextBlock {
-                source: ContextSourceKind::UserInstruction,
-                placement: mez_agent::ContextPlacement::ConversationAppend,
-                label: "user".to_string(),
-                content: "replace the note".to_string(),
-            }])
-            .unwrap(),
+            &context,
+            None,
+            None,
+            mez_agent::AgentTurnLimits {
+                maap_repair_attempt_limit: 2,
+                ..Default::default()
+            },
         )
         .unwrap();
 
