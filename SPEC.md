@@ -11484,6 +11484,10 @@ scheduler continuation, request selection, instruction or model occurrence.
 Ordinary bookkeeping MUST carry these controls through saved and memory-source
 reconstruction. A crash before ordinary control persistence MAY conservatively
 retain a pin; descriptive historical mail alone MUST NOT authorize its release.
+Acknowledging a native input MUST NOT discard its verified transcript producer
+while the active turn can still publish a control for that occurrence. If the
+original producer is unavailable during bookkeeping, it MUST report and omit the
+unqualified release, preserving replay protection without stopping the session.
 Version-six nested checkpoints MUST retain peer intervals while their original
 raw occurrences remain, and older versions MUST keep unknown ancestry rather
 than manufacturing handoff evidence. Cold restoration MUST NOT export absence

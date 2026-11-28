@@ -239,9 +239,27 @@ async fn native_peer_retirement_refuses_substituted_occurrence_and_recovers_loca
 /// captured checkpoint of the live body.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_peer_retirement_is_exported_by_real_interrupted_bookkeeping() {
+    assert_interrupted_peer_bookkeeping(true).await;
+}
+
+/// Imported peers without a qualified origin must keep their replay protection
+/// without stopping the actor or preventing the rest of the turn from saving.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_peer_retirement_without_origin_does_not_stop_bookkeeping() {
+    assert_interrupted_peer_bookkeeping(false).await;
+}
+
+async fn assert_interrupted_peer_bookkeeping(retain_origin: bool) {
     let fixture = Fixture::new(true);
     let (handle, mut actor, recipient, turn) = native_receive::scene(&fixture).await;
     enable_replay(&mut actor, &turn);
+    // Real turns hold their admitted history across later native deliveries.
+    actor.service.set_checked_turn_history_for_tests(&turn);
+    let admitted_history = actor
+        .service
+        .agent_turn_history_source(&turn.turn_id)
+        .unwrap()
+        .clone();
     native_receive::accept(&mut actor, &recipient, &turn, "peer-bookkeeping-retirement").await;
     for expected in [
         CustodyWorkerStatus::NativeInputAwaitingAdoption,
@@ -257,34 +275,86 @@ async fn native_peer_retirement_is_exported_by_real_interrupted_bookkeeping() {
     let peer = peer_sequence(&actor, &turn);
     let primary = actor.service.session().clients()[0].id.clone();
     let store = actor.service.agent_transcript_store().unwrap().clone();
+    let original = store
+        .inspect(&turn.conversation_id)
+        .unwrap()
+        .into_iter()
+        .find(|row| {
+            matches!(
+                mez_agent::transcript::TranscriptContextEvent::from_transcript_content(
+                    &row.content
+                ),
+                Some(mez_agent::transcript::TranscriptContextEvent::NativePeerMessage { .. })
+            )
+        })
+        .unwrap();
+    let occurrence =
+        mez_agent::transcript::TranscriptContextRecord::from_transcript_content(&original.content)
+            .unwrap()
+            .unwrap()
+            .record()
+            .occurrence_id();
+    if !retain_origin {
+        // Simulate an inherited occurrence whose original row was outside the
+        // captured source window. It must not be re-authored by this turn.
+        actor
+            .service
+            .set_agent_turn_history_source(turn.turn_id.clone(), Some(admitted_history));
+        actor
+            .service
+            .set_agent_turn_imported_history_sequence_high_water(&turn.turn_id, peer.get());
+    }
     actor
         .service
         .execute_agent_shell_command(&primary, "/stop")
         .unwrap();
     let runner = tokio::spawn(actor.run());
     let (stop, persistence) = native_receive::writer(&handle);
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            handle.lifecycle_state().await.unwrap();
-            if store.inspect(&turn.conversation_id).is_ok_and(|rows| {
-                rows.iter().any(|row| {
-                    mez_agent::transcript::TranscriptPeerStateRecord::from_transcript_content(
-                        &row.content,
+    let rows =
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                handle.lifecycle_state().await.unwrap();
+                if let Ok(rows) = store.inspect(&turn.conversation_id) && rows.iter().any(|row| {
+                    matches!(
+                        mez_agent::transcript::TranscriptContextEvent::from_transcript_content(
+                            &row.content
+                        ),
+                        Some(mez_agent::transcript::TranscriptContextEvent::InterruptedTurn { .. })
                     )
-                    .ok()
-                    .flatten()
-                    .is_some_and(|control| {
-                        control.state().sequence() == peer.get() && !control.state().is_pending()
-                    })
-                })
-            }) {
-                break;
+                }) {
+                    break rows;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
+        })
+        .await
+        .unwrap();
+    let states = crate::storage::transcript::replay_epoch::qualify_peer_controls(
+        None,
+        &turn.conversation_id,
+        &rows,
+    )
     .unwrap();
+    assert_eq!(
+        states.iter().any(|state| state.occurrence() == occurrence
+            && state.sequence() == peer.get()
+            && !state.is_pending()),
+        retain_origin,
+        "only a release backed by the original source may qualify on replay"
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|row| {
+                mez_agent::transcript::TranscriptContextRecord::from_transcript_content(
+                    &row.content,
+                )
+                .unwrap()
+                .is_some_and(|record| record.record().occurrence_id() == occurrence)
+            })
+            .count(),
+        1,
+        "the release must refer to the committed native row, not a second copy"
+    );
     stop.store(true, Ordering::Release);
     persistence.await.unwrap();
     handle.shutdown().await.unwrap();

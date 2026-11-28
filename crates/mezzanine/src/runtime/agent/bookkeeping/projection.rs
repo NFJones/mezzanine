@@ -363,7 +363,8 @@ impl<'a> RuntimeTranscriptProjection<'a> {
         {
             let block = event.block();
             if block.source == ContextSourceKind::PeerMessage
-                && self.native_owned_peers.contains(&event.sequence().get())
+                && (self.native_owned_peers.contains(&event.sequence().get())
+                    || self.history_has_peer_origin(event.record().occurrence_id())?)
             {
                 continue;
             }
@@ -456,7 +457,8 @@ impl<'a> RuntimeTranscriptProjection<'a> {
         {
             let block = event.block();
             if block.source == ContextSourceKind::PeerMessage
-                && self.native_owned_peers.contains(&event.sequence().get())
+                && (self.native_owned_peers.contains(&event.sequence().get())
+                    || self.history_has_peer_origin(event.record().occurrence_id())?)
             {
                 continue;
             }
@@ -560,6 +562,15 @@ impl<'a> RuntimeTranscriptProjection<'a> {
         Ok(())
     }
 
+    /// A peer already backed by the original archive must not acquire a second
+    /// source row when ordinary bookkeeping resumes after native receipt cleanup.
+    fn history_has_peer_origin(&self, id: mez_agent::ContextBlockOccurrenceId) -> Result<bool> {
+        match self.history_source {
+            Some(source) => Ok(source.peer_control_origin(id)?.is_some()),
+            None => Ok(false),
+        }
+    }
+
     /// Captures actual producer lifecycle after exact source rows. Imported
     /// groups cannot borrow this turn's origin; mixed old/new groups require
     /// the original captured history to qualify that origin independently.
@@ -598,14 +609,16 @@ impl<'a> RuntimeTranscriptProjection<'a> {
                     .flatten(),
             };
             let Some(original) = original else {
-                if state.is_pending() {
-                    // Unqualified inherited source remains conservatively pinned
-                    // on import; it cannot export an original producer claim.
-                    continue;
+                // Do not export an unqualified release. Replay retains the
+                // original pin; unrelated rows can still be persisted.
+                if !state.is_pending() {
+                    eprintln!(
+                        "mez: peer release not persisted for turn {} (context sequence {}): original producer unavailable",
+                        turn.turn_id,
+                        state.sequence(),
+                    );
                 }
-                return Err(MezError::conflict(
-                    "released peer original producer is unavailable",
-                ));
+                continue;
             };
             let row = TranscriptEntry {
                 conversation_id: conversation.into(),

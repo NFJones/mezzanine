@@ -214,6 +214,21 @@ impl RuntimeSessionService {
                         work.source.sequence(),
                         &work.envelope,
                     );
+                    if let Some(mut history) =
+                        self.agent_turn_history_source(&work.turn.turn_id).cloned()
+                    {
+                        let row = work.projection.committed_row(&proof)?;
+                        crate::runtime::control::RuntimeAgentHistorySource::retain_committed_native_peer(
+                            &mut history,
+                            &work.target,
+                            &row,
+                            &self.agent_turn_contexts()[&work.turn.turn_id],
+                        )?;
+                        self.set_agent_turn_history_source(
+                            work.turn.turn_id.clone(),
+                            Some(history),
+                        );
+                    }
                 }
                 if let Some(receipt) = self.agent.received_peer_message_presentations.get_mut(id) {
                     receipt.durable_input = Some(NativeReceipt::Committed {

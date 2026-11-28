@@ -44,7 +44,7 @@ pub(crate) struct RuntimeAgentHistorySource {
     continued_rows_over_budget: bool,
     /// A conflicting original image fences only durable publication.
     continued_rows_conflict: Option<String>,
-    /// Exact peer producers learned from a checked continued-history read.
+    /// Exact peer producers learned from a checked read or joined native append.
     /// These descriptors grant no row custody, ACK or runtime handoff rights.
     peer_origins: BTreeMap<mez_agent::ContextBlockOccurrenceId, (String, String, String)>,
     /// Original legacy positions from the same leased row read.
@@ -135,6 +135,53 @@ impl RuntimeAgentHistorySource {
             ));
         }
         Ok(original.or_else(|| self.peer_origins.get(&id).cloned()))
+    }
+
+    /// Retains provenance from an exact joined native append without refreshing
+    /// the admitted replay base or granting another owner the source row.
+    pub(in crate::runtime) fn retain_committed_native_peer(
+        source: &mut Arc<Self>,
+        store: &crate::storage::transcript::AgentTranscriptStore,
+        row: &TranscriptEntry,
+        context: &mez_agent::AgentContext,
+    ) -> Result<()> {
+        use mez_agent::transcript::{TranscriptContextEvent, TranscriptContextRecord};
+
+        if source.store().as_ref() != Some(store) {
+            return Err(MezError::conflict("native peer transcript store changed"));
+        }
+        let record = TranscriptContextRecord::from_transcript_content(&row.content)?
+            .ok_or_else(|| MezError::conflict("committed native peer record is missing"))?;
+        let TranscriptContextEvent::NativePeerMessage { event } = record.event() else {
+            return Err(MezError::conflict("committed row is not a native peer"));
+        };
+        let id = record.record().occurrence_id();
+        let current = context
+            .chronology()
+            .iter()
+            .filter(|event| event.block().source == mez_agent::ContextSourceKind::PeerMessage)
+            .map(|event| (event.record().occurrence_id(), event.sequence().get()))
+            .collect::<BTreeMap<_, _>>();
+        if current.get(&id) != Some(&event.event_sequence) {
+            return Err(MezError::conflict(
+                "committed native peer occurrence changed",
+            ));
+        }
+        let producer = (
+            row.turn_id.clone(),
+            row.agent_id.clone(),
+            row.pane_id.clone(),
+        );
+        if source
+            .peer_control_origin(id)?
+            .is_some_and(|old| old != producer)
+        {
+            return Err(MezError::conflict("committed native peer producer changed"));
+        }
+        let source = Arc::make_mut(source);
+        source.peer_origins.retain(|id, _| current.contains_key(id));
+        source.peer_origins.insert(id, producer);
+        Ok(())
     }
 
     /// A correcting prompt keeps the interrupted source's store and policy, but
