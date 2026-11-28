@@ -2719,6 +2719,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mez-wire"
+version = "0.5.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tokio-util",
+]
+
+[[package]]
 name = "mezzanine"
 version = "0.5.1"
 dependencies = [
@@ -2740,6 +2749,7 @@ dependencies = [
  "mez-core",
  "mez-mux",
  "mez-terminal",
+ "mez-wire",
  "portable-pty",
  "rand",
  "reqwest",

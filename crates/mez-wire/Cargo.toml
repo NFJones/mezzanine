@@ -1,0 +1,25 @@
+[package]
+name = "mez-wire"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+categories.workspace = true
+description = "Strict bounded wire framing and duplicate-safe JSON decoding for Mezzanine"
+documentation.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+default = []
+# Additive, off-by-default Tokio codec adapter for framed transports.
+tokio-codec = ["dep:tokio-util"]
+
+[dependencies]
+serde = "1"
+serde_json = "1"
+tokio-util = { version = "0.7", features = ["codec"], optional = true }

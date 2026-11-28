@@ -1,16 +1,35 @@
-//! Tokio codec implementation for protocol frames.
+//! Tokio codec adapter over the `mez-wire` leaf.
 //!
-//! The codec performs incremental decoding without consuming partial input and
-//! enforces independent finite header and configured body limits before waiting
-//! for oversized peer input. Each header scan examines at most 8 KiB.
+//! The byte framing, incremental decoding, and codec policy live in the
+//! dependency-free leaf. This product adapter preserves the historical
+//! `MezError` boundary for constructor, encoder, and decoder failures so all
+//! framed-transport callers keep their exact error kinds, `io_kind()` access,
+//! and conversion paths.
 
-use tokio_util::bytes::{BufMut, BytesMut};
+use tokio_util::bytes::BytesMut;
 use tokio_util::codec::{Decoder, Encoder};
 
 use crate::error::MezError;
 
-use super::types::{ProtocolFrame, ProtocolFrameCodec};
-use super::wire::{decode_frame_incremental, encode_frame};
+use mez_wire::ProtocolFrame;
+
+/// Tokio codec for bounded content-length protocol frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProtocolFrameCodec {
+    /// Retained leaf codec performing all length enforcement and framing I/O.
+    inner: mez_wire::ProtocolFrameCodec,
+}
+
+impl ProtocolFrameCodec {
+    /// Creates a frame codec with a maximum allowed body length.
+    ///
+    /// Returns an invalid-arguments error when the limit is zero.
+    pub fn new(max_content_length: usize) -> crate::Result<Self> {
+        mez_wire::ProtocolFrameCodec::new(max_content_length)
+            .map_err(crate::MezError::from)
+            .map(|inner| Self { inner })
+    }
+}
 
 impl Decoder for ProtocolFrameCodec {
     /// Defines the Item type used by this subsystem.
@@ -33,12 +52,7 @@ impl Decoder for ProtocolFrameCodec {
         &mut self,
         src: &mut BytesMut,
     ) -> std::result::Result<Option<Self::Item>, Self::Error> {
-        let Some((frame, consumed)) = decode_frame_incremental(src, self.max_content_length)?
-        else {
-            return Ok(None);
-        };
-        let _ = src.split_to(consumed);
-        Ok(Some(frame))
+        self.inner.decode(src).map_err(crate::MezError::from)
     }
 }
 
@@ -59,12 +73,6 @@ impl Encoder<ProtocolFrame> for ProtocolFrameCodec {
         item: ProtocolFrame,
         dst: &mut BytesMut,
     ) -> std::result::Result<(), Self::Error> {
-        if item.body.len() > self.max_content_length {
-            return Err(MezError::invalid_args(
-                "protocol frame body exceeds configured limit",
-            ));
-        }
-        dst.put_slice(&encode_frame(&item));
-        Ok(())
+        self.inner.encode(item, dst).map_err(crate::MezError::from)
     }
 }

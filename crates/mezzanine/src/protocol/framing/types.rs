@@ -1,30 +1,9 @@
-//! Protocol frame and renderer data types.
+//! Visible frame renderer data types.
 //!
-//! These types are shared by wire codecs and visible frame rendering while the
-//! implementation details remain in focused sibling modules.
+//! Byte framing types moved to the `mez-wire` leaf; this module retains only
+//! the overflow policy and template context used by product rendering.
 
 use std::collections::BTreeMap;
-
-use crate::error::{MezError, Result};
-
-/// Decoded content-length protocol frame.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProtocolFrame {
-    /// MIME-style content type advertised in the frame header.
-    pub content_type: String,
-    /// UTF-8 body carried by the frame.
-    pub body: String,
-}
-
-/// Tokio codec for bounded content-length protocol frames.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ProtocolFrameCodec {
-    /// Stores the max content length value for this data structure.
-    ///
-    /// The field is part of the structured state exchanged across this module
-    /// boundary and should remain aligned with the owning type invariant.
-    pub(super) max_content_length: usize,
-}
 
 /// Overflow policy for visible frame template rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,39 +66,5 @@ impl Default for FrameContext {
     /// on duplicated control-flow logic.
     fn default() -> Self {
         Self::new()
-    }
-}
-
-impl ProtocolFrame {
-    /// Creates a frame from a content type and UTF-8 body.
-    pub fn new(content_type: impl Into<String>, body: impl Into<String>) -> Self {
-        Self {
-            content_type: content_type.into(),
-            body: body.into(),
-        }
-    }
-}
-
-impl ProtocolFrameCodec {
-    /// Creates a frame codec with a maximum allowed body length.
-    ///
-    /// Returns an invalid-arguments error when the limit is zero.
-    pub fn new(max_content_length: usize) -> Result<Self> {
-        if max_content_length == 0 {
-            return Err(MezError::invalid_args(
-                "protocol frame codec max content length must be greater than zero",
-            ));
-        }
-        Ok(Self { max_content_length })
-    }
-
-    /// Returns the maximum configured body length for this codec.
-    #[cfg(test)]
-    #[allow(
-        dead_code,
-        reason = "test-only adapter retained for focused boundary coverage"
-    )]
-    pub fn max_content_length(self) -> usize {
-        self.max_content_length
     }
 }

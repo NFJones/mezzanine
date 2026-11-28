@@ -53,6 +53,24 @@ impl From<mez_agent::ProviderErrorKind> for MezErrorKind {
     }
 }
 
+impl From<mez_wire::MezWireError> for MezError {
+    fn from(error: mez_wire::MezWireError) -> Self {
+        match error.kind() {
+            mez_wire::MezWireErrorKind::InvalidArgs => {
+                Self::new(MezErrorKind::InvalidArgs, error.message())
+            }
+            mez_wire::MezWireErrorKind::Io => match error.io_kind() {
+                Some(io_kind) => {
+                    let mut converted = Self::new(MezErrorKind::Io, error.message());
+                    converted.io_kind = Some(io_kind);
+                    converted
+                }
+                None => Self::new(MezErrorKind::Io, error.message()),
+            },
+        }
+    }
+}
+
 impl From<mez_agent::SchedulerError> for MezError {
     fn from(error: mez_agent::SchedulerError) -> Self {
         match error.kind() {
