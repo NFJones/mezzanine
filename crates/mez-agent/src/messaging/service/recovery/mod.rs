@@ -12,6 +12,8 @@ use std::sync::atomic::Ordering;
 
 use super::*;
 
+mod settlement;
+
 /// Shared worst-case metadata scratch for one source, ACK input and chunk reader.
 pub const MESSAGE_STORAGE_RECOVERY_SCRATCH_METADATA: usize = 2 * 1024 * 1024;
 
@@ -275,7 +277,7 @@ impl MessageStorageRecovery {
         acknowledgements: impl IntoIterator<Item = (u32, u64)>,
         read: impl FnOnce(MessageAcceptanceDecodeLimits) -> Result<MessageAcceptanceMetadata>,
     ) -> Result<()> {
-        self.restore_retired_acknowledged_inner(sequence, acknowledgements, read, false)
+        self.restore_retired_acknowledged_inner(sequence, acknowledgements, read, false, None)
     }
 
     /// Observes native-attributed retired history without restoring a native
@@ -290,7 +292,26 @@ impl MessageStorageRecovery {
         acknowledgements: impl IntoIterator<Item = (u32, u64)>,
         read: impl FnOnce(MessageAcceptanceDecodeLimits) -> Result<MessageAcceptanceMetadata>,
     ) -> Result<()> {
-        self.restore_retired_acknowledged_inner(sequence, acknowledgements, read, true)
+        self.restore_retired_acknowledged_inner(sequence, acknowledgements, read, true, None)
+    }
+
+    /// Observes physically retired NON-native terminal history only after the
+    /// trusted port independently qualifies every original terminal/release
+    /// journal and the physical retirement record. All slots must be ACKed or
+    /// exactly released terminals. No mail, endpoint or offer is reconstructed.
+    pub fn restore_retired_terminal(
+        &mut self,
+        record: MessageStorageRecoveredRecord,
+        acknowledgements: impl IntoIterator<Item = (u32, u64)>,
+        read: impl FnOnce(MessageAcceptanceDecodeLimits) -> Result<MessageAcceptanceMetadata>,
+    ) -> Result<()> {
+        self.restore_retired_acknowledged_inner(
+            record.sequence,
+            acknowledgements,
+            read,
+            false,
+            Some(&record),
+        )
     }
 
     fn restore_retired_acknowledged_inner(
@@ -299,6 +320,7 @@ impl MessageStorageRecovery {
         acknowledgements: impl IntoIterator<Item = (u32, u64)>,
         read: impl FnOnce(MessageAcceptanceDecodeLimits) -> Result<MessageAcceptanceMetadata>,
         native: bool,
+        terminal_record: Option<&MessageStorageRecoveredRecord>,
     ) -> Result<()> {
         if self.failed {
             return Err(unavailable());
@@ -325,21 +347,34 @@ impl MessageStorageRecovery {
             {
                 return Err(unavailable());
             }
-            let mut seen = vec![false; count];
-            for (index, clock) in acknowledgements {
-                let slot = seen.get_mut(index as usize).ok_or_else(unavailable)?;
-                if *slot
-                    || source
-                        .envelope()
-                        .ttl_ms
-                        .is_some_and(|ttl| source.accepted_at_ms().saturating_add(ttl) < clock)
-                {
+            if let Some(record) = terminal_record {
+                let slots = settlement::validate(
+                    record,
+                    count,
+                    source.accepted_at_ms(),
+                    source.envelope().ttl_ms,
+                    acknowledgements,
+                )?;
+                if record.terminal_observations.is_empty() || slots.pending() {
                     return Err(unavailable());
                 }
-                *slot = true;
-            }
-            if seen.iter().any(|slot| !slot) {
-                return Err(unavailable());
+            } else {
+                let mut seen = vec![false; count];
+                for (index, clock) in acknowledgements {
+                    let slot = seen.get_mut(index as usize).ok_or_else(unavailable)?;
+                    if *slot
+                        || source
+                            .envelope()
+                            .ttl_ms
+                            .is_some_and(|ttl| source.accepted_at_ms().saturating_add(ttl) < clock)
+                    {
+                        return Err(unavailable());
+                    }
+                    *slot = true;
+                }
+                if seen.iter().any(|slot| !slot) {
+                    return Err(unavailable());
+                }
             }
             if let Some(domain) = source.custody_clock_domain() {
                 let policy = self
@@ -397,82 +432,19 @@ impl MessageStorageRecovery {
         {
             return Err(unavailable());
         }
-        let mut offered = vec![None; count];
-        let mut acknowledged = vec![false; count];
-        // A genuine endpoint clock can roll back before acceptance, including
-        // to zero. Durable source-bound selection, not clock ordering, proves
-        // the offer; only the original TTL's upper boundary constrains it.
-        for (slot, clock) in acknowledgements {
-            let slot = slot as usize;
-            if slot >= count
-                || acknowledged[slot]
-                || source
-                    .envelope()
-                    .ttl_ms
-                    .is_some_and(|ttl| source.accepted_at_ms().saturating_add(ttl) < clock)
-            {
-                return Err(unavailable());
-            }
-            acknowledged[slot] = true;
-            offered[slot] = Some(clock);
-        }
-        if record.expired_receipt && record.expiry_observed_at_ms.is_none() {
-            return Err(unavailable());
-        }
-        let mut terminal = vec![None; count];
-        for (slot, reason, observed_at_ms) in &record.terminal_observations {
-            let slot = *slot as usize;
-            if slot >= count
-                || acknowledged[slot]
-                || terminal[slot].is_some()
-                || match reason {
-                    DeliveryTerminalReason::Expired => source.envelope().ttl_ms.is_none_or(|ttl| {
-                        source.accepted_at_ms().saturating_add(ttl) >= *observed_at_ms
-                    }),
-                    DeliveryTerminalReason::RecipientRetired => {
-                        *observed_at_ms < source.accepted_at_ms()
-                    }
-                }
-            {
-                return Err(unavailable());
-            }
-            terminal[slot] = Some(MessageDeliveryTerminalSnapshot {
-                reason: *reason,
-                observed_at_ms: *observed_at_ms,
-                released: false,
-            });
-        }
-        if record.terminal_releases.is_empty() != record.horizon_observed_at_ms.is_none() {
-            return Err(unavailable());
-        }
-        for index in &record.terminal_releases {
-            let value = terminal
-                .get_mut(*index as usize)
-                .and_then(Option::as_mut)
-                .ok_or_else(unavailable)?;
-            if value.released
-                || record.horizon_observed_at_ms.is_none_or(|clock| {
-                    clock.saturating_sub(value.observed_at_ms) < MESSAGE_TERMINAL_HANDOFF_MS
-                })
-            {
-                return Err(unavailable());
-            }
-            value.released = true;
-        }
-        for index in &record.terminal_consumptions {
-            let value = terminal
-                .get_mut(*index as usize)
-                .and_then(Option::as_mut)
-                .ok_or_else(unavailable)?;
-            if value.released {
-                return Err(unavailable());
-            }
-            value.released = true;
-        }
-        let pending = acknowledged
-            .iter()
-            .zip(&terminal)
-            .any(|(ack, terminal)| !*ack && terminal.is_none_or(|value| !value.released));
+        let slots = settlement::validate(
+            &record,
+            count,
+            source.accepted_at_ms(),
+            source.envelope().ttl_ms,
+            acknowledgements,
+        )?;
+        let pending = slots.pending();
+        let settlement::Slots {
+            offered,
+            acknowledged,
+            terminal,
+        } = slots;
         let domain = source.custody_clock_domain();
         let scope = policy.scope.clone();
         if let Some(domain) = domain {

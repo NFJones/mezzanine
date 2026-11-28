@@ -146,6 +146,7 @@ struct RetiredPort {
     acks: Vec<(u32, u64)>,
     swallow: bool,
     native: bool,
+    terminal: Option<MessageStorageRecoveredRecord>,
     observer: Option<MessagePayloadObserver>,
 }
 
@@ -155,7 +156,9 @@ impl MessageStorageRecoveryStore for RetiredPort {
         let read = |limits| {
             crate::messaging::decode_message_acceptance_metadata(self.source.as_slice(), limits)
         };
-        let result = if self.native {
+        let result = if let Some(record) = self.terminal.take() {
+            target.restore_retired_terminal(record, self.acks.clone(), read)
+        } else if self.native {
             target.restore_retired_acknowledged_native(1, self.acks.clone(), read)
         } else {
             target.restore_retired_acknowledged(1, self.acks.clone(), read)
@@ -220,7 +223,78 @@ fn retired_port() -> RetiredPort {
         acks: vec![(0, 10)],
         swallow: false,
         native: false,
+        terminal: None,
         observer: None,
+    }
+}
+
+/// The separate trusted native-history port never creates mail or restores an
+/// endpoint. Product tests, not this lower test port, qualify actual c1 proofs.
+#[test]
+fn recovery_retired_terminal_requires_exact_complete_releases() {
+    for case in 0..12 {
+        let mut port = retired_port();
+        port.acks.clear();
+        let mut record = MessageStorageRecoveredRecord {
+            sequence: 1,
+            source_sha256: [0; 32],
+            expired_receipt: true,
+            expiry_observed_at_ms: Some(111),
+            terminal_observations: vec![(0, DeliveryTerminalReason::Expired, 111)],
+            terminal_releases: vec![0],
+            terminal_consumptions: vec![],
+            horizon_observed_at_ms: Some(111 + MESSAGE_TERMINAL_HANDOFF_MS),
+        };
+        match case {
+            1 => {
+                record.terminal_releases.clear();
+                record.horizon_observed_at_ms = None;
+            }
+            2 => record.horizon_observed_at_ms = Some(110 + MESSAGE_TERMINAL_HANDOFF_MS),
+            3 => record.terminal_releases.push(0),
+            4 => record.terminal_consumptions.push(0),
+            5 => record
+                .terminal_observations
+                .push(record.terminal_observations[0]),
+            6 => port.acks.push((0, 10)),
+            7 => record.terminal_releases[0] = 1,
+            8 => record.expiry_observed_at_ms = None,
+            9 => {
+                record.terminal_observations[0].2 = 110;
+                record.expiry_observed_at_ms = Some(110);
+            }
+            10 => {
+                port.swallow = true;
+                record.terminal_releases.clear();
+                record.horizon_observed_at_ms = None;
+            }
+            11 => {
+                record.terminal_releases.clear();
+                record.horizon_observed_at_ms = None;
+                record.terminal_consumptions.push(0);
+            }
+            _ => (),
+        }
+        port.terminal = Some(record);
+        let result = MessageService::recover_storage_custody(
+            &MessageStorageScope::default(),
+            Default::default(),
+            16,
+            1024 * 1024,
+            &mut port,
+        );
+        assert_eq!(result.is_ok(), case == 0 || case == 11, "case {case}");
+        if let Ok(service) = result {
+            assert_eq!(service.next_sequence, 2);
+            assert!(service.pending.is_empty());
+            assert!(service.queued_by_sequence.is_empty());
+            assert!(service.accepted_messages.is_empty());
+            assert!(service.discover_agents().is_empty());
+        }
+        assert_eq!(
+            port.observer.unwrap().snapshot().unwrap(),
+            MessagePayloadUsage::default()
+        );
     }
 }
 

@@ -112,12 +112,19 @@ impl MessageService {
                         },
                         observed_at_ms: commit.identity.observed_at_ms,
                         released: false,
+                        settled_by: None,
                     });
                 }
                 MessageTerminalKind::HorizonRelease | MessageTerminalKind::SenderConsumption => {
                     // Every exact Some before-image was validated above.
                     if let Some(value) = terminal[*index as usize].as_mut() {
                         value.released = true;
+                        value.settled_by = Some(match commit.identity.kind {
+                            MessageTerminalKind::HorizonRelease => {
+                                MessageTerminalSettledBy::HorizonRelease
+                            }
+                            _ => MessageTerminalSettledBy::SenderConsumption,
+                        });
                     }
                 }
             }

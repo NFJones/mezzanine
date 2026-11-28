@@ -21,6 +21,7 @@ enum Mode {
     Inspect,
     Stage,
     ReclaimAcknowledged,
+    ReclaimSettled,
 }
 
 /// Exact read provenance survives observer/worker loss and repeated refusal.
@@ -134,6 +135,24 @@ impl MmpCustodyRoot {
         )
     }
 
+    /// Extends the atomic boundary to fully released NON-native terminal
+    /// sources. ACK-only/native entrypoints retain their narrower contracts.
+    pub(crate) fn start_settled_source_reclamation(
+        &self,
+        service: &MessageService,
+        sequence: u64,
+        encoded_bytes_limit: usize,
+        rewrite_bytes: usize,
+    ) -> Result<()> {
+        self.start_retirement_analysis(
+            service,
+            sequence,
+            Some(encoded_bytes_limit),
+            Some(rewrite_bytes),
+            Mode::ReclaimSettled,
+        )
+    }
+
     fn start_retirement_analysis(
         &self,
         service: &MessageService,
@@ -169,7 +188,7 @@ impl MmpCustodyRoot {
                     .map_err(lower_error)
             })
             .transpose()?;
-        let encoding = (mode == Mode::ReclaimAcknowledged).then(|| {
+        let encoding = matches!(mode, Mode::ReclaimAcknowledged | Mode::ReclaimSettled).then(|| {
             service.reserve_source_preservation_staging(
                 &input,
                 crate::storage::mmp_custody::retirement_inspection::acknowledged::WRITE_BUFFER_BYTES,
@@ -267,6 +286,11 @@ impl MmpCustodyRoot {
                     let changed = match mode {
                         Mode::Stage => owned.persist_retirement_preparation(prepared)?,
                         Mode::ReclaimAcknowledged => owned.reclaim_acknowledged_source(
+                            prepared,
+                            sequence,
+                            encoding.as_deref().ok_or_else(ownership_error)?,
+                        )?,
+                        Mode::ReclaimSettled => owned.reclaim_settled_source(
                             prepared,
                             sequence,
                             encoding.as_deref().ok_or_else(ownership_error)?,

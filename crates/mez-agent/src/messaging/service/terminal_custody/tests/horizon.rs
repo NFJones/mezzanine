@@ -83,7 +83,8 @@ fn horizon_requires_exact_positive_before_releasing_source_and_last_proof() {
             MessageDeliveryTerminalSnapshot {
                 reason: DeliveryTerminalReason::Expired,
                 observed_at_ms: 16,
-                released: false
+                released: false,
+                settled_by: None,
             }
         )]
     );

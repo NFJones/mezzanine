@@ -220,7 +220,58 @@ impl<'a> Port<'a> {
             let acks = &evidence.history.acknowledgements;
             let start = acks.partition_point(|ack| ack.sequence < sequence);
             let end = acks.partition_point(|ack| ack.sequence <= sequence);
+            let values = &evidence.history.terminal_observations;
+            let terminal_start = values.partition_point(|value| value.sequence < sequence);
+            let terminal_end = values.partition_point(|value| value.sequence <= sequence);
+            let terminals = &values[terminal_start..terminal_end];
+            let record = MessageStorageRecoveredRecord {
+                sequence,
+                source_sha256: occurrence.digest,
+                expired_receipt: saved.is_some_and(|row| row.delivery.status == "expired"),
+                expiry_observed_at_ms,
+                horizon_observed_at_ms: terminals
+                    .iter()
+                    .filter_map(|v| v.release_observed_at_ms)
+                    .max(),
+                terminal_releases: terminals
+                    .iter()
+                    .filter(|v| v.release_observed_at_ms.is_some())
+                    .map(|v| v.binding_index)
+                    .collect(),
+                terminal_observations: terminals
+                    .iter()
+                    .map(|v| (v.binding_index, v.reason, v.observed_at_ms))
+                    .collect(),
+                terminal_consumptions: terminals
+                    .iter()
+                    .filter(|v| v.sender_consumed)
+                    .map(|v| v.binding_index)
+                    .collect(),
+            };
             if occurrence.retired {
+                if self
+                    .store
+                    .retired_source_has_terminals(&transaction, sequence)?
+                {
+                    let limits = target.decode_limits().map_err(lower_error)?;
+                    let (source, digest, _) = self
+                        .store
+                        .read_retired_metadata_in_snapshot(&transaction, sequence, limits)?
+                        .ok_or_else(|| invalid("retired terminal source is missing"))?;
+                    if digest != occurrence.digest {
+                        return Err(invalid("retired terminal source changed"));
+                    }
+                    target
+                        .restore_retired_terminal(
+                            record,
+                            acks[start..end]
+                                .iter()
+                                .map(|ack| (ack.binding_index, ack.offered_at_ms)),
+                            |_| Ok(source),
+                        )
+                        .map_err(lower_error)?;
+                    continue;
+                }
                 if expiry_observed_at_ms.is_some()
                     || saved.is_some_and(|row| row.delivery.status == "expired")
                     || evidence
@@ -293,52 +344,7 @@ impl<'a> Port<'a> {
             }
             target
                 .restore_original(
-                    MessageStorageRecoveredRecord {
-                        sequence,
-                        source_sha256: occurrence.digest,
-                        expired_receipt: saved.is_some_and(|row| row.delivery.status == "expired"),
-                        expiry_observed_at_ms,
-                        horizon_observed_at_ms: {
-                            let values = &evidence.history.terminal_observations;
-                            let start = values.partition_point(|value| value.sequence < sequence);
-                            let end = values.partition_point(|value| value.sequence <= sequence);
-                            values[start..end]
-                                .iter()
-                                .filter_map(|value| value.release_observed_at_ms)
-                                .max()
-                        },
-                        terminal_releases: {
-                            let values = &evidence.history.terminal_observations;
-                            let start = values.partition_point(|value| value.sequence < sequence);
-                            let end = values.partition_point(|value| value.sequence <= sequence);
-                            values[start..end]
-                                .iter()
-                                .filter(|value| value.release_observed_at_ms.is_some())
-                                .map(|value| value.binding_index)
-                                .collect()
-                        },
-                        terminal_observations: {
-                            let values = &evidence.history.terminal_observations;
-                            let start = values.partition_point(|value| value.sequence < sequence);
-                            let end = values.partition_point(|value| value.sequence <= sequence);
-                            values[start..end]
-                                .iter()
-                                .map(|value| {
-                                    (value.binding_index, value.reason, value.observed_at_ms)
-                                })
-                                .collect()
-                        },
-                        terminal_consumptions: {
-                            let values = &evidence.history.terminal_observations;
-                            let start = values.partition_point(|value| value.sequence < sequence);
-                            let end = values.partition_point(|value| value.sequence <= sequence);
-                            values[start..end]
-                                .iter()
-                                .filter(|value| value.sender_consumed)
-                                .map(|value| value.binding_index)
-                                .collect()
-                        },
-                    },
+                    record,
                     acks[start..end]
                         .iter()
                         .map(|ack| (ack.binding_index, ack.offered_at_ms)),

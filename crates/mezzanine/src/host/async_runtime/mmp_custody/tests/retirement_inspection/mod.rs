@@ -4,6 +4,7 @@ use super::*;
 
 mod acknowledged;
 mod durable_preparation;
+mod settled;
 
 /// Test-only independent materialization from actual original storage. Both the
 /// native-input and sender-handoff boundaries share this preservation oracle;

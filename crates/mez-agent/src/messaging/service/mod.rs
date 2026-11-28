@@ -19,7 +19,7 @@ use mez_core::ids::{AgentId, IdFactory, PaneId, StableId, WindowId};
 use super::error::{MessageError, MessageErrorKind, Result};
 use super::outcomes::{
     DeliveryTerminalReason, MESSAGE_TERMINAL_HANDOFF_MS, MessageDeliveryOutcome,
-    MessageDeliveryTerminalSnapshot,
+    MessageDeliveryTerminalSnapshot, MessageTerminalSettledBy,
 };
 use super::pending_limits::PendingDeliveryLimits;
 

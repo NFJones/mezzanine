@@ -429,6 +429,7 @@ impl MmpCustodyStore {
                         reason: DeliveryTerminalReason::Expired,
                         observed_at_ms: actual.observed_at_ms,
                         released: false,
+                        settled_by: None,
                     },
                 });
             }
@@ -447,6 +448,7 @@ impl MmpCustodyStore {
                         reason: DeliveryTerminalReason::RecipientRetired,
                         observed_at_ms: actual.observed_at_ms,
                         released: false,
+                        settled_by: None,
                     },
                 });
             }

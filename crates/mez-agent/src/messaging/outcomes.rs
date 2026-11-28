@@ -40,6 +40,7 @@ pub struct MessageDeliveryOutcome {
 
 /// Fixed-size state held in a pre-reserved slot, independently of replay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "MessageTerminalSnapshotWire")]
 pub struct MessageDeliveryTerminalSnapshot {
     /// First terminal reason; later events cannot replace it.
     pub reason: DeliveryTerminalReason,
@@ -48,4 +49,51 @@ pub struct MessageDeliveryTerminalSnapshot {
     /// The exact sender consumed it, or its finite handoff horizon elapsed.
     /// This is explicitly not an application delivery acknowledgement.
     pub released: bool,
+    /// How this slot settled, exactly matching `released`. A horizon release
+    /// ages an unretrieved outcome out after the finite handoff window; a
+    /// sender consumption records the actual original sender's canonical
+    /// handoff. Unset while `released` is false; the pair is stable across
+    /// snapshots and cold restore and never becomes an ACK.
+    pub settled_by: Option<MessageTerminalSettledBy>,
+}
+
+/// Exact settled evidence kind for one terminal slot. Serialized forms are
+/// part of the durable snapshot contract; unknown kinds fail closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MessageTerminalSettledBy {
+    /// The finite handoff horizon elapsed without sender consumption.
+    HorizonRelease,
+    /// The actual original sender consumed the terminal handoff canonically.
+    SenderConsumption,
+}
+
+/// Serialized wire form of [`MessageDeliveryTerminalSnapshot`]. Decode is
+/// fail-closed: [`TryFrom`] rejects any snapshot whose `released` flag and
+/// `settled_by` evidence contradict each other, so a stored or restored
+/// snapshot can never carry an inconsistent settlement pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageTerminalSnapshotWire {
+    pub reason: DeliveryTerminalReason,
+    pub observed_at_ms: u64,
+    pub released: bool,
+    pub settled_by: Option<MessageTerminalSettledBy>,
+}
+
+impl TryFrom<MessageTerminalSnapshotWire> for MessageDeliveryTerminalSnapshot {
+    type Error = super::MessageError;
+
+    fn try_from(value: MessageTerminalSnapshotWire) -> Result<Self, Self::Error> {
+        if value.released == value.settled_by.is_some() {
+            Ok(Self {
+                reason: value.reason,
+                observed_at_ms: value.observed_at_ms,
+                released: value.released,
+                settled_by: value.settled_by,
+            })
+        } else {
+            Err(super::MessageError::invalid_state(
+                "MMP terminal snapshot released/settled_by contradiction",
+            ))
+        }
+    }
 }

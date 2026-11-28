@@ -167,9 +167,20 @@ impl MmpCustodyStore {
                         .binary_search_by_key(&key, |value| (value.sequence, value.binding_index));
                     if found.ok().is_none_or(|i| {
                         let actual = &history.terminal_observations[i];
+                        // A settled checkpoint must carry the exact settled
+                        // kind the journal evidence proves. An unreleased slot
+                        // may legitimately lag behind the journal; a released
+                        // one may never claim a different settlement kind.
+                        let proven_kind = if actual.release_observed_at_ms.is_some() {
+                            Some(mez_agent::messaging::MessageTerminalSettledBy::HorizonRelease)
+                        } else if actual.sender_consumed {
+                            Some(mez_agent::messaging::MessageTerminalSettledBy::SenderConsumption)
+                        } else {
+                            None
+                        };
                         actual.reason != terminal.reason
                             || actual.observed_at_ms != terminal.observed_at_ms
-                            || (terminal.released && !actual.released())
+                            || (terminal.settled_by.is_some() && terminal.settled_by != proven_kind)
                     }) {
                         return Err(invalid("terminal outcome needs durable recovery evidence"));
                     }

@@ -539,6 +539,7 @@ fn snapshot_terminal_bits_without_a_durable_journal_are_refused() {
         reason: mez_agent::messaging::DeliveryTerminalReason::RecipientRetired,
         observed_at_ms: 20,
         released: false,
+        settled_by: None,
     });
     checkpoint.validate_storage_snapshot().unwrap();
     let error = fence

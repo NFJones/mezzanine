@@ -23,7 +23,7 @@ pub use error::{MessageError, MessageErrorKind, Result};
 pub use json::delivery_batch_json;
 pub use outcomes::{
     DeliveryTerminalReason, MESSAGE_TERMINAL_HANDOFF_MS, MessageDeliveryOutcome,
-    MessageDeliveryTerminalSnapshot,
+    MessageDeliveryTerminalSnapshot, MessageTerminalSettledBy,
 };
 pub use pending_limits::PendingDeliveryLimits;
 pub use requests::{

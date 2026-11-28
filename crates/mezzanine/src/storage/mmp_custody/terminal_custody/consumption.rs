@@ -58,6 +58,7 @@ fn decode(bytes: &[u8], store_id: &[u8]) -> Result<HandoffConsumption> {
             reason,
             observed_at_ms,
             released: false,
+            settled_by: None,
         },
         canonical,
     })

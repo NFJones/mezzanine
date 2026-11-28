@@ -157,9 +157,15 @@ impl MessageService {
                 if let Some(outcome) = terminal {
                     // Saturating subtraction avoids overflow at u64::MAX and
                     // does not renew the horizon on wall-clock rollback.
-                    if now_ms.saturating_sub(outcome.observed_at_ms) >= MESSAGE_TERMINAL_HANDOFF_MS
+                    // First settlement wins: an already settled slot keeps
+                    // its exact recorded kind even while a sibling recipient
+                    // keeps this occurrence pending.
+                    if !outcome.released
+                        && now_ms.saturating_sub(outcome.observed_at_ms)
+                            >= MESSAGE_TERMINAL_HANDOFF_MS
                     {
                         outcome.released = true;
+                        outcome.settled_by = Some(MessageTerminalSettledBy::HorizonRelease);
                     }
                     continue;
                 }
@@ -180,6 +186,7 @@ impl MessageService {
                         reason,
                         observed_at_ms: now_ms,
                         released: false,
+                        settled_by: None,
                     });
                     changed += 1;
                 }
@@ -368,7 +375,10 @@ impl MessageService {
                 ));
             }
             let changed = !terminal.released;
-            terminal.released = true;
+            if changed {
+                terminal.released = true;
+                terminal.settled_by = Some(MessageTerminalSettledBy::SenderConsumption);
+            }
             changed
         };
         self.release_completed_pending()?;

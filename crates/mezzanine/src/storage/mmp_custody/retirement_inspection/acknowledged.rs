@@ -14,6 +14,7 @@ use mez_agent::messaging::{
 
 const MAGIC: &[u8; 8] = b"MMPRET01";
 const NATIVE_MAGIC: &[u8; 8] = b"MMPRET02";
+const TERMINAL_MAGIC: &[u8; 8] = b"MMPRET03";
 const HEADER: usize = 80;
 const MAX_RETIRED_RECORD_BYTES: usize = 128 * 1024 + HEADER;
 // Includes <=64 bounded keys, digest vectors and CustodyWrite descriptors that
@@ -115,6 +116,27 @@ impl OwnedCustodyStore<'_> {
         sequence: u64,
         encoding: &MessageSourcePreservationReservation,
     ) -> Result<bool> {
+        self.reclaim_source(candidate, sequence, encoding, false)
+    }
+
+    /// Shares every transactional preservation check, but permits exact released
+    /// terminal slots in an explicitly NON-native source. Journals remain intact.
+    pub(crate) fn reclaim_settled_source(
+        &mut self,
+        candidate: &SourceRetirementCandidate,
+        sequence: u64,
+        encoding: &MessageSourcePreservationReservation,
+    ) -> Result<bool> {
+        self.reclaim_source(candidate, sequence, encoding, true)
+    }
+
+    fn reclaim_source(
+        &mut self,
+        candidate: &SourceRetirementCandidate,
+        sequence: u64,
+        encoding: &MessageSourcePreservationReservation,
+        allow_terminal: bool,
+    ) -> Result<bool> {
         self.revalidate()?;
         let reservation = candidate.rewrite.as_ref().ok_or_else(unavailable)?;
         let plan = self.store_mut().acceptance_plan(0)?;
@@ -132,7 +154,8 @@ impl OwnedCustodyStore<'_> {
             .iter()
             .find(|s| s.sequence == sequence)
             .ok_or_else(unavailable)?;
-        if source.acknowledged_recipients != source.recipient_count
+        let terminal = source.acknowledged_recipients != source.recipient_count;
+        if (terminal && !allow_terminal)
             || source.pending_native_journal_references != 0
             || source.unsettled_recipients != 0
         {
@@ -182,6 +205,9 @@ impl OwnedCustodyStore<'_> {
             return Ok(false);
         }
         let native = !non_native(&metadata);
+        if terminal && native {
+            return Ok(false);
+        }
         let native_count = (0..metadata.recipient_bindings().len())
             .filter(|index| metadata.native_recipient(*index).is_some())
             .count();
@@ -239,7 +265,13 @@ impl OwnedCustodyStore<'_> {
         }
         let preserved = preserved_rows(store, &transaction, &prefix)?;
         let mut value = Vec::with_capacity(bytes);
-        value.extend_from_slice(if native { NATIVE_MAGIC } else { MAGIC });
+        value.extend_from_slice(if terminal {
+            TERMINAL_MAGIC
+        } else if native {
+            NATIVE_MAGIC
+        } else {
+            MAGIC
+        });
         value.extend_from_slice(&store.store_id);
         value.extend_from_slice(&(state.generation as u64 + 1).to_le_bytes());
         value.extend_from_slice(&state.watermark.to_le_bytes());
@@ -283,7 +315,7 @@ impl OwnedCustodyStore<'_> {
             || after.source_evidence.sha256 != source.source_evidence.sha256
             || after.source_evidence.encoded_bytes != source.source_evidence.encoded_bytes
             || after.recipient_count != source.recipient_count
-            || after.acknowledged_recipients != after.recipient_count
+            || after.acknowledged_recipients != source.acknowledged_recipients
             || after.unsettled_recipients != 0
             || after.native_journal_references != source.native_journal_references
             || after.pending_native_journal_references != 0
@@ -300,6 +332,24 @@ impl OwnedCustodyStore<'_> {
 }
 
 impl MmpCustodyStore {
+    /// Fixed-size format selector only. The enclosing snapshot must also run the
+    /// complete checksum/physical/source parser before relying on its answer.
+    pub(in crate::storage::mmp_custody) fn retired_source_has_terminals(
+        &self,
+        transaction: &rusqlite::Transaction<'_>,
+        sequence: u64,
+    ) -> Result<bool> {
+        let magic: Option<Vec<u8>> = transaction
+            .query_row(
+                "SELECT substr(value,1,8) FROM records WHERE key=?1",
+                [key(sequence)],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(database_error)?;
+        Ok(magic.as_deref() == Some(TERMINAL_MAGIC.as_slice()))
+    }
+
     /// Reads only the sealed retired representation under one original snapshot.
     /// Coexisting source rows, changed physical allocation, future generation,
     /// mismatched native/legacy classification or malformed evidence refuse.
@@ -316,7 +366,9 @@ impl MmpCustodyStore {
         };
         if value.len() < HEADER
             || value.len() > MAX_RETIRED_RECORD_BYTES
-            || (&value[..8] != MAGIC && &value[..8] != NATIVE_MAGIC)
+            || (&value[..8] != MAGIC
+                && &value[..8] != NATIVE_MAGIC
+                && &value[..8] != TERMINAL_MAGIC)
             || value[8..24] != self.store_id
         {
             return Err(unavailable());
@@ -362,7 +414,7 @@ impl MmpCustodyStore {
         let metadata = evidence.into_metadata();
         self.validate_decoded_source(transaction, sequence, &metadata)?;
         if !metadata.has_native_binding_record()
-            || (non_native(&metadata) != (&value[..8] == MAGIC))
+            || (non_native(&metadata) != (&value[..8] != NATIVE_MAGIC))
         {
             return Err(unavailable());
         }

@@ -396,6 +396,10 @@ fn validate(s: &MessageServiceSnapshot, bound: bool) -> Result<()> {
                 .as_ref()
                 .is_some_and(|b| row.sequence > b.sequence_watermark)
             || row.delivery.queued_recipients != count
+            || row
+                .terminal
+                .iter()
+                .any(|terminal| terminal.is_some_and(|t| t.released != t.settled_by.is_some()))
             || row.pending
                 != row
                     .acknowledged
