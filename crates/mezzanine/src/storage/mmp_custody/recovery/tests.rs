@@ -3,7 +3,7 @@
 use mez_agent::messaging::{
     Envelope, MessageAcceptanceWriteOutcome, MessageAcknowledgementCommit,
     MessageAcknowledgementWriteOutcome, MessageNativeIncarnation, MessageScope, MessageService,
-    MessageStorageScope, Recipient, SenderIdentity,
+    MessageStorageScope, MessageTerminalWriteOutcome, Recipient, SenderIdentity,
 };
 
 use super::*;
@@ -66,6 +66,17 @@ impl Scene {
 
     /// Commits an immutable original with a body large enough to span chunks.
     fn accept(&mut self, store: &mut MmpCustodyStore, id: &str) -> u64 {
+        self.accept_with_ttl(store, id, None)
+    }
+
+    /// Accepts the same original with an explicit acceptance-relative TTL so
+    /// real expiry and horizon eligibility can be exercised end to end.
+    fn accept_with_ttl(
+        &mut self,
+        store: &mut MmpCustodyStore,
+        id: &str,
+        ttl_ms: Option<u64>,
+    ) -> u64 {
         let envelope = Envelope {
             protocol: "mmp/1",
             id: id.into(),
@@ -74,7 +85,7 @@ impl Scene {
             sender: self.sender.clone(),
             recipient: Recipient::Agent(self.target.agent_id.clone()),
             correlation_id: None,
-            ttl_ms: None,
+            ttl_ms,
             content_type: "text/plain".into(),
             payload: "x".repeat(80_000),
             extension_fields: vec![],
@@ -542,6 +553,127 @@ fn snapshot_terminal_bits_without_a_durable_journal_are_refused() {
         settled_by: None,
     });
     checkpoint.validate_storage_snapshot().unwrap();
+    let error = fence
+        .bind_store(&mut store)
+        .unwrap()
+        .qualify_recovery_checkpoint(checkpoint, limits())
+        .err()
+        .unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("terminal outcome needs durable recovery evidence")
+    );
+}
+
+/// A real horizon-release journal must qualify a lagging unreleased checkpoint,
+/// prove the exact released kind for a matching checkpoint, and refuse the
+/// opposite settlement kind. Journal rows come from the actual lower
+/// expiry/release writers through the real store port, never forged bytes.
+#[test]
+fn horizon_release_journal_qualifies_lagging_and_kind_matched_checkpoints() {
+    let fixture = Fixture::new();
+    let fence = RootOwnership::acquire(&fixture.0).unwrap();
+    let mut store = MmpCustodyStore::open(&fixture.0, "original-session").unwrap();
+    let mut scene = Scene::new();
+    scene.accept_with_ttl(&mut store, "first", Some(5));
+    let scope = scene.scope.clone();
+    {
+        let mut owned = fence.bind_store(&mut store).unwrap();
+        let plan = owned.terminal_plan().unwrap();
+        let observe = scene
+            .service
+            .prepare_storage_expiry(&scope, 16, usize::MAX)
+            .unwrap()
+            .unwrap();
+        let write = scene
+            .service
+            .begin_storage_terminal_write(&observe, &scope)
+            .unwrap();
+        let MessageTerminalWriteOutcome::Committed(commit) =
+            write.persist(&mut owned.terminal_port(&plan, &scope))
+        else {
+            panic!("expiry observation must commit")
+        };
+        scene.service.publish_terminal(&commit).unwrap();
+    }
+    let mut checkpoint = scene.capture(&mut store, &fence);
+    let release_at = 16 + mez_agent::messaging::MESSAGE_TERMINAL_HANDOFF_MS;
+    {
+        let mut owned = fence.bind_store(&mut store).unwrap();
+        let plan = owned.terminal_plan().unwrap();
+        let release = scene
+            .service
+            .prepare_storage_horizon_release(&scope, release_at, usize::MAX)
+            .unwrap()
+            .unwrap();
+        let write = scene
+            .service
+            .begin_storage_terminal_write(&release, &scope)
+            .unwrap();
+        let MessageTerminalWriteOutcome::Committed(commit) =
+            write.persist(&mut owned.terminal_port(&plan, &scope))
+        else {
+            panic!("horizon release must commit")
+        };
+        scene.service.publish_terminal(&commit).unwrap();
+    }
+    assert!(
+        checkpoint.storage_snapshot.as_ref().unwrap().sources[0].terminal[0]
+            .as_ref()
+            .unwrap()
+            .settled_by
+            .is_none()
+    );
+    drop(scene);
+    drop(store);
+    drop(fence);
+    let fence = RootOwnership::acquire(&fixture.0).unwrap();
+    let mut store = MmpCustodyStore::open(&fixture.0, "original-session").unwrap();
+    // A genuinely unreleased checkpoint may lag behind the real release row.
+    {
+        let evidence = fence
+            .bind_store(&mut store)
+            .unwrap()
+            .qualify_recovery_checkpoint(checkpoint.clone(), limits())
+            .unwrap();
+        let observed = &evidence.history.terminal_observations[0];
+        assert_eq!((observed.sequence, observed.binding_index), (1, 0));
+        assert_eq!(
+            observed.reason,
+            mez_agent::messaging::DeliveryTerminalReason::Expired
+        );
+        assert_eq!(observed.observed_at_ms, 16);
+        assert_eq!(observed.release_observed_at_ms, Some(release_at));
+        assert!(!observed.sender_consumed);
+    }
+    // The exact proven kind qualifies; the opposite kind is refused.
+    {
+        let row = Arc::get_mut(&mut checkpoint).unwrap();
+        row.storage_snapshot.as_mut().unwrap().sources[0].pending = false;
+        row.storage_snapshot.as_mut().unwrap().sources[0].terminal[0] =
+            Some(mez_agent::messaging::MessageDeliveryTerminalSnapshot {
+                reason: mez_agent::messaging::DeliveryTerminalReason::Expired,
+                observed_at_ms: 16,
+                released: true,
+                settled_by: Some(mez_agent::messaging::MessageTerminalSettledBy::HorizonRelease),
+            });
+    }
+    fence
+        .bind_store(&mut store)
+        .unwrap()
+        .qualify_recovery_checkpoint(checkpoint.clone(), limits())
+        .unwrap();
+    {
+        let row = Arc::get_mut(&mut checkpoint).unwrap();
+        row.storage_snapshot.as_mut().unwrap().sources[0].terminal[0] =
+            Some(mez_agent::messaging::MessageDeliveryTerminalSnapshot {
+                reason: mez_agent::messaging::DeliveryTerminalReason::Expired,
+                observed_at_ms: 16,
+                released: true,
+                settled_by: Some(mez_agent::messaging::MessageTerminalSettledBy::SenderConsumption),
+            });
+    }
     let error = fence
         .bind_store(&mut store)
         .unwrap()

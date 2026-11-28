@@ -2,6 +2,7 @@
 //! Fixture callback success tests the contract, never physical durability.
 
 use super::*;
+use crate::messaging;
 
 /// Only the actual trusted callback seals a proof; the descriptive record alone
 /// has no constructor for a consumption ticket or canonical positive.
@@ -64,6 +65,10 @@ fn canonical_sender_consumption_requires_separate_write_and_original_adoption() 
     assert!(terminal.released);
     assert_eq!(terminal.observed_at_ms, 16);
     assert_eq!(terminal.reason, DeliveryTerminalReason::Expired);
+    assert_eq!(
+        terminal.settled_by,
+        Some(messaging::MessageTerminalSettledBy::SenderConsumption)
+    );
     assert!(!row.acknowledged.lock().unwrap()[0]);
     assert_eq!(*row.horizon_observed_at_ms.lock().unwrap(), None);
     assert!(

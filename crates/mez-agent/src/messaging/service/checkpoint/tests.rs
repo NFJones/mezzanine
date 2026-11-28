@@ -1,6 +1,7 @@
 //! Cold-reference checkpoint capture and structural refusal at the lower boundary.
 
 use super::*;
+use crate::messaging;
 
 /// Minimal actual lower storage port; committed original bytes are irrelevant to
 /// capture's no-payload invariant and product tests verify real SQLite digests.
@@ -207,6 +208,68 @@ fn checkpoint_rejects_inconsistent_versions_bindings_slots_and_registry() {
     let mut downgraded = good;
     downgraded.schema_version = 9;
     assert!(MessageService::from_snapshot_state(&downgraded).is_err());
+}
+
+/// Typed checkpoint validation must reject every released/settled_by
+/// contradiction before pending accounting, while accepting the coherent pair.
+#[test]
+fn checkpoint_rejects_contradictory_released_and_settled_pairs() {
+    let (service, scope, _, _) = scene();
+    let good = capture(&service, &scope);
+    let base = messaging::MessageDeliveryTerminalSnapshot {
+        reason: messaging::DeliveryTerminalReason::Expired,
+        observed_at_ms: 16,
+        released: false,
+        settled_by: None,
+    };
+    let mut coherent = good.clone();
+    coherent.storage_snapshot.as_mut().unwrap().sources[0].pending = false;
+    coherent.storage_snapshot.as_mut().unwrap().sources[0].terminal[0] =
+        Some(messaging::MessageDeliveryTerminalSnapshot {
+            released: true,
+            settled_by: Some(messaging::MessageTerminalSettledBy::HorizonRelease),
+            ..base
+        });
+    assert!(coherent.validate_storage_snapshot().is_ok());
+    let mut cases = Vec::new();
+    let mut released_without_kind = good.clone();
+    released_without_kind
+        .storage_snapshot
+        .as_mut()
+        .unwrap()
+        .sources[0]
+        .pending = false;
+    released_without_kind
+        .storage_snapshot
+        .as_mut()
+        .unwrap()
+        .sources[0]
+        .terminal[0] = Some(messaging::MessageDeliveryTerminalSnapshot {
+        released: true,
+        settled_by: None,
+        ..base
+    });
+    cases.push(released_without_kind);
+    for settled_by in [
+        Some(messaging::MessageTerminalSettledBy::HorizonRelease),
+        Some(messaging::MessageTerminalSettledBy::SenderConsumption),
+    ] {
+        let mut unreleased_with_kind = good.clone();
+        unreleased_with_kind
+            .storage_snapshot
+            .as_mut()
+            .unwrap()
+            .sources[0]
+            .terminal[0] = Some(messaging::MessageDeliveryTerminalSnapshot {
+            released: false,
+            settled_by,
+            ..base
+        });
+        cases.push(unreleased_with_kind);
+    }
+    for candidate in cases {
+        assert!(candidate.validate_storage_snapshot().is_err());
+    }
 }
 
 /// Captures stay in the same finite metadata total through worker verification
