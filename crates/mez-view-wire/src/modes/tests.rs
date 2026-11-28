@@ -131,3 +131,18 @@ fn wire_modes_elapsed_phase_preserves_modes_and_saturates() {
         assert_eq!(actual, original);
     }
 }
+
+/// The shared parity fixture pins exact mode bytes across boundaries.
+const PARITY_VIEW: &str = r#"{"lines":["plain"],"line_style_spans":[[]],"cursor":{"row":1,"column":7,"visible":false,"style":"bar","blink":false,"blink_interval_ms":123,"private":"discard"},"output_modes":{"bracketed_paste":true,"focus_events":true,"alternate_screen":true,"application_keypad":false,"host_mouse_reporting":true,"animation_refresh_interval_ms":42,"private":"discard"}}"#;
+
+const PARITY_MODES_BYTES: &str = r#"{"cursor":{"row":1,"column":7,"visible":false,"style":"bar","blink":false,"blink_interval_ms":123},"output_modes":{"application_keypad":false,"bracketed_paste":true,"focus_events":true,"alternate_screen":true,"host_mouse_reporting":true,"animation_refresh_interval_ms":42}}"#;
+
+#[test]
+fn wire_modes_serialization_bytes_are_pinned() {
+    let view: serde_json::Value = serde_json::from_str(PARITY_VIEW).unwrap();
+    let modes = parse_view_output_modes(&view).unwrap().unwrap();
+    assert_eq!(
+        output_modes_view_value(modes).to_string(),
+        PARITY_MODES_BYTES
+    );
+}

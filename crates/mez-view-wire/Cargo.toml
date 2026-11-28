@@ -15,6 +15,6 @@ rust-version.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 mez-mux = { path = "../mez-mux", version = "0.5.1" }
 mez-terminal = { path = "../mez-terminal", version = "0.5.1" }

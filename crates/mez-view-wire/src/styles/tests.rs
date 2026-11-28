@@ -159,3 +159,17 @@ fn wire_styles_reject_invalid_explicit_colors_and_offsets() {
         assert!(parse_terminal_style_span_row(&row).is_err());
     }
 }
+
+/// The shared parity fixture pins exact style bytes across boundaries.
+const PARITY_STYLE_ROWS: &str = r#"[[{"start":0,"length":8,"rendition":{"bold":true,"dim":false,"italic":false,"underline":false,"double_underline":false,"strikethrough":false,"inverse":true,"hidden":false,"foreground":{"kind":"indexed","index":7},"background":null}},{"start":2,"length":2,"rendition":{"bold":false,"dim":false,"italic":true,"underline":false,"double_underline":false,"strikethrough":false,"inverse":false,"hidden":false,"foreground":{"kind":"rgb","red":1,"green":2,"blue":255},"background":{"kind":"indexed","index":3}}}]]"#;
+
+#[test]
+fn wire_styles_serialization_bytes_are_pinned() {
+    let decoded = bounded_style_rows(
+        &serde_json::from_str::<serde_json::Value>(PARITY_STYLE_ROWS).unwrap(),
+        1,
+        8,
+    )
+    .unwrap();
+    assert_eq!(style_rows_value(&decoded).to_string(), PARITY_STYLE_ROWS);
+}

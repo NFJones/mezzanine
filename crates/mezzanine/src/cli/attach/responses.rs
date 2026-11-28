@@ -573,4 +573,17 @@ mod tests {
         let (restored_lines, _) = restored.with_iroh_status(false, TerminalIrohStatusQuality::Poor);
         assert_eq!(restored_lines, ["base dn tail"]);
     }
+
+    /// The shared parity fixture pins exact style bytes through the local
+    /// attach decode path, matching the leaf and outbound boundaries.
+    #[test]
+    fn terminal_step_style_decode_bytes_are_pinned() {
+        let rows = serde_json::from_str::<serde_json::Value>("[[{\"start\":0,\"length\":8,\"rendition\":{\"bold\":true,\"dim\":false,\"italic\":false,\"underline\":false,\"double_underline\":false,\"strikethrough\":false,\"inverse\":true,\"hidden\":false,\"foreground\":{\"kind\":\"indexed\",\"index\":7},\"background\":null}}]]").unwrap();
+        let decoded = parse_terminal_style_span_row(&rows[0]).expect("parity rows should decode");
+        let serialized = crate::host::terminal::wire_styles::style_rows_value(&[decoded]);
+        assert_eq!(
+            serialized.to_string(),
+            "[[{\"start\":0,\"length\":8,\"rendition\":{\"bold\":true,\"dim\":false,\"italic\":false,\"underline\":false,\"double_underline\":false,\"strikethrough\":false,\"inverse\":true,\"hidden\":false,\"foreground\":{\"kind\":\"indexed\",\"index\":7},\"background\":null}}]]"
+        );
+    }
 }
