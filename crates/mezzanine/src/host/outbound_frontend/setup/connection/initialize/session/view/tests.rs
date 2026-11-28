@@ -109,11 +109,11 @@ fn outbound_view_styles_are_bounded_and_metadata_free() {
 /// mode projections, matching the leaf and local attach boundaries.
 #[test]
 fn outbound_view_projection_bytes_are_pinned() {
-    let body = r#"{"result":{"view":{"lines":["x"],"line_style_spans":[[{"start":0,"length":8,"rendition":{"bold":true,"dim":false,"italic":false,"underline":false,"double_underline":false,"strikethrough":false,"inverse":true,"hidden":false,"foreground":{"kind":"indexed","index":7},"background":null}}]],"cursor":{"row":1,"column":7,"visible":false,"style":"bar","blink":false,"blink_interval_ms":123},"output_modes":{"application_keypad":false,"bracketed_paste":true,"focus_events":true,"alternate_screen":true,"host_mouse_reporting":true,"animation_refresh_interval_ms":42}}}}"#;
+    let body = r#"{"result":{"view":{"lines":["x"],"line_style_spans":[[{"start":0,"length":8,"rendition":{"bold":true,"dim":false,"italic":false,"underline":false,"double_underline":false,"strikethrough":false,"inverse":true,"hidden":false,"foreground":{"kind":"indexed","index":7},"background":null}},{"start":2,"length":2,"rendition":{"bold":false,"dim":false,"italic":true,"underline":false,"double_underline":false,"strikethrough":false,"inverse":false,"hidden":false,"foreground":{"kind":"rgb","red":1,"green":2,"blue":255},"background":{"kind":"indexed","index":3}}}]],"cursor":{"row":1,"column":7,"visible":false,"style":"bar","blink":false,"blink_interval_ms":123},"output_modes":{"application_keypad":false,"bracketed_paste":true,"focus_events":true,"alternate_screen":true,"host_mouse_reporting":true,"animation_refresh_interval_ms":42}}}}"#;
     let styles = project_view_styles(body, 1, 8).unwrap();
     assert_eq!(
         styles.to_string(),
-        "[[{\"start\":0,\"length\":8,\"rendition\":{\"bold\":true,\"dim\":false,\"italic\":false,\"underline\":false,\"double_underline\":false,\"strikethrough\":false,\"inverse\":true,\"hidden\":false,\"foreground\":{\"kind\":\"indexed\",\"index\":7},\"background\":null}}]]"
+        "[[{\"start\":0,\"length\":8,\"rendition\":{\"bold\":true,\"dim\":false,\"italic\":false,\"underline\":false,\"double_underline\":false,\"strikethrough\":false,\"inverse\":true,\"hidden\":false,\"foreground\":{\"kind\":\"indexed\",\"index\":7},\"background\":null}},{\"start\":2,\"length\":2,\"rendition\":{\"bold\":false,\"dim\":false,\"italic\":true,\"underline\":false,\"double_underline\":false,\"strikethrough\":false,\"inverse\":false,\"hidden\":false,\"foreground\":{\"kind\":\"rgb\",\"red\":1,\"green\":2,\"blue\":255},\"background\":{\"kind\":\"indexed\",\"index\":3}}}]]"
     );
     let modes = project_view_modes(body, 8, 2).unwrap();
     assert_eq!(

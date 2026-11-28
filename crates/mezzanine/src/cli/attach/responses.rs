@@ -575,15 +575,24 @@ mod tests {
     }
 
     /// The shared parity fixture pins exact style bytes through the local
-    /// attach decode path, matching the leaf and outbound boundaries.
+    /// attach response path, matching the leaf and outbound boundaries. One
+    /// identical style+mode payload flows through the real client-frame
+    /// decoder; both decoded rows and mode bytes match the other boundaries.
     #[test]
     fn terminal_step_style_decode_bytes_are_pinned() {
-        let rows = serde_json::from_str::<serde_json::Value>("[[{\"start\":0,\"length\":8,\"rendition\":{\"bold\":true,\"dim\":false,\"italic\":false,\"underline\":false,\"double_underline\":false,\"strikethrough\":false,\"inverse\":true,\"hidden\":false,\"foreground\":{\"kind\":\"indexed\",\"index\":7},\"background\":null}}]]").unwrap();
-        let decoded = parse_terminal_style_span_row(&rows[0]).expect("parity rows should decode");
-        let serialized = crate::host::terminal::wire_styles::style_rows_value(&[decoded]);
+        let body = r#"{"result":{"view":{"lines":["x"],"line_style_spans":[[{"start":0,"length":8,"rendition":{"bold":true,"dim":false,"italic":false,"underline":false,"double_underline":false,"strikethrough":false,"inverse":true,"hidden":false,"foreground":{"kind":"indexed","index":7},"background":null}},{"start":2,"length":2,"rendition":{"bold":false,"dim":false,"italic":true,"underline":false,"double_underline":false,"strikethrough":false,"inverse":false,"hidden":false,"foreground":{"kind":"rgb","red":1,"green":2,"blue":255},"background":{"kind":"indexed","index":3}}}]],"cursor":{"row":1,"column":7,"visible":false,"style":"bar","blink":false,"blink_interval_ms":123},"output_modes":{"application_keypad":false,"bracketed_paste":true,"focus_events":true,"alternate_screen":true,"host_mouse_reporting":true,"animation_refresh_interval_ms":42}}}}"#;
+        let frame = terminal_step_response_client_frame(body)
+            .unwrap()
+            .expect("parity view should decode");
+        let serialized =
+            crate::host::terminal::wire_styles::style_rows_value(&frame.line_style_spans);
         assert_eq!(
             serialized.to_string(),
-            "[[{\"start\":0,\"length\":8,\"rendition\":{\"bold\":true,\"dim\":false,\"italic\":false,\"underline\":false,\"double_underline\":false,\"strikethrough\":false,\"inverse\":true,\"hidden\":false,\"foreground\":{\"kind\":\"indexed\",\"index\":7},\"background\":null}}]]"
+            "[[{\"start\":0,\"length\":8,\"rendition\":{\"bold\":true,\"dim\":false,\"italic\":false,\"underline\":false,\"double_underline\":false,\"strikethrough\":false,\"inverse\":true,\"hidden\":false,\"foreground\":{\"kind\":\"indexed\",\"index\":7},\"background\":null}},{\"start\":2,\"length\":2,\"rendition\":{\"bold\":false,\"dim\":false,\"italic\":true,\"underline\":false,\"double_underline\":false,\"strikethrough\":false,\"inverse\":false,\"hidden\":false,\"foreground\":{\"kind\":\"rgb\",\"red\":1,\"green\":2,\"blue\":255},\"background\":{\"kind\":\"indexed\",\"index\":3}}}]]"
+        );
+        assert_eq!(
+            crate::host::terminal::wire_modes::output_modes_view_value(frame.modes).to_string(),
+            "{\"cursor\":{\"row\":1,\"column\":7,\"visible\":false,\"style\":\"bar\",\"blink\":false,\"blink_interval_ms\":123},\"output_modes\":{\"application_keypad\":false,\"bracketed_paste\":true,\"focus_events\":true,\"alternate_screen\":true,\"host_mouse_reporting\":true,\"animation_refresh_interval_ms\":42}}"
         );
     }
 }
