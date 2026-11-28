@@ -6,6 +6,7 @@ members = [
     "crates/mez-mux",
     "crates/mez-terminal",
     "crates/mez-wire",
+    "crates/mez-view-wire",
 ]
 resolver = "3"
 

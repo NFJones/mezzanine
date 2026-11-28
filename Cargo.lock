@@ -2719,6 +2719,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mez-view-wire"
+version = "0.5.1"
+dependencies = [
+ "mez-mux",
+ "mez-terminal",
+ "serde_json",
+]
+
+[[package]]
 name = "mez-wire"
 version = "0.5.1"
 dependencies = [
@@ -2749,6 +2758,7 @@ dependencies = [
  "mez-core",
  "mez-mux",
  "mez-terminal",
+ "mez-view-wire",
  "mez-wire",
  "portable-pty",
  "rand",

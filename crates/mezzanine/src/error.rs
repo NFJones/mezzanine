@@ -71,6 +71,16 @@ impl From<mez_wire::MezWireError> for MezError {
     }
 }
 
+impl From<mez_view_wire::MezViewWireError> for MezError {
+    fn from(error: mez_view_wire::MezViewWireError) -> Self {
+        match error.kind() {
+            mez_view_wire::MezViewWireErrorKind::InvalidState => {
+                Self::invalid_state(error.message())
+            }
+        }
+    }
+}
+
 impl From<mez_agent::SchedulerError> for MezError {
     fn from(error: mez_agent::SchedulerError) -> Self {
         match error.kind() {
