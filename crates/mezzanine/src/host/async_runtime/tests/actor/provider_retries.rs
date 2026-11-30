@@ -1641,6 +1641,7 @@ async fn async_actor_repairs_malformed_maap_output_without_transport_retry() {
         .build()
         .unwrap();
 
+    let repair_limit = mez_agent::DEFAULT_MAAP_REPAIR_ATTEMPT_LIMIT.max(1);
     let client = async {
         let failure_batch = || {
             let mut batch = RuntimeEventBatch::new();
@@ -1656,7 +1657,7 @@ async fn async_actor_repairs_malformed_maap_output_without_transport_retry() {
             }));
             batch
         };
-        for attempt in 1..=2 {
+        for attempt in 1..=repair_limit {
             handle
                 .record_claimed_agent_provider_task_for_tests(expected_turn.clone(), 1)
                 .await
@@ -1696,7 +1697,7 @@ async fn async_actor_repairs_malformed_maap_output_without_transport_retry() {
                 && event.block().label == "MAAP repair scheduled"
         })
         .collect::<Vec<_>>();
-    assert_eq!(repair_events.len(), 2);
+    assert_eq!(repair_events.len(), repair_limit);
     assert!(
         repair_events[0]
             .block()

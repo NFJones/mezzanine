@@ -8,8 +8,9 @@ use super::super::ownership::RootOwnership;
 use super::*;
 use mez_agent::messaging::{
     Envelope, MessageAcceptanceDecodeLimits, MessageAcceptanceWriteOutcome, MessageScope,
-    MessageService, MessageServiceSnapshot, MessageTerminalCommit, MessageTerminalTicket,
-    MessageTerminalUncertain, MessageTerminalWriteOutcome, Recipient, SenderIdentity,
+    MessageService, MessageServiceSnapshot, MessageTerminalCommit, MessageTerminalSettledBy,
+    MessageTerminalTicket, MessageTerminalUncertain, MessageTerminalWriteOutcome, Recipient,
+    SenderIdentity,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -333,10 +334,11 @@ fn expiry_reopen_restores_actual_first_observation_and_rejects_forged_release() 
         "source bytes cannot restore raw identities"
     );
     let mut forged = snapshot;
-    forged.storage_snapshot.as_mut().unwrap().sources[0].terminal[0]
+    let forged_terminal = forged.storage_snapshot.as_mut().unwrap().sources[0].terminal[0]
         .as_mut()
-        .unwrap()
-        .released = true;
+        .unwrap();
+    forged_terminal.released = true;
+    forged_terminal.settled_by = Some(MessageTerminalSettledBy::HorizonRelease);
     forged.storage_snapshot.as_mut().unwrap().sources[0].pending = false;
     // The negative control is structurally valid: only original journal
     // qualification can reject this fabricated durable release claim.
