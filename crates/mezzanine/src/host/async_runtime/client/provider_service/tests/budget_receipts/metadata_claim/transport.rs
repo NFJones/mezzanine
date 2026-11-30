@@ -90,8 +90,9 @@ async fn qualify_metadata_transport(mcp: bool, skills: bool, rejected_sends: boo
     .await;
     let (handle, mut actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
     let history = actor.retain_history_workers_for_tests();
-    let control = async {
-        let exercise = std::panic::AssertUnwindSafe(async {
+    // Keep the large exercise out of the unwind adapter and the joined fixture.
+    let control = Box::pin(async {
+        let exercise = std::panic::AssertUnwindSafe(Box::pin(async {
                 let mut events = RuntimeEventBatch::new();
                 events.push(RuntimeEvent::AgentProvider(AgentProviderEvent::Completed {
                     agent_id: AgentId::opaque(dispatch.turn.agent_id.clone()).unwrap(),
@@ -149,11 +150,12 @@ async fn qualify_metadata_transport(mcp: bool, skills: bool, rejected_sends: boo
                     assert_eq!(phase.execute(&handle, work).await.unwrap().failed, 0);
                 }
                 handle.queue_runtime_side_effects(other).await.unwrap();
-            }).catch_unwind().await;
+            })).catch_unwind().await;
         handle.shutdown().await.unwrap();
         exercise
-    };
-    let (exercise, mut exit) = tokio::join!(control, actor.run());
+    });
+    let actor = Box::pin(async move { Box::new(actor.run().await) });
+    let (exercise, mut exit) = tokio::join!(control, actor);
     let joined = tokio::time::timeout(Duration::from_secs(10), history.join()).await;
     exit.service.terminate_all_pane_processes().unwrap();
     let settled = exit

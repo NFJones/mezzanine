@@ -97,6 +97,7 @@ fn run_with_root_selector<W: Write>(
                 "bootstrap manifest does not match the requested harness",
             ));
         }
+        crate::integrations::bootstrap::installer::install_product_catalog()?;
         let selected = select_root(&args.harness, args.root.as_deref())?;
         let home = select_home()?;
         let root = &selected.path;

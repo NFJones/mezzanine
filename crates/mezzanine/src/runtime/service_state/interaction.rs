@@ -122,28 +122,7 @@ pub(crate) enum MouseResizeDragState {
     },
 }
 
-/// Carries Runtime Command Binding state for this subsystem.
-///
-/// The type keeps related data explicit so callers can inspect and move
-/// structured runtime state without parsing display text.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RuntimeCommandBinding {
-    /// Stores the notation value for this data structure.
-    ///
-    /// The field is part of the structured state exchanged across this module
-    /// boundary and should remain aligned with the owning type invariant.
-    pub notation: String,
-    /// Stores the command value for this data structure.
-    ///
-    /// The field is part of structured state exchanged across this module
-    /// boundary and should remain aligned with the owning type invariant.
-    pub command: String,
-    /// Stores the source layer value for this data structure.
-    ///
-    /// The field is part of the structured state exchanged across this module
-    /// boundary and should remain aligned with the owning type invariant.
-    pub source_layer: String,
-}
+pub(crate) use mez_settings::frames::RuntimeCommandBinding;
 
 /// Identifies runtime subsystem families affected by one prepared configuration change.
 ///

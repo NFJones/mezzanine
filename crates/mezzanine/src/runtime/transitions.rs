@@ -67,17 +67,7 @@ impl fmt::Debug for ClientClipboardWrite {
     }
 }
 
-/// Stable identity for one adapter-owned pane process instance.
-///
-/// Pane ids may be reused while an older async worker is still shutting down.
-/// The generation distinguishes those overlapping ownership lifetimes.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct PaneProcessInstance {
-    /// Pane whose process is owned by the adapter.
-    pub pane_id: String,
-    /// Monotonic runtime-assigned process generation.
-    pub generation: u64,
-}
+pub use mez_managed_handoff::PaneProcessInstance;
 
 /// One I/O operation targeted to an exact adapter-owned pane process.
 #[derive(Debug, Clone, PartialEq, Eq)]

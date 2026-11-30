@@ -1,0 +1,26 @@
+[package]
+name = "mez-presentation"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+categories.workspace = true
+description = "Pure terminal and agent presentation calculations for Mezzanine"
+documentation.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+mez-core = { path = "../mez-core", version = "0.5.1" }
+mez-terminal = { path = "../mez-terminal", version = "0.5.1" }
+
+merman = { version = "=0.7.0", default-features = false, features = ["ascii"] }
+merman-ascii = "=0.7.0"
+mez-mux = { path = "../mez-mux", version = "0.5.1" }
+unicode-width = "0.2"
+unicode-segmentation = "1.12"

@@ -109,14 +109,7 @@ pub use mouse::{
     MouseAction, MousePaneAgentSelectorCell, MousePaneAgentStatusCell, MouseWindowActionFrameCell,
     PaneAgentStatusField, WindowFrameAction, WindowFrameCommandKind,
 };
-pub use pane_status::{
-    FramePillColorOverrides, PaneStatusAction, PaneStatusCondition, PaneStatusConfig,
-    PaneStatusField, PaneStatusFormat, PaneStatusOccurrenceId, PaneStatusOverflowPolicy,
-    PaneStatusPillDefinition, PaneStatusProviderDefinition, PaneStatusProviderEmptyBehavior,
-    PaneStatusProviderErrorBehavior, PaneStatusProviderOrigin, PaneStatusProviderScope,
-    PaneStatusRail, PaneStatusSegmentIdentity, PaneStatusStyle, PaneStatusTerminalAction,
-    PaneStatusTerminalCommand,
-};
+pub use pane_status::*;
 pub(crate) use render::{
     AgentComposerLayout, PaneStatusDiagnosticProjection, agent_composer_layout,
     agent_draft_selection_layout, pane_frame_row_layout, pane_frame_status_diagnostic_projection,

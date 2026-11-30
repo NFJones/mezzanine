@@ -351,7 +351,8 @@ async fn search_http_validation_is_secret_free_and_deadline_precedes_send() {
         "https://user:canary@example.invalid/",
         "https://example.invalid/#canary",
     ] {
-        let error = validate_wire_url(&reqwest::Url::parse(url).unwrap()).unwrap_err();
+        let error =
+            mez_http::validate_wire_url(&reqwest::Url::parse(url).unwrap(), true).unwrap_err();
         assert!(!format!("{error:?}").contains("canary"));
     }
     let credential = SecretString::from("canary\r\ninjected");
@@ -532,6 +533,7 @@ async fn search_http_header_status_finishes_before_withheld_body() {
                         routing: HttpRoutingPolicy::AuthenticatedSearch,
                         deadline: Some(tokio::time::Instant::now() + Duration::from_secs(1)),
                         auth: request.endpoint.auth(&credential),
+                        allow_loopback_http: true,
                     },
                     None,
                     None,

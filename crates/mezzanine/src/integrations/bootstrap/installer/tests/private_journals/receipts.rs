@@ -44,7 +44,7 @@ fn bootstrap_private_receipt_migration_accepts_exact_seventeen_effects() {
             )
         };
         let accepted = make_plan().unwrap();
-        assert_eq!(accepted.changes.len(), 17);
+        assert_eq!(accepted.changes().len(), 17);
         accepted.fixture_interrupt_after(boundary);
         assert!(accepted.apply().is_err());
         let original = fs::read(fixture.journal()).unwrap();
@@ -149,13 +149,13 @@ fn bootstrap_private_receipt_migration_edges_are_recoverable_and_private() {
             let original = fs::read(&legacy).unwrap();
             let before = tree_snapshot(&fixture.workspace);
             let migrate = fixture.plan(&current, Operation::Install).unwrap();
-            assert_eq!(migrate.changes.len(), 2);
+            assert_eq!(migrate.changes().len(), 2);
             assert_eq!(
-                migrate.changes[0].path,
+                migrate.changes()[0].path,
                 private_receipt_path(harness).unwrap()
             );
             assert_eq!(
-                migrate.changes[1].path,
+                migrate.changes()[1].path,
                 format!("mez-bootstrap-ownership-{harness}.json")
             );
             assert_eq!(tree_snapshot(&fixture.workspace), before);
@@ -258,7 +258,7 @@ fn bootstrap_private_receipts_upgrade_all_history_after_original_v2_recovery() {
             assert_eq!(receipt.manifest, old);
             assert_eq!(fixture.receipt(harness).exists(), private);
             let upgrade = fixture.plan(&current, Operation::Install).unwrap();
-            let selected = upgrade.intent.manifest.clone();
+            let selected = upgrade.intent().manifest.clone();
             upgrade.apply().unwrap();
             let private: Receipt =
                 serde_json::from_slice(&fs::read(fixture.receipt(harness)).unwrap()).unwrap();
@@ -338,13 +338,13 @@ fn bootstrap_private_receipt_and_journal_forgery_are_non_destructive() {
             let mut migrate = fixture.plan(&current, Operation::Install).unwrap();
             // Interrupt after private publication, before legacy removal; the
             // omission case explicitly restores private absence when required.
-            migrate.publisher.acquire_lock().unwrap();
-            migrate.publisher.stop_after.set(Some(1));
-            let intent = serde_json::to_value(&migrate.intent).unwrap();
+            migrate.publisher_mut().acquire_lock().unwrap();
+            migrate.publisher().stop_after.set(Some(1));
+            let intent = serde_json::to_value(migrate.intent()).unwrap();
             assert!(
                 migrate
-                    .publisher
-                    .apply_authorized(migrate.changes.clone(), intent)
+                    .publisher()
+                    .apply_authorized(migrate.changes().to_vec(), intent)
                     .is_err()
             );
             drop(migrate);

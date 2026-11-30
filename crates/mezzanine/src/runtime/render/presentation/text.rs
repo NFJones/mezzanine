@@ -6,101 +6,36 @@ use super::style::{
     agent_text_foreground_rendition,
 };
 use super::{
-    GraphicRendition, MARKDOWN_DARK_MUTED_FOREGROUND, MARKDOWN_DARK_NEUTRAL_FOREGROUND,
-    MARKDOWN_LIGHT_NEUTRAL_FOREGROUND, RenderedClientView, RichTextLine, RichTextLineKind,
-    RichTextTheme, ShellClassification, TerminalColor, TerminalStyleSpan, TerminalStyledLine,
-    UiTheme, UnicodeSegmentation, UnicodeWidthStr, append_syntax_spans,
-    overlay_fixed_column_style_spans, overlay_text_cells, prefix_rich_text_lines, render_markdown,
+    GraphicRendition, RenderedClientView, RichTextLine, RichTextLineKind, RichTextTheme,
+    ShellClassification, TerminalColor, TerminalStyleSpan, TerminalStyledLine, UiTheme,
+    UnicodeSegmentation, UnicodeWidthStr, append_syntax_spans, overlay_fixed_column_style_spans,
+    overlay_text_cells, prefix_rich_text_lines, render_markdown,
     render_markdown_with_fenced_block_renderer, runtime_mezzanine_error_code,
-    terminal_grapheme_width,
 };
 use crate::error::MezError;
-use mez_mux::render::wrap_rich_text_line_to_width_with_continuation_indent_hard;
-use mez_mux::render::{push_or_extend_style_span, terminal_color_luminance};
+use mez_mux::render::push_or_extend_style_span;
 
-/// Display-only indentation for later physical rows of speaker-labeled messages.
-pub(super) const AGENT_MESSAGE_CONTINUATION_INDENT: &str = "     ";
+pub(super) use mez_presentation::text_measure::AGENT_MESSAGE_CONTINUATION_INDENT;
 
 /// Runs the sanitized agent terminal line operation for this subsystem.
 ///
 /// The function keeps parsing, state changes, and error propagation in
 /// the owning module so callers receive typed results instead of relying
 /// on duplicated control-flow logic.
-pub(crate) fn sanitized_agent_terminal_line(line: &str) -> String {
-    line.chars()
-        .map(|ch| {
-            if ch == '\t' || !ch.is_control() {
-                ch
-            } else {
-                ' '
-            }
-        })
-        .collect()
-}
-
 /// Runs the prefixed agent terminal lines operation for this subsystem.
 ///
 /// The function keeps parsing, state changes, and error propagation in
 /// the owning module so callers receive typed results instead of relying
 /// on duplicated control-flow logic.
-pub(crate) fn prefixed_agent_terminal_lines(prefix: &str, text: &str) -> Vec<String> {
-    let trimmed = text.trim_end_matches(['\r', '\n']);
-    if trimmed.is_empty() {
-        return vec![prefix.to_string()];
-    }
-    trimmed
-        .lines()
-        .enumerate()
-        .map(|(index, line)| {
-            let line = sanitized_agent_terminal_line(line);
-            if index == 0 {
-                format!("{prefix}{line}")
-            } else {
-                format!("{AGENT_MESSAGE_CONTINUATION_INDENT}{line}")
-            }
-        })
-        .collect()
-}
-
 /// Builds width-wrapped rendered agent transcript rows for simple text.
 ///
 /// Speaker-labeled message rows use the same five-cell display-only indent for
 /// authored newlines, whitespace wrapping, and hard-split unbroken tokens.
-pub(crate) fn wrapped_prefixed_agent_terminal_lines(
-    prefix: &str,
-    text: &str,
-    display_width: usize,
-) -> Vec<RichTextLine> {
-    let indent = &AGENT_MESSAGE_CONTINUATION_INDENT[..AGENT_MESSAGE_CONTINUATION_INDENT
-        .len()
-        .min(display_width.saturating_sub(1))];
-    prefixed_agent_terminal_lines(prefix, text)
-        .into_iter()
-        .map(|display| RichTextLine {
-            display,
-            style_spans: Vec::new(),
-            copy_text: None,
-            kind: RichTextLineKind::Normal,
-        })
-        .flat_map(|line| {
-            wrap_rich_text_line_to_width_with_continuation_indent_hard(line, display_width, indent)
-        })
-        .collect()
-}
-
 /// Returns true when a display-only `say` body is a raw Mezzanine patch example.
 ///
 /// Markdown treats leading `***` as structural syntax in some contexts. Raw
 /// patch examples should stay literal and copyable instead of being parsed as
 /// markdown or an executable action.
-pub(crate) fn agent_say_text_is_displayed_patch_block(text: &str) -> bool {
-    let trimmed = text.trim_start_matches(['\r', '\n']);
-    trimmed.starts_with("*** Begin Patch")
-        || trimmed
-            .strip_prefix("\\n")
-            .is_some_and(|rest| rest.starts_with("*** Begin Patch"))
-}
-
 /// Renders model-authored markdown body lines without the surrounding frame.
 ///
 /// The returned display text intentionally omits markdown delimiters where the
@@ -121,6 +56,10 @@ pub(crate) fn render_agent_markdown_body_lines(
 }
 
 /// Renders Markdown body lines using caller-provided transcript prefixes.
+///
+/// Retained in the product: the multiplexer Markdown table geometry reads the
+/// process-wide emoji-width policy, so moving this operation would violate the
+/// captured-input contract until that renderer accepts an explicit policy.
 pub(crate) fn render_agent_markdown_body_lines_with_prefix(
     markdown: &str,
     ui_theme: &UiTheme,
@@ -144,7 +83,7 @@ pub(crate) fn render_agent_markdown_body_lines_with_prefix(
     let mut mermaid_fence_count = 0;
     let mermaid_ui_theme = ui_theme.clone();
     let mut mermaid_renderer = move |fence: mez_mux::render::FencedCodeBlock<'_>| {
-        super::mermaid::render_agent_mermaid_fence(
+        mez_presentation::mermaid::render_agent_mermaid_fence(
             fence,
             table_body_display_width,
             &mermaid_ui_theme,
@@ -163,7 +102,6 @@ pub(crate) fn render_agent_markdown_body_lines_with_prefix(
     )
 }
 
-/// Renders runtime command markdown body lines without the surrounding frame.
 #[cfg(test)]
 pub(crate) fn render_command_markdown_body_lines(
     markdown: &str,
@@ -205,119 +143,111 @@ pub(crate) fn agent_rich_text_theme(ui_theme: &UiTheme) -> RichTextTheme {
 
 /// Returns the foreground used for inline markdown code on the active theme.
 pub(crate) fn markdown_inline_code_foreground(ui_theme: &UiTheme) -> TerminalColor {
-    if markdown_surface_is_light(ui_theme) {
-        MARKDOWN_DARK_NEUTRAL_FOREGROUND
-    } else {
-        MARKDOWN_LIGHT_NEUTRAL_FOREGROUND
-    }
+    mez_presentation::text_markdown::markdown_inline_code_foreground(ui_theme)
 }
 
 /// Returns the foreground used to distinguish alternating markdown table rows.
 pub(crate) fn markdown_table_alternate_row_foreground(ui_theme: &UiTheme) -> TerminalColor {
-    if markdown_surface_is_light(ui_theme) {
-        MARKDOWN_DARK_MUTED_FOREGROUND
-    } else {
-        MARKDOWN_LIGHT_NEUTRAL_FOREGROUND
-    }
+    mez_presentation::text_markdown::markdown_table_alternate_row_foreground(ui_theme)
 }
 
 /// Returns the foreground used for subdued markdown structural accents.
 pub(crate) fn markdown_structural_foreground(ui_theme: &UiTheme) -> TerminalColor {
-    if markdown_surface_is_light(ui_theme) {
-        MARKDOWN_DARK_MUTED_FOREGROUND
-    } else {
-        ui_theme.colors.agent_transcript_status.foreground
-    }
+    mez_presentation::text_markdown::markdown_structural_foreground(ui_theme)
 }
 
 /// Returns whether markdown should use dark neutral text accents.
-pub(crate) fn markdown_surface_is_light(ui_theme: &UiTheme) -> bool {
-    terminal_color_luminance(ui_theme.colors.agent_transcript_assistant.background)
-        .or_else(|| terminal_color_luminance(ui_theme.colors.frame_fill.background))
-        .is_some_and(|luminance| luminance >= 140)
+use mez_presentation::text_measure as leaf_measure;
+#[allow(unused_imports)]
+pub(crate) use mez_presentation::text_measure::{
+    BoundedCommandPreviewSource, COMMAND_PREVIEW_SOURCE_LIMIT_BYTES,
+    agent_say_text_is_displayed_patch_block, bounded_command_preview_source,
+    prefixed_agent_terminal_lines, sanitized_agent_terminal_line,
+};
+
+pub(crate) fn wrapped_prefixed_agent_terminal_lines(
+    prefix: &str,
+    text: &str,
+    display_width: usize,
+) -> Vec<RichTextLine> {
+    let indent = &AGENT_MESSAGE_CONTINUATION_INDENT[..AGENT_MESSAGE_CONTINUATION_INDENT
+        .len()
+        .min(display_width.saturating_sub(1))];
+    prefixed_agent_terminal_lines(prefix, text)
+        .into_iter()
+        .map(|display| RichTextLine {
+            display,
+            style_spans: Vec::new(),
+            copy_text: None,
+            kind: RichTextLineKind::Normal,
+        })
+        .flat_map(|line| {
+            mez_mux::render::wrap_rich_text_line_to_width_with_continuation_indent_hard(
+                line,
+                display_width,
+                indent,
+            )
+        })
+        .collect()
 }
 
-/// Maximum command-source bytes inspected and retained for one preview.
-pub(crate) const COMMAND_PREVIEW_SOURCE_LIMIT_BYTES: usize = 16 * 1024;
-/// Maximum physical source lines inspected and retained for one preview.
-const COMMAND_PREVIEW_SOURCE_LIMIT_LINES: usize = 256;
-
-/// Bounded command source and whether omitted input must be disclosed.
-pub(crate) struct BoundedCommandPreviewSource {
-    /// UTF-8-safe source prefix used for rendering and replay persistence.
-    pub(crate) text: String,
-    /// Whether bytes or source lines were omitted from the command.
-    pub(crate) truncated: bool,
-}
-
-/// Returns a UTF-8-safe command prefix bounded before presentation work.
-pub(crate) fn bounded_command_preview_source(command: &str) -> BoundedCommandPreviewSource {
-    let mut byte_end = command.len().min(COMMAND_PREVIEW_SOURCE_LIMIT_BYTES);
-    while !command.is_char_boundary(byte_end) {
-        byte_end = byte_end.saturating_sub(1);
-    }
-    let byte_bounded = &command[..byte_end];
-    let mut line_end = byte_bounded.len();
-    let mut line_count = 0usize;
-    for (index, byte) in byte_bounded.bytes().enumerate() {
-        if byte == b'\n' {
-            line_count = line_count.saturating_add(1);
-            if line_count == COMMAND_PREVIEW_SOURCE_LIMIT_LINES {
-                line_end = index.saturating_add(1);
-                break;
-            }
-        }
-    }
-    BoundedCommandPreviewSource {
-        text: byte_bounded[..line_end].to_string(),
-        truncated: byte_end < command.len() || line_end < byte_bounded.len(),
-    }
-}
-
-/// Wraps one already-bounded command source and discloses omitted input.
 fn command_preview_terminal_lines_from_source(
     command: &str,
     source_truncated: bool,
     columns: usize,
     max_lines: usize,
 ) -> Vec<String> {
-    let prefix = "$ ";
-    let continuation = " ".repeat(prefix.chars().count());
-    let content_width = columns.max(1);
-    let (mut wrapped, wrapping_truncated) =
-        wrap_agent_terminal_text_bounded(command, content_width, max_lines);
-    if source_truncated || wrapping_truncated {
-        let marker_lines = command_preview_truncation_marker_lines(content_width, max_lines);
-        if max_lines > 0 {
-            wrapped.truncate(max_lines.saturating_sub(marker_lines.len()));
-        }
-        wrapped.extend(marker_lines);
-    }
-    wrapped
-        .into_iter()
-        .enumerate()
-        .map(|(index, line)| {
-            if index == 0 {
-                format!("{prefix}{line}")
-            } else {
-                format!("{continuation}{line}")
-            }
-        })
-        .collect()
+    leaf_measure::command_preview_terminal_lines_from_source(
+        command,
+        source_truncated,
+        columns,
+        max_lines,
+        mez_terminal::terminal_emoji_width(),
+    )
 }
 
-/// Builds explicit truncation rows that fit the available preview width.
-fn command_preview_truncation_marker_lines(columns: usize, max_lines: usize) -> Vec<String> {
-    let marker = "[preview truncated]";
-    if agent_terminal_text_fits_width(marker, columns) {
-        return vec![marker.to_string()];
-    }
-    let marker_line_limit = if max_lines == 0 {
-        usize::MAX
-    } else {
-        max_lines
-    };
-    wrap_agent_terminal_text_bounded(marker, columns, marker_line_limit).0
+pub(crate) fn wrap_agent_terminal_text(text: &str, columns: usize) -> Vec<String> {
+    leaf_measure::wrap_agent_terminal_text(text, columns, mez_terminal::terminal_emoji_width())
+}
+
+pub(crate) fn shell_output_preview_visual_rows(
+    source_lines: &[String],
+    columns: usize,
+    max_rows: usize,
+) -> Vec<String> {
+    leaf_measure::shell_output_preview_visual_rows(
+        source_lines,
+        columns,
+        max_rows,
+        mez_terminal::terminal_emoji_width(),
+    )
+}
+
+#[allow(dead_code)]
+pub(crate) fn take_agent_terminal_word_wrapped_segment(
+    text: &str,
+    columns: usize,
+) -> Option<(String, usize)> {
+    leaf_measure::take_agent_terminal_word_wrapped_segment(
+        text,
+        columns,
+        mez_terminal::terminal_emoji_width(),
+    )
+}
+
+pub(crate) fn bounded_agent_terminal_presentation_columns(
+    columns: usize,
+    column_cap: usize,
+) -> usize {
+    leaf_measure::bounded_agent_terminal_presentation_columns(columns, column_cap)
+}
+
+pub(crate) fn agent_terminal_text_width(text: &str) -> usize {
+    leaf_measure::agent_terminal_text_width(text, mez_terminal::terminal_emoji_width())
+}
+
+pub(crate) fn agent_terminal_grapheme_width(grapheme: &str) -> usize {
+    leaf_measure::agent_terminal_grapheme_width(grapheme, mez_terminal::terminal_emoji_width())
 }
 
 /// Renders a shell command preview with bounded wrapping and syntax spans.
@@ -387,188 +317,13 @@ fn render_bounded_command_preview_terminal_lines(
 }
 
 /// Wraps command text while stopping once the display-row budget is full.
-fn wrap_agent_terminal_text_bounded(
-    text: &str,
-    columns: usize,
-    max_lines: usize,
-) -> (Vec<String>, bool) {
-    let trimmed = text.trim_end_matches(['\r', '\n']);
-    if trimmed.is_empty() {
-        return (vec![String::new()], false);
-    }
-    let columns = columns.max(1);
-    let mut output = Vec::new();
-    for source_line in trimmed.lines() {
-        if max_lines > 0 && output.len() >= max_lines {
-            return (output, true);
-        }
-        let sanitized = sanitized_agent_terminal_line(source_line);
-        if sanitized.is_empty() {
-            output.push(String::new());
-            continue;
-        }
-        let mut remaining = sanitized.as_str();
-        while !remaining.is_empty() {
-            if max_lines > 0 && output.len() >= max_lines {
-                return (output, true);
-            }
-            if agent_terminal_text_fits_width(remaining, columns) {
-                output.push(remaining.to_string());
-                break;
-            }
-            let Some((segment, consumed)) =
-                take_agent_terminal_word_wrapped_segment(remaining, columns)
-            else {
-                output.push(remaining.to_string());
-                break;
-            };
-            output.push(segment);
-            remaining = remaining[consumed..].trim_start();
-        }
-    }
-    if output.is_empty() {
-        output.push(String::new());
-    }
-    (output, false)
-}
-
 /// Reports whether text fits without scanning beyond the first overflow.
-fn agent_terminal_text_fits_width(text: &str, columns: usize) -> bool {
-    let mut width = 0usize;
-    for grapheme in UnicodeSegmentation::graphemes(text, true) {
-        width = width.saturating_add(agent_terminal_grapheme_width(grapheme));
-        if width > columns {
-            return false;
-        }
-    }
-    true
-}
-
 /// Runs the wrap agent terminal text operation for this subsystem.
 ///
 /// The function keeps parsing, state changes, and error propagation in
 /// the owning module so callers receive typed results instead of relying
 /// on duplicated control-flow logic.
-pub(crate) fn wrap_agent_terminal_text(text: &str, columns: usize) -> Vec<String> {
-    let trimmed = text.trim_end_matches(['\r', '\n']);
-    if trimmed.is_empty() {
-        return vec![String::new()];
-    }
-    let mut output = Vec::new();
-    for source_line in trimmed.lines() {
-        let sanitized = sanitized_agent_terminal_line(source_line);
-        if sanitized.is_empty() {
-            output.push(String::new());
-            continue;
-        }
-        let mut remaining = sanitized.as_str();
-        while !remaining.is_empty() {
-            if agent_terminal_text_width(remaining) <= columns {
-                output.push(remaining.to_string());
-                break;
-            }
-            let Some((segment, consumed)) =
-                take_agent_terminal_word_wrapped_segment(remaining, columns)
-            else {
-                output.push(remaining.to_string());
-                break;
-            };
-            output.push(segment);
-            remaining = remaining[consumed..].trim_start();
-        }
-    }
-    if output.is_empty() {
-        output.push(String::new());
-    }
-    output
-}
-
 /// Wraps shell-output source into display rows and retains the newest row tail.
-pub(crate) fn shell_output_preview_visual_rows(
-    source_lines: &[String],
-    columns: usize,
-    max_rows: usize,
-) -> Vec<String> {
-    if max_rows == 0 {
-        return Vec::new();
-    }
-    let mut rows = source_lines
-        .iter()
-        .filter(|line| !line.trim().is_empty())
-        .flat_map(|line| wrap_agent_terminal_text(line, columns.max(1)))
-        .collect::<Vec<_>>();
-    if rows.len() > max_rows {
-        rows.drain(..rows.len() - max_rows);
-    }
-    rows
-}
-
-/// Returns one command-preview segment using whitespace first and a hard cell
-/// boundary only when no whitespace break exists.
-pub(crate) fn take_agent_terminal_word_wrapped_segment(
-    text: &str,
-    columns: usize,
-) -> Option<(String, usize)> {
-    let mut width = 0usize;
-    let mut last_space_break: Option<(usize, usize)> = None;
-    let mut boundary_consumed = 0usize;
-    for (index, grapheme) in UnicodeSegmentation::grapheme_indices(text, true) {
-        let grapheme_width = agent_terminal_grapheme_width(grapheme);
-        if width > 0 && width.saturating_add(grapheme_width) > columns {
-            break;
-        }
-        if grapheme.chars().all(char::is_whitespace) && width > 0 {
-            last_space_break = Some((index, index.saturating_add(grapheme.len())));
-        }
-        boundary_consumed = index.saturating_add(grapheme.len());
-        width = width.saturating_add(grapheme_width);
-        if width >= columns {
-            break;
-        }
-    }
-    last_space_break
-        .filter(|(space_start, _)| *space_start > 0)
-        .map(|(space_start, consumed)| (text[..space_start].to_string(), consumed))
-        .or_else(|| {
-            (boundary_consumed > 0)
-                .then(|| (text[..boundary_consumed].to_string(), boundary_consumed))
-        })
-}
-
-/// Bounds agent transcript presentation width to its service-local cap.
-///
-/// # Parameters
-/// - `columns`: The current pane width in terminal display cells.
-/// - `column_cap`: The configured positive maximum presentation width.
-pub(crate) fn bounded_agent_terminal_presentation_columns(
-    columns: usize,
-    column_cap: usize,
-) -> usize {
-    columns.clamp(1, column_cap.max(1))
-}
-
-/// Returns the display width of agent transcript text.
-///
-/// # Parameters
-/// - `text`: The agent transcript text to measure.
-pub(crate) fn agent_terminal_text_width(text: &str) -> usize {
-    UnicodeSegmentation::graphemes(text, true)
-        .map(agent_terminal_grapheme_width)
-        .sum()
-}
-
-/// Returns the display width of one agent transcript grapheme cluster.
-///
-/// # Parameters
-/// - `grapheme`: The grapheme cluster to measure.
-pub(crate) fn agent_terminal_grapheme_width(grapheme: &str) -> usize {
-    if grapheme == "\t" {
-        4
-    } else {
-        terminal_grapheme_width(grapheme)
-    }
-}
-
 /// Runs the agent display lines are error operation for this subsystem.
 ///
 /// The function keeps parsing, state changes, and error propagation in

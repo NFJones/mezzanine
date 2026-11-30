@@ -20,7 +20,7 @@ use crate::security::audit::{AuditActor, AuditLog, AuditRecord};
 use crate::security::auth::{AuthStatus, CredentialStoreKind};
 use mez_agent::{PaneReadinessOverrideStore, PaneReadinessState};
 use mez_core::ids::ClientId;
-use mez_mux::input::{KeyBindings, KeyChord, KeyCode};
+use mez_mux::input::{KeyBindings, KeyChord};
 use mez_mux::layout::PaneNavigationDirection;
 use mez_mux::session::Session;
 #[cfg(test)]

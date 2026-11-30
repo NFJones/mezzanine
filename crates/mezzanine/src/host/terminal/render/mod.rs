@@ -102,63 +102,11 @@ pub use prompt::{
 };
 pub(crate) use text::{DEFAULT_AGENT_WRAP_COLUMN_CAP, agent_log_wrap_width, wrap_agent_log_lines};
 
-/// Defines the DEFAULT PANE FRAME TEMPLATE const used by this subsystem.
-///
-/// Keeping this value documented makes the contract explicit at the module
-/// boundary and avoids relying on call-site inference.
-pub const DEFAULT_PANE_FRAME_TEMPLATE: &str = "#{pane.index} #{pane.title}";
-/// Defines the DEFAULT PANE FRAME VISIBLE FIELDS const used by this subsystem.
-///
-/// Keeping this value documented makes the contract explicit at the module
-/// boundary and avoids relying on call-site inference.
-pub const DEFAULT_PANE_FRAME_VISIBLE_FIELDS: &[&str] = &[
-    "pane.index",
-    "pane.title",
-    "pane.progress",
-    "pane.status",
-    "pane.id",
-    "history.position",
-    "pane.status",
-    "agent.model",
-    "agent.reasoning",
-    "agent.thinking",
-    "agent.planning",
-    "agent.routing",
-    "agent.name",
-    "agent.context_usage",
-    "agent.status",
-    "policy.mode",
-];
-
-/// Defines the DEFAULT WINDOW FRAME TEMPLATE const used by this subsystem.
-///
-/// Keeping this value documented makes the contract explicit at the module
-/// boundary and avoids relying on call-site inference.
-pub const DEFAULT_WINDOW_FRAME_TEMPLATE: &str = "#{window.list}";
-/// Defines the DEFAULT WINDOW FRAME RIGHT STATUS TEMPLATE const used by this subsystem.
-///
-/// Keeping this value documented makes the contract explicit at the module
-/// boundary and avoids relying on call-site inference.
-pub const DEFAULT_WINDOW_FRAME_RIGHT_STATUS_TEMPLATE: &str = "#{iroh.status} #{pane.pwd} #{button:-|terminal|split-window -h} #{button:+|terminal|split-window} #{button:□|terminal|new-window} #{button:⊕|terminal|new-group} #{button:λ|terminal|agent-shell} #{system.uptime} #{datetime.local}";
-/// Defines the DEFAULT WINDOW FRAME VISIBLE FIELDS const used by this subsystem.
-///
-/// Keeping this value documented makes the contract explicit at the module
-/// boundary and avoids relying on call-site inference.
-pub const DEFAULT_WINDOW_FRAME_VISIBLE_FIELDS: &[&str] = &[
-    "window.list",
-    "window.index",
-    "window.name",
-    "window.id",
-    "pane.index",
-    "pane.title",
-    "pane.id",
-    "window.pane_count",
-    "window.buttons",
-    "pane.pwd",
-    "system.uptime",
-    "datetime.local",
-    "iroh.status",
-];
+pub use mez_settings::pane_status::{
+    DEFAULT_PANE_FRAME_TEMPLATE, DEFAULT_PANE_FRAME_VISIBLE_FIELDS,
+    DEFAULT_WINDOW_FRAME_RIGHT_STATUS_TEMPLATE, DEFAULT_WINDOW_FRAME_TEMPLATE,
+    DEFAULT_WINDOW_FRAME_VISIBLE_FIELDS,
+};
 
 /// Returns true when the top window-group bar should be visible.
 pub fn group_frame_visible(frame_context: &TerminalFrameContext) -> bool {

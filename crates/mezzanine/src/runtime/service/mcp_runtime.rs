@@ -130,8 +130,9 @@ impl RuntimeSessionService {
                 )),
                 McpStartupTransportPlan::Stdio { .. } => {
                     async {
-                        let mut connection =
-                            spawn_stdio_mcp_connection(&plan, &environment).await?;
+                        let mut connection = spawn_stdio_mcp_connection(&plan, &environment)
+                            .await
+                            .map_err(MezError::from)?;
                         let discovery = async {
                             let initialize = connection
                                 .initialize("mezzanine", env!("CARGO_PKG_VERSION"), plan.timeout_ms)
@@ -149,7 +150,8 @@ impl RuntimeSessionService {
                                         deadline.remaining_timeout_ms(&plan.server_id)?;
                                     let (response, response_bytes) = connection
                                         .list_tools_page(cursor.as_deref(), timeout_ms)
-                                        .await?;
+                                        .await
+                                        .map_err(MezError::from)?;
                                     budget.accept_page(
                                         &plan.server_id,
                                         response_bytes,
@@ -175,7 +177,7 @@ impl RuntimeSessionService {
                                     Err(retirement_error) => {
                                         combine_mcp_discovery_retirement_error(
                                             error,
-                                            retirement_error,
+                                            MezError::from(retirement_error),
                                         )
                                     }
                                 });
@@ -803,9 +805,10 @@ impl RuntimeSessionService {
                     Err(error) => {
                         return Err(match connection.retire().await {
                             Ok(()) => error,
-                            Err(retirement_error) => {
-                                combine_mcp_discovery_retirement_error(error, retirement_error)
-                            }
+                            Err(retirement_error) => combine_mcp_discovery_retirement_error(
+                                error,
+                                MezError::from(retirement_error),
+                            ),
                         });
                     }
                 };
@@ -818,9 +821,10 @@ impl RuntimeSessionService {
                     let error: MezError = error.into();
                     return Err(match connection.retire().await {
                         Ok(()) => error,
-                        Err(retirement_error) => {
-                            combine_mcp_discovery_retirement_error(error, retirement_error)
-                        }
+                        Err(retirement_error) => combine_mcp_discovery_retirement_error(
+                            error,
+                            MezError::from(retirement_error),
+                        ),
                     });
                 }
                 self.integration

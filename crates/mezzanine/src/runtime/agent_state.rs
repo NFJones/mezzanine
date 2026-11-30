@@ -265,7 +265,12 @@ impl RuntimeExternalBudgetCustody {
             }
         };
         let mut slot = owner.connection.lock().await;
-        let response = slot.as_mut().ok_or_else(missing)?.call_tool(plan).await;
+        let response = slot
+            .as_mut()
+            .ok_or_else(missing)?
+            .call_tool(plan)
+            .await
+            .map_err(crate::error::MezError::from);
         let result = convert(response);
         let connection = slot.take().ok_or_else(missing)?;
         // The caller synchronously retains the outcome before another await.
@@ -395,7 +400,7 @@ impl RuntimeExternalBudgetCustody {
         let mut slot = owner.connection.lock().await;
         if let Some(connection) = slot.as_mut() {
             if let Err(error) = connection.observe_retirement().await {
-                let _ = owner.failure.set(error);
+                let _ = owner.failure.set(crate::error::MezError::from(error));
             }
             if connection.retirement_handles_observed() {
                 *slot = None;

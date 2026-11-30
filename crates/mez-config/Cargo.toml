@@ -1,0 +1,26 @@
+[package]
+name = "mez-config"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+categories.workspace = true
+description = "Pure configuration documents for Mezzanine"
+documentation.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+mez-agent = { path = "../mez-agent", version = "=0.5.1" }
+mez-settings = { path = "../mez-settings", version = "=0.5.1" }
+serde_json = "1"
+toml_edit = "0.25"
+mez-mux = { path = "../mez-mux", version = "=0.5.1" }
+serde_norway = "0.9"
+toml = "1.1"
+
+serde = { version = "1", features = ["derive"] }

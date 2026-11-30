@@ -168,10 +168,7 @@ async fn qualify_request_client_with_install(
         }
         std::fs::write(
             directory.join("curated_lifetime.mjs"),
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/src/integrations/bootstrap/curated_lifetime.mjs"
-            )),
+            mez_harness_claude::asset("curated_lifetime.mjs").expect("claude asset"),
         )
         .unwrap();
         std::fs::write(
@@ -190,26 +187,17 @@ async fn qualify_request_client_with_install(
         .unwrap();
         std::fs::write(
             directory.join("claude_observer.mjs"),
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/src/integrations/bootstrap/claude_observer.mjs"
-            )),
+            mez_harness_claude::asset("claude_observer.mjs").expect("claude asset"),
         )
         .unwrap();
         std::fs::write(
             directory.join("claude_child_scopes.mjs"),
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/src/integrations/bootstrap/claude_child_scopes.mjs"
-            )),
+            mez_harness_claude::asset("claude_child_scopes.mjs").expect("claude asset"),
         )
         .unwrap();
         std::fs::write(
             directory.join("claude_request.mjs"),
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/src/integrations/bootstrap/claude_request.mjs"
-            )),
+            mez_harness_claude::asset("claude_request.mjs").expect("claude asset"),
         )
         .unwrap();
     }
@@ -226,10 +214,7 @@ async fn qualify_request_client_with_install(
     if claude && !installed {
         std::fs::write(
             directory.join("claude_usage_gap.mjs"),
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/src/integrations/bootstrap/claude_usage_gap.mjs"
-            )),
+            mez_harness_claude::asset("claude_usage_gap.mjs").expect("claude asset"),
         )
         .unwrap();
     }

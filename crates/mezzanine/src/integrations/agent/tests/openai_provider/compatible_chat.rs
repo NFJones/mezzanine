@@ -535,6 +535,10 @@ fn openai_compatible_chat_completions_length_finish_reason_is_output_limit_error
         crate::integrations::agent::provider::provider_error_retry_class(&error),
         mez_agent::ProviderErrorRetryClass::OutputLimit
     );
+    assert!(
+        error.provider_output_limit_state().is_some(),
+        "truncated reply must keep continuation state for output-limit recovery"
+    );
     let failure_json: serde_json::Value =
         serde_json::from_str(error.provider_failure_json().unwrap()).unwrap();
     assert_eq!(failure_json["finish_reason"], "length");

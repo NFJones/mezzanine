@@ -148,7 +148,10 @@ async fn stdio_connection_times_out_waiting_for_response() {
         .await
         .unwrap_err();
 
-    assert_eq!(error.kind(), crate::error::MezErrorKind::InvalidState);
+    assert_eq!(
+        error.kind(),
+        mez_mcp_transport::McpTransportErrorKind::InvalidState
+    );
     assert!(error.message().contains("timed out"));
 }
 
@@ -162,7 +165,10 @@ fn stdio_reader_rejects_oversized_protocol_messages() {
     let data = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n";
     let error = read_bounded_protocol_line(&mut &data[..], 4).unwrap_err();
 
-    assert_eq!(error.kind(), crate::error::MezErrorKind::InvalidState);
+    assert_eq!(
+        error.kind(),
+        mez_mcp_transport::McpTransportErrorKind::InvalidState
+    );
     assert!(error.message().contains("larger than the configured limit"));
 }
 

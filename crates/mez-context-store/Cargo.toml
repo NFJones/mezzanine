@@ -1,0 +1,20 @@
+[package]
+name = "mez-context-store"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+categories.workspace = true
+description = "Persisted user-owned context documents with deterministic inclusion policy"
+documentation.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+rand = "0.9"
+rusqlite = { version = "0.40", features = ["bundled"] }
+sha2 = "0.10"

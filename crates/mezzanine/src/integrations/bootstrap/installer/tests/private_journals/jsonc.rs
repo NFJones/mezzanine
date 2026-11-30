@@ -45,7 +45,7 @@ fn bootstrap_jsonc_review_transitions_recover_and_reject_ambiguous_ownership() {
                 .unwrap();
             }
             let accepted = fixture.plan(&current, Operation::Install).unwrap();
-            assert_eq!(accepted.changes.len(), if nested { 2 } else { 5 });
+            assert_eq!(accepted.changes().len(), if nested { 2 } else { 5 });
             accepted.fixture_interrupt_after(boundary);
             assert!(accepted.apply().is_err());
             assert!(recover_private(&fixture.root, &fixture.home, &current).unwrap());
@@ -421,7 +421,7 @@ fn bootstrap_jsonc_private_all_operations_and_publication_edges_recover() {
                         .apply()
                         .unwrap();
                 }
-                let effects = probe.plan(&current, original).unwrap().changes.len();
+                let effects = probe.plan(&current, original).unwrap().changes().len();
                 for boundary in 1..=effects {
                     let fixture = Fixture::new();
                     fs::write(

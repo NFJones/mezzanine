@@ -5,8 +5,11 @@
 //! completed before selecting current intent. Selection observations join the
 //! normal publication fence, including settings skipped due to authored policy.
 
+use super::super::publication::Publisher;
 use super::super::{copilot_artifact, jsonc};
 use super::*;
+use crate::error::{MezError, Result};
+use mez_harness_install::installer::Receipt;
 
 /// Recognizes exact previous ownership; unknown receipts never guide a default.
 fn owned(bytes: Option<&[u8]>, manifest: &Manifest, history: &[Manifest]) -> Result<bool> {
@@ -127,7 +130,7 @@ pub(super) fn plan(
             .and_then(|pending| pending.changes.iter().find(|change| change.path == path))
         {
             Some(change) => Ok(change.after.clone()),
-            None => publisher.read(path),
+            None => publisher.read(path).map_err(Into::into),
         }
     };
     let mut observations = Vec::new();
@@ -150,27 +153,23 @@ pub(super) fn plan(
     let selected = copilot_artifact::activation_manifest(own)
         .ok_or_else(|| MezError::invalid_state("bootstrap Copilot manifest unavailable"))?;
     let mut plan = plan_with_publisher(publisher, &selected, operation, history)?;
-    if plan.pending != pending {
+    if !plan.pending_matches(&pending) {
         return Err(MezError::conflict(
             "bootstrap Copilot selection recovery changed",
         ));
     }
     for observation in observations {
-        if let Some((_, before)) = plan
-            .observed
-            .iter()
-            .find(|(path, _)| path == &observation.0)
-        {
+        if let Some(before) = plan.observation(&observation.0) {
             if before != &observation.1 {
                 return Err(MezError::conflict(
                     "bootstrap Copilot selection preimage changed",
                 ));
             }
         } else {
-            plan.observed.push(observation);
+            plan.record_observation(observation.0, observation.1);
         }
     }
-    plan.copilot_activation = Some(status);
+    plan.set_copilot_activation(Some(status));
     Ok(plan)
 }
 
@@ -211,6 +210,7 @@ mod tests {
                 &copilot_artifact::manifest().unwrap(),
                 operation,
             )
+            .map_err(Into::into)
         }
         /// Reads exact private ownership rather than inferring from user text.
         fn owns_flag(&self) -> bool {

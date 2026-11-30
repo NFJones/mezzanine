@@ -19,6 +19,7 @@ use mez_mux::render::{
     overlay_fixed_column_style_spans, parse_unified_diff_sections, wrap_rich_text_line_to_width,
     wrap_rich_text_lines_to_width,
 };
+#[allow(unused_imports)]
 use mez_mux::render::{
     MARKDOWN_DARK_MUTED_FOREGROUND, MARKDOWN_DARK_NEUTRAL_FOREGROUND,
     MARKDOWN_LIGHT_NEUTRAL_FOREGROUND, RichTextTheme, prefix_rich_text_lines, render_markdown,
@@ -28,8 +29,7 @@ use mez_mux::render::{
     SyntaxHighlighter, SyntaxTheme, SyntaxThemePalette, syntax_highlighter_for_extension,
     syntax_theme,
 };
-use mez_mux::theme::{UiColorPair, UiTheme};
-use mez_terminal::active_terminal_grapheme_width as terminal_grapheme_width;
+use mez_mux::theme::UiTheme;
 use mez_terminal::{GraphicRendition, TerminalColor, TerminalStyleSpan, TerminalStyledLine};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;

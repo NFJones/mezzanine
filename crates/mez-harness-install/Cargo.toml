@@ -1,0 +1,29 @@
+[package]
+name = "mez-harness-install"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+categories.workspace = true
+description = "Checked harness installation transactions for Mezzanine"
+documentation.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+# Test-only inspection/write hooks for caller fixtures.
+test-hooks = []
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+mez-wire = { path = "../mez-wire", version = "=0.5.1" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+rustix = { version = "1.1", features = ["event", "fs", "net", "pipe", "process", "termios"] }
+
+[dev-dependencies]
+libc = "0.2"

@@ -1,0 +1,29 @@
+[package]
+name = "mez-http"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+categories.workspace = true
+description = "Bounded pooled HTTP transport for Mezzanine"
+documentation.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+# Loopback cleartext is a test-only convenience; production builds refuse it.
+test-loopback = []
+
+[dependencies]
+mez-agent = { path = "../mez-agent", version = "=0.5.1" }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+secrecy = "0.10"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "time"] }
+serde_json = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }

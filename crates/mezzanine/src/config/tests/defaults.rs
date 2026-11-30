@@ -3,7 +3,7 @@
 use super::*;
 use crate::config::defaults::{GeneratedConfigPlatform, initial_config_toml_for_platform};
 use crate::config::initial_config_toml;
-use crate::config::{
+use mez_config::{
     AGENT_AUTO_SIZING_KEYS, AGENT_KEYS, AUDIT_KEYS, AUTH_KEYS, BUBBLEWRAP_PERMISSION_KEYS,
     COMMAND_RULE_EFFECT_KEYS, COMMAND_RULE_KEYS, EXTERNAL_EDITOR_KEYS, HISTORY_KEYS, HOOK_KEYS,
     HOST_KEYS, HOST_LEASE_KEYS, INSTRUCTION_KEYS, IROH_TRANSPORT_KEYS, IROH_X11_KEYS, ISSUE_KEYS,

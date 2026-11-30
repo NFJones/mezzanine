@@ -135,6 +135,7 @@ fn runtime_key_preset_definition_for_selection(
             ))
         })?;
     super::super::runtime_key_preset_definition_from_value(value, &format!("key_presets.{name}"))
+        .map_err(MezError::from)
 }
 
 fn runtime_key_preset_config_mutations(

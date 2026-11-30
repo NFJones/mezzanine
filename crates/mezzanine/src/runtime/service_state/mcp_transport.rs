@@ -5,7 +5,6 @@ use super::{
     McpToolCallPlan, McpToolCallResponse, MezError, Result, execute_streamable_http_exchange,
     mcp_tools_call_operation,
 };
-use crate::error::MezErrorKind;
 use secrecy::ExposeSecret;
 use std::collections::BTreeMap;
 
@@ -387,7 +386,9 @@ impl RuntimeMcpTransportSet {
             ))
         })?;
         match transport {
-            RuntimeMcpTransport::Stdio(connection) => connection.call_tool(plan).await,
+            RuntimeMcpTransport::Stdio(connection) => {
+                connection.call_tool(plan).await.map_err(MezError::from)
+            }
             RuntimeMcpTransport::StreamableHttp(state) => {
                 let request_id = state.next_request_id;
                 state.next_request_id = state.next_request_id.saturating_add(1);
@@ -418,13 +419,14 @@ impl RuntimeMcpTransportSet {
                 {
                     Ok(response) => response,
                     Err(error)
-                        if error.kind() == MezErrorKind::Forbidden && oauth_token.is_some() =>
+                        if error.kind() == mez_mcp_transport::McpTransportErrorKind::Forbidden
+                            && oauth_token.is_some() =>
                     {
                         let Some(auth_store) = auth_store else {
-                            return Err(error);
+                            return Err(MezError::from(error));
                         };
                         if auth_store.mcp_refresh_token(&plan.server_id)?.is_none() {
-                            return Err(error);
+                            return Err(MezError::from(error));
                         }
                         auth_store
                             .refresh_mcp_oauth_credential_for_server_async(&plan.server_id)
@@ -455,9 +457,10 @@ impl RuntimeMcpTransportSet {
                             state.session_id.as_deref(),
                             Some(refreshed_token.expose_secret()),
                         )
-                        .await?
+                        .await
+                        .map_err(MezError::from)?
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => return Err(MezError::from(error)),
                 };
                 if response.session_id.is_some() {
                     state.session_id = response.session_id.clone();

@@ -162,28 +162,7 @@ pub struct MouseWindowActionFrameCell {
     pub action: WindowFrameAction,
 }
 
-/// Clickable pane-frame agent status fields that expose selectors.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PaneAgentStatusField {
-    /// Active provider model shown in the pane-frame status pills.
-    Model,
-    /// Active reasoning profile or effort shown in the pane-frame status pills.
-    Reasoning,
-    /// Provider thinking-mode state shown in the pane-frame status pills.
-    Thinking,
-    /// Pane-local plan-only mode shown in the pane-frame status pills.
-    Planning,
-    /// Pane-local routing state shown in the pane-frame status pills.
-    Routing,
-    /// Active approval mode shown in the pane-frame status pills.
-    ApprovalPolicy,
-    /// Active latency preference shown in the pane-frame status pills.
-    Latency,
-    /// Active model preset shown in the pane-frame status pills.
-    Preset,
-    /// Configured pane-status entries shown by the pane-settings selector.
-    Settings,
-}
+pub use mez_settings::pane_status::PaneAgentStatusField;
 
 /// A zero-based terminal cell occupied by a selectable pane agent status pill.
 #[derive(Debug, Clone, PartialEq, Eq)]

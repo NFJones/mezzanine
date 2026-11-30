@@ -4,7 +4,7 @@
 //! state transitions and helper routines localized so neighboring modules
 //! interact through typed APIs instead of duplicating subsystem details.
 
-use super::{MezError, Result, SystemTime, UNIX_EPOCH, geteuid};
+use super::{MezError, Result};
 
 // Local JSON and time helpers.
 
@@ -370,19 +370,6 @@ pub(super) fn json_escape(value: &str) -> String {
     escaped
 }
 
-/// Runs the current rfc3339 seconds operation for this subsystem.
-///
-/// The function keeps parsing, state changes, and error propagation in
-/// the owning module so callers receive typed results instead of relying
-/// on duplicated control-flow logic.
-pub(super) fn current_rfc3339_seconds() -> String {
-    let seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0);
-    unix_seconds_to_rfc3339(seconds)
-}
-
 /// Runs the unix seconds to rfc3339 operation for this subsystem.
 ///
 /// The function keeps parsing, state changes, and error propagation in
@@ -418,13 +405,4 @@ pub(super) fn civil_from_days(days_since_unix_epoch: i64) -> (i64, i64, i64) {
         year += 1;
     }
     (year, month, day)
-}
-
-/// Runs the effective uid operation for this subsystem.
-///
-/// The function keeps parsing, state changes, and error propagation in
-/// the owning module so callers receive typed results instead of relying
-/// on duplicated control-flow logic.
-pub(super) fn effective_uid() -> u32 {
-    geteuid().as_raw()
 }

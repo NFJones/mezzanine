@@ -107,7 +107,7 @@ fn command_theme_definition_from_text(
 /// Parses primary config text into a structured JSON value for theme lookup.
 #[cfg(test)]
 fn command_config_value_from_text(format: ConfigFormat, text: &str) -> Result<Value> {
-    parse_config_json_value(format, text)
+    parse_config_json_value(format, text).map_err(MezError::from)
 }
 
 /// Extracts a string-based theme definition from structured config JSON.

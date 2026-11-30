@@ -1,0 +1,31 @@
+[package]
+name = "mez-mcp-transport"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+categories.workspace = true
+description = "Bounded MCP HTTP and stdio exchange for Mezzanine"
+documentation.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+# Retirement fault injection exists only for caller tests.
+test-hooks = []
+
+[dependencies]
+libc = "0.2"
+mez-agent = { path = "../mez-agent", version = "=0.5.1" }
+mez-http = { path = "../mez-http", version = "=0.5.1" }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+secrecy = "0.10"
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "test-util"] }

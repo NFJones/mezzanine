@@ -15,7 +15,6 @@ use crate::security::project::{
     ProjectTrustStore, TrustDecision, default_trust_database_path, discover_existing_overlays,
     discover_project_root,
 };
-use mez_agent::permissions::{exact_command_sha256, normalize_exact_command_text};
 
 /// Shares typed action-name classification while callers retain shape and
 /// diagnostic policies.
@@ -39,7 +38,6 @@ mod migration;
 ///
 /// The nested module keeps its implementation details isolated while this
 /// declaration makes the boundary available to the crate.
-mod mutation;
 /// Exposes the parsers module boundary.
 ///
 /// The nested module keeps its implementation details isolated while this
@@ -78,16 +76,8 @@ pub(crate) use defaults::{initial_config_toml, provider_default_config_toml};
 
 /// Validates the configured phase-local allowance independently of transport retries.
 pub(crate) fn parse_maap_repair_attempt_limit(value: &serde_json::Value) -> Result<usize> {
-    let max = mez_agent::DEFAULT_AGENT_TURN_INTERACTION_LIMIT - 1;
-    value
-        .as_u64()
-        .and_then(|limit| usize::try_from(limit).ok())
-        .filter(|&limit| limit <= max)
-        .ok_or_else(|| {
-            MezError::config(format!(
-                "agents.maap_repair_attempt_limit must be an integer from 0 to {max}"
-            ))
-        })
+    mez_config::parse_maap_repair_attempt_limit(value)
+        .map_err(|error| MezError::config(error.message().to_string()))
 }
 
 #[cfg(test)]
@@ -96,12 +86,11 @@ pub use migration::{CURRENT_CONFIG_SCHEMA_VERSION, migrate_config_file};
 pub use paths::ConfigPaths;
 pub(crate) use paths::format_diagnostics;
 pub use schema::{
-    BASELINE_TOP_LEVEL_KEYS, PRIMARY_CONFIG_FILENAMES, config_change_option_reference_markdown,
+    PRIMARY_CONFIG_FILENAMES, config_change_option_reference_markdown,
     config_change_setting_path_annotations_markdown, config_change_setting_path_description,
 };
 pub(crate) use schema::{
-    SEATBELT_PERMISSION_KEYS, config_change_path_is_user_only_host_policy,
-    config_change_path_is_user_only_host_power_policy,
+    config_change_path_is_user_only_host_policy, config_change_path_is_user_only_host_power_policy,
     config_change_path_is_user_only_sandbox_policy,
     config_change_path_is_user_only_transport_policy,
 };
@@ -118,21 +107,9 @@ pub use validation::{
 pub use validation::{persist_config_mutation_async, validate_config_file_async};
 
 pub(crate) use extract::contains_secret_material;
-use extract::{
-    clean_key_segment, clean_value, extract_config_values, extract_json_paths, extract_toml_paths,
-    extract_yaml_paths, line_indent, validate_command_rule_effects, validate_command_rule_examples,
-    validate_known_schema_path, validate_mcp_server_path, validate_permission_value,
-    validate_permissions_path,
-};
+use extract::extract_config_values;
 use migration::parse_config_schema_version;
-use mutation::{
-    mutate_json_text, mutate_toml_text, mutate_yaml_text, parse_mutation_path,
-    reject_container_target, reject_unsupported_mutation_path,
-};
 pub(crate) use parsers::parse_config_json_value;
-use parsers::{
-    JsonPathParser, JsonValueParser, parse_config_json_object, parse_config_json_value_best_effort,
-};
 use paths::write_private_config_file;
 #[cfg(test)]
 use paths::write_private_config_file_async;
@@ -140,15 +117,6 @@ pub(crate) use provider_models::{
     ProviderModelSyncAddition, ProviderModelSyncBlocker, ProviderModelSyncConflict,
     ProviderModelSyncUpdate, plan_provider_model_sync, plan_provider_model_sync_for_target,
     provider_model_reference_paths, unique_model_entry_key,
-};
-use schema::{
-    AGENT_AUTO_SIZING_KEYS, AGENT_KEYS, AUDIT_KEYS, AUTH_KEYS, BUBBLEWRAP_PERMISSION_KEYS,
-    COMMAND_RULE_EFFECT_KEYS, COMMAND_RULE_KEYS, CONTROL_KEYS, EXTERNAL_EDITOR_KEYS, HISTORY_KEYS,
-    HOOK_KEYS, HOST_KEYS, HOST_LEASE_KEYS, INSTRUCTION_KEYS, IROH_TRANSPORT_KEYS, IROH_X11_KEYS,
-    ISSUE_KEYS, KEY_BINDING_KEYS, KEY_PRESET_KEYS, LAYOUT_KEYS, MCP_SERVER_KEYS, MEMORY_KEYS,
-    MESSAGE_PROTOCOL_KEYS, MODEL_PRESET_KEYS, MODEL_PROFILE_KEYS, PANE_FRAME_KEYS, PERMISSION_KEYS,
-    PERSONALITY_PROFILE_KEYS, PROVIDER_KEYS, PROVIDER_MODEL_KEYS, RUNTIME_KEYS, SESSION_KEYS,
-    SHELL_KEYS, SNAPSHOT_KEYS, SUBAGENT_PROFILE_KEYS, TERMINAL_KEYS, THEME_KEYS, WINDOW_FRAME_KEYS,
 };
 pub(crate) use validation::{validate_config_text_with_document, validate_current_config_file};
 

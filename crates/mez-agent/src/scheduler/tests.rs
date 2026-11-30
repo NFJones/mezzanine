@@ -493,3 +493,36 @@ fn scheduler_runtime_gate_skips_unready_work_without_dequeuing_it() {
         "gated"
     );
 }
+
+/// The turn-representation query must report every scheduler state the product
+/// previously composed by hand, and nothing for a turn the scheduler lost.
+#[test]
+fn contains_turn_reports_every_scheduler_state() {
+    let mut scheduler = AgentScheduler::with_default_limit();
+
+    scheduler
+        .enqueue(work("turn-one", "agent-a", "pane-a"))
+        .unwrap();
+    assert!(scheduler.contains_turn("turn-one"));
+    assert!(!scheduler.contains_turn("turn-unknown"));
+
+    let running = scheduler.start_ready().expect("the queued turn starts");
+    assert_eq!(running.turn_id, "turn-one");
+    assert!(scheduler.contains_turn("turn-one"));
+
+    scheduler.block_running("turn-one").unwrap();
+    assert!(scheduler.contains_turn("turn-one"));
+
+    scheduler.requeue_blocked("turn-one").unwrap();
+    assert!(scheduler.contains_turn("turn-one"));
+    scheduler.start_ready().expect("the requeued turn starts");
+
+    scheduler.wait_running("turn-one").unwrap();
+    assert!(scheduler.contains_turn("turn-one"));
+
+    scheduler.requeue_waiting("turn-one").unwrap();
+    assert!(scheduler.contains_turn("turn-one"));
+
+    scheduler.cancel("turn-one").unwrap();
+    assert!(!scheduler.contains_turn("turn-one"));
+}

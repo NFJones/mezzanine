@@ -496,6 +496,73 @@ impl From<mez_terminal::TerminalScreenConfigError> for MezError {
     }
 }
 
+impl From<mez_control_wire::MezControlWireError> for MezError {
+    fn from(error: mez_control_wire::MezControlWireError) -> Self {
+        match error.kind() {
+            mez_control_wire::MezControlWireErrorKind::Forbidden => {
+                Self::forbidden(error.message())
+            }
+            _ => Self::invalid_args(error.message()),
+        }
+    }
+}
+
+impl From<mez_sqlite::MezSqliteError> for MezError {
+    fn from(error: mez_sqlite::MezSqliteError) -> Self {
+        match error.kind() {
+            mez_sqlite::MezSqliteErrorKind::Forbidden => Self::forbidden(error.message()),
+            mez_sqlite::MezSqliteErrorKind::Conflict => Self::conflict(error.message()),
+            mez_sqlite::MezSqliteErrorKind::InvalidArgs => Self::invalid_args(error.message()),
+            mez_sqlite::MezSqliteErrorKind::InvalidState => Self::invalid_state(error.message()),
+        }
+    }
+}
+
+impl From<mez_context_store::MezContextStoreError> for MezError {
+    fn from(error: mez_context_store::MezContextStoreError) -> Self {
+        match error {
+            mez_context_store::MezContextStoreError::InvalidArgs(message) => {
+                Self::invalid_args(message)
+            }
+            mez_context_store::MezContextStoreError::InvalidState(message) => {
+                Self::invalid_state(message)
+            }
+            mez_context_store::MezContextStoreError::Database(message) => {
+                Self::new(MezErrorKind::Io, message)
+            }
+            mez_context_store::MezContextStoreError::Io { kind, message } => {
+                Self::from(std::io::Error::new(kind, message))
+            }
+        }
+    }
+}
+impl From<mez_config::MezConfigError> for MezError {
+    fn from(error: mez_config::MezConfigError) -> Self {
+        match error {
+            mez_config::MezConfigError::Config(message) => Self::config(message),
+            mez_config::MezConfigError::InvalidArgs(message) => Self::invalid_args(message),
+            mez_config::MezConfigError::Conflict(message) => {
+                Self::new(crate::error::MezErrorKind::Conflict, message)
+            }
+        }
+    }
+}
+impl From<mez_settings::MezSettingsError> for MezError {
+    fn from(error: mez_settings::MezSettingsError) -> Self {
+        match error {
+            mez_settings::MezSettingsError::Config(message) => Self::config(message),
+            mez_settings::MezSettingsError::InvalidArgs(message) => Self::invalid_args(message),
+            mez_settings::MezSettingsError::InvalidState(message) => Self::invalid_state(message),
+            mez_settings::MezSettingsError::Conflict(message) => Self::conflict(message),
+            mez_settings::MezSettingsError::NotFound(message) => {
+                Self::new(MezErrorKind::NotFound, message)
+            }
+            mez_settings::MezSettingsError::Forbidden(message) => Self::forbidden(message),
+            mez_settings::MezSettingsError::Io(message) => Self::new(MezErrorKind::Io, message),
+        }
+    }
+}
+
 /// Carries Mez Error Kind state for this subsystem.
 ///
 /// The type keeps related data explicit so callers can inspect and move
@@ -908,6 +975,13 @@ impl MezError {
         self
     }
 
+    /// Returns the explicit incurred-expense record without inferring one.
+    pub(crate) fn explicit_provider_incurred_usage(&self) -> Option<mez_agent::ModelTokenUsage> {
+        self.provider_evidence
+            .as_ref()
+            .and_then(|evidence| evidence.incurred_usage)
+    }
+
     /// Returns explicit incurred expense, otherwise reported cutoff counters.
     pub(crate) fn provider_incurred_usage(&self) -> mez_agent::ModelTokenUsage {
         self.provider_evidence
@@ -918,6 +992,105 @@ impl MezError {
                     .map(|state| state.usage)
                     .unwrap_or_default()
             })
+    }
+}
+
+impl From<mez_harness_install::error::HarnessInstallError> for MezError {
+    fn from(error: mez_harness_install::error::HarnessInstallError) -> Self {
+        use mez_harness_install::error::HarnessInstallErrorKind as Leaf;
+        let kind = match error.kind() {
+            Leaf::InvalidArgs => MezErrorKind::InvalidArgs,
+            Leaf::InvalidState => MezErrorKind::InvalidState,
+            Leaf::Conflict => MezErrorKind::Conflict,
+            Leaf::Forbidden => MezErrorKind::Forbidden,
+            Leaf::Io => MezErrorKind::Io,
+        };
+        Self::new(kind, error.message().to_string())
+    }
+}
+
+impl From<MezError> for mez_harness_install::error::HarnessInstallError {
+    fn from(error: MezError) -> Self {
+        use mez_harness_install::error::HarnessInstallError as Leaf;
+        match error.kind() {
+            MezErrorKind::InvalidArgs => Leaf::invalid_args(error.to_string()),
+            MezErrorKind::Conflict => Leaf::conflict(error.to_string()),
+            MezErrorKind::Forbidden => Leaf::forbidden(error.to_string()),
+            MezErrorKind::Io => Leaf::io(error.to_string()),
+            _ => Leaf::invalid_state(error.to_string()),
+        }
+    }
+}
+
+impl From<mez_mcp_transport::McpTransportError> for MezError {
+    fn from(error: mez_mcp_transport::McpTransportError) -> Self {
+        Self::new(
+            MezErrorKind::from(error.kind()),
+            error.message().to_string(),
+        )
+    }
+}
+
+impl From<mez_mcp_transport::McpTransportErrorKind> for MezErrorKind {
+    fn from(kind: mez_mcp_transport::McpTransportErrorKind) -> Self {
+        use mez_mcp_transport::McpTransportErrorKind as Leaf;
+        match kind {
+            Leaf::InvalidArgs => Self::InvalidArgs,
+            Leaf::InvalidState => Self::InvalidState,
+            Leaf::Config => Self::Config,
+            Leaf::Io => Self::Io,
+            Leaf::Conflict => Self::Conflict,
+            Leaf::NotFound => Self::NotFound,
+            Leaf::Forbidden => Self::Forbidden,
+            Leaf::RateLimited => Self::RateLimited,
+            Leaf::Timeout => Self::Io,
+            Leaf::Other => Self::InvalidState,
+        }
+    }
+}
+
+impl From<mez_inference::InferenceError> for MezError {
+    /// Converts one inference-leaf failure into the product error type.
+    ///
+    /// The leaf classifies what it observed on the wire; the product owns the
+    /// class semantics, the retry policy and the diagnostic attachments.
+    fn from(error: mez_inference::InferenceError) -> Self {
+        let mut converted = Self::new(
+            MezErrorKind::from(error.kind()),
+            error.message().to_string(),
+        );
+        if let Some(raw_text) = error.provider_raw_text() {
+            converted = converted.with_provider_raw_text(raw_text);
+        }
+        if let Some(failure_json) = error.provider_failure_json() {
+            converted = converted.with_provider_failure_json(failure_json);
+        }
+        if let Some(state) = error.provider_output_limit_state() {
+            converted = converted.with_provider_output_limit_state(state.clone());
+        }
+        if let Some(usage) = error.explicit_incurred_usage() {
+            converted = converted.with_provider_incurred_usage(usage);
+        }
+        converted
+    }
+}
+
+impl From<mez_inference::InferenceErrorKind> for MezErrorKind {
+    /// Maps one leaf failure class onto the product error class.
+    fn from(kind: mez_inference::InferenceErrorKind) -> Self {
+        use mez_inference::InferenceErrorKind as Leaf;
+        match kind {
+            Leaf::InvalidArgs => Self::InvalidArgs,
+            Leaf::InvalidState => Self::InvalidState,
+            Leaf::Config => Self::Config,
+            Leaf::Io => Self::Io,
+            Leaf::Conflict => Self::Conflict,
+            Leaf::NotFound => Self::NotFound,
+            Leaf::Forbidden => Self::Forbidden,
+            Leaf::RateLimited => Self::RateLimited,
+            Leaf::BudgetSuspended => Self::BudgetSuspended,
+            Leaf::NotImplemented => Self::NotImplemented,
+        }
     }
 }
 
@@ -960,6 +1133,76 @@ impl From<rusqlite::Error> for MezError {
 #[cfg(test)]
 mod tests {
     use super::{MezError, MezErrorKind};
+
+    /// A chat transport timeout keeps its class and phase across the leaf.
+    ///
+    /// The phase is carried in the structured failure payload so a consumer can
+    /// still tell a body, header or total timeout apart after the boundary.
+    #[test]
+    fn chat_transport_timeout_keeps_class_and_phase_across_the_leaf() {
+        let timeout = mez_agent::ProviderHttpError::timeout(
+            mez_agent::ProviderHttpTimeoutPhase::InterChunk,
+            30_000,
+            "read chat body",
+        );
+        let converted = MezError::from(mez_inference::InferenceError::from(timeout));
+        assert_eq!(converted.kind(), MezErrorKind::InvalidState);
+        let payload = converted.provider_failure_json().unwrap_or_default();
+        assert!(payload.contains("inter_chunk"), "{payload}");
+    }
+
+    /// A transport failure keeps its class and message across the boundary.
+    ///
+    /// The leaf classifies only what it observed on the wire; the product owns
+    /// the class semantics and every retry decision.
+    #[test]
+    fn transport_error_conversion_preserves_class_and_message() {
+        let forbidden = MezError::from(mez_mcp_transport::McpTransportError::forbidden(
+            "policy refused",
+        ));
+        assert_eq!(forbidden.kind(), MezErrorKind::Forbidden);
+        assert!(forbidden.to_string().ends_with("policy refused"));
+
+        let timeout = MezError::from(mez_mcp_transport::McpTransportError::new(
+            mez_mcp_transport::McpTransportErrorKind::Timeout,
+            "deadline exceeded",
+        ));
+        assert_eq!(timeout.kind(), MezErrorKind::Io);
+        assert!(timeout.to_string().ends_with("deadline exceeded"));
+    }
+
+    /// A leaf failure keeps its class, message and provider diagnostics across
+    /// the crate boundary, and the product still owns the retry decision.
+    ///
+    /// The leaf deliberately classifies only what it observed on the wire; it
+    /// never decides whether the caller may retry.
+    #[test]
+    fn inference_error_conversion_preserves_class_and_diagnostics() {
+        use crate::integrations::agent::provider::provider_error_retry_class;
+        use mez_agent::provider_error::ProviderErrorRetryClass;
+
+        let usage = mez_agent::ModelTokenUsage::default();
+        let leaf = mez_inference::InferenceError::invalid_state("wire shape")
+            .with_provider_raw_text("raw body")
+            .with_provider_failure_json("{\"error\":\"rate\"}")
+            .with_provider_incurred_usage(usage);
+        let converted = MezError::from(leaf);
+        assert_eq!(converted.kind(), MezErrorKind::InvalidState);
+        assert!(converted.to_string().ends_with("wire shape"), "{converted}");
+        assert_eq!(converted.provider_raw_text(), Some("raw body"));
+        assert_eq!(
+            converted.provider_failure_json(),
+            Some("{\"error\":\"rate\"}")
+        );
+        assert_eq!(converted.provider_incurred_usage(), usage);
+
+        let io = MezError::from(mez_inference::InferenceError::io("broken pipe"));
+        assert_eq!(io.kind(), MezErrorKind::Io);
+        assert_eq!(
+            provider_error_retry_class(&io),
+            ProviderErrorRetryClass::RetryableTransport
+        );
+    }
 
     /// Error text cannot select the no-request settlement path. Only the typed
     /// local boundary survives cloning and contextual diagnostic additions.

@@ -430,6 +430,18 @@ impl AgentScheduler {
         self.reacquiring.values()
     }
 
+    /// Reports whether one turn is represented by any scheduler state.
+    ///
+    /// The five-state matrix lives here so lower and upper layers cannot
+    /// drift; product limit and admission policy stay with the caller.
+    pub fn contains_turn(&self, turn_id: &str) -> bool {
+        self.queued_turns().any(|work| work.turn_id == turn_id)
+            || self.running_turns().any(|work| work.turn_id == turn_id)
+            || self.blocked_turns().any(|work| work.turn_id == turn_id)
+            || self.waiting_turns().any(|work| work.turn_id == turn_id)
+            || self.reacquiring_turns().any(|work| work.turn_id == turn_id)
+    }
+
     /// Runs the can start operation for this subsystem.
     ///
     /// The function keeps parsing, state changes, and error propagation in

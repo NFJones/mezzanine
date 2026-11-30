@@ -5,40 +5,8 @@
 
 use std::collections::VecDeque;
 
+pub use mez_control_wire::{EventKind, VisibleEvent};
 use mez_core::ids::ClientId;
-
-/// Kinds of state changes emitted by the Mezzanine runtime.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EventKind {
-    /// A client attached to the session.
-    ClientAttached,
-    /// A client detached from the session.
-    ClientDetached,
-    /// Window state changed.
-    WindowChanged,
-    /// Pane state changed.
-    PaneChanged,
-    /// Agent status changed.
-    AgentStatus,
-    /// A message was created or changed.
-    #[allow(
-        dead_code,
-        reason = "event taxonomy is retained for protocol encoding and filtering"
-    )]
-    Message,
-    /// Configuration changed.
-    ConfigChanged,
-    /// Snapshot state changed.
-    SnapshotChanged,
-    /// Approval state changed.
-    ApprovalChanged,
-    /// MCP server state changed.
-    McpServerChanged,
-    /// A hook failed.
-    HookFailed,
-    /// Diagnostic information was emitted.
-    Diagnostic,
-}
 
 /// Visibility policy attached to an event at append time.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,21 +72,6 @@ pub struct MezzanineEvent {
     /// Visibility policy for replay.
     pub visibility: EventVisibility,
     /// JSON object string or plain payload to encode in notifications.
-    pub payload: String,
-}
-
-/// Event projected for a specific audience.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VisibleEvent {
-    /// Monotonic event id.
-    pub id: u64,
-    /// RFC 3339 timestamp for when the event was appended.
-    pub time: String,
-    /// Event kind.
-    pub kind: EventKind,
-    /// Optional session id visible to the audience.
-    pub session_id: Option<String>,
-    /// Audience-visible payload.
     pub payload: String,
 }
 

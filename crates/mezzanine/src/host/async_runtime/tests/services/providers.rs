@@ -897,6 +897,8 @@ async fn async_native_shell_worker_keeps_runtime_actor_responsive_body() {
         let ((), ()) = tokio::join!(submit, probe);
         stop.store(true, Ordering::SeqCst);
     };
+    // Keep the provider future out of the nested cooperative joins.
+    let provider = Box::pin(provider);
     let client = async {
         let ((), report) = tokio::join!(client_work, provider);
         assert_eq!(report.executions, 0);
@@ -906,8 +908,10 @@ async fn async_native_shell_worker_keeps_runtime_actor_responsive_body() {
         );
     };
 
+    let client = Box::pin(client);
+    let actor = Box::pin(async move { Box::new(actor.run().await) });
     let ((), mut exit) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(client, actor.run())
+        tokio::join!(client, actor)
     })
     .await
     .expect("native worker liveness regression should remain bounded");

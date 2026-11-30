@@ -1,6 +1,10 @@
 //! Control authz tests.
 
 use super::*;
+use crate::control::{
+    capabilities_agent, capabilities_automation, capabilities_observer, capabilities_primary,
+    capabilities_unauthenticated,
+};
 
 /// Verifies none authentication gets no session data.
 ///
@@ -32,7 +36,7 @@ fn none_authentication_gets_no_session_data() {
     .unwrap();
 
     assert_eq!(result.session, None);
-    assert_eq!(result.capabilities, Capabilities::unauthenticated());
+    assert_eq!(result.capabilities, capabilities_unauthenticated());
 }
 
 /// Verifies authenticated observer negotiation advertises the attached
@@ -134,7 +138,7 @@ fn bearer_token_payload_without_validator_gets_no_session_data() {
     .unwrap();
 
     assert_eq!(result.session, None);
-    assert_eq!(result.capabilities, Capabilities::unauthenticated());
+    assert_eq!(result.capabilities, capabilities_unauthenticated());
 }
 
 /// Verifies initialize rejects unsupported protocol version.
@@ -171,7 +175,7 @@ fn initialize_rejects_unsupported_protocol_version() {
 /// implementation detail.
 #[test]
 fn primary_capabilities_include_config_control_surface() {
-    let capabilities = Capabilities::primary();
+    let capabilities = capabilities_primary();
 
     for method in [
         "config/validate",
@@ -196,7 +200,7 @@ fn primary_capabilities_include_config_control_surface() {
 /// methods while excluding primary-only session and MCP authority.
 #[test]
 fn observer_capabilities_are_read_only_and_view_enabled() {
-    let capabilities = Capabilities::observer();
+    let capabilities = capabilities_observer();
 
     for method in ["session/get", "mcp/list", "observer/inspect"] {
         assert!(
@@ -252,20 +256,20 @@ fn observer_self_detach_cannot_target_another_client() {
 /// requests that will be accepted before method-specific parameter checks.
 #[test]
 fn restricted_role_capabilities_match_authorization_method_sets() {
-    assert_eq!(Capabilities::observer().methods, OBSERVER_CONTROL_METHODS);
-    assert_eq!(Capabilities::agent().methods, AGENT_CONTROL_METHODS);
+    assert_eq!(capabilities_observer().methods, OBSERVER_CONTROL_METHODS);
+    assert_eq!(capabilities_agent().methods, AGENT_CONTROL_METHODS);
     assert_eq!(
-        Capabilities::automation().methods,
+        capabilities_automation().methods,
         AUTOMATION_CONTROL_METHODS
     );
 
     for method in ["control/shutdown", "control/cancel", "event/list"] {
         assert!(
-            Capabilities::agent().methods.contains(&method),
+            capabilities_agent().methods.contains(&method),
             "{method} missing from agent capabilities"
         );
         assert!(
-            Capabilities::automation().methods.contains(&method),
+            capabilities_automation().methods.contains(&method),
             "{method} missing from automation capabilities"
         );
     }

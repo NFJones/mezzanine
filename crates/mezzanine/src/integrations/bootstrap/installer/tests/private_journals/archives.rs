@@ -24,7 +24,7 @@ fn bootstrap_private_array_duplicates_reconcile_and_recover_without_sibling_loss
         }))
         .unwrap();
         fs::write(probe.root.join("tui.json"), &input).unwrap();
-        let effects = probe.plan(&current, operation).unwrap().changes.len();
+        let effects = probe.plan(&current, operation).unwrap().changes().len();
         for boundary in 1..=effects {
             let fixture = Fixture::new();
             fixture
@@ -36,7 +36,7 @@ fn bootstrap_private_array_duplicates_reconcile_and_recover_without_sibling_loss
             let before = tree_snapshot(&fixture.workspace);
             let accepted = fixture.plan(&current, operation).unwrap();
             assert_eq!(tree_snapshot(&fixture.workspace), before);
-            assert!(accepted.intent.archives.is_empty());
+            assert!(accepted.intent().archives.is_empty());
             accepted.fixture_interrupt_after(boundary);
             assert!(accepted.apply().is_err());
             let original = fs::read(fixture.journal()).unwrap();
@@ -109,7 +109,7 @@ fn bootstrap_private_archive_preserves_pi_package_metadata_across_recovery() {
                 .apply()
                 .unwrap();
             fs::write(probe.root.join(path), edited).unwrap();
-            let effects = probe.plan(&current, operation).unwrap().changes.len();
+            let effects = probe.plan(&current, operation).unwrap().changes().len();
             for boundary in 1..=effects {
                 let fixture = Fixture::new();
                 fixture
@@ -122,14 +122,14 @@ fn bootstrap_private_archive_preserves_pi_package_metadata_across_recovery() {
                 let before = tree_snapshot(&fixture.workspace);
                 let accepted = fixture.plan(&current, operation).unwrap();
                 assert_eq!(tree_snapshot(&fixture.workspace), before);
-                let archive = accepted.intent.archives.get(path).unwrap().clone();
+                let archive = accepted.intent().archives.get(path).unwrap().clone();
                 let archive_index = accepted
-                    .changes
+                    .changes()
                     .iter()
                     .position(|change| change.path == archive)
                     .unwrap();
                 let file_index = accepted
-                    .changes
+                    .changes()
                     .iter()
                     .position(|change| change.path == path)
                     .unwrap();
@@ -221,7 +221,7 @@ fn bootstrap_private_archive_covers_historical_upgrades_and_nested_helpers() {
                 .unwrap();
             fs::write(fixture.root.join(&entry.path), b"old helper edit").unwrap();
             let accepted = fixture.plan(&current, Operation::Install).unwrap();
-            let archive = accepted.intent.archives.get(&entry.path).unwrap().clone();
+            let archive = accepted.intent().archives.get(&entry.path).unwrap().clone();
             accepted.apply().unwrap();
             assert_eq!(
                 Publisher::inspect_private(&fixture.root, &fixture.home)
@@ -250,7 +250,7 @@ fn bootstrap_private_archive_covers_historical_upgrades_and_nested_helpers() {
                 .unwrap();
             fs::write(fixture.root.join(&entry.path), b"nested helper edit").unwrap();
             let accepted = fixture.plan(&current, Operation::Install).unwrap();
-            let archive = accepted.intent.archives.get(&entry.path).unwrap().clone();
+            let archive = accepted.intent().archives.get(&entry.path).unwrap().clone();
             accepted.apply().unwrap();
             assert_eq!(
                 Publisher::inspect_private(&fixture.root, &fixture.home)
@@ -280,7 +280,7 @@ fn bootstrap_private_archive_reused_loss_and_legacy_map_are_fenced() {
     fs::write(&file, b"reused edit").unwrap();
     let first = fixture.plan(&current, Operation::Install).unwrap();
     let key = first
-        .intent
+        .intent()
         .archives
         .get("extensions/mezzanine/index.mjs")
         .unwrap()
@@ -335,15 +335,18 @@ fn bootstrap_private_archive_reuses_exact_content_and_keeps_v3_semantics() {
     let file = fixture.root.join("extensions/mezzanine/index.mjs");
     fs::write(&file, b"same preserved edit").unwrap();
     let first = fixture.plan(&current, Operation::Install).unwrap();
-    let key = first.changes[0].path.clone();
+    let key = first.changes()[0].path.clone();
     first.apply().unwrap();
     fs::write(&file, b"same preserved edit").unwrap();
     let before = tree_snapshot(&fixture.workspace);
     let second = fixture.plan(&current, Operation::Install).unwrap();
     assert_eq!(tree_snapshot(&fixture.workspace), before);
-    assert!(!second.changes.iter().any(|change| change.path == key));
+    assert!(!second.changes().iter().any(|change| change.path == key));
     assert_eq!(
-        second.intent.archives.get("extensions/mezzanine/index.mjs"),
+        second
+            .intent()
+            .archives
+            .get("extensions/mezzanine/index.mjs"),
         Some(&key)
     );
     second.fixture_interrupt_after(1);
@@ -373,12 +376,12 @@ fn bootstrap_private_archive_post_effect_loss_keeps_original_intent() {
     let file = fixture.root.join("extensions/mezzanine/index.mjs");
     fs::write(&file, b"preserve this edit").unwrap();
     let accepted = fixture.plan(&current, Operation::Install).unwrap();
-    let logical = accepted.changes[0].path.clone();
+    let logical = accepted.changes()[0].path.clone();
     let physical = fixture.receipt("pi").parent().unwrap().join(format!(
         "archive-pi-{}",
         logical.rsplit('/').next().unwrap()
     ));
-    *accepted.publisher.before_journal_removal.borrow_mut() = Some(Box::new(move || {
+    *accepted.publisher().before_journal_removal.borrow_mut() = Some(Box::new(move || {
         fs::remove_file(physical).unwrap();
     }));
     let error = accepted.apply().unwrap_err();
@@ -428,11 +431,11 @@ fn bootstrap_private_archive_preserves_helpers_and_recovers_each_edge() {
                     .expect("receipt-owned helper edit is preservable");
                 assert_eq!(tree_snapshot(&fixture.workspace), before);
                 assert!(
-                    accepted.changes[0]
+                    accepted.changes()[0]
                         .path
                         .starts_with("@mez-bootstrap-archive/")
                 );
-                let archive = accepted.changes[0].path.clone();
+                let archive = accepted.changes()[0].path.clone();
                 accepted.fixture_interrupt_after(boundary);
                 assert!(accepted.apply().is_err());
                 let publisher = Publisher::inspect_private(&fixture.root, &fixture.home).unwrap();
@@ -504,7 +507,7 @@ fn bootstrap_private_archive_failure_and_forgery_keep_vendor_bytes() {
         let file = fixture.root.join(path);
         fs::write(&file, b"edited").unwrap();
         let accepted = fixture.plan(&current, Operation::Install).unwrap();
-        let logical = accepted.changes[0].path.clone();
+        let logical = accepted.changes()[0].path.clone();
         if fault == "collision" {
             let private = fixture.receipt("pi").parent().unwrap().join(format!(
                 "archive-pi-{}",

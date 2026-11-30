@@ -4,11 +4,7 @@
 //! authentication-material handling, framing helpers, and JSON-RPC dispatch
 //! used by the runtime control socket server.
 
-use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use rustix::process::geteuid;
 
 use crate::config::{
     ConfigDiagnostic, ConfigFormat, ConfigLayer, ConfigMutation, ConfigMutationOperation,
@@ -17,9 +13,7 @@ use crate::config::{
 };
 use crate::error::{MezError, Result};
 use crate::protocol::event::{EventAudience, EventKind, EventLog, VisibleEvent};
-use crate::protocol::framing::{
-    FrameContext, FrameOverflow, ProtocolFrame, decode_frame, encode_frame, render_frame_template,
-};
+use crate::protocol::framing::{FrameContext, FrameOverflow, render_frame_template};
 use crate::security::audit::{AuditActor, AuditLog, AuditRecord};
 #[cfg(test)]
 use crate::security::project::ProjectTrustRecord;
@@ -141,6 +135,8 @@ pub(crate) use targets::{
 };
 pub(crate) use types::{
     AGENT_CONTROL_METHODS, AUTOMATION_CONTROL_METHODS, OBSERVER_CONTROL_METHODS,
+    capabilities_agent, capabilities_automation, capabilities_observer, capabilities_primary,
+    capabilities_unauthenticated, identifies_interactive_terminal, payload_authenticated,
 };
 pub use types::{
     AuthenticationMaterial, AuthenticationMechanism, CONTROL_CONTENT_TYPE, Capabilities,
@@ -162,9 +158,9 @@ pub(crate) use initialize::initialize_params_from_json;
 use initialize::{initialize_result_json, negotiate_protocol_version};
 pub(crate) use json::unix_seconds_to_rfc3339;
 use json::{
-    current_rfc3339_seconds, effective_uid, error_code, field_value, json_bool_field, json_escape,
-    json_null_field, json_object_field, json_raw_field, json_rpc_error, json_rpc_success,
-    json_string_array_field, json_string_field, mezzanine_error_code, reject_unknown_json_fields,
+    error_code, field_value, json_bool_field, json_escape, json_null_field, json_object_field,
+    json_raw_field, json_rpc_error, json_rpc_success, json_string_array_field, json_string_field,
+    mezzanine_error_code, reject_unknown_json_fields,
 };
 #[cfg(test)]
 use snapshot::dispatch_snapshot_request;

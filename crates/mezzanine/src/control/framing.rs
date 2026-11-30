@@ -1,40 +1,23 @@
-//! Control Framing implementation.
+//! Control framing adapter.
 //!
-//! This module owns the control framing boundary for Mezzanine. It keeps related
-//! state transitions and helper routines localized so neighboring modules
-//! interact through typed APIs instead of duplicating subsystem details.
+//! Frame bytes, content-type verification, and consumed-offset semantics are
+//! owned by the `mez-control-wire` leaf. This boundary keeps the dispatch-backed
+//! test helpers that exercise the full product request path.
+
+pub use mez_control_wire::encode_control_body;
+
+use crate::error::{MezError, Result};
+
+/// Decodes one framed control message through the wire leaf, preserving the
+/// product error boundary and exact diagnostics.
+pub fn decode_control_frame(input: &[u8], max_content_length: usize) -> Result<(String, usize)> {
+    mez_control_wire::decode_control_frame(input, max_content_length).map_err(MezError::from)
+}
 
 #[cfg(test)]
 use super::dispatch::{ControlConnectionState, dispatch_control_request_for_connection};
-use super::{CONTROL_CONTENT_TYPE, MezError, ProtocolFrame, Result, decode_frame, encode_frame};
 #[cfg(test)]
 use super::{ControlIdempotencyCache, Session};
-
-// Control content-length framing helpers.
-
-/// Runs the encode control body operation for this subsystem.
-///
-/// The function keeps parsing, state changes, and error propagation in
-/// the owning module so callers receive typed results instead of relying
-/// on duplicated control-flow logic.
-pub fn encode_control_body(body: &str) -> Vec<u8> {
-    encode_frame(&ProtocolFrame::new(CONTROL_CONTENT_TYPE, body))
-}
-
-/// Runs the decode control frame operation for this subsystem.
-///
-/// The function keeps parsing, state changes, and error propagation in
-/// the owning module so callers receive typed results instead of relying
-/// on duplicated control-flow logic.
-pub fn decode_control_frame(input: &[u8], max_content_length: usize) -> Result<(String, usize)> {
-    let (frame, consumed) = decode_frame(input, max_content_length)?;
-    if frame.content_type != CONTROL_CONTENT_TYPE {
-        return Err(MezError::invalid_args(
-            "unexpected control frame content type",
-        ));
-    }
-    Ok((frame.body, consumed))
-}
 
 /// Runs the handle control frame operation for this subsystem.
 ///
@@ -77,4 +60,16 @@ pub fn handle_control_frames(
         offset += consumed;
     }
     Ok((output, offset))
+}
+
+#[cfg(test)]
+mod wire_parity {
+    /// The leaf advertises the same primary capacity the mux enforces.
+    #[test]
+    fn attached_primary_capacity_matches_mux_limit() {
+        assert_eq!(
+            mez_control_wire::MAX_ATTACHED_PRIMARY_CLIENTS,
+            mez_mux::session::MAX_ATTACHED_PRIMARY_CLIENTS
+        );
+    }
 }

@@ -7,8 +7,10 @@
 use super::{
     AuthenticationMaterial, AuthenticationMechanism, Capabilities, ClientDescriptor, GrantedRole,
     InitializeContext, InitializeParams, InitializeResult, MezError, RequestedRole, Result,
-    ServerIdentity, SessionIntent, TerminalDescriptor, granted_role_name, json_escape,
-    json_optional_string, json_string_field, reject_unknown_json_fields,
+    ServerIdentity, SessionIntent, TerminalDescriptor, capabilities_agent, capabilities_automation,
+    capabilities_observer, capabilities_primary, capabilities_unauthenticated, granted_role_name,
+    identifies_interactive_terminal, json_escape, json_optional_string, json_string_field,
+    payload_authenticated, reject_unknown_json_fields,
 };
 use zeroize::Zeroizing;
 
@@ -31,7 +33,7 @@ pub fn initialize(
             mechanism: AuthenticationMechanism::None,
             token: None,
         });
-    let authenticated = context.outer_authenticated || authentication.is_payload_authenticated();
+    let authenticated = context.outer_authenticated || payload_authenticated(authentication);
 
     if !authenticated {
         return Ok(InitializeResult {
@@ -45,7 +47,7 @@ pub fn initialize(
                 RequestedRole::Agent => GrantedRole::Agent,
                 RequestedRole::Automation => GrantedRole::Automation,
             },
-            capabilities: Capabilities::unauthenticated(),
+            capabilities: capabilities_unauthenticated(),
             x11_forwarding: None,
         });
     }
@@ -55,7 +57,7 @@ pub fn initialize(
             let client = params.client.as_ref().ok_or_else(|| {
                 MezError::invalid_args("primary initialization requires a client descriptor")
             })?;
-            if !client.identifies_interactive_terminal(context.trusted_interactive_assertion) {
+            if !identifies_interactive_terminal(client, context.trusted_interactive_assertion) {
                 return Err(MezError::forbidden(
                     "primary initialization requires a verified interactive terminal",
                 ));
@@ -66,7 +68,7 @@ pub fn initialize(
                 session: Some(default_initialize_session_summary_json()),
                 client: None,
                 granted_role: GrantedRole::Primary,
-                capabilities: Capabilities::primary(),
+                capabilities: capabilities_primary(),
                 x11_forwarding: None,
             })
         }
@@ -76,7 +78,7 @@ pub fn initialize(
             session: None,
             client: None,
             granted_role: GrantedRole::Observer,
-            capabilities: Capabilities::observer(),
+            capabilities: capabilities_observer(),
             x11_forwarding: None,
         }),
         RequestedRole::Agent => Ok(InitializeResult {
@@ -85,7 +87,7 @@ pub fn initialize(
             session: Some(default_initialize_session_summary_json()),
             client: None,
             granted_role: GrantedRole::Agent,
-            capabilities: Capabilities::agent(),
+            capabilities: capabilities_agent(),
             x11_forwarding: None,
         }),
         RequestedRole::Automation => Ok(InitializeResult {
@@ -94,7 +96,7 @@ pub fn initialize(
             session: Some(default_initialize_session_summary_json()),
             client: None,
             granted_role: GrantedRole::Automation,
-            capabilities: Capabilities::automation(),
+            capabilities: capabilities_automation(),
             x11_forwarding: None,
         }),
     }
@@ -114,12 +116,50 @@ pub(super) fn negotiate_protocol_version(requested_version: u32) -> Result<u32> 
         )))
     }
 }
-/// Runs the initialize params from json operation for this subsystem.
-///
-/// The function keeps parsing, state changes, and error propagation in
-/// the owning module so callers receive typed results instead of relying
-/// on duplicated control-flow logic.
+/// Parses one strict initialize params object through the wire leaf,
+/// converting the inert X11 offer into runtime custody at this boundary.
 pub(crate) fn initialize_params_from_json(params: &str) -> Result<InitializeParams> {
+    let wire = mez_control_wire::initialize_params_from_json(params).map_err(MezError::from)?;
+    Ok(InitializeParams {
+        client_name: wire.client_name,
+        requested_version: wire.requested_version,
+        requested_role: wire.requested_role,
+        client_version: wire.client_version,
+        session_intent: wire.session_intent,
+        idempotency_key: wire.idempotency_key,
+        session_target_json: wire.session_target_json,
+        detach_primary_on_disconnect: wire.detach_primary_on_disconnect,
+        event_stream_version: wire.event_stream_version,
+        x11_forwarding: wire.x11_forwarding.map(x11_offer_from_wire),
+        client: wire.client,
+        authentication: wire.authentication,
+    })
+}
+
+/// Converts a validated wire X11 offer into runtime route custody.
+fn x11_offer_from_wire(
+    offer: mez_control_wire::X11WireOffer,
+) -> crate::runtime::x11::X11ForwardingOffer {
+    crate::runtime::x11::X11ForwardingOffer {
+        version: offer.version,
+        mode: match offer.mode {
+            mez_control_wire::X11WireMode::Untrusted => {
+                crate::runtime::x11::X11ForwardingMode::Untrusted
+            }
+            mez_control_wire::X11WireMode::Trusted => {
+                crate::runtime::x11::X11ForwardingMode::Trusted
+            }
+        },
+        auth_protocol: crate::runtime::x11::X11AuthProtocol::MitMagicCookie1,
+        fake_cookie: crate::runtime::x11::X11Cookie::new(offer.fake_cookie),
+        takeover: offer.takeover,
+    }
+}
+
+/// Retained local parse implementation kept for byte-parity reference until
+/// the follow-up cleanup pass removes the duplicated helpers.
+#[allow(dead_code)]
+fn initialize_params_from_json_local(params: &str) -> Result<InitializeParams> {
     reject_unknown_json_fields(
         params,
         "control/initialize params",
@@ -851,7 +891,39 @@ pub(super) fn authentication_from_json(body: &str) -> Result<AuthenticationMater
 /// The function keeps parsing, state changes, and error propagation in
 /// the owning module so callers receive typed results instead of relying
 /// on duplicated control-flow logic.
+/// Encodes one initialize result through the wire leaf, converting runtime
+/// X11 route metadata into inert wire bytes at this boundary.
 pub(super) fn initialize_result_json(result: &InitializeResult) -> String {
+    let wire = mez_control_wire::InitializeResult {
+        selected_version: result.selected_version,
+        server: result.server.clone(),
+        session: result.session.clone(),
+        client: result.client.clone(),
+        granted_role: result.granted_role,
+        capabilities: result.capabilities.clone(),
+        x11_forwarding: result.x11_forwarding.as_ref().map(|route| {
+            mez_control_wire::X11WireResult {
+                version: route.version,
+                mode: match route.mode {
+                    crate::runtime::x11::X11ForwardingMode::Untrusted => {
+                        mez_control_wire::X11WireMode::Untrusted
+                    }
+                    crate::runtime::x11::X11ForwardingMode::Trusted => {
+                        mez_control_wire::X11WireMode::Trusted
+                    }
+                },
+                generation: route.generation,
+                route_token: route.route_token.as_bytes().to_vec(),
+            }
+        }),
+    };
+    mez_control_wire::initialize_result_json(&wire)
+}
+
+/// Retained local encoding implementation kept for byte-parity reference
+/// until the follow-up cleanup pass removes the duplicated helpers.
+#[allow(dead_code)]
+fn initialize_result_json_local(result: &InitializeResult) -> String {
     format!(
         r#"{{"selected_version":{},"server":{},"session":{},"client":{},"granted_role":"{}","capabilities":{},"x11_forwarding":{}}}"#,
         result.selected_version,
@@ -974,4 +1046,80 @@ pub(super) fn static_str_array_json(values: &[&'static str]) -> String {
         .map(|value| format!(r#""{}""#, json_escape(value)))
         .collect::<Vec<_>>();
     format!("[{}]", encoded.join(","))
+}
+
+#[cfg(test)]
+mod reference_parity {
+    //! Pins the retained local parser/encoder to the extracted wire leaf so
+    //! the byte-parity reference cannot drift silently. These local functions
+    //! are the pre-extraction implementations kept for exactly this check.
+
+    use super::*;
+
+    const PARAM_SHAPES: &[&str] = &[
+        r#"{"client_name":"c","requested_version":2,"requested_role":"observer"}"#,
+        r#"{"client_name":"c","requested_version":2,"requested_role":"agent","client_version":"1.2","event_stream_version":3}"#,
+        r#"{"client_name":"cli","requested_version":3,"requested_role":"observer","session_intent":"create","idempotency_key":"k"}"#,
+        r#"{"client_name":"p","requested_version":2,"requested_role":"primary","client":{"name":"p","interactive":true,"terminal":{"columns":80,"rows":24,"term":"xterm"}},"authentication":{"mechanism":"peer_credentials"}}"#,
+    ];
+
+    /// The leaf parser and the retained local parser accept and reject alike.
+    #[test]
+    fn local_param_parser_matches_wire_leaf() {
+        for shape in PARAM_SHAPES {
+            let leaf = initialize_params_from_json(shape).expect(shape);
+            let local = initialize_params_from_json_local(shape).expect(shape);
+            assert_eq!(format!("{leaf:?}"), format!("{local:?}"), "{shape}");
+        }
+        for rejected in [
+            r#"{"client_name":"c","requested_version":2,"requested_role":"observer","bogus":1}"#,
+            r#"{"client_name":"","requested_version":2,"requested_role":"observer"}"#,
+            r#"{"client_name":"c","requested_version":3,"requested_role":"observer"}"#,
+        ] {
+            assert!(initialize_params_from_json(rejected).is_err(), "{rejected}");
+            assert!(
+                initialize_params_from_json_local(rejected).is_err(),
+                "{rejected}"
+            );
+        }
+    }
+
+    /// The leaf encoder and the retained local encoder emit identical bytes.
+    #[test]
+    fn local_result_encoder_matches_wire_leaf() {
+        let plain = InitializeResult {
+            selected_version: 2,
+            server: ServerIdentity {
+                id: "mez-1".to_string(),
+                implementation_name: "mezzanine",
+                version: "0.5.1",
+                protocol_versions: vec![2],
+                started_at: "2026-01-01T00:00:00Z".to_string(),
+                user_id: Some(1000),
+                host: None,
+                pid: Some(1),
+            },
+            session: None,
+            client: None,
+            granted_role: GrantedRole::Observer,
+            capabilities: capabilities_observer(),
+            x11_forwarding: None,
+        };
+        assert_eq!(
+            initialize_result_json(&plain),
+            initialize_result_json_local(&plain)
+        );
+
+        let mut routed = plain.clone();
+        routed.x11_forwarding = Some(crate::runtime::x11::X11ForwardingResult {
+            version: crate::runtime::x11::X11_FORWARDING_VERSION,
+            mode: crate::runtime::x11::X11ForwardingMode::Trusted,
+            generation: 9,
+            route_token: crate::runtime::x11::X11RouteToken::new([0x5A; 32]),
+        });
+        let leaf = initialize_result_json(&routed);
+        assert_eq!(leaf, initialize_result_json_local(&routed));
+        assert!(leaf.contains(r#""mode":"trusted""#), "{leaf}");
+        assert!(leaf.contains(r#""generation":9"#), "{leaf}");
+    }
 }

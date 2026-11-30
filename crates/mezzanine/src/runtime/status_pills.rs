@@ -24,10 +24,9 @@ use std::sync::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-/// Default timeout for one status pill command execution.
-pub(super) const DEFAULT_STATUS_PILL_TIMEOUT_MS: u64 = 750;
-/// Default maximum number of Unicode scalar values retained from command output.
-pub(super) const DEFAULT_STATUS_PILL_MAX_OUTPUT_CHARS: usize = 32;
+pub(super) use mez_settings::pane_status::{
+    DEFAULT_STATUS_PILL_MAX_OUTPUT_CHARS, DEFAULT_STATUS_PILL_TIMEOUT_MS,
+};
 /// Maximum bytes retained from one status pill stdout stream.
 pub(crate) const STATUS_PILL_OUTPUT_LIMIT_BYTES: usize = 1024 * 1024;
 /// Maximum pending pane-provider plans retained by the serialized runtime.

@@ -8,7 +8,6 @@
 //! An external writer can still race final check and rename: this is not atomic CAS.
 
 /// Exact private-bundle recognition, never user-document or filename ownership.
-mod adoption;
 /// Owns the documented ordinary Claude user-root mod bundle, not vendor settings.
 pub(crate) mod claude_artifact;
 /// Fixed request-loss reasons, independent of expense and lifecycle authority.
@@ -100,37 +99,69 @@ pub(crate) mod pi_session;
 )]
 pub(crate) mod pi_transport;
 /// Owns bounded receipt-proven generated-helper preservation, not shared config.
-mod preservation;
+pub(crate) use mez_harness_install::preservation::VendorArtifactPolicy;
+
+/// Product-supplied vendor artifact policy for the installer.
+pub(crate) struct CompiledVendorArtifacts;
+
+impl VendorArtifactPolicy for CompiledVendorArtifacts {
+    fn cursor_document(
+        &self,
+        current: Option<&[u8]>,
+        installing: bool,
+    ) -> mez_harness_install::error::Result<Option<Vec<u8>>> {
+        cursor_artifact::document(current, installing).map_err(Into::into)
+    }
+
+    fn cursor_present_ownership(
+        &self,
+        current: Option<&[u8]>,
+        previous: Option<&reconciliation::Artifact>,
+    ) -> mez_harness_install::error::Result<Option<reconciliation::Artifact>> {
+        cursor_artifact::present_ownership(current, previous).map_err(Into::into)
+    }
+
+    fn codex_historical_shared_member(
+        &self,
+        bytes: &[u8],
+    ) -> mez_harness_install::error::Result<bool> {
+        codex_artifact::has_historical_shared_member(bytes).map_err(Into::into)
+    }
+
+    fn codex_historical_shared_ownership(
+        &self,
+        previous: &reconciliation::Artifact,
+    ) -> mez_harness_install::error::Result<Option<reconciliation::Artifact>> {
+        codex_artifact::historical_shared_ownership(previous).map_err(Into::into)
+    }
+}
+
 #[allow(
     dead_code,
     reason = "release-qualified vendor adapters consume the common installer"
 )]
-mod publication;
+pub(crate) use mez_harness_install::publication;
 #[cfg(test)]
 mod publication_tests;
 
 /// Holds exact root/ancestor absence witnesses for read-only native planning.
-mod root_directory;
+#[cfg(test)]
+pub(crate) use mez_harness_install::root_directory;
 /// Selects documented vendor user roots without I/O or authority inference.
 pub(crate) mod roots;
-/// Private native storage used by every compiled bootstrap CLI intent.
-#[allow(
-    dead_code,
-    reason = "private publisher journal/archive migration is in progress"
-)]
-mod state_directory;
 /// Rejects ambiguous shared JSON before exact array-member reconciliation.
 use crate::protocol::strict_json;
-
 /// Bounded JSONC token editing, never comment-stripping publication.
-mod jsonc;
+pub(crate) use mez_harness_install::jsonc;
 #[allow(
     dead_code,
     reason = "release-qualified vendor adapters consume the common installer"
 )]
-pub(crate) mod reconciliation;
+pub(crate) use mez_harness_install::reconciliation;
 /// Bounded multi-array planning reuses exact-member ownership, not whole files.
-mod shared_arrays;
+/// Private native storage used by every compiled bootstrap CLI intent.
+#[cfg(test)]
+pub(crate) use mez_harness_install::state_directory;
 
 /// Selects compiled best-effort artifacts. Version text is observation metadata,
 /// not an installation gate; artifact identity remains stable across versions.

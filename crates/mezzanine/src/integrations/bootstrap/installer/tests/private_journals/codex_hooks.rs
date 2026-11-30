@@ -355,8 +355,8 @@ fn bootstrap_codex_shared_hooks_migrate_historical_receipt_across_every_edge() {
                 let before = tree_snapshot(&fixture.workspace);
                 let accepted = fixture.plan(&current, operation).unwrap();
                 assert_eq!(tree_snapshot(&fixture.workspace), before);
-                assert_eq!(accepted.changes.len(), 2);
-                assert!(accepted.intent.archives.is_empty());
+                assert_eq!(accepted.changes().len(), 2);
+                assert!(accepted.intent().archives.is_empty());
                 accepted.fixture_interrupt_after(boundary);
                 assert!(accepted.apply().is_err());
                 let journal: serde_json::Value =

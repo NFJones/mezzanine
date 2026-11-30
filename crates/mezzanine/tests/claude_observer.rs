@@ -43,7 +43,7 @@ fn claude_observer_pure_callbacks_pass_offline_vendor_validation() {
     .unwrap();
     std::fs::write(
         root.join("hooks/claude_observer.mjs"),
-        include_bytes!("../src/integrations/bootstrap/claude_observer.mjs"),
+        mez_harness_claude::asset("claude_observer.mjs").expect("claude asset"),
     )
     .unwrap();
     std::fs::write(root.join("hooks/register.mjs"), b"import { projectClaudeEvent } from './claude_observer.mjs';\nexport function register(on) {\n const facts = [];\n on('classic.SessionStart', async ($, e, next) => { const fact = projectClaudeEvent('offline-session', 'SessionStart', e); const result = await next(e); if (fact) facts.push(fact); return result; });\n on('classic.UserPromptSubmit', async ($, e, next) => { const fact = projectClaudeEvent('offline-session', 'UserPromptSubmit', e); const result = await next(e); if (fact) facts.push(fact); return result; });\n on('classic.Notification', async ($, e, next) => { const fact = projectClaudeEvent('offline-session', 'Notification', e); const result = await next(e); if (fact) facts.push(fact); return result; });\n on('classic.Stop', async ($, e, next) => { const fact = projectClaudeEvent('offline-session', 'Stop', e); const result = await next(e); if (fact) facts.push(fact); return result; });\n on('classic.StopFailure', async ($, e, next) => { const fact = projectClaudeEvent('offline-session', 'StopFailure', e); const result = await next(e); if (fact) facts.push(fact); return result; });\n on('classic.SessionEnd', async ($, e, next) => { const fact = projectClaudeEvent('offline-session', 'SessionEnd', e); const result = await next(e); if (fact) facts.push(fact); return result; });\n}\n").unwrap();

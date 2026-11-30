@@ -204,12 +204,12 @@ fn bootstrap_private_adoption_recognizes_complete_compiled_bundles() {
                 .plan(&current, Operation::Install)
                 .expect("exact complete compiled private bundle is adoptable");
             assert_eq!(tree_snapshot(&fixture.workspace), before);
-            let intent = serde_json::to_value(&accepted.intent).unwrap();
+            let intent = serde_json::to_value(accepted.intent()).unwrap();
             assert_eq!(intent["previous"], serde_json::Value::Null);
             assert_eq!(intent["previous_private"], serde_json::Value::Null);
             assert_eq!(intent["previous_vendor"], serde_json::Value::Null);
             assert_eq!(intent["adopted"], serde_json::to_value(&old).unwrap());
-            assert!(accepted.intent.archives.is_empty());
+            assert!(accepted.intent().archives.is_empty());
             accepted.apply().unwrap();
             for entry in &current.entries {
                 if let Artifact::File { bytes } = &entry.artifact {
@@ -223,7 +223,7 @@ fn bootstrap_private_adoption_recognizes_complete_compiled_bundles() {
             let before = tree_snapshot(&fixture.workspace);
             let repeated = fixture.plan(&current, Operation::Install).unwrap();
             assert!(repeated.changed_paths().is_empty());
-            assert!(serde_json::to_value(&repeated.intent).unwrap()["adopted"].is_null());
+            assert!(serde_json::to_value(repeated.intent()).unwrap()["adopted"].is_null());
             repeated.apply().unwrap();
             assert_eq!(tree_snapshot(&fixture.workspace), before);
         }
@@ -246,7 +246,7 @@ fn bootstrap_private_adoption_recovers_every_effect_boundary() {
         let effects = probe
             .plan(&current, Operation::Install)
             .unwrap()
-            .changes
+            .changes()
             .len();
         for boundary in 1..=effects {
             let fixture = Fixture::new();

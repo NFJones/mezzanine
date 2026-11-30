@@ -715,9 +715,5 @@ async fn sync_parent_directory_async(path: &Path) {
 /// the owning module so callers receive typed results instead of relying
 /// on duplicated control-flow logic.
 pub(crate) fn format_diagnostics(diagnostics: &[ConfigDiagnostic]) -> String {
-    diagnostics
-        .iter()
-        .map(|diagnostic| format!("{}: {}", diagnostic.path, diagnostic.message))
-        .collect::<Vec<_>>()
-        .join("; ")
+    mez_config::document::format_diagnostics(diagnostics)
 }

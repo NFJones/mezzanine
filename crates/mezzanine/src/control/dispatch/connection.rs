@@ -3,13 +3,14 @@
 use super::entry::client_terminal_descriptor_from_control;
 use super::method_dispatch::dispatch_parsed_to_response;
 use super::{
-    AuthenticationMaterial, AuthenticationMechanism, Capabilities, ClientId, ClientRole,
-    ControlIdempotencyCache, GrantedRole, InitializeContext, InitializeResult, JsonRpcRequest,
-    MezError, RequestedRole, Result, ServerIdentity, Session, authorize_control_request,
-    client_json, error_code, initialize, initialize_params_from_json, initialize_result_json,
-    json_rpc_error, json_rpc_success, json_string_field, mezzanine_error_code,
-    negotiate_protocol_version, parse_json_rpc_request, require_session_target_matches_value,
-    session_summary_json,
+    AuthenticationMaterial, AuthenticationMechanism, ClientId, ClientRole, ControlIdempotencyCache,
+    GrantedRole, InitializeContext, InitializeResult, JsonRpcRequest, MezError, RequestedRole,
+    Result, ServerIdentity, Session, authorize_control_request, capabilities_agent,
+    capabilities_automation, capabilities_observer, capabilities_primary, client_json, error_code,
+    identifies_interactive_terminal, initialize, initialize_params_from_json,
+    initialize_result_json, json_rpc_error, json_rpc_success, json_string_field,
+    mezzanine_error_code, negotiate_protocol_version, parse_json_rpc_request,
+    payload_authenticated, require_session_target_matches_value, session_summary_json,
 };
 #[cfg(test)]
 use super::{decode_control_frame, encode_control_body};
@@ -611,7 +612,7 @@ pub(super) fn initialize_control_connection(
             mechanism: AuthenticationMechanism::None,
             token: None,
         });
-    let authenticated = connection.outer_authenticated || authentication.is_payload_authenticated();
+    let authenticated = connection.outer_authenticated || payload_authenticated(authentication);
 
     if !authenticated {
         connection.initialized = true;
@@ -685,7 +686,7 @@ pub(super) fn initialize_control_connection(
             let client = init.client.as_ref().ok_or_else(|| {
                 MezError::invalid_args("primary initialization requires a client descriptor")
             })?;
-            if !client.identifies_interactive_terminal(connection.trusted_interactive_assertion) {
+            if !identifies_interactive_terminal(client, connection.trusted_interactive_assertion) {
                 return Err(MezError::forbidden(
                     "primary initialization requires a verified interactive terminal",
                 ));
@@ -701,7 +702,7 @@ pub(super) fn initialize_control_connection(
                 .find(|client| client.id == client_id)
                 .map(|client| client_json(session, client))
                 .ok_or_else(|| MezError::invalid_state("attached primary client is missing"))?;
-            let mut capabilities = Capabilities::primary();
+            let mut capabilities = capabilities_primary();
             capabilities.features.client_clipboard_write =
                 matches!(init.event_stream_version, Some(2..=5));
             capabilities.features.pushed_render_updates =
@@ -767,7 +768,7 @@ pub(super) fn initialize_control_connection(
             connection.event_stream_client_clipboard_write = false;
             connection.event_stream_push_render =
                 matches!(init.event_stream_version, Some(3..=5)) && pushed_render_opt_in;
-            let mut capabilities = Capabilities::observer();
+            let mut capabilities = capabilities_observer();
             capabilities.features.pushed_render_updates = connection.event_stream_push_render;
             Ok(InitializeResult {
                 selected_version,
@@ -804,7 +805,7 @@ pub(super) fn initialize_control_connection(
                     .find(|client| client.id == client_id)
                     .map(|client| client_json(session, client)),
                 granted_role: GrantedRole::Agent,
-                capabilities: Capabilities::agent(),
+                capabilities: capabilities_agent(),
                 x11_forwarding: None,
             })
         }
@@ -829,7 +830,7 @@ pub(super) fn initialize_control_connection(
                     .find(|client| client.id == client_id)
                     .map(|client| client_json(session, client)),
                 granted_role: GrantedRole::Automation,
-                capabilities: Capabilities::automation(),
+                capabilities: capabilities_automation(),
                 x11_forwarding: None,
             })
         }

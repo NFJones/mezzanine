@@ -1,6 +1,7 @@
 //! Config mutation tests.
 
 use super::*;
+use crate::config::{initial_config_toml, persist_config_text, validate_config_file};
 
 /// Verifies config mutation sets toml scalar and plans reload.
 ///
@@ -700,4 +701,77 @@ fn pane_status_preset_metadata_advertises_reset() {
     assert!(annotation.operations.contains(&"set"));
     assert!(annotation.operations.contains(&"unset"));
     assert!(annotation.operations.contains(&"reset"));
+}
+
+/// Verifies a validated replacement document is what the next load observes.
+///
+/// This is the reload witness: the file on disk after persistence is read
+/// back through the normal file validation path and reports the new value,
+/// not the one the process started with.
+#[test]
+fn persisted_config_text_is_what_the_next_load_observes() {
+    let root = std::env::temp_dir().join(format!(
+        "mez-config-reload-{}-{}",
+        std::process::id(),
+        std::thread::current().name().unwrap_or("main")
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("config.toml");
+    let initial = initial_config_toml().unwrap();
+    std::fs::write(&path, &initial).unwrap();
+
+    let before = validate_config_file(&path, ConfigScope::Primary).unwrap();
+    assert!(
+        before.valid,
+        "default document must validate: {:?}",
+        before.diagnostics
+    );
+
+    let plan = plan_config_mutation(
+        ConfigFormat::Toml,
+        &initial,
+        ConfigScope::Primary,
+        set_integer("history.lines", 2500),
+    )
+    .unwrap();
+    assert!(plan.changed);
+    persist_config_text(&path, ConfigScope::Primary, &plan.text).unwrap();
+
+    let reloaded = validate_config_file(&path, ConfigScope::Primary).unwrap();
+    assert!(
+        reloaded.valid,
+        "persisted document must validate: {:?}",
+        reloaded.diagnostics
+    );
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        extract_config_values(ConfigFormat::Toml, &text).get("history.lines"),
+        Some(&"2500".to_string())
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Verifies a rejected replacement leaves the previous document untouched.
+///
+/// This is the rollback witness: the write path must refuse invalid text and
+/// leave the prior file byte-identical, so a failed apply cannot half-apply.
+#[test]
+fn rejected_config_text_leaves_the_previous_document_in_place() {
+    let root = std::env::temp_dir().join(format!(
+        "mez-config-rollback-{}-{}",
+        std::process::id(),
+        std::thread::current().name().unwrap_or("main")
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("config.toml");
+    let initial = initial_config_toml().unwrap();
+    std::fs::write(&path, &initial).unwrap();
+
+    let invalid = format!("{initial}\n[history]\nlines = 0\n");
+    let outcome = persist_config_text(&path, ConfigScope::Primary, &invalid);
+    assert!(outcome.is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
+    let _ = std::fs::remove_dir_all(&root);
 }

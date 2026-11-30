@@ -166,12 +166,12 @@ impl SearchEndpoint {
     }
 
     /// Returns this destination's documented credential placement.
-    fn auth(self, key: &SecretString) -> WireAuth<'_> {
+    fn auth(self, key: &SecretString) -> super::WireAuth<'_> {
         match self {
-            Self::Brave => WireAuth::Header("x-subscription-token", key),
-            Self::Tavily => WireAuth::Bearer(key),
-            Self::Exa => WireAuth::Header("x-api-key", key),
-            Self::SerpApi => WireAuth::Query("api_key", key),
+            Self::Brave => super::WireAuth::Header("x-subscription-token", key),
+            Self::Tavily => super::WireAuth::Bearer(key),
+            Self::Exa => super::WireAuth::Header("x-api-key", key),
+            Self::SerpApi => super::WireAuth::Query("api_key", key),
         }
     }
 }
@@ -271,6 +271,7 @@ impl SearchHttpRequest {
                     routing: HttpRoutingPolicy::AuthenticatedSearch,
                     deadline: Some(deadline),
                     auth,
+                    allow_loopback_http: cfg!(test),
                 },
                 None,
                 None,
@@ -281,89 +282,6 @@ impl SearchHttpRequest {
         check_deadline(deadline, self.request.timeouts)?;
         result
     }
-}
-
-/// Authentication exists only in the concrete product send boundary. No Debug,
-/// serialization, user-defined header names, or model-facing representation.
-pub(super) enum WireAuth<'a> {
-    /// Legacy unauthenticated exchange; no wire changes.
-    None,
-    /// Endpoint-owned bearer placement.
-    Bearer(&'a SecretString),
-    /// Endpoint-owned named header placement.
-    Header(&'static str, &'a SecretString),
-    /// Endpoint-owned query placement, percent encoded as one value.
-    Query(&'static str, &'a SecretString),
-}
-
-impl WireAuth<'_> {
-    /// Applies credentials immediately before sending, after endpoint validation.
-    pub(super) fn apply(
-        &self,
-        url: &mut reqwest::Url,
-        headers: &mut reqwest::header::HeaderMap,
-    ) -> ProviderHttpResult<()> {
-        let (name, value) = match self {
-            Self::None => return Ok(()),
-            Self::Query(name, key) => {
-                validate_credential(key)?;
-                url.query_pairs_mut().append_pair(name, key.expose_secret());
-                return Ok(());
-            }
-            Self::Bearer(key) => {
-                validate_credential(key)?;
-                ("authorization", format!("Bearer {}", key.expose_secret()))
-            }
-            Self::Header(name, key) => {
-                validate_credential(key)?;
-                (*name, key.expose_secret().to_string())
-            }
-        };
-        let mut value = reqwest::header::HeaderValue::from_str(&value).map_err(|_| {
-            ProviderHttpError::invalid_args("search credential is not a valid HTTP header")
-        })?;
-        value.set_sensitive(true);
-        headers.insert(reqwest::header::HeaderName::from_static(name), value);
-        Ok(())
-    }
-}
-
-/// Empty/control-bearing keys fail without rendering the supplied material.
-fn validate_credential(key: &SecretString) -> ProviderHttpResult<()> {
-    if key.expose_secret().is_empty() || key.expose_secret().chars().any(char::is_control) {
-        return Err(ProviderHttpError::invalid_args(
-            "search credential is invalid",
-        ));
-    }
-    Ok(())
-}
-
-/// Enforces the private search transport URL invariant. Production callers can
-/// only construct fixed endpoints; plaintext is available solely to unit tests.
-pub(super) fn validate_wire_url(url: &reqwest::Url) -> ProviderHttpResult<()> {
-    let secure = url.scheme() == "https";
-    #[cfg(test)]
-    let secure = secure
-        || (url.scheme() == "http"
-            && url.host_str().is_some_and(|host| {
-                host.parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback())
-            }));
-    if !secure
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.fragment().is_some()
-        || url
-            .as_str()
-            .split('/')
-            .nth(2)
-            .is_some_and(|authority| authority.contains('@'))
-    {
-        return Err(ProviderHttpError::invalid_args(
-            "search endpoint requires verified HTTPS without userinfo or fragment",
-        ));
-    }
-    Ok(())
 }
 
 /// Validates before returning anything that may enter model/transcript/audit or

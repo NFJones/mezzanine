@@ -5,9 +5,6 @@
 //! HTTP exchange, environment/credential resolution, persisted configuration
 //! commands, runtime transport ownership, and audit emission.
 
-#[cfg(test)]
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use std::time::Duration;
 
 use crate::error::{MezError, Result};
@@ -58,12 +55,13 @@ mod config_commands;
 ///
 /// The nested module keeps its implementation details isolated while this
 /// declaration makes the boundary available to the crate.
-mod stdio;
+mod discovery;
+pub use mez_mcp_transport::stdio;
 /// Exposes the streamable http module boundary.
 ///
 /// The nested module keeps its implementation details isolated while this
 /// declaration makes the boundary available to the crate.
-mod streamable_http;
+pub use mez_mcp_transport::streamable_http;
 
 #[cfg(test)]
 pub use audit::{
@@ -75,27 +73,31 @@ pub use config_commands::{
     McpConfigCommand, McpConfigTransport, mcp_config_command_report, mcp_config_setting_from_user,
     persist_mcp_config_command,
 };
-pub(crate) use stdio::combine_mcp_discovery_retirement_error;
-pub use stdio::{McpStdioConnection, spawn_stdio_mcp_connection};
+/// Combines one primary MCP discovery failure with retirement uncertainty.
+pub(crate) fn combine_mcp_discovery_retirement_error(
+    primary: MezError,
+    retirement: MezError,
+) -> MezError {
+    MezError::new(
+        primary.kind(),
+        format!(
+            "{}; transport retirement also reported cleanup uncertainty: {}",
+            primary.message(),
+            retirement.message()
+        ),
+    )
+}
+pub use discovery::discover_streamable_http_mcp_server_with_auth_token;
 #[cfg(test)]
-pub use stdio::{discover_stdio_mcp_server, discover_stdio_mcp_server_into_registry};
-#[cfg(test)]
-pub use streamable_http::{
+pub use discovery::{
     call_streamable_http_mcp_tool, discover_streamable_http_mcp_server_into_registry,
     initialize_streamable_http_mcp_server,
 };
-pub use streamable_http::{
-    discover_streamable_http_mcp_server_with_auth_token, execute_streamable_http_exchange,
-};
-
-/// Returns the product clock value supplied to deterministic MCP transitions.
 #[cfg(test)]
-pub(crate) fn current_mcp_unix_seconds() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0)
-}
+pub use discovery::{discover_stdio_mcp_server, discover_stdio_mcp_server_into_registry};
+pub use stdio::{McpStdioConnection, spawn_stdio_mcp_connection};
+pub use streamable_http::execute_streamable_http_exchange;
+
 #[cfg(test)]
 use stdio::read_bounded_protocol_line;
 

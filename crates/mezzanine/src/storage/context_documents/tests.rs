@@ -1,6 +1,47 @@
 //! Focused persisted context-document storage regressions.
 
 use super::*;
+use std::fs;
+
+/// A context-document database that cannot be opened must keep the product
+/// I/O error kind the pre-extraction repository produced.
+#[test]
+fn context_document_database_failures_keep_the_io_error_kind() {
+    let root = std::env::temp_dir().join(format!(
+        "mez-context-documents-io-kind-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("documents.sqlite");
+    fs::write(&path, b"not a sqlite database").unwrap();
+    let error = ContextDocumentStore::new(&path).list().unwrap_err();
+    assert_eq!(error.kind(), crate::error::MezErrorKind::Io);
+    let _ = fs::remove_dir_all(root);
+}
+
+/// A parent path that cannot become a directory is a filesystem failure, not a
+/// state error, and keeps the operating-system diagnostic.
+#[test]
+fn context_document_parent_failures_keep_the_io_error_kind() {
+    let root = std::env::temp_dir().join(format!(
+        "mez-context-documents-parent-kind-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let blocking = root.join("blocked");
+    fs::write(&blocking, b"a regular file where a directory is required").unwrap();
+    let error = ContextDocumentStore::new(blocking.join("documents.sqlite"))
+        .list()
+        .unwrap_err();
+    assert_eq!(error.kind(), crate::error::MezErrorKind::Io);
+    assert!(
+        error.io_kind().is_some(),
+        "a filesystem failure keeps its operating-system error kind"
+    );
+    let _ = fs::remove_dir_all(root);
+}
 
 fn store(name: &str) -> (ContextDocumentStore, PathBuf) {
     let root = std::env::temp_dir().join(format!(

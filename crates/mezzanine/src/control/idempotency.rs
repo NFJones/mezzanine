@@ -1,12 +1,20 @@
 //! Control Idempotency implementation.
 //!
-//! This module owns the control idempotency boundary for Mezzanine. It keeps related
-//! state transitions and helper routines localized so neighboring modules
-//! interact through typed APIs instead of duplicating subsystem details.
+//! Replay custody, bounded eviction, and conflict semantics stay with the
+//! product. Strict JSON-RPC request parsing moved to the `mez-control-wire`
+//! leaf and is re-exported at the established control path.
 
-use super::{BTreeMap, MezError, Result, VecDeque, json_escape};
+use std::collections::{BTreeMap, VecDeque};
 
-// JSON-RPC request parsing and idempotency cache.
+use super::{MezError, Result};
+
+pub use mez_control_wire::JsonRpcRequest;
+
+/// Parses one strict JSON-RPC request through the wire leaf, preserving the
+/// product error boundary and exact diagnostics.
+pub fn parse_json_rpc_request(body: &str) -> Result<JsonRpcRequest> {
+    mez_control_wire::parse_json_rpc_request(body).map_err(MezError::from)
+}
 
 /// Defines the DEFAULT IDEMPOTENCY CACHE ENTRIES const used by this subsystem.
 ///
@@ -18,29 +26,6 @@ const DEFAULT_IDEMPOTENCY_CACHE_ENTRIES: usize = 4096;
 /// Keeping this value documented makes the contract explicit at the module
 /// boundary and avoids relying on call-site inference.
 const DEFAULT_IDEMPOTENCY_CACHE_BYTES: usize = 16 * 1024 * 1024;
-
-/// Carries Json Rpc Request state for this subsystem.
-///
-/// The type keeps related data explicit so callers can inspect and move
-/// structured runtime state without parsing display text.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct JsonRpcRequest {
-    /// Stores the id value for this data structure.
-    ///
-    /// The field is part of the structured state exchanged across this module
-    /// boundary and should remain aligned with the owning type invariant.
-    pub id: String,
-    /// Stores the method value for this data structure.
-    ///
-    /// The field is part of structured state exchanged across this module
-    /// boundary and should remain aligned with the owning type invariant.
-    pub method: String,
-    /// Stores the params value for this data structure.
-    ///
-    /// The field is part of the structured state exchanged across this module
-    /// boundary and should remain aligned with the owning type invariant.
-    pub params: Option<String>,
-}
 
 /// Carries Cached Control Response state for this subsystem.
 ///
@@ -60,7 +45,7 @@ pub struct CachedControlResponse {
     pub params: Option<String>,
     /// Stores the response value for this data structure.
     ///
-    /// The field is part of the structured state exchanged across this module
+    /// The field is part of structured state exchanged across this module
     /// boundary and should remain aligned with the owning type invariant.
     pub response: String,
 }
@@ -85,7 +70,7 @@ pub struct ControlIdempotencyCache {
     pub(super) insertion_order: VecDeque<String>,
     /// Stores the entry bytes value for this data structure.
     ///
-    /// The field is part of the structured state exchanged across this module
+    /// The field is part of structured state exchanged across this module
     /// boundary and should remain aligned with the owning type invariant.
     pub(super) entry_bytes: BTreeMap<String, usize>,
     /// Stores the retained bytes value for this data structure.
@@ -322,90 +307,4 @@ fn cached_response_bytes(cache_key: &str, entry: &CachedControlResponse) -> usiz
         .saturating_add(entry.method.len())
         .saturating_add(entry.params.as_ref().map_or(0, String::len))
         .saturating_add(entry.response.len())
-}
-
-/// Runs the parse json rpc request operation for this subsystem.
-///
-/// The function keeps parsing, state changes, and error propagation in
-/// the owning module so callers receive typed results instead of relying
-/// on duplicated control-flow logic.
-pub fn parse_json_rpc_request(body: &str) -> Result<JsonRpcRequest> {
-    let value = crate::protocol::strict_json::decode(body.as_bytes()).map_err(|_| {
-        MezError::invalid_args("JSON-RPC request body must be valid JSON with unique object fields")
-    })?;
-    let object = value
-        .as_object()
-        .ok_or_else(|| MezError::invalid_args("JSON-RPC request must be an object"))?;
-    let version = object
-        .get("jsonrpc")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| MezError::invalid_args("JSON-RPC request must include jsonrpc"))?;
-    if version != "2.0" {
-        return Err(MezError::invalid_args(
-            "JSON-RPC request must use jsonrpc version 2.0",
-        ));
-    }
-    let method = object
-        .get("method")
-        .and_then(serde_json::Value::as_str)
-        .filter(|method| !method.is_empty())
-        .ok_or_else(|| MezError::invalid_args("JSON-RPC request must include method"))?
-        .to_string();
-    let id =
-        json_rpc_id_json(object.get("id").ok_or_else(|| {
-            MezError::invalid_args("JSON-RPC request must include a non-null id")
-        })?)?;
-    let params = match object.get("params") {
-        Some(params) if params.is_object() => Some(
-            serde_json::to_string(params)
-                .map_err(|_| MezError::invalid_args("JSON-RPC params must be serializable"))?,
-        ),
-        Some(_) => {
-            return Err(MezError::invalid_args(
-                "JSON-RPC request params must be an object when present",
-            ));
-        }
-        None => None,
-    };
-
-    let params = if method == "agent/external/pi-observation" {
-        #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct PiWire {
-            /// Version and method are validated above; deriving catches duplicates.
-            #[serde(rename = "jsonrpc")]
-            _version: String,
-            /// Exact inert method spelling, already validated.
-            #[serde(rename = "method")]
-            _method: String,
-            /// Original reply identity, already validated.
-            #[serde(rename = "id")]
-            _id: serde_json::Value,
-            /// Original nested bytes retain duplicate keys for typed Pi validation.
-            params: Option<Box<serde_json::value::RawValue>>,
-        }
-        let wire: PiWire = serde_json::from_str(body)
-            .map_err(|_| MezError::invalid_args("Pi observation wire envelope is ambiguous"))?;
-        wire.params.map(|params| params.get().to_string())
-    } else {
-        params
-    };
-    Ok(JsonRpcRequest { id, method, params })
-}
-
-/// Runs the json rpc id json operation for this subsystem.
-///
-/// The function keeps parsing, state changes, and error propagation in
-/// the owning module so callers receive typed results instead of relying
-/// on duplicated control-flow logic.
-pub(super) fn json_rpc_id_json(value: &serde_json::Value) -> Result<String> {
-    match value {
-        serde_json::Value::String(id) if !id.is_empty() => Ok(format!(r#""{}""#, json_escape(id))),
-        serde_json::Value::Number(number) if number.is_i64() || number.is_u64() => {
-            Ok(number.to_string())
-        }
-        _ => Err(MezError::invalid_args(
-            "JSON-RPC request id must be a non-null string or integer",
-        )),
-    }
 }

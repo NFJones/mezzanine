@@ -584,18 +584,12 @@ async fn qualify_curated_probe_with_autoload(
     let (import, create, duplicate, stop) = if owned {
         std::fs::write(
             directory.join("plugin/hooks/claude_usage_gap.mjs"),
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/src/integrations/bootstrap/claude_usage_gap.mjs"
-            )),
+            mez_harness_claude::asset("claude_usage_gap.mjs").expect("claude asset"),
         )
         .unwrap();
         std::fs::write(
             directory.join("plugin/hooks/curated_lifetime.mjs"),
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/src/integrations/bootstrap/curated_lifetime.mjs"
-            )),
+            mez_harness_claude::asset("curated_lifetime.mjs").expect("claude asset"),
         )
         .unwrap();
         let duplicate = if handoff {
@@ -621,10 +615,7 @@ async fn qualify_curated_probe_with_autoload(
     let source = if owned && matches!(proofs, 5 | 7) {
         std::fs::write(
             directory.join("plugin/hooks/claude_observer.mjs"),
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/src/integrations/bootstrap/claude_observer.mjs"
-            )),
+            mez_harness_claude::asset("claude_observer.mjs").expect("claude asset"),
         )
         .unwrap();
         let module =
@@ -636,18 +627,12 @@ async fn qualify_curated_probe_with_autoload(
         }
         std::fs::write(
             directory.join("plugin/hooks/claude_child_scopes.mjs"),
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/src/integrations/bootstrap/claude_child_scopes.mjs"
-            )),
+            mez_harness_claude::asset("claude_child_scopes.mjs").expect("claude asset"),
         )
         .unwrap();
         std::fs::write(
             directory.join("plugin/hooks/claude_request.mjs"),
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/src/integrations/bootstrap/claude_request.mjs"
-            )),
+            mez_harness_claude::asset("claude_request.mjs").expect("claude asset"),
         )
         .unwrap();
         let marker = "    return result;\n  });\n\n  on('classic.SessionEnd'";

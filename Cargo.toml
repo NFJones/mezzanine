@@ -6,7 +6,19 @@ members = [
     "crates/mez-mux",
     "crates/mez-terminal",
     "crates/mez-wire",
+    "crates/mez-control-wire",
+    "crates/mez-sqlite",
+    "crates/mez-context-store",
+    "crates/mez-presentation",
+    "crates/mez-settings",
+    "crates/mez-config",
+    "crates/mez-managed-handoff",
     "crates/mez-view-wire",
+    "crates/mez-http",
+    "crates/mez-inference",
+    "crates/mez-harness-install",
+    "crates/mez-harness-claude",
+    "crates/mez-mcp-transport",
 ]
 resolver = "3"
 

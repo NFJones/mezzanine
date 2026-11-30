@@ -1,0 +1,26 @@
+[package]
+name = "mez-inference"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+categories.workspace = true
+description = "Per-wire provider dialects and the inference driver contract for Mezzanine"
+documentation.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+mez-agent = { path = "../mez-agent", version = "=0.5.1" }
+mez-http = { path = "../mez-http", version = "=0.5.1" }
+secrecy = "0.10"
+sha2 = "0.10"
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }

@@ -19,7 +19,7 @@ fn bootstrap_claude_private_journals_preserve_version8_authority_and_boundaries(
                 .apply()
                 .unwrap();
         }
-        let effects = sample.plan(&current, operation).unwrap().changes.len();
+        let effects = sample.plan(&current, operation).unwrap().changes().len();
         for boundary in 1..=effects {
             let fixture = Fixture::new();
             if matches!(operation, Operation::Uninstall) {

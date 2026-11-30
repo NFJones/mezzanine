@@ -71,8 +71,8 @@ pub(crate) use frames::{
     runtime_key_bindings_from_config, runtime_pane_frame_position_from_config,
     runtime_pane_frame_style_from_config, runtime_pane_frame_template_from_config,
     runtime_pane_frame_visible_fields_from_config, runtime_pane_frames_enabled_from_config,
-    runtime_pane_status_config_from_config, runtime_pane_status_config_from_effective,
-    runtime_validate_key_binding_collisions, runtime_window_frame_position_from_config,
+    runtime_pane_status_config_from_effective, runtime_validate_key_binding_collisions,
+    runtime_window_frame_position_from_config,
     runtime_window_frame_right_status_template_from_config, runtime_window_frame_style_from_config,
     runtime_window_frame_template_from_config, runtime_window_frame_visible_fields_from_config,
     runtime_window_frames_enabled_from_config,
@@ -267,7 +267,7 @@ pub(super) fn runtime_json_object<'a>(
     value: &'a Value,
     field: &str,
 ) -> Option<&'a serde_json::Map<String, Value>> {
-    value.get(field).and_then(Value::as_object)
+    mez_config::frames::runtime_json_object(value, field)
 }
 
 /// Runs the runtime json string operation for this subsystem.
@@ -276,9 +276,7 @@ pub(super) fn runtime_json_object<'a>(
 /// the owning module so callers receive typed results instead of relying
 /// on duplicated control-flow logic.
 pub(super) fn runtime_json_string(value: Option<&Value>) -> Option<&str> {
-    value
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
+    mez_config::frames::runtime_json_string(value)
 }
 
 /// Runs the runtime json scalar string operation for this subsystem.
@@ -328,22 +326,7 @@ pub(super) fn runtime_provider_auth_refresh_leeway_seconds_from_config(root: &Va
 /// the owning module so callers receive typed results instead of relying
 /// on duplicated control-flow logic.
 pub(super) fn runtime_json_string_array(value: Option<&Value>) -> Result<Option<Vec<String>>> {
-    let Some(value) = value else {
-        return Ok(None);
-    };
-    let array = value
-        .as_array()
-        .ok_or_else(|| MezError::config("configuration value must be an array of strings"))?;
-    let mut output = Vec::with_capacity(array.len());
-    for item in array {
-        let Some(item) = item.as_str() else {
-            return Err(MezError::config(
-                "configuration array values must all be strings",
-            ));
-        };
-        output.push(item.to_string());
-    }
-    Ok(Some(output))
+    Ok(mez_config::frames::runtime_json_string_array(value)?)
 }
 
 /// Runs the runtime json string map operation for this subsystem.

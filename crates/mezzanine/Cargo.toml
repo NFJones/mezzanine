@@ -16,12 +16,24 @@ name = "mez"
 path = "src/main.rs"
 
 [dependencies]
+mez-harness-install = { path = "../mez-harness-install", version = "=0.5.1" }
+mez-harness-claude = { path = "../mez-harness-claude", version = "=0.5.1" }
 mez-agent = { path = "../mez-agent", version = "0.5.1" }
+mez-control-wire = { path = "../mez-control-wire", version = "0.5.1" }
 mez-core = { path = "../mez-core", version = "0.5.1" }
+mez-sqlite = { path = "../mez-sqlite", version = "0.5.1" }
+mez-context-store = { path = "../mez-context-store", version = "0.5.1" }
+mez-presentation = { path = "../mez-presentation", version = "0.5.1" }
+mez-managed-handoff = { path = "../mez-managed-handoff", version = "=0.5.1" }
+mez-config = { path = "../mez-config", version = "=0.5.1" }
+mez-settings = { path = "../mez-settings", version = "=0.5.1" }
 mez-mux = { path = "../mez-mux", version = "0.5.1" }
 mez-terminal = { path = "../mez-terminal", version = "0.5.1" }
 mez-view-wire = { path = "../mez-view-wire", version = "0.5.1" }
 mez-wire = { path = "../mez-wire", version = "0.5.1", features = ["tokio-codec"] }
+mez-http = { path = "../mez-http", version = "=0.5.1" }
+mez-inference = { path = "../mez-inference", version = "=0.5.1" }
+mez-mcp-transport = { path = "../mez-mcp-transport", version = "=0.5.1" }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap = { version = "4", default-features = false, features = ["std", "help", "usage", "derive"] }
@@ -67,6 +79,9 @@ zbus = { version = "=5.19.0", default-features = false, features = ["tokio"] }
 zbus = { version = "=5.19.0", default-features = false, features = ["bus-impl", "tokio"] }
 
 [dev-dependencies]
+mez-harness-install = { path = "../mez-harness-install", features = ["test-hooks"] }
+mez-http = { path = "../mez-http", version = "=0.5.1", features = ["test-loopback"] }
+mez-mcp-transport = { path = "../mez-mcp-transport", version = "=0.5.1", features = ["test-hooks"] }
 jsonschema = { version = "0.56", default-features = false }
 portable-pty = "0.9"
 tokio = { version = "1", features = ["test-util"] }

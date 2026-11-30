@@ -101,7 +101,7 @@ mod tests {
         manifest: &super::super::installer::Manifest,
         operation: super::super::installer::Operation,
     ) -> crate::Result<super::super::installer::Plan> {
-        super::super::installer::plan_private(root, root, manifest, operation)
+        super::super::installer::plan_private(root, root, manifest, operation).map_err(Into::into)
     }
 
     /// Shared deployment owns only enumerated private files and pins an explicit

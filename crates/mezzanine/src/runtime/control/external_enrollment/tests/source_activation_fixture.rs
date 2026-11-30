@@ -28,6 +28,19 @@ pub(super) async fn accepted_source_for_harness(
     let store = crate::storage::token_usage::TokenUsageStore::new(
         fixture.directory.join("retirement.sqlite"),
     );
+    // Match session startup: initialize the schema before enrollment starts.
+    store.initialize(current_unix_seconds()).unwrap();
+    {
+        let database = crate::storage::shared_sqlite::open_shared_database_read_only(store.path())
+            .expect("open fixture accounting store without initializing it")
+            .expect("fixture accounting store must be initialized before enrollment");
+        let sources: i64 = database
+            .query_row("SELECT count(*) FROM external_usage_sources", [], |row| {
+                row.get(0)
+            })
+            .expect("initialized fixture source table");
+        assert_eq!(sources, 0, "fixture setup must not allocate a source");
+    }
     fixture.service.set_token_usage_store(store.clone());
     let mut enrollment = request();
     let mut params: serde_json::Value =

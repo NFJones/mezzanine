@@ -7,8 +7,8 @@
 #[cfg(test)]
 use super::ConfigMutationValue;
 use super::{
-    CommandInvocation, CommandOutcome, KeyBindings, KeyChord, KeyCode, KeyValueLine,
-    LayoutLoadSelector, MezError, Result, baseline_commands,
+    CommandInvocation, CommandOutcome, KeyBindings, KeyChord, KeyValueLine, LayoutLoadSelector,
+    MezError, Result, baseline_commands,
 };
 
 /// Returns the user-facing command guide rendered by the in-pane `help`
@@ -679,46 +679,7 @@ fn key_binding_rows_display(rows: &[KeyBindingDisplayRow]) -> String {
     .join("\n")
 }
 
-/// Runs the key chord notation operation for this subsystem.
-///
-/// The function keeps parsing, state changes, and error propagation in
-/// the owning module so callers receive typed results instead of relying
-/// on duplicated control-flow logic.
-pub(crate) fn key_chord_notation(chord: KeyChord) -> String {
-    if chord.code == KeyCode::Char('+')
-        && chord.modifiers.alt
-        && !chord.modifiers.ctrl
-        && !chord.modifiers.shift
-    {
-        return "A-S-=".to_string();
-    }
-    let mut notation = String::new();
-    if chord.modifiers.ctrl {
-        notation.push_str("C-");
-    }
-    if chord.modifiers.alt {
-        notation.push_str("A-");
-    }
-    if chord.modifiers.shift {
-        notation.push_str("S-");
-    }
-    notation.push_str(
-        match chord.code {
-            KeyCode::Char(' ') => "Space".to_string(),
-            KeyCode::Char(ch) => ch.to_string(),
-            KeyCode::Up => "Up".to_string(),
-            KeyCode::Down => "Down".to_string(),
-            KeyCode::Left => "Left".to_string(),
-            KeyCode::Right => "Right".to_string(),
-            KeyCode::PageUp => "PageUp".to_string(),
-            KeyCode::PageDown => "PageDown".to_string(),
-            KeyCode::Home => "Home".to_string(),
-            KeyCode::End => "End".to_string(),
-        }
-        .as_str(),
-    );
-    notation
-}
+pub(crate) use mez_settings::frames::key_chord_notation;
 
 /// Runs the show default options operation for this subsystem.
 ///

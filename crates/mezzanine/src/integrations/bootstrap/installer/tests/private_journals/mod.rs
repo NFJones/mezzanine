@@ -96,7 +96,7 @@ fn bootstrap_private_publisher_final_removal_fences_post_effect_journal_drift() 
         let recorded = captured.clone();
         let private_path = journal.clone();
         let legacy_path = legacy.clone();
-        *accepted.publisher.before_journal_removal.borrow_mut() = Some(Box::new(move || {
+        *accepted.publisher().before_journal_removal.borrow_mut() = Some(Box::new(move || {
             let original = fs::read(&private_path).unwrap();
             *recorded.borrow_mut() = Some(original.clone());
             if drift == "bytes" {
@@ -236,7 +236,7 @@ fn bootstrap_private_publisher_new_journal_and_retry_are_isolated() {
     let before = tree_snapshot(&fixture.workspace);
     let accepted = fixture.plan(&current, Operation::Install).unwrap();
     assert_eq!(tree_snapshot(&fixture.workspace), before);
-    accepted.publisher.stop_after.set(Some(1));
+    accepted.publisher().stop_after.set(Some(1));
     assert!(accepted.apply().is_err());
     assert!(!fixture.root.join(".mez-bootstrap-journal").exists());
     let journal = fixture.journal();
@@ -300,7 +300,7 @@ fn bootstrap_private_publisher_migrates_legacy_and_recovers_copy_interruption() 
                             .unwrap();
                     }
                     let accepted = plan(&fixture.root, target, original).unwrap();
-                    accepted.publisher.stop_after.set(Some(1));
+                    accepted.publisher().stop_after.set(Some(1));
                     assert!(accepted.apply().is_err());
                     let legacy = fixture.root.join(".mez-bootstrap-journal");
                     let bytes = fs::read(&legacy).unwrap();
@@ -309,7 +309,7 @@ fn bootstrap_private_publisher_migrates_legacy_and_recovers_copy_interruption() 
                     assert!(migrate.recovery_pending());
                     assert_eq!(tree_snapshot(&fixture.workspace), before);
                     assert!(!fixture.home.join(".config").exists());
-                    migrate.publisher.stop_after_migration_copy.set(true);
+                    migrate.publisher().stop_after_migration_copy.set(true);
                     assert!(migrate.apply().is_err());
                     let private = fixture.journal();
                     assert_eq!(fs::read(&private).unwrap(), bytes);
@@ -361,7 +361,7 @@ fn bootstrap_private_publisher_rejects_forgery_disagreement_and_source_drift() {
     for kind in ["schema", "root", "target", "effect", "disagree", "source"] {
         let fixture = Fixture::new();
         let accepted = plan(&fixture.root, &current, Operation::Install).unwrap();
-        accepted.publisher.stop_after.set(Some(1));
+        accepted.publisher().stop_after.set(Some(1));
         assert!(accepted.apply().is_err());
         let legacy = fixture.root.join(".mez-bootstrap-journal");
         let original = fs::read(&legacy).unwrap();
@@ -483,7 +483,7 @@ fn bootstrap_private_publisher_created_shared_ancestor_swap_is_rejected() {
     let home = fixture.home.clone();
     let saved = fixture.workspace.join("saved-config");
     let target = root.clone();
-    *install.publisher.before_private_binding.borrow_mut() = Some(Box::new(move || {
+    *install.publisher().before_private_binding.borrow_mut() = Some(Box::new(move || {
         let original = fs::metadata(&target).unwrap();
         fs::rename(home.join(".config"), &saved).unwrap();
         fs::DirBuilder::new()
@@ -711,7 +711,7 @@ fn bootstrap_private_publisher_missing_root_binds_only_after_creation() {
     let install = plan_private(&missing, &fixture.home, &current, Operation::Install)
         .expect("missing private root must remain previewable");
     assert_eq!(tree_snapshot(&fixture.workspace), before);
-    install.publisher.stop_after.set(Some(1));
+    install.publisher().stop_after.set(Some(1));
     assert!(install.apply().is_err());
     let private = StateDirectory::inspect(&fixture.home, &File::open(&missing).unwrap()).unwrap();
     assert!(private.fixture_path().join("journal.json").is_file());

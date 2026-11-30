@@ -146,7 +146,7 @@ async fn native_filesystem_budget_drain_keeps_original_archive_obligation() {
         output: mez_agent::token_budget::TokenLimit::Limited(0),
     };
     let notice_count = || async {
-        actor
+        let view = actor
             .handle
             .render_client_view(
                 mez_mux::presentation::ClientViewRole::Primary,
@@ -156,9 +156,14 @@ async fn native_filesystem_budget_drain_keeps_original_archive_obligation() {
             .await
             .unwrap()
             .unwrap()
-            .lines
-            .join("\n")
-            .matches("session token budget draining")
+            .lines;
+        // Required transcript settlement can also be draining. Only the
+        // filesystem component is expected to track this producer's lifetime.
+        view.iter()
+            .map(|line| line.trim().trim_start_matches('│').trim())
+            .collect::<Vec<_>>()
+            .join(" ")
+            .matches("; original filesystem settlement pending")
             .count()
     };
     let refresh = || async {
@@ -272,9 +277,9 @@ async fn native_filesystem_budget_drain_keeps_original_archive_obligation() {
     .await;
     producer.retire().await.unwrap();
     let fixture = actor.finish().await;
-    if exercised.is_err() {
+    if let Err(panic) = exercised {
         // Do not remove the original archive if its transfer was never proved.
-        exercised.unwrap();
+        std::panic::resume_unwind(panic);
     }
     let contents = fs::read(fixture.root.join("file")).unwrap();
     let still_owned = fixture

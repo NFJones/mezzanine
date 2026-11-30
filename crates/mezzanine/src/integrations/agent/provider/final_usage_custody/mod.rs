@@ -7,28 +7,16 @@
 use super::*;
 use mez_agent::token_budget::UsageSnapshot;
 
+/// Test-only view of the dialect terminal check owned by the inference leaf.
+#[cfg(test)]
+pub(super) fn chat_body_is_terminal(body: &str) -> bool {
+    mez_inference::chat_dialect::chat_body_is_terminal(body)
+}
+
 #[cfg(test)]
 mod tests;
 
 /// A completed unary chat object, not an incremental chunk or usage-only frame.
-pub(super) fn chat_body_is_terminal(body: &str) -> bool {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
-        return false;
-    };
-    value
-        .get("choices")
-        .and_then(|v| v.as_array())
-        .is_some_and(|choices| {
-            !choices.is_empty()
-                && choices.iter().all(|choice| {
-                    choice
-                        .get("finish_reason")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|s| !s.is_empty())
-                })
-        })
-}
-
 /// Not reconstructible from an observation, receipt, success flag or ACK.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ProviderFinalUsage {

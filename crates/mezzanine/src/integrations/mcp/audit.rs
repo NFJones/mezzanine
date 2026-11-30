@@ -5,11 +5,12 @@
 
 use std::collections::BTreeMap;
 
+use crate::error::MezError;
 use crate::error::Result;
 use crate::security::audit::{AuditActor, AuditLog, AuditRecord};
 
+use super::discovery::call_streamable_http_mcp_tool;
 use super::stdio::McpStdioConnection;
-use super::streamable_http::call_streamable_http_mcp_tool;
 use mez_agent::mcp::{McpStartupPlan, McpToolCallPlan, McpToolCallResponse};
 
 /// Runs the call stdio mcp tool with audit operation for this subsystem.
@@ -53,7 +54,7 @@ pub async fn call_stdio_mcp_tool_with_audit(
         outcome,
     );
     audit_log.append(completed)?;
-    result
+    result.map_err(MezError::from)
 }
 
 /// Carries Mcp Tool Audit Call Context state for this subsystem.

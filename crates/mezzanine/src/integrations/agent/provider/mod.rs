@@ -21,41 +21,6 @@ fn validate_non_empty(field: &str, value: &str) -> Result<()> {
     }
 }
 
-/// Wraps an already encoded provider body in the shared JSON POST envelope.
-///
-/// Adapters validate their own endpoint, timeout, credentials and body first.
-/// Explicit headers are applied last so adapter routing headers can override
-/// the defaults without changing provider-specific authorization policy.
-fn provider_json_post_request(
-    endpoint: &str,
-    body: String,
-    stream: bool,
-    timeout_ms: u64,
-    headers: BTreeMap<String, String>,
-) -> ProviderHttpRequest {
-    let mut common_headers = BTreeMap::from([
-        (
-            "Accept".to_string(),
-            if stream {
-                "text/event-stream"
-            } else {
-                "application/json"
-            }
-            .to_string(),
-        ),
-        ("Content-Type".to_string(), "application/json".to_string()),
-    ]);
-    common_headers.extend(headers);
-    ProviderHttpRequest {
-        method: "POST".to_string(),
-        url: endpoint.to_string(),
-        headers: common_headers,
-        body,
-        timeouts: mez_agent::ProviderHttpTimeouts::from_total(timeout_ms),
-        max_response_bytes: None,
-    }
-}
-
 /// Reports whether the provider explicitly identified its response body as JSON.
 fn openai_response_is_json(headers: &BTreeMap<String, String>) -> bool {
     headers
@@ -136,13 +101,6 @@ fn openai_response_id(response: &mez_agent::ProviderHttpResponse) -> Option<Stri
         .and_then(serde_json::Value::as_str)
         .filter(|id| !id.is_empty())
         .map(str::to_string)
-}
-
-/// Removes the direct-OpenAI cache option unsupported by the ChatGPT backend.
-fn remove_openai_prompt_cache_options(body: &mut serde_json::Value) {
-    if let Some(body) = body.as_object_mut() {
-        body.remove("prompt_cache_options");
-    }
 }
 
 /// Summarizes the exact serialized OpenAI request without retaining contents.
@@ -499,13 +457,14 @@ mod openai_response_diagnostics_tests {
 
 // Model provider traits and OpenAI Responses adapter.
 
-mod anthropic;
+pub use mez_inference::anthropic;
 pub(crate) mod budget_deadline;
 mod chat_completions;
-mod deepseek;
+mod chat_driver_adapter;
+pub use mez_inference::deepseek;
 mod errors;
 mod observation_delivery;
-mod openai_chat_completions;
+pub use mez_inference::openai_chat_completions;
 mod stream_usage_custody;
 mod transport_custody;
 mod wire_attempt;
@@ -515,8 +474,6 @@ use crate::integrations::http::ProviderHttpTransport;
 use anthropic::AnthropicMessagesDialect;
 pub use chat_completions::ChatCompletionsProvider;
 use deepseek::DeepSeekChatCompletionsDialect;
-#[cfg(test)]
-pub use deepseek::build_deepseek_chat_completions_http_request;
 use errors::provider_maap_parse_error;
 pub(crate) use errors::{
     bounded_provider_event_kind, provider_error_retry_class, provider_error_retry_class_from_parts,
@@ -524,6 +481,7 @@ pub(crate) use errors::{
 };
 use mez_agent::OpenAiResponsesStreamDecoder;
 use mez_agent::parse_openai_models_http_body;
+use mez_agent::parse_openai_responses_provider_body;
 use mez_agent::provider_quota_usage_from_headers;
 use mez_agent::{
     DEFAULT_PROVIDER_TIMEOUT_MS, ModelRequest, ModelResponse, ProviderAuthMetadata,
@@ -534,15 +492,13 @@ use mez_agent::{
     openai_models_endpoint_for_responses_endpoint, openai_responses_endpoint_for_base_url,
     provider_catalog_reasoning_levels,
 };
-use mez_agent::{
-    openai_responses_request_body_with_stream_and_cache_comparison,
-    parse_openai_responses_provider_body,
-};
 use mez_agent::{parse_fenced_maap_action_batch_for_turn, parse_maap_action_batch_json_for_turn};
 use mez_agent::{
     provider_error_detail as openai_provider_error_detail,
     provider_failure_json_with_retry_headers as openai_provider_failure_json_with_retry_headers,
 };
+#[cfg(test)]
+pub use mez_inference::deepseek::build_deepseek_chat_completions_http_request;
 mod final_usage_custody;
 pub(crate) use final_usage_custody::ProviderFinalUsage;
 #[cfg(test)]
@@ -1728,35 +1684,6 @@ fn openai_cache_comparison_namespace<T>(provider: &OpenAiResponsesProvider<T>) -
     ))
 }
 
-/// Derives one opaque, account-isolated ChatGPT Responses session affinity id.
-fn chatgpt_responses_session_id(
-    body: &serde_json::Value,
-    extra_headers: &BTreeMap<String, String>,
-) -> Result<String> {
-    let prompt_cache_key = body
-        .get("prompt_cache_key")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| {
-            MezError::invalid_state("ChatGPT Responses request is missing prompt cache identity")
-        })?;
-    let account_id = extra_headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(CHATGPT_ACCOUNT_ID_HEADER))
-        .map(|(_, value)| value.as_str())
-        .ok_or_else(|| {
-            MezError::invalid_state("ChatGPT Responses request is missing account identity")
-        })?;
-    let digest = Sha256::digest(
-        format!("chatgpt-responses-session\0{account_id}\0{prompt_cache_key}").as_bytes(),
-    );
-    let digest_hex = digest
-        .iter()
-        .take(16)
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    Ok(format!("mez-{digest_hex}"))
-}
-
 /// Defines the Model Provider behavior contract for this subsystem.
 ///
 /// Implementors provide the concrete I/O or state transition boundary
@@ -2867,6 +2794,9 @@ impl<T: AsyncProviderHttpTransport> OpenAiResponsesProvider<T> {
                 .as_ref()
                 .map(|custody| custody.transport_owner())
                 .transpose()?;
+            let pre_authorized = PreAuthorizedOwnerCustody {
+                owner: std::sync::Mutex::new(transport_owner),
+            };
             let response = if self.stream {
                 let mut on_event = |event| {
                     forwarding.on_event(
@@ -2898,27 +2828,27 @@ impl<T: AsyncProviderHttpTransport> OpenAiResponsesProvider<T> {
                         progress.clone(),
                     )
                 };
-                transport_custody::WireTransport::new(
-                    self.transport
-                        .send_async_with_sse_events(&http_request, &mut on_event),
-                    transport_owner,
+                mez_inference::exchange::send_chat_exchange_dispatch(
+                    &self.transport,
+                    &http_request,
+                    Some(&mut on_event),
+                    &pre_authorized,
                 )
                 .await
+                .map_err(MezError::from)
             } else {
-                transport_custody::WireTransport::new(
-                    self.transport.send_async(&http_request),
-                    transport_owner,
+                mez_inference::exchange::send_chat_exchange_dispatch(
+                    &self.transport,
+                    &http_request,
+                    None,
+                    &pre_authorized,
                 )
                 .await
+                .map_err(MezError::from)
             };
             let response = response.map_err(|error| {
                 stream_decoder.safety_stop_error().map_or_else(
-                    || {
-                        openai_error_with_incurred_usage(
-                            error.into(),
-                            stream_decoder.incurred_usage(),
-                        )
-                    },
+                    || openai_error_with_incurred_usage(error, stream_decoder.incurred_usage()),
                     MezError::from,
                 )
             })?;
@@ -3251,20 +3181,57 @@ impl<T: AsyncProviderHttpTransport> AsyncModelProvider for OpenAiResponsesProvid
     dead_code,
     reason = "test-only adapter retained for focused boundary coverage"
 )]
+#[cfg(test)]
+fn provider_json_post_request(
+    endpoint: &str,
+    body: String,
+    stream: bool,
+    timeout_ms: u64,
+    headers: BTreeMap<String, String>,
+) -> ProviderHttpRequest {
+    let mut common_headers = BTreeMap::from([
+        (
+            "Accept".to_string(),
+            if stream {
+                "text/event-stream"
+            } else {
+                "application/json"
+            }
+            .to_string(),
+        ),
+        ("Content-Type".to_string(), "application/json".to_string()),
+    ]);
+    common_headers.extend(headers);
+    ProviderHttpRequest {
+        method: "POST".to_string(),
+        url: endpoint.to_string(),
+        headers: common_headers,
+        body,
+        timeouts: mez_agent::ProviderHttpTimeouts::from_total(timeout_ms),
+        max_response_bytes: None,
+    }
+}
+
+#[cfg(test)]
+fn chatgpt_responses_session_id(
+    body: &serde_json::Value,
+    extra_headers: &BTreeMap<String, String>,
+) -> Result<String> {
+    mez_inference::openai_responses::chatgpt_responses_session_id(body, extra_headers)
+        .map_err(MezError::from)
+}
+
+#[allow(dead_code, reason = "test-facing Responses builder shim")]
 pub fn build_openai_responses_http_request(
     request: &ModelRequest,
     api_key: &str,
     endpoint: &str,
     timeout_ms: u64,
 ) -> Result<ProviderHttpRequest> {
-    build_openai_responses_http_request_with_headers(
-        request,
-        Some(api_key),
-        endpoint,
-        &BTreeMap::new(),
-        false,
-        timeout_ms,
+    mez_inference::openai_responses::build_openai_responses_http_request(
+        request, api_key, endpoint, timeout_ms,
     )
+    .map_err(MezError::from)
 }
 
 /// Builds an OpenAI Responses request with provider-specific extra headers.
@@ -3283,19 +3250,42 @@ pub fn build_openai_responses_http_request_with_headers(
     stream: bool,
     timeout_ms: u64,
 ) -> Result<ProviderHttpRequest> {
-    build_openai_responses_http_request_with_headers_and_cache_comparison(
+    mez_inference::openai_responses::build_openai_responses_http_request_with_headers(
         request,
         api_key,
         endpoint,
         extra_headers,
         stream,
         timeout_ms,
-        None,
     )
+    .map_err(MezError::from)
 }
 
 /// Builds an OpenAI Responses request with an optional diagnostic-only cache
 /// comparison baseline.
+/// Custody that only reattaches a transport owner captured before the send.
+struct PreAuthorizedOwnerCustody {
+    owner: std::sync::Mutex<Option<transport_custody::WireTransportOwner>>,
+}
+impl mez_inference::custody::WireCustody for PreAuthorizedOwnerCustody {
+    fn authorize<'a>(
+        &'a self,
+    ) -> mez_inference::custody::ObservedFuture<'a, mez_inference::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn observe<'a>(
+        &'a self,
+        future: mez_inference::exchange::ExchangeFuture<'a>,
+    ) -> mez_inference::exchange::ExchangeFuture<'a> {
+        let owner = self.owner.lock().ok().and_then(|mut slot| slot.take());
+        match owner {
+            Some(owner) => Box::pin(transport_custody::WireTransport::new(future, Some(owner))),
+            None => future,
+        }
+    }
+}
+
 fn build_openai_responses_http_request_with_headers_and_cache_comparison(
     request: &ModelRequest,
     api_key: Option<&str>,
@@ -3305,58 +3295,16 @@ fn build_openai_responses_http_request_with_headers_and_cache_comparison(
     timeout_ms: u64,
     comparison_response_id: Option<&str>,
 ) -> Result<ProviderHttpRequest> {
-    if let Some(api_key) = api_key {
-        validate_non_empty("OpenAI provider bearer credential", api_key)?;
-    }
-    validate_non_empty("OpenAI Responses endpoint", endpoint)?;
-    for (name, value) in extra_headers {
-        validate_non_empty("OpenAI provider extra header name", name)?;
-        validate_non_empty("OpenAI provider extra header value", value)?;
-    }
-    if timeout_ms == 0 {
-        return Err(MezError::invalid_args(
-            "OpenAI provider timeout must be greater than zero",
-        ));
-    }
-    let mut extra_headers = extra_headers.clone();
-    let mut body: serde_json::Value = serde_json::from_str(
-        &openai_responses_request_body_with_stream_and_cache_comparison(
-            request,
-            stream,
-            comparison_response_id,
-        )?,
+    mez_inference::openai_responses::build_openai_responses_http_request_with_headers_and_cache_comparison(
+        request,
+        api_key,
+        endpoint,
+        extra_headers,
+        stream,
+        timeout_ms,
+        comparison_response_id,
     )
-    .map_err(|error| {
-        MezError::invalid_state(format!(
-            "OpenAI Responses request body was not JSON: {error}"
-        ))
-    })?;
-    if extra_headers
-        .keys()
-        .any(|name| name.eq_ignore_ascii_case(CHATGPT_ACCOUNT_ID_HEADER))
-    {
-        remove_openai_prompt_cache_options(&mut body);
-        extra_headers.retain(|name, _| !name.eq_ignore_ascii_case(CHATGPT_SESSION_ID_HEADER));
-        extra_headers.insert(
-            CHATGPT_SESSION_ID_HEADER.to_string(),
-            chatgpt_responses_session_id(&body, &extra_headers)?,
-        );
-    }
-    let body = serde_json::to_string(&body).map_err(|error| {
-        MezError::invalid_state(format!("OpenAI Responses request encoding failed: {error}"))
-    })?;
-    let mut headers = BTreeMap::new();
-    if let Some(api_key) = api_key {
-        headers.insert("Authorization".to_string(), format!("Bearer {api_key}"));
-    }
-    headers.extend(
-        extra_headers
-            .iter()
-            .map(|(name, value)| (name.clone(), value.clone())),
-    );
-    Ok(provider_json_post_request(
-        endpoint, body, stream, timeout_ms, headers,
-    ))
+    .map_err(MezError::from)
 }
 
 /// Runs the build openai models http request operation for this subsystem.

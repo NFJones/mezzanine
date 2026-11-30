@@ -1,0 +1,23 @@
+[package]
+name = "mez-control-wire"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+categories.workspace = true
+description = "Inert control wire contracts: framing, strict request parsing, initialize encoding, and visible-event notifications"
+documentation.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+base64 = "0.22"
+mez-wire = { path = "../mez-wire", version = "0.5.1" }
+rustix = { version = "1.1", features = ["process"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+zeroize = "1.8"
