@@ -1241,6 +1241,23 @@ impl AsyncRuntimeSessionHandle {
         .await
     }
 
+    /// Reports whether the next bounded writer drain can claim a matching row.
+    #[cfg(test)]
+    pub(crate) async fn has_ready_transcript_append_for_tests(
+        &self,
+        limit: usize,
+        matches: impl Fn(&mez_agent::transcript::TranscriptEntry) -> bool + Send + 'static,
+    ) -> Result<bool> {
+        self.request(
+            |reply| AsyncRuntimeRequest::HasReadyTranscriptAppendForTests {
+                limit,
+                matches: Box::new(matches),
+                reply,
+            },
+        )
+        .await
+    }
+
     /// Installs a deterministic provider claim for actor-level regression tests.
     #[cfg(test)]
     pub(crate) async fn record_claimed_agent_provider_task_for_tests(

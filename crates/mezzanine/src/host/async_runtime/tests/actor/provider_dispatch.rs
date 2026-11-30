@@ -1172,12 +1172,20 @@ async fn async_actor_drains_render_side_effects_without_stealing_provider_dispat
 #[tokio::test(flavor = "current_thread")]
 async fn async_actor_queues_shell_transaction_timer_after_provider_completion() {
     let mut service = test_service();
+    // The disposable sink exercises timer delivery, not managed shell startup.
+    service.disable_legacy_managed_startup_for_tests();
     let primary = service
         .attach_primary("primary", true, Size::new(80, 24).unwrap(), 10)
         .unwrap();
     service
         .start_initial_pane_process(Some("cat >/dev/null"))
         .unwrap();
+    if service.pane_bootstrap_is_pending_for_tests("%1") {
+        service.terminate_all_pane_processes().unwrap();
+        panic!("timer fixture's disposable pane must start without pending bootstrap");
+    }
+    // The sink supplies pane I/O, not the shell identity used for dispatch.
+    service.set_pane_process_executable_for_tests("%1", "/bin/sh");
     service
         .agent_shell_store_mut()
         .enter_or_resume("%1")

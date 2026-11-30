@@ -197,10 +197,10 @@ impl AsyncRuntimeSessionActor {
                     .provider_persistence
                     .get(&key.owner_id)
                     .is_some_and(|clock| &clock.key == key)
-                    && !self
+                    && self
                         .service
                         .agent_provider_persistence_generation(&key.owner_id)
-                        .is_some_and(|generation| generation != key.generation)
+                        .is_none_or(|generation| generation == key.generation)
                 {
                     // The old generation's cancellation precedes enrollment of
                     // its successor. Preserve their shared original deadline.

@@ -1332,6 +1332,8 @@ async fn settle_external_fixture_bookkeeping(
     run_fixture_bookkeeping(handle, false).await
 }
 
+const FIXTURE_BOOKKEEPING_DRAIN_LIMIT: usize = 64;
+
 async fn run_fixture_bookkeeping(
     handle: &AsyncRuntimeSessionHandle,
     expect_failure: bool,
@@ -1340,18 +1342,95 @@ async fn run_fixture_bookkeeping(
         handle,
         crate::host::async_runtime::AsyncRuntimeSideEffectServiceConfig {
             max_polls: 16,
-            drain_limit: 64,
+            drain_limit: FIXTURE_BOOKKEEPING_DRAIN_LIMIT,
             idle_interval: Duration::from_millis(1),
         },
         |polls, _| polls >= 16,
     )
     .await?;
     if (report.failed != 0) != expect_failure {
-        return Err(MezError::invalid_state(
-            "original bookkeeping did not have the expected writer outcome",
-        ));
+        return Err(MezError::invalid_state(format!(
+            "original bookkeeping outcome: expect_failure={expect_failure}, polls={}, drained={}, completed={}, failed={}, submitted={}, applied={}",
+            report.polls,
+            report.drained,
+            report.completed,
+            report.failed,
+            report.submitted_events,
+            report.applied_events,
+        )));
     }
     Ok(())
+}
+
+/// Disk receipt publication can precede actor adoption. Wait for the exact
+/// append in the actor's drainable prefix before spending writer polls.
+async fn wait_for_late_archive_append(
+    handle: &AsyncRuntimeSessionHandle,
+    conversation: &str,
+    turn: &str,
+    action: &str,
+    attempt: &str,
+    external: bool,
+) -> crate::Result<()> {
+    let mut watcher = handle.side_effect_delivery_watcher();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (conversation, turn, action, attempt) = (
+                conversation.to_owned(),
+                turn.to_owned(),
+                action.to_owned(),
+                attempt.to_owned(),
+            );
+            if handle
+                .has_ready_transcript_append_for_tests(
+                    FIXTURE_BOOKKEEPING_DRAIN_LIMIT,
+                    move |row| {
+                        if row.conversation_id != conversation || row.turn_id != turn {
+                            return false;
+                        }
+                        let native;
+                        let payload = if external {
+                            let Some(payload) = row.content.strip_prefix(
+                                "[late external action result after interruption/v1]",
+                            ) else {
+                                return false;
+                            };
+                            payload
+                        } else {
+                            native = mez_agent::TranscriptContextEvent::from_transcript_content(
+                                &row.content,
+                            );
+                            let Some(mez_agent::TranscriptContextEvent::ExecutionBlock {
+                                source: mez_agent::ContextSourceKind::TranscriptTool,
+                                label,
+                                content,
+                                ..
+                            }) = &native
+                            else {
+                                return false;
+                            };
+                            if label != "late native shell result after interruption" {
+                                return false;
+                            }
+                            content
+                        };
+                        serde_json::from_str::<serde_json::Value>(payload).is_ok_and(|payload| {
+                            payload["action_id"].as_str() == Some(action.as_str())
+                                && payload["attempt"].as_str() == Some(attempt.as_str())
+                        })
+                    },
+                )
+                .await?
+            {
+                return Ok(());
+            }
+            watcher.changed().await.map_err(|_| {
+                MezError::invalid_state("actor closed before late archive receipt admission")
+            })?;
+        }
+    })
+    .await
+    .map_err(|_| MezError::invalid_state("original late archive append did not become drainable"))?
 }
 
 /// Reads the fixture's actual archive, not pending presentation or a candidate
@@ -1403,6 +1482,17 @@ async fn assert_stopped_native_archive_after_join(
     original: &crate::runtime::RuntimeNativeShellOutcome,
     refuse_archive: bool,
 ) -> crate::Result<()> {
+    if refuse_archive {
+        Box::pin(wait_for_late_archive_append(
+            handle,
+            conversation,
+            turn,
+            &original.action_id,
+            &original.marker,
+            false,
+        ))
+        .await?;
+    }
     run_fixture_bookkeeping(handle, refuse_archive).await?;
     assert_original_native_turn_stopped(handle, turn).await;
     let mut duplicate = RuntimeEventBatch::new();
@@ -3186,6 +3276,13 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
                         }
                         if handle.claim_approved_external_action(turn.clone(), action.clone()).await.unwrap().is_some() {
                             return Err("external offer was claimable twice".to_owned());
+                        }
+                        if refuse_external_archive {
+                            let (_, conversation, _, _) = external_archive.as_ref().unwrap();
+                            let (turn, action, attempt) = late_external_key.as_ref().unwrap();
+                            Box::pin(wait_for_late_archive_append(
+                                &handle, conversation, turn, action, attempt, true,
+                            )).await.map_err(|error| error.to_string())?;
                         }
                         run_fixture_bookkeeping(&handle, refuse_external_archive).await.map_err(|error| error.to_string())?;
                         return Ok(published);

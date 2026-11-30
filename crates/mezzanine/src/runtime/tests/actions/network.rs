@@ -1647,6 +1647,8 @@ async fn runtime_deferred_search_sequential_shell_and_fetch_settle_before_correc
         .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
         .unwrap();
     service.start_initial_pane_process(Some("cat")).unwrap();
+    // The sink supplies pane I/O, not the shell identity used for dispatch.
+    service.set_pane_process_executable_for_tests("%1", "/bin/sh");
     mark_test_pane_ready(&mut service, "%1");
     service
         .agent_shell_store_mut()

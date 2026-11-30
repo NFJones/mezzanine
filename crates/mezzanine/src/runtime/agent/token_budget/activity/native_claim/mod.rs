@@ -491,10 +491,10 @@ impl RuntimeSessionService {
                     && self.persistence_budget_subject_is_current(turn)
                     && self.budget_activity_key_for_turn(&turn.turn_id).is_some()
                     && !self.budget_activity_read_is_in_flight(&turn.turn_id)
-                    && !budgets
+                    && budgets
                         .provider_readiness_revocations
                         .get(&turn.pane_id)
-                        .is_some_and(|revoked| revoked.strong_count() > 0)
+                        .is_none_or(|revoked| revoked.strong_count() == 0)
                     && self
                         .budget_pane_shell_slot(turn)
                         .is_some_and(|(_, action, slot)| {

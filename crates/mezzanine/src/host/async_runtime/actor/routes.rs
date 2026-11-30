@@ -637,6 +637,31 @@ impl RuntimeSideEffectRouter {
         self.hooks.drain(..limit.min(self.hooks.len())).collect()
     }
 
+    fn ready_persistence_count(&self, limit: usize) -> usize {
+        self.persistence
+            .iter()
+            .take(limit)
+            .take_while(|queued| !queued.receipt_held)
+            .count()
+    }
+
+    /// Reads only the prefix the writer can drain, not held or claimed work.
+    #[cfg(test)]
+    pub(super) fn has_ready_transcript_append_for_tests(
+        &self,
+        limit: usize,
+        matches: &dyn Fn(&mez_agent::transcript::TranscriptEntry) -> bool,
+    ) -> bool {
+        self.persistence
+            .iter()
+            .take(self.ready_persistence_count(limit))
+            .any(|queued| {
+                queued.claim_id.is_some()
+                    && matches!(&queued.effect, RuntimeSideEffect::PersistTranscriptEntries { batch, .. }
+                        if batch.entries().iter().any(matches))
+            })
+    }
+
     /// Drains bounded persistence work with its exact transcript claim identity.
     /// Non-transcript operations have no claim id; worker replay retains the
     /// original id instead of allocating another one.
@@ -644,12 +669,7 @@ impl RuntimeSideEffectRouter {
         &mut self,
         limit: usize,
     ) -> Vec<(RuntimeSideEffect, Option<u64>)> {
-        let ready = self
-            .persistence
-            .iter()
-            .take(limit)
-            .take_while(|queued| !queued.receipt_held)
-            .count();
+        let ready = self.ready_persistence_count(limit);
         let effects = self.persistence.drain(..ready).collect::<Vec<_>>();
         for queued in &effects {
             if let Some(id) = queued.claim_id
@@ -1117,9 +1137,14 @@ mod transcript_claim_tests {
             bytes: vec![1],
             mode: crate::runtime::PersistenceWriteMode::Append,
         });
+        let matches = |row: &TranscriptEntry| row.turn_id == "turn-1";
+        assert!(!route.has_ready_transcript_append_for_tests(2, &matches));
         assert!(route.drain_persistence_claims(2).is_empty());
         assert!(route.finish_transcript_receipt(id, true));
+        assert!(!route.has_ready_transcript_append_for_tests(0, &matches));
+        assert!(route.has_ready_transcript_append_for_tests(2, &matches));
         assert_eq!(route.drain_persistence_claims(2).len(), 2);
+        assert!(!route.has_ready_transcript_append_for_tests(2, &matches));
         route.push_persistence(RuntimeSideEffect::PersistTranscriptEntries {
             path: root.join("retry"),
             store: crate::storage::transcript::AgentTranscriptStore::new(root.clone()),
