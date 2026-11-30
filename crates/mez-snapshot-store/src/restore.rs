@@ -253,6 +253,7 @@ pub fn checked_restore_input(
             "snapshot manifest and payload refer to different sessions",
         ));
     }
-    let resume_plan = payload.resume_plan();
-    Ok((session_restore_input(payload)?, resume_plan))
+    let input = session_restore_input(payload)?;
+    input.validate_topology()?;
+    Ok((input, payload.resume_plan()))
 }

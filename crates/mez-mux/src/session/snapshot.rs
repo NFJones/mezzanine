@@ -41,22 +41,32 @@ fn validate_restored_geometry(input: &SessionRestoreInput) -> Result<()> {
     Ok(())
 }
 
-impl Session {
-    /// Rebuilds a session from dependency-neutral data decoded by a product adapter.
-    pub fn from_restore_input(
-        shell: impl Into<SessionShell>,
-        input: SessionRestoreInput,
-    ) -> Result<Self> {
-        validate_restored_geometry(&input)?;
-        let shell = shell.into();
-        let restored_at = current_unix_seconds();
-        let landing_navigation = input.landing_navigation.clone();
+struct RestoredTopology {
+    restored_ids: Vec<mez_core::ids::StableId>,
+    windows: Vec<Window>,
+    window_groups: Vec<WindowGroup>,
+    active_window_index: usize,
+    active_group_index: usize,
+    pane_state_metadata: BTreeMap<String, PaneStateMetadata>,
+}
+
+impl SessionRestoreInput {
+    /// Checks the topology using the same reconstruction as a new session,
+    /// without a shell, clock read, or live session allocation.
+    pub fn validate_topology(&self) -> Result<()> {
+        RestoredTopology::build(&mut self.clone(), None).map(|_| ())
+    }
+}
+
+impl RestoredTopology {
+    fn build(input: &mut SessionRestoreInput, restored_at: Option<u64>) -> Result<Self> {
+        validate_restored_geometry(input)?;
         let mut restored_ids = vec![input.session_id.clone()];
         let mut active_window_index = None;
         let mut pane_state_metadata = BTreeMap::new();
         let mut windows = Vec::with_capacity(input.windows.len());
 
-        for (expected_index, restored_window) in input.windows.into_iter().enumerate() {
+        for (expected_index, restored_window) in input.windows.drain(..).enumerate() {
             if restored_window.index != expected_index {
                 return Err(MezError::invalid_args(
                     "restored windows must be stored in contiguous index order",
@@ -116,7 +126,7 @@ impl Session {
                     layout_policy: restored_window.layout_policy,
                 },
             )?;
-            window.created_at_unix_seconds = Some(restored_at);
+            window.created_at_unix_seconds = restored_at;
             windows.push(window);
         }
 
@@ -138,7 +148,7 @@ impl Session {
 
         let mut active_group_index = None;
         let mut window_groups = Vec::with_capacity(input.window_groups.len());
-        for (expected_index, restored_group) in input.window_groups.into_iter().enumerate() {
+        for (expected_index, restored_group) in input.window_groups.drain(..).enumerate() {
             if restored_group.index != expected_index {
                 return Err(MezError::invalid_args(
                     "restored window groups must be stored in contiguous index order",
@@ -157,7 +167,7 @@ impl Session {
                 restored_group.index,
                 restored_group.name,
                 first_window,
-                Some(restored_at),
+                restored_at,
             );
             group.window_ids = restored_group.window_ids;
             group.active_window_id = restored_group.active_window_id;
@@ -168,6 +178,32 @@ impl Session {
         let active_group_index = active_group_index.ok_or_else(|| {
             MezError::invalid_args("restored session must contain exactly one active window group")
         })?;
+        Ok(Self {
+            restored_ids,
+            windows,
+            window_groups,
+            active_window_index,
+            active_group_index,
+            pane_state_metadata,
+        })
+    }
+}
+
+impl Session {
+    /// Rebuilds a session from dependency-neutral data decoded by a product adapter.
+    pub fn from_restore_input(
+        shell: impl Into<SessionShell>,
+        mut input: SessionRestoreInput,
+    ) -> Result<Self> {
+        let restored_at = current_unix_seconds();
+        let RestoredTopology {
+            restored_ids,
+            windows,
+            window_groups,
+            active_window_index,
+            active_group_index,
+            pane_state_metadata,
+        } = RestoredTopology::build(&mut input, Some(restored_at))?;
         Ok(Self {
             ids: IdFactory::after_existing_ids(restored_ids.iter()),
             id: input.session_id,
@@ -183,7 +219,7 @@ impl Session {
             updated_at_unix_seconds: restored_at,
             last_attached_at_unix_seconds: None,
             authoritative_size: input.authoritative_size,
-            shell,
+            shell: shell.into(),
             config_generation: 0,
             windows,
             window_groups,
@@ -196,7 +232,7 @@ impl Session {
             pane_state_metadata,
             clients: Vec::new(),
             observer_attachments: Vec::new(),
-            landing_navigation,
+            landing_navigation: input.landing_navigation,
             layout_owner_client_id: None,
             layout_revision: 0,
             next_event_id: 1,

@@ -1562,6 +1562,24 @@ fn session_snapshot_payload_preserves_terminal_and_transcript_refs() {
     let _ = fs::remove_dir_all(root);
 }
 
+/// Persisted payloads can decode successfully without being adoptable by mux.
+#[test]
+fn checked_restore_input_rejects_noncontiguous_window_indices() {
+    let session = Session::new_default(fixture_shell(), Size::new(80, 24).unwrap()).unwrap();
+    let mut payload = SessionSnapshotPayload::from_session(&session);
+    payload.windows[0].index = 3;
+    let payload = SessionSnapshotPayload::decode(&payload.encode().unwrap()).unwrap();
+    let mut manifest = manifest();
+    manifest.state.session_id.clone_from(&payload.session_id);
+
+    let error = checked_restore_input(&manifest, &payload).unwrap_err();
+    assert_eq!(error.kind(), crate::SnapshotErrorKind::InvalidArgs);
+    assert_eq!(
+        error.message(),
+        "restored windows must be stored in contiguous index order"
+    );
+}
+
 /// Verifies snapshot repository restores session shape from payload.
 ///
 /// This regression scenario documents the behavior being protected so a
