@@ -1,13 +1,13 @@
-//! Shared payload lookup, normalization, encoding, and typed validation helpers.
+//! Shared payload lookup, normalization, encoding, and typed validation.
 
 use super::{
     GraphicRendition, LayoutPolicy, MessageService, MessageServiceSnapshot, MezError,
-    PaneSnapshotPayload, Result, Session, SessionSnapshotPayload, SessionState,
-    SnapshotAgentSession, SnapshotApprovalGrantMetadata, SnapshotApprovalRequestMetadata,
-    SnapshotConfigDiagnostic, SnapshotConfigLayerMetadata, SnapshotFrameSettings,
-    SnapshotFrameState, SnapshotMcpExternalCapability, SnapshotMcpServerState,
-    SnapshotMcpToolEffects, SnapshotMcpToolState, SnapshotPaneGeometry, SnapshotSessionState,
-    SnapshotShellMetadata, TerminalColor, TerminalModeState, TerminalSavedState, TerminalStyleSpan,
+    PaneSnapshotPayload, Result, SessionSnapshotPayload, SessionState, SnapshotAgentSession,
+    SnapshotApprovalGrantMetadata, SnapshotApprovalRequestMetadata, SnapshotConfigDiagnostic,
+    SnapshotConfigLayerMetadata, SnapshotFrameSettings, SnapshotFrameState,
+    SnapshotMcpExternalCapability, SnapshotMcpServerState, SnapshotMcpToolEffects,
+    SnapshotMcpToolState, SnapshotPaneGeometry, SnapshotSessionState, SnapshotShellMetadata,
+    TerminalColor, TerminalModeState, TerminalSavedState, TerminalStyleSpan,
     WindowGroupSnapshotPayload, WindowSnapshotPayload, escape_field, parse_u64,
     tracked_dec_private_mode,
 };
@@ -92,19 +92,6 @@ pub(super) fn payload_approval_request_mut<'a>(
         .ok_or_else(|| {
             MezError::invalid_args("snapshot approval request extension references unknown request")
         })
-}
-
-/// Runs the shell metadata from session operation for this subsystem.
-///
-/// The function keeps parsing, state changes, and error propagation in
-/// the owning module so callers receive typed results instead of relying
-/// on duplicated control-flow logic.
-pub(super) fn shell_metadata_from_session(session: &Session) -> SnapshotShellMetadata {
-    SnapshotShellMetadata {
-        path: session.shell.path().display().to_string(),
-        source: session.shell.source_name().to_string(),
-        used_fallback: session.shell.used_fallback(),
-    }
 }
 
 /// Runs the default pane process state operation for this subsystem.

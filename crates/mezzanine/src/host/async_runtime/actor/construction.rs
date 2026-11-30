@@ -12,6 +12,7 @@ use super::{
     mpsc, watch,
 };
 use crate::host::async_runtime::{HashMap, Mutex};
+use crate::storage::snapshot::SnapshotRestoreExt;
 /// Maximum interactive requests served before pending normal work must advance.
 pub(super) const MAX_INTERACTIVE_REQUEST_BURST: u8 = 4;
 /// Maximum elapsed actor time spent on one interactive or normal burst before
@@ -179,7 +180,7 @@ pub(super) async fn execute_snapshot_control_async_work(
                         Ok(payload) => payload,
                         Err(error) => {
                             return RuntimeSnapshotControlAsyncOutcome::Resume(Box::new(Err(
-                                error,
+                                error.into(),
                             )));
                         }
                     };

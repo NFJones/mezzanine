@@ -39,7 +39,7 @@ use crate::storage::local_assignment::{
     default_local_assignment_directory,
 };
 use crate::storage::registry::{SessionRecord, SessionRegistry, resolve_session_record_target};
-use crate::storage::snapshot::SnapshotRepository;
+use crate::storage::snapshot::{SnapshotRepository, SnapshotRestoreExt};
 
 static NEXT_ROUTED_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 const REMOTE_REPLAY_WAIT: Duration = Duration::from_secs(5);
@@ -689,7 +689,7 @@ impl HostSessionRouter {
             let manifest = snapshots
                 .inspect_async(&checkpoint.snapshot_id)
                 .await
-                .map_err(recovery_artifact_failure)?;
+                .map_err(|error| recovery_artifact_failure(error.into()))?;
             if manifest.state.version != checkpoint.snapshot_version {
                 return Err((
                     MezError::invalid_state(
@@ -709,7 +709,7 @@ impl HostSessionRouter {
             let payload = snapshots
                 .inspect_payload_async(&checkpoint.snapshot_id)
                 .await
-                .map_err(recovery_artifact_failure)?;
+                .map_err(|error| recovery_artifact_failure(error.into()))?;
             let restored = snapshots
                 .restore_session_from_payload_async(
                     &checkpoint.snapshot_id,

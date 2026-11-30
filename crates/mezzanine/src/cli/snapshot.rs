@@ -14,6 +14,7 @@ use super::{
     load_runtime_config_layers, resolve_shell, run_control_request, run_foreground_control_daemon,
     selected_socket_path, serialize_json, validate_serve_options, write_json_or_plain,
 };
+use crate::storage::snapshot::SnapshotRestoreExt;
 
 // Snapshot subcommands and restored daemon startup.
 

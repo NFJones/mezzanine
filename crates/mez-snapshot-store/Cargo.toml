@@ -1,0 +1,32 @@
+[package]
+name = "mez-snapshot-store"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+categories.workspace = true
+description = "Private session snapshot encoding, publication, and recovery"
+documentation.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+test-hooks = []
+
+[dependencies]
+mez-agent = { path = "../mez-agent", version = "0.5.1" }
+mez-core = { path = "../mez-core", version = "0.5.1" }
+mez-mux = { path = "../mez-mux", version = "0.5.1" }
+mez-sqlite = { path = "../mez-sqlite", version = "0.5.1" }
+mez-terminal = { path = "../mez-terminal", version = "0.5.1" }
+rusqlite = { version = "0.40", features = ["bundled"] }
+rustix = { version = "1.1", features = ["fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "rt"] }
+
+[dev-dependencies]
+rand = "0.9"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

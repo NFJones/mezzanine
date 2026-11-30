@@ -254,12 +254,9 @@ async fn checkpoint_expired_duplicate_receipt_qualifies_cold_original_and_publis
     let snapshots =
         crate::storage::snapshot::SnapshotRepository::new(fixture.path.join("expired-snapshots"));
     let saved = snapshots
-        .create_from_session_with_context_async(
-            "expired-cold-mmp",
-            None,
-            &session,
-            context.as_creation_context(),
-        )
+        .publish_async("expired-cold-mmp", None, session.id.as_str(), || {
+            crate::storage::snapshot::capture_payload(&session, context.as_creation_context())
+        })
         .await
         .unwrap();
     assert!(!saved.restorable);

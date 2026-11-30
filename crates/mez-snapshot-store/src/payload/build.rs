@@ -1,23 +1,47 @@
-//! Snapshot payload construction from live session state and captures.
+//! Projection of mux topology and caller-supplied captures into snapshot values.
+//! This module does not read PTYs, processes, or transcript files.
 
-use super::helpers::{default_pane_process_state, shell_metadata_from_session};
+use mez_core::SessionId;
+use mez_mux::layout::{Size, Window};
+use mez_mux::session::{LandingNavigationState, SessionState, WindowGroup};
+
+use super::helpers::default_pane_process_state;
 use super::{
-    PaneSnapshotPayload, Session, SessionSnapshotPayload, SnapshotCreationContext,
-    SnapshotFrameState, SnapshotLandingNavigation, SnapshotLayoutNode, SnapshotPaneGeometry,
-    SnapshotSessionState, TerminalModeState, TerminalSavedState, WindowGroupSnapshotPayload,
+    PaneSnapshotPayload, SessionSnapshotPayload, SnapshotCreationContext, SnapshotFrameState,
+    SnapshotLandingNavigation, SnapshotLayoutNode, SnapshotPaneGeometry, SnapshotSessionState,
+    SnapshotShellMetadata, TerminalModeState, TerminalSavedState, WindowGroupSnapshotPayload,
     WindowSnapshotPayload,
 };
 #[cfg(test)]
 use super::{SnapshotAgentSession, SnapshotConfigLayerMetadata, SnapshotPaneCapture};
+#[cfg(any(test, feature = "test-hooks"))]
+use mez_mux::session::Session;
+
+/// Borrowed mux topology and product-selected landing and shell metadata.
+/// These values carry neither live process handles nor restore authority.
+pub struct SnapshotTopology<'a> {
+    pub session_id: &'a SessionId,
+    pub name: &'a str,
+    pub state: SessionState,
+    pub size: Size,
+    pub windows: &'a [Window],
+    pub window_groups: &'a [WindowGroup],
+    pub landing: LandingNavigationState,
+    pub shell: SnapshotShellMetadata,
+}
+
 impl SessionSnapshotPayload {
     /// Runs the from session operation for this subsystem.
     ///
     /// The function keeps parsing, state changes, and error propagation in
     /// the owning module so callers receive typed results instead of relying
     /// on duplicated control-flow logic.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn from_session(session: &Session) -> Self {
-        Self::from_session_with_captures(session, &[])
+        Self::from_session_with_context(
+            session,
+            SnapshotCreationContext::new(&[], &[], &SnapshotFrameState::default(), &[]),
+        )
     }
 
     /// Runs the from session with captures operation for this subsystem.
@@ -97,22 +121,42 @@ impl SessionSnapshotPayload {
         )
     }
 
-    /// Runs the from session with context operation for this subsystem.
-    ///
-    /// The function keeps parsing, state changes, and error propagation in
-    /// the owning module so callers receive typed results instead of relying
-    /// on duplicated control-flow logic.
-    pub fn from_session_with_context(
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn from_session_with_context(
         session: &Session,
         context: SnapshotCreationContext<'_>,
     ) -> Self {
-        let landing = session
-            .snapshot_landing_navigation(context.navigation_source_client_id)
-            .unwrap_or_default();
+        Self::from_captured_topology(
+            SnapshotTopology {
+                session_id: &session.id,
+                name: &session.name,
+                state: session.state,
+                size: session.authoritative_size,
+                windows: session.windows(),
+                window_groups: session.window_groups(),
+                landing: session
+                    .snapshot_landing_navigation(context.navigation_source_client_id)
+                    .unwrap_or_default(),
+                shell: SnapshotShellMetadata {
+                    path: session.shell.path().display().to_string(),
+                    source: session.shell.source_name().to_string(),
+                    used_fallback: session.shell.used_fallback(),
+                },
+            },
+            context,
+        )
+    }
+
+    /// Projects captured topology and metadata into the current payload shape.
+    pub fn from_captured_topology(
+        topology: SnapshotTopology<'_>,
+        context: SnapshotCreationContext<'_>,
+    ) -> Self {
+        let landing = topology.landing;
         let active_window_id = landing.active_window_id.as_ref().map(ToString::to_string);
         let active_pane_id = landing.active_pane_id.as_ref().map(ToString::to_string);
-        let windows = session
-            .windows()
+        let windows = topology
+            .windows
             .iter()
             .map(|window| {
                 let pane_geometries = window.pane_geometries();
@@ -178,8 +222,8 @@ impl SessionSnapshotPayload {
             })
             .collect();
         let active_group_id = landing.active_group_id.as_ref().map(ToString::to_string);
-        let window_groups = session
-            .window_groups()
+        let window_groups = topology
+            .window_groups
             .iter()
             .map(|group| {
                 let active = Some(group.id.to_string()) == active_group_id;
@@ -201,18 +245,18 @@ impl SessionSnapshotPayload {
 
         Self {
             payload_version: super::SNAPSHOT_PAYLOAD_FORMAT_VERSION,
-            session_id: session.id.to_string(),
-            name: session.name.clone(),
-            state: SnapshotSessionState::from_session_state(session.state),
-            authoritative_columns: session.authoritative_size.columns,
-            authoritative_rows: session.authoritative_size.rows,
+            session_id: topology.session_id.to_string(),
+            name: topology.name.to_owned(),
+            state: SnapshotSessionState::from_session_state(topology.state),
+            authoritative_columns: topology.size.columns,
+            authoritative_rows: topology.size.rows,
             active_window_id,
             landing_navigation: SnapshotLandingNavigation {
                 active_group_id,
                 active_window_id: landing.active_window_id.map(|id| id.to_string()),
                 active_pane_id: landing.active_pane_id.map(|id| id.to_string()),
             },
-            shell: shell_metadata_from_session(session),
+            shell: topology.shell,
             active_config_layers: Vec::new(),
             frame_state: SnapshotFrameState::default(),
             agent_sessions: context.agent_sessions.to_vec(),

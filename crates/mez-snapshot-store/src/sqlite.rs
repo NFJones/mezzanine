@@ -22,15 +22,27 @@
 //! held in the database is authoritative - a writer racing it can lose only rows
 //! the manifests can reproduce.
 
-use super::super::shared_sqlite::{
-    SharedSchemaState, open_shared_database, open_shared_database_read_only, schema_version,
-    set_schema_version,
-};
 use super::repository::LatestSnapshotIndex;
 use super::types::{SnapshotKind, SnapshotState};
-use crate::error::{MezError, Result};
+use crate::error::{Result, SnapshotError as MezError};
+use mez_sqlite::{
+    Durability, SharedSchemaState, open_shared_database_read_only, schema_version,
+    set_schema_version,
+};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::path::{Path, PathBuf};
+
+/// Retain the snapshot index's existing WAL and synchronous settings.
+fn open_shared_database(
+    path: &Path,
+    expected_version: i64,
+) -> Result<(Connection, SharedSchemaState)> {
+    Ok(mez_sqlite::open_shared_database(
+        path,
+        expected_version,
+        Durability::WalNormal,
+    )?)
+}
 
 /// Database file owned by the snapshot repository.
 pub(super) const SNAPSHOT_DATABASE_FILE_NAME: &str = "snapshots.sqlite";

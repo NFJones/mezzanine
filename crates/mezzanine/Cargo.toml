@@ -22,6 +22,7 @@ mez-agent = { path = "../mez-agent", version = "0.5.1" }
 mez-control-wire = { path = "../mez-control-wire", version = "0.5.1" }
 mez-core = { path = "../mez-core", version = "0.5.1" }
 mez-sqlite = { path = "../mez-sqlite", version = "0.5.1" }
+mez-snapshot-store = { path = "../mez-snapshot-store", version = "0.5.1" }
 mez-context-store = { path = "../mez-context-store", version = "0.5.1" }
 mez-presentation = { path = "../mez-presentation", version = "0.5.1" }
 mez-managed-handoff = { path = "../mez-managed-handoff", version = "=0.5.1" }
@@ -82,6 +83,7 @@ zbus = { version = "=5.19.0", default-features = false, features = ["bus-impl", 
 mez-harness-install = { path = "../mez-harness-install", features = ["test-hooks"] }
 mez-http = { path = "../mez-http", version = "=0.5.1", features = ["test-loopback"] }
 mez-mcp-transport = { path = "../mez-mcp-transport", version = "=0.5.1", features = ["test-hooks"] }
+mez-snapshot-store = { path = "../mez-snapshot-store", version = "0.5.1", features = ["test-hooks"] }
 jsonschema = { version = "0.56", default-features = false }
 portable-pty = "0.9"
 tokio = { version = "1", features = ["test-util"] }

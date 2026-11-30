@@ -13,23 +13,24 @@ this page as a behavioral contract.
 
 ## Workspace layers
 
-The Rust 2024 workspace has five packages. Dependency direction flows upward:
-the product package composes the four lower crates, while lower crates do not
-depend on the product package. The current manifest graph is:
+The Rust 2024 workspace has a product composition root and independently
+testable lower crates. No lower crate depends on the product package, including
+through dev, build, or target-specific dependencies. The core and snapshot
+dependencies are:
 
 ```text
 mezzanine -> mez-agent -> mez-core
           -> mez-mux -> mez-terminal
                      -> mez-core
-          -> mez-terminal
+          -> mez-terminal -> mez-core
           -> mez-core
+          -> mez-snapshot-store -> mez-sqlite
+                                -> mez-agent, mez-core, mez-mux, mez-terminal
 ```
 
-These arrows show workspace-crate dependencies, not third-party libraries.
-`mez-agent` depends on `mez-core`; `mez-terminal` has no workspace-crate
-dependencies; `mez-mux` depends on `mez-core` and `mez-terminal`; `mezzanine`
-depends on all four lower crates. Keep new dependencies consistent with that
-layering rather than introducing a reverse edge.
+This is a subset of workspace-crate dependencies, not the third-party graph.
+Use `scripts/check_workspace_graph.py` to verify declared and resolved edges
+against the locked workspace, including inactive target declarations.
 
 | Package | Owns | Boundary |
 | --- | --- | --- |
@@ -37,6 +38,8 @@ layering rather than introducing a reverse edge.
 | `mez-terminal` | One-pane terminal parsing, screen state, history, styles, width, mouse, and compatibility profiles | Does not own layouts, clients, agent presentation, or multiplexer policy. |
 | `mez-mux` | Sessions, panes, windows, layouts, PTYs, input, copy/readline, command planning, themes, and presentation | Is agent-independent and consumes core and terminal contracts. |
 | `mez-agent` | Provider-independent agent harness, MAAP, context, provider shaping, policies, scheduling, and integration ports | Leaves credentials, persistence, transport, process execution, and UI to product adapters. |
+| `mez-sqlite` | Shared SQLite lifecycle, durability, and private-file primitives | Does not own any product schema. |
+| `mez-snapshot-store` | Manifest and payload codecs, private publication, latest selection, index repair, and checked restore input | Accepts captured values; does not choose roots, capture live state, start shells, or apply a restore. |
 | `mezzanine` | The `mez` binary, CLI, configuration, control, host I/O, integrations, runtime, security, storage, and UI composition | Imports lower-crate contracts directly instead of re-exporting compatibility layers. |
 
 ## Product composition
@@ -47,11 +50,16 @@ application composition. Product subsystems live under their named directories
 (`cli`, `config`, `control`, `host`, `integrations`, `protocol`, `runtime`,
 `security`, `storage`, and `ui`) behind focused `mod.rs` facades.
 
-Put reusable terminal, multiplexer, agent-policy, or identifier behavior in
-the relevant lower crate. Put provider credentials, local persistence,
-concrete transports, process execution, and terminal-facing product adapters
-in the product crate. This boundary keeps provider-independent logic testable
-without product-only dependencies.
+Put reusable terminal, multiplexer, agent-policy, or identifier behavior in the
+relevant lower crate. Keep credentials, live admission and supervision, and
+cross-store orchestration in the product crate. Storage crates own their format
+and I/O invariants, not the authority to select a root or adopt recovered state.
+
+Snapshot callers in the product select the authorized root, checkpoint point,
+landing focus, and shell metadata. The snapshot store projects captured values,
+publishes payload before manifest, and maintains its derived SQLite index. On
+resume it checks the persisted data and returns `SessionRestoreInput`; the
+product resolves the shell, constructs the session, and reconciles peer receipts.
 
 Agent context contracts are exported through `mez-agent/src/context/mod.rs`.
 Its canonical owner retains private typed stable slots and chronological events;

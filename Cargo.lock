@@ -2848,6 +2848,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "mez-snapshot-store"
+version = "0.5.1"
+dependencies = [
+ "mez-agent",
+ "mez-core",
+ "mez-mux",
+ "mez-sqlite",
+ "mez-terminal",
+ "rand 0.9.5",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "tokio",
+]
+
+[[package]]
 name = "mez-sqlite"
 version = "0.5.1"
 dependencies = [
@@ -2914,6 +2932,7 @@ dependencies = [
  "mez-mux",
  "mez-presentation",
  "mez-settings",
+ "mez-snapshot-store",
  "mez-sqlite",
  "mez-terminal",
  "mez-view-wire",

@@ -138,8 +138,9 @@ pub(super) fn dispatch_snapshot_request_with_context(
                 })?;
             let snapshot_id = snapshot_id_for_idempotency_key(session, &idempotency_key);
             let name = json_string_field(params, "name");
-            let snapshot =
-                snapshots.create_from_session_with_context(&snapshot_id, name, session, context)?;
+            let snapshot = snapshots.publish(&snapshot_id, name, session.id.as_str(), || {
+                crate::storage::snapshot::capture_payload(session, context)
+            })?;
             Ok(format!(
                 r#"{{"snapshot":{}}}"#,
                 snapshot_state_json(&snapshot)
@@ -220,7 +221,9 @@ pub async fn dispatch_snapshot_request_with_context_async(
             let snapshot_id = snapshot_id_for_idempotency_key(session, &idempotency_key);
             let name = json_string_field(params, "name");
             let snapshot = snapshots
-                .create_from_session_with_context_async(&snapshot_id, name, session, context)
+                .publish_async(&snapshot_id, name, session.id.as_str(), || {
+                    crate::storage::snapshot::capture_payload(session, context)
+                })
                 .await?;
             Ok(format!(
                 r#"{{"snapshot":{}}}"#,

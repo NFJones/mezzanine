@@ -7,27 +7,25 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{MezError, Result};
-use crate::host::terminal::{DEFAULT_PANE_FRAME_TEMPLATE, DEFAULT_WINDOW_FRAME_TEMPLATE};
+use crate::error::{Result, SnapshotError as MezError};
 use mez_agent::messaging::MessageServiceSnapshot;
 use mez_mux::layout::{LayoutNode, Pane, SplitDirection};
 use mez_mux::process::PaneExitStatus;
-use mez_mux::session::Session;
 use mez_terminal::{TerminalModeState, TerminalSavedState, TerminalStyleSpan};
 
 /// Maximum number of unsettled receiver presentation receipts retained in one
 /// live outbox or durable snapshot payload.
-pub(crate) const MAX_UNSETTLED_PEER_PRESENTATIONS: usize = 1_024;
+pub const MAX_UNSETTLED_PEER_PRESENTATIONS: usize = 1_024;
 /// Aggregate logical source bytes retained by receiver receipts (16 MiB).
-pub(crate) const MAX_UNSETTLED_PEER_PRESENTATION_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_UNSETTLED_PEER_PRESENTATION_BYTES: usize = 16 * 1024 * 1024;
 
 /// Charges owned receipt string lengths and fixed source/container overhead.
 /// This is a logical content budget, independent of allocator capacity or RSS.
-pub(crate) fn peer_presentation_source_bytes(lengths: impl IntoIterator<Item = usize>) -> usize {
+pub fn peer_presentation_source_bytes(lengths: impl IntoIterator<Item = usize>) -> usize {
     lengths.into_iter().fold(512usize, usize::saturating_add)
 }
 /// Maximum UTF-8 bytes retained in one receiver presentation payload.
-pub(crate) const MAX_UNSETTLED_PEER_PRESENTATION_PAYLOAD_BYTES: usize = 256 * 1024;
+pub const MAX_UNSETTLED_PEER_PRESENTATION_PAYLOAD_BYTES: usize = 256 * 1024;
 
 /// One receiver-owned presentation source that has been committed into an MMP
 /// delivery cursor but has not yet been observed in the durable presentation
@@ -70,7 +68,7 @@ pub struct SnapshotUnsettledPeerPresentation {
 
 impl SnapshotUnsettledPeerPresentation {
     /// Returns the logical retained source charge shared with live admission.
-    pub(crate) fn logical_bytes(&self) -> usize {
+    pub fn logical_bytes(&self) -> usize {
         peer_presentation_source_bytes([
             self.identity.len(),
             self.recipient_agent_id.len(),
@@ -90,7 +88,7 @@ impl SnapshotUnsettledPeerPresentation {
     /// it holds only one already-context-bounded receiver presentation source.
     /// Validation therefore rejects incomplete entries before they can retain
     /// memory or attempt a pane-local persistence retry during restoration.
-    pub(crate) fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         let Some((identity_prefix, envelope_id)) = self.identity.rsplit_once(" id=") else {
             return Err(MezError::invalid_args(
                 "snapshot peer presentation outbox identity is malformed",
@@ -267,7 +265,7 @@ pub struct SnapshotRepository {
     /// current winner, so a fixture can request a repeated or regressed clock
     /// reading and exercise the ordering contract without sleeping on the host
     /// clock. Production repositories leave this unset.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(super) creation_seconds_override: Option<u64>,
 }
 
@@ -278,7 +276,7 @@ pub struct SnapshotRepository {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSnapshotPayload {
     /// Decoded payload format version, retained to select safe restore behavior.
-    pub(crate) payload_version: u32,
+    pub payload_version: u32,
     /// Stores the session id value for this data structure.
     ///
     /// The field is part of the structured state exchanged across this module
@@ -589,32 +587,61 @@ pub struct SnapshotFrameState {
 }
 
 impl Default for SnapshotFrameState {
-    /// Runs the default operation for this subsystem.
-    ///
-    /// The function keeps parsing, state changes, and error propagation in
-    /// the owning module so callers receive typed results instead of relying
-    /// on duplicated control-flow logic.
+    /// Frozen defaults for payloads without explicit frame settings. These
+    /// values, their order, and the repeated `pane.status` are part of legacy
+    /// decoding, not the defaults for new live renderer configuration.
     fn default() -> Self {
         Self {
             window: SnapshotFrameSettings {
                 enabled: false,
                 position: "top".to_string(),
                 style: "default".to_string(),
-                template: DEFAULT_WINDOW_FRAME_TEMPLATE.to_string(),
-                visible_fields: crate::host::terminal::DEFAULT_WINDOW_FRAME_VISIBLE_FIELDS
-                    .iter()
-                    .map(|field| (*field).to_string())
-                    .collect(),
+                template: "#{window.list}".to_string(),
+                visible_fields: [
+                    "window.list",
+                    "window.index",
+                    "window.name",
+                    "window.id",
+                    "pane.index",
+                    "pane.title",
+                    "pane.id",
+                    "window.pane_count",
+                    "window.buttons",
+                    "pane.pwd",
+                    "system.uptime",
+                    "datetime.local",
+                    "iroh.status",
+                ]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
             },
             pane: SnapshotFrameSettings {
                 enabled: false,
                 position: "top".to_string(),
                 style: "default".to_string(),
-                template: DEFAULT_PANE_FRAME_TEMPLATE.to_string(),
-                visible_fields: crate::host::terminal::DEFAULT_PANE_FRAME_VISIBLE_FIELDS
-                    .iter()
-                    .map(|field| (*field).to_string())
-                    .collect(),
+                template: "#{pane.index} #{pane.title}".to_string(),
+                visible_fields: [
+                    "pane.index",
+                    "pane.title",
+                    "pane.progress",
+                    "pane.status",
+                    "pane.id",
+                    "history.position",
+                    "pane.status",
+                    "agent.model",
+                    "agent.reasoning",
+                    "agent.thinking",
+                    "agent.planning",
+                    "agent.routing",
+                    "agent.name",
+                    "agent.context_usage",
+                    "agent.status",
+                    "policy.mode",
+                ]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
             },
         }
     }
@@ -1117,22 +1144,4 @@ pub struct LayoutLoadPlan {
     /// The field is part of the structured state exchanged across this module
     /// boundary and should remain aligned with the owning type invariant.
     pub limitations: Vec<String>,
-}
-
-/// Carries Snapshot Restore Result state for this subsystem.
-///
-/// The type keeps related data explicit so callers can inspect and move
-/// structured runtime state without parsing display text.
-#[derive(Debug, Clone)]
-pub struct SnapshotRestoreResult {
-    /// Stores the session value for this data structure.
-    ///
-    /// The field is part of the structured state exchanged across this module
-    /// boundary and should remain aligned with the owning type invariant.
-    pub session: Session,
-    /// Stores the resume plan value for this data structure.
-    ///
-    /// The field is part of structured state exchanged across this module
-    /// boundary and should remain aligned with the owning type invariant.
-    pub resume_plan: LayoutLoadPlan,
 }

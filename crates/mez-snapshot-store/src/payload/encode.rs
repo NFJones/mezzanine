@@ -13,7 +13,7 @@ impl SessionSnapshotPayload {
     /// The function keeps parsing, state changes, and error propagation in
     /// the owning module so callers receive typed results instead of relying
     /// on duplicated control-flow logic.
-    pub(in crate::storage::snapshot) fn encode(&self) -> Result<String> {
+    pub(crate) fn encode(&self) -> Result<String> {
         let mut output = String::new();
         output.push_str(&format!(
             "payload_version\t{SNAPSHOT_PAYLOAD_FORMAT_VERSION}\n"

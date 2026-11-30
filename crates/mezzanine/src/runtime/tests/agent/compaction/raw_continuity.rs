@@ -3,6 +3,7 @@
 //! neither flat block imports nor synthetic ACKs supply compaction authority.
 
 use super::*;
+use crate::storage::snapshot::SnapshotRestoreExt;
 use mez_agent::{ReplayConversationId, ReplayEpochContext, ReplayHeadPolicy};
 
 fn owner(service: &RuntimeSessionService, turn: &str) -> ReplayEpochContext {

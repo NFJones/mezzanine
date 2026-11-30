@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use super::helpers::{validate_message_snapshot_state, validate_snapshot_window_groups};
 use super::{LayoutLoadPlan, MezError, Result, SessionSnapshotPayload};
-use crate::storage::snapshot::types::MAX_UNSETTLED_PEER_PRESENTATIONS;
+use crate::{MAX_UNSETTLED_PEER_PRESENTATION_BYTES, MAX_UNSETTLED_PEER_PRESENTATIONS};
 impl SessionSnapshotPayload {
     /// Runs the contains terminal history operation for this subsystem.
     ///
@@ -74,7 +74,7 @@ impl SessionSnapshotPayload {
                 .fold(0usize, |bytes, row| {
                     bytes.saturating_add(row.logical_bytes())
                 })
-                > crate::storage::snapshot::MAX_UNSETTLED_PEER_PRESENTATION_BYTES
+                > MAX_UNSETTLED_PEER_PRESENTATION_BYTES
         {
             return Err(MezError::invalid_args(
                 "snapshot peer presentation outbox exceeds its count or byte bound",

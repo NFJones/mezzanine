@@ -1,7 +1,7 @@
 # Repository Guidelines
 
 ## Project Structure & Module Organization
-Mezzanine is a five-package Rust 2024 workspace with a virtual root. `SPEC.md`
+Mezzanine is a Rust 2024 workspace with a virtual root. `SPEC.md`
 is normative for user-visible behavior, configuration, protocols, and security.
 
 | Package | Responsibility |
@@ -11,6 +11,8 @@ is normative for user-visible behavior, configuration, protocols, and security.
 | `crates/mez-terminal` | One-terminal parsing, state, history, width, and protocol engine. |
 | `crates/mez-mux` | Multiplexer domain, PTY, layout, input, and presentation. |
 | `crates/mez-agent` | Provider-independent agent harness, protocols, and deterministic policy. |
+| `crates/mez-sqlite` | Shared SQLite lifecycle, durability, and private-file primitives. |
+| `crates/mez-snapshot-store` | Snapshot codecs, private publication, derived index and repair, and validated restore input. |
 
 Keep `main.rs` thin and the product `lib.rs` deliberately narrow. Product
 subsystems are adapters and composition: import lower-crate contracts directly,

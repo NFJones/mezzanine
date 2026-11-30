@@ -113,13 +113,11 @@ fn persist(
 ) {
     let task = tokio::spawn(async move {
         let result = snapshots
-            .create_from_session_with_context_async(
-                &snapshot_id,
-                name,
-                &session,
-                context.as_creation_context(),
-            )
-            .await;
+            .publish_async(&snapshot_id, name, session.id.as_str(), || {
+                crate::storage::snapshot::capture_payload(&session, context.as_creation_context())
+            })
+            .await
+            .map_err(MezError::from);
         // Release the last owned message-state copy before returning its budget
         // to concurrent actor admission. Repository temporaries are already gone.
         drop(context);

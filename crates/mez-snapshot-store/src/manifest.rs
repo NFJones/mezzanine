@@ -7,7 +7,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use crate::error::{MezError, Result};
+use crate::error::{Result, SnapshotError as MezError};
 
 use super::encoding::{
     manifest_string_array, non_empty_optional, parse_bool, parse_string_array, parse_u32,

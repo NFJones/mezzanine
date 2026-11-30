@@ -3,11 +3,11 @@
 //! Payloads capture restorable session topology plus safe terminal history and
 //! transcript references. They do not contain raw credentials or live processes.
 
-use crate::error::{MezError, Result};
+use crate::error::{Result, SnapshotError as MezError};
 use mez_agent::messaging::{MessageService, MessageServiceSnapshot};
 use mez_mux::layout::LayoutPolicy;
 use mez_mux::process::PaneExitStatus;
-use mez_mux::session::{Session, SessionState};
+use mez_mux::session::SessionState;
 use mez_terminal::{
     GraphicRendition, TerminalColor, TerminalCursorState, TerminalModeState,
     TerminalSavedDecPrivateMode, TerminalSavedState, TerminalStyleSpan, tracked_dec_private_mode,
@@ -45,3 +45,5 @@ mod decode;
 mod encode;
 mod helpers;
 mod validate;
+
+pub use build::SnapshotTopology;

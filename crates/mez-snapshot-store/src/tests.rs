@@ -9,11 +9,10 @@ use super::{
     SnapshotRepository, SnapshotSessionState, SnapshotShellMetadata, SnapshotState,
     SnapshotUnsettledPeerPresentation, WindowSnapshotPayload,
 };
-use crate::host::shell::{ResolvedShell, ShellSource};
 use mez_agent::messaging::{Envelope, MessageScope, MessageService, Recipient, SenderIdentity};
 use mez_core::ids::{AgentId, PaneId};
 use mez_mux::layout::{LayoutNode, LayoutPolicy, PaneGeometry, Size, SplitDirection};
-use mez_mux::session::{Session, SessionState};
+use mez_mux::session::{Session, SessionShell, SessionState};
 use mez_terminal::TerminalSavedDecPrivateMode;
 use mez_terminal::{
     GraphicRendition, TerminalColor, TerminalCursorState, TerminalModeState, TerminalSavedState,
@@ -23,7 +22,22 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
+use super::checked_restore_input;
 use super::encoding::{PublicationFailurePhase, write_private_new_atomic_failing};
+
+fn fixture_shell() -> SessionShell {
+    SessionShell::new(PathBuf::from("/bin/sh"), "fallback-bin-sh", true)
+}
+
+fn restore_fixture(repo: &SnapshotRepository, id: &str) -> (Session, super::LayoutLoadPlan) {
+    let manifest = repo.inspect(id).unwrap();
+    let payload = repo.inspect_payload(id).unwrap();
+    let (input, plan) = checked_restore_input(&manifest, &payload).unwrap();
+    (
+        Session::from_restore_input(fixture_shell(), input).unwrap(),
+        plan,
+    )
+}
 
 /// Runs the manifest operation for this subsystem.
 ///
@@ -195,19 +209,14 @@ async fn snapshot_repository_async_persists_lists_and_deletes_snapshots() {
     let root = std::env::temp_dir().join(format!("mez-snapshot-repo-async-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     let repo = SnapshotRepository::new(root.clone());
-    let session = Session::new_default(
-        ResolvedShell::new(PathBuf::from("/bin/sh"), ShellSource::FallbackBinSh),
-        Size::new(80, 24).unwrap(),
-    )
-    .unwrap();
-    let frame_state = SnapshotFrameState::default();
+    let session = Session::new_default(fixture_shell(), Size::new(80, 24).unwrap()).unwrap();
 
     let state = repo
-        .create_from_session_with_context_async(
+        .publish_async(
             "snap-async",
             Some("manual".to_string()),
-            &session,
-            SnapshotCreationContext::new(&[], &[], &frame_state, &[]),
+            session.id.as_str(),
+            || SessionSnapshotPayload::from_session(&session),
         )
         .await
         .unwrap();
@@ -224,6 +233,61 @@ async fn snapshot_repository_async_persists_lists_and_deletes_snapshots() {
     assert!(repo.list_async().await.unwrap().is_empty());
 
     let _ = fs::remove_dir_all(root);
+}
+
+/// Cross-path retries must resolve identity before constructing another payload.
+#[tokio::test]
+async fn snapshot_publication_checks_identity_before_constructing_a_retry() {
+    use crate::SnapshotErrorKind;
+
+    let root = std::env::temp_dir().join(format!(
+        "mez-snapshot-publication-identity-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    let repo = SnapshotRepository::new(root.clone());
+    let session = Session::new_default(fixture_shell(), Size::new(80, 24).unwrap()).unwrap();
+    let session_id = session.id.as_str();
+    let state = repo
+        .publish("original", Some("name".to_owned()), session_id, || {
+            SessionSnapshotPayload::from_session(&session)
+        })
+        .unwrap();
+    let skip = || panic!("publication should not construct a payload for this key");
+    let retry = repo
+        .publish_async("original", Some("name".to_owned()), session_id, skip)
+        .await
+        .unwrap();
+    assert_eq!(retry.created_at, state.created_at);
+    let other_name = repo
+        .publish("original", None, session_id, skip)
+        .unwrap_err();
+    assert_eq!(other_name.kind(), SnapshotErrorKind::Conflict);
+    let other_session = repo
+        .publish_async("original", Some("name".to_owned()), "$999", skip)
+        .await
+        .unwrap_err();
+    assert_eq!(other_session.kind(), SnapshotErrorKind::Conflict);
+    let bad_name = repo
+        .publish(
+            "invalid-name",
+            Some("line\nbreak".to_owned()),
+            session_id,
+            skip,
+        )
+        .unwrap_err();
+    assert_eq!(bad_name.kind(), SnapshotErrorKind::InvalidArgs);
+    let mismatched = repo
+        .publish_async("wrong-payload", None, "$999", || {
+            SessionSnapshotPayload::from_session(&session)
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(mismatched.kind(), SnapshotErrorKind::InvalidArgs);
+    assert!(!root.join("wrong-payload.payload").exists());
+    assert!(!root.join("wrong-payload.manifest").exists());
+    assert_eq!(repo.list().unwrap().len(), 1);
+    fs::remove_dir_all(root).unwrap();
 }
 
 /// Startup reconciliation removes only repository-owned abandoned publication
@@ -591,30 +655,19 @@ async fn snapshot_repository_async_creation_repairs_a_stale_winner_first() {
         std::process::id()
     ));
     let _ = fs::remove_dir_all(&root);
-    let session = Session::new_default(
-        ResolvedShell::new(PathBuf::from("/bin/sh"), ShellSource::FallbackBinSh),
-        Size::new(80, 24).unwrap(),
-    )
-    .unwrap();
-    let frame_state = SnapshotFrameState::default();
+    let session = Session::new_default(fixture_shell(), Size::new(80, 24).unwrap()).unwrap();
     let survivor = SnapshotRepository::new(root.clone())
         .with_creation_seconds(1_800_000_100)
-        .create_from_session_with_context_async(
-            "snap-survivor",
-            None,
-            &session,
-            SnapshotCreationContext::new(&[], &[], &frame_state, &[]),
-        )
+        .publish_async("snap-survivor", None, session.id.as_str(), || {
+            SessionSnapshotPayload::from_session(&session)
+        })
         .await
         .unwrap();
     let doomed = SnapshotRepository::new(root.clone())
         .with_creation_seconds(1_800_000_050)
-        .create_from_session_with_context_async(
-            "snap-doomed",
-            None,
-            &session,
-            SnapshotCreationContext::new(&[], &[], &frame_state, &[]),
-        )
+        .publish_async("snap-doomed", None, session.id.as_str(), || {
+            SessionSnapshotPayload::from_session(&session)
+        })
         .await
         .unwrap();
     assert!(doomed.created_at > survivor.created_at);
@@ -632,12 +685,9 @@ async fn snapshot_repository_async_creation_repairs_a_stale_winner_first() {
 
     let created = SnapshotRepository::new(root.clone())
         .with_creation_seconds(1_800_000_000)
-        .create_from_session_with_context_async(
-            "snap-new",
-            None,
-            &session,
-            SnapshotCreationContext::new(&[], &[], &frame_state, &[]),
-        )
+        .publish_async("snap-new", None, session.id.as_str(), || {
+            SessionSnapshotPayload::from_session(&session)
+        })
         .await
         .unwrap();
 
@@ -666,11 +716,7 @@ fn snapshot_repository_creation_fails_when_the_current_winner_is_unreadable() {
         std::process::id()
     ));
     let _ = fs::remove_dir_all(&root);
-    let session = Session::new_default(
-        ResolvedShell::new(PathBuf::from("/bin/sh"), ShellSource::FallbackBinSh),
-        Size::new(80, 24).unwrap(),
-    )
-    .unwrap();
+    let session = Session::new_default(fixture_shell(), Size::new(80, 24).unwrap()).unwrap();
     SnapshotRepository::new(root.clone())
         .with_creation_seconds(1_800_000_000)
         .create_from_session("snap-first", None, &session)
@@ -720,11 +766,7 @@ fn snapshot_repository_creation_leaves_a_foreign_winner_stamp_uncompared() {
     foreign.state.created_at = "9998-01-01T00:00:00+00:00".to_string();
     foreign.state.storage_ref = "snap-foreign.payload".to_string();
     repository.write(&foreign).unwrap();
-    let session = Session::new_default(
-        ResolvedShell::new(PathBuf::from("/bin/sh"), ShellSource::FallbackBinSh),
-        Size::new(80, 24).unwrap(),
-    )
-    .unwrap();
+    let session = Session::new_default(fixture_shell(), Size::new(80, 24).unwrap()).unwrap();
 
     let created = SnapshotRepository::new(root.clone())
         .with_creation_seconds(1_800_000_000)
@@ -763,11 +805,7 @@ fn snapshot_repository_creation_saturates_at_the_stamp_domain_end() {
     earlier.state.created_at = "9999-12-31T23:59:59Z".to_string();
     earlier.state.storage_ref = "snap-z.payload".to_string();
     repository.write(&earlier).unwrap();
-    let session = Session::new_default(
-        ResolvedShell::new(PathBuf::from("/bin/sh"), ShellSource::FallbackBinSh),
-        Size::new(80, 24).unwrap(),
-    )
-    .unwrap();
+    let session = Session::new_default(fixture_shell(), Size::new(80, 24).unwrap()).unwrap();
 
     let created = SnapshotRepository::new(root.clone())
         .with_creation_seconds(1_800_000_000)
@@ -799,20 +837,12 @@ async fn snapshot_repository_async_creation_fails_when_the_current_winner_is_unr
         std::process::id()
     ));
     let _ = fs::remove_dir_all(&root);
-    let session = Session::new_default(
-        ResolvedShell::new(PathBuf::from("/bin/sh"), ShellSource::FallbackBinSh),
-        Size::new(80, 24).unwrap(),
-    )
-    .unwrap();
-    let frame_state = SnapshotFrameState::default();
+    let session = Session::new_default(fixture_shell(), Size::new(80, 24).unwrap()).unwrap();
     SnapshotRepository::new(root.clone())
         .with_creation_seconds(1_800_000_000)
-        .create_from_session_with_context_async(
-            "snap-async-first",
-            None,
-            &session,
-            SnapshotCreationContext::new(&[], &[], &frame_state, &[]),
-        )
+        .publish_async("snap-async-first", None, session.id.as_str(), || {
+            SessionSnapshotPayload::from_session(&session)
+        })
         .await
         .unwrap();
     fs::write(
@@ -823,12 +853,9 @@ async fn snapshot_repository_async_creation_fails_when_the_current_winner_is_unr
 
     let error = SnapshotRepository::new(root.clone())
         .with_creation_seconds(1_800_000_000)
-        .create_from_session_with_context_async(
-            "snap-async-second",
-            None,
-            &session,
-            SnapshotCreationContext::new(&[], &[], &frame_state, &[]),
-        )
+        .publish_async("snap-async-second", None, session.id.as_str(), || {
+            SessionSnapshotPayload::from_session(&session)
+        })
         .await
         .unwrap_err();
 
@@ -996,7 +1023,7 @@ fn session_snapshot_payload_round_trips_and_builds_resume_plan() {
     let _ = fs::remove_dir_all(&root);
     let repo = SnapshotRepository::new(root.clone());
     let mut session = Session::new_default(
-        ResolvedShell::new(PathBuf::from("/usr/bin/zsh"), ShellSource::ShellEnv),
+        SessionShell::new(PathBuf::from("/usr/bin/zsh"), "shell-env", false),
         Size::new(80, 24).unwrap(),
     )
     .unwrap();
@@ -1329,11 +1356,7 @@ fn session_snapshot_payload_round_trips_and_builds_resume_plan() {
 /// follows the layout owner, without persisting either client identity.
 #[test]
 fn snapshot_v5_selects_manual_and_automatic_landing_sources() {
-    let mut session = Session::new_default(
-        ResolvedShell::new(PathBuf::from("/bin/sh"), ShellSource::FallbackBinSh),
-        Size::new(80, 24).unwrap(),
-    )
-    .unwrap();
+    let mut session = Session::new_default(fixture_shell(), Size::new(80, 24).unwrap()).unwrap();
     let owner = session.attach_primary("owner", true).unwrap();
     let owner_window = session.new_window(&owner, "owner", true).unwrap();
     let second = session.attach_primary("second", true).unwrap();
@@ -1367,11 +1390,7 @@ fn snapshot_v4_normalizes_legacy_focus_into_landing_navigation() {
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
     let repo = SnapshotRepository::new(root.clone());
-    let session = Session::new_default(
-        ResolvedShell::new(PathBuf::from("/bin/sh"), ShellSource::FallbackBinSh),
-        Size::new(80, 24).unwrap(),
-    )
-    .unwrap();
+    let session = Session::new_default(fixture_shell(), Size::new(80, 24).unwrap()).unwrap();
     let payload = SessionSnapshotPayload::from_session(&session);
     repo.write_payload("legacy", &payload).unwrap();
     let path = root.join("legacy.payload");
@@ -1415,11 +1434,7 @@ fn session_snapshot_payload_preserves_terminal_and_transcript_refs() {
     ));
     let _ = fs::remove_dir_all(&root);
     let repo = SnapshotRepository::new(root.clone());
-    let mut session = Session::new_default(
-        ResolvedShell::new(PathBuf::from("/bin/sh"), ShellSource::FallbackBinSh),
-        Size::new(80, 24).unwrap(),
-    )
-    .unwrap();
+    let mut session = Session::new_default(fixture_shell(), Size::new(80, 24).unwrap()).unwrap();
     let primary = session.attach_primary("primary", true).unwrap();
     let pane_id = session
         .active_window()
@@ -1557,11 +1572,7 @@ fn snapshot_repository_restores_session_shape_from_payload() {
     let root = std::env::temp_dir().join(format!("mez-snapshot-restore-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     let repo = SnapshotRepository::new(root.clone());
-    let mut session = Session::new_default(
-        ResolvedShell::new(PathBuf::from("/bin/sh"), ShellSource::FallbackBinSh),
-        Size::new(80, 24).unwrap(),
-    )
-    .unwrap();
+    let mut session = Session::new_default(fixture_shell(), Size::new(80, 24).unwrap()).unwrap();
     let primary = session.attach_primary("primary", true).unwrap();
     session
         .split_active_pane(&primary, mez_mux::layout::SplitDirection::Vertical)
@@ -1570,23 +1581,13 @@ fn snapshot_repository_restores_session_shape_from_payload() {
         .create_from_session("snap-restore", Some("manual".to_string()), &session)
         .unwrap();
 
-    let restored = repo
-        .restore_session(
-            &state.id,
-            ResolvedShell::new(PathBuf::from("/bin/sh"), ShellSource::FallbackBinSh),
-        )
-        .unwrap();
+    let (restored, plan) = restore_fixture(&repo, &state.id);
 
-    assert_eq!(restored.session.id, session.id);
-    assert_eq!(restored.session.windows().len(), 1);
-    assert_eq!(restored.session.windows()[0].panes().len(), 2);
-    assert!(
-        restored.session.windows()[0]
-            .panes()
-            .iter()
-            .all(|pane| !pane.live)
-    );
-    assert!(restored.resume_plan.restart_required_panes.is_empty());
+    assert_eq!(restored.id, session.id);
+    assert_eq!(restored.windows().len(), 1);
+    assert_eq!(restored.windows()[0].panes().len(), 2);
+    assert!(restored.windows()[0].panes().iter().all(|pane| !pane.live));
+    assert!(plan.restart_required_panes.is_empty());
 
     let _ = fs::remove_dir_all(root);
 }
@@ -1601,11 +1602,7 @@ fn snapshot_restore_preserves_ambiguous_layout_ancestry() {
         std::env::temp_dir().join(format!("mez-snapshot-layout-tree-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     let repo = SnapshotRepository::new(root.clone());
-    let mut session = Session::new_default(
-        ResolvedShell::new(PathBuf::from("/bin/sh"), ShellSource::FallbackBinSh),
-        Size::new(80, 24).unwrap(),
-    )
-    .unwrap();
+    let mut session = Session::new_default(fixture_shell(), Size::new(80, 24).unwrap()).unwrap();
     let primary = session.attach_primary("primary", true).unwrap();
     session
         .split_active_pane_select(&primary, SplitDirection::Horizontal, true)
@@ -1621,13 +1618,8 @@ fn snapshot_restore_preserves_ambiguous_layout_ancestry() {
         .create_from_session("snap-layout-tree", None, &session)
         .unwrap();
 
-    let restored = repo
-        .restore_session(
-            &state.id,
-            ResolvedShell::new(PathBuf::from("/bin/sh"), ShellSource::FallbackBinSh),
-        )
-        .unwrap();
-    let window = restored.session.active_window().unwrap();
+    let (restored, _) = restore_fixture(&repo, &state.id);
+    let window = restored.active_window().unwrap();
 
     match window.layout_root() {
         LayoutNode::Split {
@@ -1695,11 +1687,7 @@ fn snapshot_payload_rejects_windows_without_panes() {
 /// must be rejected before a session is reconstructed.
 #[test]
 fn snapshot_payload_rejects_invalid_window_layout_policy() {
-    let session = Session::new_default(
-        ResolvedShell::new(PathBuf::from("/bin/sh"), ShellSource::FallbackBinSh),
-        Size::new(80, 24).unwrap(),
-    )
-    .unwrap();
+    let session = Session::new_default(fixture_shell(), Size::new(80, 24).unwrap()).unwrap();
     let mut payload = SessionSnapshotPayload::from_session(&session);
     payload.windows[0].layout_policy = "stacked".to_string();
 
@@ -1714,11 +1702,7 @@ fn snapshot_payload_rejects_invalid_window_layout_policy() {
 /// the payload can be persisted or resumed.
 #[test]
 fn snapshot_payload_rejects_invalid_pane_process_state() {
-    let session = Session::new_default(
-        ResolvedShell::new(PathBuf::from("/bin/sh"), ShellSource::FallbackBinSh),
-        Size::new(80, 24).unwrap(),
-    )
-    .unwrap();
+    let session = Session::new_default(fixture_shell(), Size::new(80, 24).unwrap()).unwrap();
     let mut payload = SessionSnapshotPayload::from_session(&session);
     payload.windows[0].panes[0].process_state = "unknown".to_string();
 
@@ -1732,11 +1716,7 @@ fn snapshot_payload_rejects_invalid_pane_process_state() {
 /// misspelled readiness value would hide schema drift until resume time.
 #[test]
 fn snapshot_payload_rejects_invalid_pane_readiness_state() {
-    let session = Session::new_default(
-        ResolvedShell::new(PathBuf::from("/bin/sh"), ShellSource::FallbackBinSh),
-        Size::new(80, 24).unwrap(),
-    )
-    .unwrap();
+    let session = Session::new_default(fixture_shell(), Size::new(80, 24).unwrap()).unwrap();
     let mut payload = SessionSnapshotPayload::from_session(&session);
     payload.windows[0].panes[0].readiness_state = "full-screen".to_string();
 
@@ -1748,11 +1728,7 @@ fn snapshot_payload_rejects_invalid_pane_readiness_state() {
 /// Verifies v5 landing navigation rejects a pane from a different window.
 #[test]
 fn snapshot_v5_rejects_cross_parent_landing_navigation() {
-    let mut session = Session::new_default(
-        ResolvedShell::new(PathBuf::from("/bin/sh"), ShellSource::FallbackBinSh),
-        Size::new(80, 24).unwrap(),
-    )
-    .unwrap();
+    let mut session = Session::new_default(fixture_shell(), Size::new(80, 24).unwrap()).unwrap();
     let primary = session.attach_primary("primary", true).unwrap();
     let first_window = session.active_window().unwrap().id.clone();
     let second_window = session.new_window(&primary, "second", true).unwrap();
@@ -1799,6 +1775,70 @@ fn snapshot_payload_rejects_unsupported_format_version() {
     let _ = fs::remove_dir_all(root);
 }
 
+/// Legacy files without frame records retain their historical presentation
+/// defaults independently of the live renderer's settings.
+#[test]
+fn snapshot_legacy_frame_defaults_preserve_template_and_field_order() {
+    let session = Session::new_default(fixture_shell(), Size::new(80, 24).unwrap()).unwrap();
+    let encoded = SessionSnapshotPayload::from_session(&session)
+        .encode()
+        .unwrap();
+    let legacy = encoded
+        .lines()
+        .filter(|line| !line.starts_with("payload_version\t") && !line.starts_with("frame"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let payload = SessionSnapshotPayload::decode(&legacy).unwrap();
+    assert_eq!(payload.payload_version, 2);
+    let frames = payload.frame_state;
+    assert_eq!(frames.window.template, "#{window.list}");
+    assert_eq!(frames.pane.template, "#{pane.index} #{pane.title}");
+    assert_eq!(
+        frames.window.visible_fields,
+        [
+            "window.list",
+            "window.index",
+            "window.name",
+            "window.id",
+            "pane.index",
+            "pane.title",
+            "pane.id",
+            "window.pane_count",
+            "window.buttons",
+            "pane.pwd",
+            "system.uptime",
+            "datetime.local",
+            "iroh.status",
+        ]
+    );
+    assert_eq!(
+        frames.pane.visible_fields,
+        [
+            "pane.index",
+            "pane.title",
+            "pane.progress",
+            "pane.status",
+            "pane.id",
+            "history.position",
+            "pane.status",
+            "agent.model",
+            "agent.reasoning",
+            "agent.thinking",
+            "agent.planning",
+            "agent.routing",
+            "agent.name",
+            "agent.context_usage",
+            "agent.status",
+            "policy.mode",
+        ]
+    );
+    for settings in [&frames.window, &frames.pane] {
+        assert!(!settings.enabled);
+        assert_eq!(settings.position, "top");
+        assert_eq!(settings.style, "default");
+    }
+}
+
 /// Verifies legacy payload versions decode with an empty receiver presentation
 /// outbox, while version 5 rejects the version-6-only outbox record even when
 /// that record is empty.
@@ -1811,11 +1851,7 @@ fn snapshot_v2_through_v5_keep_peer_presentation_outbox_empty() {
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
     let repo = SnapshotRepository::new(root.clone());
-    let session = Session::new_default(
-        ResolvedShell::new(PathBuf::from("/bin/sh"), ShellSource::FallbackBinSh),
-        Size::new(80, 24).unwrap(),
-    )
-    .unwrap();
+    let session = Session::new_default(fixture_shell(), Size::new(80, 24).unwrap()).unwrap();
     let payload = SessionSnapshotPayload::from_session(&session);
     repo.write_payload("legacy", &payload).unwrap();
     let path = root.join("legacy.payload");
@@ -1858,11 +1894,7 @@ fn snapshot_v6_rejects_duplicate_empty_peer_presentation_outbox_records() {
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
     let repo = SnapshotRepository::new(root.clone());
-    let session = Session::new_default(
-        ResolvedShell::new(PathBuf::from("/bin/sh"), ShellSource::FallbackBinSh),
-        Size::new(80, 24).unwrap(),
-    )
-    .unwrap();
+    let session = Session::new_default(fixture_shell(), Size::new(80, 24).unwrap()).unwrap();
     repo.write_payload("duplicate", &SessionSnapshotPayload::from_session(&session))
         .unwrap();
     let path = root.join("duplicate.payload");
@@ -1880,11 +1912,7 @@ fn snapshot_v6_rejects_duplicate_empty_peer_presentation_outbox_records() {
 /// rejects exactly one additional record without constructing a slow runtime.
 #[test]
 fn snapshot_v6_peer_presentation_outbox_enforces_boundary_without_loss() {
-    let session = Session::new_default(
-        ResolvedShell::new(PathBuf::from("/bin/sh"), ShellSource::FallbackBinSh),
-        Size::new(80, 24).unwrap(),
-    )
-    .unwrap();
+    let session = Session::new_default(fixture_shell(), Size::new(80, 24).unwrap()).unwrap();
     let mut payload = SessionSnapshotPayload::from_session(&session);
     let mut messages = MessageService::default();
     let recipient = messages
@@ -1972,11 +2000,7 @@ fn snapshot_v6_peer_presentation_payload_round_trips_utf8_at_byte_bound() {
     assert!(captured.len() <= 256 * 1024, "{}", captured.len());
     assert!(captured.ends_with(']'));
 
-    let session = Session::new_default(
-        ResolvedShell::new(PathBuf::from("/bin/sh"), ShellSource::FallbackBinSh),
-        Size::new(80, 24).unwrap(),
-    )
-    .unwrap();
+    let session = Session::new_default(fixture_shell(), Size::new(80, 24).unwrap()).unwrap();
     let mut payload = SessionSnapshotPayload::from_session(&session);
     let mut messages = MessageService::default();
     let recipient = messages
@@ -2035,11 +2059,7 @@ fn snapshot_v6_peer_presentation_payload_round_trips_utf8_at_byte_bound() {
 /// unacknowledged recipient cursor, and a pane/conversation ownership mismatch.
 #[test]
 fn snapshot_v6_peer_presentation_rejects_missing_cursor_or_owner() {
-    let session = Session::new_default(
-        ResolvedShell::new(PathBuf::from("/bin/sh"), ShellSource::FallbackBinSh),
-        Size::new(80, 24).unwrap(),
-    )
-    .unwrap();
+    let session = Session::new_default(fixture_shell(), Size::new(80, 24).unwrap()).unwrap();
     let mut payload = SessionSnapshotPayload::from_session(&session);
     payload.unsettled_peer_presentations = vec![SnapshotUnsettledPeerPresentation {
         occurrence: Default::default(),
@@ -2099,11 +2119,7 @@ fn snapshot_v6_peer_presentation_rejects_missing_cursor_or_owner() {
 /// attach a receiver presentation to an unrelated terminal surface.
 #[test]
 fn snapshot_v6_peer_presentation_rejects_invalid_recipient_pane_ownership() {
-    let session = Session::new_default(
-        ResolvedShell::new(PathBuf::from("/bin/sh"), ShellSource::FallbackBinSh),
-        Size::new(80, 24).unwrap(),
-    )
-    .unwrap();
+    let session = Session::new_default(fixture_shell(), Size::new(80, 24).unwrap()).unwrap();
     let mut payload = SessionSnapshotPayload::from_session(&session);
     let mut messages = MessageService::default();
     let recipient = messages
@@ -2168,11 +2184,7 @@ fn snapshot_v6_peer_presentation_rejects_invalid_recipient_pane_ownership() {
 /// implementation detail.
 #[test]
 fn snapshot_payload_rejects_invalid_shell_metadata() {
-    let mut session = Session::new_default(
-        ResolvedShell::new(PathBuf::from("/bin/sh"), ShellSource::FallbackBinSh),
-        Size::new(80, 24).unwrap(),
-    )
-    .unwrap();
+    let mut session = Session::new_default(fixture_shell(), Size::new(80, 24).unwrap()).unwrap();
     session.attach_primary("primary", true).unwrap();
     let mut payload = SessionSnapshotPayload::from_session(&session);
     payload.shell.path.clear();
@@ -2196,11 +2208,7 @@ fn snapshot_payload_rejects_invalid_shell_metadata() {
 /// implementation detail.
 #[test]
 fn snapshot_payload_rejects_invalid_agent_session_metadata() {
-    let mut session = Session::new_default(
-        ResolvedShell::new(PathBuf::from("/bin/sh"), ShellSource::FallbackBinSh),
-        Size::new(80, 24).unwrap(),
-    )
-    .unwrap();
+    let mut session = Session::new_default(fixture_shell(), Size::new(80, 24).unwrap()).unwrap();
     session.attach_primary("primary", true).unwrap();
     let mut payload = SessionSnapshotPayload::from_session(&session);
     payload.agent_sessions.push(SnapshotAgentSession {
@@ -2226,11 +2234,7 @@ fn snapshot_payload_rejects_invalid_agent_session_metadata() {
 /// that are empty, default-styled, or outside the pane grid.
 #[test]
 fn snapshot_payload_rejects_invalid_visible_style_spans() {
-    let mut session = Session::new_default(
-        ResolvedShell::new(PathBuf::from("/bin/sh"), ShellSource::FallbackBinSh),
-        Size::new(80, 24).unwrap(),
-    )
-    .unwrap();
+    let mut session = Session::new_default(fixture_shell(), Size::new(80, 24).unwrap()).unwrap();
     session.attach_primary("primary", true).unwrap();
     let mut payload = SessionSnapshotPayload::from_session(&session);
     let pane = &mut payload.windows[0].panes[0];
@@ -2274,11 +2278,7 @@ fn snapshot_payload_rejects_invalid_visible_style_spans() {
 /// include unsupported or duplicate DEC private modes.
 #[test]
 fn snapshot_payload_rejects_invalid_terminal_saved_state() {
-    let mut session = Session::new_default(
-        ResolvedShell::new(PathBuf::from("/bin/sh"), ShellSource::FallbackBinSh),
-        Size::new(80, 24).unwrap(),
-    )
-    .unwrap();
+    let mut session = Session::new_default(fixture_shell(), Size::new(80, 24).unwrap()).unwrap();
     session.attach_primary("primary", true).unwrap();
     let mut payload = SessionSnapshotPayload::from_session(&session);
     let pane = &mut payload.windows[0].panes[0];
@@ -2328,11 +2328,7 @@ fn snapshot_payload_rejects_invalid_terminal_saved_state() {
 /// treat the payload as usable.
 #[test]
 fn snapshot_payload_rejects_invalid_pane_geometry() {
-    let mut session = Session::new_default(
-        ResolvedShell::new(PathBuf::from("/bin/sh"), ShellSource::FallbackBinSh),
-        Size::new(80, 24).unwrap(),
-    )
-    .unwrap();
+    let mut session = Session::new_default(fixture_shell(), Size::new(80, 24).unwrap()).unwrap();
     session.attach_primary("primary", true).unwrap();
     let mut payload = SessionSnapshotPayload::from_session(&session);
     payload.windows[0].panes[0].geometry = Some(SnapshotPaneGeometry {
@@ -2357,11 +2353,8 @@ fn snapshot_payload_rejects_invalid_pane_geometry() {
 
     assert_eq!(error.kind(), crate::error::MezErrorKind::InvalidArgs);
 
-    let mut split_session = Session::new_default(
-        ResolvedShell::new(PathBuf::from("/bin/sh"), ShellSource::FallbackBinSh),
-        Size::new(80, 24).unwrap(),
-    )
-    .unwrap();
+    let mut split_session =
+        Session::new_default(fixture_shell(), Size::new(80, 24).unwrap()).unwrap();
     let primary = split_session.attach_primary("primary", true).unwrap();
     split_session
         .split_active_pane(&primary, mez_mux::layout::SplitDirection::Vertical)
@@ -2397,11 +2390,7 @@ fn snapshot_payload_rejects_invalid_pane_geometry() {
 /// implementation detail.
 #[test]
 fn snapshot_payload_rejects_invalid_approval_metadata() {
-    let mut session = Session::new_default(
-        ResolvedShell::new(PathBuf::from("/bin/sh"), ShellSource::FallbackBinSh),
-        Size::new(80, 24).unwrap(),
-    )
-    .unwrap();
+    let mut session = Session::new_default(fixture_shell(), Size::new(80, 24).unwrap()).unwrap();
     session.attach_primary("primary", true).unwrap();
     let mut payload = SessionSnapshotPayload::from_session(&session);
     payload.approval_grants.push(SnapshotApprovalGrantMetadata {
@@ -2496,11 +2485,7 @@ fn snapshot_payload_rejects_invalid_approval_metadata() {
 /// implementation detail.
 #[test]
 fn snapshot_payload_rejects_invalid_frame_state() {
-    let mut session = Session::new_default(
-        ResolvedShell::new(PathBuf::from("/bin/sh"), ShellSource::FallbackBinSh),
-        Size::new(80, 24).unwrap(),
-    )
-    .unwrap();
+    let mut session = Session::new_default(fixture_shell(), Size::new(80, 24).unwrap()).unwrap();
     session.attach_primary("primary", true).unwrap();
     let mut payload = SessionSnapshotPayload::from_session(&session);
     payload.frame_state.window.position = "middle".to_string();
@@ -2521,7 +2506,7 @@ fn snapshot_payload_rejects_invalid_frame_state() {
 /// seeds future identifiers past restored values, and preserves pane geometry.
 #[test]
 fn session_restores_layout_from_snapshot_payload_and_seeds_ids() {
-    let shell = ResolvedShell::new(PathBuf::from("/bin/sh"), ShellSource::FallbackBinSh);
+    let shell = fixture_shell();
     let payload = SessionSnapshotPayload {
         payload_version: 6,
         session_id: "$4".to_string(),
@@ -2773,7 +2758,7 @@ fn snapshot_repository_rebuilds_an_older_database_from_manifests() {
     fs::create_dir_all(&root).unwrap();
     let path = super::sqlite::database_path(&root);
     let (mut connection, _) =
-        crate::storage::shared_sqlite::open_shared_database(&path, 1).unwrap();
+        mez_sqlite::open_shared_database(&path, 1, mez_sqlite::Durability::WalNormal).unwrap();
     let transaction = connection.transaction().unwrap();
     transaction
         .execute_batch(
@@ -2786,7 +2771,7 @@ fn snapshot_repository_rebuilds_an_older_database_from_manifests() {
             [],
         )
         .unwrap();
-    crate::storage::shared_sqlite::set_schema_version(&transaction, 1).unwrap();
+    mez_sqlite::set_schema_version(&transaction, 1).unwrap();
     transaction.commit().unwrap();
     drop(connection);
     let mut saved = manifest();

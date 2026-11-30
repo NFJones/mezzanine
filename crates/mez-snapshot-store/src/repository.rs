@@ -1,7 +1,7 @@
 //! Filesystem-backed snapshot repository operations.
 //!
 //! Repository methods own manifest and payload paths, listing, inspection,
-//! deletion, and idempotent creation from live sessions.
+//! deletion, and idempotent publication of captured values.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -9,7 +9,8 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use crate::error::{MezError, Result};
+use crate::error::{Result, SnapshotError as MezError};
+#[cfg(any(test, feature = "test-hooks"))]
 use mez_mux::session::Session;
 
 use super::encoding::{
@@ -19,11 +20,12 @@ use super::encoding::{
     write_private_new_atomic, write_private_new_atomic_async,
 };
 use super::types::{
-    SessionSnapshotPayload, SnapshotCreationContext, SnapshotKind, SnapshotManifest,
-    SnapshotRepository, SnapshotState,
+    SessionSnapshotPayload, SnapshotKind, SnapshotManifest, SnapshotRepository, SnapshotState,
 };
-#[cfg(test)]
-use super::types::{SnapshotConfigLayerMetadata, SnapshotFrameState, SnapshotPaneCapture};
+#[cfg(any(test, feature = "test-hooks"))]
+use super::types::{
+    SnapshotConfigLayerMetadata, SnapshotCreationContext, SnapshotFrameState, SnapshotPaneCapture,
+};
 
 /// Persisted global and per-session latest-snapshot identities.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -46,6 +48,70 @@ async fn spawn_blocking_snapshot_index<T: Send + 'static>(
         .map_err(|error| MezError::invalid_state(format!("snapshot index task failed: {error}")))?
 }
 
+fn validate_publication_key(snapshot_id: &str, name: Option<&str>) -> Result<()> {
+    validate_snapshot_id(snapshot_id)?;
+    if name.is_some_and(has_manifest_control_character) {
+        return Err(MezError::invalid_args(
+            "snapshot name must not contain manifest control characters",
+        ));
+    }
+    Ok(())
+}
+
+fn check_idempotency(
+    existing: SnapshotManifest,
+    session_id: &str,
+    name: Option<&str>,
+) -> Result<SnapshotState> {
+    if existing.state.session_id == session_id && existing.state.name.as_deref() == name {
+        return Ok(existing.state);
+    }
+    Err(MezError::conflict(
+        "idempotent snapshot create key refers to a different snapshot",
+    ))
+}
+
+fn require_capture_identity(payload: &SessionSnapshotPayload, session_id: &str) -> Result<()> {
+    if payload.session_id != session_id {
+        return Err(MezError::invalid_args(
+            "captured snapshot payload belongs to a different session",
+        ));
+    }
+    Ok(())
+}
+
+fn publication_manifest(
+    snapshot_id: &str,
+    name: Option<String>,
+    created_at: String,
+    payload: &SessionSnapshotPayload,
+) -> SnapshotManifest {
+    let plan = payload.resume_plan();
+    SnapshotManifest {
+        state: SnapshotState {
+            id: snapshot_id.to_string(),
+            version: 1,
+            session_id: payload.session_id.clone(),
+            name,
+            created_at,
+            kind: SnapshotKind::Manual,
+            restorable: payload
+                .message_state
+                .as_ref()
+                .is_none_or(|s| s.schema_version != 10),
+            window_count: plan.window_count,
+            pane_count: plan.pane_count,
+            limitations: plan.limitations,
+            storage_ref: format!("{snapshot_id}.payload"),
+        },
+        contains_terminal_history: payload.contains_terminal_history(),
+        contains_agent_transcripts: payload.contains_agent_transcripts(),
+        contains_raw_credentials: false,
+        active_approvals_restored: false,
+        restart_required_panes: plan.restart_required_panes,
+    }
+}
+
 impl SnapshotRepository {
     /// Runs the new operation for this subsystem.
     ///
@@ -55,7 +121,7 @@ impl SnapshotRepository {
     pub fn new(root: PathBuf) -> Self {
         Self {
             root,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             creation_seconds_override: None,
         }
     }
@@ -65,8 +131,8 @@ impl SnapshotRepository {
     /// Focused tests pin the wall-clock reading here so a fixture can cover a
     /// repeated or regressed clock without sleeping. The published creation
     /// stamp still advances past the current winner.
-    #[cfg(test)]
-    pub(crate) fn with_creation_seconds(mut self, seconds: u64) -> Self {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn with_creation_seconds(mut self, seconds: u64) -> Self {
         self.creation_seconds_override = Some(seconds);
         self
     }
@@ -169,7 +235,7 @@ impl SnapshotRepository {
     /// Focused tests replace the reading so a fixture can publish snapshots at
     /// chosen instants without sleeping or depending on the host clock.
     fn creation_wall_clock_seconds(&self) -> u64 {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         {
             if let Some(seconds) = self.creation_seconds_override {
                 return seconds;
@@ -490,7 +556,7 @@ impl SnapshotRepository {
     /// The function keeps parsing, state changes, and error propagation in
     /// the owning module so callers receive typed results instead of relying
     /// on duplicated control-flow logic.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn create_from_session(
         &self,
         snapshot_id: &str,
@@ -505,7 +571,7 @@ impl SnapshotRepository {
     /// The function keeps parsing, state changes, and error propagation in
     /// the owning module so callers receive typed results instead of relying
     /// on duplicated control-flow logic.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn create_from_session_with_captures(
         &self,
         snapshot_id: &str,
@@ -527,7 +593,7 @@ impl SnapshotRepository {
     /// The function keeps parsing, state changes, and error propagation in
     /// the owning module so callers receive typed results instead of relying
     /// on duplicated control-flow logic.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn create_from_session_with_captures_and_config_layers(
         &self,
         snapshot_id: &str,
@@ -537,100 +603,32 @@ impl SnapshotRepository {
         active_config_layers: &[SnapshotConfigLayerMetadata],
     ) -> Result<SnapshotState> {
         let frame_state = SnapshotFrameState::default();
-        self.create_from_session_with_context(
-            snapshot_id,
-            name,
-            session,
-            SnapshotCreationContext::new(pane_captures, active_config_layers, &frame_state, &[]),
-        )
+        let context =
+            SnapshotCreationContext::new(pane_captures, active_config_layers, &frame_state, &[]);
+        self.publish(snapshot_id, name, session.id.as_str(), || {
+            SessionSnapshotPayload::from_session_with_context(session, context)
+        })
     }
 
-    /// Runs the create from session with captures and config layers and frame state operation for this subsystem.
-    ///
-    /// The function keeps parsing, state changes, and error propagation in
-    /// the owning module so callers receive typed results instead of relying
-    /// on duplicated control-flow logic.
-    #[cfg(test)]
-    #[allow(
-        dead_code,
-        reason = "test-only adapter retained for focused boundary coverage"
-    )]
-    pub fn create_from_session_with_captures_and_config_layers_and_frame_state(
+    /// Publishes a captured payload in a caller-selected repository. Calls
+    /// `capture` only after validating the key/name and checking for a prior save.
+    /// Reusing the key with the same session and name returns the existing state.
+    pub fn publish(
         &self,
         snapshot_id: &str,
         name: Option<String>,
-        session: &Session,
-        pane_captures: &[SnapshotPaneCapture],
-        active_config_layers: &[SnapshotConfigLayerMetadata],
-        frame_state: &SnapshotFrameState,
+        session_id: &str,
+        capture: impl FnOnce() -> SessionSnapshotPayload,
     ) -> Result<SnapshotState> {
-        self.create_from_session_with_context(
-            snapshot_id,
-            name,
-            session,
-            SnapshotCreationContext::new(pane_captures, active_config_layers, frame_state, &[]),
-        )
-    }
-
-    /// Runs the create from session with context operation for this subsystem.
-    ///
-    /// The function keeps parsing, state changes, and error propagation in
-    /// the owning module so callers receive typed results instead of relying
-    /// on duplicated control-flow logic.
-    pub fn create_from_session_with_context(
-        &self,
-        snapshot_id: &str,
-        name: Option<String>,
-        session: &Session,
-        context: SnapshotCreationContext<'_>,
-    ) -> Result<SnapshotState> {
-        validate_snapshot_id(snapshot_id)?;
-        if name.as_deref().is_some_and(has_manifest_control_character) {
-            return Err(MezError::invalid_args(
-                "snapshot name must not contain manifest control characters",
-            ));
-        }
-
+        validate_publication_key(snapshot_id, name.as_deref())?;
         if let Ok(existing) = self.inspect(snapshot_id) {
-            let requested_name = name.as_deref();
-            let existing_name = existing.state.name.as_deref();
-            if existing.state.session_id == session.id.to_string()
-                && existing_name == requested_name
-            {
-                return Ok(existing.state);
-            }
-            return Err(MezError::conflict(
-                "idempotent snapshot create key refers to a different snapshot",
-            ));
+            return check_idempotency(existing, session_id, name.as_deref());
         }
 
-        let payload = SessionSnapshotPayload::from_session_with_context(session, context);
-        let plan = payload.resume_plan();
-        let contains_terminal_history = payload.contains_terminal_history();
-        let contains_agent_transcripts = payload.contains_agent_transcripts();
-        let manifest = SnapshotManifest {
-            state: SnapshotState {
-                id: snapshot_id.to_string(),
-                version: 1,
-                session_id: payload.session_id.clone(),
-                name,
-                created_at: self.creation_created_at()?,
-                kind: SnapshotKind::Manual,
-                restorable: payload
-                    .message_state
-                    .as_ref()
-                    .is_none_or(|s| s.schema_version != 10),
-                window_count: plan.window_count,
-                pane_count: plan.pane_count,
-                limitations: plan.limitations,
-                storage_ref: format!("{snapshot_id}.payload"),
-            },
-            contains_terminal_history,
-            contains_agent_transcripts,
-            contains_raw_credentials: false,
-            active_approvals_restored: false,
-            restart_required_panes: plan.restart_required_panes,
-        };
+        let payload = capture();
+        require_capture_identity(&payload, session_id)?;
+        let manifest =
+            publication_manifest(snapshot_id, name, self.creation_created_at()?, &payload);
 
         self.write_payload(snapshot_id, &payload)?;
         match self.write(&manifest) {
@@ -646,61 +644,28 @@ impl SnapshotRepository {
         }
     }
 
-    /// Creates a snapshot from live session state through Tokio filesystem APIs.
-    pub async fn create_from_session_with_context_async(
+    /// Asynchronous counterpart to [`Self::publish`], using Tokio filesystem
+    /// APIs and offloading derived index access to the blocking pool.
+    pub async fn publish_async(
         &self,
         snapshot_id: &str,
         name: Option<String>,
-        session: &Session,
-        context: SnapshotCreationContext<'_>,
+        session_id: &str,
+        capture: impl FnOnce() -> SessionSnapshotPayload,
     ) -> Result<SnapshotState> {
-        validate_snapshot_id(snapshot_id)?;
-        if name.as_deref().is_some_and(has_manifest_control_character) {
-            return Err(MezError::invalid_args(
-                "snapshot name must not contain manifest control characters",
-            ));
-        }
-
+        validate_publication_key(snapshot_id, name.as_deref())?;
         if let Ok(existing) = self.inspect_async(snapshot_id).await {
-            let requested_name = name.as_deref();
-            let existing_name = existing.state.name.as_deref();
-            if existing.state.session_id == session.id.to_string()
-                && existing_name == requested_name
-            {
-                return Ok(existing.state);
-            }
-            return Err(MezError::conflict(
-                "idempotent snapshot create key refers to a different snapshot",
-            ));
+            return check_idempotency(existing, session_id, name.as_deref());
         }
 
-        let payload = SessionSnapshotPayload::from_session_with_context(session, context);
-        let plan = payload.resume_plan();
-        let contains_terminal_history = payload.contains_terminal_history();
-        let contains_agent_transcripts = payload.contains_agent_transcripts();
-        let manifest = SnapshotManifest {
-            state: SnapshotState {
-                id: snapshot_id.to_string(),
-                version: 1,
-                session_id: payload.session_id.clone(),
-                name,
-                created_at: self.creation_created_at_async().await?,
-                kind: SnapshotKind::Manual,
-                restorable: payload
-                    .message_state
-                    .as_ref()
-                    .is_none_or(|s| s.schema_version != 10),
-                window_count: plan.window_count,
-                pane_count: plan.pane_count,
-                limitations: plan.limitations,
-                storage_ref: format!("{snapshot_id}.payload"),
-            },
-            contains_terminal_history,
-            contains_agent_transcripts,
-            contains_raw_credentials: false,
-            active_approvals_restored: false,
-            restart_required_panes: plan.restart_required_panes,
-        };
+        let payload = capture();
+        require_capture_identity(&payload, session_id)?;
+        let manifest = publication_manifest(
+            snapshot_id,
+            name,
+            self.creation_created_at_async().await?,
+            &payload,
+        );
 
         self.write_payload_async(snapshot_id, &payload).await?;
         match self.write_async(&manifest).await {

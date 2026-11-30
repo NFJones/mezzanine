@@ -1,68 +1,54 @@
-//! Session snapshot metadata.
-//!
-//! Snapshot process resurrection is outside the current implementation. This
-//! module models manifest safety rules, private persistence, and validation that
-//! snapshots do not carry raw credentials or restored approval authority.
+//! Product integration for session snapshots. The store owns the files and
+//! validated restore data; the product selects roots, captures runtime state,
+//! and constructs live sessions using the resolved shell.
 
-/// Exposes the encoding module boundary.
-///
-/// The nested module keeps its implementation details isolated while this
-/// declaration makes the boundary available to the crate.
-mod encoding;
-/// Exposes the manifest module boundary.
-///
-/// The nested module keeps its implementation details isolated while this
-/// declaration makes the boundary available to the crate.
-mod manifest;
-/// Exposes the payload module boundary.
-///
-/// The nested module keeps its implementation details isolated while this
-/// declaration makes the boundary available to the crate.
-mod payload;
-/// Exposes the repository module boundary.
-///
-/// The nested module keeps its implementation details isolated while this
-/// declaration makes the boundary available to the crate.
-mod repository;
-/// Exposes the restore module boundary.
-///
-/// The nested module keeps its implementation details isolated while this
-/// declaration makes the boundary available to the crate.
 mod restore;
-/// Exposes the SQLite metadata store module boundary.
-///
-/// The nested module keeps its implementation details isolated while this
-/// declaration makes the boundary available to the crate.
-mod sqlite;
-pub(crate) use restore::session_restore_input;
-/// Exposes the types module boundary.
-///
-/// The nested module keeps its implementation details isolated while this
-/// declaration makes the boundary available to the crate.
-mod types;
 
-pub use types::{
+/// Projects a live session using the selected caller's landing focus and
+/// sanitized shell metadata. The store neither selects nor starts a shell.
+pub(crate) fn capture_payload(
+    session: &mez_mux::session::Session,
+    context: SnapshotCreationContext<'_>,
+) -> SessionSnapshotPayload {
+    SessionSnapshotPayload::from_captured_topology(
+        mez_snapshot_store::SnapshotTopology {
+            session_id: &session.id,
+            name: &session.name,
+            state: session.state,
+            size: session.authoritative_size,
+            windows: session.windows(),
+            window_groups: session.window_groups(),
+            landing: session
+                .snapshot_landing_navigation(context.navigation_source_client_id)
+                .unwrap_or_default(),
+            shell: mez_snapshot_store::SnapshotShellMetadata {
+                path: session.shell.path().display().to_string(),
+                source: session.shell.source_name().to_string(),
+                used_fallback: session.shell.used_fallback(),
+            },
+        },
+        context,
+    )
+}
+
+pub(crate) use restore::SnapshotRestoreExt;
+pub use restore::SnapshotRestoreResult;
+pub(crate) use restore::session_restore_input;
+
+pub use mez_snapshot_store::{
     LayoutLoadPlan, SessionSnapshotPayload, SnapshotAgentSession, SnapshotApprovalGrantMetadata,
     SnapshotApprovalRequestMetadata, SnapshotConfigDiagnostic, SnapshotConfigLayerMetadata,
     SnapshotCreationContext, SnapshotFrameSettings, SnapshotFrameState, SnapshotKind,
     SnapshotMcpExternalCapability, SnapshotMcpServerState, SnapshotMcpToolEffects,
-    SnapshotMcpToolState, SnapshotPaneCapture, SnapshotRepository, SnapshotRestoreResult,
-    SnapshotState, SnapshotUnsettledPeerPresentation,
+    SnapshotMcpToolState, SnapshotPaneCapture, SnapshotRepository, SnapshotState,
+    SnapshotUnsettledPeerPresentation,
 };
-pub(crate) use types::{
+pub(crate) use mez_snapshot_store::{
     MAX_UNSETTLED_PEER_PRESENTATION_BYTES, MAX_UNSETTLED_PEER_PRESENTATION_PAYLOAD_BYTES,
     MAX_UNSETTLED_PEER_PRESENTATIONS, peer_presentation_source_bytes,
 };
 #[cfg(test)]
-pub use types::{
-    PaneSnapshotPayload, SnapshotLandingNavigation, SnapshotLayoutNode, SnapshotManifest,
-    SnapshotPaneGeometry, SnapshotSessionState, SnapshotShellMetadata, WindowGroupSnapshotPayload,
-    WindowSnapshotPayload,
+pub use mez_snapshot_store::{
+    PaneSnapshotPayload, SnapshotLandingNavigation, SnapshotManifest, SnapshotPaneGeometry,
+    SnapshotSessionState, SnapshotShellMetadata, WindowGroupSnapshotPayload, WindowSnapshotPayload,
 };
-
-/// Exposes the tests module boundary.
-///
-/// The nested module keeps its implementation details isolated while this
-/// declaration makes the boundary available to the crate.
-#[cfg(test)]
-mod tests;

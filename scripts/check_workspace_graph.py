@@ -29,6 +29,7 @@ SIBLINGS = {
     "mez-settings": PRESENTATION,
     "mez-config": {"mez-settings", "mez-agent", "mez-mux"},
     "mez-sqlite": set(),
+    "mez-snapshot-store": PRESENTATION | {"mez-sqlite"},
     "mez-context-store": {"mez-sqlite", "mez-agent"},
     "mez-presentation": PRESENTATION,
     "mez-managed-handoff": {"mez-core"},

@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use tokio::io::AsyncWriteExt;
 
-use crate::error::{MezError, Result};
+use crate::error::{Result, SnapshotError as MezError};
 
 const PUBLICATION_TEMP_PREFIX: &str = ".snapshot-publish.";
 static NEXT_PUBLICATION_TEMP_ID: AtomicU64 = AtomicU64::new(0);

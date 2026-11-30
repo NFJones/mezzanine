@@ -23,7 +23,7 @@ impl SessionSnapshotPayload {
     /// The function keeps parsing, state changes, and error propagation in
     /// the owning module so callers receive typed results instead of relying
     /// on duplicated control-flow logic.
-    pub(in crate::storage::snapshot) fn decode(data: &str) -> Result<Self> {
+    pub(crate) fn decode(data: &str) -> Result<Self> {
         let mut lines = data.lines();
         let first_line = lines
             .next()

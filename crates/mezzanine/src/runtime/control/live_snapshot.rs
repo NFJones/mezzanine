@@ -184,20 +184,20 @@ impl RuntimeSessionService {
         let approval_requests = self.live_snapshot_approval_requests();
         let message_state = self.live_snapshot_message_state()?;
         let mcp_servers = self.live_snapshot_mcp_servers();
-        snapshots.create_from_session_with_context(
-            snapshot_id,
-            name,
-            &self.session,
-            SnapshotCreationContext::new(
-                &pane_captures,
-                &active_config_layers,
-                &frame_state,
-                &agent_sessions,
-            )
-            .with_approvals(&approval_grants, &approval_requests)
-            .with_message_state(&message_state)
-            .with_mcp_servers(&mcp_servers),
+        let context = SnapshotCreationContext::new(
+            &pane_captures,
+            &active_config_layers,
+            &frame_state,
+            &agent_sessions,
         )
+        .with_approvals(&approval_grants, &approval_requests)
+        .with_message_state(&message_state)
+        .with_mcp_servers(&mcp_servers);
+        snapshots
+            .publish(snapshot_id, name, self.session.id.as_str(), || {
+                crate::storage::snapshot::capture_payload(&self.session, context)
+            })
+            .map_err(Into::into)
     }
 
     /// Captures agent-shell conversation metadata for a live snapshot.
