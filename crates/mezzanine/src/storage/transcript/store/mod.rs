@@ -696,11 +696,6 @@ const SESSION_TITLE_MIRROR_RECOVERY_REASON_MAX_CHARS: usize = 160;
 const SESSION_TITLE_MIRROR_DELETED_MAX_ENTRIES: usize = 1_024;
 /// Maximum accepted session-name length in Unicode scalar values.
 const MAX_AGENT_SESSION_NAME_CHARS: usize = crate::session_title::MAX_SESSION_TITLE_CHARS;
-/// Defines the DEFAULT AGENT PROMPT HISTORY LIMIT const used by this subsystem.
-///
-/// Keeping this value documented makes the contract explicit at the module
-/// boundary and avoids relying on call-site inference.
-pub(super) const DEFAULT_AGENT_PROMPT_HISTORY_LIMIT: usize = 1000;
 /// Defines the DEFAULT TRANSCRIPT TAIL READ BYTES const used by this subsystem.
 ///
 /// Keeping this value documented makes the contract explicit at the module
@@ -7137,41 +7132,6 @@ fn is_root_control_conversation_id(conversation_id: &str) -> bool {
             .strip_suffix(".tsv")
             .is_some_and(|stem| stem == conversation_id)
     })
-}
-
-/// Collapses adjacent equal raw prompts while retaining the newest paste
-/// representation and enforcing the shared history bounds.
-pub(super) fn canonicalize_structured_history(
-    history: Vec<ReadlineHistoryEntry>,
-) -> Vec<ReadlineHistoryEntry> {
-    let mut canonical = Vec::<ReadlineHistoryEntry>::with_capacity(history.len());
-    let mut retained_bytes = 0usize;
-    for entry in history {
-        if entry.text.is_empty()
-            || entry.text.len() > mez_mux::readline::MAX_READLINE_HISTORY_ENTRY_BYTES
-            || !entry.is_valid()
-        {
-            continue;
-        }
-        if canonical
-            .last()
-            .is_some_and(|previous| previous.text == entry.text)
-        {
-            if let Some(previous) = canonical.last_mut() {
-                *previous = entry;
-            }
-            continue;
-        }
-        retained_bytes = retained_bytes.saturating_add(entry.text.len());
-        canonical.push(entry);
-        while canonical.len() > DEFAULT_AGENT_PROMPT_HISTORY_LIMIT
-            || retained_bytes > mez_mux::readline::MAX_READLINE_HISTORY_BYTES
-        {
-            let removed = canonical.remove(0);
-            retained_bytes = retained_bytes.saturating_sub(removed.text.len());
-        }
-    }
-    canonical
 }
 
 /// Encodes one conversation summary sidecar as compact JSON.

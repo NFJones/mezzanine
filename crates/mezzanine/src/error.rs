@@ -524,6 +524,23 @@ impl From<mez_snapshot_store::SnapshotError> for MezError {
     }
 }
 
+impl From<mez_transcript_store::TranscriptStoreError> for MezError {
+    fn from(error: mez_transcript_store::TranscriptStoreError) -> Self {
+        use mez_transcript_store::TranscriptStoreErrorKind as Store;
+        let kind = match error.kind() {
+            Store::InvalidArgs => MezErrorKind::InvalidArgs,
+            Store::InvalidState => MezErrorKind::InvalidState,
+            Store::Conflict => MezErrorKind::Conflict,
+            Store::NotFound => MezErrorKind::NotFound,
+            Store::Forbidden => MezErrorKind::Forbidden,
+            Store::Io => MezErrorKind::Io,
+        };
+        let mut converted = Self::new(kind, error.message());
+        converted.io_kind = error.io_kind();
+        converted
+    }
+}
+
 impl From<mez_sqlite::MezSqliteError> for MezError {
     fn from(error: mez_sqlite::MezSqliteError) -> Self {
         match error.kind() {

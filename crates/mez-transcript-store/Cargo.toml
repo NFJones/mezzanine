@@ -1,0 +1,18 @@
+[package]
+name = "mez-transcript-store"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+categories.workspace = true
+description = "Private conversation transcript, prompt-history, and receipt storage"
+documentation.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mez-mux = { path = "../mez-mux", version = "0.5.1" }
+mez-sqlite = { path = "../mez-sqlite", version = "0.5.1" }
+rusqlite = { version = "0.40", features = ["bundled"] }
+thiserror = "2"

@@ -43,10 +43,20 @@ use std::{
 };
 
 use super::encoding::{
-    decode_agent_session_metadata, decode_structured_prompt_history_entry, decode_transcript_entry,
-    encode_agent_session_metadata, encode_prompt_history_entry,
-    encode_structured_prompt_history_entry, encode_transcript_entry,
+    decode_agent_session_metadata, decode_transcript_entry, encode_agent_session_metadata,
+    encode_transcript_entry,
 };
+use mez_transcript_store::{
+    decode_structured_prompt_history_entry, encode_structured_prompt_history_entry,
+};
+
+/// Encodes one provenance-free prompt-history entry for storage fixtures.
+fn encode_prompt_history_entry(prompt: &str) -> crate::error::Result<String> {
+    encode_structured_prompt_history_entry(&mez_mux::readline::ReadlineHistoryEntry::literal(
+        prompt,
+    ))
+    .map_err(crate::error::MezError::from)
+}
 use super::store::{
     PRESENTATION_CLEAR_TAIL_COMPACT_BYTES, SESSION_OBJECTIVE_MIRRORS_MAX_BYTES,
     SESSION_OBJECTIVE_MIRRORS_MAX_ENTRIES,

@@ -2883,6 +2883,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mez-transcript-store"
+version = "0.5.1"
+dependencies = [
+ "mez-mux",
+ "mez-sqlite",
+ "rusqlite",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "mez-view-wire"
 version = "0.5.1"
 dependencies = [
@@ -2935,6 +2945,7 @@ dependencies = [
  "mez-snapshot-store",
  "mez-sqlite",
  "mez-terminal",
+ "mez-transcript-store",
  "mez-view-wire",
  "mez-wire",
  "portable-pty",

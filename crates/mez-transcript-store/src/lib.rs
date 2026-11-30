@@ -1,0 +1,18 @@
+//! Private conversation transcript, prompt-history, and receipt storage.
+//!
+//! The store owns the on-disk conversation repository: append-only transcript
+//! rows, the shared prompt-history database, the rebuildable discovery catalog,
+//! archives, replay-epoch manifests and exact append receipts. Callers select
+//! the authorized root, schedule persistence, and adopt acknowledged writes;
+//! this crate never selects a root, starts a process, or renders live state.
+
+mod error;
+mod history;
+
+pub use error::{Result, TranscriptStoreError, TranscriptStoreErrorKind};
+pub use history::{
+    DEFAULT_AGENT_PROMPT_HISTORY_LIMIT, HistoryScope, LEGACY_AGENT_HISTORY_FILE_NAME,
+    LEGACY_COMMAND_HISTORY_FILE_NAME, append, database_path,
+    decode_structured_prompt_history_entry, encode_structured_prompt_history_entry,
+    export_tsv_read_only, read,
+};

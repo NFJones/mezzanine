@@ -23,6 +23,7 @@ mez-control-wire = { path = "../mez-control-wire", version = "0.5.1" }
 mez-core = { path = "../mez-core", version = "0.5.1" }
 mez-sqlite = { path = "../mez-sqlite", version = "0.5.1" }
 mez-snapshot-store = { path = "../mez-snapshot-store", version = "0.5.1" }
+mez-transcript-store = { path = "../mez-transcript-store", version = "0.5.1" }
 mez-context-store = { path = "../mez-context-store", version = "0.5.1" }
 mez-presentation = { path = "../mez-presentation", version = "0.5.1" }
 mez-managed-handoff = { path = "../mez-managed-handoff", version = "=0.5.1" }
