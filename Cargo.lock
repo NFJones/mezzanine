@@ -2888,6 +2888,7 @@ version = "0.5.1"
 dependencies = [
  "mez-mux",
  "mez-sqlite",
+ "mez-terminal",
  "rusqlite",
  "thiserror 2.0.20",
 ]

@@ -8,6 +8,7 @@
 
 mod error;
 mod history;
+mod wrap;
 
 pub use error::{Result, TranscriptStoreError, TranscriptStoreErrorKind};
 pub use history::{
@@ -15,4 +16,7 @@ pub use history::{
     LEGACY_COMMAND_HISTORY_FILE_NAME, append, database_path,
     decode_structured_prompt_history_entry, encode_structured_prompt_history_entry,
     export_tsv_read_only, read,
+};
+pub use wrap::{
+    DEFAULT_AGENT_WRAP_COLUMN_CAP, agent_log_wrap_width, wrap_agent_log_lines, wrap_agent_log_text,
 };
