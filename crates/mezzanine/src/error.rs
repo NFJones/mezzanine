@@ -541,6 +541,12 @@ impl From<mez_transcript_store::TranscriptStoreError> for MezError {
     }
 }
 
+impl From<mez_agent::token_budget::BudgetMembershipError> for MezError {
+    fn from(error: mez_agent::token_budget::BudgetMembershipError) -> Self {
+        Self::invalid_args(error.to_string())
+    }
+}
+
 impl From<mez_sqlite::MezSqliteError> for MezError {
     fn from(error: mez_sqlite::MezSqliteError) -> Self {
         match error.kind() {

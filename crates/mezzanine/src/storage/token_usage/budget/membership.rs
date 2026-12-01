@@ -2,20 +2,8 @@
 //! reclamation or inferred ancestry is admitted by this repository.
 
 use super::*;
-use rusqlite::{OptionalExtension, params};
 
-/// Immutable registration payload, retained through all publication phases.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct BudgetMembership {
-    pub namespace: String,
-    pub root: BudgetRootId,
-    pub conversation: String,
-    pub parent: Option<String>,
-    pub operation: String,
-    pub started_at: u64,
-    pub legacy_coverage_gap: bool,
-}
+pub(crate) use mez_agent::token_budget::BudgetMembership;
 
 /// Database phase is not proof of the actual filesystem publication by itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,26 +29,7 @@ impl BudgetMembershipState {
         }
     }
 }
-
-impl BudgetMembership {
-    pub(crate) fn validate(&self) -> Result<()> {
-        validate_id(&self.namespace)?;
-        validate_id(&self.operation)?;
-        mez_agent::transcript::validate_conversation_id(&self.conversation)?;
-        if self.conversation.len() > 256 {
-            return Err(MezError::invalid_args(
-                "budget conversation identity too long",
-            ));
-        }
-        if let Some(parent) = &self.parent {
-            mez_agent::transcript::validate_conversation_id(parent)?;
-            if parent == &self.conversation || parent.len() > 256 {
-                return Err(MezError::invalid_args("invalid budget parent identity"));
-            }
-        }
-        Ok(())
-    }
-}
+use rusqlite::{OptionalExtension, params};
 
 impl TokenUsageStore {
     /// Registers one original root or descendant before publishing sidecars.
