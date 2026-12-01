@@ -13,7 +13,7 @@ use super::reconciliation::{Artifact, Entry};
 
 /// Returns only compiled artifact bytes for an explicit agent-directory root.
 /// Public bootstrap consults this manifest without a vendor-version gate.
-pub(crate) fn candidate_manifest() -> Manifest {
+pub fn candidate_manifest() -> Manifest {
     let files: &[(&str, &[u8])] = &[
         (
             "package.json",
@@ -51,7 +51,7 @@ pub(crate) fn candidate_manifest() -> Manifest {
 /// Exact revision18 before fresh auxiliary facts can redisclose a settled gap.
 /// Only the usage producer changes in revision19; every other owned slot stays
 /// byte-identical, including the ordinary wiring and shared client transport.
-pub(super) fn historical_redisclosure_manifest() -> Manifest {
+pub fn historical_redisclosure_manifest() -> Manifest {
     let mut manifest = candidate_manifest();
     manifest.revision = 18;
     for entry in &mut manifest.entries {
@@ -66,7 +66,7 @@ pub(super) fn historical_redisclosure_manifest() -> Manifest {
 
 /// Exact revision17 before metadata-only auxiliary attribution disclosure.
 /// Frozen producer bytes preserve ownership of every previous shipped layout.
-pub(super) fn historical_auxiliary_manifest() -> Manifest {
+pub fn historical_auxiliary_manifest() -> Manifest {
     let mut manifest = candidate_manifest();
     manifest.revision = 17;
     for entry in &mut manifest.entries {
@@ -90,7 +90,7 @@ pub(super) fn historical_auxiliary_manifest() -> Manifest {
 
 /// Exact revision-16 cold-source client before bounded settled receipts.
 /// The current transport/producer bytes remain unchanged; accounting is frozen.
-pub(super) fn historical_receipt_manifest() -> Manifest {
+pub fn historical_receipt_manifest() -> Manifest {
     let mut manifest = historical_auxiliary_manifest();
     manifest.revision = 16;
     super::history::freeze_pre_receipt_bound(&mut manifest);
@@ -98,7 +98,7 @@ pub(super) fn historical_receipt_manifest() -> Manifest {
 }
 
 /// Exact revision15 before explicit automatic native cold recovery.
-pub(super) fn historical_bounded_end_manifest() -> Manifest {
+pub fn historical_bounded_end_manifest() -> Manifest {
     let mut manifest = historical_auxiliary_manifest();
     manifest.revision = 15;
     super::history::freeze_bounded_end_transport(&mut manifest);
@@ -106,7 +106,7 @@ pub(super) fn historical_bounded_end_manifest() -> Manifest {
 }
 
 /// Exact revision-14 layout before bounded lost-end-ACK recovery.
-pub(super) fn historical_one_shot_end_manifest() -> Manifest {
+pub fn historical_one_shot_end_manifest() -> Manifest {
     let mut manifest = historical_auxiliary_manifest();
     manifest.revision = 14;
     super::history::freeze_one_shot_end_transport(&mut manifest);
@@ -114,7 +114,7 @@ pub(super) fn historical_one_shot_end_manifest() -> Manifest {
 }
 
 /// Exact revision-13 layout before required source-end acknowledgments.
-pub(super) fn historical_end_manifest() -> Manifest {
+pub fn historical_end_manifest() -> Manifest {
     let mut manifest = historical_auxiliary_manifest();
     manifest.revision = 13;
     super::history::freeze_pre_end_transport(&mut manifest);
@@ -124,7 +124,7 @@ pub(super) fn historical_end_manifest() -> Manifest {
 /// Exact revision-12 layout before finite pending-report recovery. Both changed
 /// Pi producer slots come from independent pre-edit snapshots; unchanged shared
 /// transport retains its original compiled bytes, not receipt-derived authority.
-pub(super) fn historical_resume_manifest() -> Manifest {
+pub fn historical_resume_manifest() -> Manifest {
     let mut manifest = historical_end_manifest();
     manifest.revision = 12;
     for entry in &mut manifest.entries {
@@ -148,7 +148,7 @@ pub(super) fn historical_resume_manifest() -> Manifest {
 
 /// Exact revision-11 layout before shared-client resume support. Pi-owned bytes
 /// are identical to independently frozen revision12, never active revision13.
-pub(super) fn historical_loss_manifest() -> Manifest {
+pub fn historical_loss_manifest() -> Manifest {
     let mut manifest = historical_resume_manifest();
     manifest.revision = 11;
     super::history::freeze_pre_resume_transport(&mut manifest);
@@ -157,7 +157,7 @@ pub(super) fn historical_loss_manifest() -> Manifest {
 
 /// Exact revision-10 changed slots, independent of current loss-ordering code.
 /// Shared transport/request bytes are unchanged by revision 11.
-pub(super) fn historical_usage_manifest() -> Manifest {
+pub fn historical_usage_manifest() -> Manifest {
     let mut manifest = historical_auxiliary_manifest();
     manifest.revision = 10;
     for entry in &mut manifest.entries {
@@ -183,7 +183,7 @@ pub(super) fn historical_usage_manifest() -> Manifest {
 /// Reconstructs the exact shipped revision-9 layout, with changed Pi bytes
 /// frozen independently of the active producer. Other slots are unchanged by
 /// revision 10; fixed helper references retain common native installer policy.
-pub(super) fn historical_manifest() -> Manifest {
+pub fn historical_manifest() -> Manifest {
     let mut manifest = historical_auxiliary_manifest();
     manifest.revision = 9;
     manifest

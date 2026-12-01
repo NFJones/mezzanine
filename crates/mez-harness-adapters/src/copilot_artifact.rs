@@ -17,13 +17,13 @@ use super::{
 
 /// Compiles documented user hooks and the bounded native observer entry.
 /// Unrepresentable installing evidence cannot guess PATH or another user root.
-pub(super) fn manifest() -> Option<Manifest> {
+pub fn manifest() -> Option<Manifest> {
     activation_manifest(true)
 }
 
 /// Exact current graph with or without ownership of the missing user flag.
 /// Authored values are selected without a settings entry, never adopted.
-pub(super) fn activation_manifest(owned: bool) -> Option<Manifest> {
+pub fn activation_manifest(owned: bool) -> Option<Manifest> {
     let mut manifest = extension_manifest(
         7,
         include_bytes!("copilot_entry.mjs"),
@@ -44,7 +44,7 @@ pub(super) fn activation_manifest(owned: bool) -> Option<Manifest> {
 }
 
 /// Frozen revision6 graph before exact missing-default activation ownership.
-pub(super) fn historical_terminal_manifest() -> Option<Manifest> {
+pub fn historical_terminal_manifest() -> Option<Manifest> {
     extension_manifest(
         6,
         include_bytes!("history/copilot_entry_v6.mjs"),
@@ -55,7 +55,7 @@ pub(super) fn historical_terminal_manifest() -> Option<Manifest> {
 }
 
 /// Independently frozen revision5 graph before live terminal metadata delivery.
-pub(super) fn historical_startup_manifest() -> Option<Manifest> {
+pub fn historical_startup_manifest() -> Option<Manifest> {
     extension_manifest(
         5,
         include_bytes!("history/copilot_entry_v5.mjs"),
@@ -66,7 +66,7 @@ pub(super) fn historical_startup_manifest() -> Option<Manifest> {
 }
 
 /// Independently frozen revision4 graph before bounded startup ordering.
-pub(super) fn historical_idle_manifest() -> Option<Manifest> {
+pub fn historical_idle_manifest() -> Option<Manifest> {
     extension_manifest(
         4,
         include_bytes!("history/copilot_entry_v4.mjs"),
@@ -77,7 +77,7 @@ pub(super) fn historical_idle_manifest() -> Option<Manifest> {
 }
 
 /// Independently frozen revision3 graph before concrete idle source proof.
-pub(super) fn historical_attachment_manifest() -> Option<Manifest> {
+pub fn historical_attachment_manifest() -> Option<Manifest> {
     extension_manifest(
         3,
         include_bytes!("history/copilot_entry_v3.mjs"),
@@ -139,7 +139,7 @@ fn extension_manifest(
 }
 
 /// Reconstructs exact revision2 hook bytes without the new extension graph.
-pub(super) fn historical_lifecycle_manifest() -> Option<Manifest> {
+pub fn historical_lifecycle_manifest() -> Option<Manifest> {
     build(
         2,
         &[
@@ -156,7 +156,7 @@ pub(super) fn historical_lifecycle_manifest() -> Option<Manifest> {
 }
 
 /// Reconstructs exact revision1 bytes independently of new event deployment.
-pub(super) fn historical_manifest() -> Option<Manifest> {
+pub fn historical_manifest() -> Option<Manifest> {
     build(1, &["sessionStart", "agentStop", "sessionEnd"])
 }
 
@@ -378,114 +378,5 @@ mod tests {
             assert!(hook.get("bash").is_none());
             assert!(hook.get("env").is_none());
         }
-    }
-
-    /// Receipt-qualified edits to the generated private hook file are preserved
-    /// outside vendor load paths before repair. Foreign collisions never become
-    /// ownership, and authored settings/hooks/credentials are not this artifact.
-    #[test]
-    fn bootstrap_copilot_private_repair_preserves_edits_and_foreign_collision() {
-        use super::super::installer::{Operation, plan_private};
-        let home = std::env::temp_dir().join(format!(
-            "mez-copilot-owned-{}",
-            crate::storage::token_usage::new_token_usage_event_id()
-        ));
-        super::super::fixtures::create_private_directory(&home).unwrap();
-        let root = home.join("vendor");
-        std::fs::create_dir(&root).unwrap();
-        let manifest = manifest().unwrap();
-        let plan = |operation| plan_private(&root, &home, &manifest, operation);
-        plan(Operation::Install).unwrap().apply().unwrap();
-        let file = root.join("hooks/mezzanine.json");
-        let extension = root.join("extensions/mezzanine/copilot_extension.mjs");
-        std::fs::write(&file, b"PRIVATE USER EDIT").unwrap();
-        std::fs::write(&extension, b"PRIVATE EXTENSION EDIT").unwrap();
-        let preview = plan(Operation::Install).unwrap();
-        assert_eq!(std::fs::read(&file).unwrap(), b"PRIVATE USER EDIT");
-        assert_eq!(
-            std::fs::read(&extension).unwrap(),
-            b"PRIVATE EXTENSION EDIT"
-        );
-        assert_eq!(preview.preserved_paths().len(), 2);
-        preview.apply().unwrap();
-        assert!(plan(Operation::Install).unwrap().changed_paths().is_empty());
-        plan(Operation::Uninstall).unwrap().apply().unwrap();
-        std::fs::write(&extension, b"FOREIGN EXTENSION").unwrap();
-        assert!(plan(Operation::Install).is_err());
-        assert!(!file.exists());
-        assert_eq!(std::fs::read(&extension).unwrap(), b"FOREIGN EXTENSION");
-        std::fs::remove_file(extension).unwrap();
-        std::fs::write(&file, b"FOREIGN USER HOOK").unwrap();
-        assert!(plan(Operation::Install).is_err());
-        assert_eq!(std::fs::read(&file).unwrap(), b"FOREIGN USER HOOK");
-        std::fs::remove_dir_all(home).unwrap();
-    }
-
-    /// Current hooks and extension automatically upgrade independent revisions1–6
-    /// deployment bytes and receipt. Authored siblings/settings remain untouched;
-    /// repeat and uninstall use the current manifest without adopting a foreign file.
-    #[test]
-    fn bootstrap_copilot_revision1_upgrades_and_repeats() {
-        use super::super::installer::{Operation, plan_private};
-        let home = std::env::temp_dir().join(format!(
-            "mez-copilot-upgrade-{}",
-            crate::storage::token_usage::new_token_usage_event_id()
-        ));
-        super::super::fixtures::create_private_directory(&home).unwrap();
-        for old in [
-            historical_manifest().unwrap(),
-            historical_lifecycle_manifest().unwrap(),
-            historical_attachment_manifest().unwrap(),
-            historical_idle_manifest().unwrap(),
-            historical_startup_manifest().unwrap(),
-            historical_terminal_manifest().unwrap(),
-        ] {
-            let root = home.join(format!("vendor-{}", old.revision));
-            std::fs::create_dir(&root).unwrap();
-            let current = manifest().unwrap();
-            plan_private(&root, &home, &old, Operation::Install)
-                .unwrap()
-                .apply()
-                .unwrap();
-            std::fs::write(root.join("settings.json"), b"AUTHORED EXPORTER").unwrap();
-            plan_private(&root, &home, &current, Operation::Install)
-                .unwrap()
-                .apply()
-                .unwrap();
-            assert!(
-                plan_private(&root, &home, &current, Operation::Install)
-                    .unwrap()
-                    .changed_paths()
-                    .is_empty()
-            );
-            assert!(root.join("extensions/mezzanine/peer_helper.mjs").exists());
-            let document: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(root.join("hooks/mezzanine.json")).unwrap())
-                    .unwrap();
-            assert_eq!(document["hooks"].as_object().unwrap().len(), 8);
-            assert_eq!(
-                std::fs::read(root.join("settings.json")).unwrap(),
-                b"AUTHORED EXPORTER"
-            );
-            plan_private(&root, &home, &current, Operation::Uninstall)
-                .unwrap()
-                .apply()
-                .unwrap();
-            assert!(!root.join("hooks/mezzanine.json").exists());
-            assert!(!root.join("extensions/mezzanine/extension.mjs").exists());
-            assert!(
-                !root
-                    .join("extensions/mezzanine/copilot_lifetime.mjs")
-                    .exists()
-            );
-            assert!(!root.join("extensions/mezzanine/peer_helper.mjs").exists());
-            assert!(!root.join("extensions/mezzanine/copilot_usage.mjs").exists());
-            assert!(
-                !root
-                    .join("extensions/mezzanine/copilot_extension.mjs")
-                    .exists()
-            );
-        }
-        std::fs::remove_dir_all(home).unwrap();
     }
 }

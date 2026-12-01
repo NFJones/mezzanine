@@ -30,6 +30,7 @@ mez-managed-handoff = { path = "../mez-managed-handoff", version = "=0.5.1" }
 mez-config = { path = "../mez-config", version = "=0.5.1" }
 mez-settings = { path = "../mez-settings", version = "=0.5.1" }
 mez-mux = { path = "../mez-mux", version = "0.5.1" }
+mez-harness-adapters = { path = "../mez-harness-adapters", version = "0.5.1" }
 mez-terminal = { path = "../mez-terminal", version = "0.5.1" }
 mez-view-wire = { path = "../mez-view-wire", version = "0.5.1" }
 mez-wire = { path = "../mez-wire", version = "0.5.1", features = ["tokio-codec"] }

@@ -10,7 +10,7 @@
 use crate::error::{MezError, Result};
 
 /// Exact installed release whose callback declarations were inspected.
-pub(crate) const RELEASE: &str = "1.0.2";
+pub(crate) use mez_harness_adapters::pi_release::RELEASE;
 
 /// An observational fact, not an instruction or proof of process death.
 #[derive(Debug, Clone, PartialEq, Eq)]

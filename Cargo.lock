@@ -2747,6 +2747,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mez-harness-adapters"
+version = "0.5.1"
+dependencies = [
+ "mez-harness-claude",
+ "mez-harness-install",
+ "serde_json",
+ "sha2 0.11.0",
+ "shlex",
+]
+
+[[package]]
 name = "mez-harness-claude"
 version = "0.5.1"
 dependencies = [
@@ -2945,6 +2956,7 @@ dependencies = [
  "mez-context-store",
  "mez-control-wire",
  "mez-core",
+ "mez-harness-adapters",
  "mez-harness-claude",
  "mez-harness-install",
  "mez-http",

@@ -11,7 +11,7 @@ use super::{
 };
 
 /// Compiles only a fixed installing executable, never vendor paths or PATH/env.
-pub(super) fn manifest() -> Option<Manifest> {
+pub fn manifest() -> Option<Manifest> {
     build(
         2,
         &[
@@ -27,7 +27,7 @@ pub(super) fn manifest() -> Option<Manifest> {
 }
 
 /// Independently preserves exact revision1 authority, not receipt-supplied bytes.
-pub(super) fn historical_manifest() -> Option<Manifest> {
+pub fn historical_manifest() -> Option<Manifest> {
     build(1, &["sessionStart", "stop", "sessionEnd"])
 }
 
@@ -50,12 +50,12 @@ fn build(revision: u32, events: &[&str]) -> Option<Manifest> {
 /// Validates existing shared format without overwriting authored version fields.
 /// Only a missing install target receives minimal version1 seed bytes; missing
 /// uninstall targets stay missing and existing JSON is retained byte-for-byte.
-pub(super) fn document(current: Option<&[u8]>, installing: bool) -> crate::Result<Option<Vec<u8>>> {
+pub fn document(current: Option<&[u8]>, installing: bool) -> crate::Result<Option<Vec<u8>>> {
     match current {
         Some(bytes) => {
             let value = super::strict_json::decode(bytes)?;
             if value["version"] != 1 {
-                return Err(crate::MezError::conflict(
+                return Err(crate::HarnessInstallError::conflict(
                     "Cursor shared hook version is unsupported",
                 ));
             }
@@ -69,7 +69,7 @@ pub(super) fn document(current: Option<&[u8]>, installing: bool) -> crate::Resul
 /// Reduces already-qualified previous ownership to exact currently present
 /// members. Missing objects/arrays/members create no removal authority; foreign
 /// values are retained. Wrong-type containers still reject, including uninstall.
-pub(super) fn present_ownership(
+pub fn present_ownership(
     current: Option<&[u8]>,
     previous: Option<&Artifact>,
 ) -> crate::Result<Option<Artifact>> {
@@ -77,7 +77,7 @@ pub(super) fn present_ownership(
         return Ok(None);
     };
     let Artifact::JsonArrayEntries { entries } = previous else {
-        return Err(crate::MezError::conflict(
+        return Err(crate::HarnessInstallError::conflict(
             "Cursor shared ownership kind changed",
         ));
     };
@@ -86,16 +86,16 @@ pub(super) fn present_ownership(
         .get("hooks")
         .is_some_and(|hooks| !hooks.is_object())
     {
-        return Err(crate::MezError::conflict(
+        return Err(crate::HarnessInstallError::conflict(
             "Cursor shared hooks must be an object",
         ));
     }
     let mut present = Vec::new();
     for entry in entries {
         if let Some(values) = document.pointer(&entry.pointer) {
-            let values = values
-                .as_array()
-                .ok_or_else(|| crate::MezError::conflict("Cursor shared hook must be an array"))?;
+            let values = values.as_array().ok_or_else(|| {
+                crate::HarnessInstallError::conflict("Cursor shared hook must be an array")
+            })?;
             if values.iter().any(|value| value == &entry.value) {
                 present.push(entry.clone());
             }
@@ -114,7 +114,7 @@ mod tests {
         use super::super::installer::{Operation, plan_private};
         let home = std::env::temp_dir().join(format!(
             "mez-cursor-upgrade-{}",
-            crate::storage::token_usage::new_token_usage_event_id()
+            crate::fixtures::new_test_id()
         ));
         super::super::fixtures::create_private_directory(&home).unwrap();
         let root = home.join("vendor");
@@ -177,7 +177,7 @@ mod tests {
             super::super::compiled_manifest("cursor", None).expect("compiled Cursor adapter");
         let home = std::env::temp_dir().join(format!(
             "mez-cursor-shared-{}",
-            crate::storage::token_usage::new_token_usage_event_id()
+            crate::fixtures::new_test_id()
         ));
         super::super::fixtures::create_private_directory(&home).unwrap();
         let root = home.join("vendor");

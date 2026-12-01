@@ -11,7 +11,7 @@ use super::reconciliation::{Artifact, Entry};
 
 /// Builds only enumerated private siblings at a compiled adapter prefix.
 /// Versioning/upgrade reconciliation remains owned by the surrounding manifest.
-pub(super) fn entries(prefix: &str) -> Vec<Entry> {
+pub fn entries(prefix: &str) -> Vec<Entry> {
     let executable = std::env::current_exe().ok();
     entries_for_helper(prefix, executable.as_deref())
 }
@@ -101,7 +101,7 @@ mod tests {
         manifest: &super::super::installer::Manifest,
         operation: super::super::installer::Operation,
     ) -> crate::Result<super::super::installer::Plan> {
-        super::super::installer::plan_private(root, root, manifest, operation).map_err(Into::into)
+        super::super::installer::plan_private(root, root, manifest, operation)
     }
 
     /// Shared deployment owns only enumerated private files and pins an explicit
@@ -146,7 +146,7 @@ mod tests {
             assert!(!super::super::compiled_predecessor_matches(&forged));
             let root = std::env::temp_dir().join(format!(
                 "mez-client-upgrade-{}",
-                crate::storage::token_usage::new_token_usage_event_id()
+                crate::fixtures::new_test_id()
             ));
             super::super::fixtures::create_private_directory(&root).unwrap();
             plan(&root, &previous, Operation::Install)
@@ -178,7 +178,7 @@ mod tests {
             let immediate = super::super::compiled_history(&current).remove(0);
             let root = std::env::temp_dir().join(format!(
                 "mez-client-immediate-upgrade-{}",
-                crate::storage::token_usage::new_token_usage_event_id()
+                crate::fixtures::new_test_id()
             ));
             super::super::fixtures::create_private_directory(&root).unwrap();
             plan(&root, &immediate, Operation::Install)
@@ -321,11 +321,11 @@ mod tests {
             for previous in history {
                 let root = std::env::temp_dir().join(format!(
                     "mez-client-frozen-upgrade-{}",
-                    crate::storage::token_usage::new_token_usage_event_id()
+                    crate::fixtures::new_test_id()
                 ));
                 super::super::fixtures::create_private_directory(&root).unwrap();
                 std::fs::write(root.join("authored.json"), b"{\"authored\":true}\n").unwrap();
-                super::super::installer::fixture_seed_nested_layout(&root, &previous);
+                crate::fixtures::seed_nested_layout(&root, &previous);
                 plan(&root, &previous, Operation::Install)
                     .unwrap()
                     .apply()

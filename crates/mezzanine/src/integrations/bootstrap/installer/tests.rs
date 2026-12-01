@@ -1025,3 +1025,7 @@ fn bootstrap_installer_receipts_preserve_authored_state() {
     );
     fs::remove_dir_all(root).unwrap();
 }
+
+mod copilot_private_repair;
+
+mod registration;

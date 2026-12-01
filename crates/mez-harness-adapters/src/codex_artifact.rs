@@ -13,7 +13,7 @@ use super::{
 
 /// Owned callback members, never ownership of the surrounding shared document.
 /// Public bootstrap supplies this manifest; installation never grants hook trust.
-pub(crate) fn manifest() -> Option<Manifest> {
+pub fn manifest() -> Option<Manifest> {
     manifest_for_helper(&std::env::current_exe().ok()?)
 }
 
@@ -51,7 +51,7 @@ fn manifest_for_helper(helper: &std::path::Path) -> Option<Manifest> {
 
 /// Frozen revision6 before explicit child-start/stop accounting. The exact ten
 /// members, sync model recipes and command remain independent of current code.
-pub(super) fn historical_model_manifest() -> Option<Manifest> {
+pub fn historical_model_manifest() -> Option<Manifest> {
     let helper = std::env::current_exe().ok()?;
     let helper = helper.as_path();
     let helper_text = helper.to_str()?;
@@ -84,7 +84,7 @@ pub(super) fn historical_model_manifest() -> Option<Manifest> {
 
 /// Frozen revision5 before synchronous model-request accounting callbacks.
 /// The exact eight-member graph stays independent of current installation.
-pub(super) fn historical_tool_manifest() -> Option<Manifest> {
+pub fn historical_tool_manifest() -> Option<Manifest> {
     let helper = std::env::current_exe().ok()?;
     let helper_text = helper.to_str()?;
     if !helper.is_absolute()
@@ -109,7 +109,7 @@ pub(super) fn historical_tool_manifest() -> Option<Manifest> {
 
 /// Exact revision4 before additional original-turn tool/permission callbacks.
 /// The fixed command and five-member graph remain receipt-qualified history.
-pub(super) fn historical_activity_manifest() -> Option<Manifest> {
+pub fn historical_activity_manifest() -> Option<Manifest> {
     historical_activity_for_helper(&std::env::current_exe().ok()?)
 }
 
@@ -139,7 +139,7 @@ fn historical_activity_for_helper(helper: &std::path::Path) -> Option<Manifest> 
 /// Immutable revision-3 fixed-helper members. The original command and member
 /// layout remain independent of current grammar; only the exact installing
 /// executable reference is qualified, never an arbitrary receipt-supplied path.
-pub(super) fn historical_fixed_manifest() -> Option<Manifest> {
+pub fn historical_fixed_manifest() -> Option<Manifest> {
     let helper = std::env::current_exe().ok()?;
     let text = helper.to_str()?;
     if !helper.is_absolute() || text.len() > 4096 || text.chars().any(char::is_control) {
@@ -162,7 +162,7 @@ pub(super) fn historical_fixed_manifest() -> Option<Manifest> {
 
 /// Immutable revision-2 shared members, independent of the current fixed helper
 /// path or command builder. These exact bytes qualify historical receipts only.
-pub(super) fn historical_shared_manifest() -> Manifest {
+pub fn historical_shared_manifest() -> Manifest {
     let command = r#"if [ -n "${MEZ_CODEX_HELPER:-}" ]; then "$MEZ_CODEX_HELPER" codex-hook; else printf '{}\n'; fi"#;
     Manifest {
         harness: "codex".into(), revision: 2, vendor_version: "best-effort".into(),
@@ -178,7 +178,7 @@ pub(super) fn historical_shared_manifest() -> Manifest {
 
 /// Immutable revision-1 whole-file bytes. Never derive these from current entries
 /// or helper commands: later candidate edits must not redefine shipped authority.
-pub(super) fn historical_manifest() -> Manifest {
+pub fn historical_manifest() -> Manifest {
     let command = r#"if [ -n "${MEZ_CODEX_HELPER:-}" ]; then "$MEZ_CODEX_HELPER" codex-hook; else printf '{}\n'; fi"#;
     let mut hooks = serde_json::Map::new();
     for name in [
@@ -199,9 +199,9 @@ pub(super) fn historical_manifest() -> Manifest {
 /// Detects exact historical shared members without adopting them. Installing a
 /// new command beside an unreceipted old registration would duplicate callbacks;
 /// only receipt-qualified reconciliation may remove or replace those members.
-pub(super) fn has_historical_shared_member(bytes: &[u8]) -> crate::Result<bool> {
+pub fn has_historical_shared_member(bytes: &[u8]) -> crate::Result<bool> {
     if bytes.len() > 1024 * 1024 {
-        return Err(crate::MezError::invalid_args(
+        return Err(crate::HarnessInstallError::invalid_args(
             "bootstrap destination exceeds byte limit",
         ));
     }
@@ -217,7 +217,7 @@ pub(super) fn has_historical_shared_member(bytes: &[u8]) -> crate::Result<bool> 
     .flatten()
     {
         let Artifact::JsonArrayEntries { entries } = &frozen.entries[0].artifact else {
-            return Err(crate::MezError::invalid_state(
+            return Err(crate::HarnessInstallError::invalid_state(
                 "compiled Codex shared history unavailable",
             ));
         };
@@ -236,14 +236,14 @@ pub(super) fn has_historical_shared_member(bytes: &[u8]) -> crate::Result<bool> 
 /// Projects only the exact frozen whole-file artifact into narrow shared members.
 /// Compiled receipt qualification is still caller-owned. Surrounding description
 /// and authored additions are not projected or deleted; lookalike files reject.
-pub(super) fn historical_shared_ownership(previous: &Artifact) -> crate::Result<Option<Artifact>> {
+pub fn historical_shared_ownership(previous: &Artifact) -> crate::Result<Option<Artifact>> {
     let frozen = historical_manifest();
     let Some(Entry {
         artifact: Artifact::File { bytes },
         ..
     }) = frozen.entries.first()
     else {
-        return Err(crate::MezError::invalid_state(
+        return Err(crate::HarnessInstallError::invalid_state(
             "compiled Codex history unavailable",
         ));
     };
@@ -258,7 +258,9 @@ pub(super) fn historical_shared_ownership(previous: &Artifact) -> crate::Result<
     let hooks = document
         .get("hooks")
         .and_then(serde_json::Value::as_object)
-        .ok_or_else(|| crate::MezError::invalid_state("compiled Codex hook history unavailable"))?;
+        .ok_or_else(|| {
+            crate::HarnessInstallError::invalid_state("compiled Codex hook history unavailable")
+        })?;
     let entries = hooks
         .iter()
         .map(|(name, values)| {
@@ -266,7 +268,9 @@ pub(super) fn historical_shared_ownership(previous: &Artifact) -> crate::Result<
                 .as_array()
                 .filter(|values| values.len() == 1)
                 .ok_or_else(|| {
-                    crate::MezError::invalid_state("compiled Codex hook member unavailable")
+                    crate::HarnessInstallError::invalid_state(
+                        "compiled Codex hook member unavailable",
+                    )
                 })?;
             Ok(JsonArrayMember {
                 pointer: format!("/hooks/{name}"),
@@ -341,7 +345,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let home = std::env::temp_dir().join(format!(
             "mez-codex-artifact-{}",
-            crate::storage::token_usage::new_token_usage_event_id()
+            crate::fixtures::new_test_id()
         ));
         std::fs::create_dir(&home).unwrap();
         std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -417,7 +421,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let home = std::env::temp_dir().join(format!(
             "mez-codex-model-{}",
-            crate::storage::token_usage::new_token_usage_event_id()
+            crate::fixtures::new_test_id()
         ));
         std::fs::create_dir(&home).unwrap();
         std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -519,7 +523,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let home = std::env::temp_dir().join(format!(
             "mez-codex-child-upgrade-{}",
-            crate::storage::token_usage::new_token_usage_event_id()
+            crate::fixtures::new_test_id()
         ));
         std::fs::create_dir(&home).unwrap();
         std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();

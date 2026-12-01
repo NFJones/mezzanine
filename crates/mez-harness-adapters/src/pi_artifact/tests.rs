@@ -1,7 +1,7 @@
 //! Candidate ownership qualification in temporary explicit roots only.
 
 use super::*;
-use crate::integrations::bootstrap::installer::{Operation, plan};
+use crate::installer::{Operation, plan};
 
 /// Repeat installation is byte-stable; edited artifacts conflict without
 /// overwrite, and uninstall preserves unrelated extensions/settings. Candidate
@@ -10,12 +10,12 @@ use crate::integrations::bootstrap::installer::{Operation, plan};
 fn pi_artifact_candidate_owned_install_repeat_conflict_and_uninstall() {
     let root = std::env::temp_dir().join(format!(
         "mez-pi-artifact-{}",
-        crate::storage::token_usage::new_token_usage_event_id()
+        crate::fixtures::new_test_id()
     ));
     std::fs::create_dir(&root).unwrap();
     std::fs::write(root.join("settings.json"), b"{\"authored\":true}\n").unwrap();
     let manifest = candidate_manifest();
-    assert!(crate::integrations::bootstrap::compiled_manifest("pi", Some("any-version")).is_some());
+    assert!(crate::compiled_manifest("pi", Some("any-version")).is_some());
     assert_eq!(manifest.entries.len(), 11);
     plan(&root, &manifest, Operation::Install)
         .unwrap()
@@ -59,7 +59,7 @@ fn pi_usage_revision9_upgrade_and_repair_preserve_exact_owned_history() {
     use sha2::Digest;
     let root = std::env::temp_dir().join(format!(
         "mez-pi-usage-upgrade-{}",
-        crate::storage::token_usage::new_token_usage_event_id()
+        crate::fixtures::new_test_id()
     ));
     std::fs::create_dir(&root).unwrap();
     std::fs::write(root.join("settings.json"), b"{\"authored\":true}\n").unwrap();

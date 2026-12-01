@@ -9,7 +9,7 @@ mod bounded_end;
 mod one_shot_end;
 
 /// Exact Pi entry bytes shipped in revisions 2 and 3 before ordinary activation.
-pub(super) const PI_ENTRY_V3: &[u8] = br#"/**
+pub const PI_ENTRY_V3: &[u8] = br#"/**
  * Best-effort Pi directory-extension entry point.
  *
  * Only an explicitly selected session and inherited observation socket can
@@ -92,7 +92,7 @@ export default function mezzaninePiObserver(pi) {
 "#;
 
 /// Exact shared-client bytes shipped with Pi revision 3/OpenCode revision 2.
-pub(super) const PERSISTENT_CLIENT_V1: &[u8] = br#"/** Restricted ordinary-producer lifecycle transport. Loading performs no I/O.
+pub const PERSISTENT_CLIENT_V1: &[u8] = br#"/** Restricted ordinary-producer lifecycle transport. Loading performs no I/O.
  * The producer owns its socket and sends allowlisted metadata directly; a fixed
  * native helper only verifies peer UID on a borrowed descriptor. No vendor
  * launch, general initialize/RPC, transcript reads, output pollution or usage
@@ -386,18 +386,18 @@ export function createPersistentTelemetryClient(options) {
 
 /// Exact client shipped in Pi/OpenCode revision 7 and strict OpenCode revision 6.
 /// This independent snapshot cannot be redefined by editing the active client.
-pub(super) fn persistent_client_v5() -> Vec<u8> {
+pub fn persistent_client_v5() -> Vec<u8> {
     include_bytes!("history/persistent_client_v5.mjs").to_vec()
 }
 
 /// Exact shared transport shipped alongside request accounting in revision 8.
-pub(super) fn persistent_client_v6() -> Vec<u8> {
+pub fn persistent_client_v6() -> Vec<u8> {
     include_bytes!("history/persistent_client_v6.mjs").to_vec()
 }
 
 /// Exact shared transport deployed with Pi13/OpenCode11, before durable end.
 /// Only fixed compiled client slots can be frozen, never receipt-provided paths.
-pub(super) fn freeze_pre_end_transport(manifest: &mut super::installer::Manifest) {
+pub fn freeze_pre_end_transport(manifest: &mut super::installer::Manifest) {
     freeze_pre_receipt_bound(manifest);
     for entry in &mut manifest.entries {
         if matches!(
@@ -413,12 +413,12 @@ pub(super) fn freeze_pre_end_transport(manifest: &mut super::installer::Manifest
 }
 
 /// Restores exact Pi15/OpenCode13 bounded-end bytes before cold recovery.
-pub(super) fn persistent_client_bounded_end() -> Vec<u8> {
+pub fn persistent_client_bounded_end() -> Vec<u8> {
     bounded_end::bytes()
 }
 
 /// Restores only fixed slots, never receipt-selected paths or source bytes.
-pub(super) fn freeze_bounded_end_transport(manifest: &mut super::installer::Manifest) {
+pub fn freeze_bounded_end_transport(manifest: &mut super::installer::Manifest) {
     freeze_pre_receipt_bound(manifest);
     for entry in &mut manifest.entries {
         if matches!(
@@ -435,12 +435,12 @@ pub(super) fn freeze_bounded_end_transport(manifest: &mut super::installer::Mani
 
 /// Returns exact Pi14/OpenCode12 one-shot transport bytes from frozen data.
 /// The reconstruction reads frozen predecessor data, never the active client.
-pub(super) fn persistent_client_one_shot_end() -> Vec<u8> {
+pub fn persistent_client_one_shot_end() -> Vec<u8> {
     one_shot_end::bytes()
 }
 
 /// Restores only the fixed client slots of the deployed one-shot manifests.
-pub(super) fn freeze_one_shot_end_transport(manifest: &mut super::installer::Manifest) {
+pub fn freeze_one_shot_end_transport(manifest: &mut super::installer::Manifest) {
     freeze_pre_receipt_bound(manifest);
     for entry in &mut manifest.entries {
         if matches!(
@@ -457,7 +457,7 @@ pub(super) fn freeze_one_shot_end_transport(manifest: &mut super::installer::Man
 
 /// Freezes the pre-resume deployed transport (Pi10/11 and OpenCode10) without
 /// deriving historical byte authority from the new active parser.
-pub(super) fn freeze_pre_resume_transport(manifest: &mut super::installer::Manifest) {
+pub fn freeze_pre_resume_transport(manifest: &mut super::installer::Manifest) {
     freeze_pre_receipt_bound(manifest);
     for entry in &mut manifest.entries {
         if matches!(
@@ -475,7 +475,7 @@ pub(super) fn freeze_pre_resume_transport(manifest: &mut super::installer::Manif
 /// Freezes the revision-9 shared transport, byte-identical to immutable v6
 /// (SHA256 68db5b7859b9a98607abdf2410bec1e56324e158cf45746898ef30a8cd3c2d4c).
 /// Request-accounting bytes are unchanged by the new Pi gap projection.
-pub(super) fn freeze_revision9_transport(manifest: &mut super::installer::Manifest) {
+pub fn freeze_revision9_transport(manifest: &mut super::installer::Manifest) {
     freeze_pre_receipt_bound(manifest);
     for entry in &mut manifest.entries {
         if matches!(
@@ -492,7 +492,7 @@ pub(super) fn freeze_revision9_transport(manifest: &mut super::installer::Manife
 
 /// Restores only the two compiled revision-8 request/transport slots. Frozen
 /// byte authority is independent of active source and receipt-supplied paths.
-pub(super) fn freeze_revision8_request_client(manifest: &mut super::installer::Manifest) {
+pub fn freeze_revision8_request_client(manifest: &mut super::installer::Manifest) {
     for entry in &mut manifest.entries {
         let bytes = match entry.path.as_str() {
             "extensions/mezzanine/request_accounting.mjs"
@@ -511,7 +511,7 @@ pub(super) fn freeze_revision8_request_client(manifest: &mut super::installer::M
 
 /// Restores only the two known adapter client slots and removes the new sibling
 /// from pre-request manifests. No receipt/journal path supplies new authority.
-pub(super) fn freeze_pre_request_client(manifest: &mut super::installer::Manifest) {
+pub fn freeze_pre_request_client(manifest: &mut super::installer::Manifest) {
     manifest.entries.retain(|entry| {
         ![
             "extensions/mezzanine/request_accounting.mjs",
@@ -535,7 +535,7 @@ pub(super) fn freeze_pre_request_client(manifest: &mut super::installer::Manifes
 
 /// Reconstructs exact shipped v2 from fixed v1 data and fixed inspected deltas.
 /// It never consults current source, receipts, paths or runtime user input.
-pub(super) fn persistent_client_v2() -> Vec<u8> {
+pub fn persistent_client_v2() -> Vec<u8> {
     let source = String::from_utf8_lossy(PERSISTENT_CLIENT_V1);
     let source = source.replace("/** Reject duplicate keys", &format!("{PI_FACT_V2}/** Reject duplicate keys"))
         .replace("  let verifier;\n", "  let verifier;\n  let projectionMode;\n")
@@ -550,7 +550,7 @@ pub(super) fn persistent_client_v2() -> Vec<u8> {
 /// Reconstructs the exact third shipped client from frozen v2 and inspected
 /// literal deltas, never current source or receipt-supplied content. Its digest
 /// is pinned below so later shared-client changes cannot redefine Pi5/OpenCode4.
-pub(super) fn persistent_client_v3() -> Vec<u8> {
+pub fn persistent_client_v3() -> Vec<u8> {
     let previous = persistent_client_v2();
     let source = String::from_utf8_lossy(&previous);
     source.replace("import { spawn } from \"node:child_process\";", "import childProcess from \"node:child_process\";")
@@ -562,7 +562,7 @@ pub(super) fn persistent_client_v3() -> Vec<u8> {
 }
 
 /// Reconstructs exact Pi6/OpenCode5 client bytes independently of active source.
-pub(super) fn persistent_client_v4() -> Vec<u8> {
+pub fn persistent_client_v4() -> Vec<u8> {
     let previous = persistent_client_v3();
     String::from_utf8_lossy(&previous).replace(
         "[\"pi\", \"opencode\"].includes(metadata.harness)",
@@ -618,7 +618,7 @@ const PI_METHOD_V2: &str = r#"    piObservation(input) {
 /// Freezes exact shared accounting bytes shipped before the settled-cache bound.
 /// Only enumerated code-owned graph slots participate; receipt-supplied paths,
 /// helper locations and current source cannot redefine historical ownership.
-pub(super) fn freeze_pre_receipt_bound(manifest: &mut super::installer::Manifest) {
+pub fn freeze_pre_receipt_bound(manifest: &mut super::installer::Manifest) {
     for entry in &mut manifest.entries {
         if matches!(
             entry.path.as_str(),

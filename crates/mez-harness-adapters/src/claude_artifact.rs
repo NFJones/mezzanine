@@ -40,7 +40,7 @@ mod tests {
         );
         let base = std::env::temp_dir().join(format!(
             "mez-claude-receipt-cache-{}",
-            crate::storage::token_usage::new_token_usage_event_id()
+            crate::fixtures::new_test_id()
         ));
         std::fs::create_dir(&base).unwrap();
         let home = base.join("home");
@@ -222,7 +222,7 @@ mod tests {
     fn bootstrap_claude_artifact_preview_repair_and_uninstall_preserve_authors() {
         let base = std::env::temp_dir().join(format!(
             "mez-claude-artifact-{}",
-            crate::storage::token_usage::new_token_usage_event_id()
+            crate::fixtures::new_test_id()
         ));
         std::fs::create_dir(&base).unwrap();
         struct Directory(std::path::PathBuf);
@@ -313,7 +313,7 @@ mod tests {
         assert!(module(previous).contains("observed.terminal === true"));
         let base = std::env::temp_dir().join(format!(
             "mez-claude-v4-upgrade-{}",
-            crate::storage::token_usage::new_token_usage_event_id()
+            crate::fixtures::new_test_id()
         ));
         std::fs::create_dir(&base).unwrap();
         let home = base.join("home");
@@ -390,7 +390,7 @@ mod tests {
         assert!(module(&current).contains("observed.observed === false"));
         let base = std::env::temp_dir().join(format!(
             "mez-claude-v3-upgrade-{}",
-            crate::storage::token_usage::new_token_usage_event_id()
+            crate::fixtures::new_test_id()
         ));
         std::fs::create_dir(&base).unwrap();
         let home = base.join("home");
@@ -454,7 +454,7 @@ mod tests {
         assert!(!String::from_utf8_lossy(bytes).contains("clearHandoff"));
         let base = std::env::temp_dir().join(format!(
             "mez-claude-v2-upgrade-{}",
-            crate::storage::token_usage::new_token_usage_event_id()
+            crate::fixtures::new_test_id()
         ));
         std::fs::create_dir(&base).unwrap();
         let home = base.join("home");
@@ -499,7 +499,7 @@ mod tests {
         assert_eq!(previous.revision, 1);
         let base = std::env::temp_dir().join(format!(
             "mez-claude-upgrade-{}",
-            crate::storage::token_usage::new_token_usage_event_id()
+            crate::fixtures::new_test_id()
         ));
         std::fs::create_dir(&base).unwrap();
         let home = base.join("home");

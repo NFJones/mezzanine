@@ -168,19 +168,19 @@ fn standalone_copilot_bootstrap_and_direct_exec_are_neutral_and_preserving() {
     for (name, source) in [
         (
             "extension.mjs",
-            include_str!("../src/integrations/bootstrap/copilot_entry.mjs"),
+            std::str::from_utf8(mez_harness_adapters::assets::COPILOT_ENTRY).unwrap(),
         ),
         (
             "copilot_extension.mjs",
-            include_str!("../src/integrations/bootstrap/copilot_extension.mjs"),
+            std::str::from_utf8(mez_harness_adapters::assets::COPILOT_EXTENSION).unwrap(),
         ),
         (
             "copilot_lifetime.mjs",
-            include_str!("../src/integrations/bootstrap/copilot_lifetime.mjs"),
+            std::str::from_utf8(mez_harness_adapters::assets::COPILOT_LIFETIME).unwrap(),
         ),
         (
             "copilot_usage.mjs",
-            include_str!("../src/integrations/bootstrap/copilot_usage.mjs"),
+            std::str::from_utf8(mez_harness_adapters::assets::COPILOT_USAGE).unwrap(),
         ),
     ] {
         assert_eq!(

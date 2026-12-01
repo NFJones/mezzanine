@@ -6,7 +6,7 @@ use super::installer::Manifest;
 use super::reconciliation::{Artifact, Entry};
 
 /// Supplies best-effort compiled artifacts for an explicit OpenCode config root.
-pub(crate) fn manifest() -> Manifest {
+pub fn manifest() -> Manifest {
     let mut manifest = Manifest {
         harness: "opencode".into(),
         vendor_version: "best-effort".into(),
@@ -53,7 +53,7 @@ pub(crate) fn manifest() -> Manifest {
 }
 
 /// Compiled higher-priority root-local TUI filename, never an arbitrary path.
-pub(super) fn jsonc_manifest() -> Manifest {
+pub fn jsonc_manifest() -> Manifest {
     let mut candidate = manifest();
     for entry in &mut candidate.entries {
         if entry.path == "tui.json" {
@@ -65,7 +65,7 @@ pub(super) fn jsonc_manifest() -> Manifest {
 
 /// Compiled nested TUI registration, used only when loader normalization makes
 /// the existing nested array effective. The containing authored fields are not owned.
-pub(super) fn nested_manifest(jsonc: bool) -> Manifest {
+pub fn nested_manifest(jsonc: bool) -> Manifest {
     let mut candidate = if jsonc { jsonc_manifest() } else { manifest() };
     for entry in &mut candidate.entries {
         if let Artifact::JsoncArrayEntry { pointer, .. } = &mut entry.artifact {
@@ -77,35 +77,35 @@ pub(super) fn nested_manifest(jsonc: bool) -> Manifest {
 
 /// Exact revision-14 cold-source graph before bounded settled receipts.
 /// Preserve only enumerated old accounting bytes for each compiled layout.
-pub(super) fn historical_receipt_manifest(mut candidate: Manifest) -> Manifest {
+pub fn historical_receipt_manifest(mut candidate: Manifest) -> Manifest {
     candidate.revision = 14;
     super::history::freeze_pre_receipt_bound(&mut candidate);
     candidate
 }
 
 /// Exact bounded-end transport for every deployed revision13 loader layout.
-pub(super) fn historical_bounded_end_manifest(mut candidate: Manifest) -> Manifest {
+pub fn historical_bounded_end_manifest(mut candidate: Manifest) -> Manifest {
     candidate.revision = 13;
     super::history::freeze_bounded_end_transport(&mut candidate);
     candidate
 }
 
 /// Exact one-shot end transport for every deployed revision-12 loader layout.
-pub(super) fn historical_one_shot_end_manifest(mut candidate: Manifest) -> Manifest {
+pub fn historical_one_shot_end_manifest(mut candidate: Manifest) -> Manifest {
     candidate.revision = 12;
     super::history::freeze_one_shot_end_transport(&mut candidate);
     candidate
 }
 
 /// Exact pre-end shared transport for every deployed revision-11 loader layout.
-pub(super) fn historical_end_manifest(mut candidate: Manifest) -> Manifest {
+pub fn historical_end_manifest(mut candidate: Manifest) -> Manifest {
     candidate.revision = 11;
     super::history::freeze_pre_end_transport(&mut candidate);
     candidate
 }
 
 /// Exact pre-resume shared client for every compiled revision-10 loader layout.
-pub(super) fn historical_pre_resume_manifest(mut candidate: Manifest) -> Manifest {
+pub fn historical_pre_resume_manifest(mut candidate: Manifest) -> Manifest {
     candidate.revision = 10;
     super::history::freeze_pre_resume_transport(&mut candidate);
     candidate
@@ -113,7 +113,7 @@ pub(super) fn historical_pre_resume_manifest(mut candidate: Manifest) -> Manifes
 
 /// Freezes only the deployed revision-9 shared transport for every compiled
 /// loader filename/pointer variant. Pi gap support grants no OpenCode behavior.
-pub(super) fn historical_request_manifest(mut candidate: Manifest) -> Manifest {
+pub fn historical_request_manifest(mut candidate: Manifest) -> Manifest {
     candidate.revision = 9;
     super::history::freeze_revision9_transport(&mut candidate);
     candidate
@@ -122,7 +122,7 @@ pub(super) fn historical_request_manifest(mut candidate: Manifest) -> Manifest {
 /// Exact kind/path identity shipped in revision 6. Module payloads remain the
 /// unchanged compiled release bytes; candidate format changes must not redefine
 /// historical strict ownership. Fixed helper references retain their existing rules.
-pub(super) fn historical_manifest() -> Manifest {
+pub fn historical_manifest() -> Manifest {
     let mut previous = manifest();
     previous.revision = 6;
     super::history::freeze_pre_request_client(&mut previous);
@@ -140,7 +140,7 @@ pub(super) fn historical_manifest() -> Manifest {
 /// Guards shipped revision-6 payloads not present in the oldest release hash.
 /// A later source edit fails closed until its owner supplies reviewed historical
 /// snapshots, rather than silently redefining existing receipt/journal authority.
-pub(super) fn historical_payloads_match(tui: &[u8], client: &[u8]) -> bool {
+pub fn historical_payloads_match(tui: &[u8], client: &[u8]) -> bool {
     use sha2::Digest;
     [
         (
@@ -172,7 +172,7 @@ mod tests {
     /// HOME/root witnesses, never a vendor process or real user settings.
     #[test]
     fn opencode_artifact_upgrades_across_historical_loader_layouts() {
-        use crate::integrations::bootstrap::installer::{Operation, plan_private};
+        use crate::installer::{Operation, plan_private};
         use std::os::unix::fs::PermissionsExt;
         let layouts = [
             manifest(),
@@ -190,7 +190,7 @@ mod tests {
                     assert!(super::super::compiled_history(wanted).contains(&old));
                     let home = std::env::temp_dir().join(format!(
                         "mez-opencode-layout-upgrade-{}",
-                        crate::storage::token_usage::new_token_usage_event_id()
+                        crate::fixtures::new_test_id()
                     ));
                     std::fs::create_dir(&home).unwrap();
                     std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700))
@@ -270,11 +270,11 @@ mod tests {
     /// settings, other plugins, dependencies or credentials in the explicit root.
     #[test]
     fn opencode_artifact_preserves_user_config_and_ownership() {
-        use crate::integrations::bootstrap::installer::{Operation, plan_private};
+        use crate::installer::{Operation, plan_private};
         use std::os::unix::fs::PermissionsExt;
         let home = std::env::temp_dir().join(format!(
             "mez-opencode-artifact-{}",
-            crate::storage::token_usage::new_token_usage_event_id()
+            crate::fixtures::new_test_id()
         ));
         std::fs::create_dir(&home).unwrap();
         std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();

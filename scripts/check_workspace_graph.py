@@ -39,6 +39,7 @@ SIBLINGS = {
     "mez-mcp-transport": {"mez-agent", "mez-http", "mez-wire"},
     "mez-harness-install": {"mez-wire"},
     "mez-harness-claude": VENDOR,
+    "mez-harness-adapters": {"mez-harness-install", "mez-harness-claude"},
     # Conditional Wave 4 boundaries; their disposition is tracked separately.
     "mez-power-inhibit": set(),
     "mez-remote-codec": {"mez-wire"},

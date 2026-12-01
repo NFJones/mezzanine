@@ -111,31 +111,18 @@ fn bootstrap_binary_upgrades_historical_opencode_layouts() {
             for entry in entries {
                 let path = entry["path"].as_str().unwrap().to_owned();
                 let frozen = match path.as_str() {
-                    "plugins/mezzanine/persistent_client.mjs" => {
-                        Some(if revision == 10 {
-                            include_bytes!("../src/integrations/bootstrap/history/persistent_client_pre_resume.mjs").as_slice()
-                        } else if revision == 7 {
-                            include_bytes!(
-                                "../src/integrations/bootstrap/history/persistent_client_v5.mjs"
-                            )
-                            .as_slice()
-                        } else {
-                            include_bytes!(
-                                "../src/integrations/bootstrap/history/persistent_client_v6.mjs"
-                            )
-                            .as_slice()
-                        })
+                    "plugins/mezzanine/persistent_client.mjs" => Some(if revision == 10 {
+                        mez_harness_adapters::assets::PERSISTENT_CLIENT_PRE_RESUME
+                    } else if revision == 7 {
+                        mez_harness_adapters::assets::PERSISTENT_CLIENT_V5
+                    } else {
+                        mez_harness_adapters::assets::HISTORY_PERSISTENT_CLIENT_V6
+                    }),
+                    "plugins/mezzanine/request_accounting.mjs" if revision == 8 => {
+                        Some(mez_harness_adapters::assets::HISTORY_REQUEST_ACCOUNTING_V8)
                     }
-                    "plugins/mezzanine/request_accounting.mjs" if revision == 8 => Some(
-                        include_bytes!(
-                            "../src/integrations/bootstrap/history/request_accounting_v8.mjs"
-                        )
-                        .as_slice(),
-                    ),
                     "plugins/mezzanine/request_accounting.mjs" => Some(
-                        include_bytes!(
-                            "../src/integrations/bootstrap/history/request_accounting_pre_receipt_bound.mjs"
-                        ).as_slice(),
+                        mez_harness_adapters::assets::HISTORY_REQUEST_ACCOUNTING_PRE_RECEIPT_BOUND,
                     ),
                     _ => None,
                 };

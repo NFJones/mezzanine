@@ -20,6 +20,7 @@ members = [
     "crates/mez-inference",
     "crates/mez-harness-install",
     "crates/mez-harness-claude",
+    "crates/mez-harness-adapters",
     "crates/mez-mcp-transport",
 ]
 resolver = "3"

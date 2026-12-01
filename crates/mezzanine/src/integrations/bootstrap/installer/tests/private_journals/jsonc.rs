@@ -328,8 +328,8 @@ fn bootstrap_jsonc_history_keeps_strict_predecessors_and_rejects_payload_drift()
             .iter()
             .all(|manifest| [7, 8, 9, 10, 11, 12, 13, 14].contains(&manifest.revision))
     );
-    let tui = include_bytes!("../../../opencode_tui.mjs");
-    let client = include_bytes!("../../../history/persistent_client_v5.mjs");
+    let tui = mez_harness_adapters::assets::OPENCODE_TUI;
+    let client = mez_harness_adapters::assets::PERSISTENT_CLIENT_V5;
     assert!(opencode_artifact::historical_payloads_match(tui, client));
     let mut edited = tui.to_vec();
     edited.push(0);

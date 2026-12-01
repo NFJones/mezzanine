@@ -16,43 +16,12 @@ use std::path::Path;
 
 mod copilot;
 
-/// Product compiled-catalog implementation over the vendor artifact modules.
-pub struct ProductCatalog;
-
-impl CompiledCatalog for ProductCatalog {
-    fn history(&self, manifest: &Manifest) -> Vec<Manifest> {
-        super::compiled_history(manifest)
-    }
-
-    fn variant_matches(&self, candidate: &Manifest, target: &Manifest) -> bool {
-        super::compiled_variant_matches(candidate, target)
-    }
-
-    fn opencode_nested(&self, higher: bool) -> Manifest {
-        super::opencode_artifact::nested_manifest(higher)
-    }
-
-    fn opencode_jsonc(&self) -> Manifest {
-        super::opencode_artifact::jsonc_manifest()
-    }
-
-    fn opencode_manifest(&self) -> Manifest {
-        super::opencode_artifact::manifest()
-    }
-
-    fn opencode_historical(&self) -> Manifest {
-        super::opencode_artifact::historical_manifest()
-    }
-
-    fn policy(&self) -> &dyn super::VendorArtifactPolicy {
-        &super::CompiledVendorArtifacts
-    }
-}
-
 /// Registers the compiled catalog once; later calls are inert.
+///
+/// The catalog owner holds the single process-wide registration so product and
+/// catalog entry points cannot install competing instances.
 pub fn install_product_catalog() -> Result<()> {
-    static PRODUCT_CATALOG: ProductCatalog = ProductCatalog;
-    install_compiled_catalog("mezzanine", &PRODUCT_CATALOG)
+    mez_harness_adapters::installer::install()
 }
 
 pub fn plan(root: &Path, manifest: &Manifest, operation: Operation) -> Result<Plan> {
