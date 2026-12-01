@@ -53,8 +53,7 @@ pub(crate) use compaction_records::{
 mod encoding;
 #[cfg(test)]
 pub(crate) use encoding::transcript_decode_count;
-mod entry_identity;
-pub(crate) use entry_identity::canonical_transcript_entry_identity;
+pub(crate) use mez_transcript_store::canonical_transcript_entry_identity;
 /// Exposes the fs module boundary.
 ///
 /// The nested module keeps its implementation details isolated while this
@@ -88,8 +87,7 @@ pub(crate) use receipts::custody::CustodyReceiptPublicationFault;
 pub(crate) mod replay_epoch;
 /// Leased, validated sequence frontiers and raw replay counts.
 mod replay_position;
-mod stable_records;
-pub(crate) use stable_records::TranscriptStableSnapshot;
+pub(crate) use mez_transcript_store::TranscriptStableSnapshot;
 /// Original legacy row placement, retained as conversation state across copies.
 mod row_origins;
 pub(crate) use replay_position::ConversationReplaySnapshot;

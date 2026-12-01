@@ -8,7 +8,9 @@
 
 mod error;
 mod history;
+mod identity;
 mod permissions;
+mod stable;
 mod transcript_row;
 mod values;
 mod wrap;
@@ -20,7 +22,9 @@ pub use history::{
     decode_structured_prompt_history_entry, encode_structured_prompt_history_entry,
     export_tsv_read_only, read,
 };
+pub use identity::canonical_transcript_entry_identity;
 pub use permissions::{set_private_dir_permissions, set_private_file_permissions};
+pub use stable::{StableRecordCapture, TranscriptStableSnapshot};
 pub use transcript_row::{decode_transcript_entry, encode_transcript_entry};
 pub use values::{
     SavedAgentSession, SavedSessionCursor, SavedSessionLifecycleFilter, SavedSessionPage,

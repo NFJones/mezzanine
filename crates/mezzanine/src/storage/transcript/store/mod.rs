@@ -3145,7 +3145,7 @@ impl AgentTranscriptStore {
     fn validate_restored_transcript_with_stable_records(
         &self,
         conversation_id: &str,
-        mut stable: Option<&mut super::stable_records::StableRecordCapture>,
+        mut stable: Option<&mut mez_transcript_store::StableRecordCapture>,
     ) -> Result<u64> {
         let path = self.existing_transcript_path_for(conversation_id)?;
         let mut reader = BufReader::new(std_fs::File::open(path)?);
@@ -3429,7 +3429,7 @@ impl AgentTranscriptStore {
         committed_prefix_required: bool,
         pending: &[TranscriptEntry],
         _conversation_lock: &std::fs::File,
-        mut stable: Option<&mut super::stable_records::StableRecordCapture>,
+        mut stable: Option<&mut mez_transcript_store::StableRecordCapture>,
     ) -> Result<ConversationTranscriptView> {
         if let ConversationTranscriptRead::Through(through) = read
             && let Some(stable) = stable.as_deref_mut()

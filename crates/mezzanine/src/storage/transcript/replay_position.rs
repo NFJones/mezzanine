@@ -80,7 +80,7 @@ impl ConversationReplaySnapshot {
         {
             self.stable_records.clone()
         } else {
-            let mut capture = super::stable_records::StableRecordCapture::new(Some(through));
+            let mut capture = mez_transcript_store::StableRecordCapture::new(Some(through));
             for row in self
                 .view
                 .logical
@@ -94,7 +94,12 @@ impl ConversationReplaySnapshot {
                 .or_else(|| self.initial_stable_records.clone())
         };
         selected
-            .map(|snapshot| snapshot.records().map(Vec::from))
+            .map(|snapshot| {
+                snapshot
+                    .records()
+                    .map(Vec::from)
+                    .map_err(crate::error::MezError::from)
+            })
             .transpose()
     }
 }
@@ -248,7 +253,7 @@ impl AgentTranscriptStore {
         } else {
             self.compaction_epoch_locked(conversation_id)?
         };
-        let mut stable = super::stable_records::StableRecordCapture::new(frontier);
+        let mut stable = mez_transcript_store::StableRecordCapture::new(frontier);
         let read = if replay.is_some() {
             if frontier.is_some() {
                 return Err(MezError::conflict(

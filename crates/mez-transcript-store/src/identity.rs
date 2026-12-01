@@ -12,7 +12,7 @@ use mez_agent::transcript::{
 
 /// Returns the durable identity of one transcript row without volatile
 /// sequence or timestamp fields.
-pub(crate) fn canonical_transcript_entry_identity(entry: &TranscriptEntry) -> (String, u8, String) {
+pub fn canonical_transcript_entry_identity(entry: &TranscriptEntry) -> (String, u8, String) {
     let role = match entry.role {
         TranscriptRole::User => 0,
         TranscriptRole::Assistant => 1,

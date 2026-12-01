@@ -7,25 +7,26 @@
 //! Unknown reserved records retain a content-free rejection until superseded by
 //! a later complete snapshot. Visible semantic corruption still fails rendering.
 
-use crate::{MezError, Result};
 use mez_agent::{
     StableContextBlockRecord, TranscriptEntry, TranscriptRole, transcript::TranscriptContextRecord,
 };
 use std::sync::Arc;
 
+use crate::error::{Result, TranscriptStoreError as MezError};
+
 /// One immutable original carrier, including an explicit empty-slot tombstone.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TranscriptStableSnapshot {
+pub struct TranscriptStableSnapshot {
     sequence: u64,
     /// Original authored carrier identity, checked even when its row is hidden.
-    pub(super) occurrence: Option<mez_agent::ContextBlockOccurrenceId>,
+    pub occurrence: Option<mez_agent::ContextBlockOccurrenceId>,
     records: Option<Arc<[StableContextBlockRecord]>>,
 }
 
 impl TranscriptStableSnapshot {
     /// Establishes a validated receipt-owned baseline before child row one.
     /// It has no physical child carrier and conveys no semantic authority.
-    pub(super) fn from_initial(records: &[StableContextBlockRecord]) -> Self {
+    pub fn from_initial(records: &[StableContextBlockRecord]) -> Self {
         Self {
             sequence: 0,
             occurrence: None,
@@ -34,12 +35,12 @@ impl TranscriptStableSnapshot {
     }
 
     /// Physical carrier position qualifies chronological precedence only.
-    pub(crate) fn sequence(&self) -> u64 {
+    pub fn sequence(&self) -> u64 {
         self.sequence
     }
 
     /// Refuses unknown reserved provenance instead of borrowing an older claim.
-    pub(crate) fn records(&self) -> Result<&[StableContextBlockRecord]> {
+    pub fn records(&self) -> Result<&[StableContextBlockRecord]> {
         self.records.as_deref().ok_or_else(|| {
             MezError::invalid_state(format!(
                 "stable snapshot carrier at row {} is invalid",
@@ -51,7 +52,7 @@ impl TranscriptStableSnapshot {
 
 /// Single-pass observer bounded to the original caller's visible frontier.
 #[derive(Default)]
-pub(super) struct StableRecordCapture {
+pub struct StableRecordCapture {
     limit: Option<u64>,
     scanned_through: u64,
     latest: Option<StableRecordCandidate>,
@@ -66,7 +67,7 @@ struct StableRecordCandidate {
 
 impl StableRecordCapture {
     /// Freezes a historical/ephemeral bound before any source is inspected.
-    pub(super) fn new(limit: Option<u64>) -> Self {
+    pub fn new(limit: Option<u64>) -> Self {
         Self {
             limit,
             ..Self::default()
@@ -74,13 +75,13 @@ impl StableRecordCapture {
     }
 
     /// A through-read cannot adopt later carriers even without an explicit cap.
-    pub(super) fn restrict(&mut self, through: u64) {
+    pub fn restrict(&mut self, through: u64) {
         self.limit = Some(self.limit.map_or(through, |limit| limit.min(through)));
     }
 
     /// Observes validated ascending source rows, skipping a second selected-view
     /// visit. Pending owners enter only after their full raw merge succeeds.
-    pub(super) fn observe(&mut self, row: &TranscriptEntry) {
+    pub fn observe(&mut self, row: &TranscriptEntry) {
         if row.sequence <= self.scanned_through {
             return;
         }
@@ -103,7 +104,7 @@ impl StableRecordCapture {
 
     /// Fully validates only the final candidate. Earlier carrier semantics
     /// cannot influence adoption after a complete later snapshot supersedes it.
-    pub(super) fn finish(self) -> Option<TranscriptStableSnapshot> {
+    pub fn finish(self) -> Option<TranscriptStableSnapshot> {
         self.latest.map(|candidate| {
             let decoded = candidate.content.as_deref().and_then(|content| {
                 TranscriptContextRecord::stable_snapshot_from_transcript_content(content)

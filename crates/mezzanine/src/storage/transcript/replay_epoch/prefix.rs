@@ -109,7 +109,7 @@ impl AgentTranscriptStore {
             .last()
             .map_or(expected.through_sequence, |row| row.sequence);
         let rows = self.inspect_validated_transcript(conversation)?;
-        let mut stable = super::super::stable_records::StableRecordCapture::new(Some(through));
+        let mut stable = mez_transcript_store::StableRecordCapture::new(Some(through));
         for row in &rows {
             stable.observe(row);
         }

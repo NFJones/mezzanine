@@ -307,6 +307,7 @@ impl RuntimeContextRecords {
                 Err(error) => {
                     self.invalid = true;
                     if self.source_rejection.is_none() {
+                        let error = crate::error::MezError::from(error);
                         self.source_rejection = Some((error.kind(), error.message().to_owned()));
                     }
                 }
