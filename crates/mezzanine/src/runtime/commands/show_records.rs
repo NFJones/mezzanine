@@ -575,8 +575,13 @@ impl RuntimeSessionService {
     ) -> Result<RecordBrowser> {
         let entries = match store.inspect(conversation_id) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == crate::error::MezErrorKind::NotFound => Vec::new(),
-            Err(error) => return Err(error),
+            Err(error)
+                if crate::error::MezErrorKind::from(error.kind())
+                    == crate::error::MezErrorKind::NotFound =>
+            {
+                Vec::new()
+            }
+            Err(error) => return Err(error.into()),
         };
         let mut browser = RecordBrowser::new(
             "Context",

@@ -623,7 +623,10 @@ async fn loop_reuse_resumes_once_after_exact_terminal_append() {
     .await
     .unwrap()
     .unwrap_err();
-    assert_eq!(failure.kind(), crate::MezErrorKind::Io);
+    assert_eq!(
+        crate::error::MezErrorKind::from(failure.kind()),
+        crate::MezErrorKind::Io
+    );
     actor
         .apply_runtime_event(RuntimeEvent::Persistence(
             PersistenceEvent::TranscriptClaim {

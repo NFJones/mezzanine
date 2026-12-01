@@ -1305,7 +1305,11 @@ where
                                     "initial transcript effect has no projection",
                                 ));
                             }
-                            if store.transcript_path(batch.conversation_id())? != worker_path {
+                            if store
+                                .transcript_path(batch.conversation_id())
+                                .map_err(MezError::from)?
+                                != worker_path
+                            {
                                 return Err(MezError::invalid_state(
                                     "initial transcript settlement target changed",
                                 ));
@@ -1313,7 +1317,9 @@ where
                             // Admission already made rows and epoch durable before
                             // releasing this claim. The worker retires its exact
                             // receipt; it writes no new historical rows or actions.
-                            store.settle_transcript_append_receipt(&batch, id)
+                            store
+                                .settle_transcript_append_receipt(&batch, id)
+                                .map_err(MezError::from)
                         })
                         .await
                         .map_err(|error| {
@@ -2551,11 +2557,12 @@ async fn persist_transcript_batch_with_generation(
     generation: u64,
 ) -> Result<usize> {
     tokio::task::spawn_blocking(move || {
-        match store.commit_accounted_transcript_batch(&batch, generation) {
+        let result = match store.commit_accounted_transcript_batch(&batch, generation) {
             Err(error)
                 if matches!(
                     error.kind(),
-                    crate::MezErrorKind::Conflict | crate::MezErrorKind::InvalidArgs
+                    mez_transcript_store::TranscriptStoreErrorKind::Conflict
+                        | mez_transcript_store::TranscriptStoreErrorKind::InvalidArgs
                 ) =>
             {
                 Err(error)
@@ -2564,7 +2571,8 @@ async fn persist_transcript_batch_with_generation(
             // receipt under the mutation lease, never regenerated from rows.
             Err(_) => store.commit_accounted_transcript_batch(&batch, generation),
             result => result,
-        }
+        };
+        result.map_err(MezError::from)
     })
     .await
     .map_err(|error| {
@@ -2596,7 +2604,8 @@ async fn persist_transcript_entries_with_generation(
         Err(error)
             if matches!(
                 error.kind(),
-                crate::error::MezErrorKind::Conflict | crate::error::MezErrorKind::InvalidArgs
+                mez_transcript_store::TranscriptStoreErrorKind::Conflict
+                    | mez_transcript_store::TranscriptStoreErrorKind::InvalidArgs
             ) =>
         {
             Err(error)
@@ -2619,7 +2628,7 @@ async fn persist_transcript_entries_with_generation(
             ))
         })??;
     }
-    result
+    result.map_err(MezError::from)
 }
 
 /// Persists an immutable active-session metadata snapshot on the blocking pool.
@@ -2637,6 +2646,7 @@ async fn persist_agent_session_metadata(
             "agent session metadata worker join failed: {error}"
         ))
     })?
+    .map_err(MezError::from)
 }
 
 /// Executes compression, verification, extraction, and archive deletion on the blocking pool.
@@ -2652,7 +2662,9 @@ async fn persist_session_archive_operation(
             .archive_session(&conversation_id, archived_at_unix_seconds)
             .and_then(|info| {
                 usize::try_from(info.compressed_bytes).map_err(|_| {
-                    MezError::invalid_state("session archive size exceeds this platform")
+                    mez_transcript_store::TranscriptStoreError::invalid_state(
+                        "session archive size exceeds this platform",
+                    )
                 })
             }),
         SessionArchiveOperation::Restore => {
@@ -2666,6 +2678,7 @@ async fn persist_session_archive_operation(
     .map_err(|error| {
         MezError::invalid_state(format!("session archive worker join failed: {error}"))
     })?
+    .map_err(MezError::from)
 }
 
 /// Enforces active saved-session retention on the blocking persistence pool.
@@ -2683,6 +2696,7 @@ async fn persist_saved_session_retention(
             "saved-session retention worker join failed: {error}"
         ))
     })?
+    .map_err(MezError::from)
 }
 
 /// Appends one shared prompt-history item through the async transcript store.
@@ -2695,6 +2709,7 @@ async fn persist_prompt_history(
     store
         .append_structured_prompt_history_async(&conversation_id, prompt)
         .await
+        .map_err(MezError::from)
         .map(|changed| if changed { byte_count } else { 0 })
 }
 
@@ -2708,6 +2723,7 @@ async fn persist_command_prompt_history(
     store
         .append_structured_command_prompt_history_async(command)
         .await
+        .map_err(MezError::from)
         .map(|changed| if changed { byte_count } else { 0 })
 }
 

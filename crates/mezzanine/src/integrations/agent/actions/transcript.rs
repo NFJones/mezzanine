@@ -21,7 +21,8 @@ pub fn persist_turn_execution_transcript<P>(
     execution: &AgentTurnExecution,
 ) -> Result<Vec<TranscriptEntry>>
 where
-    P: TranscriptPersistence<Error = MezError>,
+    P: TranscriptPersistence,
+    MezError: From<P::Error>,
 {
     let first_sequence = next_transcript_sequence(store, conversation_id)?;
     let entries = transcript_entries_for_execution(
@@ -32,7 +33,7 @@ where
         execution,
     )?;
     for entry in &entries {
-        store.append(entry)?;
+        store.append(entry).map_err(MezError::from)?;
     }
     Ok(entries)
 }
@@ -40,7 +41,11 @@ where
 /// Returns the next one-based transcript sequence for a conversation.
 pub fn next_transcript_sequence<P>(store: &P, conversation_id: &str) -> Result<u64>
 where
-    P: TranscriptPersistence<Error = MezError>,
+    P: TranscriptPersistence,
+    MezError: From<P::Error>,
 {
-    Ok(store.next_sequence(conversation_id)?.unwrap_or(1))
+    Ok(store
+        .next_sequence(conversation_id)
+        .map_err(MezError::from)?
+        .unwrap_or(1))
 }

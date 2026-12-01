@@ -761,7 +761,7 @@ fn runtime_completion_handoff_claim_keeps_frozen_read_after_frontier_advance() {
     // or a generic read failure mistaken for an empty durable transcript.
     assert_eq!(
         store.inspect(&conversation).unwrap_err().kind(),
-        crate::error::MezErrorKind::NotFound
+        mez_transcript_store::TranscriptStoreErrorKind::NotFound
     );
     assert!(!path.try_exists().unwrap());
 }
@@ -771,7 +771,7 @@ fn runtime_completion_handoff_claim_keeps_frozen_read_after_frontier_advance() {
 fn assert_native_free_transcript_absent(store: &AgentTranscriptStore, conversation: &str) {
     assert_eq!(
         store.inspect(conversation).unwrap_err().kind(),
-        crate::error::MezErrorKind::NotFound
+        mez_transcript_store::TranscriptStoreErrorKind::NotFound
     );
     assert!(
         !store

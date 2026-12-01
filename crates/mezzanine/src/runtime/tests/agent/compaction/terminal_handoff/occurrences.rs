@@ -304,7 +304,10 @@ fn contradictory_or_duplicate_witness_sources_fail_before_certificate_capture() 
             conflicting.push(archive[0].clone());
         }
         let error = terminal_handoff_source_is_contiguous(&content, &conflicting).unwrap_err();
-        assert_eq!(error.kind(), crate::MezErrorKind::Conflict);
+        assert_eq!(
+            crate::error::MezErrorKind::from(error.kind()),
+            crate::MezErrorKind::Conflict
+        );
         assert!(error.message().contains("phase=preappend"), "{error}");
         assert!(
             error.message().contains(if changed {

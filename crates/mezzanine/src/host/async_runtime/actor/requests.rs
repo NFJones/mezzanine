@@ -572,7 +572,9 @@ impl AsyncRuntimeSessionActor {
                                         "ordinary transcript effect lacks its occurrence proposal",
                                     ))
                                 } else {
-                                    store.accept_transcript_append_receipt(&batch, id)
+                                    store
+                                        .accept_transcript_append_receipt(&batch, id)
+                                        .map_err(MezError::from)
                                 }
                             }
                             RuntimeSideEffect::PersistInitialTranscript { store, path, batch } => {
@@ -581,16 +583,19 @@ impl AsyncRuntimeSessionActor {
                                         "initial transcript effect has no projection",
                                     ))
                                 } else {
-                                    store.transcript_path(batch.conversation_id()).and_then(
-                                        |expected| {
+                                    store
+                                        .transcript_path(batch.conversation_id())
+                                        .map_err(MezError::from)
+                                        .and_then(|expected| {
                                             if expected != path {
                                                 return Err(MezError::invalid_state(
                                                     "initial transcript receipt target changed",
                                                 ));
                                             }
-                                            store.accept_transcript_append_receipt(&batch, id)
-                                        },
-                                    )
+                                            store
+                                                .accept_transcript_append_receipt(&batch, id)
+                                                .map_err(MezError::from)
+                                        })
                                 }
                             }
                             _ => Err(MezError::invalid_state(

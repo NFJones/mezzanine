@@ -92,7 +92,10 @@ mod tests {
         let history = history(Some(store.clone()), "source-corrupt", 1);
         let captured = ManualCompactionSourceWork::capture(Some(store), "source-corrupt".into());
         let error = captured.execute_with_history(history, 1).unwrap_err();
-        assert_eq!(error.kind(), direct.kind());
+        assert_eq!(
+            error.kind(),
+            crate::error::MezErrorKind::from(direct.kind())
+        );
         assert_eq!(error.message(), direct.message());
         assert_eq!(std::fs::read(&path).unwrap(), b"not-a-transcript-record\n");
         std::fs::remove_dir_all(root).unwrap();

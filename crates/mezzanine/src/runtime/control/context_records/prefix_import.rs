@@ -46,6 +46,7 @@ impl RuntimeContextRecords {
                         settled_pending_origins: Default::default(),
                     };
                     Self::import_legacy_prefix_backing(&audit)
+                        .map_err(MezError::into_transcript_store_error)
                 },
             )?;
         let (mut imported, blocks) =
@@ -110,6 +111,16 @@ impl RuntimeContextRecords {
     /// task history, never a committed head or executable rights.
     /// Its changed descriptive costs return to the existing leased cache owner;
     /// covered occurrences never enter the migrated model membership.
+    #[cfg(test)]
+    pub(in crate::runtime::control) fn import_legacy_prefix_backing_store(
+        snapshot: &crate::storage::transcript::ConversationReplaySnapshot,
+    ) -> std::result::Result<
+        (AgentContext, Vec<(u64, ContextBlockRecord)>),
+        mez_transcript_store::TranscriptStoreError,
+    > {
+        Self::import_legacy_prefix_backing(snapshot).map_err(MezError::into_transcript_store_error)
+    }
+
     pub(in crate::runtime::control) fn import_legacy_prefix_backing(
         snapshot: &crate::storage::transcript::ConversationReplaySnapshot,
     ) -> Result<(AgentContext, Vec<(u64, ContextBlockRecord)>)> {

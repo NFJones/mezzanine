@@ -241,7 +241,7 @@ fn legacy_cost_schema_import_and_failed_projection_preserve_source() {
         std::fs::read(store.root().join("legacy-costs/row-origins.sqlite3")).unwrap(),
         old_database
     );
-    let failed = store.conversation_replay_projection::<()>(
+    let failed = store.conversation_replay_projection::<(), crate::error::MezError>(
         "legacy-costs",
         &[],
         |_| {
@@ -343,7 +343,7 @@ fn rendered_legacy_cache_rejects_foreign_original_occurrence() {
         content: "foreign evidence".into(),
     })
     .unwrap();
-    let result = store.conversation_replay_projection(
+    let result = store.conversation_replay_projection::<_, crate::error::MezError>(
         "legacy-costs",
         &[],
         |_| {

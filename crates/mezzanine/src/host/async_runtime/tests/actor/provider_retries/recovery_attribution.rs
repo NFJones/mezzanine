@@ -220,7 +220,7 @@ async fn qualify_terminal_facts(
     let entries = if stale {
         assert_eq!(
             store.inspect(&turn.conversation_id).unwrap_err().kind(),
-            crate::error::MezErrorKind::NotFound
+            mez_transcript_store::TranscriptStoreErrorKind::NotFound
         );
         Vec::new()
     } else {

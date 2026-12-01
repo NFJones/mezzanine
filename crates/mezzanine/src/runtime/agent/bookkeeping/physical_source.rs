@@ -187,7 +187,9 @@ impl RuntimeTranscriptPrefixReceipt {
                 }
                 work.store
                     .seal_transcript_prefix(&work.source)
-                    .map_err(|error| error.with_context("verify original archive RAW prefix"))
+                    .map_err(|error| {
+                        MezError::from(error.with_context("verify original archive RAW prefix"))
+                    })
             }));
         }
         if let PhysicalWorker::Running(handle) = &mut *worker {

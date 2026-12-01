@@ -22,6 +22,9 @@ pub struct TranscriptStoreError {
     kind: TranscriptStoreErrorKind,
     message: String,
     io_kind: Option<io::ErrorKind>,
+    /// Set when the exact failure happened before any durable write became
+    /// visible, so the same immutable original batch may be retried once.
+    local_transcript_precommit_retryable: bool,
 }
 
 /// Result of a transcript store operation.
@@ -33,14 +36,15 @@ impl TranscriptStoreError {
             kind,
             message: message.into(),
             io_kind: None,
+            local_transcript_precommit_retryable: false,
         }
     }
 
-    pub(crate) fn invalid_args(message: impl Into<String>) -> Self {
+    pub fn invalid_args(message: impl Into<String>) -> Self {
         Self::new(TranscriptStoreErrorKind::InvalidArgs, message)
     }
 
-    pub(crate) fn invalid_state(message: impl Into<String>) -> Self {
+    pub fn invalid_state(message: impl Into<String>) -> Self {
         Self::new(TranscriptStoreErrorKind::InvalidState, message)
     }
 
@@ -56,10 +60,38 @@ impl TranscriptStoreError {
 
     /// Marks one local transcript precommit failure as safe to retry.
     pub fn mark_local_transcript_precommit_retryable(self) -> Self {
+        Self {
+            local_transcript_precommit_retryable: true,
+            ..self
+        }
+    }
+
+    /// Whether this exact failure is safe to retry once with the same batch.
+    pub fn local_transcript_precommit_retryable(&self) -> bool {
+        self.local_transcript_precommit_retryable
+    }
+
+    /// Copies a caller's retry classification onto this failure.
+    pub fn with_local_transcript_precommit_retryable(mut self, retryable: bool) -> Self {
+        self.local_transcript_precommit_retryable = retryable;
         self
     }
 
-    pub(crate) fn conflict(message: impl Into<String>) -> Self {
+    /// Constructs one classified failure with the original I/O kind.
+    pub fn new_with_io(
+        kind: TranscriptStoreErrorKind,
+        message: impl Into<String>,
+        io_kind: Option<io::ErrorKind>,
+    ) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            io_kind,
+            local_transcript_precommit_retryable: false,
+        }
+    }
+
+    pub fn conflict(message: impl Into<String>) -> Self {
         Self::new(TranscriptStoreErrorKind::Conflict, message)
     }
 
@@ -85,6 +117,7 @@ impl From<io::Error> for TranscriptStoreError {
             kind: TranscriptStoreErrorKind::Io,
             message: error.to_string(),
             io_kind: Some(error.kind()),
+            local_transcript_precommit_retryable: false,
         }
     }
 }

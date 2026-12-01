@@ -901,6 +901,7 @@ impl RuntimeSessionService {
         }
         let pending = store
             .transcript_path(transcript_conversation_id)
+            .map_err(MezError::from)
             .and_then(|path| {
                 self.persistence
                     .pending_transcript_context_at_path(&path, transcript_conversation_id)

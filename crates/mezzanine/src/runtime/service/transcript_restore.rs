@@ -312,8 +312,13 @@ impl RuntimeSessionService {
                 self.runtime_project_scope_from_persisted_root(metadata.project_root.as_deref())?;
             let prompt_history = match store.structured_prompt_history(&conversation_id) {
                 Ok(history) => history,
-                Err(error) if error.kind() == crate::error::MezErrorKind::NotFound => Vec::new(),
-                Err(error) => return Err(error),
+                Err(error)
+                    if crate::error::MezErrorKind::from(error.kind())
+                        == crate::error::MezErrorKind::NotFound =>
+                {
+                    Vec::new()
+                }
+                Err(error) => return Err(error.into()),
             };
             let snapshot = store
                 .lock_resume_replay_snapshot(&conversation_id, metadata.transcript_entries > 0)?;
@@ -328,12 +333,15 @@ impl RuntimeSessionService {
                             "restored conversation has incomplete required transcript history",
                         ));
                     }
-                    Err(error) if error.kind() == crate::error::MezErrorKind::NotFound => {
+                    Err(error)
+                        if crate::error::MezErrorKind::from(error.kind())
+                            == crate::error::MezErrorKind::NotFound =>
+                    {
                         return Err(MezError::invalid_state(
                             "restored conversation is missing required transcript history",
                         ));
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => return Err(error.into()),
                 }
             }
             let transcript_fallback_entries =
@@ -419,10 +427,13 @@ impl RuntimeSessionService {
                     AGENT_RESTART_TRANSCRIPT_REPLAY_BYTES,
                 ) {
                     Ok(entries) => entries,
-                    Err(error) if error.kind() == crate::error::MezErrorKind::NotFound => {
+                    Err(error)
+                        if crate::error::MezErrorKind::from(error.kind())
+                            == crate::error::MezErrorKind::NotFound =>
+                    {
                         Vec::new()
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => return Err(error.into()),
                 };
                 recent.iter().any(|entry| {
                     entry.turn_id == turn_id
@@ -1066,7 +1077,7 @@ impl RuntimeSessionService {
         if result.is_ok() {
             self.mark_steering_recovery_published();
         }
-        result
+        result.map_err(MezError::from)
     }
 
     /// Restores the durable agent-scoped model identity for one pane.

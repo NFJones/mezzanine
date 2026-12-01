@@ -42,7 +42,8 @@ impl RuntimeSessionService {
                 {
                     failures.insert(
                         record.conversation_id.clone(),
-                        MezError::conflict("persistent parent transcript recovery was refused"),
+                        MezError::conflict("persistent parent transcript recovery was refused")
+                            .into_transcript_store_error(),
                     );
                 }
             }

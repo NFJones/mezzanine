@@ -1,0 +1,1184 @@
+//! Durable append receipts for a transcript worker's uncertain commit window.
+//!
+//! Receipts retain canonical encoded rows independently of the archive. All
+//! admission and retirement changes share the conversation's append lock; a
+//! receipt is acknowledged only after its file and parent directory are synced.
+//! Canonical filenames route scans to exact locked conversations before any
+//! file is opened; routing never substitutes for full content validation.
+//! Unknown names fail closed, while another conversation's recognized receipt
+//! is checked by its own owner or global recovery, not unrelated admission.
+//! Global recovery discovers identities, then re-enumerates under each exact
+//! lock so a receipt retired before ownership acquisition is benign. Its
+//! v1 row receipts and v2 initial-projection receipts share routing and ownership.
+//! Projection admission publishes all replay authority before acknowledgment,
+//! including a genuine empty archive. Digests cover the complete v2 payload.
+//! The accumulated snapshot is preflighted in full before any archive is changed;
+//! new conversations discovered by a later scan remain for the next recovery.
+//! Typed initial v7 receipts bind independent raw rows, accounting and one exact
+//! planned root with its backing. Their original owner repairs interrupted
+//! publication before normal cold replay; missing required authority refuses
+//! the affected conversation rather than selecting partial raw-only history.
+//! Selective initial admission is retired, while original journals keep their
+//! codec and ownership. Recovery may settle an already complete historical
+//! promise; incomplete incompatible projection stays retained without replay.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+
+use mez_agent::transcript::{TranscriptEntry, validate_conversation_id};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::error::{Result, TranscriptStoreError, TranscriptStoreErrorKind};
+
+use super::TranscriptAppendBatch;
+use super::custody::CustodyAppendPlan;
+use super::custody::CustodyReceiptKind;
+use super::encoding::{decode_transcript_entry, encode_transcript_entry};
+use super::types::{AgentCompactionEpoch, AgentTranscriptStore};
+use crate::permissions::{set_private_dir_permissions, set_private_file_permissions};
+
+pub(super) mod custody;
+/// Initial projection publication and whole-payload recovery checks.
+mod initial_projection;
+/// Ordinary occurrence publication follows the exact original append proposal.
+mod ordinary_accounting;
+mod startup;
+pub use custody::CustodyAppendReceipt;
+
+const RECEIPT_VERSION: u64 = 1;
+/// Projection-bearing receipts retain a complete initial replay source.
+const PROJECTION_RECEIPT_VERSION: u64 = 2;
+/// Original native input remains owned until the MMP canonical journal commits.
+const NATIVE_RECEIPT_VERSION: u64 = 3;
+/// Original sender handoff uses a separate source role and receipt namespace.
+const HANDOFF_RECEIPT_VERSION: u64 = 4;
+/// Complete inherited raw placement/costs with optional initial summary authority.
+const ACCOUNTED_INITIAL_RECEIPT_VERSION: u64 = 5;
+/// Ordinary producer identities survive pending cancellation, retries and commit.
+const ACCOUNTED_APPEND_RECEIPT_VERSION: u64 = 6;
+/// Typed root and independent raw placement share one original initial owner.
+const TYPED_INITIAL_RECEIPT_VERSION: u64 = 7;
+
+/// One-shot test handshake after receipt path enumeration, before opening files.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug)]
+pub(super) struct ReceiptEnumerationBarrier {
+    /// Reports that the path snapshot has been captured.
+    observed: std::sync::mpsc::Sender<()>,
+    /// Releases the scan after a competing conversation finishes settlement.
+    resume: std::sync::mpsc::Receiver<()>,
+}
+
+/// Versioned exact payload and generation retained until durable settlement.
+#[derive(Serialize, Deserialize)]
+pub(super) struct AppendReceipt {
+    version: u64,
+    conversation_id: String,
+    first_sequence: u64,
+    generation: u64,
+    digest: String,
+    rows: Vec<String>,
+    /// Version-two initial authority; forbidden on a version-one receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compaction_epoch: Option<AgentCompactionEpoch>,
+    /// Original raw accounting is valid only in an explicit version-five owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    initial_row_accounting: Option<super::InitialTranscriptRowAccounting>,
+    /// Version-six ordinary proposal; never initial or native replay authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    row_accounting: Option<super::TranscriptAppendAccounting>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    initial_replay_epoch: Option<super::replay_epoch::InitialReplayEpoch>,
+    /// Original physical batch and source; never decoded as ACK authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_input: Option<CustodyAppendPlan>,
+    /// Original sender terminal fact; cannot be decoded as native peer input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    terminal_handoff: Option<CustodyAppendPlan>,
+}
+
+impl AppendReceipt {
+    /// Encodes every owned domain into one versioned receipt identity.
+    fn from_batch(batch: &TranscriptAppendBatch, generation: u64) -> Result<Self> {
+        if generation == 0 {
+            return Err(TranscriptStoreError::invalid_args(
+                "transcript receipt requires a nonzero generation",
+            ));
+        }
+        let rows = batch
+            .entries()
+            .iter()
+            .map(encode_transcript_entry)
+            .collect::<Result<Vec<_>>>()?;
+        let compaction_epoch = batch.initial_compaction_epoch().cloned();
+        let initial_row_accounting = batch.initial_row_accounting().cloned();
+        let row_accounting = batch.row_accounting().cloned();
+        let initial_replay_epoch = batch.initial_replay_epoch().cloned();
+        if initial_replay_epoch.is_some() && initial_row_accounting.is_none() {
+            return Err(TranscriptStoreError::invalid_args(
+                "initial typed root requires complete raw accounting",
+            ));
+        }
+        let version = if initial_replay_epoch.is_some() {
+            TYPED_INITIAL_RECEIPT_VERSION
+        } else if row_accounting.is_some() {
+            ACCOUNTED_APPEND_RECEIPT_VERSION
+        } else if initial_row_accounting.is_some() {
+            ACCOUNTED_INITIAL_RECEIPT_VERSION
+        } else if compaction_epoch.is_some() {
+            PROJECTION_RECEIPT_VERSION
+        } else {
+            RECEIPT_VERSION
+        };
+        let digest = digest_payload(
+            &rows,
+            compaction_epoch.as_ref(),
+            None,
+            initial_row_accounting.as_ref(),
+            row_accounting.as_ref(),
+            initial_replay_epoch.as_ref(),
+        )?;
+        Ok(Self {
+            version,
+            conversation_id: batch.conversation_id().into(),
+            first_sequence: batch.first_sequence(),
+            generation,
+            digest,
+            rows,
+            compaction_epoch,
+            initial_row_accounting,
+            row_accounting,
+            initial_replay_epoch,
+            native_input: None,
+            terminal_handoff: None,
+        })
+    }
+
+    /// Reconstructs and validates the complete payload before trusting its rows.
+    fn batch(&self) -> Result<TranscriptAppendBatch> {
+        if self.generation == 0
+            || !matches!(
+                self.version,
+                RECEIPT_VERSION
+                    | PROJECTION_RECEIPT_VERSION
+                    | NATIVE_RECEIPT_VERSION
+                    | HANDOFF_RECEIPT_VERSION
+                    | ACCOUNTED_INITIAL_RECEIPT_VERSION
+                    | ACCOUNTED_APPEND_RECEIPT_VERSION
+                    | TYPED_INITIAL_RECEIPT_VERSION
+            )
+            || (self.version != TYPED_INITIAL_RECEIPT_VERSION
+                && self.initial_replay_epoch.is_some())
+            || (self.version == TYPED_INITIAL_RECEIPT_VERSION
+                && (self.initial_replay_epoch.is_none()
+                    || self.initial_row_accounting.is_none()
+                    || self.compaction_epoch.is_some()
+                    || self.row_accounting.is_some()
+                    || self.custody_plan().is_some()))
+            || (self.version != ACCOUNTED_APPEND_RECEIPT_VERSION && self.row_accounting.is_some())
+            || (self.version == ACCOUNTED_APPEND_RECEIPT_VERSION
+                && (self.row_accounting.is_none()
+                    || self.initial_row_accounting.is_some()
+                    || self.compaction_epoch.is_some()
+                    || self.custody_plan().is_some()))
+            || (!matches!(
+                self.version,
+                ACCOUNTED_INITIAL_RECEIPT_VERSION | TYPED_INITIAL_RECEIPT_VERSION
+            ) && self.initial_row_accounting.is_some())
+            || (self.version == ACCOUNTED_INITIAL_RECEIPT_VERSION
+                && (self.initial_row_accounting.is_none() || self.custody_plan().is_some()))
+            || (self.version == RECEIPT_VERSION
+                && (self.compaction_epoch.is_some() || self.custody_plan().is_some()))
+            || (self.version == PROJECTION_RECEIPT_VERSION
+                && (self.compaction_epoch.is_none() || self.custody_plan().is_some()))
+            || (self.version == NATIVE_RECEIPT_VERSION
+                && (self.compaction_epoch.is_some()
+                    || self.terminal_handoff.is_some()
+                    || self
+                        .native_input
+                        .as_ref()
+                        .is_none_or(|p| p.source().kind() != CustodyReceiptKind::NativeInput)))
+            || (self.version == HANDOFF_RECEIPT_VERSION
+                && (self.compaction_epoch.is_some()
+                    || self.native_input.is_some()
+                    || self
+                        .terminal_handoff
+                        .as_ref()
+                        .is_none_or(|p| p.source().kind() != CustodyReceiptKind::TerminalHandoff)))
+            || self.digest
+                != digest_payload(
+                    &self.rows,
+                    self.compaction_epoch.as_ref(),
+                    self.custody_plan(),
+                    self.initial_row_accounting.as_ref(),
+                    self.row_accounting.as_ref(),
+                    self.initial_replay_epoch.as_ref(),
+                )?
+        {
+            return Err(TranscriptStoreError::invalid_state(
+                "transcript receipt identity is invalid",
+            ));
+        }
+        let entries = self
+            .rows
+            .iter()
+            .map(|row| decode_transcript_entry(row))
+            .collect::<Result<Vec<_>>>()?;
+        if let Some(native) = self.custody_plan() {
+            native.validate_rows(&entries)?;
+            if self.generation != native.source().message_sequence() {
+                return Err(TranscriptStoreError::invalid_state(
+                    "native transcript receipt generation changed",
+                ));
+            }
+        }
+        let mut batch = if let Some(initial) = &self.initial_replay_epoch {
+            TranscriptAppendBatch::initial_replay(initial.clone(), entries)?
+        } else {
+            match self.compaction_epoch.as_ref() {
+                Some(epoch) => TranscriptAppendBatch::initial_projection(epoch.clone(), entries)?,
+                None => TranscriptAppendBatch::rows(entries)?,
+            }
+        };
+        if let Some(accounting) = &self.initial_row_accounting {
+            batch = batch.with_initial_row_accounting(accounting.clone())?;
+        }
+        if let Some(accounting) = &self.row_accounting {
+            batch = batch.with_row_accounting(accounting.clone())?;
+        }
+        if batch.conversation_id() != self.conversation_id
+            || batch.first_sequence() != self.first_sequence
+        {
+            return Err(TranscriptStoreError::invalid_state(
+                "transcript receipt rows do not match identity",
+            ));
+        }
+        Ok(batch)
+    }
+
+    /// Validates projection ownership too, even when a caller needs only rows.
+    fn entries(&self) -> Result<Vec<TranscriptEntry>> {
+        Ok(self.batch()?.entries().to_vec())
+    }
+
+    /// Routes metadata-only ownership without relaxing numeric row identities.
+    fn filename(&self) -> String {
+        if let Some(native) = self.custody_plan() {
+            return custody::filename(
+                &self.conversation_id,
+                native.source().kind(),
+                &native.source().occurrence(),
+            );
+        }
+        if matches!(
+            self.version,
+            PROJECTION_RECEIPT_VERSION
+                | ACCOUNTED_INITIAL_RECEIPT_VERSION
+                | TYPED_INITIAL_RECEIPT_VERSION
+        ) && self.first_sequence == 0
+        {
+            return format!(
+                "{}-initial-{:020}.json",
+                self.conversation_id, self.generation
+            );
+        }
+        format!(
+            "{}-{:020}-{:020}.json",
+            self.conversation_id, self.first_sequence, self.generation
+        )
+    }
+
+    /// Borrows physical data only after version/kind validation at admission.
+    fn custody_plan(&self) -> Option<&CustodyAppendPlan> {
+        self.native_input
+            .as_ref()
+            .or(self.terminal_handoff.as_ref())
+    }
+
+    /// Identifies complete initial owners independently of physical row count.
+    fn has_initial_authority(&self) -> bool {
+        self.compaction_epoch.is_some()
+            || self.initial_row_accounting.is_some()
+            || self.initial_replay_epoch.is_some()
+    }
+}
+
+fn digest_rows(rows: &[String]) -> String {
+    let mut digest = Sha256::new();
+    for row in rows {
+        digest.update((row.len() as u64).to_be_bytes());
+        digest.update(row.as_bytes());
+    }
+    digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Preserves the v1 digest while binding v2 rows and complete epoch bytes to a
+/// separate domain. Empty metadata-only payloads still have full CID authority.
+fn digest_payload(
+    rows: &[String],
+    epoch: Option<&AgentCompactionEpoch>,
+    native: Option<&CustodyAppendPlan>,
+    accounting: Option<&super::InitialTranscriptRowAccounting>,
+    append_accounting: Option<&super::TranscriptAppendAccounting>,
+    initial_replay: Option<&super::replay_epoch::InitialReplayEpoch>,
+) -> Result<String> {
+    if let Some(initial) = initial_replay {
+        let mut digest = Sha256::new();
+        digest.update(b"mezzanine-initial-typed-replay-v7\0");
+        digest.update(digest_rows(rows).as_bytes());
+        for encoded in [serde_json::to_vec(initial), serde_json::to_vec(&accounting)] {
+            let encoded = encoded.map_err(|_| {
+                TranscriptStoreError::invalid_state("initial typed receipt encode failed")
+            })?;
+            digest.update((encoded.len() as u64).to_be_bytes());
+            digest.update(encoded);
+        }
+        return Ok(digest
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect());
+    }
+    if let Some(accounting) = append_accounting {
+        let encoded = serde_json::to_vec(accounting).map_err(|_| {
+            TranscriptStoreError::invalid_state("ordinary append accounting encode failed")
+        })?;
+        let mut digest = Sha256::new();
+        digest.update(b"mezzanine-transcript-append-accounting-v6\0");
+        digest.update(digest_rows(rows).as_bytes());
+        digest.update((encoded.len() as u64).to_be_bytes());
+        digest.update(encoded);
+        return Ok(digest
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect());
+    }
+    if let Some(accounting) = accounting {
+        let mut digest = Sha256::new();
+        digest.update(b"mezzanine-initial-transcript-accounting-v5\0");
+        digest.update(digest_rows(rows).as_bytes());
+        for encoded in [serde_json::to_vec(&epoch), serde_json::to_vec(accounting)] {
+            let encoded = encoded.map_err(|_| {
+                TranscriptStoreError::invalid_state(
+                    "initial transcript receipt accounting encode failed",
+                )
+            })?;
+            digest.update((encoded.len() as u64).to_be_bytes());
+            digest.update(encoded);
+        }
+        return Ok(digest
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect());
+    }
+    if let Some(native) = native {
+        let metadata = serde_json::to_vec(native).map_err(|_| {
+            TranscriptStoreError::invalid_state("native transcript receipt metadata encode failed")
+        })?;
+        let mut digest = Sha256::new();
+        digest.update(match native.source().kind() {
+            CustodyReceiptKind::NativeInput => {
+                b"mezzanine-native-transcript-append-v3\0".as_slice()
+            }
+            CustodyReceiptKind::TerminalHandoff => {
+                b"mezzanine-terminal-transcript-append-v4\0".as_slice()
+            }
+        });
+        digest.update(digest_rows(rows).as_bytes());
+        digest.update((metadata.len() as u64).to_le_bytes());
+        digest.update(metadata);
+        return Ok(digest
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect());
+    }
+    let Some(epoch) = epoch else {
+        return Ok(digest_rows(rows));
+    };
+    let encoded = serde_json::to_vec(epoch).map_err(|error| {
+        TranscriptStoreError::invalid_state(format!(
+            "transcript receipt projection encode failed: {error}"
+        ))
+    })?;
+    let mut digest = Sha256::new();
+    digest.update(b"mezzanine-initial-transcript-projection-v2\0");
+    digest.update(digest_rows(rows).as_bytes());
+    digest.update((encoded.len() as u64).to_be_bytes());
+    digest.update(encoded);
+    Ok(digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+/// Parses canonical filename routing identity without opening or trusting rows.
+/// Staging files are not accepted receipts; unknown names fail closed even in a
+/// scoped scan because they cannot safely be assigned to another lock owner.
+fn receipt_conversation_id(path: &Path) -> Result<Option<&str>> {
+    let invalid = || TranscriptStoreError::invalid_state("transcript receipt filename is invalid");
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(invalid)?;
+    let staging = name.ends_with(".json.tmp");
+    let name = if staging {
+        &name[..name.len() - 4]
+    } else {
+        name
+    };
+    let stem = name.strip_suffix(".json").ok_or_else(invalid)?;
+    if let Some((conversation, digest)) =
+        ["-native-", "-handoff-"].into_iter().find_map(|separator| {
+            stem.rsplit_once(separator).filter(|(_, hash)| {
+                hash.len() == 64
+                    && hash
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+        })
+        && digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        validate_conversation_id(conversation)?;
+        return Ok((!staging).then_some(conversation));
+    }
+    let (prefix, generation) = stem.rsplit_once('-').ok_or_else(invalid)?;
+    let (conversation_id, sequence) = prefix.rsplit_once('-').ok_or_else(invalid)?;
+    validate_conversation_id(conversation_id)?;
+    // Metadata-only ownership has its own explicit namespace. Numeric zero
+    // remains noncanonical, so legacy unknown-name fences are not weakened.
+    let numbers = if sequence == "initial" {
+        vec![generation]
+    } else {
+        vec![sequence, generation]
+    };
+    for number in numbers {
+        if number.len() != 20
+            || !number.bytes().all(|byte| byte.is_ascii_digit())
+            || number.parse::<u64>().ok().is_none_or(|value| value == 0)
+        {
+            return Err(invalid());
+        }
+    }
+    Ok((!staging).then_some(conversation_id))
+}
+
+impl AgentTranscriptStore {
+    fn append_receipt_directory(&self) -> PathBuf {
+        self.root.join(".append-receipts")
+    }
+
+    /// Enumerates paths only, without claiming any conversation's receipt content.
+    fn append_receipt_paths(&self) -> Result<Vec<PathBuf>> {
+        let directory = self.append_receipt_directory();
+        match fs::symlink_metadata(&directory) {
+            Ok(metadata) if metadata.file_type().is_dir() => {}
+            Ok(_) => {
+                return Err(TranscriptStoreError::invalid_state(
+                    "transcript receipt directory is not a real directory",
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        }
+        let mut paths = fs::read_dir(&directory)?
+            .map(|result| result.map(|entry| entry.path()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        paths.sort();
+        #[cfg(any(test, feature = "test-support"))]
+        self.wait_at_receipt_enumeration_barrier()?;
+        Ok(paths)
+    }
+
+    /// Reads only identities whose exact append locks the caller already owns.
+    /// Cooperative admission/settlement cannot remove a selected path while its
+    /// lock is held, so every selected stat/read error remains a hard failure.
+    fn read_locked_append_receipts(
+        &self,
+        conversation_ids: &[&str],
+    ) -> Result<Vec<(PathBuf, AppendReceipt, Vec<TranscriptEntry>)>> {
+        self.read_locked_append_receipts_at(conversation_ids, self.append_receipt_paths()?)
+    }
+
+    /// Reads the same captured inventory used for native staging admission.
+    /// Re-enumeration must not hide a selected path lost under its owner's lock.
+    fn read_locked_append_receipts_at(
+        &self,
+        conversation_ids: &[&str],
+        paths: Vec<PathBuf>,
+    ) -> Result<Vec<(PathBuf, AppendReceipt, Vec<TranscriptEntry>)>> {
+        paths
+            .into_iter()
+            .filter_map(|path| match receipt_conversation_id(&path) {
+                Ok(Some(id)) if conversation_ids.contains(&id) => Some(Ok(path)),
+                Ok(_) => None,
+                Err(error) => Some(Err(error)),
+            })
+            .map(|path| {
+                let path = path?;
+                if !fs::symlink_metadata(&path)?.file_type().is_file() {
+                    return Err(TranscriptStoreError::invalid_state(
+                        "transcript receipt is not a regular file",
+                    ));
+                }
+                let receipt: AppendReceipt = if custody::is_custody_filename(&path) {
+                    custody::read_data(&path)?
+                } else {
+                    serde_json::from_slice(&fs::read(&path)?).map_err(|error| {
+                        TranscriptStoreError::invalid_state(format!(
+                            "transcript receipt decode failed: {error}"
+                        ))
+                    })?
+                };
+                validate_conversation_id(&receipt.conversation_id)?;
+                if path
+                    .file_name()
+                    .is_none_or(|name| name != receipt.filename().as_str())
+                {
+                    return Err(TranscriptStoreError::invalid_state(
+                        "transcript receipt filename does not match identity",
+                    ));
+                }
+                let entries = receipt.entries()?;
+                Ok((path, receipt, entries))
+            })
+            .collect()
+    }
+
+    /// Captures a rolling recovery snapshot under each exact conversation lock.
+    /// Initial names provide lock routing only. Fresh enumeration after locking
+    /// omits benign prior retirement without ignoring errors on selected paths.
+    /// Locks are released here before recovery calls the locking append API.
+    fn read_append_receipts(&self) -> Result<Vec<(PathBuf, AppendReceipt, Vec<TranscriptEntry>)>> {
+        let mut conversation_ids = std::collections::BTreeSet::new();
+        for path in self.append_receipt_paths()? {
+            if let Some(id) = receipt_conversation_id(&path)? {
+                conversation_ids.insert(id.to_owned());
+            }
+        }
+        let mut receipts = Vec::new();
+        for id in conversation_ids {
+            let _lock = self.acquire_conversation_lock(&id)?;
+            receipts.extend(self.read_locked_append_receipts(&[&id])?);
+        }
+        Ok(receipts)
+    }
+
+    /// Gates one receipt scan on this handle or its clones, without global state.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn gate_next_receipt_enumeration_for_tests(
+        &self,
+        observed: std::sync::mpsc::Sender<()>,
+        resume: std::sync::mpsc::Receiver<()>,
+    ) {
+        *self.receipt_enumeration_barrier.lock().unwrap() =
+            Some(ReceiptEnumerationBarrier { observed, resume });
+    }
+
+    /// Consumes the per-store handshake without retaining its mutex while paused.
+    #[cfg(any(test, feature = "test-support"))]
+    fn wait_at_receipt_enumeration_barrier(&self) -> Result<()> {
+        let barrier = self
+            .receipt_enumeration_barrier
+            .lock()
+            .map_err(|_| {
+                TranscriptStoreError::invalid_state("receipt enumeration test barrier poisoned")
+            })?
+            .take();
+        if let Some(barrier) = barrier {
+            barrier.observed.send(()).map_err(|_| {
+                TranscriptStoreError::invalid_state(
+                    "receipt enumeration test observer disconnected",
+                )
+            })?;
+            barrier
+                .resume
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .map_err(|error| {
+                    TranscriptStoreError::invalid_state(format!(
+                        "receipt enumeration test barrier failed: {error}"
+                    ))
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Refuses a saved fork while either locked identity has retained receipt
+    /// ownership. This is only an admission fence: the existing persistence
+    /// owner must settle accepted rows, and no receipt is replayed or retired.
+    pub(super) fn ensure_fork_receipts_settled(&self, source: &str, target: &str) -> Result<()> {
+        let paths = self.append_receipt_paths()?;
+        if self.has_custody_staging_paths(source, None, &paths)?
+            || self.has_custody_staging_paths(target, None, &paths)?
+        {
+            return Err(TranscriptStoreError::conflict(
+                "saved fork requires native staging to settle",
+            ));
+        }
+        for (_, receipt, _) in self.read_locked_append_receipts_at(&[source, target], paths)? {
+            if receipt.conversation_id == source || receipt.conversation_id == target {
+                return Err(TranscriptStoreError::conflict(
+                    "saved fork requires source and target append receipts to settle",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks only recovery owners overlapping a physical source prefix. The
+    /// caller holds this exact conversation's append lease; later-only receipt
+    /// ownership cannot block verification of an earlier original source.
+    /// Undecoded native staging conservatively fences every prefix.
+    pub(super) fn prefix_has_pending_append_receipts(
+        &self,
+        conversation_id: &str,
+        through: u64,
+        _lease: &fs::File,
+    ) -> Result<bool> {
+        let paths = self.append_receipt_paths()?;
+        if self.has_custody_staging_paths(conversation_id, None, &paths)? {
+            return Ok(true);
+        }
+        Ok(self
+            .read_locked_append_receipts_at(&[conversation_id], paths)?
+            .iter()
+            .any(|(_, receipt, rows)| {
+                receipt.conversation_id == conversation_id
+                    && (rows.first().is_some_and(|row| row.sequence <= through)
+                        || (rows.is_empty() && receipt.has_initial_authority()))
+            }))
+    }
+
+    /// Ordinary producers cannot fill the native row's reserved position or
+    /// publish a later suffix before original-root c1 settlement. Only the
+    /// native worker's private lease methods may complete that canonical owner.
+    /// Every caller already holds the conversation's actual mutation lock.
+    pub(super) fn ensure_custody_receipts_settled_locked(
+        &self,
+        conversation_id: &str,
+    ) -> Result<()> {
+        let paths = self.append_receipt_paths()?;
+        if self.has_custody_staging_paths(conversation_id, None, &paths)?
+            || self
+                .read_locked_append_receipts_at(&[conversation_id], paths)?
+                .iter()
+                .any(|(_, receipt, _)| receipt.custody_plan().is_some())
+        {
+            return Err(TranscriptStoreError::conflict(
+                "canonical native input append remains unsettled",
+            )
+            .mark_local_transcript_precommit_retryable());
+        }
+        Ok(())
+    }
+
+    /// Reports retained append ownership under the exact conversation lease.
+    /// Failed child setup uses this fence before removing files: an accepted or
+    /// uncertain payload must remain available for checked recovery. Invalid
+    /// routing or damaged selected receipts are errors, never proof of absence.
+    pub fn has_unsettled_append_receipts(&self, conversation_id: &str) -> Result<bool> {
+        validate_conversation_id(conversation_id)?;
+        let _lease = self.acquire_conversation_lock(conversation_id)?;
+        self.has_unsettled_append_receipts_locked(conversation_id, &_lease)
+    }
+
+    /// Checks append ownership while the caller retains the ordinary mutation
+    /// lease. Native custody spans its preparation and canonical commit journals
+    /// under that same lease and must not recursively acquire it.
+    pub(super) fn has_unsettled_append_receipts_locked(
+        &self,
+        conversation_id: &str,
+        _lease: &fs::File,
+    ) -> Result<bool> {
+        let paths = self.append_receipt_paths()?;
+        Ok(
+            self.has_custody_staging_paths(conversation_id, None, &paths)?
+                || !self
+                    .read_locked_append_receipts_at(&[conversation_id], paths)?
+                    .is_empty(),
+        )
+    }
+
+    /// Allows an original native worker to own its exact canonical receipt
+    /// under the same mutation lease; every other recovery owner still fences it.
+    pub(super) fn has_foreign_custody_receipts_locked(
+        &self,
+        conversation: &str,
+        kind: CustodyReceiptKind,
+        occurrence: &[u8; 32],
+        _lease: &fs::File,
+    ) -> Result<bool> {
+        let paths = self.append_receipt_paths()?;
+        Ok(
+            self.has_custody_staging_paths(conversation, Some((kind, occurrence)), &paths)?
+                || self
+                    .read_locked_append_receipts_at(&[conversation], paths)?
+                    .iter()
+                    .any(|(_, receipt, _)| {
+                        receipt.custody_plan().is_none_or(|native| {
+                            native.source().kind() != kind
+                                || native.source().occurrence() != *occurrence
+                        })
+                    }),
+        )
+    }
+
+    /// Preserves ordinary row-only admission and its v1 recovery contract.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn accept_append_receipt(
+        &self,
+        entries: &[TranscriptEntry],
+        generation: u64,
+    ) -> Result<()> {
+        self.accept_transcript_append_receipt(
+            &TranscriptAppendBatch::rows(entries.to_vec())?,
+            generation,
+        )
+    }
+
+    /// Durably accepts all rows and optional initial authority in one owner.
+    /// Initial projections are published before success; failures leave their
+    /// complete receipt available for exact recovery rather than a partial ACK.
+    pub fn accept_transcript_append_receipt(
+        &self,
+        batch: &TranscriptAppendBatch,
+        generation: u64,
+    ) -> Result<()> {
+        initial_projection::require_supported_initial_projection(batch.initial_compaction_epoch())?;
+        let receipt = AppendReceipt::from_batch(batch, generation)?;
+        let _lock = self.acquire_conversation_lock(&receipt.conversation_id)?;
+        self.accept_prepared_transcript_receipt_locked(batch, &receipt, &_lock)
+    }
+
+    /// Admits the receipt prepared from this same immutable batch while its
+    /// caller retains the exact conversation lease. Never reacquires that lane.
+    pub(super) fn accept_prepared_transcript_receipt_locked(
+        &self,
+        batch: &TranscriptAppendBatch,
+        receipt: &AppendReceipt,
+        lease: &fs::File,
+    ) -> Result<()> {
+        initial_projection::require_supported_initial_projection(batch.initial_compaction_epoch())?;
+        self.retain_prepared_transcript_receipt_locked(batch, receipt, lease)?;
+        self.reconcile_initial_projection_locked(batch, lease)
+    }
+
+    /// Retains only the original immutable intent under its caller's lease.
+    /// Journal durability alone grants no initial-projection readiness or ACK.
+    fn retain_prepared_transcript_receipt_locked(
+        &self,
+        batch: &TranscriptAppendBatch,
+        receipt: &AppendReceipt,
+        _lease: &fs::File,
+    ) -> Result<()> {
+        let entries = batch.entries();
+        self.ensure_custody_receipts_settled_locked(&receipt.conversation_id)?;
+        // Admission must not leave a replayable receipt for a sequence that
+        // already belongs to different durable content. Check the complete
+        // archive off-actor so an older batch cannot hide behind a long tail.
+        let committed_count = match self.inspect(&receipt.conversation_id) {
+            Ok(durable) => {
+                let count = self.validate_restored_transcript(&receipt.conversation_id)?;
+                if entries.iter().any(|entry| {
+                    usize::try_from(entry.sequence - 1)
+                        .ok()
+                        .and_then(|index| durable.get(index))
+                        .is_some_and(|row| row != entry)
+                }) {
+                    return Err(TranscriptStoreError::conflict(
+                        "transcript receipt conflicts with durable contents",
+                    ));
+                }
+                count
+            }
+            Err(error) if error.kind() == TranscriptStoreErrorKind::NotFound => 0,
+            Err(error) => return Err(error),
+        };
+        let pending = self.read_locked_append_receipts(&[&receipt.conversation_id])?;
+        self.check_initial_projection_admission_locked(batch, &pending, committed_count)?;
+        self.check_ordinary_accounting_admission_locked(batch, &pending, committed_count)?;
+        let mut next_sequence = committed_count.checked_add(1).ok_or_else(|| {
+            TranscriptStoreError::invalid_state("transcript receipt sequence overflow")
+        })?;
+        let covered = pending
+            .iter()
+            .filter(|(_, existing, _)| existing.conversation_id == receipt.conversation_id)
+            .flat_map(|(_, _, rows)| rows.iter().map(|row| row.sequence))
+            .collect::<std::collections::BTreeSet<_>>();
+        if receipt.first_sequence > next_sequence {
+            for sequence in covered.range(next_sequence..receipt.first_sequence) {
+                if *sequence != next_sequence {
+                    break;
+                }
+                next_sequence = next_sequence.checked_add(1).ok_or_else(|| {
+                    TranscriptStoreError::invalid_state("transcript receipt sequence overflow")
+                })?;
+            }
+            if receipt.first_sequence > next_sequence {
+                return Err(TranscriptStoreError::invalid_state(
+                    "transcript receipt is waiting for an earlier entry",
+                ));
+            }
+        }
+        for (_, existing, rows) in pending {
+            if existing.conversation_id != receipt.conversation_id {
+                continue;
+            }
+            if existing.first_sequence == receipt.first_sequence
+                && existing.generation == receipt.generation
+            {
+                if rows == entries
+                    && existing.compaction_epoch == receipt.compaction_epoch
+                    && existing.initial_row_accounting == receipt.initial_row_accounting
+                    && existing.row_accounting == receipt.row_accounting
+                    && existing.initial_replay_epoch == receipt.initial_replay_epoch
+                {
+                    let directory = self.append_receipt_directory();
+                    set_private_dir_permissions(&directory)?;
+                    set_private_file_permissions(&directory.join(existing.filename()))?;
+                    fs::File::open(&directory)?.sync_all()?;
+                    fs::File::open(&self.root)?.sync_all()?;
+                    return Ok(());
+                }
+                return Err(TranscriptStoreError::conflict(
+                    "transcript receipt identity changed",
+                ));
+            }
+            if receipt.compaction_epoch.is_some()
+                && existing.compaction_epoch.is_some()
+                && receipt.compaction_epoch != existing.compaction_epoch
+            {
+                return Err(TranscriptStoreError::conflict(
+                    "transcript receipts claim different initial projections",
+                ));
+            }
+            if rows.iter().any(|row| {
+                entries
+                    .iter()
+                    .any(|entry| row.sequence == entry.sequence && row != entry)
+            }) {
+                return Err(TranscriptStoreError::conflict(
+                    "transcript receipt overlaps conflicting content",
+                ));
+            }
+        }
+        let directory = self.append_receipt_directory();
+        fs::create_dir_all(&directory)?;
+        set_private_dir_permissions(&directory)?;
+        let path = directory.join(receipt.filename());
+        let temporary = path.with_extension("json.tmp");
+        match fs::symlink_metadata(&temporary) {
+            Ok(metadata) if metadata.file_type().is_file() => fs::remove_file(&temporary)?,
+            Ok(_) => {
+                return Err(TranscriptStoreError::invalid_state(
+                    "transcript receipt staging path is not a regular file",
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let bytes = serde_json::to_vec(&receipt).map_err(|error| {
+            TranscriptStoreError::invalid_state(format!(
+                "transcript receipt encode failed: {error}"
+            ))
+        })?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(&temporary)?;
+        set_private_file_permissions(&temporary)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        fs::rename(&temporary, &path)?;
+        fs::File::open(&directory)?.sync_all()?;
+        fs::File::open(&self.root)?.sync_all()?;
+        Ok(())
+    }
+
+    /// Seeds a genuine historical selective intent through the original journal
+    /// encoder/owner for migration tests. It never publishes, settles or grants
+    /// actor readiness, and is unavailable to product callers.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn retain_legacy_initial_receipt_fixture(
+        &self,
+        batch: &TranscriptAppendBatch,
+        generation: u64,
+    ) -> Result<()> {
+        if initial_projection::require_supported_initial_projection(
+            batch.initial_compaction_epoch(),
+        )
+        .is_ok()
+        {
+            return Err(TranscriptStoreError::invalid_args(
+                "historical receipt fixture requires selective state",
+            ));
+        }
+        let receipt = AppendReceipt::from_batch(batch, generation)?;
+        let lease = self.acquire_conversation_lock(&receipt.conversation_id)?;
+        self.retain_prepared_transcript_receipt_locked(batch, &receipt, &lease)
+    }
+
+    /// Returns exact pending rows in chronological order for recovery tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pending_append_receipts(&self) -> Result<Vec<Vec<TranscriptEntry>>> {
+        let mut receipts = self.read_append_receipts()?;
+        receipts.sort_by(|left, right| {
+            (
+                &left.1.conversation_id,
+                left.1.first_sequence,
+                left.1.generation,
+            )
+                .cmp(&(
+                    &right.1.conversation_id,
+                    right.1.first_sequence,
+                    right.1.generation,
+                ))
+        });
+        Ok(receipts.into_iter().map(|(_, _, rows)| rows).collect())
+    }
+
+    /// Reconciles accepted batches with the durable archive off the actor.
+    /// Failure leaves the receipt available for a later checked recovery.
+    pub fn recover_append_receipts(&self) -> Result<()> {
+        let receipts = self
+            .read_append_receipts()?
+            .into_iter()
+            .filter(|(_, receipt, _)| receipt.custody_plan().is_none())
+            .collect::<Vec<_>>();
+        self.preflight_append_recovery(&receipts)?;
+        self.replay_append_receipts(receipts)
+    }
+
+    /// Checks the entire selected recovery inventory before replay writes rows.
+    fn preflight_append_recovery(
+        &self,
+        receipts: &[(PathBuf, AppendReceipt, Vec<TranscriptEntry>)],
+    ) -> Result<()> {
+        self.preflight_initial_projection_receipts(receipts)?;
+        let claimed = self.preflight_ordinary_accounting_receipts(receipts)?;
+        // Detect conflicting committed history across every conversation
+        // before replay mutates any archive. The append path repeats these
+        // checks under its conversation lock when it actually writes.
+        for conversation_id in receipts
+            .iter()
+            .map(|(_, receipt, _)| receipt.conversation_id.as_str())
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            let committed_count = match self.inspect(conversation_id) {
+                Ok(durable) => {
+                    let count = self.validate_restored_transcript(conversation_id)?;
+                    for row in durable {
+                        if claimed
+                            .get(&(conversation_id, row.sequence))
+                            .is_some_and(|expected| **expected != row)
+                        {
+                            return Err(TranscriptStoreError::conflict(
+                                "transcript recovery receipt conflicts with durable contents",
+                            ));
+                        }
+                    }
+                    count
+                }
+                Err(error) if error.kind() == TranscriptStoreErrorKind::NotFound => 0,
+                Err(error) => return Err(error),
+            };
+            let mut next = committed_count.checked_add(1).ok_or_else(|| {
+                TranscriptStoreError::invalid_state("transcript recovery sequence overflow")
+            })?;
+            for (&(_, sequence), _) in
+                claimed.range((conversation_id, next)..=(conversation_id, u64::MAX))
+            {
+                if sequence != next {
+                    return Err(TranscriptStoreError::invalid_state(
+                        "transcript recovery receipts are missing an earlier entry",
+                    ));
+                }
+                next = next.checked_add(1).ok_or_else(|| {
+                    TranscriptStoreError::invalid_state("transcript recovery sequence overflow")
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Replays only inventories already checked by the caller's recovery policy.
+    fn replay_append_receipts(
+        &self,
+        receipts: Vec<(PathBuf, AppendReceipt, Vec<TranscriptEntry>)>,
+    ) -> Result<()> {
+        let mut receipts = receipts
+            .into_iter()
+            .map(|(_, receipt, entries)| (receipt, entries))
+            .collect::<Vec<_>>();
+        receipts.sort_by(|left, right| {
+            (
+                &left.0.conversation_id,
+                left.0.first_sequence,
+                left.0.generation,
+            )
+                .cmp(&(
+                    &right.0.conversation_id,
+                    right.0.first_sequence,
+                    right.0.generation,
+                ))
+        });
+        for (receipt, _) in receipts {
+            let batch = receipt.batch()?;
+            if initial_projection::require_supported_initial_projection(
+                batch.initial_compaction_epoch(),
+            )
+            .is_err()
+            {
+                // Full-snapshot preflight and settlement both require the exact
+                // original complete old publication; never republish its format.
+                self.settle_transcript_append_receipt(&batch, receipt.generation)?;
+                continue;
+            }
+            if batch.row_accounting().is_some() {
+                self.commit_accounted_transcript_batch(&batch, receipt.generation)?;
+                continue;
+            }
+            self.accept_transcript_append_receipt(&batch, receipt.generation)?;
+            if !batch.has_initial_authority() {
+                self.append_many(batch.entries())?;
+            }
+            self.settle_transcript_append_receipt(&batch, receipt.generation)?;
+        }
+        Ok(())
+    }
+
+    /// Retires only a matching durable receipt after exact archive reconciliation.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn settle_append_receipt(
+        &self,
+        entries: &[TranscriptEntry],
+        generation: u64,
+    ) -> Result<()> {
+        self.settle_transcript_append_receipt(
+            &TranscriptAppendBatch::rows(entries.to_vec())?,
+            generation,
+        )
+    }
+
+    /// Retires only the exact complete payload after rows and initial authority
+    /// are proven durable. Missing receipts require the same idempotence proof.
+    pub fn settle_transcript_append_receipt(
+        &self,
+        batch: &TranscriptAppendBatch,
+        generation: u64,
+    ) -> Result<()> {
+        let receipt = AppendReceipt::from_batch(batch, generation)?;
+        let _lock = self.acquire_conversation_lock(&receipt.conversation_id)?;
+        self.settle_prepared_transcript_receipt_locked(batch, &receipt, &_lock)
+    }
+
+    /// Retires the same prepared payload under an already-held source lease.
+    /// Raw bytes, original placement and receipt identity are still verified.
+    pub(super) fn settle_prepared_transcript_receipt_locked(
+        &self,
+        batch: &TranscriptAppendBatch,
+        receipt: &AppendReceipt,
+        _lease: &fs::File,
+    ) -> Result<()> {
+        let entries = batch.entries();
+        let directory = self.append_receipt_directory();
+        match fs::symlink_metadata(&directory) {
+            Ok(metadata) if metadata.file_type().is_dir() => {}
+            Ok(_) => {
+                return Err(TranscriptStoreError::invalid_state(
+                    "transcript receipt directory is not a real directory",
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return self.verify_missing_append_receipt(batch);
+            }
+            Err(error) => return Err(error.into()),
+        }
+        let path = directory.join(receipt.filename());
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_file() => {}
+            Ok(_) => {
+                return Err(TranscriptStoreError::invalid_state(
+                    "transcript receipt is not a regular file",
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return self.verify_missing_append_receipt(batch);
+            }
+            Err(error) => return Err(error.into()),
+        }
+        let stored = fs::read(&path)?;
+        let actual: AppendReceipt = serde_json::from_slice(&stored).map_err(|error| {
+            TranscriptStoreError::invalid_state(format!(
+                "transcript receipt decode failed: {error}"
+            ))
+        })?;
+        if actual.version != receipt.version
+            || actual.conversation_id != receipt.conversation_id
+            || actual.first_sequence != receipt.first_sequence
+            || actual.generation != receipt.generation
+            || actual.digest != receipt.digest
+            || actual.batch()? != *batch
+        {
+            return Err(TranscriptStoreError::conflict(
+                "transcript receipt changed before settlement",
+            ));
+        }
+        // The receipt is the only recovery source until every row is proven
+        // durable. A partial or damaged archive must leave it replayable.
+        self.validate_restored_transcript(&receipt.conversation_id)?;
+        let archive = self.inspect(&receipt.conversation_id)?;
+        if entries.iter().any(|entry| {
+            usize::try_from(entry.sequence - 1)
+                .ok()
+                .and_then(|index| archive.get(index))
+                .is_none_or(|durable| durable != entry)
+        }) {
+            return Err(TranscriptStoreError::invalid_state(
+                "transcript receipt has uncommitted or conflicting rows",
+            ));
+        }
+        self.verify_initial_projection_committed_locked(batch)?;
+        self.verify_ordinary_accounting_committed_locked(batch)?;
+        fs::remove_file(&path)?;
+        fs::File::open(&directory)?.sync_all()?;
+        Ok(())
+    }
+
+    /// Treats an absent receipt as an idempotent late settlement only when the
+    /// entire exact batch is already committed in a valid archive.
+    fn verify_missing_append_receipt(&self, batch: &TranscriptAppendBatch) -> Result<()> {
+        let entries = batch.entries();
+        let conversation_id = batch.conversation_id();
+        self.validate_restored_transcript(conversation_id)?;
+        let archive = self.inspect(conversation_id)?;
+        if entries.iter().any(|entry| {
+            usize::try_from(entry.sequence - 1)
+                .ok()
+                .and_then(|index| archive.get(index))
+                != Some(entry)
+        }) {
+            return Err(TranscriptStoreError::invalid_state(
+                "missing transcript receipt has uncommitted or conflicting rows",
+            ));
+        }
+        self.verify_initial_projection_committed_locked(batch)?;
+        self.verify_ordinary_accounting_committed_locked(batch)?;
+        Ok(())
+    }
+}

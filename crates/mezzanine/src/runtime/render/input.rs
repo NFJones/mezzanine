@@ -1107,8 +1107,13 @@ impl RuntimeSessionService {
         let history = match self.persistence.transcript_store() {
             Some(store) => match store.structured_prompt_history(&session_id) {
                 Ok(history) => history,
-                Err(error) if error.kind() == crate::error::MezErrorKind::NotFound => Vec::new(),
-                Err(error) => return Err(error),
+                Err(error)
+                    if crate::error::MezErrorKind::from(error.kind())
+                        == crate::error::MezErrorKind::NotFound =>
+                {
+                    Vec::new()
+                }
+                Err(error) => return Err(error.into()),
             },
             None => Vec::new(),
         };

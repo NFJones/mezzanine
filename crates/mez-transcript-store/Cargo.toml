@@ -18,7 +18,21 @@ mez-mux = { path = "../mez-mux", version = "0.5.1" }
 mez-sqlite = { path = "../mez-sqlite", version = "0.5.1" }
 mez-terminal = { path = "../mez-terminal", version = "0.5.1" }
 rusqlite = { version = "0.40", features = ["bundled"] }
+rustix = { version = "1.1", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
+tar = { version = "0.4", default-features = false }
 thiserror = "2"
+libc = "0.2"
+tokio = { version = "1", features = ["rt"] }
+zstd = "0.13"
+
+[features]
+# Exposes the repository's deterministic fault-injection and work-counter hooks to
+# the product crate's own tests without compiling them into a normal build.
+test-support = []
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+rand = "0.10"

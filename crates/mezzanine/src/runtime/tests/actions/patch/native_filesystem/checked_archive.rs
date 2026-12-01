@@ -113,7 +113,10 @@ fn native_filesystem_checked_archive_requires_actual_checked_admission() {
     assert!(source.accepted());
     match store.inspect(&fixture.turn.conversation_id) {
         Ok(rows) => assert!(rows.is_empty()),
-        Err(error) => assert_eq!(error.kind(), crate::error::MezErrorKind::NotFound),
+        Err(error) => assert_eq!(
+            crate::error::MezErrorKind::from(error.kind()),
+            crate::error::MezErrorKind::NotFound
+        ),
     }
     assert!(fixture.service.claim_bookkeeping_candidates().is_empty());
     assert!(Arc::ptr_eq(

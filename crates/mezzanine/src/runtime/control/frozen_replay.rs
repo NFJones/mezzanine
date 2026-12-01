@@ -221,7 +221,7 @@ impl RuntimeFrozenReplayHistory {
             MezError::invalid_state("frozen fork has no original canonical source")
         })?;
         let source = match &self.0.memory {
-            Some(Ok(source)) => source.fork_source(&owner),
+            Some(Ok(source)) => source.fork_source(&owner).map_err(MezError::from),
             Some(Err((kind, diagnostic))) => Err(MezError::new(*kind, diagnostic.clone())),
             None => {
                 let source = self.0.history.source.as_deref();
@@ -231,14 +231,18 @@ impl RuntimeFrozenReplayHistory {
                     source.and_then(|source| source.replay.as_deref()),
                     None,
                     source.map_or(&[], RuntimeAgentHistorySource::original_rows),
-                )?
+                )
+                .map_err(MezError::from)?
                 .fork_source(&owner)
+                .map_err(MezError::from)
             }
         }?;
         // Model-only reconstruction has no current trusted policy slots. Keep
         // the separate original accounting snapshot, including an explicit
         // empty baseline, in the bundle consumed by both copy transactions.
-        source.with_stable_records(self.0.history.records.stable_records_for_copy()?)
+        source
+            .with_stable_records(self.0.history.records.stable_records_for_copy()?)
+            .map_err(MezError::from)
     }
 
     /// Freezes descriptive lifecycle and accounting before the worker can run.
@@ -318,7 +322,12 @@ impl RuntimeFrozenReplayHistory {
                 .map_or(&[], RuntimeAgentHistorySource::original_rows),
         )
         .map(Arc::new)
-        .map_err(|error| (error.kind(), error.message().to_owned()));
+        .map_err(|error| {
+            (
+                crate::error::MezErrorKind::from(error.kind()),
+                error.message().to_owned(),
+            )
+        });
         let (records, blocks) = super::context_records::RuntimeContextRecords::from_replay_owner(
             conversation.clone(),
             owner,

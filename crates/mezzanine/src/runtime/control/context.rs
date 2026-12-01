@@ -174,7 +174,10 @@ impl RuntimeAgentHistoryEpochWork {
             epoch,
             &owner,
             &suffix,
-            RuntimeContextRecords::import_legacy_prefix_backing,
+            |snapshot| {
+                RuntimeContextRecords::import_legacy_prefix_backing(snapshot)
+                    .map_err(crate::error::MezError::into_transcript_store_error)
+            },
         )?;
         Ok(true)
     }
@@ -225,7 +228,7 @@ pub(crate) fn execute_runtime_agent_history_epoch_work(
             );
             let records = history.records.committed_row_records(snapshot)?;
             work.freeze_pinned_prefix(snapshot, &mut history)?;
-            Ok((history, records))
+            Ok::<_, crate::error::MezError>((history, records))
         },
     )?;
     if work.normalize_captured_prefix(&snapshot)? {
@@ -597,7 +600,7 @@ impl RuntimeAgentPromptHistoryWork {
             |_| None,
             |snapshot| {
                 if snapshot.replay.is_none() {
-                    return Ok((None, Vec::new()));
+                    return Ok::<_, crate::error::MezError>((None, Vec::new()));
                 }
                 let history = runtime_agent_history_epoch_from_snapshot(
                     work.inputs.clone(),
@@ -729,7 +732,7 @@ impl RuntimeAgentPromptHistoryWork {
                 );
                 let records = transcript.records.committed_row_records(snapshot)?;
                 work.freeze_pinned_prefix(snapshot, &mut transcript)?;
-                Ok(((rows, epoch, transcript), records))
+                Ok::<_, crate::error::MezError>(((rows, epoch, transcript), records))
             },
         )?;
         if work.normalize_captured_prefix(&snapshot)? {

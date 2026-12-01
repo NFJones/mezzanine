@@ -525,7 +525,8 @@ async fn runtime_completion_ineligible_progress_refusal_quiesces_then_reactivate
         raw.as_ref().is_ok_and(|rows| rows.is_empty())
             || raw
                 .as_ref()
-                .is_err_and(|error| error.kind() == crate::error::MezErrorKind::NotFound),
+                .is_err_and(|error| crate::error::MezErrorKind::from(error.kind())
+                    == crate::error::MezErrorKind::NotFound),
         "late presentation backend must not archive original runtime-only model rows: {raw:?}"
     );
     let recovered = fixture

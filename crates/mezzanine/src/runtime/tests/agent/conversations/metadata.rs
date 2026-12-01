@@ -512,7 +512,7 @@ fn runtime_agent_shell_fork_rolls_back_post_persistence_setup_failure() {
     let transcript_error = transcript_store.inspect("fork-target").unwrap_err();
     assert_eq!(
         transcript_error.kind(),
-        crate::error::MezErrorKind::NotFound
+        mez_transcript_store::TranscriptStoreErrorKind::NotFound
     );
     assert!(
         transcript_store

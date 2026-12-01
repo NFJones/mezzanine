@@ -537,7 +537,23 @@ impl From<mez_transcript_store::TranscriptStoreError> for MezError {
         };
         let mut converted = Self::new(kind, error.message());
         converted.io_kind = error.io_kind();
+        converted.local_transcript_precommit_retryable =
+            error.local_transcript_precommit_retryable();
         converted
+    }
+}
+
+impl From<mez_transcript_store::TranscriptStoreErrorKind> for MezErrorKind {
+    fn from(kind: mez_transcript_store::TranscriptStoreErrorKind) -> Self {
+        use mez_transcript_store::TranscriptStoreErrorKind as Store;
+        match kind {
+            Store::InvalidArgs => Self::InvalidArgs,
+            Store::InvalidState => Self::InvalidState,
+            Store::Conflict => Self::Conflict,
+            Store::NotFound => Self::NotFound,
+            Store::Forbidden => Self::Forbidden,
+            Store::Io => Self::Io,
+        }
     }
 }
 
@@ -736,6 +752,24 @@ struct ProviderErrorEvidence {
 }
 
 impl MezError {
+    /// Preserves this failure's classification when a repository callback must
+    /// return the store's own error type at its boundary.
+    pub(crate) fn into_transcript_store_error(self) -> mez_transcript_store::TranscriptStoreError {
+        use mez_transcript_store::TranscriptStoreErrorKind as Store;
+        let kind = match self.kind {
+            MezErrorKind::InvalidArgs => Store::InvalidArgs,
+            MezErrorKind::Conflict => Store::Conflict,
+            MezErrorKind::NotFound => Store::NotFound,
+            MezErrorKind::Forbidden => Store::Forbidden,
+            MezErrorKind::Io => Store::Io,
+            // Configuration, rate-limit and budget refusals have no narrower
+            // repository classification; they remain invalid state there.
+            _ => Store::InvalidState,
+        };
+        mez_transcript_store::TranscriptStoreError::new_with_io(kind, self.message, self.io_kind)
+            .with_local_transcript_precommit_retryable(self.local_transcript_precommit_retryable)
+    }
+
     /// Runs the new operation for this subsystem.
     ///
     /// The function keeps parsing, state changes, and error propagation in
@@ -912,17 +946,6 @@ impl MezError {
         &self,
     ) -> Option<&crate::security::sandbox::SandboxLifecycleFailure> {
         self.sandbox_lifecycle_failure.as_deref()
-    }
-
-    /// Marks a transcript failure proven to precede any durable append.
-    pub(crate) fn mark_local_transcript_precommit_retryable(mut self) -> Self {
-        self.local_transcript_precommit_retryable = true;
-        self
-    }
-
-    /// Whether retrying only the local append cannot duplicate a partial write.
-    pub(crate) fn local_transcript_precommit_retryable(&self) -> bool {
-        self.local_transcript_precommit_retryable
     }
 
     /// Attach sanitized provider response text for runtime failure handling.

@@ -36,7 +36,7 @@ impl PreparedNativeCustodyContext {
     }
     /// Revalidates the retained private original through cancellable startup.
     pub(crate) fn revalidate(&self) -> Result<()> {
-        self.origin.revalidate()
+        self.origin.revalidate().map_err(MezError::from)
     }
     /// Borrows only requested native endpoints, never raw socket registrations.
     pub(crate) fn agents(&self) -> impl Iterator<Item = &str> {
@@ -95,7 +95,7 @@ impl PreparedNativeCustodyContext {
         runtime: &mut RuntimeSessionService,
         bindings: &[MessageRecoveredNativeBinding],
     ) -> Result<()> {
-        self.origin.revalidate()?;
+        self.origin.revalidate().map_err(MezError::from)?;
         self.validate_runtime(runtime)?;
         for binding in bindings {
             if !self.bindings.iter().any(|b| {
@@ -134,6 +134,7 @@ impl RuntimeSessionService {
             .cloned_transcript_store()
             .ok_or_else(changed)?
             .initialize_native_session_metadata(self.session().id.as_str())
+            .map_err(MezError::from)
     }
 
     /// Hydrates private original contexts without publishing fresh epoch bytes.

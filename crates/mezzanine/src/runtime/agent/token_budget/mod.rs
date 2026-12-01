@@ -295,6 +295,7 @@ impl RuntimeBudgetMembershipWork {
                         })?;
                         self.transcripts
                             .validate_native_budget_anchor(&parent, &owner)
+                            .map_err(MezError::from)
                     })();
                     if let Err(error) = validation {
                         // No mutation has been attempted by this worker. A prior

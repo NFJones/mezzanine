@@ -358,7 +358,7 @@ impl RuntimeSessionService {
                 Err(error) => {
                     return RuntimeRecordBrowserRefreshOutcome::Failed {
                         message: error.message().to_string(),
-                        kind: error.kind(),
+                        kind: MezErrorKind::from(error.kind()),
                     };
                 }
             };
@@ -619,7 +619,7 @@ impl RuntimeSessionService {
             Err(error) => {
                 return RuntimeRecordBrowserRefreshOutcome::Failed {
                     message: error.message().to_string(),
-                    kind: error.kind(),
+                    kind: MezErrorKind::from(error.kind()),
                 };
             }
         };

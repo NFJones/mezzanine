@@ -1578,7 +1578,9 @@ impl RuntimeSessionService {
         let Some(store) = self.persistence.cloned_transcript_store() else {
             return Ok(None);
         };
-        store.user_objective(&state.parent_conversation_id)
+        store
+            .user_objective(&state.parent_conversation_id)
+            .map_err(MezError::from)
     }
 
     /// Injects user steering input into the currently running pane turn.

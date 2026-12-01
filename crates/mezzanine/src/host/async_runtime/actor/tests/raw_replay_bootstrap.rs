@@ -88,7 +88,7 @@ async fn raw_replay_bootstrap_owns_first_prompt_before_provider_work() {
     let (fixture, service, conversation, turn, _) = fresh(false);
     assert_eq!(
         fixture.store.inspect(&conversation).unwrap_err().kind(),
-        crate::MezErrorKind::NotFound
+        mez_transcript_store::TranscriptStoreErrorKind::NotFound
     );
     assert!(
         fixture
@@ -160,7 +160,7 @@ async fn raw_replay_bootstrap_protected_first_source_queues_no_compactor() {
         );
         assert_eq!(
             fixture.store.inspect(&conversation).unwrap_err().kind(),
-            crate::MezErrorKind::NotFound
+            mez_transcript_store::TranscriptStoreErrorKind::NotFound
         );
         assert!(
             fixture
@@ -413,7 +413,7 @@ async fn first_saved_head_uses_actual_raw_producer(pending_append: bool) {
         );
         assert_eq!(
             fixture.store.inspect(&conversation).unwrap_err().kind(),
-            crate::MezErrorKind::NotFound
+            mez_transcript_store::TranscriptStoreErrorKind::NotFound
         );
         Vec::new()
     } else {
@@ -1218,7 +1218,7 @@ async fn raw_replay_bootstrap_no_store_terminal_preserves_initial_owned_body() {
     assert!(owner.head().is_none());
     assert_eq!(
         fixture.store.inspect(&conversation).unwrap_err().kind(),
-        crate::MezErrorKind::NotFound
+        mez_transcript_store::TranscriptStoreErrorKind::NotFound
     );
     assert!(
         fixture

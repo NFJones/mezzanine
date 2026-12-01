@@ -22,7 +22,7 @@ async fn retirement_actor_settles_actual_ended_native_slot_without_input_or_ack(
             .inspect(&turn.conversation_id)
             .unwrap_err()
             .kind(),
-        crate::error::MezErrorKind::NotFound
+        mez_transcript_store::TranscriptStoreErrorKind::NotFound
     );
     assert!(
         actor
@@ -71,7 +71,7 @@ async fn retirement_actor_settles_actual_ended_native_slot_without_input_or_ack(
             .inspect(&turn.conversation_id)
             .unwrap_err()
             .kind(),
-        crate::error::MezErrorKind::NotFound
+        mez_transcript_store::TranscriptStoreErrorKind::NotFound
     );
     let store =
         MmpCustodyStore::open_existing(&fixture.path, "original-session", Default::default())

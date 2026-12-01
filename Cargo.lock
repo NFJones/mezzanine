@@ -2886,16 +2886,22 @@ dependencies = [
 name = "mez-transcript-store"
 version = "0.5.1"
 dependencies = [
+ "libc",
  "mez-agent",
  "mez-core",
  "mez-mux",
  "mez-sqlite",
  "mez-terminal",
+ "rand 0.10.2",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.11.0",
+ "tar",
  "thiserror 2.0.20",
+ "tokio",
+ "zstd",
 ]
 
 [[package]]

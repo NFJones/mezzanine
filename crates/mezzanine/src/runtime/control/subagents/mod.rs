@@ -959,12 +959,15 @@ impl RuntimeSessionService {
                         parent_conversation_id,
                         objective,
                         child_scope.clone(),
-                    ),
-                (Some(store), None) => store.save_subagent_conversation_contract(
-                    &child_conversation_id,
-                    lineage,
-                    child_allowed_actions.clone(),
-                ),
+                    )
+                    .map_err(MezError::from),
+                (Some(store), None) => store
+                    .save_subagent_conversation_contract(
+                        &child_conversation_id,
+                        lineage,
+                        child_allowed_actions.clone(),
+                    )
+                    .map_err(MezError::from),
                 (None, Some(_)) => Err(MezError::invalid_state(
                     "persistent subagent spawn requires transcript persistence",
                 )),
@@ -1091,11 +1094,13 @@ impl RuntimeSessionService {
                 None
             };
             if let Some(store) = self.persistence.cloned_transcript_store()
-                && let Err(error) = store.save_conversation_model_identity(
-                    &child_conversation_id,
-                    &profile_name,
-                    selection.as_ref(),
-                )
+                && let Err(error) = store
+                    .save_conversation_model_identity(
+                        &child_conversation_id,
+                        &profile_name,
+                        selection.as_ref(),
+                    )
+                    .map_err(MezError::from)
             {
                 cleanup(self, None);
                 return Err(error);

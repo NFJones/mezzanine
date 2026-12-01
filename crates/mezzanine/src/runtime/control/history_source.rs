@@ -556,9 +556,11 @@ impl RuntimeAgentHistorySource {
                     &work.store,
                     owner.ok_or_else(|| {
                         MezError::invalid_state("raw source lost its canonical owner")
+                            .into_transcript_store_error()
                     })?,
                     rows.clone(),
                 )
+                .map_err(MezError::from)
             });
             match capture {
                 Ok(source) => Some(Arc::new(source)),

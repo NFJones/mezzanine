@@ -119,8 +119,13 @@ pub(crate) fn read_direct_resume(
         .flatten();
     let prompt_history = match store.structured_prompt_history(&conversation_id) {
         Ok(history) => history,
-        Err(error) if error.kind() == crate::error::MezErrorKind::NotFound => Vec::new(),
-        Err(error) => return Err(error),
+        Err(error)
+            if crate::error::MezErrorKind::from(error.kind())
+                == crate::error::MezErrorKind::NotFound =>
+        {
+            Vec::new()
+        }
+        Err(error) => return Err(error.into()),
     };
     let presentation_lock = if projection_work.is_some() {
         Some(std::sync::Arc::new(snapshot_lock))

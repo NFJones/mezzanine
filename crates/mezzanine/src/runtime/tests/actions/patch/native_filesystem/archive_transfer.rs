@@ -692,6 +692,9 @@ async fn native_filesystem_transfer_late_failed_backing_keeps_original_saved_tar
             row.content
                 .contains("Native patch completed; 1 confirmed file endpoint(s).")
         })),
-        Err(error) => assert_eq!(error.kind(), crate::error::MezErrorKind::NotFound),
+        Err(error) => assert_eq!(
+            crate::error::MezErrorKind::from(error.kind()),
+            crate::error::MezErrorKind::NotFound
+        ),
     }
 }

@@ -1442,8 +1442,10 @@ fn archived_native_result_count(
 ) -> crate::Result<usize> {
     let rows = match store.inspect(conversation) {
         Ok(rows) => rows,
-        Err(error) if error.kind() == crate::error::MezErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(error),
+        Err(error) if error.kind() == mez_transcript_store::TranscriptStoreErrorKind::NotFound => {
+            return Ok(0);
+        }
+        Err(error) => return Err(error.into()),
     };
     Ok(rows
         .iter()

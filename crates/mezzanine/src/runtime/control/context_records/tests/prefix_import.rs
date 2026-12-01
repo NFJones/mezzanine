@@ -197,10 +197,13 @@ fn legacy_prefix_normalization_rejects_stale_authority_and_raw_source() {
                 &fixture.epoch,
                 &fixture.owner,
                 &fixture.captured,
-                RuntimeContextRecords::import_legacy_prefix_backing,
+                RuntimeContextRecords::import_legacy_prefix_backing_store,
             )
             .unwrap_err();
-        assert_eq!(error.kind(), crate::MezErrorKind::Conflict);
+        assert_eq!(
+            error.kind(),
+            mez_transcript_store::TranscriptStoreErrorKind::Conflict
+        );
         assert_eq!(fixture.files(), before);
     }
 }
@@ -233,7 +236,7 @@ fn legacy_prefix_normalization_rejects_changed_projection_record() {
                 &fixture.epoch,
                 &altered,
                 &fixture.captured,
-                RuntimeContextRecords::import_legacy_prefix_backing,
+                RuntimeContextRecords::import_legacy_prefix_backing_store,
             )
             .unwrap_err();
         assert!(error.message().contains("original row record"), "{error}");
@@ -246,7 +249,7 @@ fn legacy_prefix_normalization_rejects_changed_projection_record() {
                 &fixture.epoch,
                 &fixture.owner,
                 &fixture.captured,
-                RuntimeContextRecords::import_legacy_prefix_backing,
+                RuntimeContextRecords::import_legacy_prefix_backing_store,
             )
             .unwrap();
     }
@@ -264,7 +267,7 @@ fn legacy_prefix_normalization_retry_requires_exact_frozen_proposal() {
             &fixture.epoch,
             &fixture.owner,
             &fixture.captured,
-            RuntimeContextRecords::import_legacy_prefix_backing,
+            RuntimeContextRecords::import_legacy_prefix_backing_store,
         )
         .unwrap();
     assert!(fixture.owner.execution_states().unwrap().is_empty());
@@ -294,10 +297,13 @@ fn legacy_prefix_normalization_retry_requires_exact_frozen_proposal() {
                 &fixture.epoch,
                 owner,
                 captured,
-                RuntimeContextRecords::import_legacy_prefix_backing,
+                RuntimeContextRecords::import_legacy_prefix_backing_store,
             )
             .unwrap_err();
-        assert_eq!(error.kind(), crate::MezErrorKind::Conflict);
+        assert_eq!(
+            error.kind(),
+            mez_transcript_store::TranscriptStoreErrorKind::Conflict
+        );
         assert_eq!(fixture.files(), before);
     }
     fixture
@@ -307,7 +313,7 @@ fn legacy_prefix_normalization_retry_requires_exact_frozen_proposal() {
             &fixture.epoch,
             &fixture.owner,
             &fixture.captured,
-            RuntimeContextRecords::import_legacy_prefix_backing,
+            RuntimeContextRecords::import_legacy_prefix_backing_store,
         )
         .unwrap();
     assert_eq!(fixture.files(), before);
@@ -332,7 +338,7 @@ fn legacy_prefix_normalization_preserves_ungrouped_execution_envelopes() {
                 &fixture.epoch,
                 &fixture.owner,
                 &fixture.captured,
-                RuntimeContextRecords::import_legacy_prefix_backing,
+                RuntimeContextRecords::import_legacy_prefix_backing_store,
             )
             .unwrap();
         let (_, cold) = AgentTranscriptStore::new(&fixture.directory.0)
@@ -372,7 +378,7 @@ fn legacy_prefix_normalization_preserves_flat_archive() {
             &fixture.epoch,
             &fixture.owner,
             &fixture.captured,
-            RuntimeContextRecords::import_legacy_prefix_backing,
+            RuntimeContextRecords::import_legacy_prefix_backing_store,
         )
         .unwrap();
     let (_, cold) = AgentTranscriptStore::new(&fixture.directory.0)
@@ -413,7 +419,7 @@ fn legacy_prefix_normalization_rejects_forged_compatibility_group() {
             &fixture.epoch,
             &altered,
             &fixture.captured,
-            RuntimeContextRecords::import_legacy_prefix_backing,
+            RuntimeContextRecords::import_legacy_prefix_backing_store,
         )
         .unwrap_err();
     assert!(
@@ -431,7 +437,7 @@ fn legacy_prefix_normalization_rejects_forged_compatibility_group() {
             &fixture.epoch,
             &fixture.owner,
             &fixture.captured,
-            RuntimeContextRecords::import_legacy_prefix_backing,
+            RuntimeContextRecords::import_legacy_prefix_backing_store,
         )
         .unwrap();
 }
@@ -463,7 +469,7 @@ fn legacy_prefix_normalization_rejects_forged_explicit_producer_interval() {
             &fixture.epoch,
             &altered,
             &fixture.captured,
-            RuntimeContextRecords::import_legacy_prefix_backing,
+            RuntimeContextRecords::import_legacy_prefix_backing_store,
         )
         .unwrap_err();
     assert!(error.message().contains("producer lifecycle"), "{error}");
@@ -475,7 +481,7 @@ fn legacy_prefix_normalization_rejects_forged_explicit_producer_interval() {
             &fixture.epoch,
             &fixture.owner,
             &fixture.captured,
-            RuntimeContextRecords::import_legacy_prefix_backing,
+            RuntimeContextRecords::import_legacy_prefix_backing_store,
         )
         .unwrap();
 }

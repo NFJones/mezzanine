@@ -614,24 +614,29 @@ impl RuntimeSubagentForkSnapshot {
                     .ok_or_else(|| MezError::conflict("fork selective end precedes raw source"))?;
             }
             Some(
-                crate::storage::transcript::TranscriptAppendBatch::initial_projection(epoch, rows)?,
+                crate::storage::transcript::TranscriptAppendBatch::initial_projection(epoch, rows)
+                    .map_err(MezError::from)?,
             )
         } else if rows.is_empty() {
             None
         } else {
-            Some(crate::storage::transcript::TranscriptAppendBatch::rows(
-                rows,
-            )?)
+            Some(
+                crate::storage::transcript::TranscriptAppendBatch::rows(rows)
+                    .map_err(MezError::from)?,
+            )
         };
         batch
             .map(|batch| {
-                let batch = batch.with_initial_row_accounting(
-                    crate::storage::transcript::InitialTranscriptRowAccounting::new(
-                        row_origins,
-                        row_records,
+                let batch = batch
+                    .with_initial_row_accounting(
+                        crate::storage::transcript::InitialTranscriptRowAccounting::new(
+                            row_origins,
+                            row_records,
+                        )
+                        .with_stable_records(self.stable_records.clone())
+                        .map_err(MezError::from)?,
                     )
-                    .with_stable_records(self.stable_records.clone())?,
-                )?;
+                    .map_err(MezError::from)?;
                 let history = child_history(child_pane, &batch, None)?;
                 let accounting = batch
                     .initial_row_accounting()
@@ -639,8 +644,11 @@ impl RuntimeSubagentForkSnapshot {
                     .ok_or_else(|| {
                         MezError::invalid_state("fork initial row accounting producer is missing")
                     })?
-                    .with_rendered_records(history.records.rendered_row_records()?)?;
-                batch.with_initial_row_accounting(accounting)
+                    .with_rendered_records(history.records.rendered_row_records()?)
+                    .map_err(MezError::from)?;
+                batch
+                    .with_initial_row_accounting(accounting)
+                    .map_err(MezError::from)
             })
             .transpose()
     }

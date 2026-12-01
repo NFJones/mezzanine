@@ -672,7 +672,9 @@ impl RuntimeSessionService {
         };
         let (history, sequence, observation) = match checked {
             Ok(checked) => checked,
-            Err(error) => return self.block_bookkeeping_after_error(candidate, error),
+            Err(error) => {
+                return self.block_bookkeeping_after_error(candidate, error);
+            }
         };
         let turn = candidate.turn.clone();
         let next = if let Some(observation) = &observation {
@@ -690,7 +692,9 @@ impl RuntimeSessionService {
                 Ok(sequence) => {
                     crate::runtime::persistence::RuntimeTranscriptNextSequence::Next(sequence)
                 }
-                Err(error) => return self.block_bookkeeping_after_error(candidate, error),
+                Err(error) => {
+                    return self.block_bookkeeping_after_error(candidate, error);
+                }
             }
         };
         let first_sequence = match next {
@@ -708,7 +712,9 @@ impl RuntimeSessionService {
         let (mut entries, source_through) = if frozen {
             match Self::new_completion_transcript_entries(projection, &history, next) {
                 Ok(entries) => entries,
-                Err(error) => return self.block_bookkeeping_after_error(candidate, error),
+                Err(error) => {
+                    return self.block_bookkeeping_after_error(candidate, error);
+                }
             }
         } else {
             let entries = match Self::new_runtime_transcript_entries(
@@ -717,7 +723,9 @@ impl RuntimeSessionService {
                 first_sequence.unwrap_or(sequence),
             ) {
                 Ok(entries) => entries,
-                Err(error) => return self.block_bookkeeping_after_error(candidate, error),
+                Err(error) => {
+                    return self.block_bookkeeping_after_error(candidate, error);
+                }
             };
             (entries, 0)
         };
@@ -738,11 +746,21 @@ impl RuntimeSessionService {
                     .chain(entries.iter()),
             ) {
                 Ok(source) => source,
-                Err(error) => return self.block_bookkeeping_after_error(candidate, error),
+                Err(error) => {
+                    return self.block_bookkeeping_after_error(
+                        candidate,
+                        crate::error::MezError::from(error),
+                    );
+                }
             };
             let path = match candidate.read.store.transcript_path(&turn.conversation_id) {
                 Ok(path) => path,
-                Err(error) => return self.block_bookkeeping_after_error(candidate, error),
+                Err(error) => {
+                    return self.block_bookkeeping_after_error(
+                        candidate,
+                        crate::error::MezError::from(error),
+                    );
+                }
             };
             Some(RuntimeTranscriptPrefixReceipt::new(
                 candidate.read.store.clone(),
@@ -763,7 +781,10 @@ impl RuntimeSessionService {
         let store = candidate.read.store.clone();
         let path = match store.transcript_path(&turn.conversation_id) {
             Ok(path) => path,
-            Err(error) => return self.block_bookkeeping_after_error(candidate, error),
+            Err(error) => {
+                return self
+                    .block_bookkeeping_after_error(candidate, crate::error::MezError::from(error));
+            }
         };
         if frozen && !self.persistence.transcript_uses_adapter() {
             let appended =
@@ -777,7 +798,9 @@ impl RuntimeSessionService {
         } else if frozen {
             let batch = match candidate.append_proposal_for(&entries) {
                 Ok(batch) => batch,
-                Err(error) => return self.block_bookkeeping_after_error(candidate, error),
+                Err(error) => {
+                    return self.block_bookkeeping_after_error(candidate, error);
+                }
             };
             let receipt = (!candidate.terminal_append_required)
                 .then(|| candidate.required_terminal_archive_root())
@@ -796,7 +819,9 @@ impl RuntimeSessionService {
         } else {
             let batch = match candidate.append_proposal_for(&entries) {
                 Ok(batch) => batch,
-                Err(error) => return self.block_bookkeeping_after_error(candidate, error),
+                Err(error) => {
+                    return self.block_bookkeeping_after_error(candidate, error);
+                }
             };
             if candidate.read.joined_terminal
                 && !candidate.terminal_append_required
@@ -1021,7 +1046,7 @@ impl RuntimeSessionService {
                 last.sequence,
             );
         }
-        result
+        result.map_err(crate::error::MezError::from)
     }
 
     /// Captures the current transcript owner and pending receipts for checked bookkeeping.

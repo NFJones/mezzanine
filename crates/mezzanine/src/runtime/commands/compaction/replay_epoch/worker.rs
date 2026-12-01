@@ -374,13 +374,15 @@ impl RuntimeReplayEpochCompletion {
     }
     pub(super) fn adopt(&self, body: &mut AgentContext) -> Result<()> {
         match self.result.as_ref() {
-            Ok(Published::Durable { proposal, ack, .. }) => ack.adopt(
-                self.work.source().original.store.as_ref().ok_or_else(|| {
-                    MezError::invalid_state("canonical original store disappeared")
-                })?,
-                proposal,
-                body,
-            ),
+            Ok(Published::Durable { proposal, ack, .. }) => ack
+                .adopt(
+                    self.work.source().original.store.as_ref().ok_or_else(|| {
+                        MezError::invalid_state("canonical original store disappeared")
+                    })?,
+                    proposal,
+                    body,
+                )
+                .map_err(MezError::from),
             Ok(Published::Ephemeral(prepared)) => body
                 .update_replay_owner(|owner| {
                     owner.adopt_compaction_publication(prepared)?;
