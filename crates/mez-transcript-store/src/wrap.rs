@@ -1,16 +1,24 @@
-//! Bounded agent-log wrapping shared by persisted transcript rows.
+//! Bounded agent-log wrapping for persisted transcript rows.
 //!
 //! `mez-mux` owns neutral wrapping and `mez-terminal` owns display-width
-//! measurement. This module keeps the Mezzanine-owned column cap used to
-//! normalize persisted presentation records so a wider live pane cannot change
-//! stored row widths.
+//! measurement. This module keeps the frozen column cap used to normalize
+//! persisted presentation records so a wider live pane cannot change stored
+//! row widths.
+//!
+//! That cap is a persistence-compatibility constant, not live rendering
+//! policy. Mezzanine owns the pane-layout default separately, so changing
+//! either value can never silently rewrite the other.
 
-/// Default maximum display-cell width for Mezzanine-owned agent log rows.
-pub const DEFAULT_AGENT_WRAP_COLUMN_CAP: usize = 120;
+/// Frozen maximum display-cell width for normalized persisted agent log rows.
+///
+/// Historical rows were stored against this width and must keep replaying at
+/// it. It is deliberately independent of the product's live agent-log layout
+/// default.
+pub const LEGACY_AGENT_ROW_WRAP_COLUMN_CAP: usize = 120;
 
-/// Returns the bounded display width used for Mezzanine-owned agent log rows.
+/// Returns the bounded display width used for persisted agent log rows.
 pub fn agent_log_wrap_width(terminal_width: u16) -> usize {
-    usize::from(terminal_width).clamp(1, DEFAULT_AGENT_WRAP_COLUMN_CAP)
+    usize::from(terminal_width).clamp(1, LEGACY_AGENT_ROW_WRAP_COLUMN_CAP)
 }
 
 /// Word-wraps one Mezzanine-owned agent log text block for terminal display.
@@ -33,7 +41,7 @@ pub fn wrap_agent_log_lines(lines: &[String], terminal_width: u16) -> Vec<String
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_AGENT_WRAP_COLUMN_CAP, agent_log_wrap_width, wrap_agent_log_text};
+    use super::{LEGACY_AGENT_ROW_WRAP_COLUMN_CAP, agent_log_wrap_width, wrap_agent_log_text};
     use mez_terminal::active_terminal_text_width;
 
     /// Verifies agent log wrapping uses the pane width until the default cap
@@ -42,7 +50,7 @@ mod tests {
     fn agent_log_wrap_width_caps_terminal_width_at_default_columns() {
         assert_eq!(agent_log_wrap_width(0), 1);
         assert_eq!(agent_log_wrap_width(80), 80);
-        assert_eq!(agent_log_wrap_width(200), DEFAULT_AGENT_WRAP_COLUMN_CAP);
+        assert_eq!(agent_log_wrap_width(200), LEGACY_AGENT_ROW_WRAP_COLUMN_CAP);
     }
 
     /// Verifies the 120-column cap is applied even when the active pane is

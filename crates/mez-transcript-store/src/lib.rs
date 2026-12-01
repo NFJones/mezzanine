@@ -83,7 +83,8 @@ pub use values::{
     SavedSessionRetentionPolicy, SavedSessionRetentionReport,
 };
 pub use wrap::{
-    DEFAULT_AGENT_WRAP_COLUMN_CAP, agent_log_wrap_width, wrap_agent_log_lines, wrap_agent_log_text,
+    LEGACY_AGENT_ROW_WRAP_COLUMN_CAP, agent_log_wrap_width, wrap_agent_log_lines,
+    wrap_agent_log_text,
 };
 
 #[cfg(any(test, feature = "test-support"))]

@@ -2,10 +2,15 @@
 //!
 //! `mez-terminal` owns Unicode segmentation and display-width measurement,
 //! while `mez-mux` owns neutral wrapping. Live runtime rendering applies each
-//! service's configured cap directly. This module retains the product default
-//! used to normalize source-free persisted presentation records.
+//! service's configured cap directly. This module owns the product default
+//! applied when `terminal.agent_wrap_column_cap` is unset.
 
-pub(crate) use mez_transcript_store::DEFAULT_AGENT_WRAP_COLUMN_CAP;
+/// Default maximum display-cell width for live agent log rows.
+///
+/// This is product presentation policy, deliberately independent of
+/// `mez-transcript-store`'s frozen legacy row-normalization width so that
+/// changing one never silently rewrites the other.
+pub(crate) const DEFAULT_AGENT_WRAP_COLUMN_CAP: usize = 120;
 
 #[cfg(test)]
 mod tests {
