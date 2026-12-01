@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{MezError, MezErrorKind, Result};
-use crate::session_title::{bound_session_title, is_display_format_character};
+use mez_agent::transcript::{bound_session_title, is_display_format_character};
 
 use super::CompareAndSwapTranscriptEntryResult;
 use super::archive::{
@@ -697,7 +697,7 @@ const SESSION_TITLE_MIRROR_RECOVERY_REASON_MAX_CHARS: usize = 160;
 /// enough and keeps the per-handle state small.
 const SESSION_TITLE_MIRROR_DELETED_MAX_ENTRIES: usize = 1_024;
 /// Maximum accepted session-name length in Unicode scalar values.
-const MAX_AGENT_SESSION_NAME_CHARS: usize = crate::session_title::MAX_SESSION_TITLE_CHARS;
+const MAX_AGENT_SESSION_NAME_CHARS: usize = mez_agent::transcript::MAX_SESSION_TITLE_CHARS;
 /// Defines the DEFAULT TRANSCRIPT TAIL READ BYTES const used by this subsystem.
 ///
 /// Keeping this value documented makes the contract explicit at the module

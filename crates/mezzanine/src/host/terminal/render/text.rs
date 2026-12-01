@@ -5,14 +5,13 @@
 //! service's configured cap directly. This module retains the product default
 //! used to normalize source-free persisted presentation records.
 
-pub(crate) use mez_transcript_store::{
-    DEFAULT_AGENT_WRAP_COLUMN_CAP, agent_log_wrap_width, wrap_agent_log_lines,
-};
+pub(crate) use mez_transcript_store::DEFAULT_AGENT_WRAP_COLUMN_CAP;
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_AGENT_WRAP_COLUMN_CAP, agent_log_wrap_width};
+    use super::DEFAULT_AGENT_WRAP_COLUMN_CAP;
     use mez_terminal::active_terminal_text_width;
+    use mez_transcript_store::agent_log_wrap_width;
     use mez_transcript_store::wrap_agent_log_text;
 
     /// Verifies agent log wrapping uses the pane width until the default cap

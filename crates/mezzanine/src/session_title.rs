@@ -11,9 +11,7 @@
 
 use crate::storage::transcript::SavedAgentSession;
 
-pub(crate) use mez_agent::transcript::{
-    MAX_SESSION_TITLE_CHARS, bound_session_title, is_display_format_character,
-};
+pub(crate) use mez_agent::transcript::{bound_session_title, is_display_format_character};
 
 /// Configured source used to derive a saved-session display title.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -357,10 +355,11 @@ pub(crate) fn resolve_saved_session_title(
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_GENERATED_SESSION_TITLE_INPUT_CHARS, MAX_SESSION_TITLE_CHARS, SessionTitlePolicy,
-        SessionTitleRejection, SessionTitleSource, bound_session_title,
-        is_display_format_character, resolve_session_title, sanitize_generated_session_title,
+        MAX_GENERATED_SESSION_TITLE_INPUT_CHARS, SessionTitlePolicy, SessionTitleRejection,
+        SessionTitleSource, bound_session_title, is_display_format_character,
+        resolve_session_title, sanitize_generated_session_title,
     };
+    use mez_agent::transcript::MAX_SESSION_TITLE_CHARS;
 
     /// Verifies the manual name wins for every policy and source combination.
     #[test]

@@ -8367,7 +8367,7 @@ fn generated_title_mirror_bounds_and_retires_stored_titles() {
         .unwrap()
         .expect("bounded title")
         .title;
-    assert!(bounded.chars().count() <= crate::session_title::MAX_SESSION_TITLE_CHARS);
+    assert!(bounded.chars().count() <= mez_agent::transcript::MAX_SESSION_TITLE_CHARS);
     assert!(bounded.starts_with("alpha alpha"));
     // A title that bounds to nothing retires the retained value.
     assert!(

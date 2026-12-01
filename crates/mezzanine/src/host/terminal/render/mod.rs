@@ -100,7 +100,7 @@ pub use prompt::{
     compose_prompt_overlay_presentation, compose_prompt_region_presentation_with_styles,
     compose_readline_prompt_client_presentation, render_readline_prompt_status_row,
 };
-pub(crate) use text::{DEFAULT_AGENT_WRAP_COLUMN_CAP, agent_log_wrap_width, wrap_agent_log_lines};
+pub(crate) use text::DEFAULT_AGENT_WRAP_COLUMN_CAP;
 
 pub use mez_settings::pane_status::{
     DEFAULT_PANE_FRAME_TEMPLATE, DEFAULT_PANE_FRAME_VISIBLE_FIELDS,

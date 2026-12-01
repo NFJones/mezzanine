@@ -7,8 +7,8 @@
 //! decoder constructs a live native shell/registration or restart authority.
 
 use crate::error::{MezError, Result};
-use crate::host::terminal::{agent_log_wrap_width, wrap_agent_log_lines};
 use mez_terminal::active_terminal_text_width;
+use mez_transcript_store::{agent_log_wrap_width, wrap_agent_log_lines};
 
 use super::types::AgentPresentationEntry;
 use mez_agent::transcript::{AgentSessionMetadata, TranscriptEntry, validate_conversation_id};
