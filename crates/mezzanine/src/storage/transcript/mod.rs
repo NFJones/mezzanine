@@ -24,8 +24,8 @@ pub(crate) use store::BudgetBindingLease;
 
 /// Versioned identity-bearing presentation source, owned by the repository.
 pub(crate) use mez_transcript_store::activity;
-/// Exact settled steering occurrences, never pending execution input.
-pub(crate) mod steering;
+/// Exact settled steering occurrences, owned by the repository.
+pub(crate) use mez_transcript_store::steering;
 
 /// Immutable transcript-only fallback evidence in the existing presentation log.
 pub(crate) mod fallback;

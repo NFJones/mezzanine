@@ -14,6 +14,7 @@ mod identity;
 mod permissions;
 mod project_root;
 mod stable;
+pub mod steering;
 mod transcript_row;
 mod values;
 mod wrap;

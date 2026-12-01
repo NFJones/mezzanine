@@ -240,6 +240,71 @@ fn presentation_occurrence_fork_preserves_stamp_and_steering_owner() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// Exact durable retry must add no second row, including duplicates within one
+/// batch. Equal display source with a different occurrence ID remains distinct,
+/// while conflicting reuse leaves previously committed rows intact.
+#[test]
+fn presentation_occurrence_steering_source_replay_is_occurrence_fenced() {
+    use mez_agent::transcript::{SteeringRecoveryReceipt, SteeringRecoveryStatus};
+    let root = temp_root("occurrence-steering-replay");
+    let store = AgentTranscriptStore::new(root.clone());
+    let source = crate::storage::transcript::steering::Source {
+        version: 1,
+        conversation_id: "conversation".into(),
+        receipt: SteeringRecoveryReceipt {
+            occurrence: Default::default(),
+            id: "first".into(),
+            acceptance_order: 1,
+            turn_id: Some("turn".into()),
+            event_sequence: Some(1),
+            display: "same display".into(),
+            status: SteeringRecoveryStatus::Admitted(7),
+        },
+    };
+    let entry = AgentPresentationEntry {
+        presentation: None,
+        conversation_id: source.conversation_id.clone(),
+        sequence: 1,
+        created_at_unix_seconds: 1,
+        pane_id: "%1".into(),
+        turn_id: Some("turn".into()),
+        terminal_width: 80,
+        style_names: vec!["user-prompt".into()],
+        display_lines: vec!["user> same display".into()],
+        copy_lines: Vec::new(),
+        ansi_text: None,
+        source_text: Some(source.encode().unwrap()),
+        source_content_type: Some(crate::storage::transcript::steering::CONTENT_TYPE.into()),
+    };
+    assert!(
+        store
+            .append_presentation_many(&[entry.clone(), entry.clone()])
+            .unwrap()
+            > 0
+    );
+    assert_eq!(
+        store
+            .append_presentation_many(std::slice::from_ref(&entry))
+            .unwrap(),
+        0
+    );
+    let mut second = source.clone();
+    second.receipt.id = "second".into();
+    second.receipt.acceptance_order = 2;
+    let mut second_entry = entry.clone();
+    second_entry.source_text = Some(second.encode().unwrap());
+    store.append_presentation_many(&[second_entry]).unwrap();
+    let before = store.inspect_presentation("conversation").unwrap();
+    assert_eq!(before.len(), 2);
+    let mut conflicting = source;
+    conflicting.receipt.display = "changed".into();
+    let mut conflict_entry = entry;
+    conflict_entry.source_text = Some(conflicting.encode().unwrap());
+    assert!(store.append_presentation_many(&[conflict_entry]).is_err());
+    assert_eq!(store.inspect_presentation("conversation").unwrap(), before);
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// Hundreds of independently accepted equal/backward-clock entries survive
 /// concatenated zstd archive growth in sequence order. Storage never rewrites
 /// occurrence evidence, grouped source/copy rows or identity while compacting.
