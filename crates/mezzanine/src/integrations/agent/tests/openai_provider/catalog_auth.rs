@@ -848,14 +848,14 @@ fn openai_provider_replays_chatgpt_turn_state_across_reconstruction() {
     );
 }
 
-#[test]
-/// Verifies that `ModelProvider::list_models` for OpenAI issues an authenticated
+#[tokio::test]
+/// Verifies that `AsyncModelProvider::list_models_async` issues an authenticated
 /// GET request and normalizes the response into a model catalog with any
 /// provider-reported quota usage. This is the provider-backed path consumed by
 /// the agent `/model list` runtime command.
-fn openai_provider_lists_models_through_authenticated_catalog_request() {
-    let transport = FakeProviderHttpTransport {
-        requests: RefCell::new(Vec::new()),
+async fn openai_provider_lists_models_through_authenticated_catalog_request() {
+    let transport = AsyncFakeProviderHttpTransport {
+        requests: std::sync::Mutex::new(Vec::new()),
         response: ProviderHttpResponse {
             status_code: 200,
             headers: std::collections::BTreeMap::from([
@@ -870,7 +870,7 @@ fn openai_provider_lists_models_through_authenticated_catalog_request() {
     };
     let provider = OpenAiResponsesProvider::new("sk-model-list", transport).unwrap();
 
-    let catalog = provider.list_models().unwrap();
+    let catalog = provider.list_models_async().await.unwrap();
 
     assert_eq!(catalog.provider, "openai");
     assert_eq!(catalog.source, "provider");
@@ -880,7 +880,8 @@ fn openai_provider_lists_models_through_authenticated_catalog_request() {
     assert_eq!(catalog.quota_usage.len(), 1);
     assert_eq!(catalog.quota_usage[0].name, "requests");
     assert_eq!(catalog.quota_usage[0].used_percent_display(), "25.00%");
-    let sent = provider.transport.requests.borrow();
+    let sent = provider.transport.requests.lock().unwrap();
+    assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].method, "GET");
     assert_eq!(sent[0].url, OPENAI_MODELS_ENDPOINT);
     assert_eq!(

@@ -11,7 +11,7 @@ use std::pin::Pin;
 pub const STREAMING_SAY_TEXT_CHUNK_LIMIT_BYTES: usize = 16 * 1024;
 
 /// Returns one MAAP-bearing text or native-argument fragment from an SSE event.
-pub(super) fn provider_maap_stream_fragment(event: &mez_agent::SseEvent) -> Option<String> {
+fn provider_maap_stream_fragment(event: &mez_agent::SseEvent) -> Option<String> {
     let value = serde_json::from_str::<serde_json::Value>(event.data.trim()).ok()?;
     value
         .get("delta")
@@ -41,7 +41,7 @@ pub(super) fn provider_maap_stream_fragment(event: &mez_agent::SseEvent) -> Opti
 }
 
 /// Splits oversized text deltas at UTF-8 boundaries while preserving barriers.
-pub fn bounded_streaming_say_events(
+fn bounded_streaming_say_events(
     events: Vec<mez_agent::StreamingSayEvent>,
 ) -> Vec<mez_agent::StreamingSayEvent> {
     let mut bounded = Vec::new();
@@ -139,13 +139,13 @@ impl<E> Default for SseProgressForwarder<E> {
 }
 
 impl<E> SseProgressForwarder<E> {
-    /// Applies one dialect event and returns its ordered, bounded progress
-    /// delivery future without holding a decoder borrow across the send.
     /// Returns the first latched decoder error, taking it out of the forwarder.
     pub fn take_error(&mut self) -> Option<E> {
         self.error.take()
     }
 
+    /// Applies one dialect event and returns its ordered, bounded progress
+    /// delivery future without holding a decoder borrow across the send.
     pub fn on_event(
         &mut self,
         event: &mez_agent::SseEvent,
@@ -172,5 +172,90 @@ impl<E> SseProgressForwarder<E> {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod streaming_say_progress_tests {
+    use super::*;
+
+    /// Verifies oversized deltas are split losslessly without cutting a
+    /// multi-byte scalar or moving lifecycle barriers around the text.
+    #[test]
+    fn bounded_streaming_say_events_preserve_utf8_and_order() {
+        let source = format!(
+            "{}😀{}",
+            "a".repeat(STREAMING_SAY_TEXT_CHUNK_LIMIT_BYTES - 1),
+            "b".repeat(STREAMING_SAY_TEXT_CHUNK_LIMIT_BYTES)
+        );
+        let events = bounded_streaming_say_events(vec![
+            mez_agent::StreamingSayEvent::TextDelta {
+                action_index: 3,
+                text: source.clone(),
+            },
+            mez_agent::StreamingSayEvent::TextComplete { action_index: 3 },
+            mez_agent::StreamingSayEvent::ActionComplete { action_index: 3 },
+        ]);
+
+        assert!(events.len() >= 3, "events={events:?}");
+        assert!(events[..events.len() - 2].iter().all(|event| matches!(
+            event,
+            mez_agent::StreamingSayEvent::TextDelta { text, .. }
+                if text.len() <= STREAMING_SAY_TEXT_CHUNK_LIMIT_BYTES
+        )));
+        assert!(matches!(
+            &events[events.len() - 2..],
+            [
+                mez_agent::StreamingSayEvent::TextComplete { action_index: 3 },
+                mez_agent::StreamingSayEvent::ActionComplete { action_index: 3 }
+            ]
+        ));
+        let reconstructed = events
+            .iter()
+            .filter_map(|event| match event {
+                mez_agent::StreamingSayEvent::TextDelta { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert_eq!(reconstructed, source);
+    }
+
+    /// The first decoder failure still forwards its own parseable fragment,
+    /// while later events update decoder evidence but emit no more progress.
+    #[tokio::test]
+    async fn sse_forwarder_latches_first_error_after_forwarding_its_event() {
+        let mut forwarder = SseProgressForwarder::<&str>::default();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(32);
+        let event = mez_agent::SseEvent {
+            name: None,
+            data: serde_json::json!({"delta": "{\"rationale\":\"first\",\"actions\":[]}"})
+                .to_string(),
+        };
+        forwarder
+            .on_event(&event, |_| Err("first failure"), Some(sender.clone()))
+            .await;
+        let first_events = std::iter::from_fn(|| receiver.try_recv().ok()).collect::<Vec<_>>();
+        assert!(
+            !first_events.is_empty(),
+            "failing event still forwards progress"
+        );
+        let mut decoded_later = false;
+        forwarder
+            .on_event(
+                &event,
+                |_| {
+                    decoded_later = true;
+                    Err("later failure")
+                },
+                Some(sender.clone()),
+            )
+            .await;
+        assert!(decoded_later);
+        assert_eq!(forwarder.take_error(), Some("first failure"));
+        assert!(receiver.try_recv().is_err());
+        drop(receiver);
+        let mut fresh = SseProgressForwarder::<&str>::default();
+        fresh.on_event(&event, |_| Ok(None), Some(sender)).await;
+        assert!(fresh.take_error().is_none());
     }
 }

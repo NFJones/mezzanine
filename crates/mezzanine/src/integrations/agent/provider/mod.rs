@@ -21,17 +21,6 @@ fn validate_non_empty(field: &str, value: &str) -> Result<()> {
     }
 }
 
-/// Reports whether the provider explicitly identified its response body as JSON.
-fn openai_response_is_json(headers: &BTreeMap<String, String>) -> bool {
-    headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-        .is_some_and(|(_, value)| {
-            let value = value.to_ascii_lowercase();
-            value.contains("application/json") || value.contains("+json")
-        })
-}
-
 /// Preserves already observed streaming expense when transport/status failure
 /// bypasses parser finalization. Missing receipts remain unknown, never zero
 /// counters manufactured from request estimates or source text.
@@ -480,25 +469,16 @@ pub(crate) use errors::{
     provider_event_error_from_parts, provider_event_error_kind,
 };
 use mez_agent::OpenAiResponsesStreamDecoder;
-use mez_agent::parse_openai_models_http_body;
-use mez_agent::parse_openai_responses_provider_body;
-use mez_agent::provider_quota_usage_from_headers;
+use mez_agent::openai_responses_endpoint_for_base_url;
 use mez_agent::{
     DEFAULT_PROVIDER_TIMEOUT_MS, ModelRequest, ModelResponse, ProviderAuthMetadata,
     ProviderCredentialKind, ProviderCredentialSource, ProviderHttpRequest, ProviderHttpResponse,
     ProviderModelCatalog,
 };
-use mez_agent::{
-    openai_models_endpoint_for_responses_endpoint, openai_responses_endpoint_for_base_url,
-    provider_catalog_reasoning_levels,
-};
 use mez_agent::{parse_fenced_maap_action_batch_for_turn, parse_maap_action_batch_json_for_turn};
-use mez_agent::{
-    provider_error_detail as openai_provider_error_detail,
-    provider_failure_json_with_retry_headers as openai_provider_failure_json_with_retry_headers,
-};
 #[cfg(test)]
 pub use mez_inference::deepseek::build_deepseek_chat_completions_http_request;
+use mez_inference::openai_responses as responses_wire;
 mod final_usage_custody;
 pub(crate) use final_usage_custody::ProviderFinalUsage;
 #[cfg(test)]
@@ -516,7 +496,7 @@ use mez_agent::{CHATGPT_RESPONSES_ENDPOINT, OPENAI_RESPONSES_ENDPOINT};
 const OPENAI_CHAT_COMPLETIONS_ENDPOINT: &str = "https://api.openai.com/v1/chat/completions";
 
 /// Maximum decoded `say.text` bytes delivered in one progress event.
-pub(crate) const STREAMING_SAY_TEXT_CHUNK_LIMIT_BYTES: usize = 16 * 1024;
+pub(crate) use mez_inference::progress::STREAMING_SAY_TEXT_CHUNK_LIMIT_BYTES;
 
 /// Classifies one concrete provider request for cache and cost diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1326,250 +1306,7 @@ mod provider_wire_namespace_tests {
     }
 }
 
-/// Returns one MAAP-bearing text or native-argument fragment from an SSE event.
-pub(super) fn provider_maap_stream_fragment(event: &mez_agent::SseEvent) -> Option<String> {
-    let value = serde_json::from_str::<serde_json::Value>(event.data.trim()).ok()?;
-    value
-        .get("delta")
-        .and_then(serde_json::Value::as_str)
-        .or_else(|| {
-            value
-                .pointer("/delta/content")
-                .and_then(serde_json::Value::as_str)
-        })
-        .or_else(|| {
-            value
-                .pointer("/delta/partial_json")
-                .and_then(serde_json::Value::as_str)
-        })
-        .or_else(|| {
-            value
-                .pointer("/choices/0/delta/content")
-                .and_then(serde_json::Value::as_str)
-        })
-        .or_else(|| {
-            value
-                .pointer("/choices/0/delta/tool_calls/0/function/arguments")
-                .and_then(serde_json::Value::as_str)
-        })
-        .filter(|fragment| !fragment.is_empty())
-        .map(str::to_string)
-}
-
-/// Splits oversized text deltas at UTF-8 boundaries while preserving barriers.
-fn bounded_streaming_say_events(
-    events: Vec<mez_agent::StreamingSayEvent>,
-) -> Vec<mez_agent::StreamingSayEvent> {
-    let mut bounded = Vec::new();
-    for event in events {
-        let (text, rebuild): (String, Box<dyn Fn(String) -> mez_agent::StreamingSayEvent>) =
-            match event {
-                mez_agent::StreamingSayEvent::RationaleTextDelta { text } => (
-                    text,
-                    Box::new(|text| mez_agent::StreamingSayEvent::RationaleTextDelta { text }),
-                ),
-                mez_agent::StreamingSayEvent::TextDelta { action_index, text } => (
-                    text,
-                    Box::new(move |text| mez_agent::StreamingSayEvent::TextDelta {
-                        action_index,
-                        text,
-                    }),
-                ),
-                mez_agent::StreamingSayEvent::MessagePayloadDelta { action_index, text } => (
-                    text,
-                    Box::new(
-                        move |text| mez_agent::StreamingSayEvent::MessagePayloadDelta {
-                            action_index,
-                            text,
-                        },
-                    ),
-                ),
-                mez_agent::StreamingSayEvent::ShellCommandTextDelta { action_index, text } => (
-                    text,
-                    Box::new(
-                        move |text| mez_agent::StreamingSayEvent::ShellCommandTextDelta {
-                            action_index,
-                            text,
-                        },
-                    ),
-                ),
-                mez_agent::StreamingSayEvent::ShellCommandSummaryTextDelta {
-                    action_index,
-                    text,
-                } => (
-                    text,
-                    Box::new(move |text| {
-                        mez_agent::StreamingSayEvent::ShellCommandSummaryTextDelta {
-                            action_index,
-                            text,
-                        }
-                    }),
-                ),
-                event => {
-                    bounded.push(event);
-                    continue;
-                }
-            };
-        if text.is_empty() {
-            continue;
-        };
-        let mut start = 0usize;
-        while start < text.len() {
-            let mut end = start
-                .saturating_add(STREAMING_SAY_TEXT_CHUNK_LIMIT_BYTES)
-                .min(text.len());
-            while end > start && !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            if end == start {
-                let Some(character) = text[start..].chars().next() else {
-                    break;
-                };
-                end = start.saturating_add(character.len_utf8());
-            }
-            bounded.push(rebuild(text[start..end].to_string()));
-            start = end;
-        }
-    }
-    bounded
-}
-
-/// Latches the first dialect decoder error while forwarding only the source
-/// event's MAAP fragments in order. The event that fails decoding can still
-/// contain a usable fragment; subsequent progress is suppressed, but received
-/// events still reach the decoder so later usage evidence is not discarded.
-/// The first error remains authoritative: later output cannot restore success.
-/// Completion, HTTP errors and retries remain owned by each adapter.
-struct SseProgressForwarder<E> {
-    error: Option<E>,
-    extractor: mez_agent::StreamingSayExtractor,
-}
-
-impl<E> Default for SseProgressForwarder<E> {
-    fn default() -> Self {
-        Self {
-            error: None,
-            extractor: mez_agent::StreamingSayExtractor::default(),
-        }
-    }
-}
-
-impl<E> SseProgressForwarder<E> {
-    /// Applies one dialect event and returns its ordered, bounded progress
-    /// delivery future without holding a decoder borrow across the send.
-    fn on_event(
-        &mut self,
-        event: &mez_agent::SseEvent,
-        decode: impl FnOnce(&mez_agent::SseEvent) -> std::result::Result<Option<String>, E>,
-        progress: Option<tokio::sync::mpsc::Sender<mez_agent::StreamingSayEvent>>,
-    ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-        let mut events = Vec::new();
-        let forward_progress = self.error.is_none();
-        if let Err(error) = decode(event)
-            && self.error.is_none()
-        {
-            self.error = Some(error);
-        }
-        if forward_progress && let Some(fragment) = provider_maap_stream_fragment(event) {
-            events = bounded_streaming_say_events(self.extractor.push_delta(&fragment));
-        }
-        Box::pin(async move {
-            let Some(progress) = progress else {
-                return;
-            };
-            for event in events {
-                if progress.send(event).await.is_err() {
-                    break;
-                }
-            }
-        })
-    }
-}
-
-#[cfg(test)]
-mod streaming_say_progress_tests {
-    use super::*;
-
-    /// Verifies oversized deltas are split losslessly without cutting a
-    /// multi-byte scalar or moving lifecycle barriers around the text.
-    #[test]
-    fn bounded_streaming_say_events_preserve_utf8_and_order() {
-        let source = format!(
-            "{}😀{}",
-            "a".repeat(STREAMING_SAY_TEXT_CHUNK_LIMIT_BYTES - 1),
-            "b".repeat(STREAMING_SAY_TEXT_CHUNK_LIMIT_BYTES)
-        );
-        let events = bounded_streaming_say_events(vec![
-            mez_agent::StreamingSayEvent::TextDelta {
-                action_index: 3,
-                text: source.clone(),
-            },
-            mez_agent::StreamingSayEvent::TextComplete { action_index: 3 },
-            mez_agent::StreamingSayEvent::ActionComplete { action_index: 3 },
-        ]);
-
-        assert!(events.len() >= 3, "events={events:?}");
-        assert!(events[..events.len() - 2].iter().all(|event| matches!(
-            event,
-            mez_agent::StreamingSayEvent::TextDelta { text, .. }
-                if text.len() <= STREAMING_SAY_TEXT_CHUNK_LIMIT_BYTES
-        )));
-        assert!(matches!(
-            &events[events.len() - 2..],
-            [
-                mez_agent::StreamingSayEvent::TextComplete { action_index: 3 },
-                mez_agent::StreamingSayEvent::ActionComplete { action_index: 3 }
-            ]
-        ));
-        let reconstructed = events
-            .iter()
-            .filter_map(|event| match event {
-                mez_agent::StreamingSayEvent::TextDelta { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect::<String>();
-        assert_eq!(reconstructed, source);
-    }
-
-    /// The first decoder failure still forwards its own parseable fragment,
-    /// while later events update decoder evidence but emit no more progress.
-    #[tokio::test]
-    async fn sse_forwarder_latches_first_error_after_forwarding_its_event() {
-        let mut forwarder = SseProgressForwarder::<&str>::default();
-        let (sender, mut receiver) = tokio::sync::mpsc::channel(32);
-        let event = mez_agent::SseEvent {
-            name: None,
-            data: serde_json::json!({"delta": "{\"rationale\":\"first\",\"actions\":[]}"})
-                .to_string(),
-        };
-        forwarder
-            .on_event(&event, |_| Err("first failure"), Some(sender.clone()))
-            .await;
-        let first_events = std::iter::from_fn(|| receiver.try_recv().ok()).collect::<Vec<_>>();
-        assert!(
-            !first_events.is_empty(),
-            "failing event still forwards progress"
-        );
-        let mut decoded_later = false;
-        forwarder
-            .on_event(
-                &event,
-                |_| {
-                    decoded_later = true;
-                    Err("later failure")
-                },
-                Some(sender.clone()),
-            )
-            .await;
-        assert!(decoded_later);
-        assert_eq!(forwarder.error, Some("first failure"));
-        assert!(receiver.try_recv().is_err());
-        drop(receiver);
-        let mut fresh = SseProgressForwarder::<&str>::default();
-        fresh.on_event(&event, |_| Ok(None), Some(sender)).await;
-        assert!(fresh.error.is_none());
-    }
-}
+use mez_inference::progress::SseProgressForwarder;
 /// OpenAI organization routing header for multi-organization API keys.
 pub const OPENAI_ORGANIZATION_HEADER: &str = "OpenAI-Organization";
 /// OpenAI project routing header for project-scoped API accounting.
@@ -2666,37 +2403,17 @@ impl<T: ProviderHttpTransport> ModelProvider for OpenAiResponsesProvider<T> {
     /// the owning module so callers receive typed results instead of relying
     /// on duplicated control-flow logic.
     fn list_models(&self) -> Result<ProviderModelCatalog> {
-        let http_request = build_openai_models_http_request_with_headers(
+        let http_request = responses_wire::build_openai_models_http_request_with_headers(
             self.api_key.as_ref().map(|api_key| api_key.expose_secret()),
             &self.endpoint,
             &self.extra_headers,
             self.timeout_ms,
         )?;
         let response = self.transport.send(&http_request)?;
-        if !(200..300).contains(&response.status_code) {
-            return Err(MezError::invalid_state(format!(
-                "OpenAI Models API returned status {}: {}",
-                response.status_code,
-                openai_provider_error_detail(&response.body)
-            ))
-            .with_provider_failure_json(
-                openai_provider_failure_json_with_retry_headers(
-                    Some(response.status_code),
-                    &response.body,
-                    &response.headers,
-                ),
-            ));
-        }
-        let models = parse_openai_models_http_body(&response.body)?;
-        let reasoning_levels = provider_catalog_reasoning_levels(&models);
-        let quota_usage = provider_quota_usage_from_headers(&response.headers);
-        Ok(ProviderModelCatalog {
-            provider: ModelProvider::provider_id(self).to_string(),
-            source: "provider".to_string(),
-            models,
-            reasoning_levels,
-            quota_usage,
-        })
+        Ok(responses_wire::decode_models_response(
+            self.provider_id(),
+            &response,
+        )?)
     }
 
     /// Runs the send request operation for this subsystem.
@@ -2731,40 +2448,19 @@ impl<T: ProviderHttpTransport> ModelProvider for OpenAiResponsesProvider<T> {
             comparison_response_id.as_deref(),
         )?;
         let response = self.transport.send(&http_request)?;
-        if !(200..300).contains(&response.status_code) {
-            return Err(MezError::invalid_state(format!(
-                "OpenAI Responses API returned status {}: {}",
-                response.status_code,
-                openai_provider_error_detail(&response.body)
-            ))
-            .with_provider_failure_json(
-                openai_provider_failure_json_with_retry_headers(
-                    Some(response.status_code),
-                    &response.body,
-                    &response.headers,
-                ),
-            ));
-        }
+        responses_wire::check_status("Responses", &response)?;
         self.capture_chatgpt_turn_state(request, &response.headers);
-        let (model, raw_text, usage, provider_transcript_events) =
-            parse_openai_responses_provider_body(
-                &response.body,
-                &request.model,
-                self.stream && !openai_response_is_json(&response.headers),
-            )?;
-        let quota_usage = provider_quota_usage_from_headers(&response.headers);
-        let action_batch = openai_action_batch_with_usage(&raw_text, request, usage)?;
+        let mut decoded = responses_wire::decode_response(
+            self.provider_id(),
+            &request.model,
+            &response,
+            self.stream,
+            None,
+        )?;
+        decoded.action_batch =
+            openai_action_batch_with_usage(&decoded.raw_text, request, decoded.usage)?;
         self.record_openai_cache_comparison_baseline(request, &response, comparison_generation);
-        Ok(ModelResponse {
-            provider: ModelProvider::provider_id(self).to_string(),
-            model,
-            raw_text,
-            usage,
-            latest_request_usage: None,
-            quota_usage,
-            action_batch,
-            provider_transcript_events,
-        })
+        Ok(decoded)
     }
 }
 
@@ -2873,21 +2569,12 @@ impl<T: AsyncProviderHttpTransport> OpenAiResponsesProvider<T> {
             }
             // Unary JSON (including a JSON error returned to an SSE request)
             // carries its own source evidence before any output/status suffix.
-            let body_usage = serde_json::from_str::<serde_json::Value>(&response.body)
-                .ok()
-                .and_then(|value| {
-                    mez_agent::openai_response::reported_openai_usage(&value).map(|usage| {
-                        (
-                            usage,
-                            mez_agent::openai_response::openai_responses_usage_presence(&value),
-                            matches!(
-                                value.get("status").and_then(|v| v.as_str()),
-                                Some("completed" | "incomplete" | "failed" | "cancelled")
-                            ),
-                        )
-                    })
-                });
-            if let Some((usage, presence, terminal)) = body_usage
+            let body_usage = responses_wire::unary_usage_report(&response);
+            if let Some(&responses_wire::UnaryUsageReport {
+                usage,
+                presence,
+                terminal,
+            }) = body_usage.as_ref()
                 && let Some(custody) = usage_custody.as_mut()
             {
                 custody.update_reported_with_presence(usage, presence);
@@ -2898,52 +2585,29 @@ impl<T: AsyncProviderHttpTransport> OpenAiResponsesProvider<T> {
                 }
             }
             let incurred_usage = body_usage
-                .map(|(usage, _, _)| usage)
+                .map(|report| report.usage)
                 .or_else(|| stream_decoder.incurred_usage());
             let response_diagnostics = openai_response_diagnostics(&response);
             if let Some(error) = stream_decoder.safety_stop_error() {
                 return Ok((Err(error.into()), response_diagnostics));
             }
-            if !(200..300).contains(&response.status_code) {
-                return Err(openai_error_with_incurred_usage(
-                    MezError::invalid_state(format!(
-                        "OpenAI Responses API returned status {}: {}",
-                        response.status_code,
-                        openai_provider_error_detail(&response.body)
-                    ))
-                    .with_provider_failure_json(
-                        openai_provider_failure_json_with_retry_headers(
-                            Some(response.status_code),
-                            &response.body,
-                            &response.headers,
-                        ),
-                    ),
-                    incurred_usage,
-                ));
-            }
+            responses_wire::check_status("Responses", &response)
+                .map_err(|error| openai_error_with_incurred_usage(error.into(), incurred_usage))?;
             self.capture_chatgpt_turn_state(request, &response.headers);
             let result = (|| -> Result<ModelResponse> {
-                if let Some(error) = forwarding.error {
+                if let Some(error) = forwarding.take_error() {
                     return Err(error.into());
                 }
-                let (model, raw_text, usage, provider_transcript_events) =
-                    if self.stream && !openai_response_is_json(&response.headers) {
-                        stream_decoder.finish(&request.model)?
-                    } else {
-                        parse_openai_responses_provider_body(&response.body, &request.model, false)?
-                    };
-                let quota_usage = provider_quota_usage_from_headers(&response.headers);
-                let action_batch = openai_action_batch_with_usage(&raw_text, request, usage)?;
-                Ok(ModelResponse {
-                    provider: AsyncModelProvider::provider_id(self).to_string(),
-                    model,
-                    raw_text,
-                    usage,
-                    latest_request_usage: None,
-                    quota_usage,
-                    action_batch,
-                    provider_transcript_events,
-                })
+                let mut decoded = responses_wire::decode_response(
+                    self.provider_id(),
+                    &request.model,
+                    &response,
+                    self.stream,
+                    Some(stream_decoder),
+                )?;
+                decoded.action_batch =
+                    openai_action_batch_with_usage(&decoded.raw_text, request, decoded.usage)?;
+                Ok(decoded)
             })()
             .map_err(|error| openai_error_with_incurred_usage(error, incurred_usage));
             if result.is_ok() {
@@ -3012,37 +2676,15 @@ impl<T: AsyncProviderHttpTransport> AsyncModelProvider for OpenAiResponsesProvid
         &'a self,
     ) -> Pin<Box<dyn Future<Output = Result<ProviderModelCatalog>> + Send + 'a>> {
         Box::pin(async move {
-            let http_request = build_openai_models_http_request_with_headers(
+            Ok(responses_wire::list_models(
+                &self.transport,
+                self.provider_id(),
                 self.api_key.as_ref().map(|api_key| api_key.expose_secret()),
                 &self.endpoint,
                 &self.extra_headers,
                 self.timeout_ms,
-            )?;
-            let response = self.transport.send_async(&http_request).await?;
-            if !(200..300).contains(&response.status_code) {
-                return Err(MezError::invalid_state(format!(
-                    "OpenAI Models API returned status {}: {}",
-                    response.status_code,
-                    openai_provider_error_detail(&response.body)
-                ))
-                .with_provider_failure_json(
-                    openai_provider_failure_json_with_retry_headers(
-                        Some(response.status_code),
-                        &response.body,
-                        &response.headers,
-                    ),
-                ));
-            }
-            let models = parse_openai_models_http_body(&response.body)?;
-            let reasoning_levels = provider_catalog_reasoning_levels(&models);
-            let quota_usage = provider_quota_usage_from_headers(&response.headers);
-            Ok(ProviderModelCatalog {
-                provider: AsyncModelProvider::provider_id(self).to_string(),
-                source: "provider".to_string(),
-                models,
-                reasoning_levels,
-                quota_usage,
-            })
+            )
+            .await?)
         })
     }
 
@@ -3171,47 +2813,6 @@ impl<T: AsyncProviderHttpTransport> AsyncModelProvider for OpenAiResponsesProvid
     }
 }
 
-/// Runs the build openai responses http request operation for this subsystem.
-///
-/// The function keeps parsing, state changes, and error propagation in
-/// the owning module so callers receive typed results instead of relying
-/// on duplicated control-flow logic.
-#[cfg(test)]
-#[allow(
-    dead_code,
-    reason = "test-only adapter retained for focused boundary coverage"
-)]
-#[cfg(test)]
-fn provider_json_post_request(
-    endpoint: &str,
-    body: String,
-    stream: bool,
-    timeout_ms: u64,
-    headers: BTreeMap<String, String>,
-) -> ProviderHttpRequest {
-    let mut common_headers = BTreeMap::from([
-        (
-            "Accept".to_string(),
-            if stream {
-                "text/event-stream"
-            } else {
-                "application/json"
-            }
-            .to_string(),
-        ),
-        ("Content-Type".to_string(), "application/json".to_string()),
-    ]);
-    common_headers.extend(headers);
-    ProviderHttpRequest {
-        method: "POST".to_string(),
-        url: endpoint.to_string(),
-        headers: common_headers,
-        body,
-        timeouts: mez_agent::ProviderHttpTimeouts::from_total(timeout_ms),
-        max_response_bytes: None,
-    }
-}
-
 #[cfg(test)]
 fn chatgpt_responses_session_id(
     body: &serde_json::Value,
@@ -3322,56 +2923,14 @@ pub fn build_openai_models_http_request(
     responses_endpoint: &str,
     timeout_ms: u64,
 ) -> Result<ProviderHttpRequest> {
-    build_openai_models_http_request_with_headers(
-        Some(api_key),
-        responses_endpoint,
-        &BTreeMap::new(),
-        timeout_ms,
+    Ok(
+        responses_wire::build_openai_models_http_request_with_headers(
+            Some(api_key),
+            responses_endpoint,
+            &BTreeMap::new(),
+            timeout_ms,
+        )?,
     )
-}
-
-/// Runs the build openai models http request with headers operation for this subsystem.
-///
-/// The function keeps parsing, state changes, and error propagation in
-/// the owning module so callers receive typed results instead of relying
-/// on duplicated control-flow logic.
-pub fn build_openai_models_http_request_with_headers(
-    api_key: Option<&str>,
-    responses_endpoint: &str,
-    extra_headers: &BTreeMap<String, String>,
-    timeout_ms: u64,
-) -> Result<ProviderHttpRequest> {
-    if let Some(api_key) = api_key {
-        validate_non_empty("OpenAI provider bearer credential", api_key)?;
-    }
-    validate_non_empty("OpenAI Responses endpoint", responses_endpoint)?;
-    for (name, value) in extra_headers {
-        validate_non_empty("OpenAI provider extra header name", name)?;
-        validate_non_empty("OpenAI provider extra header value", value)?;
-    }
-    if timeout_ms == 0 {
-        return Err(MezError::invalid_args(
-            "OpenAI provider timeout must be greater than zero",
-        ));
-    }
-    let mut headers = BTreeMap::new();
-    headers.insert("Accept".to_string(), "application/json".to_string());
-    if let Some(api_key) = api_key {
-        headers.insert("Authorization".to_string(), format!("Bearer {api_key}"));
-    }
-    headers.extend(
-        extra_headers
-            .iter()
-            .map(|(name, value)| (name.clone(), value.clone())),
-    );
-    Ok(ProviderHttpRequest {
-        method: "GET".to_string(),
-        url: openai_models_endpoint_for_responses_endpoint(responses_endpoint)?,
-        headers,
-        body: String::new(),
-        timeouts: mez_agent::ProviderHttpTimeouts::from_total(timeout_ms),
-        max_response_bytes: None,
-    })
 }
 
 /// Runs the parse provider native maap action batch operation for this subsystem.
@@ -3395,59 +2954,5 @@ fn parse_provider_native_maap_action_batch(
             .map_err(|error| provider_maap_parse_error(error, raw_text))
     } else {
         Ok(None)
-    }
-}
-
-#[cfg(test)]
-mod json_post_envelope_tests {
-    use super::*;
-
-    /// An already encoded body and explicit provider headers survive the
-    /// shared envelope unchanged, including a deliberate Accept override.
-    #[test]
-    fn json_post_envelope_preserves_complete_request_fields() {
-        for stream in [false, true] {
-            let headers = BTreeMap::from([
-                ("Authorization".to_string(), "Bearer synthetic".to_string()),
-                (
-                    "Accept".to_string(),
-                    "application/vnd.synthetic+json".to_string(),
-                ),
-            ]);
-            let request = provider_json_post_request(
-                "https://example.test/messages",
-                "{\"synthetic\":true}".to_string(),
-                stream,
-                700,
-                headers.clone(),
-            );
-            let expected = ProviderHttpRequest {
-                method: "POST".to_string(),
-                url: "https://example.test/messages".to_string(),
-                headers: headers
-                    .into_iter()
-                    .chain([("Content-Type".to_string(), "application/json".to_string())])
-                    .collect(),
-                body: "{\"synthetic\":true}".to_string(),
-                timeouts: mez_agent::ProviderHttpTimeouts::from_total(700),
-                max_response_bytes: None,
-            };
-            assert_eq!(request, expected);
-            let defaults = provider_json_post_request(
-                "https://example.test/messages",
-                "{}".to_string(),
-                stream,
-                700,
-                BTreeMap::new(),
-            );
-            assert_eq!(
-                defaults.headers["Accept"],
-                if stream {
-                    "text/event-stream"
-                } else {
-                    "application/json"
-                }
-            );
-        }
     }
 }
