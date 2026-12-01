@@ -8,7 +8,9 @@
 
 mod error;
 mod history;
+mod permissions;
 mod transcript_row;
+mod values;
 mod wrap;
 
 pub use error::{Result, TranscriptStoreError, TranscriptStoreErrorKind};
@@ -18,7 +20,13 @@ pub use history::{
     decode_structured_prompt_history_entry, encode_structured_prompt_history_entry,
     export_tsv_read_only, read,
 };
+pub use permissions::{set_private_dir_permissions, set_private_file_permissions};
 pub use transcript_row::{decode_transcript_entry, encode_transcript_entry};
+pub use values::{
+    SavedAgentSession, SavedSessionCursor, SavedSessionLifecycleFilter, SavedSessionPage,
+    SavedSessionPageAnchor, SavedSessionQuery, SavedSessionRetentionFailure,
+    SavedSessionRetentionPolicy, SavedSessionRetentionReport,
+};
 pub use wrap::{
     DEFAULT_AGENT_WRAP_COLUMN_CAP, agent_log_wrap_width, wrap_agent_log_lines, wrap_agent_log_text,
 };

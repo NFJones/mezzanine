@@ -122,13 +122,13 @@ pub(crate) enum CompareAndSwapTranscriptEntryResult {
 }
 
 #[cfg(test)]
-pub use types::SavedSessionRetentionFailure;
-pub(crate) use types::{AgentCompactionEpoch, AgentCompactionRange};
-pub use types::{
-    AgentPresentationEntry, AgentTranscriptStore, SavedAgentSession, SavedSessionCursor,
-    SavedSessionLifecycleFilter, SavedSessionPageAnchor, SavedSessionQuery,
-    SavedSessionRetentionPolicy, SavedSessionRetentionReport,
+pub use mez_transcript_store::SavedSessionRetentionFailure;
+pub use mez_transcript_store::{
+    SavedAgentSession, SavedSessionCursor, SavedSessionLifecycleFilter, SavedSessionPageAnchor,
+    SavedSessionQuery, SavedSessionRetentionPolicy, SavedSessionRetentionReport,
 };
+pub(crate) use types::{AgentCompactionEpoch, AgentCompactionRange};
+pub use types::{AgentPresentationEntry, AgentTranscriptStore};
 /// Exposes the tests module boundary.
 ///
 /// The nested module keeps its implementation details isolated while this

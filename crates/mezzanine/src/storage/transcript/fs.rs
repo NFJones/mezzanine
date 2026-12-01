@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use crate::error::Result;
+use crate::error::{MezError, Result};
 
 /// Runs the set private dir permissions operation for this subsystem.
 ///
@@ -13,18 +13,7 @@ use crate::error::Result;
 /// the owning module so callers receive typed results instead of relying
 /// on duplicated control-flow logic.
 pub(super) fn set_private_dir_permissions(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::fs as std_fs;
-        use std::os::unix::fs::PermissionsExt;
-
-        std_fs::set_permissions(path, std_fs::Permissions::from_mode(0o700))?;
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
-    Ok(())
+    mez_transcript_store::set_private_dir_permissions(path).map_err(MezError::from)
 }
 
 /// Runs the set private file permissions operation for this subsystem.
@@ -33,16 +22,5 @@ pub(super) fn set_private_dir_permissions(path: &Path) -> Result<()> {
 /// the owning module so callers receive typed results instead of relying
 /// on duplicated control-flow logic.
 pub(super) fn set_private_file_permissions(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::fs as std_fs;
-        use std::os::unix::fs::PermissionsExt;
-
-        std_fs::set_permissions(path, std_fs::Permissions::from_mode(0o600))?;
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
-    Ok(())
+    mez_transcript_store::set_private_file_permissions(path).map_err(MezError::from)
 }

@@ -25,10 +25,8 @@ use rustix::fs::{FlockOperation, flock};
 use crate::error::{MezError, Result};
 
 use super::fs::{set_private_dir_permissions, set_private_file_permissions};
-use super::types::{
-    AgentTranscriptStore, SavedAgentSession, SavedSessionCatalogStatus, SavedSessionPage,
-    SavedSessionQuery,
-};
+use super::types::{AgentTranscriptStore, SavedSessionCatalogStatus};
+use mez_transcript_store::{SavedAgentSession, SavedSessionPage, SavedSessionQuery};
 
 /// Current saved-conversation catalog schema version.
 pub(super) const SCHEMA_VERSION: i64 = 4;

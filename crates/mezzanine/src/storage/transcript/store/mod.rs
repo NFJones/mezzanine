@@ -41,12 +41,10 @@ use super::fs::{set_private_dir_permissions, set_private_file_permissions};
 use super::history;
 use super::types::{
     AgentCompactionEpoch, AgentCompactionRange, AgentPresentationEntry, AgentTranscriptStore,
-    NamedAgentSession, SavedAgentSession, SavedSessionCatalogStatus, SavedSessionPage,
-    SavedSessionQuery, SavedSessionRetentionFailure, SavedSessionRetentionPolicy,
-    SavedSessionRetentionReport, SessionObjectiveMirror, SessionObjectiveMirrorHandleState,
-    SessionObjectiveMirrorStatus, SessionObjectiveMirrorWriteRead, SessionTitleGenerationProbe,
-    SessionTitleMirror, SessionTitleMirrorHandleState, SessionTitleMirrorStatus,
-    SessionTitleMirrorWriteRead,
+    NamedAgentSession, SavedSessionCatalogStatus, SessionObjectiveMirror,
+    SessionObjectiveMirrorHandleState, SessionObjectiveMirrorStatus,
+    SessionObjectiveMirrorWriteRead, SessionTitleGenerationProbe, SessionTitleMirror,
+    SessionTitleMirrorHandleState, SessionTitleMirrorStatus, SessionTitleMirrorWriteRead,
 };
 use mez_agent::transcript::{
     AgentSessionMetadata, ConversationSummary, TranscriptEntry, bounded_summary_text,
@@ -54,6 +52,10 @@ use mez_agent::transcript::{
 };
 use mez_agent::{AgentConversationKind, AllowedActionSet};
 use mez_mux::readline::ReadlineHistoryEntry;
+use mez_transcript_store::{
+    SavedAgentSession, SavedSessionPage, SavedSessionQuery, SavedSessionRetentionFailure,
+    SavedSessionRetentionPolicy, SavedSessionRetentionReport,
+};
 
 /// Consumes one test-injected failure countdown and returns its previous value.
 /// Zero stays exhausted; concurrent callers consume distinct countdown values.

@@ -7,12 +7,12 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
 use crate::error::{MezError, Result};
 
-use super::super::types::{
+use super::schema::sqlite_i64;
+use super::{CatalogPayloadLayout, CatalogRecord, RootRecordCursor};
+use mez_transcript_store::{
     SavedAgentSession, SavedSessionLifecycleFilter, SavedSessionPage, SavedSessionPageAnchor,
     SavedSessionQuery,
 };
-use super::schema::sqlite_i64;
-use super::{CatalogPayloadLayout, CatalogRecord, RootRecordCursor};
 
 /// Loads one catalog row by its exact durable identity.
 pub(super) fn record(
