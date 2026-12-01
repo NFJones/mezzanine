@@ -256,7 +256,7 @@ fn budget_admission_capacity_counts_terminal_authorizations_and_old_unsettled_un
     let mut db = f.store.open_budget().unwrap();
     let tx = db.transaction().unwrap();
     for i in 0..4095 {
-        receipts::register_attempt(&tx, &attempt(&member, &format!("old-{i}"))).unwrap();
+        register_attempt(&tx, &attempt(&member, &format!("old-{i}"))).unwrap();
     }
     tx.commit().unwrap();
     let account = f.store.budget_account(&member.root).unwrap();
@@ -274,7 +274,7 @@ fn budget_admission_capacity_counts_terminal_authorizations_and_old_unsettled_un
             .budget_attempt_registration(&attempt(&member, "full"))
             .unwrap()
     );
-    assert_eq!(receipts::outstanding_attempts(&db).unwrap(), 4096);
+    assert_eq!(outstanding_attempts(&db).unwrap(), 4096);
     assert_eq!(f.store.budget_account(&member.root).unwrap(), account);
     // Rollback after registration but before grant publication is also atomic.
     db.execute_batch("DELETE FROM budget_attempts WHERE id='old-0'; CREATE TRIGGER refuse_grant BEFORE INSERT ON budget_admissions BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();

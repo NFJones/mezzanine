@@ -563,6 +563,28 @@ impl From<mez_agent::token_budget::BudgetMembershipError> for MezError {
     }
 }
 
+impl From<mez_usage_store::UsageStoreError> for MezError {
+    fn from(error: mez_usage_store::UsageStoreError) -> Self {
+        match error {
+            mez_usage_store::UsageStoreError::InvalidArgs(message) => Self::invalid_args(message),
+            mez_usage_store::UsageStoreError::InvalidState(message) => Self::invalid_state(message),
+            mez_usage_store::UsageStoreError::Conflict(message) => Self::conflict(message),
+            mez_usage_store::UsageStoreError::Database(error) => Self::from(error),
+            mez_usage_store::UsageStoreError::DatabaseOpen { context, error } => {
+                Self::from(error).with_context(context)
+            }
+            mez_usage_store::UsageStoreError::BudgetReceiptBeginContended(error) => {
+                Self::from(error).with_budget_receipt_begin_contention()
+            }
+            mez_usage_store::UsageStoreError::Transcript(error) => Self::from(error),
+            mez_usage_store::UsageStoreError::WalSetup(error) => {
+                Self::invalid_state(format!("token usage WAL initialization failed: {error}"))
+            }
+            mez_usage_store::UsageStoreError::Io(error) => Self::from(error),
+        }
+    }
+}
+
 impl From<mez_sqlite::MezSqliteError> for MezError {
     fn from(error: mez_sqlite::MezSqliteError) -> Self {
         match error.kind() {

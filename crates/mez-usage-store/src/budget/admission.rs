@@ -9,21 +9,21 @@
 //! deletes this grant or supplies another permit; production assembly remains staged.
 
 use super::*;
-use crate::storage::transcript::BudgetBindingLease;
 use membership::BudgetMembership;
 use mez_agent::token_budget::{BudgetAttemptId, BudgetLimits};
+use mez_transcript_store::BudgetBindingLease;
 use receipts::BudgetAttempt;
 use rusqlite::{OptionalExtension, params};
 
 /// Shared bound for native authorization and descriptive wait pacing. A free
 /// slot is not a reservation; the granting transaction must recheck it.
-pub(crate) const MAX_OUTSTANDING_BUDGET_ATTEMPTS: i64 = 4096;
+pub const MAX_OUTSTANDING_BUDGET_ATTEMPTS: i64 = 4096;
 
 /// Exact independent revisions observed in the granting writer transaction.
 /// Global projection and root override revisions cannot be summed or aliased.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct BudgetAdmissionRevisions {
+pub struct BudgetAdmissionRevisions {
     pub projection: u64,
     pub root_policy: u64,
     pub accounting: u64,
@@ -33,7 +33,7 @@ pub(crate) struct BudgetAdmissionRevisions {
 /// descriptive, never a grant: the actual authorization transaction must still
 /// recheck membership, current policy, counters and exposure before a send.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct BudgetAdmissionWaitState {
+pub struct BudgetAdmissionWaitState {
     pub revisions: BudgetAdmissionRevisions,
     pub limits: Option<BudgetLimits>,
     pub known: UsageTotals,
@@ -44,7 +44,7 @@ pub(crate) struct BudgetAdmissionWaitState {
 /// Durable grant evidence. Cloning/deserializing it grants no send authority.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct BudgetAdmissionOutcome {
+pub struct BudgetAdmissionOutcome {
     pub namespace: String,
     pub attempt: BudgetAttemptId,
     pub root: BudgetRootId,
@@ -57,7 +57,7 @@ pub(crate) struct BudgetAdmissionOutcome {
 
 /// Local, nonnumeric refusals do not acquire retry authority from error text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BudgetAdmissionHold {
+pub enum BudgetAdmissionHold {
     PolicyUnavailable,
     Exhausted {
         input: bool,
@@ -76,7 +76,7 @@ pub(crate) enum BudgetAdmissionHold {
 /// Only the successful *new* transaction returns a permit. An exact replay is
 /// evidence of possible issue, not permission to repeat the physical request.
 #[derive(Debug)]
-pub(crate) enum BudgetAttemptAdmission {
+pub enum BudgetAttemptAdmission {
     Authorized(BudgetSendPermit),
     PreviouslyAuthorized(BudgetAdmissionOutcome),
     Held(BudgetAdmissionHold),
@@ -85,7 +85,7 @@ pub(crate) enum BudgetAttemptAdmission {
 /// Not Clone or serializable; holds original native lifetime custody. There is
 /// intentionally no constructor from a retained database outcome.
 #[derive(Debug)]
-pub(crate) struct BudgetSendPermit {
+pub struct BudgetSendPermit {
     outcome: BudgetAdmissionOutcome,
     lease: BudgetBindingLease,
 }
@@ -93,14 +93,14 @@ pub(crate) struct BudgetSendPermit {
 /// Consumed grant custody retained by the actual request owner until its worker
 /// retires. This is not a second send permit or a retirement witness.
 #[derive(Debug)]
-pub(crate) struct BudgetIssuedAttempt {
+pub struct BudgetIssuedAttempt {
     outcome: BudgetAdmissionOutcome,
     _lease: BudgetBindingLease,
 }
 
 impl BudgetIssuedAttempt {
     /// Descriptive evidence only; cloning it cannot recreate a permit.
-    pub(crate) fn outcome(&self) -> &BudgetAdmissionOutcome {
+    pub fn outcome(&self) -> &BudgetAdmissionOutcome {
         &self.outcome
     }
 }
@@ -109,7 +109,7 @@ impl BudgetSendPermit {
     /// Revalidate native custody before the caller's final local admission
     /// point. Refusal returns THIS unconsumed grant for exact withdrawal; a
     /// successful check is followed only by moves, never another I/O or await.
-    pub(crate) fn consume_if_live(
+    pub fn consume_if_live(
         self,
         live: impl FnOnce() -> bool,
     ) -> Result<std::result::Result<BudgetIssuedAttempt, Self>> {
@@ -124,14 +124,14 @@ impl BudgetSendPermit {
     }
 
     /// Evidence from this original grant; it cannot construct another permit.
-    pub(crate) fn outcome(&self) -> &BudgetAdmissionOutcome {
+    pub fn outcome(&self) -> &BudgetAdmissionOutcome {
         &self.outcome
     }
 
     /// Worker-only consumption immediately before the concrete send. Failure
     /// retains durable exposure; it must not erase a possibly issued attempt.
     /// This grants only budget permission, never pause/Stop/approval bypass.
-    pub(crate) fn consume(self) -> Result<BudgetIssuedAttempt> {
+    pub fn consume(self) -> Result<BudgetIssuedAttempt> {
         self.lease.revalidate()?;
         Ok(BudgetIssuedAttempt {
             outcome: self.outcome,
@@ -205,11 +205,11 @@ pub(super) fn initialize_schema(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
-impl TokenUsageStore {
+impl BudgetStore {
     /// Observe dependencies through one existing-store read transaction. The
     /// native binding is checked, but no attempt, receipt, lease or policy is
     /// installed/refreshed. An absent/replaced store is unavailable, never zero.
-    pub(crate) fn budget_admission_wait_state(
+    pub fn budget_admission_wait_state(
         &self,
         member: &BudgetMembership,
         owner: &str,
@@ -230,7 +230,7 @@ impl TokenUsageStore {
     /// sealed atomic transition: no I/O, actor request, wait or execution. No
     /// inference attempt, receipt, policy change or second ledger is created.
     /// A returned snapshot alone grants nothing; only that transition claims.
-    pub(crate) fn claim_budget_activity(
+    pub fn claim_budget_activity(
         &self,
         member: &BudgetMembership,
         owner: &str,
@@ -260,7 +260,7 @@ impl TokenUsageStore {
 
     /// Existing-store read-only reconciliation. A lost grant reply is never
     /// repaired by granting again, even after a later policy edit or restart.
-    pub(crate) fn budget_attempt_admission(
+    pub fn budget_attempt_admission(
         &self,
         attempt: &BudgetAttempt,
     ) -> Result<Option<BudgetAdmissionOutcome>> {
@@ -277,7 +277,7 @@ impl TokenUsageStore {
     /// exposure with receipt/policy writers. Called off actor, just before one
     /// physical attempt, never as a queued/preparation-time reusable decision.
     /// Held admission writes nothing and consumes no accounting/attempt ID.
-    pub(crate) fn authorize_budget_attempt(
+    pub fn authorize_budget_attempt(
         &self,
         attempt: &BudgetAttempt,
         member: &BudgetMembership,

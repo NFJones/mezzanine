@@ -2916,6 +2916,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "mez-usage-store"
+version = "0.5.1"
+dependencies = [
+ "mez-agent",
+ "mez-sqlite",
+ "mez-transcript-store",
+ "rand 0.10.2",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "mez-view-wire"
 version = "0.5.1"
 dependencies = [
@@ -2970,6 +2984,7 @@ dependencies = [
  "mez-sqlite",
  "mez-terminal",
  "mez-transcript-store",
+ "mez-usage-store",
  "mez-view-wire",
  "mez-wire",
  "portable-pty",

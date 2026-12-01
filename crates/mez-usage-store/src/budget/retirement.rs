@@ -14,15 +14,16 @@ use rusqlite::params;
 
 /// Pure proposal from qualified original custody, never from actor enqueue.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct BudgetExposureRetirement {
+pub struct BudgetExposureRetirement {
     grant: BudgetAdmissionOutcome,
     prefix: BudgetReceipt,
     terminal: mez_agent::token_budget::UsageSnapshot,
 }
 
 impl BudgetExposureRetirement {
-    #[cfg(test)]
-    pub(crate) fn new(grant: BudgetAdmissionOutcome, prefix: BudgetReceipt) -> Self {
+    /// Constructs terminal-unknown evidence for a generated fixture.
+    #[cfg(feature = "test-support")]
+    pub fn new(grant: BudgetAdmissionOutcome, prefix: BudgetReceipt) -> Self {
         Self::with_terminal(
             grant,
             prefix,
@@ -35,7 +36,7 @@ impl BudgetExposureRetirement {
 
     /// Descriptive proposal only. The native owner independently qualifies any
     /// complete dimensions; storage binds them to the exact original subtotal.
-    pub(crate) fn with_terminal(
+    pub fn with_terminal(
         grant: BudgetAdmissionOutcome,
         prefix: BudgetReceipt,
         terminal: mez_agent::token_budget::UsageSnapshot,
@@ -115,10 +116,10 @@ pub(super) fn mark_retired(connection: &Connection, receipt: &BudgetReceipt) -> 
     Ok(())
 }
 
-impl TokenUsageStore {
+impl BudgetStore {
     /// Read-only reconciliation validates BOTH receipt and retirement marker.
     /// Receipt presence without its original atomic release is not success.
-    pub(crate) fn budget_retirement_receipt_outcome(
+    pub fn budget_retirement_receipt_outcome(
         &self,
         receipt: &BudgetReceipt,
         evidence: &BudgetExposureRetirement,

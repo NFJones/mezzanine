@@ -8,19 +8,19 @@
 
 use super::receipts::BudgetReceipt;
 use super::*;
-use crate::storage::token_usage::{AccountingOrigin, AccountingProjectId, TokenUsageEvent};
+use crate::{AccountingOrigin, AccountingProjectId, TokenUsageEvent};
 use mez_agent::{ModelTokenUsage, token_budget::UsageSnapshot};
 
 /// Inert original attribution. Possession grants no filesystem/control rights.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct BudgetReportingOrigin {
+pub struct BudgetReportingOrigin {
     pub project: Option<String>,
 }
 
 impl BudgetReportingOrigin {
     /// I/O-free capture from the existing trusted request-attribution owner.
-    pub(crate) fn capture(origin: &AccountingOrigin) -> Self {
+    pub fn capture(origin: &AccountingOrigin) -> Self {
         Self {
             project: origin.project_id().map(|id| id.as_str().to_owned()),
         }
@@ -38,7 +38,7 @@ impl BudgetReportingOrigin {
 /// is frozen with this receipt, not resampled during retries or recovery.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct BudgetReportingObservation {
+pub struct BudgetReportingObservation {
     pub observed_at_unix_seconds: u64,
     pub usage: ModelTokenUsage,
 }
@@ -47,7 +47,7 @@ pub(crate) struct BudgetReportingObservation {
 /// Unassignable late categories remain exact in cumulative receipt evidence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct BudgetReportingProjection {
+pub struct BudgetReportingProjection {
     pub event_written: bool,
     pub cache_read_partition_exact: bool,
     pub cache_write_partition_exact: bool,
@@ -187,7 +187,7 @@ pub(super) fn settle_reporting_event(
     }
     // Late category disclosures can describe a previously observed prefix; only
     // inclusive input/output deltas add expense. All rows share this transaction.
-    projection.event_written = TokenUsageStore::append_native_event_in_transaction(tx, &event)?;
+    projection.event_written = crate::append_native_event_in_transaction(tx, &event)?;
     if projection.event_written && !reasoning_exact {
         tx.execute(
             "UPDATE token_usage_events SET reasoning_known=0 WHERE id=?1",

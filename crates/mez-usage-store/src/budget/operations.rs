@@ -3,12 +3,13 @@
 //! authority or process retirement. No timer/age can reclaim a binding here.
 
 use super::*;
+use mez_transcript_store::BudgetBindingLease;
 use rusqlite::{OptionalExtension, params};
 
 /// One complete authenticated root-policy operation; absent fields stay unchanged.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct BudgetPolicyOperation {
+pub struct BudgetPolicyOperation {
     pub id: String,
     pub namespace: String,
     pub root: BudgetRootId,
@@ -16,10 +17,10 @@ pub(crate) struct BudgetPolicyOperation {
     pub output: Option<BudgetOverride>,
 }
 
-impl TokenUsageStore {
+impl BudgetStore {
     /// Reads existing exact custody without creating missing membership. The
     /// native coordinator qualifies this observation under its lifetime lock.
-    pub(crate) fn budget_binding_owner(
+    pub fn budget_binding_owner(
         &self,
         member: &membership::BudgetMembership,
     ) -> Result<Option<String>> {
@@ -45,12 +46,12 @@ impl TokenUsageStore {
     /// Changes only the exact observed owner while actual native lifetime
     /// custody is held. Public ids alone cannot construct this lease. Missing
     /// or changed observations refuse; no expense, policy or attempt is reset.
-    pub(crate) fn transfer_native_budget_binding(
+    pub fn transfer_native_budget_binding(
         &self,
         member: &membership::BudgetMembership,
         owner: &str,
         previous: Option<&str>,
-        lease: &crate::storage::transcript::BudgetBindingLease,
+        lease: &BudgetBindingLease,
     ) -> Result<()> {
         validate_id(owner)?;
         if !lease.matches(member, owner) {
@@ -89,10 +90,7 @@ impl TokenUsageStore {
     /// Commits one root override operation without resetting lifetime usage.
     /// A lost reply re-queries the original operation, not today's account view.
     /// This repository method does not itself authenticate a human or wake work.
-    pub(crate) fn commit_budget_policy(
-        &self,
-        operation: &BudgetPolicyOperation,
-    ) -> Result<BudgetAccount> {
+    pub fn commit_budget_policy(&self, operation: &BudgetPolicyOperation) -> Result<BudgetAccount> {
         validate_id(&operation.id)?;
         validate_id(&operation.namespace)?;
         if operation.input.is_none() && operation.output.is_none() {
@@ -149,7 +147,7 @@ impl TokenUsageStore {
     /// Reserves one exact binding after sidecar publication. The runtime owns
     /// native liveness, publication and generation proof, not this owner string.
     /// A second owner refuses regardless of age. Exact replay is idempotent.
-    pub(crate) fn claim_budget_binding(
+    pub fn claim_budget_binding(
         &self,
         member: &membership::BudgetMembership,
         owner: &str,
@@ -185,7 +183,7 @@ impl TokenUsageStore {
 
     /// Releases only exact original custody after runtime-qualified retirement.
     /// Absence is inert; foreign owner refuses. This never terminalizes attempts.
-    pub(crate) fn release_budget_binding(&self, conversation: &str, owner: &str) -> Result<bool> {
+    pub fn release_budget_binding(&self, conversation: &str, owner: &str) -> Result<bool> {
         validate_id(owner)?;
         let mut connection = self.open_budget()?;
         let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;

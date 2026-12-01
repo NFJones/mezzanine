@@ -304,12 +304,20 @@ pub fn ensure_private_parent(path: &Path) -> Result<()> {
     fs::create_dir_all(parent).map_err(|error| {
         MezSqliteError::invalid_state(format!("create database directory: {error}"))
     })?;
-    fs::set_permissions(parent, fs::Permissions::from_mode(PRIVATE_DIRECTORY_MODE)).map_err(
-        |error| {
-            MezSqliteError::invalid_state(format!("set database directory permissions: {error}"))
-        },
-    )?;
+    set_private_database_directory_mode(parent).map_err(|error| {
+        MezSqliteError::invalid_state(format!("set database directory permissions: {error}"))
+    })?;
     Ok(())
+}
+
+/// Sets the private mode of one existing database directory, preserving I/O provenance.
+pub fn set_private_database_directory_mode(path: &Path) -> std::io::Result<()> {
+    fs::set_permissions(path, fs::Permissions::from_mode(PRIVATE_DIRECTORY_MODE))
+}
+
+/// Sets the private mode of one existing database file without touching sidecars.
+pub fn set_private_database_file_mode(path: &Path) -> std::io::Result<()> {
+    fs::set_permissions(path, fs::Permissions::from_mode(PRIVATE_FILE_MODE))
 }
 
 /// Enforces private permissions on one database and its sidecar files.
@@ -375,7 +383,7 @@ fn prepare_schema(
 
 /// Sets private permissions on one existing file.
 fn set_private_file_permissions(path: &Path) -> Result<()> {
-    fs::set_permissions(path, fs::Permissions::from_mode(PRIVATE_FILE_MODE)).map_err(|error| {
+    set_private_database_file_mode(path).map_err(|error| {
         MezSqliteError::invalid_state(format!("set database permissions: {error}"))
     })?;
     Ok(())

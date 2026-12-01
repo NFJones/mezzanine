@@ -7,7 +7,6 @@
 //! events exclude pane paths, prompts and transcript identity; replay tombstones
 //! retain sequence high-water marks after raw event/receipt retention expires.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::error::{MezError, Result};
@@ -21,7 +20,6 @@ mod external;
 mod external_attempt;
 mod external_requests;
 mod external_sources;
-mod history;
 mod projects;
 mod source_activation;
 mod source_projection;
@@ -32,9 +30,9 @@ pub(crate) use external_attempt::{
     ExternalPrecommitPhase, ExternalUsageAdmissionWitness, ExternalUsageAttempt,
 };
 
-pub(crate) use history::checked_usage_sum as checked_history_usage_sum;
-pub(crate) use history::{
+pub(crate) use mez_usage_store::{
     TokenHistoryKey, TokenHistoryScope, TokenHistorySnapshot, TokenHistoryUsage,
+    checked_usage_sum as checked_history_usage_sum,
 };
 
 pub(crate) use projects::{
@@ -49,18 +47,19 @@ pub(crate) use external::{
 };
 pub(crate) use external_requests::ExternalRequestOrigin;
 pub(crate) use external_sources::{ExternalSourceKey, NativeSourceKind, NativeSourceWitness};
+pub(crate) use mez_usage_store::TokenUsageEvent;
 pub(crate) use source_activation::{
     ExternalSourceActivation, ExternalSourceActivationReceipt, ExternalSourceActivationState,
     ExternalSourceObserverChange, ExternalSourceObserverFence, ExternalSourceRenewal,
 };
 pub(crate) use source_projection::ExternalSourceUsageSnapshot;
-pub(crate) use store::{TokenUsageEvent, TokenUsageStore};
+pub(crate) use store::TokenUsageStore;
 
 /// Exact rolling windows displayed by `/status --extended`.
 pub(crate) const TOKEN_USAGE_WINDOWS_DAYS: [u16; 5] = [1, 7, 30, 60, 90];
 
-/// Raw-event retention, including one day of boundary safety margin.
-pub(crate) const TOKEN_USAGE_RETENTION_DAYS: u64 = 91;
+#[cfg(test)]
+pub(crate) use mez_usage_store::TOKEN_USAGE_RETENTION_DAYS;
 
 /// Returns the token-accounting database beneath a Mezzanine config root.
 pub(crate) fn default_token_usage_database_path(config_root: impl AsRef<Path>) -> PathBuf {
@@ -68,62 +67,10 @@ pub(crate) fn default_token_usage_database_path(config_root: impl AsRef<Path>) -
 }
 
 /// Generates a random UUID-shaped id for one immutable accounting event.
-pub(crate) fn new_token_usage_event_id() -> String {
-    let mut bytes = [0u8; 16];
-    let mut rng = rand::rng();
-    use rand::Rng;
-    rng.fill_bytes(&mut bytes);
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[0],
-        bytes[1],
-        bytes[2],
-        bytes[3],
-        bytes[4],
-        bytes[5],
-        bytes[6],
-        bytes[7],
-        bytes[8],
-        bytes[9],
-        bytes[10],
-        bytes[11],
-        bytes[12],
-        bytes[13],
-        bytes[14],
-        bytes[15],
-    )
-}
-
-fn ensure_private_parent(path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-        }
-    }
-    Ok(())
-}
-
-fn set_private_file_permissions(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
-    Ok(())
-}
+pub(crate) use mez_usage_store::new_token_usage_event_id;
 
 fn sqlite_i64(value: u64, field: &str) -> Result<i64> {
-    i64::try_from(value)
-        .map_err(|_| MezError::invalid_args(format!("token usage {field} exceeded SQLite range")))
+    Ok(mez_usage_store::sqlite_i64(value, field)?)
 }
 
 #[cfg(test)]

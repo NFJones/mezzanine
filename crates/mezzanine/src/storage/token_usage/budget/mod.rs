@@ -1,163 +1,82 @@
-//! Worker-only lifetime budget repository in the existing accounting database.
-//!
-//! These records do not make a conversation runnable or authorize provider work.
-//! Runtime activation must publish the exact membership to conversation metadata
-//! and the active binding before advancing pending -> published -> active here.
-//! Receipt transactions retain original identity and checked unsigned totals;
-//! rolling event retention never deletes these records. Missing expected stores
-//! refuse instead of recreating zero expense. No provider/effect replay lives here.
+//! Product boundary for the durable budget repository and transcript publication.
 
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "physical-send driver integration is downstream")
-)]
-pub(crate) mod admission;
-pub(crate) mod membership;
-pub(crate) mod operations;
-pub(crate) mod policy_projection;
 pub(crate) mod publication;
-pub(crate) mod receipts;
-pub(crate) mod reporting;
-pub(crate) mod retirement;
-mod schema;
-
-use mez_agent::token_budget::{BudgetOverride, BudgetRootId, UsageTotals};
-use rusqlite::{Connection, OpenFlags};
-use serde::{Deserialize, Serialize};
-
 use super::{MezError, Result, TokenUsageStore};
-
-use membership::BudgetMembershipState;
-
-/// Called only inside the accounting store's held migration transaction.
-pub(super) fn initialize_schema(transaction: &rusqlite::Transaction<'_>) -> Result<()> {
-    schema::initialize_schema(transaction)
-}
-
-/// Adds only the version16 config-derived projection, preserving lifetime rows.
-pub(super) fn initialize_policy_projection_schema(
-    transaction: &rusqlite::Transaction<'_>,
-) -> Result<()> {
-    policy_projection::initialize_schema(transaction)
-}
-
-/// Adds only native authorization evidence, never grants for old attempts.
-pub(super) fn initialize_admission_schema(transaction: &rusqlite::Transaction<'_>) -> Result<()> {
-    admission::initialize_schema(transaction)
-}
-
-/// Conservatively keeps every older grant outstanding; no inferred retirement.
-pub(super) fn initialize_retirement_schema(transaction: &rusqlite::Transaction<'_>) -> Result<()> {
-    retirement::initialize_schema(transaction)
-}
-
-/// Durable lifetime view; start boundary does not imply pre-feature coverage.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct BudgetAccount {
-    pub root: BudgetRootId,
-    pub known: UsageTotals,
-    pub input_override: BudgetOverride,
-    pub output_override: BudgetOverride,
-    pub accounting_revision: u64,
-    pub policy_revision: u64,
-    pub started_at: u64,
-    /// True when expense before this explicit start boundary is not attributable.
-    pub legacy_coverage_gap: bool,
-}
-
-impl TokenUsageStore {
-    /// Loads the immutable namespace of an already initialized store. A namespace
-    /// is descriptive accounting provenance, never a control capability.
-    pub(crate) fn budget_namespace(&self) -> Result<String> {
-        let connection = self.open_budget()?;
-        namespace(&connection)
-    }
-
-    /// Reads one account without inventing absent totals or changing retention.
-    pub(crate) fn budget_account(&self, root: &BudgetRootId) -> Result<BudgetAccount> {
-        account(&self.open_budget()?, root)
-    }
-
-    /// Existing-only admission is crucial after a store was lost or replaced.
-    /// Schema migration belongs to ordinary explicit store initialization.
-    fn open_budget(&self) -> Result<Connection> {
-        self.open_budget_mode(OpenFlags::SQLITE_OPEN_READ_WRITE)
-    }
-
-    /// ACK reconciliation cannot create a store or perform recovery writes.
-    fn open_budget_query(&self) -> Result<Connection> {
-        self.open_budget_mode(OpenFlags::SQLITE_OPEN_READ_ONLY)
-    }
-
-    fn open_budget_mode(&self, mode: OpenFlags) -> Result<Connection> {
-        let connection =
-            Connection::open_with_flags(self.path(), mode | OpenFlags::SQLITE_OPEN_NO_MUTEX)
-                .map_err(|error| {
-                    MezError::from(error).with_context("open existing budget accounting store")
-                })?;
-        connection.busy_timeout(std::time::Duration::from_millis(250))?;
-        let version: i64 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version != super::store::SCHEMA_VERSION {
-            return Err(MezError::invalid_state(
-                "budget accounting schema unavailable",
-            ));
-        }
-        connection.execute_batch("PRAGMA foreign_keys=ON;")?;
-        Ok(connection)
-    }
-}
-
-fn namespace(connection: &Connection) -> Result<String> {
-    let value: String = connection.query_row(
-        "SELECT namespace FROM budget_namespace WHERE singleton=1",
-        [],
-        |r| r.get(0),
-    )?;
-    validate_id(&value)?;
-    Ok(value)
-}
-
-fn account(connection: &Connection, root: &BudgetRootId) -> Result<BudgetAccount> {
-    let body: String = connection
-        .query_row(
-            "SELECT body FROM budget_roots WHERE id=?1",
-            [root.as_str()],
-            |r| r.get(0),
-        )
-        .map_err(|error| MezError::from(error).with_context("read original budget account"))?;
-    let account: BudgetAccount = decode(&body)?;
-    if &account.root != root {
-        return Err(MezError::conflict("budget account identity mismatch"));
-    }
-    Ok(account)
-}
+use admission::{BudgetAdmissionOutcome, BudgetAdmissionWaitState, BudgetAttemptAdmission};
+use membership::{BudgetMembership, BudgetMembershipState};
+use mez_agent::token_budget::{BudgetReceiptId, BudgetRootId};
+use mez_transcript_store::BudgetBindingLease;
+use mez_usage_store::budget::BudgetStore;
+pub(crate) use mez_usage_store::budget::{
+    BudgetAccount, admission, membership, operations, policy_projection, receipts, reporting,
+    retirement,
+};
+use operations::BudgetPolicyOperation;
+use policy_projection::{
+    BudgetPolicyProjection, BudgetPolicyPublication, BudgetPolicyPublicationOutcome,
+};
+use receipts::{BudgetAttempt, BudgetReceipt, BudgetReceiptOutcome, BudgetReceiptSettlement};
+use retirement::BudgetExposureRetirement;
 
 fn validate_id(value: &str) -> Result<()> {
-    mez_agent::token_budget::BudgetReceiptId::new(value)
+    BudgetReceiptId::new(value)
         .map(|_| ())
         .map_err(|_| MezError::invalid_args("invalid budget accounting identity"))
 }
 
-fn encode<T: Serialize>(value: &T) -> Result<String> {
-    let body = serde_json::to_string(value)
-        .map_err(|_| MezError::invalid_args("invalid budget accounting record"))?;
-    if body.len() > 4096 {
-        return Err(MezError::invalid_args(
-            "budget accounting record exceeds bound",
-        ));
-    }
-    Ok(body)
+// Product callers retain their existing diagnostic and retry classification.
+macro_rules! budget_forward {
+    ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
+        impl TokenUsageStore {
+            $(pub(crate) fn $name(&self, $($arg: $ty),*) -> Result<$ret> {
+                self.budget_store().$name($($arg),*).map_err(Into::into)
+            })*
+        }
+    };
 }
 
-fn decode<T: for<'de> Deserialize<'de>>(body: &str) -> Result<T> {
-    if body.len() > 4096 {
-        return Err(MezError::invalid_state(
-            "stored budget accounting record exceeds bound",
-        ));
+impl TokenUsageStore {
+    fn budget_store(&self) -> BudgetStore {
+        BudgetStore::new(self.path())
     }
-    serde_json::from_str(body)
-        .map_err(|_| MezError::invalid_state("invalid stored budget accounting record"))
+
+    #[cfg(test)]
+    fn open_budget(&self) -> Result<rusqlite::Connection> {
+        Ok(mez_usage_store::open_budget(self.path())?)
+    }
+
+    #[cfg(test)]
+    fn open_budget_query(&self) -> Result<rusqlite::Connection> {
+        Ok(mez_usage_store::open_budget_query(self.path())?)
+    }
+}
+
+budget_forward! {
+    budget_namespace() -> String;
+    budget_account(root: &BudgetRootId) -> BudgetAccount;
+    prepare_budget_membership(member: &BudgetMembership) -> BudgetMembershipState;
+    budget_membership(conversation: &str) -> Option<(BudgetMembership, BudgetMembershipState)>;
+    advance_budget_membership(member: &BudgetMembership, expected: BudgetMembershipState, next: BudgetMembershipState) -> BudgetMembershipState;
+    budget_binding_owner(member: &BudgetMembership) -> Option<String>;
+    transfer_native_budget_binding(member: &BudgetMembership, owner: &str, previous: Option<&str>, lease: &BudgetBindingLease) -> ();
+    claim_budget_binding(member: &BudgetMembership, owner: &str) -> bool;
+    release_budget_binding(conversation: &str, owner: &str) -> bool;
+    commit_budget_policy(operation: &BudgetPolicyOperation) -> BudgetAccount;
+    budget_policy_projection() -> BudgetPolicyProjection;
+    budget_policy_publication_outcome(id: &BudgetReceiptId) -> Option<BudgetPolicyPublicationOutcome>;
+    begin_budget_policy_publication(operation: &BudgetPolicyPublication) -> BudgetPolicyPublicationOutcome;
+    reconcile_budget_policy_publication(operation: &BudgetPolicyPublication, digest: &str) -> BudgetPolicyPublicationOutcome;
+    budget_admission_wait_state(member: &BudgetMembership, owner: &str, lease: &BudgetBindingLease) -> BudgetAdmissionWaitState;
+    claim_budget_activity(member: &BudgetMembership, owner: &str, lease: &BudgetBindingLease, claim: impl FnOnce()) -> BudgetAdmissionWaitState;
+    budget_attempt_admission(attempt: &BudgetAttempt) -> Option<BudgetAdmissionOutcome>;
+    authorize_budget_attempt(attempt: &BudgetAttempt, member: &BudgetMembership, owner: &str, lease: &BudgetBindingLease) -> BudgetAttemptAdmission;
+    budget_attempt_registration(attempt: &BudgetAttempt) -> bool;
+    register_budget_attempt(attempt: &BudgetAttempt) -> bool;
+    budget_receipt_outcome(receipt: &BudgetReceipt) -> Option<BudgetReceiptOutcome>;
+    budget_receipt_settlement(receipt: &BudgetReceipt) -> Option<BudgetReceiptSettlement>;
+    commit_budget_receipt(receipt: &BudgetReceipt) -> BudgetReceiptOutcome;
+    commit_budget_retirement_receipt(receipt: &BudgetReceipt, retirement: &BudgetExposureRetirement) -> BudgetReceiptOutcome;
+    budget_retirement_receipt_outcome(receipt: &BudgetReceipt, retirement: &BudgetExposureRetirement) -> Option<BudgetReceiptOutcome>;
 }
 
 #[cfg(test)]

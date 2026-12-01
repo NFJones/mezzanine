@@ -1,7 +1,7 @@
 //! Transactional schema addition. Full unsigned counters/revisions are encoded
 //! in bounded typed JSON, never narrowed to SQLite's signed integer range.
 
-use super::*;
+use super::Result;
 
 pub(super) fn initialize_schema(transaction: &rusqlite::Transaction<'_>) -> Result<()> {
     transaction.execute_batch(

@@ -3,9 +3,13 @@
 
 use super::*;
 use membership::BudgetMembership;
-use mez_agent::token_budget::{BudgetAttemptId, BudgetReceiptId, UsageSnapshot};
+use mez_agent::token_budget::{
+    BudgetAttemptId, BudgetOverride, BudgetReceiptId, UsageSnapshot, UsageTotals,
+};
+use mez_usage_store::budget::test_support::{outstanding_attempts, register_attempt};
 use receipts::{BudgetAttempt, BudgetAttemptPurpose, BudgetReceipt};
-use rusqlite::params;
+use rusqlite::{Connection, params};
+use serde_json::{from_str as decode, to_string as encode};
 
 mod admission;
 mod native_custody;

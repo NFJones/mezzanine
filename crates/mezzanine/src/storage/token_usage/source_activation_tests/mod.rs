@@ -6,6 +6,8 @@
 //! Synthetic native metadata exercises storage identity only; none of these
 //! tests attests a real producer or grants enrollment/reporting authority.
 
+use std::fs;
+
 use super::source_activation::{
     ExternalSourceActivation, ExternalSourceActivationState, ExternalSourceRenewal,
 };

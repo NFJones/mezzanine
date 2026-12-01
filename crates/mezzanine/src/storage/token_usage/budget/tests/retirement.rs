@@ -74,7 +74,7 @@ fn budget_retirement_complete_dimensions_match_original_prefix_and_survive_reope
         let stored: serde_json::Value = serde_json::from_str(&stored).unwrap();
         assert_eq!(stored["terminal"]["input"].as_u64(), input);
         assert_eq!(stored["terminal"]["output"].as_u64(), output);
-        assert_eq!(receipts::outstanding_attempts(&db).unwrap(), 0);
+        assert_eq!(outstanding_attempts(&db).unwrap(), 0);
     }
 }
 
@@ -121,7 +121,7 @@ fn budget_retirement_unknown_preserves_subtotal_and_never_reissues_original_gran
     assert_eq!(snapshot["prefix"]["input"], 17);
     assert!(snapshot["terminal"]["input"].is_null());
     assert!(snapshot["terminal"]["output"].is_null());
-    assert_eq!(receipts::outstanding_attempts(&db).unwrap(), 0);
+    assert_eq!(outstanding_attempts(&db).unwrap(), 0);
     let reopened = TokenUsageStore::new(f.store.path());
     assert_eq!(
         reopened
@@ -192,7 +192,7 @@ fn budget_retirement_refusal_and_transaction_failure_preserve_original_exposure(
             .unwrap(),
         None
     );
-    assert_eq!(receipts::outstanding_attempts(&db).unwrap(), 1);
+    assert_eq!(outstanding_attempts(&db).unwrap(), 1);
     assert_eq!(
         db.query_row("SELECT COUNT(*) FROM budget_receipts", [], |r| r
             .get::<_, i64>(0))
@@ -212,7 +212,7 @@ fn budget_retirement_refusal_and_transaction_failure_preserve_original_exposure(
             .budget_retirement_receipt_outcome(&terminal, &evidence)
             .is_err()
     );
-    assert_eq!(receipts::outstanding_attempts(&db).unwrap(), 1);
+    assert_eq!(outstanding_attempts(&db).unwrap(), 1);
 }
 
 #[test]
@@ -243,7 +243,7 @@ fn budget_retirement_drains_entire_unlimited_issued_set_before_serial_admission(
             .commit_budget_retirement_receipt(terminal, evidence)
             .unwrap();
         assert_eq!(
-            receipts::outstanding_attempts(&f.store.open_budget().unwrap()).unwrap(),
+            outstanding_attempts(&f.store.open_budget().unwrap()).unwrap(),
             1 - index as i64
         );
     }
@@ -294,7 +294,7 @@ fn budget_retirement_migration_never_infers_release_from_old_terminal_receipts()
                 f.store.budget_attempt_admission(&original).unwrap(),
                 Some(granted)
             );
-            assert_eq!(receipts::outstanding_attempts(&db).unwrap(), 1);
+            assert_eq!(outstanding_attempts(&db).unwrap(), 1);
             assert!(matches!(
                 grant(&f, &member, &lease, "next"),
                 BudgetAttemptAdmission::Held(BudgetAdmissionHold::OutstandingExposure)

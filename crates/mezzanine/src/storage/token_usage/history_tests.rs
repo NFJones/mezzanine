@@ -40,7 +40,16 @@ fn attributed_history_checks_cross_partition_and_optional_overflow() {
             },
         )
         .unwrap();
-    assert!(snapshot.native_model_windows().is_err());
+    let mut native_total = ModelTokenUsage::default();
+    assert!(
+        snapshot.windows[&1]
+            .values()
+            .try_for_each(|partition| {
+                native_total = checked_history_usage_sum(native_total, partition.usage)?;
+                Ok::<_, mez_usage_store::UsageStoreError>(())
+            })
+            .is_err()
+    );
     let (store, _) = fixture();
     for index in 0..3 {
         store
@@ -239,7 +248,7 @@ fn attributed_history_conserves_partitions_and_unknown_coverage() {
         .unwrap();
     assert_eq!(global.now, now);
     assert_eq!(global.oldest_observed_at, Some(now - 86_400));
-    let sum = |window: &std::collections::BTreeMap<_, super::history::TokenHistoryUsage>| {
+    let sum = |window: &std::collections::BTreeMap<_, TokenHistoryUsage>| {
         window
             .values()
             .map(|value| value.usage.input_tokens)

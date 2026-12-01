@@ -12,7 +12,7 @@ use rusqlite::{OptionalExtension, params};
 /// Original concrete send identity captured by the provider owner, not by output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct BudgetAttempt {
+pub struct BudgetAttempt {
     pub namespace: String,
     pub id: BudgetAttemptId,
     pub root: BudgetRootId,
@@ -26,7 +26,7 @@ pub(crate) struct BudgetAttempt {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum BudgetAttemptPurpose {
+pub enum BudgetAttemptPurpose {
     Execution,
     Routing,
     Compaction,
@@ -39,7 +39,7 @@ pub(crate) enum BudgetAttemptPurpose {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct BudgetReceipt {
+pub struct BudgetReceipt {
     pub id: BudgetReceiptId,
     pub attempt: BudgetAttempt,
     pub snapshot: UsageSnapshot,
@@ -51,7 +51,7 @@ pub(crate) struct BudgetReceipt {
 /// Original acknowledged outcome, stable even when later receipts advance totals.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct BudgetReceiptOutcome {
+pub struct BudgetReceiptOutcome {
     pub receipt: BudgetReceiptId,
     pub root: BudgetRootId,
     pub known: UsageTotals,
@@ -66,7 +66,7 @@ pub(crate) struct BudgetReceiptOutcome {
 /// the current account/policy at observation, including later original expense.
 /// Neither missing usage nor local transport retirement is inferred here.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct BudgetReceiptSettlement {
+pub struct BudgetReceiptSettlement {
     pub receipt: BudgetReceiptOutcome,
     pub known: UsageTotals,
     pub revisions: super::admission::BudgetAdmissionRevisions,
@@ -76,14 +76,14 @@ pub(crate) struct BudgetReceiptSettlement {
 /// Descriptive known-threshold state only. WithinKnownLimits grants no provider
 /// or effect permission and says nothing about unreported remote expense.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BudgetSettlementState {
+pub enum BudgetSettlementState {
     PolicyUnavailable,
     Exhausted { input: bool, output: bool },
     WithinKnownLimits,
 }
 
 impl BudgetReceiptSettlement {
-    pub(crate) fn state(&self) -> BudgetSettlementState {
+    pub fn state(&self) -> BudgetSettlementState {
         let Some(limits) = self.limits else {
             return BudgetSettlementState::PolicyUnavailable;
         };
@@ -129,11 +129,11 @@ impl BudgetAttempt {
     }
 }
 
-impl TokenUsageStore {
+impl BudgetStore {
     /// Reconciles a lost registration acknowledgement without registering or
     /// reissuing anything. Absence is distinct from conflicting provenance or
     /// an unavailable original repository. This is never a spend permit.
-    pub(crate) fn budget_attempt_registration(&self, attempt: &BudgetAttempt) -> Result<bool> {
+    pub fn budget_attempt_registration(&self, attempt: &BudgetAttempt) -> Result<bool> {
         attempt.validate()?;
         let mut connection = self.open_budget_query()?;
         let snapshot = connection.transaction()?;
@@ -146,7 +146,7 @@ impl TokenUsageStore {
     /// Queries only the original immutable receipt outcome after commit/ACK
     /// uncertainty. Later account revisions cannot replace that outcome. A
     /// missing receipt is not a successful zero settlement or retry authority.
-    pub(crate) fn budget_receipt_outcome(
+    pub fn budget_receipt_outcome(
         &self,
         receipt: &BudgetReceipt,
     ) -> Result<Option<BudgetReceiptOutcome>> {
@@ -161,7 +161,7 @@ impl TokenUsageStore {
 
     /// Durably registers a concrete attempt. Caller still owns actual admission,
     /// finite-root concurrency and revision checks; this is not a spend permit.
-    pub(crate) fn register_budget_attempt(&self, attempt: &BudgetAttempt) -> Result<bool> {
+    pub fn register_budget_attempt(&self, attempt: &BudgetAttempt) -> Result<bool> {
         attempt.validate()?;
         let mut connection = self.open_budget()?;
         let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -175,7 +175,7 @@ impl TokenUsageStore {
     /// a historical receipt subtotal paired with a newer allowance. Absence is
     /// not settlement. This does not require a still-live send binding, because
     /// original expense remains observable after its task retires.
-    pub(crate) fn budget_receipt_settlement(
+    pub fn budget_receipt_settlement(
         &self,
         receipt: &BudgetReceipt,
     ) -> Result<Option<BudgetReceiptSettlement>> {
@@ -223,16 +223,13 @@ impl TokenUsageStore {
     /// Commits ONLY the new known delta under original frozen provenance. Root
     /// totals survive rolling retention. Overflow/regression leaves all rows
     /// unchanged; caller retains the refused receipt and installs integrity hold.
-    pub(crate) fn commit_budget_receipt(
-        &self,
-        receipt: &BudgetReceipt,
-    ) -> Result<BudgetReceiptOutcome> {
+    pub fn commit_budget_receipt(&self, receipt: &BudgetReceipt) -> Result<BudgetReceiptOutcome> {
         self.commit_budget_receipt_inner(receipt, None)
     }
 
     /// The original driver supplies qualified retirement, never actor ACK alone.
     /// Counter transfer and retirement marker share one transaction and outcome.
-    pub(crate) fn commit_budget_retirement_receipt(
+    pub fn commit_budget_retirement_receipt(
         &self,
         receipt: &BudgetReceipt,
         retirement: &super::retirement::BudgetExposureRetirement,
@@ -253,11 +250,10 @@ impl TokenUsageStore {
             .map_err(|error| {
                 let contended = matches!(&error, rusqlite::Error::SqliteFailure(code, _)
                     if matches!(code.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked));
-                let error = MezError::from(error);
                 if contended {
-                    error.with_budget_receipt_begin_contention()
+                    MezError::BudgetReceiptBeginContended(error)
                 } else {
-                    error
+                    MezError::from(error)
                 }
             })?;
         if namespace(&tx)? != receipt.attempt.namespace {
@@ -481,5 +477,5 @@ pub(super) fn receipt_outcome(
 }
 
 fn usage_error(error: mez_agent::token_budget::BudgetUsageError) -> MezError {
-    MezError::conflict(error.to_string()).with_context("reconcile original budget receipt")
+    MezError::conflict(format!("reconcile original budget receipt: {error}"))
 }

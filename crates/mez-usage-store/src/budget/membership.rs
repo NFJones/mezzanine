@@ -3,11 +3,11 @@
 
 use super::*;
 
-pub(crate) use mez_agent::token_budget::BudgetMembership;
+pub use mez_agent::token_budget::BudgetMembership;
 
 /// Database phase is not proof of the actual filesystem publication by itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BudgetMembershipState {
+pub enum BudgetMembershipState {
     Pending,
     Published,
     Active,
@@ -31,11 +31,11 @@ impl BudgetMembershipState {
 }
 use rusqlite::{OptionalExtension, params};
 
-impl TokenUsageStore {
+impl BudgetStore {
     /// Registers one original root or descendant before publishing sidecars.
     /// Parent must already be active; immutable insertion prevents cycles. Exact
     /// replay returns its original phase; changed replay never updates ownership.
-    pub(crate) fn prepare_budget_membership(
+    pub fn prepare_budget_membership(
         &self,
         member: &BudgetMembership,
     ) -> Result<BudgetMembershipState> {
@@ -114,7 +114,7 @@ impl TokenUsageStore {
     }
 
     /// Observes current immutable membership; absent is not a fresh root.
-    pub(crate) fn budget_membership(
+    pub fn budget_membership(
         &self,
         conversation: &str,
     ) -> Result<Option<(BudgetMembership, BudgetMembershipState)>> {
@@ -123,7 +123,7 @@ impl TokenUsageStore {
 
     /// Advances one adjacent phase only after the runtime's exact qualified
     /// publication receipt. This method supplies no filesystem/binding witness.
-    pub(crate) fn advance_budget_membership(
+    pub fn advance_budget_membership(
         &self,
         member: &BudgetMembership,
         expected: BudgetMembershipState,

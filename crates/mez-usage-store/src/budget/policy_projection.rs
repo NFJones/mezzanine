@@ -13,7 +13,7 @@ use rusqlite::{OptionalExtension, params};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct BudgetConfigPolicy {
+pub struct BudgetConfigPolicy {
     /// Opaque identity of the original primary config, not a caller path.
     pub source: String,
     /// Exact SHA-256 of the validated complete primary document.
@@ -23,7 +23,7 @@ pub(crate) struct BudgetConfigPolicy {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct BudgetPolicyPublication {
+pub struct BudgetPolicyPublication {
     pub namespace: String,
     pub id: BudgetReceiptId,
     pub expected_revision: u64,
@@ -34,7 +34,7 @@ pub(crate) struct BudgetPolicyPublication {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum BudgetPolicyPublicationStatus {
+pub enum BudgetPolicyPublicationStatus {
     Updating,
     Unapplied,
     Committed,
@@ -43,7 +43,7 @@ pub(crate) enum BudgetPolicyPublicationStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct BudgetPolicyPublicationOutcome {
+pub struct BudgetPolicyPublicationOutcome {
     pub id: BudgetReceiptId,
     pub revision: u64,
     pub status: BudgetPolicyPublicationStatus,
@@ -51,7 +51,7 @@ pub(crate) struct BudgetPolicyPublicationOutcome {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct BudgetPolicyProjection {
+pub struct BudgetPolicyProjection {
     pub namespace: String,
     pub revision: u64,
     /// Absence means uninitialized, NOT an unlimited-policy authorization.
@@ -60,7 +60,7 @@ pub(crate) struct BudgetPolicyProjection {
 }
 
 impl BudgetPolicyProjection {
-    pub(crate) fn admission_policy(&self) -> Option<BudgetLimits> {
+    pub fn admission_policy(&self) -> Option<BudgetLimits> {
         if self.pending.is_some() {
             None
         } else {
@@ -111,9 +111,9 @@ pub(super) fn initialize_schema(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
-impl TokenUsageStore {
+impl BudgetStore {
     /// Shared revision/state inspection, not a cache-derived permission grant.
-    pub(crate) fn budget_policy_projection(&self) -> Result<BudgetPolicyProjection> {
+    pub fn budget_policy_projection(&self) -> Result<BudgetPolicyProjection> {
         let mut connection = self.open_budget()?;
         let tx = connection.transaction()?;
         read_projection(&tx)
@@ -121,7 +121,7 @@ impl TokenUsageStore {
 
     /// Query the original operation after an uncertain reply. This does not
     /// retry any file mutation or replace its outcome with the newest policy.
-    pub(crate) fn budget_policy_publication_outcome(
+    pub fn budget_policy_publication_outcome(
         &self,
         id: &BudgetReceiptId,
     ) -> Result<Option<BudgetPolicyPublicationOutcome>> {
@@ -131,7 +131,7 @@ impl TokenUsageStore {
 
     /// Atomically install an updating fence before the publisher changes config.
     /// Exact operation replay returns its retained outcome, even after later ops.
-    pub(crate) fn begin_budget_policy_publication(
+    pub fn begin_budget_policy_publication(
         &self,
         operation: &BudgetPolicyPublication,
     ) -> Result<BudgetPolicyPublicationOutcome> {
@@ -193,7 +193,7 @@ impl TokenUsageStore {
     /// Reconcile the original operation under the publisher's held writer.
     /// Old digest is unapplied, new is committed, third stays fenced. Supplying a
     /// digest is not file durability proof; the concrete publisher owns that ACK.
-    pub(crate) fn reconcile_budget_policy_publication(
+    pub fn reconcile_budget_policy_publication(
         &self,
         operation: &BudgetPolicyPublication,
         observed_digest: &str,
