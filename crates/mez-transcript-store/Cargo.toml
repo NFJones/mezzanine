@@ -17,8 +17,7 @@ mez-mux = { path = "../mez-mux", version = "0.5.1" }
 mez-sqlite = { path = "../mez-sqlite", version = "0.5.1" }
 mez-terminal = { path = "../mez-terminal", version = "0.5.1" }
 rusqlite = { version = "0.40", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 sha2 = "0.11"
 thiserror = "2"
-
-[dev-dependencies]
-serde_json = "1"

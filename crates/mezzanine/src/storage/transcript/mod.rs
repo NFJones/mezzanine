@@ -22,8 +22,8 @@ mod active_metadata;
 pub(crate) use active_metadata::NativeMetadataOrigin;
 pub(crate) use store::BudgetBindingLease;
 
-/// Versioned identity-bearing presentation source, separate from model context.
-pub(crate) mod activity;
+/// Versioned identity-bearing presentation source, owned by the repository.
+pub(crate) use mez_transcript_store::activity;
 /// Exact settled steering occurrences, never pending execution input.
 pub(crate) mod steering;
 

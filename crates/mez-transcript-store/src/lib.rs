@@ -6,6 +6,8 @@
 //! the authorized root, schedule persistence, and adopt acknowledged writes;
 //! this crate never selects a root, starts a process, or renders live state.
 
+pub mod activity;
+
 mod error;
 mod history;
 mod identity;

@@ -7,11 +7,11 @@
 //! envelope retains the original renderer and source, so disclosure and replay
 //! cannot replace canonical evidence with a truncated display reconstruction.
 
-use crate::error::{MezError, Result};
+use crate::error::{Result, TranscriptStoreError};
 use serde::{Deserialize, Serialize};
 
 /// Renderer identity for the version-one activity envelope, not config schema.
-pub(crate) const ACTIVITY_CONTENT_TYPE: &str =
+pub const ACTIVITY_CONTENT_TYPE: &str =
     "application/vnd.mezzanine.agent-presentation.activity-v1+json; charset=utf-8";
 /// Maximum encoded activity record; display bounds are independently smaller.
 const MAX_ACTIVITY_BYTES: usize = 2 * 1024 * 1024;
@@ -19,7 +19,7 @@ const MAX_ACTIVITY_BYTES: usize = 2 * 1024 * 1024;
 /// Explicit producer-owned component category; never derived from label text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum ActivityComponentKind {
+pub enum ActivityComponentKind {
     /// Accepted batch rationale.
     Rationale,
     /// Accepted model summary preceding command intent.
@@ -39,7 +39,7 @@ pub(crate) enum ActivityComponentKind {
 /// Immutable identity and source for one accepted activity component.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ActivitySource {
+pub struct ActivitySource {
     /// Envelope version; independent of TSV and configuration versions.
     pub version: u8,
     /// Conversation that owns this component.
@@ -76,7 +76,7 @@ pub(crate) struct ActivitySource {
 /// Exact executor-confirmed mutation endpoint, independent of diff parsing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ActivityMutation {
+pub struct ActivityMutation {
     /// Zero-based executor-confirmed section ordinal.
     pub section_index: usize,
     /// Exact executor-supplied user-visible path, not inferred from diff text.
@@ -86,7 +86,7 @@ pub(crate) struct ActivityMutation {
 /// Visible accepted intent retained independently of settled result details.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ActivityIntent {
+pub struct ActivityIntent {
     /// Visible batch rationale; absent when the logging policy hides it.
     pub rationale: Option<String>,
     /// Visible action summary; not execution evidence.
@@ -101,7 +101,7 @@ impl ActivitySource {
     /// Rejects invalid identities, nested envelopes and over-budget sources.
     pub fn validate(&self) -> Result<()> {
         mez_agent::transcript::validate_conversation_id(&self.conversation_id)
-            .map_err(|error| MezError::invalid_args(error.to_string()))?;
+            .map_err(|error| TranscriptStoreError::invalid_args(error.to_string()))?;
         let token = |value: &str| {
             !value.is_empty() && value.len() <= 1024 && !value.chars().any(char::is_control)
         };
@@ -156,7 +156,9 @@ impl ActivitySource {
                     | "interrupted"
             )
         {
-            return Err(MezError::invalid_args("invalid semantic activity source"));
+            return Err(TranscriptStoreError::invalid_args(
+                "invalid semantic activity source",
+            ));
         }
         Ok(())
     }
@@ -165,10 +167,10 @@ impl ActivitySource {
     pub fn encode(&self) -> Result<String> {
         self.validate()?;
         let encoded = serde_json::to_string(self).map_err(|error| {
-            MezError::invalid_args(format!("activity encoding failed: {error}"))
+            TranscriptStoreError::invalid_args(format!("activity encoding failed: {error}"))
         })?;
         if encoded.len() > MAX_ACTIVITY_BYTES {
-            return Err(MezError::invalid_args(
+            return Err(TranscriptStoreError::invalid_args(
                 "encoded activity source exceeds byte budget",
             ));
         }
@@ -178,12 +180,12 @@ impl ActivitySource {
     /// Decodes bounded source; malformed records cannot become assistant text.
     pub fn decode(encoded: &str) -> Result<Self> {
         if encoded.len() > MAX_ACTIVITY_BYTES {
-            return Err(MezError::invalid_args(
+            return Err(TranscriptStoreError::invalid_args(
                 "activity source exceeds byte budget",
             ));
         }
         let source: Self = serde_json::from_str(encoded).map_err(|error| {
-            MezError::invalid_args(format!("activity decoding failed: {error}"))
+            TranscriptStoreError::invalid_args(format!("activity decoding failed: {error}"))
         })?;
         source.validate()?;
         Ok(source)
