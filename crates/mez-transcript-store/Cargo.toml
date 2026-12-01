@@ -13,6 +13,7 @@ rust-version.workspace = true
 
 [dependencies]
 mez-agent = { path = "../mez-agent", version = "0.5.1" }
+mez-core = { path = "../mez-core", version = "0.5.1" }
 mez-mux = { path = "../mez-mux", version = "0.5.1" }
 mez-sqlite = { path = "../mez-sqlite", version = "0.5.1" }
 mez-terminal = { path = "../mez-terminal", version = "0.5.1" }

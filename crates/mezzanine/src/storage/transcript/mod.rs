@@ -28,7 +28,7 @@ pub(crate) use mez_transcript_store::activity;
 pub(crate) use mez_transcript_store::steering;
 
 /// Immutable transcript-only fallback evidence in the existing presentation log.
-pub(crate) mod fallback;
+pub(crate) use mez_transcript_store::fallback;
 
 mod append_accounting;
 /// Immutable transcript rows and optional initial fork authority.

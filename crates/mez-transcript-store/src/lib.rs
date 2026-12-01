@@ -9,6 +9,7 @@
 pub mod activity;
 
 mod error;
+pub mod fallback;
 mod history;
 mod identity;
 mod permissions;
