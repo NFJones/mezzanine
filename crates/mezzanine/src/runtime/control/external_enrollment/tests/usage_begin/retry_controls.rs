@@ -84,11 +84,15 @@ async fn external_request_attempt_preserves_native_report_and_real_publication()
     let attempt = tokio::task::spawn_blocking(move || worker.execute_attempt())
         .await
         .unwrap();
-    let ExternalUsageAttempt::PrecommitRefused { refusal, .. } = attempt else {
+    let ExternalUsageAttempt::PrecommitRefused { failure, .. } = attempt else {
         panic!("actual native writer refusal not qualified");
     };
-    assert_eq!(refusal.phase, ExternalPrecommitPhase::LedgerBeginImmediate);
-    assert_eq!(refusal.extended_code, rusqlite::ffi::SQLITE_BUSY);
+    let refusal = failure.refusal();
+    assert_eq!(
+        refusal.phase(),
+        ExternalPrecommitPhase::LedgerBeginImmediate
+    );
+    assert_eq!(refusal.extended_code(), rusqlite::ffi::SQLITE_BUSY);
     assert_eq!(
         fixture
             .service

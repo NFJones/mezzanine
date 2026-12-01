@@ -13,6 +13,9 @@ mod schema;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 
+#[cfg(test)]
+mod repository_tests;
+
 use std::path::{Path, PathBuf};
 
 use mez_agent::token_budget::{BudgetOverride, BudgetRootId, UsageTotals};
@@ -59,22 +62,22 @@ impl BudgetStore {
 }
 
 /// Initializes budget records within the existing schema migration transaction.
-pub fn initialize_schema(transaction: &Transaction<'_>) -> Result<()> {
+pub(crate) fn initialize_schema(transaction: &Transaction<'_>) -> Result<()> {
     schema::initialize_schema(transaction)
 }
 
 /// Adds only the version 16 projection records.
-pub fn initialize_policy_projection_schema(transaction: &Transaction<'_>) -> Result<()> {
+pub(crate) fn initialize_policy_projection_schema(transaction: &Transaction<'_>) -> Result<()> {
     policy_projection::initialize_schema(transaction)
 }
 
 /// Adds version 18 grant records without granting old attempts.
-pub fn initialize_admission_schema(transaction: &Transaction<'_>) -> Result<()> {
+pub(crate) fn initialize_admission_schema(transaction: &Transaction<'_>) -> Result<()> {
     admission::initialize_schema(transaction)
 }
 
 /// Adds version 19 retirement markers without inferring past retirement.
-pub fn initialize_retirement_schema(transaction: &Transaction<'_>) -> Result<()> {
+pub(crate) fn initialize_retirement_schema(transaction: &Transaction<'_>) -> Result<()> {
     retirement::initialize_schema(transaction)
 }
 

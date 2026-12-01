@@ -42,12 +42,9 @@ impl TokenUsageStore {
 
     #[cfg(test)]
     fn open_budget(&self) -> Result<rusqlite::Connection> {
-        Ok(mez_usage_store::open_budget(self.path())?)
-    }
-
-    #[cfg(test)]
-    fn open_budget_query(&self) -> Result<rusqlite::Connection> {
-        Ok(mez_usage_store::open_budget_query(self.path())?)
+        Ok(mez_usage_store::test_support::open_budget_fixture(
+            self.path(),
+        )?)
     }
 }
 

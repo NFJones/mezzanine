@@ -12,6 +12,15 @@ pub enum UsageStoreError {
     /// Replay or concurrent state does not match the original operation.
     #[error("Conflict: {0}")]
     Conflict(String),
+    /// The operation lacked the original authority evidence required by the ledger.
+    #[error("Forbidden: {0}")]
+    Forbidden(String),
+    /// A bounded durable namespace or checkpoint is full.
+    #[error("RateLimited: {0}")]
+    RateLimited(String),
+    /// Shared read-only SQLite admission refused the operation.
+    #[error(transparent)]
+    SharedSqlite(#[from] mez_sqlite::MezSqliteError),
     /// SQLite failed to read or commit durable data.
     #[error(transparent)]
     Database(#[from] rusqlite::Error),
@@ -61,5 +70,13 @@ impl UsageStoreError {
 
     pub(crate) fn conflict(message: impl Into<String>) -> Self {
         Self::Conflict(message.into())
+    }
+
+    pub(crate) fn forbidden(message: impl Into<String>) -> Self {
+        Self::Forbidden(message.into())
+    }
+
+    pub(crate) fn rate_limited(message: impl Into<String>) -> Self {
+        Self::RateLimited(message.into())
     }
 }

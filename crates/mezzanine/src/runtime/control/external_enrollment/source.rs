@@ -9,7 +9,9 @@
 
 use super::*;
 use crate::host::native_clock::{NativeBootClock, native_boot_uuid};
-use crate::storage::token_usage::{ExternalSourceKey, NativeSourceKind, NativeSourceWitness};
+use crate::storage::token_usage::{
+    ExternalSourceKey, NativeSourceKind, NativeSourceWitness, native_accounting_source_key,
+};
 
 /// Frozen initial/recovered activation and original native/acceptance outcomes.
 /// These facts alone are not native authority or a reusable launch credential.
@@ -731,7 +733,7 @@ impl ExternalEnrollmentWork {
                 ProducerEvidence::Socket(_) => NativeSourceKind::Socket,
                 ProducerEvidence::VerifiedParent(_) => NativeSourceKind::CuratedCreator,
             };
-            let key = ExternalSourceKey::from_native(
+            let key = native_accounting_source_key(
                 &self.harness,
                 NativeSourceWitness {
                     boot: &boot,

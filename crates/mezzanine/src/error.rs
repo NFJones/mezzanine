@@ -569,6 +569,11 @@ impl From<mez_usage_store::UsageStoreError> for MezError {
             mez_usage_store::UsageStoreError::InvalidArgs(message) => Self::invalid_args(message),
             mez_usage_store::UsageStoreError::InvalidState(message) => Self::invalid_state(message),
             mez_usage_store::UsageStoreError::Conflict(message) => Self::conflict(message),
+            mez_usage_store::UsageStoreError::Forbidden(message) => Self::forbidden(message),
+            mez_usage_store::UsageStoreError::RateLimited(message) => {
+                Self::new(MezErrorKind::RateLimited, message)
+            }
+            mez_usage_store::UsageStoreError::SharedSqlite(error) => Self::from(error),
             mez_usage_store::UsageStoreError::Database(error) => Self::from(error),
             mez_usage_store::UsageStoreError::DatabaseOpen { context, error } => {
                 Self::from(error).with_context(context)

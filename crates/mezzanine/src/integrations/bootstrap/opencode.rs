@@ -267,14 +267,14 @@ mod tests {
     #[test]
     fn opencode_completed_observation_preserves_legacy_handoff_identity() {
         use crate::storage::token_usage::{
-            ExternalSourceKey, NativeSourceKind, NativeSourceWitness, TokenUsageStore,
+            NativeSourceKind, NativeSourceWitness, TokenUsageStore, native_accounting_source_key,
         };
         let root = std::env::temp_dir().join(format!(
             "mez-opencode-pair-{}",
             crate::storage::token_usage::new_token_usage_event_id()
         ));
         let store = TokenUsageStore::new(root.join("usage.sqlite"));
-        let key = ExternalSourceKey::from_native(
+        let key = native_accounting_source_key(
             "opencode",
             NativeSourceWitness {
                 boot: "01234567-89ab-cdef-0123-456789abcdef",

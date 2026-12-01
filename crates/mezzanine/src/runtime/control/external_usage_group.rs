@@ -63,7 +63,7 @@ fn aggregate(
             .checked_add(member.revision)
             .filter(|value| *value <= i64::MAX as u64)
             .ok_or_else(|| MezError::invalid_state("external group revision exhausted"))?;
-        totals = totals.add(member.totals)?;
+        totals = totals.checked_add(member.totals)?;
     }
     Ok((revision, totals))
 }
@@ -127,7 +127,7 @@ pub(super) fn reconcile(
                     applied: false,
                 },
             )?;
-            baseline = baseline.add(stream.reset_baseline)?;
+            baseline = baseline.checked_add(stream.reset_baseline)?;
             remove.push(member.stream_id.clone());
         }
         merge(&mut members, member)?;

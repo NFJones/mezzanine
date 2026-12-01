@@ -65,14 +65,23 @@ pub(super) async fn execute_retained_external_usage(
             worker_outcome(tokio::task::spawn_blocking(move || worker.execute_attempt()).await);
         #[cfg(test)]
         {
-            let error = match &attempt {
-                ExternalUsageAttempt::Completed(Err(error))
-                | ExternalUsageAttempt::PrecommitRefused { error, .. } => Some(error),
+            let kind = match &attempt {
+                ExternalUsageAttempt::Completed(Err(error)) => Some(error.kind()),
+                ExternalUsageAttempt::PrecommitRefused { failure, .. } => {
+                    Some(match failure.refusal().phase() {
+                        mez_usage_store::ExternalPrecommitPhase::WalSetup => {
+                            crate::error::MezErrorKind::InvalidState
+                        }
+                        mez_usage_store::ExternalPrecommitPhase::LedgerBeginImmediate => {
+                            crate::error::MezErrorKind::Io
+                        }
+                    })
+                }
                 _ => None,
             };
-            if let Some(error) = error
+            if let Some(kind) = kind
                 && let Some(probe) = &work.worker_probe
-                && probe.failure.set(error.kind()).is_ok()
+                && probe.failure.set(kind).is_ok()
             {
                 if work.permits_precommit_retry() {
                     work.assert_unpublished_native_attempt_for_tests();
@@ -82,18 +91,18 @@ pub(super) async fn execute_retained_external_usage(
             }
         }
         match attempt {
-            ExternalUsageAttempt::PrecommitRefused { error, refusal }
-                if refusal.is_explicit_precommit() =>
+            ExternalUsageAttempt::PrecommitRefused { failure, .. }
+                if failure.refusal().is_explicit_precommit() =>
             {
                 let Some(delay) = retry_delay(retries, tokio::time::Instant::now(), deadline)
                 else {
-                    return Err(error);
+                    return Err(failure.into_error().into());
                 };
                 tokio::time::sleep(delay).await;
                 // Check after the await, immediately before dispatch. This is
                 // not a promise that a blocked pool worker starts/finishes here.
                 if tokio::time::Instant::now() >= deadline {
-                    return Err(error);
+                    return Err(failure.into_error().into());
                 }
                 retries += 1;
             }

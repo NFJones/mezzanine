@@ -17,12 +17,13 @@ use rusqlite::Connection;
 #[cfg(any(test, feature = "test-support"))]
 use rusqlite::params;
 
-use super::{TokenUsageEvent, UsageStoreError as MezError};
 #[cfg(any(test, feature = "test-support"))]
-use super::{row_optional_u64, row_u64, sqlite_i64};
+use super::sqlite_i64;
+use super::{TokenUsageEvent, UsageStoreError as MezError};
+pub(super) use super::{row_optional_u64, row_u64};
 type Result<T> = std::result::Result<T, MezError>;
 
-use super::SCHEMA_VERSION;
+pub(super) use super::SCHEMA_VERSION;
 #[cfg(any(test, feature = "test-support"))]
 const SECONDS_PER_DAY: u64 = 86_400;
 
@@ -133,8 +134,8 @@ impl TokenUsageStore {
     }
 
     /// Returns the oldest stored event at or before the supplied time.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn oldest_observed_at(&self, now_unix_seconds: u64) -> Result<Option<u64>> {
+    #[cfg(test)]
+    pub(crate) fn oldest_observed_at(&self, now_unix_seconds: u64) -> Result<Option<u64>> {
         let connection = self.open()?;
         let oldest = connection.query_row(
             "SELECT MIN(observed_at) FROM token_usage_events WHERE observed_at <= ?1 AND event_source = 'native'",
@@ -150,9 +151,9 @@ impl TokenUsageStore {
             .transpose()
     }
 
-    /// Opens the ledger and migrates it under the bounded setup horizon.
-    /// External ingestion shares this opener until its transactions move here.
-    pub fn open(&self) -> Result<Connection> {
+    /// Opens the ledger and migrates it under the bounded setup horizon shared
+    /// by native append and external ingestion.
+    pub(crate) fn open(&self) -> Result<Connection> {
         ensure_private_parent(&self.path)?;
         let connection = Connection::open(&self.path)?;
         connection.busy_timeout(Duration::from_millis(250))?;
@@ -160,6 +161,18 @@ impl TokenUsageStore {
         initialize_schema(&connection, deadline)?;
         mez_sqlite::set_private_database_file_mode(&self.path)?;
         Ok(connection)
+    }
+
+    pub(super) fn open_with_external_admission(
+        &self,
+        admission: &mut super::ExternalUsageAdmissionWitness,
+    ) -> Result<Connection> {
+        admission.clear();
+        self.open().inspect_err(|error| {
+            if let MezError::WalSetup(original) = error {
+                admission.refused(super::ExternalPrecommitPhase::WalSetup, original);
+            }
+        })
     }
 }
 

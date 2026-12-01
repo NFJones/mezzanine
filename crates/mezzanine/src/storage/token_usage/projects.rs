@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use super::{MezError, Result, TokenUsageStore};
 use crate::security::project::{ProjectTrustRecord, TrustDecision};
-use mez_usage_store::{ProjectMapping, accounting_project_for_root, prepare_project_mappings};
+use mez_usage_store::{ProjectMapping, accounting_project_for_root};
 
 pub(crate) use mez_usage_store::{AccountingOrigin, AccountingProjectId};
 
@@ -63,11 +63,8 @@ impl TokenUsageStore {
                 "accounting project inventory exceeds its bound",
             ));
         }
-        let mut connection = self.open()?;
-        let mappings = prepare_project_mappings(
-            &mut connection,
-            records.iter().map(|record| record.project_root.as_path()),
-        )?;
+        let mappings = self
+            .prepare_project_mappings(records.iter().map(|record| record.project_root.as_path()))?;
         let mut rows = BTreeMap::new();
         for (record, mapping) in records.iter().zip(mappings) {
             rows.insert(

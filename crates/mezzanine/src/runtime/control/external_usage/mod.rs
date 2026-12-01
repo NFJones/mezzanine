@@ -19,8 +19,8 @@ use crate::error::{MezError, Result};
 use crate::runtime::processes::RuntimePaneProcessIdentity;
 use crate::runtime::{RuntimeSessionService, current_unix_seconds};
 use crate::storage::token_usage::{
-    ExternalCounters, ExternalUsageCommit, ExternalUsageGroupSnapshot, ExternalUsageReport,
-    TokenUsageStore,
+    ExternalCounters, ExternalUsageAttempt, ExternalUsageCommit, ExternalUsageGroupSnapshot,
+    ExternalUsageReport, TokenUsageStore,
 };
 use mez_agent::{ModelTokenUsage, ModelTokenUsageKey};
 
@@ -177,20 +177,17 @@ impl ExternalUsageWork {
     /// Runs legacy or sealed native request accounting off actor. Native work
     /// cannot replace its originally reserved project/group with current state.
     pub(crate) fn execute(&self) -> Result<ExternalUsageCommit> {
-        self.execute_with_admission(None)
+        self.execute_inner(false).into_result()
     }
 
     /// Executes one admitted socket attempt with a fresh invocation-local
-    /// refusal witness. No broad error, previous attempt or stored row may
+    /// storage outcome. No broad error, previous attempt or stored row may
     /// supply retry authority; all other work preserves one-shot execution.
-    pub(crate) fn execute_attempt(&self) -> crate::storage::token_usage::ExternalUsageAttempt {
-        use crate::storage::token_usage::{ExternalUsageAdmissionWitness, ExternalUsageAttempt};
+    pub(crate) fn execute_attempt(&self) -> ExternalUsageAttempt {
         if !self.socket_precommit_retry {
             return ExternalUsageAttempt::Completed(self.execute());
         }
-        let mut admission = ExternalUsageAdmissionWitness::default();
-        let result = self.execute_with_admission(Some(&mut admission));
-        admission.finish(result)
+        self.execute_inner(true)
     }
 
     /// Exposes only sealed scheduling eligibility, never a setter or RPC knob.
@@ -198,12 +195,9 @@ impl ExternalUsageWork {
         self.socket_precommit_retry
     }
 
-    /// Shares original normalization, origin checks and sole ledger publication.
-    /// The optional observer cannot authorize work or retry after writer entry.
-    fn execute_with_admission(
-        &self,
-        mut admission: Option<&mut crate::storage::token_usage::ExternalUsageAdmissionWitness>,
-    ) -> Result<ExternalUsageCommit> {
+    /// Validates the original request and only returns cached publication for
+    /// the unchanged owner, before entering any SQLite operation.
+    fn validate_execution(&self) -> Result<Option<ExternalUsageCommit>> {
         if self.copilot_terminal.is_some() {
             return Err(MezError::forbidden(
                 "Copilot terminal work requires its fixed executor",
@@ -240,9 +234,56 @@ impl ExternalUsageWork {
                 // This cell belongs to the unchanged original work/origin, not
                 // a caller result. A repeated exact invocation returns actual
                 // evidence without committing again or setting OnceLock twice.
-                return Ok(publication.commit.clone());
+                return Ok(Some(publication.commit.clone()));
             }
         }
+        Ok(None)
+    }
+
+    fn execute_inner(&self, observe_precommit: bool) -> ExternalUsageAttempt {
+        match self.validate_execution() {
+            Ok(None) => {}
+            Ok(Some(commit)) => return ExternalUsageAttempt::Completed(Ok(commit)),
+            Err(error) => return ExternalUsageAttempt::Completed(Err(error)),
+        }
+        let Some(marker) = &self.request_marker else {
+            return ExternalUsageAttempt::Completed(self.execute_unmarked());
+        };
+        if self.opencode_handoff.is_some() {
+            return ExternalUsageAttempt::Completed(self.execute_unmarked());
+        }
+        let frozen = if observe_precommit {
+            self.store
+                .freeze_external_request_report_attempt(&self.report, marker)
+        } else {
+            ExternalUsageAttempt::Completed(
+                self.store
+                    .freeze_external_request_report(&self.report, marker),
+            )
+        };
+        frozen.and_then(|frozen| {
+            if frozen.report().project != self.report.project
+                || frozen.report().epoch != self.report.epoch
+                || (self.socket_precommit_retry
+                    && self.request_origin.as_deref() != Some(frozen.origin()))
+            {
+                return ExternalUsageAttempt::Completed(Err(MezError::conflict(
+                    "external request original projection changed",
+                )));
+            }
+            let attempt = if observe_precommit {
+                self.store
+                    .ingest_external_request_attempt(&frozen, self.now)
+            } else {
+                ExternalUsageAttempt::Completed(
+                    self.store.ingest_external_request(&frozen, self.now),
+                )
+            };
+            attempt.and_then(|commit| ExternalUsageAttempt::Completed(self.publish(commit, None)))
+        })
+    }
+
+    fn execute_unmarked(&self) -> Result<ExternalUsageCommit> {
         if let Some(pair) = &self.opencode_handoff {
             if pair.legacy() != &self.report {
                 return Err(MezError::conflict(
@@ -254,50 +295,28 @@ impl ExternalUsageWork {
                 pair.legacy(),
                 self.now,
             )?;
-            self.published
-                .set(ExternalUsagePublication {
-                    commit: commit.clone(),
-                    group: Some(group),
-                })
-                .map_err(|_| MezError::conflict("external handoff result already published"))?;
-            return Ok(commit);
+            return self.publish(commit, Some(group));
         }
-        if let Some(marker) = &self.request_marker {
-            let frozen = match admission.as_deref_mut() {
-                Some(admission) => self.store.freeze_external_request_report_with_admission(
-                    &self.report,
-                    marker,
-                    admission,
-                )?,
-                None => self
-                    .store
-                    .freeze_external_request_report(&self.report, marker)?,
-            };
-            if frozen.report().project != self.report.project
-                || frozen.report().epoch != self.report.epoch
-                || (self.socket_precommit_retry
-                    && self.request_origin.as_deref() != Some(frozen.origin()))
-            {
-                return Err(MezError::conflict(
-                    "external request original projection changed",
-                ));
-            }
-            let commit = match admission {
-                Some(admission) => self
-                    .store
-                    .ingest_external_request_with_admission(&frozen, self.now, admission)?,
-                None => self.store.ingest_external_request(&frozen, self.now)?,
-            };
-            self.published
-                .set(ExternalUsagePublication {
-                    commit: commit.clone(),
-                    group: None,
-                })
-                .map_err(|_| MezError::conflict("external request result already published"))?;
-            Ok(commit)
+        self.store.ingest_external(&self.report, self.now)
+    }
+
+    fn publish(
+        &self,
+        commit: ExternalUsageCommit,
+        group: Option<ExternalUsageGroupSnapshot>,
+    ) -> Result<ExternalUsageCommit> {
+        let duplicate_message = if group.is_some() {
+            "external handoff result already published"
         } else {
-            self.store.ingest_external(&self.report, self.now)
-        }
+            "external request result already published"
+        };
+        self.published
+            .set(ExternalUsagePublication {
+                commit: commit.clone(),
+                group,
+            })
+            .map_err(|_| MezError::conflict(duplicate_message))?;
+        Ok(commit)
     }
 
     /// Only the actual native ledger worker publishes durable completion;

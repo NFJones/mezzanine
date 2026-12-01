@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-use crate::{UsageStoreError, new_token_usage_event_id};
+use crate::{TokenUsageStore, UsageStoreError, new_token_usage_event_id};
 
 /// Opaque accounting identity. Possession grants no filesystem or MMP authority.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -85,10 +85,19 @@ pub fn accounting_project_for_root<'a>(
         .and_then(|row| row.id.clone())
 }
 
-/// Qualifies the supplied roots in one existing ledger's mapping writer.
-/// Returns one inert result per input, in input order, including missing roots.
-/// Neither mapping a root nor receiving an ID establishes trust.
-pub fn prepare_project_mappings<'a>(
+impl TokenUsageStore {
+    /// Qualifies caller-selected roots in one ledger writer transaction.
+    /// Returns one inert result per input, in input order, including missing roots.
+    /// Neither mapping a root nor receiving an ID establishes trust.
+    pub fn prepare_project_mappings<'a>(
+        &self,
+        roots: impl IntoIterator<Item = &'a Path>,
+    ) -> Result<Vec<ProjectMapping>, UsageStoreError> {
+        prepare_project_mappings(&mut self.open()?, roots)
+    }
+}
+
+fn prepare_project_mappings<'a>(
     connection: &mut Connection,
     roots: impl IntoIterator<Item = &'a Path>,
 ) -> Result<Vec<ProjectMapping>, UsageStoreError> {
