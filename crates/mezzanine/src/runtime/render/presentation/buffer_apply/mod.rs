@@ -28,8 +28,8 @@ use super::actions::{
     bounded_agent_action_result_display_lines, streaming_action_execution_display_header,
 };
 use super::diff::{
-    agent_action_result_uses_diff_preview, cleaned_agent_diff_source_lines,
-    readable_agent_diff_display_lines_for_width, streaming_agent_diff_display_lines_for_width,
+    agent_action_result_uses_diff_preview, readable_agent_diff_display_lines_for_width,
+    streaming_agent_diff_display_lines_for_width,
 };
 use super::style::{
     AGENT_TERMINAL_MESSAGE_PREFIX, AgentTerminalPresentationStyle, agent_name_marker_rendition,
@@ -75,6 +75,7 @@ use mez_mux::{
         wrap_rich_text_line_to_width_with_source_ranges_hard,
     },
 };
+use mez_presentation::diff_source::cleaned_agent_diff_source_lines;
 
 /// Content type for width-independent styled agent presentation records.
 pub(super) const AGENT_PRESENTATION_STYLED_LINES_CONTENT_TYPE: &str =

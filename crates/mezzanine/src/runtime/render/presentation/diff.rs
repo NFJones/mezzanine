@@ -16,6 +16,7 @@ use super::{
     syntax_highlighter_for_extension, syntax_theme, wrap_rich_text_line_to_width,
 };
 use mez_mux::render::push_or_extend_style_span;
+use mez_presentation::diff_source::cleaned_agent_diff_source_lines;
 
 /// Chooses the presentation style for one generated diff preview line.
 ///
@@ -131,106 +132,6 @@ pub(crate) fn streaming_agent_diff_display_lines_for_width(
         .flat_map(|line| wrap_rich_text_line_to_width(line, display_width.max(1)))
         .filter(|line| !line.display.trim().is_empty())
         .collect()
-}
-
-/// Removes Mezzanine wrapper and prompt echo lines around a diff.
-pub(crate) fn cleaned_agent_diff_source_lines(text: &str) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut seen_diff = false;
-    for raw_line in text.replace("\r\n", "\n").replace('\r', "\n").lines() {
-        let preserves_diff_prefix =
-            seen_diff && matches!(raw_line.chars().next(), Some(' ' | '+' | '-' | '\\'));
-        let line = if preserves_diff_prefix {
-            raw_line
-        } else {
-            strip_agent_diff_prompt_prefix(raw_line)
-        };
-        let is_diff_body_line =
-            seen_diff && matches!(line.chars().next(), Some(' ' | '+' | '-' | '\\'));
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            if is_diff_body_line {
-                lines.push(line.to_string());
-            }
-            continue;
-        }
-        if !is_diff_body_line && agent_diff_line_is_prompt_glyph(trimmed) {
-            continue;
-        }
-        if !is_diff_body_line && agent_diff_line_is_wrapper_traffic(trimmed) {
-            continue;
-        }
-        let starts_diff = trimmed.starts_with("diff --")
-            || trimmed.starts_with("--- ")
-            || trimmed.starts_with("+++ ")
-            || trimmed.starts_with("@@ ");
-        if starts_diff {
-            seen_diff = true;
-        }
-        if !seen_diff {
-            continue;
-        }
-        lines.push(line.to_string());
-    }
-    lines
-}
-
-/// Strips prompt glyphs that can be echoed by the shell around commands.
-pub(crate) fn strip_agent_diff_prompt_prefix(line: &str) -> &str {
-    let mut remaining = line.trim_start();
-    loop {
-        let trimmed = remaining.trim_start();
-        if let Some(next) = trimmed.strip_prefix('') {
-            remaining = next;
-            continue;
-        }
-        if let Some(next) = trimmed.strip_prefix('∙') {
-            remaining = next;
-            continue;
-        }
-        if let Some(next) = trimmed.strip_prefix("$ ") {
-            remaining = next;
-            continue;
-        }
-        if let Some(next) = trimmed.strip_prefix("> ") {
-            remaining = next;
-            continue;
-        }
-        return trimmed;
-    }
-}
-
-/// Returns true when a line only contains decorative prompt glyphs.
-pub(crate) fn agent_diff_line_is_prompt_glyph(trimmed: &str) -> bool {
-    trimmed
-        .chars()
-        .all(|ch| matches!(ch, '' | '∙' | ' ' | '\t'))
-}
-
-/// Returns true for shell wrapper echo that should never appear in diff output.
-pub(crate) fn agent_diff_line_is_wrapper_traffic(trimmed: &str) -> bool {
-    [
-        "MEZ_MARKER_TOKEN",
-        "MEZ_TURN",
-        "MEZ_AGENT",
-        "MEZ_PANE",
-        "MEZ_STATUS",
-        "MEZ_RESTORE_",
-        "MEZ_HISTORY_",
-        "HISTFILE=/dev/null",
-        "MEZ_COMMAND_",
-        "mez_marker=",
-        "printf '\\033]133",
-        "command printf '\\033]133",
-        "env -u MEZ_MARKER_TOKEN",
-        "command env -u MEZ_MARKER_TOKEN",
-        "unset MEZ_",
-        "set +o history",
-        "set -o history",
-        "history -d",
-    ]
-    .iter()
-    .any(|marker| trimmed.contains(marker))
 }
 
 /// Renders parsed unified diff sections into visible unified-diff previews.
