@@ -22,6 +22,7 @@ pub use replay_projection::{transcript_display_copy_indices, transcript_zero_pro
 mod steering;
 mod summary;
 mod terminal_handoff;
+mod title_text;
 
 pub use checkpoint::{AgentSessionMetadata, PaneModelProfileSelection};
 pub use context_event::{TRANSCRIPT_CONTEXT_EVENT_MARKER, TranscriptContextEvent};
@@ -41,6 +42,7 @@ pub use summary::{
 pub use terminal_handoff::{
     TranscriptTerminalHandoffEvent, TranscriptTerminalHandoffSource, terminal_outcome_reference,
 };
+pub use title_text::{MAX_SESSION_TITLE_CHARS, bound_session_title, is_display_format_character};
 
 /// Persistence boundary required by agent transcript projection.
 ///
