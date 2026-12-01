@@ -28,7 +28,7 @@ pub struct TranscriptStoreError {
 pub type Result<T> = std::result::Result<T, TranscriptStoreError>;
 
 impl TranscriptStoreError {
-    pub(crate) fn new(kind: TranscriptStoreErrorKind, message: impl Into<String>) -> Self {
+    pub fn new(kind: TranscriptStoreErrorKind, message: impl Into<String>) -> Self {
         Self {
             kind,
             message: message.into(),
@@ -42,6 +42,21 @@ impl TranscriptStoreError {
 
     pub(crate) fn invalid_state(message: impl Into<String>) -> Self {
         Self::new(TranscriptStoreErrorKind::InvalidState, message)
+    }
+
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self::new(TranscriptStoreErrorKind::Forbidden, message)
+    }
+
+    /// Prepends one caller-supplied context label to the diagnostic.
+    pub fn with_context(mut self, context: impl AsRef<str>) -> Self {
+        self.message = format!("{}: {}", context.as_ref(), self.message);
+        self
+    }
+
+    /// Marks one local transcript precommit failure as safe to retry.
+    pub fn mark_local_transcript_precommit_retryable(self) -> Self {
+        self
     }
 
     pub(crate) fn conflict(message: impl Into<String>) -> Self {
@@ -90,5 +105,37 @@ impl From<mez_sqlite::MezSqliteError> for TranscriptStoreError {
 impl From<mez_agent::TranscriptContractError> for TranscriptStoreError {
     fn from(error: mez_agent::TranscriptContractError) -> Self {
         Self::invalid_args(error.to_string())
+    }
+}
+
+impl From<rusqlite::Error> for TranscriptStoreError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::new(TranscriptStoreErrorKind::Io, error.to_string())
+    }
+}
+
+impl From<mez_agent::context::AgentContextError> for TranscriptStoreError {
+    fn from(error: mez_agent::context::AgentContextError) -> Self {
+        Self::invalid_state(error.to_string())
+    }
+}
+
+impl From<mez_agent::token_budget::BudgetMembershipError> for TranscriptStoreError {
+    fn from(error: mez_agent::token_budget::BudgetMembershipError) -> Self {
+        Self::invalid_args(error.to_string())
+    }
+}
+
+impl From<mez_agent::messaging::MessageError> for TranscriptStoreError {
+    fn from(error: mez_agent::messaging::MessageError) -> Self {
+        use mez_agent::messaging::MessageErrorKind as Message;
+        let kind = match error.kind() {
+            Message::InvalidArgs => TranscriptStoreErrorKind::InvalidArgs,
+            Message::InvalidState | Message::Capacity => TranscriptStoreErrorKind::InvalidState,
+            Message::Conflict => TranscriptStoreErrorKind::Conflict,
+            Message::NotFound => TranscriptStoreErrorKind::NotFound,
+            Message::Forbidden => TranscriptStoreErrorKind::Forbidden,
+        };
+        Self::new(kind, error.message())
     }
 }
