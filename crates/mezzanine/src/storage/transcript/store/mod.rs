@@ -7254,11 +7254,7 @@ fn transcript_entry_directory(entry: &TranscriptEntry) -> Option<String> {
 /// Resolves a retained working directory to a canonical project key when it exists.
 /// Missing historical directories stay unscoped instead of inventing an identity.
 pub(crate) fn saved_session_project_root(directory: Option<&str>) -> Option<String> {
-    let directory = directory?;
-    crate::security::project::discover_project_root_with_metadata(
-        std::path::Path::new(directory),
-        crate::security::project::ProjectRootInputSource::CurrentDirectory,
-    )
-    .ok()
-    .map(|discovery| discovery.canonical_root.to_string_lossy().into_owned())
+    // The catalog column is display/index metadata, so it uses the transcript
+    // owner's derivation instead of the product's trust-bearing discovery.
+    mez_transcript_store::saved_session_project_root(directory)
 }

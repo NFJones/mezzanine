@@ -10,6 +10,7 @@ mod error;
 mod history;
 mod identity;
 mod permissions;
+mod project_root;
 mod stable;
 mod transcript_row;
 mod values;
@@ -24,6 +25,7 @@ pub use history::{
 };
 pub use identity::canonical_transcript_entry_identity;
 pub use permissions::{set_private_dir_permissions, set_private_file_permissions};
+pub use project_root::saved_session_project_root;
 pub use stable::{StableRecordCapture, TranscriptStableSnapshot};
 pub use transcript_row::{decode_transcript_entry, encode_transcript_entry};
 pub use values::{
