@@ -153,7 +153,7 @@ impl MmpCustodyRoot {
         runtime: Handle,
         request: CustodyRecoveryRequest,
         context: PreparedNativeCustodyContext,
-        clock_source: crate::storage::mmp_custody::elapsed_clock::ClockSource,
+        clock_source: crate::host::native_clock::custody::ClockSource,
     ) -> Self {
         Self::construct_recovery_with_native(
             Destination {
@@ -365,7 +365,7 @@ fn spawn(
                 let fence = Arc::new(RootOwnership::acquire_with_clock_source(
                     &destination.root,
                     false,
-                    destination.clock_source.clone(),
+                    destination.clock_source.clone().into_capture(),
                 )?);
                 *ownership.lock().map_err(|_| ownership_error())? = Some(fence.clone());
                 fence
@@ -417,13 +417,14 @@ fn spawn(
             }
             let (service, lease, native_lease, native_bindings) =
                 if let Some(context) = &input.native_context {
+                    let eligible = |fact: &_| context.matches(fact);
                     let recovered = owned.reconstruct_native_service(
                         checkpoint.clone(),
                         &scope,
                         input.limits,
                         input.retention_messages,
                         input.retention_bytes,
-                        context,
+                        &context.recovery_context(&eligible),
                     )?;
                     (
                         recovered.service,

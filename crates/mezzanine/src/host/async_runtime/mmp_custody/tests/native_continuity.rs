@@ -357,14 +357,7 @@ async fn native_journal_retry_refuses_unrelated_later_store_generation() {
         MmpCustodyStore::open_existing(&fixture.path, "original-session", Default::default())
             .unwrap();
     store
-        .commit(
-            fixture.disk().0 as u64,
-            &[crate::storage::mmp_custody::CustodyWrite {
-                key: "fixture-later",
-                previous: None,
-                value: Some(b"later"),
-            }],
-        )
+        .insert_fixture_row(fixture.disk().0 as u64, "fixture-later", b"later")
         .unwrap();
     let later = fixture.disk();
     assert!(root.retry_native_continuity(due).unwrap());

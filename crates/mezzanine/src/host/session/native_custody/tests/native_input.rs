@@ -75,7 +75,7 @@ pub(super) async fn commit_then_crash(
     let mut canonical_observations = 0;
     let mut payload_observations = 0;
     for _ in 0..16 {
-        actor.poll_message_custody_for_tests();
+        actor.pump_message_custody_for_crash_test();
         let status = actor.observe_message_custody_for_tests().await.unwrap();
         if status == CustodyWorkerStatus::PayloadLoadAwaitingAdoption {
             payload_observations += 1;
@@ -537,6 +537,76 @@ async fn native_private_match_accepts_empty_capabilities_and_rejects_external_or
     fact.identity.capabilities.clear();
     fact.native.shell_incarnation[0] ^= 1;
     assert!(!context.matches(&fact));
+}
+
+/// Even a permissive product filter cannot add identities absent from the
+/// exact, bounded transcript capture that qualifies the original disk rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_reconstruction_requires_a_matching_captured_origin() {
+    use crate::storage::mmp_custody::{MmpCustodyStore, NativeRecoveryContext};
+    use mez_agent::messaging::{MessageNativeContinuitySnapshot, MessageStorageScope};
+
+    let fixture = Fixture::new(true).await;
+    let session = &fixture.payload.session_id;
+    let root = root_path(&fixture.config, session);
+    let owner = RootOwnership::acquire_existing(&root).unwrap();
+    let mut store = MmpCustodyStore::open_existing(&root, session, Default::default()).unwrap();
+    let mut bound = owner.bind_store(&mut store).unwrap();
+    let checkpoint = std::sync::Arc::new(fixture.payload.message_state.clone().unwrap());
+    let transcripts = AgentTranscriptStore::under_config_root(&fixture.config);
+    let (original, mut records) = transcripts
+        .capture_native_session_metadata(session)
+        .unwrap();
+    let eligible = |_: &MessageNativeContinuitySnapshot| true;
+    let mut recover = |origin| {
+        bound.reconstruct_native_service(
+            checkpoint.clone(),
+            &MessageStorageScope::default(),
+            Default::default(),
+            1024,
+            1024 * 1024,
+            &NativeRecoveryContext {
+                origin,
+                eligible: &eligible,
+            },
+        )
+    };
+    let recovered = recover(&original).unwrap();
+    assert_eq!(recovered.bindings.len(), 1);
+    assert_eq!(recovered.bindings[0].agent_id(), &fixture.native);
+    drop(recovered);
+
+    transcripts
+        .initialize_native_session_metadata("foreign-session")
+        .unwrap();
+    let (foreign, _) = transcripts
+        .capture_native_session_metadata("foreign-session")
+        .unwrap();
+    assert!(recover(&foreign).is_err());
+
+    for record in &mut records {
+        record.native_message_incarnation =
+            Some(mez_agent::messaging::MessageNativeIncarnation::default().snapshot_identity());
+    }
+    transcripts
+        .save_agent_session_metadata(session, &records)
+        .unwrap();
+    let (different_epoch, _) = transcripts
+        .capture_native_session_metadata(session)
+        .unwrap();
+    assert!(recover(&different_epoch).unwrap().bindings.is_empty());
+    assert!(
+        recover(&original).is_err(),
+        "the old capture must no longer revalidate"
+    );
+
+    transcripts
+        .save_agent_session_metadata(session, &[])
+        .unwrap();
+    let (empty, _) = transcripts
+        .capture_native_session_metadata(session)
+        .unwrap();
+    assert!(recover(&empty).unwrap().bindings.is_empty());
 }
 
 /// Real process loss with a complete synced stage but no final receipt/p1 must

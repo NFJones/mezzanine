@@ -188,12 +188,17 @@ impl MmpCustodyRoot {
                     .map_err(lower_error)
             })
             .transpose()?;
-        let encoding = matches!(mode, Mode::ReclaimAcknowledged | Mode::ReclaimSettled).then(|| {
-            service.reserve_source_preservation_staging(
-                &input,
-                crate::storage::mmp_custody::retirement_inspection::acknowledged::WRITE_BUFFER_BYTES,
-            ).map(Arc::new).map_err(lower_error)
-        }).transpose()?;
+        let encoding = matches!(mode, Mode::ReclaimAcknowledged | Mode::ReclaimSettled)
+            .then(|| {
+                service
+                    .reserve_source_preservation_staging(
+                        &input,
+                        crate::storage::mmp_custody::retirement_inspection::WRITE_BUFFER_BYTES,
+                    )
+                    .map(Arc::new)
+                    .map_err(lower_error)
+            })
+            .transpose()?;
         let plan = opened.anchor.clone();
         let rewrite = rewrite_bytes
             .map(|bytes| {
@@ -204,6 +209,7 @@ impl MmpCustodyRoot {
                     .as_ref()
                     .ok_or_else(ownership_error)?
                     .reserve_rewrite_capacity(&plan, bytes)
+                    .map_err(MezError::from)
             })
             .transpose()?;
         let previous = std::mem::replace(&mut *state, State::Unavailable(ownership_error()));
@@ -356,7 +362,7 @@ impl MmpCustodyRoot {
                 } = *written;
                 match candidate {
                     Err(failure) => {
-                        let error = failure.error;
+                        let error = MezError::from(failure.error);
                         *state = State::RetirementInspectionRefused {
                             opened,
                             gate: RepairGate {

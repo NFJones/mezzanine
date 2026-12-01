@@ -32,6 +32,7 @@ SIBLINGS = {
     "mez-snapshot-store": PRESENTATION | {"mez-sqlite"},
     "mez-transcript-store": {"mez-agent", "mez-core", "mez-mux", "mez-sqlite", "mez-terminal"},
     "mez-usage-store": {"mez-agent", "mez-sqlite", "mez-transcript-store"},
+    "mez-mmp-custody-store": {"mez-agent", "mez-core", "mez-sqlite", "mez-transcript-store"},
     "mez-context-store": {"mez-sqlite", "mez-agent"},
     "mez-presentation": PRESENTATION,
     "mez-managed-handoff": {"mez-core"},

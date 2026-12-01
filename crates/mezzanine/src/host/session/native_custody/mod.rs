@@ -68,7 +68,7 @@ pub(super) async fn prepare(
     service: &mut RuntimeSessionService,
     startup: SessionRuntimeStartup,
     config: &Path,
-    clock_source: crate::storage::mmp_custody::elapsed_clock::ClockSource,
+    clock_source: crate::host::native_clock::custody::ClockSource,
 ) -> Result<Prepared> {
     let (mut payload, restart_command) = match startup {
         initial @ SessionRuntimeStartup::Initial { .. } => {

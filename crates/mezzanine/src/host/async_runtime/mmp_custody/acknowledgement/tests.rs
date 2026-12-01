@@ -211,7 +211,6 @@ async fn prepared(
 /// that reconciliation must not qualify as its post-ACK store position.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn guarded_duplicate_cannot_rebase_across_later_unrelated_batch() {
-    use crate::storage::mmp_custody::CustodyWrite;
     use mez_agent::messaging::MessageAcknowledgementStore;
 
     let fixture = Fixture::new(true);
@@ -256,14 +255,7 @@ async fn guarded_duplicate_cannot_rebase_across_later_unrelated_batch() {
     let position = opened.store.acceptance_plan(0).unwrap();
     opened
         .store
-        .commit(
-            position.generation(),
-            &[CustodyWrite {
-                key: "unrelated",
-                previous: None,
-                value: Some(b"later"),
-            }],
-        )
+        .insert_fixture_row(position.generation(), "unrelated", b"later")
         .unwrap();
     assert!(
         verified_parked_anchor(&fence, &mut opened.store, &suspended, &settlement).is_err(),

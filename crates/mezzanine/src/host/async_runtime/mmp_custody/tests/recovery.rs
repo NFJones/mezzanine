@@ -361,14 +361,7 @@ async fn lost_recovery_worker_cannot_refresh_its_frozen_store_position() {
         MmpCustodyStore::open_existing(&fixture.path, "original-session", Default::default())
             .unwrap();
     store
-        .commit(
-            generation,
-            &[crate::storage::mmp_custody::CustodyWrite {
-                key: "fixture-later-row",
-                previous: None,
-                value: Some(b"later"),
-            }],
-        )
+        .insert_fixture_row(generation, "fixture-later-row", b"later")
         .unwrap();
     assert!(root.retry_recovery(due).unwrap());
     assert!(matches!(

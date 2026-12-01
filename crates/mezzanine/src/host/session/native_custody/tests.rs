@@ -159,9 +159,7 @@ impl Fixture {
                 Default::default(),
                 tokio::runtime::Handle::current(),
                 if controlled_clock {
-                    crate::storage::mmp_custody::elapsed_clock::ClockSource::controlled_for_tests(
-                        99,
-                    )
+                    crate::host::native_clock::custody::ClockSource::controlled_for_tests(99)
                 } else {
                     Default::default()
                 },
@@ -455,9 +453,12 @@ fn mail(raw: &SenderIdentity, native: &SenderIdentity, n: u64) -> Envelope {
 /// avoids a release/reacquire gap in parallel subprocess tests: fork may briefly
 /// inherit a CLOEXEC descriptor until exec, even after the original closes it.
 async fn wait_for_ownership(path: &Path) -> RootOwnership {
+    let capture = crate::host::native_clock::custody::ClockSource::default().into_capture();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if let Ok(owner) = RootOwnership::acquire_existing(path) {
+            if let Ok(owner) =
+                RootOwnership::acquire_with_clock_source(path, false, capture.clone())
+            {
                 return owner;
             }
             tokio::task::yield_now().await;

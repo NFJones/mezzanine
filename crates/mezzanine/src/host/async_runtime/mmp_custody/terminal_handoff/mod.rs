@@ -59,16 +59,14 @@ impl MmpCustodyRoot {
         let io = service
             .reserve_terminal_handoff_io(&source)
             .map_err(lower_error)?;
+        let attempt = TerminalHandoffAttempt::new(transcript, row);
+        #[cfg(test)]
+        let attempt = attempt.with_fixture_crash(self.0.handoff_crash_after);
         let admission = Admission {
             source,
             io,
             positive: Arc::new(std::sync::OnceLock::new()),
-            input: Arc::new(TerminalHandoffAttempt::new(
-                transcript,
-                row,
-                #[cfg(test)]
-                self.0.handoff_crash_after,
-            )),
+            input: Arc::new(attempt),
             anchor: opened.anchor.clone(),
             failures: 0,
         };

@@ -526,6 +526,12 @@ impl From<mez_snapshot_store::SnapshotError> for MezError {
 
 impl From<mez_transcript_store::TranscriptStoreError> for MezError {
     fn from(error: mez_transcript_store::TranscriptStoreError) -> Self {
+        Self::from_transcript_store_error(&error)
+    }
+}
+
+impl MezError {
+    fn from_transcript_store_error(error: &mez_transcript_store::TranscriptStoreError) -> Self {
         use mez_transcript_store::TranscriptStoreErrorKind as Store;
         let kind = match error.kind() {
             Store::InvalidArgs => MezErrorKind::InvalidArgs,
@@ -592,11 +598,41 @@ impl From<mez_usage_store::UsageStoreError> for MezError {
 
 impl From<mez_sqlite::MezSqliteError> for MezError {
     fn from(error: mez_sqlite::MezSqliteError) -> Self {
+        Self::from_shared_sqlite_error(&error)
+    }
+}
+
+impl MezError {
+    fn from_shared_sqlite_error(error: &mez_sqlite::MezSqliteError) -> Self {
         match error.kind() {
             mez_sqlite::MezSqliteErrorKind::Forbidden => Self::forbidden(error.message()),
             mez_sqlite::MezSqliteErrorKind::Conflict => Self::conflict(error.message()),
             mez_sqlite::MezSqliteErrorKind::InvalidArgs => Self::invalid_args(error.message()),
             mez_sqlite::MezSqliteErrorKind::InvalidState => Self::invalid_state(error.message()),
+        }
+    }
+}
+
+impl From<mez_mmp_custody_store::CustodyStoreError> for MezError {
+    fn from(error: mez_mmp_custody_store::CustodyStoreError) -> Self {
+        use mez_mmp_custody_store::CustodyStoreError as Store;
+        match error {
+            Store::InvalidArgs(message) => Self::invalid_args(message),
+            Store::InvalidState(message) => Self::invalid_state(message),
+            Store::Conflict(message) => Self::conflict(message),
+            Store::Io(error) => {
+                let mut converted = Self::new(MezErrorKind::Io, error.to_string());
+                converted.io_kind = Some(error.kind());
+                converted
+            }
+            Store::Transcript(error) => Self::from_transcript_store_error(&error),
+            Store::Message(error) => error.into(),
+            Store::Integrity(error) => Self::from_shared_sqlite_error(&error),
+            Store::ContextAssembly(message) => {
+                let mut converted = Self::invalid_args(message);
+                converted.agent_request_assembly_failure = true;
+                converted
+            }
         }
     }
 }

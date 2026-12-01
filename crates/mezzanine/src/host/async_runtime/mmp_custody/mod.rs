@@ -53,7 +53,7 @@ pub(crate) use recovery::{CustodyRecoveryRequest, RecoveredMessageCustody};
 /// Retained source chosen by trusted session setup, never by an envelope.
 #[derive(Clone)]
 struct Destination {
-    clock_source: crate::storage::mmp_custody::elapsed_clock::ClockSource,
+    clock_source: crate::host::native_clock::custody::ClockSource,
     /// Private session-scoped store directory.
     root: PathBuf,
     /// Trusted original storage owner label.
@@ -375,7 +375,7 @@ impl MmpCustodyRoot {
         owner: String,
         limits: CustodyStoreLimits,
         runtime: Handle,
-        clock_source: crate::storage::mmp_custody::elapsed_clock::ClockSource,
+        clock_source: crate::host::native_clock::custody::ClockSource,
     ) -> Self {
         Self::construct_policy(
             Destination {
@@ -400,7 +400,8 @@ impl MmpCustodyRoot {
         let State::Idle(opened) = &*state else {
             return Err(ownership_error());
         };
-        opened.store.advance_elapsed_clock_for_tests(logical)
+        opened.store.advance_elapsed_clock_for_tests(logical)?;
+        Ok(())
     }
 
     /// Registers the actual opening handle before observers can access the root.
@@ -593,7 +594,7 @@ impl MmpCustodyRoot {
                     .candidate
                     .as_ref()
                     .err()
-                    .map(|failure| failure.error.clone()),
+                    .map(|failure| failure.error.clone().into()),
                 Err(error) => Some(error.clone()),
             },
             State::Acknowledged { .. } => acknowledgement::failure(&state),
@@ -916,7 +917,7 @@ impl MmpCustodyRoot {
             {
                 let _bound = fence.bind_store(&mut store)?;
             }
-            let anchor = store.acceptance_plan(0);
+            let anchor = store.acceptance_plan(0).map_err(Into::into);
             Ok(Written {
                 store,
                 outcome,
@@ -1046,7 +1047,7 @@ fn open_destination(
     let fence = Arc::new(RootOwnership::acquire_with_clock_source(
         &source.root,
         true,
-        source.clock_source.clone(),
+        source.clock_source.clone().into_capture(),
     )?);
     fence.validate_root()?;
     let mut store = MmpCustodyStore::open_with_limits(&source.root, &source.owner, source.limits)?;

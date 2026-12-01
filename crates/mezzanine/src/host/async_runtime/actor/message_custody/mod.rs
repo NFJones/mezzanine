@@ -273,6 +273,13 @@ impl AsyncRuntimeSessionActor {
         self.poll_message_custody();
     }
 
+    /// Schedules real custody work but leaves joins to the crash fixture's
+    /// explicit observer so a ready completion cannot be adopted uncounted.
+    #[cfg(test)]
+    pub(in crate::host) fn pump_message_custody_for_crash_test(&mut self) {
+        self.pump_message_custody();
+    }
+
     /// Polls the real custody wake without applying it. Combined retry controls
     /// use this to detect immediate ready loops without inventing timer status
     /// or waiting for CPU load to make a regression externally observable.
@@ -710,6 +717,10 @@ impl AsyncRuntimeSessionActor {
         if let Some(event) = self.message_custody_wakeup().now_or_never() {
             self.apply_message_custody_event(event);
         }
+        self.pump_message_custody()
+    }
+
+    fn pump_message_custody(&mut self) -> bool {
         self.pump_native_message_applications();
         self.pump_terminal_handoff_application();
         self.pump_message_registration_end();

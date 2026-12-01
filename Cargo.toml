@@ -11,6 +11,7 @@ members = [
     "crates/mez-snapshot-store",
     "crates/mez-transcript-store",
     "crates/mez-usage-store",
+    "crates/mez-mmp-custody-store",
     "crates/mez-context-store",
     "crates/mez-presentation",
     "crates/mez-settings",

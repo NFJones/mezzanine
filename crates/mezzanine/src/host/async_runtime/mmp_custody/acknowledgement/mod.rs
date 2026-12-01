@@ -385,7 +385,7 @@ impl MmpCustodyRoot {
                         "MMP guarded ACK settlement unavailable",
                     )),
                 },
-                None => store.acceptance_plan(0),
+                None => store.acceptance_plan(0).map_err(Into::into),
             };
             #[cfg(test)]
             let anchor = if suspended.is_some()
@@ -467,6 +467,7 @@ fn verified_parked_anchor(
     fence
         .bind_store(store)?
         .verify_guarded_ack_settlement(original, settlement)
+        .map_err(Into::into)
 }
 
 /// Polls only the actual retained ACK handle; the parent owns the observer slot.

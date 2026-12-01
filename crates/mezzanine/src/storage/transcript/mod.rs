@@ -18,11 +18,10 @@ pub use mez_transcript_store::SavedSessionRetentionFailure;
 pub(crate) use mez_transcript_store::{
     AgentCompactionEpoch, AgentCompactionRange, AgentModelProfileSelection, BudgetBindingLease,
     CompareAndSwapTranscriptEntryResult, ConversationReplaySnapshot, ConversationTranscriptRead,
-    CustodyAppendReceipt, DEFAULT_SAVED_AGENT_SESSION_LIMIT,
-    DEFAULT_SAVED_AGENT_SESSION_RETENTION_DAYS, ForkPublication, InitialTranscriptRowAccounting,
-    NativeMetadataOrigin, TranscriptAppendBatch, TranscriptPrefixExpectation, TranscriptPrefixSeal,
-    TranscriptRowOrigins, TranscriptRowRecords, TranscriptStableSnapshot,
-    canonical_transcript_entry_identity, saved_session_project_root,
+    DEFAULT_SAVED_AGENT_SESSION_LIMIT, DEFAULT_SAVED_AGENT_SESSION_RETENTION_DAYS, ForkPublication,
+    InitialTranscriptRowAccounting, NativeMetadataOrigin, TranscriptAppendBatch,
+    TranscriptPrefixExpectation, TranscriptPrefixSeal, TranscriptRowOrigins, TranscriptRowRecords,
+    TranscriptStableSnapshot, canonical_transcript_entry_identity, saved_session_project_root,
 };
 pub use mez_transcript_store::{
     AgentPresentationEntry, AgentTranscriptStore, SavedAgentSession, SavedSessionCursor,

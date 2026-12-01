@@ -226,7 +226,7 @@ impl SessionFactory {
     async fn create_with_custody_clock_for_tests(
         request: SessionFactoryRequest,
         native: PaneProcessRetirementOwner,
-        clock_source: crate::storage::mmp_custody::elapsed_clock::ClockSource,
+        clock_source: crate::host::native_clock::custody::ClockSource,
     ) -> Result<SessionRuntime> {
         Self::create_owned(request, native, true, clock_source, None).await
     }
@@ -236,7 +236,7 @@ impl SessionFactory {
         request: SessionFactoryRequest,
         native: PaneProcessRetirementOwner,
         durable_custody: bool,
-        clock_source: crate::storage::mmp_custody::elapsed_clock::ClockSource,
+        clock_source: crate::host::native_clock::custody::ClockSource,
         #[cfg(test)] native_probe: Option<NativePaneStartupProbe>,
     ) -> Result<SessionRuntime> {
         validate_request(&request)?;

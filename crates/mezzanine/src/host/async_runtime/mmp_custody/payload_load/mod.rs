@@ -52,6 +52,7 @@ impl MmpCustodyRoot {
         opened
             .store
             .install_elapsed_clock(service, &self.0.storage_scope)
+            .map_err(Into::into)
     }
 
     /// Issues an original-root reload after securing this root's idle lane.

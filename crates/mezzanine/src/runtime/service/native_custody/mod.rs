@@ -6,6 +6,7 @@
 //! Public labels or generic restored UUID bytes cannot construct this owner.
 
 use super::*;
+use crate::storage::mmp_custody::NativeRecoveryContext;
 use crate::storage::transcript::NativeMetadataOrigin;
 use mez_agent::messaging::{
     MessageNativeContinuitySnapshot, MessageNativeIncarnation, MessageRecoveredNativeBinding,
@@ -30,17 +31,14 @@ pub(crate) struct PreparedNativeCustodyContext {
     bindings: Vec<Binding>,
 }
 impl PreparedNativeCustodyContext {
-    /// Includes original checkpoint/decoded projection headroom in one budget.
-    pub(crate) fn metadata_bytes(&self) -> usize {
-        self.origin.metadata_bytes()
-    }
-    /// Revalidates the retained private original through cancellable startup.
-    pub(crate) fn revalidate(&self) -> Result<()> {
-        self.origin.revalidate().map_err(MezError::from)
-    }
-    /// Borrows only requested native endpoints, never raw socket registrations.
-    pub(crate) fn agents(&self) -> impl Iterator<Item = &str> {
-        self.bindings.iter().map(|b| b.agent.as_str())
+    pub(crate) fn recovery_context<'a>(
+        &'a self,
+        eligible: &'a dyn Fn(&MessageNativeContinuitySnapshot) -> bool,
+    ) -> NativeRecoveryContext<'a> {
+        NativeRecoveryContext {
+            origin: &self.origin,
+            eligible,
+        }
     }
     /// Matches immutable identity, original epoch and actual current pane/context.
     /// Missing legacy evidence, sparse/conflicting fields and external harnesses
@@ -65,6 +63,9 @@ impl PreparedNativeCustodyContext {
                     .any(|c| c == "external-harness")
         })
     }
+}
+
+impl PreparedNativeCustodyContext {
     /// Checks exact provisional runtime allocations before consuming any result.
     /// Foreign/stale adopters cannot install an original epoch by matching labels.
     pub(crate) fn validate_runtime(&self, runtime: &RuntimeSessionService) -> Result<()> {

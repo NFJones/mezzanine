@@ -208,7 +208,7 @@ async fn recover(release: bool, retired: bool) {
         SessionFactory::create_with_custody_clock_for_tests(
             request,
             PaneProcessRetirementOwner::default(),
-            crate::storage::mmp_custody::elapsed_clock::ClockSource::controlled_for_tests(
+            crate::host::native_clock::custody::ClockSource::controlled_for_tests(
                 crate::runtime::current_unix_millis() - 1,
             ),
         )

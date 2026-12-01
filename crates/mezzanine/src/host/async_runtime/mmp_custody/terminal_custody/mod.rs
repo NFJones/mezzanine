@@ -116,7 +116,7 @@ impl MmpCustodyRoot {
                 written.anchor = (|| {
                     let fence = original_fence(&ownership)?;
                     let _bound = fence.bind_store(&mut written.store)?;
-                    written.store.acceptance_plan(0)
+                    written.store.acceptance_plan(0).map_err(Into::into)
                 })();
                 Ok(written)
             });
@@ -231,7 +231,7 @@ impl MmpCustodyRoot {
             // adoption cannot consume it until the original check succeeds.
             let anchor = (|| {
                 let _bound = fence.bind_store(&mut store)?;
-                store.acceptance_plan(0)
+                store.acceptance_plan(0).map_err(Into::into)
             })();
             Ok(Written {
                 store,

@@ -2819,6 +2819,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "mez-mmp-custody-store"
+version = "0.5.1"
+dependencies = [
+ "mez-agent",
+ "mez-core",
+ "mez-sqlite",
+ "mez-transcript-store",
+ "rand 0.10.2",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "mez-mux"
 version = "0.5.1"
 dependencies = [
@@ -2978,6 +2995,7 @@ dependencies = [
  "mez-inference",
  "mez-managed-handoff",
  "mez-mcp-transport",
+ "mez-mmp-custody-store",
  "mez-mux",
  "mez-presentation",
  "mez-settings",

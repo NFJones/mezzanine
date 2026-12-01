@@ -220,8 +220,22 @@ pub struct NativeMetadataOrigin {
     session: String,
     digest: [u8; 32],
     bytes: usize,
+    native_bindings: Vec<(String, String, [u8; 16])>,
 }
 impl NativeMetadataOrigin {
+    /// Checkpoint owner, validated at capture against every decoded row.
+    pub fn session_id(&self) -> &str {
+        &self.session
+    }
+
+    /// Finite inert (pane, conversation, incarnation) observations from this
+    /// exact bounded checkpoint. They cannot on their own restore live identity.
+    pub fn native_bindings(&self) -> impl Iterator<Item = (&str, &str, [u8; 16])> + '_ {
+        self.native_bindings
+            .iter()
+            .map(|(pane, conversation, epoch)| (pane.as_str(), conversation.as_str(), *epoch))
+    }
+
     /// Charges retained startup projections without retaining another file copy.
     pub fn metadata_bytes(&self) -> usize {
         self.bytes.saturating_mul(8).saturating_add(4096)
@@ -301,12 +315,25 @@ impl AgentTranscriptStore {
             TranscriptStoreError::invalid_state("native metadata checkpoint framing")
         })?;
         let records = checkpoint_records(&path, &checkpoint, id)?;
+        let native_bindings = records
+            .iter()
+            .filter_map(|record| {
+                record.native_message_incarnation.map(|epoch| {
+                    (
+                        record.pane_id.clone(),
+                        record.conversation_id.clone(),
+                        epoch,
+                    )
+                })
+            })
+            .collect();
         Ok((
             NativeMetadataOrigin {
                 store: self.clone(),
                 session: id.to_string(),
                 digest: Sha256::digest(&bytes).into(),
                 bytes: bytes.len(),
+                native_bindings,
             },
             records,
         ))

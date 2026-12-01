@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 mod boot_uuid;
 pub(crate) use boot_uuid::native_boot_uuid;
+pub(crate) mod custody;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
