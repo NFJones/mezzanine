@@ -5,6 +5,7 @@
 //! discovery, exact-client flush, actor lineage acceptance and canonical screens
 //! stay with the product.
 
+pub mod base_frame;
 pub mod diff_source;
 pub mod log_frame;
 pub mod markdown_theme;

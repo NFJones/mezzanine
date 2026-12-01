@@ -22,7 +22,7 @@ pub(in crate::host::terminal::render) use entries::{
 #[cfg(test)]
 pub(in crate::host::terminal::render) use layout::write_merged_pane_frames_on_dividers;
 pub(in crate::host::terminal::render) use layout::{
-    pane_frame_field_value, write_styled_merged_pane_frames_on_dividers,
+    pane_frame_field_value, shape_merged_pane_frame,
 };
 #[cfg(test)]
 pub(in crate::host::terminal::render) use pane::render_pane_lines;

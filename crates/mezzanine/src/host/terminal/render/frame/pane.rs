@@ -4,10 +4,11 @@
 use super::super::fit_width;
 use super::super::{
     AgentPromptBlock, DEFAULT_PANE_FRAME_TEMPLATE, FrameStatusSegment, RenderedFrameStatus,
-    TerminalFrameContext, TerminalFramePosition, TerminalFrameRenderOptions,
-    TerminalPaneFrameContext, TerminalStyledLine, UiTheme, Window, fit_styled_width,
-    fitted_text_width, overlay_agent_display_lines, render_agent_prompt_block, sanitize_frame_text,
+    TerminalFrameContext, TerminalFrameRenderOptions, TerminalPaneFrameContext, TerminalStyledLine,
+    UiTheme, Window, fitted_text_width, render_agent_prompt_block, sanitize_frame_text,
 };
+#[cfg(test)]
+use super::super::{TerminalFramePosition, overlay_agent_display_lines};
 use super::{pane_frame_field_value, styled_pane_frame_line};
 use crate::host::terminal::{
     PaneStatusCondition, PaneStatusField, PaneStatusFormat, PaneStatusOccurrenceId,
@@ -17,6 +18,7 @@ use mez_mux::render::{
     PaneFrameRowLayout, PaneStatusLayoutItem, PaneStatusLayoutOptions, PaneStatusLayoutState,
     compose_pane_status_layout, line_slice, render_frame_pill_text,
 };
+use mez_presentation::base_frame::{PaneLayers, compose_pane_rows};
 
 /// Secret-safe stable identity for one configured pane-status occurrence.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,8 +122,6 @@ pub(in crate::host::terminal::render) fn render_styled_pane_lines(
         agent_block.display_styled_lines(width, ui_theme, frame_context.animation_tick_ms);
     let agent_prompt_lines =
         agent_block.prompt_styled_lines(width, ui_theme, frame_context.animation_tick_ms);
-    let content_rows = body_rows.saturating_sub(agent_block.reserved_line_count());
-    let mut lines = Vec::with_capacity(height);
 
     let frame = (pane_frame.enabled && !merges_with_divider).then(|| {
         styled_pane_frame_line(
@@ -135,41 +135,16 @@ pub(in crate::host::terminal::render) fn render_styled_pane_lines(
         )
     });
 
-    let start = if content.len() > content_rows {
-        content.len().saturating_sub(content_rows)
-    } else {
-        0
-    };
-    if pane_frame.position == TerminalFramePosition::Top
-        && let Some(frame) = frame.clone()
-    {
-        lines.push(frame);
-    }
-    let content_start = lines.len();
-    for line in content.iter().skip(start).take(content_rows) {
-        lines.push(fit_styled_width(line, width));
-    }
-    while lines.len() < content_start.saturating_add(content_rows) {
-        lines.push(TerminalStyledLine::plain(" ".repeat(width)));
-    }
-    let content_end = lines.len();
-    overlay_agent_display_lines(
-        &mut lines,
-        content_start,
-        content_end,
-        &agent_display_lines,
-        |line| line.text.trim().is_empty(),
-    );
-    lines.extend(agent_prompt_lines);
-    if pane_frame.position == TerminalFramePosition::Bottom
-        && let Some(frame) = frame
-    {
-        lines.push(frame);
-    }
-    while lines.len() < height {
-        lines.push(TerminalStyledLine::plain(" ".repeat(width)));
-    }
-    lines
+    compose_pane_rows(
+        pane.size,
+        content,
+        PaneLayers {
+            frame: frame.map(|line| (line, pane_frame.position)),
+            display: agent_display_lines,
+            prompt: agent_prompt_lines,
+            reserved_rows: agent_block.reserved_line_count(),
+        },
+    )
 }
 
 /// Runs the render pane lines operation for this subsystem.

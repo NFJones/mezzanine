@@ -26,7 +26,9 @@ use super::{
     window_frame_action_pillbox_cells, window_frame_pillbox_cells,
     window_group_frame_pillbox_cells,
 };
-use crate::host::terminal::project_provisional_pane_resize;
+use crate::host::terminal::{
+    BaseViewConfig, project_provisional_pane_resize, render_captured_base_view,
+};
 
 /// Formats only proven agent rows from the screen's captured policy. The
 /// synchronized-output getter remains canonical; process/editor screens have
@@ -71,7 +73,7 @@ pub(crate) enum RuntimeClientRenderSnapshot {
         presentation_plan: std::sync::Arc<WindowPresentationPlan>,
         role: ClientViewRole,
         client_size: Size,
-        config: Box<TerminalClientLoopConfig>,
+        config: Box<BaseViewConfig<'static>>,
     },
     /// Full-terminal projection while an external editor owns the active pane.
     ExternalEditor {
@@ -110,13 +112,13 @@ pub(crate) fn compose_client_render_snapshot(
             role,
             client_size,
             config,
-        } => render_attached_client_view_with_screen_and_row_resolvers(
+        } => render_captured_base_view(
             role,
             &window,
             |pane_id| screens.get(pane_id).map(|screen| screen.as_ref()),
             |_pane_id, screen| std::sync::Arc::from(agent_log_visual_rows(screen)),
             presentation_plan.as_ref(),
-            &config,
+            *config,
             client_size,
         ),
         RuntimeClientRenderSnapshot::ExternalEditor {
@@ -470,7 +472,7 @@ impl RuntimeSessionService {
             presentation_plan,
             role,
             client_size,
-            config: Box::new(config.clone()),
+            config: Box::new(BaseViewConfig::capture(config)),
         })
     }
 

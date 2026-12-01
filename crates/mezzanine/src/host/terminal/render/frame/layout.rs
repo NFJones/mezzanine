@@ -1,16 +1,20 @@
 //! Layout ownership for terminal frame rendering.
 
+#[cfg(test)]
+use super::super::{PaneGeometry, TerminalRenderCell, write_frame_text_cells};
 use super::super::{
-    PaneGeometry, TerminalFrameContext, TerminalFrameRenderOptions, TerminalPaneFrameContext,
-    TerminalRenderCell, TerminalStyleSpan, UiTheme, Window, merged_pane_frame_boundary_style_spans,
-    sanitize_frame_text, write_frame_text_cells,
+    TerminalFrameContext, TerminalFrameRenderOptions, TerminalPaneFrameContext, TerminalStyleSpan,
+    UiTheme, Window, sanitize_frame_text,
 };
 use super::{
     compact_pane_working_directory, pane_frame_fill_char, pane_frame_rendition,
     pane_frame_right_status_style_spans, pane_frame_row_layout, window_action_pillbox_entries,
     window_frame_pillbox_text_from_entries,
 };
+use mez_mux::presentation::MergedPaneFramePlacement;
+#[cfg(test)]
 use mez_mux::render::PaneFrameRowLayout;
+use mez_presentation::base_frame::MergedPaneFrame;
 
 /// Runs the pane frame field value operation for this subsystem.
 ///
@@ -184,125 +188,70 @@ pub(in crate::host::terminal::render) fn write_merged_pane_frames_on_dividers(
     }
 }
 
-/// Runs the write styled merged pane frames on dividers operation for this subsystem.
-///
-/// The function keeps parsing, state changes, and error propagation in
-/// the owning module so callers receive typed results instead of relying
-/// on duplicated control-flow logic.
-pub(in crate::host::terminal::render) fn write_styled_merged_pane_frames_on_dividers(
-    text_canvas: &mut [Vec<TerminalRenderCell>],
-    style_canvas: &mut [Vec<TerminalStyleSpan>],
-    geometries: &[PaneGeometry],
+/// Resolves one merged frame's product title, attention, and status fields.
+pub(in crate::host::terminal::render) fn shape_merged_pane_frame(
+    placement: MergedPaneFramePlacement,
     window: &Window,
     frame_context: &TerminalFrameContext,
     pane_frame: TerminalFrameRenderOptions<'_>,
     ui_theme: &UiTheme,
-) {
-    if !pane_frame.enabled {
-        return;
-    }
-    for placement in
-        mez_mux::presentation::merged_pane_frame_placements(geometries, pane_frame.position)
-    {
-        let pane = window
-            .panes()
-            .iter()
-            .find(|pane| pane.index == placement.pane_index)
-            .unwrap_or_else(|| window.active_pane());
-        let line = text_canvas.get_mut(placement.row);
-        let Some(line) = line else {
-            continue;
-        };
-        let layout = write_pane_frame_layout_cells(
-            line,
-            placement.column_start,
-            placement.width,
-            window,
+) -> MergedPaneFrame {
+    let pane = window
+        .panes()
+        .iter()
+        .find(|pane| pane.index == placement.pane_index)
+        .unwrap_or_else(|| window.active_pane());
+    let layout = pane_frame_row_layout(
+        window,
+        pane,
+        frame_context,
+        pane_frame.template,
+        placement.width,
+        pane_frame_fill_char(pane_frame.template),
+    );
+    let title = (layout.left_text_width > 0).then(|| TerminalStyleSpan {
+        start: placement.column_start,
+        length: layout.left_text_width,
+        rendition: pane_frame_rendition(
             pane,
+            frame_context
+                .panes
+                .get(pane.id.as_str())
+                .is_some_and(|context| context.completion_attention),
+            frame_context
+                .approval_attention_panes
+                .contains(pane.id.as_str()),
             frame_context,
-            pane_frame.template,
-        );
-        if let Some(spans) = style_canvas.get_mut(placement.row) {
-            if layout.left_text_width > 0 {
-                let completion_attention = frame_context
-                    .panes
-                    .get(pane.id.as_str())
-                    .is_some_and(|context| context.completion_attention);
-                let approval_attention = frame_context
-                    .approval_attention_panes
-                    .contains(pane.id.as_str());
-                spans.push(TerminalStyleSpan {
-                    start: placement.column_start,
-                    length: layout.left_text_width,
-                    rendition: pane_frame_rendition(
-                        pane,
-                        completion_attention,
-                        approval_attention,
-                        frame_context,
-                        pane_frame.style,
-                        ui_theme,
-                    ),
-                });
-            }
-            for segment in &layout.right_status_segments {
-                mask_style_spans_in_range(
-                    spans,
-                    placement.column_start.saturating_add(segment.start),
-                    segment.width,
-                );
-            }
-            spans.extend(pane_frame_right_status_style_spans(
-                &layout,
-                placement.column_start,
-                frame_context,
-                ui_theme,
-            ));
-            spans.extend(merged_pane_frame_boundary_style_spans(
-                geometries,
-                u16::try_from(placement.row).unwrap_or(u16::MAX),
-                placement.column_start,
-                placement.width,
-                ui_theme,
-            ));
-        }
+            pane_frame.style,
+            ui_theme,
+        ),
+    });
+    let status_ranges = layout
+        .right_status_segments
+        .iter()
+        .map(|segment| {
+            (
+                placement.column_start.saturating_add(segment.start),
+                segment.width,
+            )
+        })
+        .collect();
+    let status_spans = pane_frame_right_status_style_spans(
+        &layout,
+        placement.column_start,
+        frame_context,
+        ui_theme,
+    );
+    MergedPaneFrame {
+        text: layout.text,
+        title,
+        status_ranges,
+        status_spans,
     }
-}
-
-/// Removes existing style contributions beneath a semantic frame segment.
-///
-/// Merged pane frames share rows with structural dividers. Semantic status
-/// pills own every rendition attribute in their cells, so divider emphasis
-/// must be clipped around those cells before the pill styles are overlaid.
-fn mask_style_spans_in_range(spans: &mut Vec<TerminalStyleSpan>, start: usize, length: usize) {
-    if length == 0 {
-        return;
-    }
-    let end = start.saturating_add(length);
-    let mut masked = Vec::with_capacity(spans.len().saturating_add(1));
-    for span in spans.drain(..) {
-        let span_end = span.start.saturating_add(span.length);
-        if span_end <= start || span.start >= end {
-            masked.push(span);
-            continue;
-        }
-        if span.start < start {
-            masked.push(TerminalStyleSpan {
-                length: start.saturating_sub(span.start),
-                ..span
-            });
-        }
-        if span_end > end {
-            masked.push(TerminalStyleSpan {
-                start: end,
-                length: span_end.saturating_sub(end),
-                ..span
-            });
-        }
-    }
-    *spans = masked;
 }
 
 /// Writes a pane frame into a divider row as a complete status-bar region.
+#[cfg(test)]
 pub(in crate::host::terminal::render) fn write_pane_frame_layout_cells(
     row: &mut [TerminalRenderCell],
     column_start: usize,

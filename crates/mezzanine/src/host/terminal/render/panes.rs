@@ -11,19 +11,25 @@ use std::sync::Arc;
 #[cfg(test)]
 use super::{
     DEFAULT_PANE_FRAME_TEMPLATE, DEFAULT_WINDOW_FRAME_TEMPLATE, PaneRenderInput,
-    TerminalFramePosition, WindowPresentationOptions, fit_width, plan_window_presentation,
-    render_window_frame_text, window_with_group_frame_space,
+    TerminalFramePosition, WindowPresentationOptions, fit_width, place_group_frame,
+    place_window_frame, plan_window_presentation, render_window_frame_text,
+    window_with_group_frame_space,
 };
 use super::{
-    MezError, Result, TerminalClientLoopConfig, TerminalFrameContext, TerminalFrameRenderOptions,
-    TerminalScreen, TerminalStyledLine, pane_border_rendition, pane_divider_rendition,
-    place_group_frame, place_window_frame, render_styled_pane_lines, styled_group_frame_line,
-    styled_window_frame_line, write_styled_merged_pane_frames_on_dividers,
+    MezError, Result, TerminalFrameContext, TerminalFrameRenderOptions, TerminalScreen,
+    TerminalStyledLine, pane_border_rendition, pane_divider_rendition, render_styled_pane_lines,
+    shape_merged_pane_frame, styled_group_frame_line, styled_window_frame_line,
 };
 #[cfg(test)]
-use super::{group_frame_text, render_pane_lines, write_merged_pane_frames_on_dividers};
-use mez_mux::layout::{PaneGeometry, Size, Window};
+use super::{
+    TerminalClientLoopConfig, group_frame_text, render_pane_lines,
+    write_merged_pane_frames_on_dividers,
+};
+use mez_mux::layout::Window;
+#[cfg(test)]
+use mez_mux::layout::{PaneGeometry, Size};
 use mez_mux::theme::UiTheme;
+use mez_presentation::base_frame::{DividerRenditions, OuterFrames, compose_base_frame};
 /// Runs the draw window from screens operation for this subsystem.
 ///
 /// The function keeps parsing, state changes, and error propagation in
@@ -75,7 +81,7 @@ pub fn draw_window_from_screens(
 /// Renders a window while allowing unchanged screen rows to use shared projections.
 pub fn draw_styled_window_from_screen_and_row_resolvers<'a>(
     window: &Window,
-    config: &TerminalClientLoopConfig,
+    config: &super::BaseViewConfig<'_>,
     screen_for_pane: impl Fn(&str) -> Option<&'a TerminalScreen>,
     styled_rows_for_pane: impl Fn(&str, &TerminalScreen) -> Arc<[TerminalStyledLine]>,
     presentation_plan: &mez_mux::presentation::WindowPresentationPlan,
@@ -95,7 +101,7 @@ pub fn draw_styled_window_from_screen_and_row_resolvers<'a>(
             }
         })
         .collect::<Vec<_>>();
-    let mut lines = render_styled_window_with_pane_frame_template(
+    render_styled_window_with_pane_frame_template(
         &render_window,
         &pane_inputs,
         &config.frame_context,
@@ -113,18 +119,7 @@ pub fn draw_styled_window_from_screen_and_row_resolvers<'a>(
         ),
         &config.ui_theme,
         presentation_plan,
-    )?;
-    if presentation_plan.group_frame_row.is_some()
-        && let Some(frame) = styled_group_frame_line(
-            &config.frame_context,
-            usize::from(window.size.columns),
-            config.window_frame_style,
-            &config.ui_theme,
-        )
-    {
-        place_group_frame(&mut lines, frame, window.size.rows);
-    }
-    Ok(lines)
+    )
 }
 
 /// Runs the render window operation for this subsystem.
@@ -300,11 +295,6 @@ pub(super) fn render_styled_window_with_pane_frame_template(
             )));
         }
     }
-    let geometries = plan
-        .panes
-        .iter()
-        .map(|pane| pane.geometry)
-        .collect::<Vec<_>>();
     let rendered_panes = plan
         .panes
         .iter()
@@ -333,27 +323,42 @@ pub(super) fn render_styled_window_with_pane_frame_template(
         })
         .collect::<Result<Vec<_>>>()?;
 
-    let mut lines = render_styled_panes_by_geometry(
-        plan.body_size,
-        &geometries,
-        &rendered_panes,
-        window,
-        frame_context,
-        pane_frame,
-        ui_theme,
-    );
-    if window_frame.enabled {
-        let frame = styled_window_frame_line(
-            window,
+    let window_frame_line = window_frame.enabled.then(|| {
+        (
+            styled_window_frame_line(
+                window,
+                frame_context,
+                window_frame.template,
+                usize::from(window.size.columns),
+                window_frame.style,
+                ui_theme,
+            ),
+            window_frame.position,
+        )
+    });
+    let group_frame_line = plan.group_frame_row.and_then(|_| {
+        styled_group_frame_line(
             frame_context,
-            window_frame.template,
-            usize::from(window.size.columns),
+            usize::from(plan.authoritative_size.columns),
             window_frame.style,
             ui_theme,
-        );
-        place_window_frame(&mut lines, frame, window_frame.position, window.size.rows);
-    }
-    Ok(lines)
+        )
+    });
+    Ok(compose_base_frame(
+        plan,
+        &rendered_panes,
+        window.active_pane_index(),
+        DividerRenditions {
+            active: pane_border_rendition(true, ui_theme),
+            idle: pane_divider_rendition(ui_theme),
+        },
+        OuterFrames {
+            window: window_frame_line,
+            group: group_frame_line,
+        },
+        pane_frame.enabled.then_some(pane_frame.position),
+        |placement| shape_merged_pane_frame(placement, window, frame_context, pane_frame, ui_theme),
+    ))
 }
 
 /// Runs the render panes by geometry operation for this subsystem.
@@ -373,39 +378,4 @@ pub(super) fn render_panes_by_geometry(
     mez_mux::render::compose_plain_pane_rows(size, geometries, rendered_panes, |canvas| {
         write_merged_pane_frames_on_dividers(canvas, geometries, window, frame_context, pane_frame);
     })
-}
-
-/// Runs the render styled panes by geometry operation for this subsystem.
-///
-/// The function keeps parsing, state changes, and error propagation in
-/// the owning module so callers receive typed results instead of relying
-/// on duplicated control-flow logic.
-pub(super) fn render_styled_panes_by_geometry(
-    size: Size,
-    geometries: &[PaneGeometry],
-    rendered_panes: &[Vec<TerminalStyledLine>],
-    window: &Window,
-    frame_context: &TerminalFrameContext,
-    pane_frame: TerminalFrameRenderOptions<'_>,
-    ui_theme: &UiTheme,
-) -> Vec<TerminalStyledLine> {
-    mez_mux::render::compose_styled_pane_rows(
-        size,
-        geometries,
-        rendered_panes,
-        window.active_pane_index(),
-        pane_border_rendition(true, ui_theme),
-        pane_divider_rendition(ui_theme),
-        |text_canvas, style_canvas| {
-            write_styled_merged_pane_frames_on_dividers(
-                text_canvas,
-                style_canvas,
-                geometries,
-                window,
-                frame_context,
-                pane_frame,
-                ui_theme,
-            );
-        },
-    )
 }

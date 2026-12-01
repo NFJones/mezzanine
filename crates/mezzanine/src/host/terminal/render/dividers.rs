@@ -67,6 +67,7 @@ pub(crate) fn project_provisional_pane_resize(
 }
 
 /// Builds style spans for divider junctions that bound a merged pane status row.
+#[cfg(test)]
 pub(super) fn merged_pane_frame_boundary_style_spans(
     geometries: &[PaneGeometry],
     row: u16,

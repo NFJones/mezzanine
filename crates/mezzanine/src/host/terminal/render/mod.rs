@@ -15,7 +15,9 @@ use super::{
 #[cfg(test)]
 use super::{BTreeMap, PaneRenderInput};
 use mez_mux::input::{MouseWindowFrameCell, MouseWindowGroupFrameCell};
-use mez_mux::layout::{PaneGeometry, Size, Window};
+#[cfg(test)]
+use mez_mux::layout::PaneGeometry;
+use mez_mux::layout::{Size, Window};
 use mez_mux::presentation::{ClientViewRole, ReadlinePromptRegion, RenderedClientView};
 use mez_mux::presentation::{
     TerminalFramePosition, TerminalFrameStyle, TerminalWindowFrameContext,
@@ -25,15 +27,19 @@ use mez_mux::presentation::{
 use mez_mux::presentation::{WindowPresentationOptions, plan_window_presentation};
 use mez_mux::render::{
     FramePillboxEntry, FramePillboxSegment, FrameStatusSegment, PositionedFrameStatus,
-    RenderedFrameStatus, TerminalRenderCell, compose_frame_pillbox_row, compose_frame_text_row,
-    fit_styled_width, fitted_text_width, frame_pillbox_segment_columns, frame_style_rendition,
-    overlay_display_lines as overlay_agent_display_lines, position_frame_status,
+    RenderedFrameStatus, compose_frame_pillbox_row, compose_frame_text_row, fitted_text_width,
+    frame_pillbox_segment_columns, frame_style_rendition, position_frame_status,
     render_frame_pillbox_segments, render_frame_pillbox_text, sanitize_frame_text,
-    styled_frame_line_with_rendition, write_text_cells_with_width as write_frame_text_cells,
+    styled_frame_line_with_rendition,
 };
 #[cfg(test)]
-use mez_mux::render::{fit_width, normalize_overlay_style_spans};
+use mez_mux::render::{
+    TerminalRenderCell, fit_width, normalize_overlay_style_spans,
+    overlay_display_lines as overlay_agent_display_lines,
+    write_text_cells_with_width as write_frame_text_cells,
+};
 use mez_mux::theme::{UiColorPair, UiTheme};
+use mez_presentation::base_frame::{PaneCursor, project_pane_cursor, prompt_region};
 
 // Client view composition and pane/window rendering.
 mod dividers;
@@ -44,8 +50,8 @@ mod prompt;
 
 mod text;
 
+use dividers::pane_divider_rendition;
 pub(crate) use dividers::project_provisional_pane_resize;
-use dividers::{merged_pane_frame_boundary_style_spans, pane_divider_rendition};
 pub(crate) use frame::render_focus_label;
 pub(crate) use frame::window_iroh_status_slot_layout;
 pub(in crate::host::terminal::render) use frame::{
@@ -61,16 +67,17 @@ use frame::{
 };
 use frame::{
     pane_agent_prompt_space_reserved, pane_agent_shell_visible, pane_border_rendition,
-    render_styled_pane_lines, styled_group_frame_line, styled_window_frame_line,
-    write_styled_merged_pane_frames_on_dividers,
+    render_styled_pane_lines, shape_merged_pane_frame, styled_group_frame_line,
+    styled_window_frame_line,
 };
 pub use frame::{
     pane_frame_agent_status_pillbox_cells, window_frame_action_pillbox_cells,
     window_frame_pillbox_cells, window_group_frame_pillbox_cells,
 };
 #[cfg(test)]
-use mez_mux::presentation::compose_client_presentation_with_styles;
-use mez_mux::presentation::{place_group_frame, place_window_frame};
+use mez_mux::presentation::{
+    compose_client_presentation_with_styles, place_group_frame, place_window_frame,
+};
 use mez_mux::render::{
     agent_status_running_gradient_palette, animated_scan_background, blend_terminal_color,
     contrasting_binary_foreground, gradient_highlight_for_offset, neutral_surface_step,
@@ -209,26 +216,102 @@ pub fn render_attached_client_view_with_screen_and_row_resolvers<'a>(
     config: &TerminalClientLoopConfig,
     client_size: Size,
 ) -> Result<Option<RenderedClientView>> {
-    let mut projection_config = None;
+    render_captured_base_view(
+        role,
+        window,
+        visual_screen_for_pane,
+        styled_rows_for_pane,
+        presentation_plan,
+        BaseViewConfig::borrow(config),
+        client_size,
+    )
+}
+
+/// Product-side shaping inputs for the normal base view. Detached workers
+/// own these values without carrying input bindings, dispatch, or hit state.
+#[derive(Debug, Clone)]
+pub(crate) struct BaseViewConfig<'a> {
+    frame_context: std::borrow::Cow<'a, TerminalFrameContext>,
+    ui_theme: std::borrow::Cow<'a, UiTheme>,
+    window_frame_template: std::borrow::Cow<'a, str>,
+    pane_frame_template: std::borrow::Cow<'a, str>,
+    window_frames_enabled: bool,
+    window_frame_position: TerminalFramePosition,
+    window_frame_style: TerminalFrameStyle,
+    pane_frames_enabled: bool,
+    pane_frame_position: TerminalFramePosition,
+    pane_frame_style: TerminalFrameStyle,
+    cursor_style: mez_mux::presentation::TerminalCursorStyle,
+    cursor_blink: bool,
+    cursor_blink_interval_ms: u64,
+    application_keypad: bool,
+    bracketed_paste: bool,
+    host_mouse_reporting: bool,
+}
+
+impl<'a> BaseViewConfig<'a> {
+    fn borrow(config: &'a TerminalClientLoopConfig) -> Self {
+        Self {
+            frame_context: std::borrow::Cow::Borrowed(&config.frame_context),
+            ui_theme: std::borrow::Cow::Borrowed(&config.ui_theme),
+            window_frame_template: std::borrow::Cow::Borrowed(&config.window_frame_template),
+            pane_frame_template: std::borrow::Cow::Borrowed(&config.pane_frame_template),
+            window_frames_enabled: config.window_frames_enabled,
+            window_frame_position: config.window_frame_position,
+            window_frame_style: config.window_frame_style,
+            pane_frames_enabled: config.pane_frames_enabled,
+            pane_frame_position: config.pane_frame_position,
+            pane_frame_style: config.pane_frame_style,
+            cursor_style: config.cursor_style,
+            cursor_blink: config.cursor_blink,
+            cursor_blink_interval_ms: config.cursor_blink_interval_ms,
+            application_keypad: config.mouse_policy.pane_application_keypad_mode,
+            bracketed_paste: config.pane_bracketed_paste_mode,
+            host_mouse_reporting: config.mouse_policy.enabled,
+        }
+    }
+
+    /// Captures the same view inputs used by attached rendering for off-actor use.
+    pub(crate) fn capture(config: &TerminalClientLoopConfig) -> BaseViewConfig<'static> {
+        let borrowed = BaseViewConfig::borrow(config);
+        BaseViewConfig {
+            frame_context: std::borrow::Cow::Owned(borrowed.frame_context.into_owned()),
+            ui_theme: std::borrow::Cow::Owned(borrowed.ui_theme.into_owned()),
+            window_frame_template: std::borrow::Cow::Owned(
+                borrowed.window_frame_template.into_owned(),
+            ),
+            pane_frame_template: std::borrow::Cow::Owned(borrowed.pane_frame_template.into_owned()),
+            ..borrowed
+        }
+    }
+}
+
+/// Shapes the caller's captured values, then uses the common compositor.
+pub(crate) fn render_captured_base_view<'a>(
+    role: ClientViewRole,
+    window: &Window,
+    visual_screen_for_pane: impl Fn(&str) -> Option<&'a TerminalScreen> + Copy,
+    styled_rows_for_pane: impl Fn(&str, &TerminalScreen) -> std::sync::Arc<[TerminalStyledLine]>,
+    presentation_plan: &WindowPresentationPlan,
+    mut config: BaseViewConfig<'_>,
+    client_size: Size,
+) -> Result<Option<RenderedClientView>> {
     if config
         .frame_context
         .panes
         .values()
         .any(|pane| pane.agent_composer.is_some())
     {
-        let mut projected = config.clone();
-        for (pane_id, pane) in &mut projected.frame_context.panes {
+        for (pane_id, pane) in &mut config.frame_context.to_mut().panes {
             if let Some(composer) = pane.agent_composer.as_mut() {
                 composer.read_only =
                     role != ClientViewRole::Primary || pane_id != window.active_pane().id.as_str();
             }
         }
-        projection_config = Some(projected);
     }
-    let config = projection_config.as_ref().unwrap_or(config);
     let styled_lines = panes::draw_styled_window_from_screen_and_row_resolvers(
         window,
-        config,
+        &config,
         visual_screen_for_pane,
         styled_rows_for_pane,
         presentation_plan,
@@ -243,7 +326,7 @@ pub fn render_attached_client_view_with_screen_and_row_resolvers<'a>(
         window,
         visual_screen_for_pane,
         presentation_plan,
-        config,
+        &config.frame_context,
         role,
     )?;
     let readline_input_active = role == ClientViewRole::Primary
@@ -251,7 +334,8 @@ pub fn render_attached_client_view_with_screen_and_row_resolvers<'a>(
             .panes()
             .get(window.active_pane_index())
             .is_some_and(|pane| pane_agent_shell_visible(&config.frame_context, pane.id.as_str()));
-    let agent_prompt_region = active_agent_prompt_region(window, presentation_plan, config, role)?;
+    let agent_prompt_region =
+        active_agent_prompt_region(window, presentation_plan, &config.frame_context, role)?;
     let requires_client_scroll = role == ClientViewRole::Observer
         && (client_size.columns < window.size.columns || client_size.rows < window.size.rows);
     let active_pane_screen =
@@ -278,12 +362,12 @@ pub fn render_attached_client_view_with_screen_and_row_resolvers<'a>(
         cursor_style: config.cursor_style,
         cursor_blink: config.cursor_blink,
         cursor_blink_interval_ms: config.cursor_blink_interval_ms,
-        application_keypad: config.mouse_policy.pane_application_keypad_mode,
-        bracketed_paste: config.pane_bracketed_paste_mode,
+        application_keypad: config.application_keypad,
+        bracketed_paste: config.bracketed_paste,
         focus_events: active_pane_screen.is_some_and(|screen| screen.focus_events_enabled()),
         alternate_screen: active_pane_screen
             .is_some_and(|screen| screen.presentation_alternate_screen_active()),
-        host_mouse_reporting: config.mouse_policy.enabled,
+        host_mouse_reporting: config.host_mouse_reporting,
         animation_refresh_interval_ms: if config.frame_context.agent_status_wave_active {
             AGENT_STATUS_WAVE_REFRESH_INTERVAL_MS
         } else if config.frame_context.animation_tick_ms > 0 {
@@ -291,7 +375,7 @@ pub fn render_attached_client_view_with_screen_and_row_resolvers<'a>(
         } else {
             0
         },
-        ui_theme: config.ui_theme.clone(),
+        ui_theme: config.ui_theme.into_owned(),
         agent_prompt_region,
         primary_prompt_active: false,
         readline_input_active,
@@ -341,7 +425,7 @@ fn rendered_cursor<'a>(
     window: &Window,
     screen_for_pane: impl Fn(&str) -> Option<&'a TerminalScreen>,
     presentation_plan: &WindowPresentationPlan,
-    config: &TerminalClientLoopConfig,
+    frame_context: &TerminalFrameContext,
     role: ClientViewRole,
 ) -> Result<(usize, usize, bool)> {
     if role != ClientViewRole::Primary {
@@ -359,22 +443,24 @@ fn rendered_cursor<'a>(
     }
     let content_rows = usize::from(pane_plan.content_region.rows);
     let content_columns = usize::from(pane_plan.content_region.columns);
-    if pane_agent_shell_visible(&config.frame_context, active_pane.id.as_str()) {
+    if pane_agent_shell_visible(frame_context, active_pane.id.as_str()) {
         let block = render_agent_prompt_block(
             content_columns,
             content_rows,
-            config.frame_context.panes.get(active_pane.id.as_str()),
+            frame_context.panes.get(active_pane.id.as_str()),
         );
-        let prompt_row_start = usize::from(pane_plan.content_region.row)
-            .saturating_add(content_rows.saturating_sub(block.prompt_lines.len()));
-        return Ok((
-            prompt_row_start.saturating_add(block.cursor_row),
-            usize::from(pane_plan.content_region.column).saturating_add(block.cursor_column),
+        return Ok(project_pane_cursor(
+            pane_plan.content_region,
+            PaneCursor::Prompt {
+                position: mez_terminal::TerminalCursorState {
+                    row: block.cursor_row,
+                    column: block.cursor_column,
+                },
+                rows: block.prompt_lines.len(),
+            },
             block.cursor_visible,
         ));
     }
-    let max_cursor_row = content_rows.saturating_sub(1);
-    let max_cursor_column = content_columns.saturating_sub(1);
     let pane_id = active_pane.id.to_string();
     let screen = screen_for_pane(&pane_id);
     let cursor = screen
@@ -383,11 +469,11 @@ fn rendered_cursor<'a>(
     let cursor_visible = screen
         .map(TerminalScreen::presentation_cursor_visible)
         .unwrap_or(true);
-    let row =
-        usize::from(pane_plan.content_region.row).saturating_add(cursor.row.min(max_cursor_row));
-    let column = usize::from(pane_plan.content_region.column)
-        .saturating_add(cursor.column.min(max_cursor_column));
-    Ok((row, column, cursor_visible))
+    Ok(project_pane_cursor(
+        pane_plan.content_region,
+        PaneCursor::Terminal(cursor),
+        cursor_visible,
+    ))
 }
 
 /// Runs the active agent prompt region operation for this subsystem.
@@ -398,14 +484,14 @@ fn rendered_cursor<'a>(
 fn active_agent_prompt_region(
     window: &Window,
     presentation_plan: &WindowPresentationPlan,
-    config: &TerminalClientLoopConfig,
+    frame_context: &TerminalFrameContext,
     role: ClientViewRole,
 ) -> Result<Option<ReadlinePromptRegion>> {
     let active_index = window.active_pane_index();
     let Some(active_pane) = window.panes().get(active_index) else {
         return Ok(None);
     };
-    if !pane_agent_shell_visible(&config.frame_context, active_pane.id.as_str()) {
+    if !pane_agent_shell_visible(frame_context, active_pane.id.as_str()) {
         return Ok(None);
     }
     active_pane_render_region(window, presentation_plan, role)
@@ -431,13 +517,5 @@ fn active_pane_render_region(
     let pane_plan = presentation_plan
         .pane(active_index)
         .ok_or_else(|| MezError::invalid_state("active pane is missing from presentation plan"))?;
-    if pane_plan.content_region.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(ReadlinePromptRegion {
-        row: usize::from(pane_plan.content_region.row),
-        column: usize::from(pane_plan.content_region.column),
-        columns: usize::from(pane_plan.content_region.columns),
-        rows: usize::from(pane_plan.content_region.rows),
-    }))
+    Ok(prompt_region(pane_plan.content_region))
 }

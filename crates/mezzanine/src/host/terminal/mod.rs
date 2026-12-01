@@ -111,8 +111,9 @@ pub use mouse::{
 };
 pub use pane_status::*;
 pub(crate) use render::{
-    AgentComposerLayout, PaneStatusDiagnosticProjection, agent_composer_layout,
+    AgentComposerLayout, BaseViewConfig, PaneStatusDiagnosticProjection, agent_composer_layout,
     agent_draft_selection_layout, pane_frame_row_layout, pane_frame_status_diagnostic_projection,
+    render_captured_base_view,
 };
 pub use render::{
     DEFAULT_PANE_FRAME_TEMPLATE, DEFAULT_PANE_FRAME_VISIBLE_FIELDS,
