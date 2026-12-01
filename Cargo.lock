@@ -2886,6 +2886,7 @@ dependencies = [
 name = "mez-transcript-store"
 version = "0.5.1"
 dependencies = [
+ "mez-agent",
  "mez-mux",
  "mez-sqlite",
  "mez-terminal",

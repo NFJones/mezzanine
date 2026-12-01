@@ -86,3 +86,9 @@ impl From<mez_sqlite::MezSqliteError> for TranscriptStoreError {
         Self::new(kind, error.message())
     }
 }
+
+impl From<mez_agent::TranscriptContractError> for TranscriptStoreError {
+    fn from(error: mez_agent::TranscriptContractError) -> Self {
+        Self::invalid_args(error.to_string())
+    }
+}

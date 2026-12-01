@@ -11,19 +11,10 @@ use crate::host::terminal::{agent_log_wrap_width, wrap_agent_log_lines};
 use mez_terminal::active_terminal_text_width;
 
 use super::types::AgentPresentationEntry;
-use mez_agent::transcript::{
-    AgentSessionMetadata, TranscriptEntry, TranscriptRole, validate_conversation_id,
-};
+use mez_agent::transcript::{AgentSessionMetadata, TranscriptEntry, validate_conversation_id};
 use mez_agent::{LatestModelRequestUsage, ModelTokenUsage, ModelTokenUsageKey};
 use std::collections::BTreeMap;
 
-/// Defines the TRANSCRIPT VERSION const used by this subsystem.
-///
-/// Keeping this value documented makes the contract explicit at the module
-/// boundary and avoids relying on call-site inference.
-const TRANSCRIPT_VERSION: &str = "mez-agent-transcript/1";
-/// Transcript rows with a reversible NUL escape in their content field.
-const TRANSCRIPT_NUL_VERSION: &str = "mez-agent-transcript/2";
 /// Defines the AGENT SESSION METADATA VERSION const used by this subsystem.
 ///
 /// Keeping this value documented makes the contract explicit at the module
@@ -57,60 +48,12 @@ const LEGACY_AGENT_PRESENTATION_VERSION: &str = "mez-agent-presentation/1";
 
 /// Encodes one canonical transcript entry into the durable TSV format.
 pub(super) fn encode_transcript_entry(entry: &TranscriptEntry) -> Result<String> {
-    entry.validate()?;
-    let has_nul = entry.content.contains('\0');
-    let mut fields = [
-        if has_nul {
-            TRANSCRIPT_NUL_VERSION
-        } else {
-            TRANSCRIPT_VERSION
-        }
-        .to_string(),
-        entry.conversation_id.clone(),
-        entry.sequence.to_string(),
-        entry.created_at_unix_seconds.to_string(),
-        role_name(entry.role).to_string(),
-        entry.turn_id.clone(),
-        entry.agent_id.clone(),
-        entry.pane_id.clone(),
-        entry.content.clone(),
-    ]
-    .into_iter()
-    .map(|field| escape_field(&field))
-    .collect::<Vec<String>>();
-    if has_nul {
-        fields[8] = fields[8].replace('\0', "\\0");
-    }
-    Ok(fields.join("\t"))
+    mez_transcript_store::encode_transcript_entry(entry).map_err(MezError::from)
 }
 
 /// Decodes one canonical transcript entry from the durable TSV format.
 pub(super) fn decode_transcript_entry(line: &str) -> Result<TranscriptEntry> {
-    let nul_version = line.starts_with(&format!("{TRANSCRIPT_NUL_VERSION}\t"));
-    if line.contains('\0') {
-        return Err(MezError::invalid_args(
-            "transcript row contains an unescaped NUL",
-        ));
-    }
-    let fields = split_fields_with_nul_escape(line, nul_version)?;
-    if fields.len() != 9
-        || !(fields[0] == TRANSCRIPT_VERSION
-            || (nul_version && fields[0] == TRANSCRIPT_NUL_VERSION))
-    {
-        return Err(MezError::invalid_args("invalid transcript entry"));
-    }
-    let entry = TranscriptEntry {
-        conversation_id: fields[1].clone(),
-        sequence: parse_u64(&fields[2], "sequence")?,
-        created_at_unix_seconds: parse_u64(&fields[3], "created_at_unix_seconds")?,
-        role: parse_role(&fields[4])?,
-        turn_id: fields[5].clone(),
-        agent_id: fields[6].clone(),
-        pane_id: fields[7].clone(),
-        content: fields[8].clone(),
-    };
-    entry.validate()?;
-    Ok(entry)
+    mez_transcript_store::decode_transcript_entry(line).map_err(MezError::from)
 }
 
 /// Decodes a line read from the ordinary archive. Receipt/source copies use the
@@ -972,35 +915,6 @@ fn json_optional_u64_field(
                 "agent session token usage field {field} must be u64"
             ))
         }),
-    }
-}
-
-/// Runs the role name operation for this subsystem.
-///
-/// The function keeps parsing, state changes, and error propagation in
-/// the owning module so callers receive typed results instead of relying
-/// on duplicated control-flow logic.
-fn role_name(role: TranscriptRole) -> &'static str {
-    match role {
-        TranscriptRole::User => "user",
-        TranscriptRole::Assistant => "assistant",
-        TranscriptRole::Tool => "tool",
-        TranscriptRole::System => "system",
-    }
-}
-
-/// Runs the parse role operation for this subsystem.
-///
-/// The function keeps parsing, state changes, and error propagation in
-/// the owning module so callers receive typed results instead of relying
-/// on duplicated control-flow logic.
-fn parse_role(value: &str) -> Result<TranscriptRole> {
-    match value {
-        "user" => Ok(TranscriptRole::User),
-        "assistant" => Ok(TranscriptRole::Assistant),
-        "tool" => Ok(TranscriptRole::Tool),
-        "system" => Ok(TranscriptRole::System),
-        _ => Err(MezError::invalid_args("unknown transcript role")),
     }
 }
 
