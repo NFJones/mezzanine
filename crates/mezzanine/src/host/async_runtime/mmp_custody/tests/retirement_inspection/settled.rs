@@ -210,14 +210,30 @@ async fn terminal_settled_reclamation_collateral_rollback_and_repair() {
     fixture.connection().execute_batch("CREATE TRIGGER steal_pending AFTER INSERT ON records WHEN NEW.key='a1:0000000000000001:retired' BEGIN DELETE FROM records WHERE key GLOB 'a1:0000000000000002:*'; END;").unwrap();
     root.start_settled_source_reclamation(&service, 1, 128 * 1024, 256 * 1024)
         .unwrap();
+    assert_eq!(
+        root.observe().await.unwrap(),
+        CustodyWorkerStatus::RetirementInspectionAwaitingAdoption
+    );
+    let Err(refusal) = root.finish_retirement_inspection(&service) else {
+        panic!("collateral deletion must be refused");
+    };
+    // Finishing the failed write starts a real reopen. A fixture read or
+    // schema write in that window can contend with SQLite initialization.
     root.observe().await.unwrap();
-    assert!(root.finish_retirement_inspection(&service).is_err());
+    let repair_gate_restored = matches!(
+        &*root.0.state.lock().unwrap(),
+        State::RetirementInspectionRefused { .. }
+    );
+    assert!(
+        repair_gate_restored,
+        "reopen must restore the original repair gate: refusal={refusal:?}; retained={:?}",
+        root.failure().unwrap()
+    );
     assert_eq!(rows(&fixture, "1"), before);
     fixture
         .connection()
         .execute_batch("DROP TRIGGER steal_pending")
         .unwrap();
-    root.observe().await.unwrap();
     root.start_settled_source_reclamation(&service, 1, 128 * 1024, 256 * 1024)
         .unwrap();
     root.observe().await.unwrap();
