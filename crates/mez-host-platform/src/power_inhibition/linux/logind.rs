@@ -1,4 +1,5 @@
 //! logind `Manager.Inhibit` protocol data and owned-FD lease.
+//! Dropping the lease closes only its own descriptor.
 
 use std::os::fd::OwnedFd;
 

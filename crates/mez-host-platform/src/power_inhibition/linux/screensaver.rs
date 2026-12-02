@@ -1,4 +1,5 @@
 //! `org.freedesktop.ScreenSaver` protocol data and cookie lease.
+//! The cookie is private to the adapter that acquired it.
 
 use std::fmt;
 use std::sync::Arc;

@@ -36,9 +36,11 @@ use crate::host::administration::{
 };
 use crate::host::iroh::HostIrohInvitationIssuer;
 use crate::host::ownership::HostOwnershipGuard;
+#[cfg(test)]
+use crate::host::power_inhibition::PowerInhibitionBackendKind;
 use crate::host::power_inhibition::{
-    PowerInhibitionBackendKind, PowerInhibitionErrorClass, PowerInhibitionMode,
-    PowerInhibitionResourceState, PowerInhibitionState,
+    PowerInhibitionErrorClass, PowerInhibitionMode, PowerInhibitionResourceState,
+    PowerInhibitionState,
 };
 use crate::host::router::{
     HostDefaultSessionPolicy, HostSessionRouter, HostSessionRouterConfig,
@@ -1663,13 +1665,7 @@ fn session_supervisor_snapshot_json(snapshot: &SessionSupervisorSnapshot) -> Val
                 PowerInhibitionState::Unavailable => "unavailable",
                 PowerInhibitionState::SystemOnly => "system-only",
             },
-            "backend_kind": match worker.backend_kind {
-                PowerInhibitionBackendKind::LinuxDbus => "linux-dbus",
-                PowerInhibitionBackendKind::MacOsIokit => "macos-iokit",
-                PowerInhibitionBackendKind::Unsupported => "unsupported",
-                #[cfg(test)]
-                PowerInhibitionBackendKind::Test => "test",
-            },
+            "backend_kind": worker.backend_kind.as_str(),
             "system_resource_state": power_inhibition_resource_state_name(worker.system_resource),
             "display_resource_state": power_inhibition_resource_state_name(worker.display_resource),
             "last_error_class": worker.last_error.map(|error| match error {

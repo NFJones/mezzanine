@@ -44,6 +44,6 @@ screensaver_owner="$({ busctl --user --no-pager call \
     fail "org.freedesktop.ScreenSaver has no session-bus owner"
 
 MEZ_REAL_LINUX_POWER_INHIBITION=1 \
-    "$timeout_command" 120s cargo test --quiet -p mezzanine --lib --all-features \
-    host::power_inhibition::linux::tests::production_backend_acquires_system_and_display_then_becomes_inactive \
+    "$timeout_command" 120s cargo test --quiet --locked -p mez-host-platform --lib \
+    power_inhibition::linux::tests::production_backend_acquires_system_and_display_then_becomes_inactive \
     -- --exact --ignored --nocapture --test-threads=1

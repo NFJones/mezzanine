@@ -12,10 +12,12 @@
 //! output can never promote a shell the runtime has not verified.
 
 use std::ffi::{OsStr, OsString};
+#[cfg(test)]
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::error::{MezError, Result};
+use mez_host_platform::shell::is_absolute_executable;
 
 /// Carries Shell Source state for this subsystem.
 ///
@@ -189,12 +191,12 @@ pub fn resolve_shell_with_fallback(
 ) -> Result<ResolvedShell> {
     if let Some(candidate) = shell_env {
         let candidate_path = PathBuf::from(candidate);
-        if !candidate.is_empty() && candidate_path.is_absolute() && is_executable(&candidate_path) {
+        if is_absolute_executable(&candidate_path) {
             return Ok(ResolvedShell::new(candidate_path, ShellSource::ShellEnv));
         }
     }
 
-    if fallback.is_absolute() && is_executable(fallback) {
+    if is_absolute_executable(fallback) {
         return Ok(ResolvedShell::new(
             fallback.to_path_buf(),
             ShellSource::FallbackBinSh,
@@ -204,31 +206,6 @@ pub fn resolve_shell_with_fallback(
     Err(MezError::invalid_state(
         "no usable shell found: SHELL is unset or unusable and /bin/sh is unavailable",
     ))
-}
-
-/// Runs the is executable operation for this subsystem.
-///
-/// The function keeps parsing, state changes, and error propagation in
-/// the owning module so callers receive typed results instead of relying
-/// on duplicated control-flow logic.
-fn is_executable(path: &Path) -> bool {
-    let Ok(metadata) = fs::metadata(path) else {
-        return false;
-    };
-    if !metadata.is_file() {
-        return false;
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        metadata.permissions().mode() & 0o111 != 0
-    }
-
-    #[cfg(not(unix))]
-    {
-        true
-    }
 }
 
 /// Exposes the tests module boundary.

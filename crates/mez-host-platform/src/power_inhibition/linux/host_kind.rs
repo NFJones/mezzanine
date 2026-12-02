@@ -1,4 +1,5 @@
 //! Bounded Linux-kernel evidence used to exclude WSL before D-Bus access.
+//! No product configuration is consulted.
 
 use std::fs::File;
 use std::io::{self, Read};

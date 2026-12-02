@@ -1,4 +1,5 @@
 //! Unsupported-platform implementation for host power-inhibition leases.
+//! The lack of a native assertion is reported explicitly.
 
 use super::{
     PowerInhibitionBackend, PowerInhibitionBackendKind, PowerInhibitionLease,

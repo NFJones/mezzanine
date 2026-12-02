@@ -3,6 +3,7 @@
 //! Unsafe FFI remains in this module. Each request creates a short-lived Core
 //! Foundation UTF-8 string for the assertion type and reason, then retains the
 //! numeric IOKit assertion id inside an opaque retryable RAII lease.
+//! The controller owns the lease, not the policy that requested it.
 
 use std::ffi::c_void;
 use std::ptr;

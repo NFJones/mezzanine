@@ -1,4 +1,5 @@
 //! Darwin suspend-inclusive clock with a captured, checked native timebase.
+//! No wall-clock fallback is used.
 
 /// Public mach_timebase_info_data_t layout from mach/mach_time.h.
 #[repr(C)]

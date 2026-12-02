@@ -498,7 +498,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::host::power_inhibition::{
+    use crate::power_inhibition::{
         PowerInhibitionController, PowerInhibitionMode, PowerInhibitionState,
     };
     use screensaver::ScreenSaverUninhibitor;
@@ -760,8 +760,7 @@ mod tests {
         );
         let _serial = REAL_HOST_TEST_LOCK.lock().unwrap();
         let started = std::time::Instant::now();
-        let mut controller =
-            crate::host::power_inhibition::production_power_inhibition_controller();
+        let mut controller = crate::power_inhibition::production_power_inhibition_controller();
 
         controller.reconcile(PowerInhibitionMode::SystemAndDisplay);
         assert_eq!(

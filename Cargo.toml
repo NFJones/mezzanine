@@ -19,6 +19,7 @@ members = [
     "crates/mez-managed-handoff",
     "crates/mez-view-wire",
     "crates/mez-http",
+    "crates/mez-host-platform",
     "crates/mez-inference",
     "crates/mez-harness-install",
     "crates/mez-harness-claude",

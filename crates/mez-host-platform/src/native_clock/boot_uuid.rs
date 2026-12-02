@@ -2,7 +2,7 @@
 
 /// Fixed Linux kernel boot UUID, bounded even if procfs behaves unexpectedly.
 #[cfg(target_os = "linux")]
-pub(crate) fn native_boot_uuid() -> Option<String> {
+pub fn native_boot_uuid() -> Option<String> {
     use std::io::Read;
     let mut bytes = Vec::new();
     std::fs::File::open("/proc/sys/kernel/random/boot_id")
@@ -16,7 +16,7 @@ pub(crate) fn native_boot_uuid() -> Option<String> {
 /// Darwin native boot-session UUID; unavailable interfaces fail closed rather
 /// than substituting wall-clock boot time or a new daemon-lifetime random ID.
 #[cfg(target_os = "macos")]
-pub(crate) fn native_boot_uuid() -> Option<String> {
+pub fn native_boot_uuid() -> Option<String> {
     let mut bytes = [0u8; 64];
     let mut len = bytes.len();
     // SAFETY: fixed NUL-terminated sysctl name and bounded writable buffer; the
@@ -38,12 +38,13 @@ pub(crate) fn native_boot_uuid() -> Option<String> {
 
 /// Unknown platforms cannot manufacture durable native boot identity.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(crate) fn native_boot_uuid() -> Option<String> {
+pub fn native_boot_uuid() -> Option<String> {
     None
 }
 
 /// Admits only one bounded UUID with a conventional kernel newline/NUL suffix.
 /// Arbitrary whitespace/control bytes and malformed native output stay absent.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn parse_boot_uuid(bytes: &[u8]) -> Option<String> {
     let bytes = bytes
         .strip_suffix(b"\n")

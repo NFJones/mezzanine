@@ -13,7 +13,7 @@ use zbus::{Connection, Guid};
 use super::logind::LogindInhibitRequest;
 use super::screensaver::ScreenSaverInhibitRequest;
 use super::{INHIBITION_REASON, NativeLinuxPowerInhibitionApi};
-use crate::host::power_inhibition::PowerInhibitionLease;
+use crate::power_inhibition::PowerInhibitionLease;
 
 const SERVER_NAME: &str = ":1.704";
 const CLIENT_NAME: &str = ":1.705";

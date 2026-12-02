@@ -5,6 +5,8 @@
 //! Every later sample checks current-thread, leader and children identities on
 //! both sides of CLOCK_BOOTTIME; retaining handles prevents inode reuse. These
 //! are bounded kernel metadata observations, not clock/offset file reads.
+//!
+//! The captured clock returns no sample outside its original namespace.
 
 use std::fs::File;
 use std::io::Read;

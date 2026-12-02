@@ -37,6 +37,7 @@ mez-terminal = { path = "../mez-terminal", version = "0.5.1" }
 mez-view-wire = { path = "../mez-view-wire", version = "0.5.1" }
 mez-wire = { path = "../mez-wire", version = "0.5.1", features = ["tokio-codec"] }
 mez-http = { path = "../mez-http", version = "=0.5.1" }
+mez-host-platform = { path = "../mez-host-platform", version = "=0.5.1" }
 mez-inference = { path = "../mez-inference", version = "=0.5.1" }
 mez-mcp-transport = { path = "../mez-mcp-transport", version = "=0.5.1" }
 base64 = "0.22"
@@ -77,13 +78,8 @@ zstd = "0.13"
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 zbus-secret-service-keyring-store = { version = "1.0", features = ["rt-tokio-crypto-rust"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-zbus = { version = "=5.19.0", default-features = false, features = ["tokio"] }
-
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-zbus = { version = "=5.19.0", default-features = false, features = ["bus-impl", "tokio"] }
-
 [dev-dependencies]
+mez-host-platform = { path = "../mez-host-platform", version = "=0.5.1", features = ["test-support"] }
 mez-harness-install = { path = "../mez-harness-install", features = ["test-hooks"] }
 mez-transcript-store = { path = "../mez-transcript-store", version = "0.5.1", features = ["test-support"] }
 mez-usage-store = { path = "../mez-usage-store", version = "0.5.1", features = ["test-support"] }

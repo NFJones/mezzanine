@@ -17,7 +17,7 @@ impl ClockSource {
         self.0.unwrap_or_else(|| {
             Arc::new(|| {
                 NativeBootClock::capture()
-                    .map(|clock| Arc::new(clock) as Arc<dyn NativeClock>)
+                    .map(|clock| Arc::new(CustodyBootClock(clock)) as Arc<dyn NativeClock>)
                     .ok_or_else(unavailable)
             })
         })
@@ -30,18 +30,22 @@ impl ClockSource {
     }
 }
 
-impl NativeClock for NativeBootClock {
+/// Adapts the original retained platform clock without requalifying it.
+#[derive(Debug)]
+struct CustodyBootClock(NativeBootClock);
+
+impl NativeClock for CustodyBootClock {
     fn boot_uuid(&self) -> &str {
-        self.boot_uuid()
+        self.0.boot_uuid()
     }
 
     fn millis(&self) -> Result<u64> {
-        self.millis().ok_or_else(unavailable)
+        self.0.millis().ok_or_else(unavailable)
     }
 
     #[cfg(test)]
     fn invalidate_for_tests(&self) {
-        NativeBootClock::invalidate_for_tests(self);
+        self.0.invalidate_for_tests();
     }
 }
 
