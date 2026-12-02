@@ -35,6 +35,10 @@ use super::*;
 static NEXT_FIXTURE_ID: AtomicU64 = AtomicU64::new(1);
 static REAL_BUBBLEWRAP_EXECUTION_LOCK: Mutex<()> = Mutex::new(());
 pub(crate) const REAL_BUBBLEWRAP_EXECUTION_TIMEOUT: Duration = Duration::from_secs(30);
+const FIXTURE_MARKER: &str = "0123456789abcdef0123456789abcdef";
+const FIXTURE_TURN: &str = "real-bubblewrap-turn";
+const FIXTURE_AGENT: &str = "real-bubblewrap-agent";
+const FIXTURE_PANE: &str = "%real-bubblewrap-pane";
 
 /// Filesystem and host-service fixtures used by one real sandbox launch.
 struct RealBubblewrapFixture {
@@ -191,8 +195,17 @@ fn verified_capability(config: &BubblewrapConfig) -> Option<BubblewrapCapability
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let plan = bubblewrap_capability_probe_plan(config, "/bin/sh").unwrap();
-    let mut command = Command::new(&plan.executable);
-    command.args(&plan.arguments);
+    // The real pane launch opens this status channel. The probe fixture only
+    // parses stdout, so discard status on a descriptor opened in the child.
+    let mut command = Command::new("/bin/sh");
+    command
+        .args([
+            "-c",
+            &format!("exec \"$@\" {BUBBLEWRAP_STATUS_FD}>/dev/null"),
+        ])
+        .arg("bubblewrap-probe")
+        .arg(&plan.executable)
+        .args(&plan.arguments);
     let output = bounded_child_output(command, None, "Bubblewrap capability probe");
     if !output.status.success() {
         eprintln!(
@@ -251,10 +264,10 @@ fn execute_plan(plan: BubblewrapLaunchPlan, command: &str) -> Output {
         .with_status_fd(BUBBLEWRAP_STATUS_FD)
         .unwrap();
     let transaction = ShellTransaction::new(
-        MarkerToken::new("0123456789abcdef0123456789abcdef").unwrap(),
-        "real-bubblewrap-turn",
-        "real-bubblewrap-agent",
-        "%real-bubblewrap-pane",
+        MarkerToken::new(FIXTURE_MARKER).unwrap(),
+        FIXTURE_TURN,
+        FIXTURE_AGENT,
+        FIXTURE_PANE,
         Path::new("/bin/sh"),
         command,
     )
@@ -387,17 +400,25 @@ fn real_bubblewrap_enters_nested_authorized_working_directory() {
     let mut authority = fixture.authority();
     authority.current_directory = fixture.source.to_string_lossy().into_owned();
     let evaluation = evaluation(EffectCompleteness::Unknown, effects());
-    let plan = real_plan(&config, capability, &authority, &evaluation);
-
-    let output = execute_plan(plan, "pwd");
-    let stdout = String::from_utf8_lossy(&output.stdout);
     let expected = fixture.source.to_string_lossy();
-    assert!(
-        stdout.lines().any(|line| line == expected),
-        "status={:?} stdout={stdout:?} stderr={:?}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
+    // Start framing has no newline. Both payloads print the same directory,
+    // but only the first succeeds. The outer shell status alone cannot tell.
+    for (command, child_exit) in [("printf '\\n'; pwd", 0), ("printf '\\n'; pwd; exit 7", 7)] {
+        let plan = real_plan(&config, capability.clone(), &authority, &evaluation);
+        let output = execute_plan(plan, command);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let marker = format!(
+            "\x1b]133;D;{child_exit};mez_marker={FIXTURE_MARKER};mez_turn={FIXTURE_TURN};mez_agent={FIXTURE_AGENT};mez_pane={FIXTURE_PANE}\x1b\\"
+        );
+        assert!(
+            output.status.success()
+                && stdout.lines().any(|line| line == expected)
+                && stdout.ends_with(&marker),
+            "expected child exit {child_exit}; outer status={:?} stdout={stdout:?} stderr={:?}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 /// Proves a generic external SDK granted only read authority can execute its
