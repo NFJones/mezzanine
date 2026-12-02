@@ -496,6 +496,18 @@ impl From<mez_terminal::TerminalScreenConfigError> for MezError {
     }
 }
 
+impl From<mez_presentation::terminal_feed::PresentationFeedError> for MezError {
+    fn from(error: mez_presentation::terminal_feed::PresentationFeedError) -> Self {
+        Self::invalid_state(error.to_string())
+    }
+}
+
+impl From<mez_presentation::source_copy::CopySourceError> for MezError {
+    fn from(error: mez_presentation::source_copy::CopySourceError) -> Self {
+        Self::invalid_state(error.to_string())
+    }
+}
+
 impl From<mez_control_wire::MezControlWireError> for MezError {
     fn from(error: mez_control_wire::MezControlWireError) -> Self {
         match error.kind() {

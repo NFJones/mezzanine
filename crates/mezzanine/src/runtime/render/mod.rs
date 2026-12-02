@@ -1143,43 +1143,11 @@ pub(crate) struct RuntimeStreamingTextSource {
     complete: bool,
 }
 
-/// Persistable metadata for one atomically projected streamed action.
-#[derive(Debug, Clone)]
-pub(crate) struct RuntimeStreamingSayProjectedAction {
-    /// Original action position in the provider batch.
-    pub(crate) action_index: usize,
-    /// Visible action kind represented by this installed projection.
-    pub(crate) kind: RuntimeStreamingSayProjectedActionKind,
-    /// Stable presentation style name for every rendered line.
-    pub(crate) style: String,
-    /// Complete display lines published for this action.
-    pub(crate) rendered_lines: Vec<String>,
-    /// Complete raw-copy metadata associated with the rendered component.
-    pub(crate) copy_lines: Vec<String>,
-}
-
-/// Persistable metadata for an atomically projected batch rationale.
-#[derive(Debug, Clone)]
-pub(crate) struct RuntimeStreamingSayProjectedRationale {
-    /// Stable presentation style name for every rendered line.
-    pub(crate) style: String,
-    /// Complete display lines published for the rationale.
-    pub(crate) rendered_lines: Vec<String>,
-    /// Complete raw-copy metadata associated with the rationale.
-    pub(crate) copy_lines: Vec<String>,
-}
-
-/// Visible action kind retained with an installed streaming projection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RuntimeStreamingSayProjectedActionKind {
-    /// Provider `say` output rendered through the ordinary content renderer.
-    Say,
-    /// Shell-command source rendered through the ordinary command preview.
-    ShellCommand {
-        /// Whether the bounded preview omitted source text.
-        truncated: bool,
-    },
-}
+pub(crate) use mez_presentation::detached::{
+    ProjectedAction as RuntimeStreamingSayProjectedAction,
+    ProjectedActionKind as RuntimeStreamingSayProjectedActionKind,
+    ProjectedRationale as RuntimeStreamingSayProjectedRationale,
+};
 
 /// Result of reconciling provisional output with one validated completion.
 #[derive(Debug, Default, PartialEq, Eq)]

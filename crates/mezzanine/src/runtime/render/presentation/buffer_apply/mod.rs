@@ -576,12 +576,9 @@ fn macro_lifecycle_presentation_source(
 /// A contained panic still becomes an explicit runtime error so callers do not
 /// report a dropped presentation batch as successfully rendered.
 fn catch_agent_terminal_presentation_panic(context: &str, operation: impl FnOnce()) -> Result<()> {
-    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation)).is_err() {
-        return Err(MezError::invalid_state(format!(
-            "agent terminal presentation feed panicked while {context}"
-        )));
-    }
-    Ok(())
+    Ok(mez_presentation::terminal_feed::catch_presentation_panic(
+        context, operation,
+    )?)
 }
 
 impl RuntimeSessionService {
@@ -1809,10 +1806,12 @@ impl RuntimeSessionService {
         bytes: &[u8],
         context: &str,
     ) -> Result<()> {
-        screen.set_wrap_continuation_prefix(AGENT_TERMINAL_MESSAGE_PREFIX);
-        catch_agent_terminal_presentation_panic(context, || {
-            screen.feed(bytes);
-        })
+        Ok(mez_presentation::terminal_feed::feed_screen(
+            screen,
+            bytes,
+            AGENT_TERMINAL_MESSAGE_PREFIX,
+            context,
+        )?)
     }
 
     /// Retires provisional provider output before an unrelated pane write.

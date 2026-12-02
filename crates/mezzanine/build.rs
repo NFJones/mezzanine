@@ -37,6 +37,25 @@ fn main() -> std::io::Result<()> {
         digest.update((bytes.len() as u64).to_le_bytes());
         digest.update(bytes);
     }
+    // Cargo propagates metadata from the exact direct dependency that is built.
+    // The leaf hashes its own archive, not a sibling of the product manifest.
+    let variable = "DEP_MEZ_PRESENTATION_PROJECTION_SHA256";
+    println!("cargo:rerun-if-env-changed={variable}");
+    let contribution = std::env::var(variable).map_err(std::io::Error::other)?;
+    if contribution.len() != 64
+        || !contribution
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(std::io::Error::other(
+            "invalid presentation source contribution",
+        ));
+    }
+    let path = "mez-presentation:detached-projection-sha256";
+    digest.update((path.len() as u64).to_le_bytes());
+    digest.update(path.as_bytes());
+    digest.update((contribution.len() as u64).to_le_bytes());
+    digest.update(contribution.as_bytes());
     let hex = digest
         .finalize()
         .iter()

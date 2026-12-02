@@ -4,8 +4,125 @@
 //! escape sequences; configuration discovery and client flush stay with the
 //! product.
 
-use mez_mux::theme::{UiColorPair, UiTheme};
-use mez_terminal::{GraphicRendition, TerminalColor};
+use mez_mux::{
+    render::RichTextLine,
+    theme::{UiColorPair, UiTheme},
+};
+use mez_terminal::{GraphicRendition, TerminalColor, TerminalStyleSpan, width::TerminalEmojiWidth};
+use unicode_segmentation::UnicodeSegmentation;
+
+use crate::text_measure::{
+    agent_terminal_grapheme_width, agent_terminal_text_width, sanitized_agent_terminal_line,
+};
+
+/// Appends a transformed row with the agent gutter and layered body spans.
+pub fn append_styled_agent_terminal_rendered_line(
+    bytes: &mut String,
+    style: AgentTerminalPresentationStyle,
+    line: &RichTextLine,
+    ui_theme: &UiTheme,
+    emoji_width: TerminalEmojiWidth,
+) {
+    let line_text = sanitized_agent_terminal_line(&line.display);
+    let label_rendition = agent_terminal_label_rendition(style, ui_theme);
+    bytes.push_str(&agent_terminal_sgr_sequence(label_rendition));
+    bytes.push_str(AGENT_TERMINAL_MESSAGE_PREFIX);
+    let indicator_width = style
+        .speaker_indicator()
+        .filter(|indicator| line_text.starts_with(indicator))
+        .map(|indicator| agent_terminal_text_width(indicator, emoji_width))
+        .unwrap_or_default();
+    let mut active = label_rendition;
+    let mut column = 0usize;
+    for grapheme in UnicodeSegmentation::graphemes(line_text.as_str(), true) {
+        let width = agent_terminal_grapheme_width(grapheme, emoji_width);
+        if width == 0 {
+            bytes.push_str(grapheme);
+            continue;
+        }
+        let rendition = if column < indicator_width {
+            label_rendition
+        } else {
+            rendered_line_rendition_at(&line.style_spans, column)
+        };
+        if rendition != active {
+            bytes.push_str(&agent_terminal_sgr_sequence(rendition));
+            active = rendition;
+        }
+        bytes.push_str(grapheme);
+        column = column.saturating_add(width);
+    }
+}
+
+/// Returns the baseline category rendition for transcript gutters and labels.
+pub fn agent_terminal_label_rendition(
+    style: AgentTerminalPresentationStyle,
+    ui_theme: &UiTheme,
+) -> GraphicRendition {
+    let mut rendition = agent_text_foreground_rendition(style.color_pair(ui_theme));
+    match style {
+        AgentTerminalPresentationStyle::Status | AgentTerminalPresentationStyle::DiffContext => {
+            rendition.dim = true;
+        }
+        AgentTerminalPresentationStyle::UserPrompt
+        | AgentTerminalPresentationStyle::Assistant
+        | AgentTerminalPresentationStyle::Error
+        | AgentTerminalPresentationStyle::Command
+        | AgentTerminalPresentationStyle::DiffHeader
+        | AgentTerminalPresentationStyle::DiffAddition
+        | AgentTerminalPresentationStyle::DiffDeletion => {
+            rendition.bold = true;
+        }
+        AgentTerminalPresentationStyle::CommandDisplay => {}
+    }
+    rendition
+}
+
+/// Styles the already wrapped visible rows of a streamed rationale or summary.
+pub fn streamed_thinking_rows(display_lines: Vec<String>, theme: &UiTheme) -> Vec<RichTextLine> {
+    let rendition = agent_terminal_label_rendition(AgentTerminalPresentationStyle::Status, theme);
+    display_lines
+        .into_iter()
+        .map(|display| {
+            let length = unicode_width::UnicodeWidthStr::width(display.as_str());
+            RichTextLine {
+                display,
+                style_spans: vec![TerminalStyleSpan {
+                    start: 0,
+                    length,
+                    rendition,
+                }],
+                copy_text: None,
+                kind: mez_mux::render::RichTextLineKind::Normal,
+            }
+        })
+        .collect()
+}
+
+/// Resolves ordered rendition overlays at a display column.
+pub fn rendered_line_rendition_at(spans: &[TerminalStyleSpan], column: usize) -> GraphicRendition {
+    spans
+        .iter()
+        .filter(|span| column >= span.start && column < span.start.saturating_add(span.length))
+        .fold(GraphicRendition::default(), |mut active, span| {
+            let overlay = span.rendition;
+            if overlay.background.is_some() {
+                return overlay;
+            }
+            active.bold |= overlay.bold;
+            active.dim |= overlay.dim;
+            active.italic |= overlay.italic;
+            active.underline |= overlay.underline;
+            active.double_underline |= overlay.double_underline;
+            active.strikethrough |= overlay.strikethrough;
+            active.inverse |= overlay.inverse;
+            active.hidden |= overlay.hidden;
+            if overlay.foreground.is_some() {
+                active.foreground = overlay.foreground;
+            }
+            active
+        })
+}
 
 /// Carries Agent Terminal Presentation Style state for this subsystem.
 ///

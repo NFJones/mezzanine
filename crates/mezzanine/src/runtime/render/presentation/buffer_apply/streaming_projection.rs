@@ -5,6 +5,8 @@
 //! Rejected and identical candidates retain the existing screen and interaction.
 
 use super::*;
+use mez_presentation::detached::{self, CandidateError, ComponentKind, ComponentRows};
+use mez_presentation::style::streamed_thinking_rows;
 
 impl RuntimeSessionService {
     /// Builds a complete private screen generation from immutable source.
@@ -42,35 +44,14 @@ impl RuntimeSessionService {
             })
             .collect::<std::collections::BTreeMap<_, _>>();
         let rationale_projection = work.rationale.as_ref().and_then(|source| {
-            work.thinking_enabled.then(|| {
-                let rendition = agent_terminal_label_rendition(
-                    AgentTerminalPresentationStyle::Status,
+            work.thinking_enabled.then(|| StreamingSayProjection {
+                style: AgentTerminalPresentationStyle::Status,
+                rendered_lines: streamed_thinking_rows(
+                    agent_thinking_display_lines_for_width(&source.text, work.frame_width),
                     &work.ui_theme,
-                );
-                StreamingSayProjection {
-                    style: AgentTerminalPresentationStyle::Status,
-                    rendered_lines: agent_thinking_display_lines_for_width(
-                        &source.text,
-                        work.frame_width,
-                    )
-                    .into_iter()
-                    .map(|display| {
-                        let length = UnicodeWidthStr::width(display.as_str());
-                        RichTextLine {
-                            display,
-                            style_spans: vec![TerminalStyleSpan {
-                                start: 0,
-                                length,
-                                rendition,
-                            }],
-                            copy_text: None,
-                            kind: mez_mux::render::RichTextLineKind::Normal,
-                        }
-                    })
-                    .collect(),
-                    copy_lines: Vec::new(),
-                    raw_copy_sources: Vec::new(),
-                }
+                ),
+                copy_lines: Vec::new(),
+                raw_copy_sources: Vec::new(),
             })
         });
         let command_content_columns = work
@@ -110,27 +91,10 @@ impl RuntimeSessionService {
                 .iter()
                 .filter(|(_action_index, source)| Some(source.text.as_str()) != rationale_text)
                 .map(|(action_index, source)| {
-                    let rendition = agent_terminal_label_rendition(
-                        AgentTerminalPresentationStyle::Status,
+                    let rendered_lines = streamed_thinking_rows(
+                        agent_thinking_display_lines_for_width(&source.text, work.frame_width),
                         &work.ui_theme,
                     );
-                    let rendered_lines =
-                        agent_thinking_display_lines_for_width(&source.text, work.frame_width)
-                            .into_iter()
-                            .map(|display| {
-                                let length = UnicodeWidthStr::width(display.as_str());
-                                RichTextLine {
-                                    display,
-                                    style_spans: vec![TerminalStyleSpan {
-                                        start: 0,
-                                        length,
-                                        rendition,
-                                    }],
-                                    copy_text: None,
-                                    kind: mez_mux::render::RichTextLineKind::Normal,
-                                }
-                            })
-                            .collect();
                     (
                         *action_index,
                         StreamingSayProjection {
@@ -168,235 +132,98 @@ impl RuntimeSessionService {
                 )
             })
             .collect::<std::collections::BTreeMap<_, _>>();
-        let mut candidate = work.baseline_screen.as_ref().clone();
-        let mut bytes = String::new();
-        let cursor = candidate.cursor_state();
-        let current_line_has_content = candidate
-            .visible_lines()
-            .get(cursor.row)
-            .is_some_and(|line| !line.trim().is_empty());
-        if cursor.column == 0 && !current_line_has_content {
-            bytes.push('\r');
-        } else {
-            bytes.push_str("\r\n");
-        }
-        let mut first_line = true;
-        let mut occurrence_ranges = Vec::new();
-        if let Some(projection) = rationale_projection.as_ref() {
-            let start = bytes.len();
-            for line in &projection.rendered_lines {
-                if !first_line {
-                    bytes.push_str("\r\n");
-                }
-                append_styled_agent_terminal_rendered_line(
-                    &mut bytes,
-                    projection.style,
-                    line,
-                    &work.ui_theme,
-                );
-                bytes.push_str("\x1b[0m");
-                first_line = false;
+        let component = |action_index, kind, entry, projection: StreamingSayProjection| {
+            let markdown = work
+                .outbound_messages
+                .get(&action_index)
+                .and_then(|message| {
+                    message
+                        .entry
+                        .as_ref()
+                        .filter(|_| {
+                            runtime_peer_message_presentation_is_markdown(Some(
+                                &message.content_type,
+                            ))
+                        })
+                        .map(|entry| (entry, message.text.as_str()))
+                });
+            ComponentRows {
+                action_index,
+                kind,
+                entry,
+                style: projection.style,
+                lines: projection.rendered_lines,
+                copies: projection.copy_lines,
+                raw_blocks: projection.raw_copy_sources,
+                markdown,
             }
-            if let Some(entry) = work
-                .rationale
-                .as_ref()
-                .and_then(|source| source.entry.clone())
-            {
-                occurrence_ranges.push((start..bytes.len(), entry, None));
-            }
-        }
-        let mut projection_copy_lines = Vec::new();
-        let mut has_projection_copy_lines = false;
-        let action_indices = work
-            .actions
-            .keys()
-            .chain(work.outbound_messages.keys())
-            .chain(work.shell_summaries.keys())
-            .chain(work.action_headers.keys())
-            .chain(work.shell_commands.keys())
-            .copied()
-            .collect::<std::collections::BTreeSet<_>>();
-        for action_index in action_indices {
-            let say = say_projections.iter().find_map(|(candidate, projection)| {
-                (*candidate == action_index).then_some(projection)
-            });
-            for (projection, entry) in say
+        };
+        let mut components = Vec::new();
+        components.extend(say_projections.into_iter().map(|(index, rows)| {
+            component(
+                index,
+                ComponentKind::Say,
+                work.actions[&index].entry.as_ref(),
+                rows,
+            )
+        }));
+        components.extend(
+            outbound_message_projections
                 .into_iter()
-                .map(|projection| {
-                    (
-                        projection,
-                        work.actions
-                            .get(&action_index)
-                            .and_then(|source| source.entry.clone()),
+                .map(|(index, rows)| {
+                    component(
+                        index,
+                        ComponentKind::Outbound,
+                        work.outbound_messages[&index].entry.as_ref(),
+                        rows,
                     )
-                })
-                .chain(
-                    outbound_message_projections
-                        .get(&action_index)
-                        .map(|projection| {
-                            (
-                                projection,
-                                work.outbound_messages
-                                    .get(&action_index)
-                                    .and_then(|source| source.entry.clone()),
-                            )
-                        }),
+                }),
+        );
+        components.extend(summary_projections.into_iter().map(|(index, rows)| {
+            component(
+                index,
+                ComponentKind::Summary,
+                work.shell_summaries[&index].entry.as_ref(),
+                rows,
+            )
+        }));
+        components.extend(header_projections.into_iter().map(|(index, rows)| {
+            component(
+                index,
+                ComponentKind::Header,
+                work.action_headers[&index].entry.as_ref(),
+                rows,
+            )
+        }));
+        components.extend(command_projections.into_iter().map(|(index, rows)| {
+            let source = &work.shell_commands[&index];
+            let truncated = bounded_command_preview_source(&source.text).truncated;
+            component(
+                index,
+                ComponentKind::Command { truncated },
+                source.entry.as_ref(),
+                rows,
+            )
+        }));
+        let candidate = detached::build_candidate(
+            &work.baseline_screen,
+            rationale_projection.as_ref().map(|rows| {
+                (
+                    rows.rendered_lines.as_slice(),
+                    work.rationale
+                        .as_ref()
+                        .and_then(|source| source.entry.as_ref()),
                 )
-                .chain(summary_projections.get(&action_index).map(|projection| {
-                    (
-                        projection,
-                        work.shell_summaries
-                            .get(&action_index)
-                            .and_then(|source| source.entry.clone()),
-                    )
-                }))
-                .chain(header_projections.get(&action_index).map(|projection| {
-                    (
-                        projection,
-                        work.action_headers
-                            .get(&action_index)
-                            .and_then(|source| source.entry.clone()),
-                    )
-                }))
-                .chain(command_projections.get(&action_index).map(|projection| {
-                    (
-                        projection,
-                        work.shell_commands
-                            .get(&action_index)
-                            .and_then(|source| source.entry.clone()),
-                    )
-                }))
-            {
-                let sources = if let Some(owner) = entry.as_ref() {
-                    let whole = work.outbound_messages.get(&action_index).filter(|message| {
-                        message.entry.as_ref().is_some_and(|candidate| {
-                            candidate.id == owner.id && candidate.occurrence == owner.occurrence
-                        }) && runtime_peer_message_presentation_is_markdown(Some(
-                            &message.content_type,
-                        ))
-                    });
-                    let plan = whole
-                        .map(|message| {
-                            crate::host::terminal::source_copy::CopySourcePlan::WholeEntry(
-                                message.text.trim_end_matches(['\r', '\n']),
-                            )
-                        })
-                        .unwrap_or(crate::host::terminal::source_copy::CopySourcePlan::Blocks(
-                            &projection.raw_copy_sources,
-                        ));
-                    crate::host::terminal::source_copy::source_associations(
-                        owner,
-                        &projection.rendered_lines,
-                        &projection.copy_lines,
-                        plan,
-                        &[],
-                    )?
-                    .into_iter()
-                    .map(|source| {
-                        source.map(|source| {
-                            mez_terminal::TerminalCopySource::projected(
-                                source.id.clone(),
-                                source.text.clone(),
-                                work.revision,
-                            )
-                        })
-                    })
-                    .collect::<Vec<_>>()
-                } else {
-                    vec![None; projection.rendered_lines.len()]
-                };
-                for (logical_index, line) in projection.rendered_lines.iter().enumerate() {
-                    if !first_line {
-                        bytes.push_str("\r\n");
-                    }
-                    let start = bytes.len();
-                    append_styled_agent_terminal_rendered_line(
-                        &mut bytes,
-                        projection.style,
-                        line,
-                        &work.ui_theme,
-                    );
-                    bytes.push_str("\x1b[0m");
-                    first_line = false;
-                    if let Some(owner) = entry.as_ref() {
-                        let mut row_entry = owner.clone();
-                        row_entry.first_row = owner.first_row && logical_index == 0;
-                        occurrence_ranges.push((
-                            start..bytes.len(),
-                            row_entry,
-                            sources[logical_index].clone(),
-                        ));
-                    }
-                }
-                if projection.copy_lines.is_empty() {
-                    projection_copy_lines.extend(std::iter::repeat_n(
-                        AGENT_COPY_SKIP_LINE.to_string(),
-                        projection.rendered_lines.len(),
-                    ));
-                } else {
-                    has_projection_copy_lines = true;
-                    projection_copy_lines.extend(projection.copy_lines.iter().cloned());
-                }
-            }
-        }
-        Self::feed_presentation_source_ranges(
-            &mut candidate,
-            bytes.as_bytes(),
-            &occurrence_ranges,
-            "projecting streaming say output",
-        )?;
-        if has_projection_copy_lines {
-            candidate.set_recent_normal_copy_texts(&projection_copy_lines, AGENT_COPY_SKIP_LINE);
-        }
-        let mut projected_actions = say_projections
-            .iter()
-            .map(|(action_index, projection)| {
-                crate::runtime::render::RuntimeStreamingSayProjectedAction {
-                    action_index: *action_index,
-                    kind: crate::runtime::render::RuntimeStreamingSayProjectedActionKind::Say,
-                    style: projection.style.persistence_name().to_string(),
-                    rendered_lines: projection
-                        .rendered_lines
-                        .iter()
-                        .map(|line| line.display.clone())
-                        .collect(),
-                    copy_lines: projection.copy_lines.clone(),
-                }
-            })
-            .collect::<Vec<_>>();
-        projected_actions.extend(command_projections.iter().map(
-            |(action_index, projection)| {
-                let truncated = work
-                    .shell_commands
-                    .get(action_index)
-                    .is_some_and(|source| bounded_command_preview_source(&source.text).truncated);
-                crate::runtime::render::RuntimeStreamingSayProjectedAction {
-                    action_index: *action_index,
-                    kind: crate::runtime::render::RuntimeStreamingSayProjectedActionKind::ShellCommand {
-                        truncated,
-                    },
-                    style: projection.style.persistence_name().to_string(),
-                    rendered_lines: projection
-                        .rendered_lines
-                        .iter()
-                        .map(|line| line.display.clone())
-                        .collect(),
-                    copy_lines: projection.copy_lines.clone(),
-                }
-            },
-        ));
-        projected_actions.sort_by_key(|projection| projection.action_index);
-        let projected_rationale = rationale_projection.as_ref().map(|projection| {
-            crate::runtime::render::RuntimeStreamingSayProjectedRationale {
-                style: projection.style.persistence_name().to_string(),
-                rendered_lines: projection
-                    .rendered_lines
-                    .iter()
-                    .map(|line| line.display.clone())
-                    .collect(),
-                copy_lines: projection.copy_lines.clone(),
-            }
-        });
+            }),
+            components,
+            &work.ui_theme,
+            mez_terminal::terminal_emoji_width(),
+            work.revision,
+        )
+        .map_err(|error| match error {
+            CandidateError::Copy(error) => MezError::from(error),
+            CandidateError::Feed(error) => MezError::from(error),
+        })?;
         Ok(crate::runtime::RuntimeStreamingSayProjectionResult {
             pane_id: work.pane_id,
             turn_id: work.turn_id,
@@ -411,9 +238,9 @@ impl RuntimeSessionService {
             table_width: work.table_width,
             ui_theme: work.ui_theme,
             screen_size: work.screen_size,
-            projected_actions,
-            projected_rationale,
-            screen: candidate,
+            projected_actions: candidate.actions,
+            projected_rationale: candidate.rationale,
+            screen: candidate.screen,
         })
     }
 

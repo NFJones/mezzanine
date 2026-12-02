@@ -1,16 +1,13 @@
 //! Agent text, Markdown, wrapping, and styled-line composition.
 
 use super::diff::{agent_command_syntax_theme, agent_shell_command_highlighter};
-use super::style::{
-    AGENT_TERMINAL_MESSAGE_PREFIX, AgentTerminalPresentationStyle, agent_terminal_sgr_sequence,
-    agent_text_foreground_rendition,
-};
+use super::style::{AGENT_TERMINAL_MESSAGE_PREFIX, AgentTerminalPresentationStyle};
 use super::{
-    GraphicRendition, RenderedClientView, RichTextLine, RichTextLineKind, RichTextTheme,
-    ShellClassification, TerminalColor, TerminalStyleSpan, TerminalStyledLine, UiTheme,
-    UnicodeSegmentation, UnicodeWidthStr, append_syntax_spans, overlay_fixed_column_style_spans,
-    overlay_text_cells, prefix_rich_text_lines, render_markdown,
-    render_markdown_with_fenced_block_renderer, runtime_mezzanine_error_code,
+    RenderedClientView, RichTextLine, RichTextLineKind, RichTextTheme, ShellClassification,
+    TerminalColor, TerminalStyleSpan, TerminalStyledLine, UiTheme, UnicodeWidthStr,
+    append_syntax_spans, overlay_fixed_column_style_spans, overlay_text_cells,
+    prefix_rich_text_lines, render_markdown, render_markdown_with_fenced_block_renderer,
+    runtime_mezzanine_error_code,
 };
 use crate::error::MezError;
 use mez_mux::render::push_or_extend_style_span;
@@ -246,10 +243,6 @@ pub(crate) fn agent_terminal_text_width(text: &str) -> usize {
     leaf_measure::agent_terminal_text_width(text, mez_terminal::terminal_emoji_width())
 }
 
-pub(crate) fn agent_terminal_grapheme_width(grapheme: &str) -> usize {
-    leaf_measure::agent_terminal_grapheme_width(grapheme, mez_terminal::terminal_emoji_width())
-}
-
 /// Renders a shell command preview with bounded wrapping and syntax spans.
 pub(crate) fn command_preview_terminal_rendered_lines(
     command: &str,
@@ -452,99 +445,20 @@ pub(crate) fn append_styled_agent_terminal_rendered_line(
     line: &RichTextLine,
     ui_theme: &UiTheme,
 ) {
-    let line_text = sanitized_agent_terminal_line(&line.display);
-    let label_rendition = agent_terminal_label_rendition(style, ui_theme);
-    bytes.push_str(&agent_terminal_sgr_sequence(label_rendition));
-    bytes.push_str(AGENT_TERMINAL_MESSAGE_PREFIX);
-    let indicator_width = style
-        .speaker_indicator()
-        .filter(|indicator| line_text.starts_with(indicator))
-        .map(agent_terminal_text_width)
-        .unwrap_or_default();
-    let mut active = label_rendition;
-    let mut column = 0usize;
-    for grapheme in UnicodeSegmentation::graphemes(line_text.as_str(), true) {
-        let width = agent_terminal_grapheme_width(grapheme);
-        if width == 0 {
-            bytes.push_str(grapheme);
-            continue;
-        }
-        let rendition = if column < indicator_width {
-            label_rendition
-        } else {
-            rendered_line_rendition_at(&line.style_spans, column)
-        };
-        if rendition != active {
-            bytes.push_str(&agent_terminal_sgr_sequence(rendition));
-            active = rendition;
-        }
-        bytes.push_str(grapheme);
-        column = column.saturating_add(width);
-    }
+    mez_presentation::style::append_styled_agent_terminal_rendered_line(
+        bytes,
+        style,
+        line,
+        ui_theme,
+        mez_terminal::terminal_emoji_width(),
+    );
 }
 
-/// Returns the baseline category rendition for transcript gutters and labels.
-pub(crate) fn agent_terminal_label_rendition(
-    style: AgentTerminalPresentationStyle,
-    ui_theme: &UiTheme,
-) -> GraphicRendition {
-    let mut rendition = agent_text_foreground_rendition(style.color_pair(ui_theme));
-    match style {
-        AgentTerminalPresentationStyle::Status | AgentTerminalPresentationStyle::DiffContext => {
-            rendition.dim = true;
-        }
-        AgentTerminalPresentationStyle::UserPrompt
-        | AgentTerminalPresentationStyle::Assistant
-        | AgentTerminalPresentationStyle::Error
-        | AgentTerminalPresentationStyle::Command
-        | AgentTerminalPresentationStyle::DiffHeader
-        | AgentTerminalPresentationStyle::DiffAddition
-        | AgentTerminalPresentationStyle::DiffDeletion => {
-            rendition.bold = true;
-        }
-        AgentTerminalPresentationStyle::CommandDisplay => {}
-    }
-    rendition
-}
-
-/// Returns the presentation rendition active at one display column.
-pub(crate) fn rendered_line_rendition_at(
-    spans: &[TerminalStyleSpan],
-    column: usize,
-) -> GraphicRendition {
-    spans
-        .iter()
-        .filter(|span| column >= span.start && column < span.start.saturating_add(span.length))
-        .fold(GraphicRendition::default(), |active, span| {
-            merge_agent_rendered_line_renditions(active, span.rendition)
-        })
-}
-
-/// Merges layered rendered-line style spans without treating partial overlays
-/// as full terminal-state replacements.
-pub(super) fn merge_agent_rendered_line_renditions(
-    mut active: GraphicRendition,
-    overlay: GraphicRendition,
-) -> GraphicRendition {
-    if overlay.background.is_some() {
-        return overlay;
-    }
-    active.bold |= overlay.bold;
-    active.dim |= overlay.dim;
-    active.italic |= overlay.italic;
-    active.underline |= overlay.underline;
-    active.double_underline |= overlay.double_underline;
-    active.strikethrough |= overlay.strikethrough;
-    active.inverse |= overlay.inverse;
-    active.hidden |= overlay.hidden;
-    if overlay.foreground.is_some() {
-        active.foreground = overlay.foreground;
-    }
-    if overlay.background.is_some() {
-        active.background = overlay.background;
-    }
-    active
-}
+#[cfg(test)]
+use super::GraphicRendition;
+pub(crate) use mez_presentation::style::agent_terminal_label_rendition;
+#[cfg(test)]
+pub(crate) use mez_presentation::style::rendered_line_rendition_at;
 
 /// Verifies syntax-token foreground spans preserve surrounding diff emphasis.
 ///

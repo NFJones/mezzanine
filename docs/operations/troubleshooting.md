@@ -113,8 +113,10 @@ This is evidence retention, not a display-repair retry or a second send.
 
 `mez --version` (also `mez version`) prints the compiled
 `outbound-projection-sha256` fingerprint. It hashes the build script and the
-projection outcome, projection builder/apply and outbound settlement source
-files, with length-delimited paths and bytes. Compare a failure's fingerprint
+projection outcome, projection adapter/apply and outbound settlement source
+files, plus a digest of the detached projection, styling and source-copy files
+from the `mez-presentation` package. Each package hashes its own
+length-delimited paths and bytes. Compare a failure's fingerprint
 with the intended build, but do not mistake a newly invoked CLI for the running
 daemon. This fingerprint is not a Git commit, whole-executable attestation or
 proof of deployment. Do not restart an active session merely to obtain it.

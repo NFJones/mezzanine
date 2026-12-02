@@ -1,4 +1,4 @@
-//! Product-owned semantic source declarations for neutral terminal associations.
+//! Semantic source declarations for neutral terminal associations.
 //!
 //! Raw peer payloads and code/diagram declarations are explicit producer inputs,
 //! never inferred from visible text, whitespace or timestamp-looking content.
@@ -7,7 +7,6 @@
 //! Declarations are captured before physical wrapping; an existing projection
 //! revision versions streamed source, while accepted static source is sealed.
 
-use crate::error::{MezError, Result};
 use mez_core::presentation::PresentationEntry;
 use mez_mux::copy::{
     COPY_SKIP_LINE, COPY_SOURCE_LINE_PREFIX, COPY_SOURCE_REFERENCE_PREFIX, COPY_WRAP_CONTINUATION,
@@ -18,8 +17,52 @@ use mez_terminal::{TerminalCopySource, TerminalCopySourceGroup, TerminalCopySour
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+/// A copy plan that does not match its producer declarations.
+#[derive(Debug)]
+pub struct CopySourceError(&'static str);
+
+impl std::fmt::Display for CopySourceError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl std::error::Error for CopySourceError {}
+
+type Result<T> = std::result::Result<T, CopySourceError>;
+
+/// Resolves copy sources for detached rows. A streamed Markdown message can
+/// supply whole-entry text only for its exact captured occurrence. The revision
+/// labels the resulting copy sources; it confers no installation authority.
+pub fn projected_source_associations(
+    entry: Option<&PresentationEntry>,
+    lines: &[RichTextLine],
+    copies: &[String],
+    raw_blocks: &[Arc<TerminalCopySource>],
+    markdown: Option<(&PresentationEntry, &str)>,
+    revision: u64,
+) -> Result<Vec<Option<Arc<TerminalCopySource>>>> {
+    let Some(entry) = entry else {
+        return Ok(vec![None; lines.len()]);
+    };
+    let plan = match markdown {
+        Some((owner, text)) if owner.id == entry.id && owner.occurrence == entry.occurrence => {
+            CopySourcePlan::WholeEntry(text.trim_end_matches(['\r', '\n']))
+        }
+        _ => CopySourcePlan::Blocks(raw_blocks),
+    };
+    Ok(source_associations(entry, lines, copies, plan, &[])?
+        .into_iter()
+        .map(|source| {
+            source.map(|source| {
+                TerminalCopySource::projected(source.id.clone(), source.text.clone(), revision)
+            })
+        })
+        .collect())
+}
+
 /// Explicit producer source declaration for one completed logical projection.
-pub(crate) enum CopySourcePlan<'a> {
+pub enum CopySourcePlan<'a> {
     /// Generated encoded source carriers; specialized raw declarations require
     /// their own pre-wrap plan rather than classification of arbitrary strings.
     Declared,
@@ -35,7 +78,7 @@ pub(crate) enum CopySourcePlan<'a> {
 /// Captures code/diagram owners once per semantic declaration before wrapping.
 /// Skip/continuation control values are known renderer metadata in this branch;
 /// whole-entry raw data never passes through this marker interpretation.
-pub(crate) fn raw_block_declarations(
+pub fn raw_block_declarations(
     entry: &PresentationEntry,
     lines: &[RichTextLine],
 ) -> Vec<Arc<TerminalCopySource>> {
@@ -63,7 +106,7 @@ pub(crate) fn raw_block_declarations(
 
 /// Builds an aligned immutable logical-row plan from explicit producer metadata.
 /// Wrong owner/length or undeclared raw block fails before screen installation.
-pub(crate) fn source_associations(
+pub fn source_associations(
     entry: &PresentationEntry,
     lines: &[RichTextLine],
     copies: &[String],
@@ -89,7 +132,7 @@ pub(crate) fn source_associations(
         return Ok(vec![None; lines.len()]);
     }
     if copies.len() != lines.len() {
-        return Err(MezError::invalid_state(
+        return Err(CopySourceError(
             "source association logical-row count mismatch",
         ));
     }
@@ -112,7 +155,7 @@ pub(crate) fn source_associations(
             continue;
         }
         let Some((identity, raw)) = decode_copy_source_line(copy) else {
-            return Err(MezError::invalid_state(
+            return Err(CopySourceError(
                 "generated copy-source carrier is malformed",
             ));
         };
@@ -120,17 +163,17 @@ pub(crate) fn source_associations(
         if let Some(previous) = ordinal_identities.insert(ordinal, identity.to_string())
             && previous != identity
         {
-            return Err(MezError::invalid_state(
+            return Err(CopySourceError(
                 "one semantic source ordinal has conflicting carrier identities",
             ));
         }
         let id = TerminalCopySourceId::new(entry, TerminalCopySourceGroup::SourceLine(ordinal))
-            .ok_or_else(|| MezError::invalid_state("copy-source owner is invalid"))?;
+            .ok_or(CopySourceError("copy-source owner is invalid"))?;
         let source = encoded
             .entry(identity.to_string())
             .or_insert_with(|| TerminalCopySource::new(id, Arc::<str>::from(raw)));
         if source.text.as_ref() != raw {
-            return Err(MezError::invalid_state(
+            return Err(CopySourceError(
                 "one semantic source line has conflicting payloads",
             ));
         }
@@ -147,12 +190,12 @@ pub(crate) fn source_associations(
             RichTextLineKind::MarkdownCodeBlock | RichTextLineKind::MarkdownDiagram
         ) {
             let Some(source) = declarations.next() else {
-                return Err(MezError::invalid_state(
+                return Err(CopySourceError(
                     "raw source block has no semantic producer declaration",
                 ));
             };
             if source.id.owner() != entry.id || source.text.as_ref() != copy {
-                return Err(MezError::invalid_state(
+                return Err(CopySourceError(
                     "raw source declaration changed after projection",
                 ));
             }
@@ -162,15 +205,15 @@ pub(crate) fn source_associations(
         }
         if copy.starts_with(COPY_SOURCE_LINE_PREFIX) {
             let Some((identity, raw)) = decode_copy_source_line(copy) else {
-                return Err(MezError::invalid_state(
+                return Err(CopySourceError(
                     "generated copy-source carrier is malformed",
                 ));
             };
-            let source = encoded.get(identity).ok_or_else(|| {
-                MezError::invalid_state("generated copy-source anchor has no declaration")
-            })?;
+            let source = encoded.get(identity).ok_or(CopySourceError(
+                "generated copy-source anchor has no declaration",
+            ))?;
             if source.text.as_ref() != raw {
-                return Err(MezError::invalid_state(
+                return Err(CopySourceError(
                     "one semantic source line has conflicting payloads",
                 ));
             }
@@ -179,7 +222,7 @@ pub(crate) fn source_associations(
         } else if let Some(identity) = copy.strip_prefix(COPY_SOURCE_REFERENCE_PREFIX) {
             current = encoded.get(identity).cloned();
             if current.is_none() {
-                return Err(MezError::invalid_state(
+                return Err(CopySourceError(
                     "generated copy-source reference has no owner",
                 ));
             }
@@ -201,7 +244,7 @@ fn source_line_ordinal(identity: &str) -> Result<u64> {
         .next()
         .unwrap_or(identity)
         .parse()
-        .map_err(|_| MezError::invalid_state("generated source-line ordinal is invalid"))
+        .map_err(|_| CopySourceError("generated source-line ordinal is invalid"))
 }
 
 #[cfg(test)]

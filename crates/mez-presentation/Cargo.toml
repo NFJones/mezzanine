@@ -10,6 +10,7 @@ homepage.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+links = "mez_presentation_projection"
 
 [lib]
 path = "src/lib.rs"
@@ -24,3 +25,6 @@ merman-ascii = "=0.7.0"
 mez-mux = { path = "../mez-mux", version = "0.5.1" }
 unicode-width = "0.2"
 unicode-segmentation = "1.12"
+
+[build-dependencies]
+sha2 = "0.11"

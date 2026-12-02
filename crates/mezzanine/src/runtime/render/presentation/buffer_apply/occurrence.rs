@@ -11,12 +11,7 @@ use mez_core::presentation::{
     PresentationEntry, PresentationOccurrence, PresentationOccurrenceBasis,
 };
 
-/// One producer-delimited byte range and its paired immutable row provenance.
-type OwnedSourceRange = (
-    std::ops::Range<usize>,
-    PresentationEntry,
-    Option<std::sync::Arc<mez_terminal::TerminalCopySource>>,
-);
+use mez_presentation::terminal_feed::OwnedSourceRange;
 
 impl RuntimeSessionService {
     /// Validates all owned logical-row ranges before any screen mutation, then
@@ -28,46 +23,13 @@ impl RuntimeSessionService {
         ranges: &[OwnedSourceRange],
         context: &str,
     ) -> Result<()> {
-        let text = std::str::from_utf8(bytes).map_err(|_| {
-            MezError::invalid_state("owned presentation source bytes are not UTF-8")
-        })?;
-        let mut offset = 0;
-        for (range, entry, source) in ranges {
-            if range.start < offset
-                || range.end < range.start
-                || range.end > bytes.len()
-                || !text.is_char_boundary(range.start)
-                || !text.is_char_boundary(range.end)
-                || !entry.is_valid()
-                || source
-                    .as_ref()
-                    .is_some_and(|source| source.id.owner() != entry.id)
-            {
-                return Err(MezError::invalid_state(
-                    "invalid complete producer source range plan",
-                ));
-            }
-            offset = range.end;
-        }
-        offset = 0;
-        for (range, entry, source) in ranges {
-            Self::feed_agent_terminal_screen(screen, &bytes[offset..range.start], context)?;
-            let mut accepted = false;
-            catch_agent_terminal_presentation_panic(context, || {
-                accepted = screen.feed_presentation_with_copy_source(
-                    &bytes[range.clone()],
-                    entry.clone(),
-                    source.clone(),
-                );
-            })?;
-            if !accepted {
-                return Err(MezError::invalid_state(
-                    "validated producer source scope was rejected",
-                ));
-            }
-            offset = range.end;
-        }
-        Self::feed_agent_terminal_screen(screen, &bytes[offset..], context)
+        Ok(mez_presentation::terminal_feed::feed_source_ranges(
+            screen,
+            bytes,
+            ranges,
+            AGENT_TERMINAL_MESSAGE_PREFIX,
+            context,
+        )?)
     }
 
     /// Publishes already-installed streamed rows with their original source owner.
