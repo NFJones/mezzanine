@@ -3034,7 +3034,10 @@ async fn execute_runtime_agent_remember_dispatch_with_allowance(
     }
     let observer = match (_budget_owner.as_ref(), budget_waiter) {
         (Some(owner), Some(handle)) => {
+            #[cfg(not(test))]
             let clock = crate::integrations::agent::provider::budget_deadline::ProviderBudgetDeadline::default();
+            #[cfg(test)]
+            let clock = observer.budget_deadline().cloned().unwrap_or_default();
             observer
                 .with_budget_deadline(clock.clone())
                 .with_budget_receipt_source(std::sync::Arc::new(

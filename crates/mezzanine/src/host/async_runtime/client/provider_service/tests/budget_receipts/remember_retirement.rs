@@ -3,7 +3,11 @@
 //! adapter, monitor and actor receipt path; never issue a paid request.
 
 use super::*;
+use crate::integrations::agent::provider::budget_deadline::{
+    AllowanceClockFixture, AllowanceSample,
+};
 use crate::integrations::http::ReqwestProviderHttpTransport;
+use futures_util::FutureExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[tokio::test]
@@ -62,11 +66,45 @@ async fn budget_remember_active_allowance_excludes_hold_and_expires_after_resume
     Box::pin(qualify(Disposition::AllowanceTimeout)).await;
 }
 
+/// Wait for the original timeout loop to calculate the requested phase. All
+/// coordination deadlines remain real; only that timeout's input clock ticks.
+async fn allowance_sample(
+    samples: &mut tokio::sync::watch::Receiver<Option<AllowanceSample>>,
+    parked: bool,
+    at: Option<tokio::time::Instant>,
+    active: Duration,
+) {
+    let sample = tokio::time::timeout(
+        Duration::from_secs(5),
+        samples.wait_for(|sample| {
+            sample.is_some_and(|s| s.parked == parked && at.is_none_or(|at| s.now == at))
+        }),
+    )
+    .await
+    .expect("original allowance must acknowledge the staged clock")
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        sample.active, active,
+        "incorrect original active allowance: {sample:?}"
+    );
+    assert_eq!(
+        sample.expired,
+        active >= Duration::from_secs(10),
+        "incorrect original allowance expiry decision: {sample:?}"
+    );
+}
+
 async fn qualify(disposition: Disposition) {
     let allowance_test = matches!(
         disposition,
         Disposition::AllowanceSuccess | Disposition::AllowanceTimeout
     );
+    let clock = allowance_test.then(AllowanceClockFixture::new);
+    let mut samples = clock.as_ref().map(AllowanceClockFixture::observe);
+    let deadline = clock.as_ref().map(AllowanceClockFixture::deadline);
+    let decoded = Arc::new(tokio::sync::Notify::new());
+    let decoder_witness = decoded.clone();
     let stopped = matches!(
         disposition,
         Disposition::Stopped | Disposition::Replaced | Disposition::HeldStop
@@ -203,11 +241,13 @@ async fn qualify(disposition: Disposition) {
     let count = sends.clone();
     let sent = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
+    let server_done = Arc::new(tokio::sync::Notify::new());
+    let finish_server = server_done.clone();
     let sent_by_server = sent.clone();
     let release_server = release.clone();
     let server = tokio::spawn(async move {
-        {
-            let (mut socket, _) = listener.accept().await.unwrap();
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let exchange = async move {
             let mut bytes = Vec::new();
             let end = loop {
                 if let Some(index) = bytes.windows(4).position(|s| s == b"\r\n\r\n") {
@@ -247,16 +287,38 @@ async fn qualify(disposition: Disposition) {
                 let prefix = serde_json::json!({"model":"test-model","choices":[],"usage":{"prompt_tokens":11,"completion_tokens":3}});
                 socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {prefix}\n\n").as_bytes()).await.unwrap();
                 socket.flush().await.unwrap();
-                tokio::time::sleep(Duration::from_secs(8)).await;
+                // No EOF or final frame before the original worker settles.
+                release_server.notified().await;
                 return;
             }
             if allowance_test {
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                release_server.notified().await;
             }
             let message = serde_json::json!({"role":"assistant","content":content});
             let body = serde_json::json!({"model":"test-model","choices":[{"index":0,"finish_reason":"stop","message":message}],"usage":{"prompt_tokens":11,"completion_tokens":3}}).to_string();
             let written = socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
             written.unwrap();
+        };
+        if allowance_test {
+            // Keep watching the same endpoint even during an in-flight SSE
+            // response and until the original worker and its drains finish.
+            let duplicate = async {
+                let _ = listener.accept().await.unwrap();
+                panic!("duplicate physical remember exchange");
+            };
+            tokio::pin!(duplicate);
+            tokio::select! {
+                biased;
+                () = &mut duplicate => unreachable!(),
+                () = exchange => {}
+            }
+            tokio::select! {
+                biased;
+                () = duplicate => unreachable!(),
+                () = finish_server.notified() => {}
+            }
+        } else {
+            exchange.await;
         }
     });
     let drains: ProviderObservationDrains = Default::default();
@@ -273,6 +335,12 @@ async fn qualify(disposition: Disposition) {
         dispatch,
         drains.clone(),
         move |dispatch, observer| {
+            let observer = match deadline {
+                Some(deadline) => observer
+                    .with_budget_deadline(deadline)
+                    .with_usage_prefix_witness_for_test(decoder_witness),
+                None => observer,
+            };
             execute_runtime_agent_remember_dispatch_with_allowance(
                 dispatch,
                 observer,
@@ -288,124 +356,178 @@ async fn qualify(disposition: Disposition) {
     let worker = spawn_owned_agent_provider_worker(&mut workers, &mut owners, Some(owner), monitor)
         .expect("original remember monitor must register");
     let control = async {
-        let retained_original = if held {
-            let parked = tokio::time::timeout(
-                Duration::from_secs(if allowance_test { 10 } else { 5 }),
-                async {
-                    loop {
-                        if handle
+        let preflight = std::panic::AssertUnwindSafe(async {
+            if held {
+                let parked = tokio::time::timeout(
+                    Duration::from_secs(if allowance_test { 10 } else { 5 }),
+                    async {
+                        loop {
+                            if handle
+                                .budget_remember_claim_is_quiescent("%1".into())
+                                .await
+                                .unwrap()
+                            {
+                                return true;
+                            }
+                            if worker.is_finished() {
+                                return false;
+                            }
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    },
+                )
+                .await
+                .unwrap_or(false);
+                let mut retained = parked
+                    && !worker.is_finished()
+                    && sends.load(Ordering::SeqCst) == 0
+                    && rows(&store, "budget_attempts") == 0;
+                if let (Some(clock), Some(samples)) = (&clock, &mut samples) {
+                    allowance_sample(samples, true, None, Duration::ZERO).await;
+                    let at = clock.advance(Duration::from_secs(11));
+                    allowance_sample(samples, true, Some(at), Duration::ZERO).await;
+                    retained &= !worker.is_finished()
+                        && handle
                             .budget_remember_claim_is_quiescent("%1".into())
                             .await
                             .unwrap()
-                        {
-                            return true;
-                        }
-                        if worker.is_finished() {
-                            return false;
-                        }
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                    }
-                },
-            )
-            .await
-            .unwrap_or(false);
-            let mut retained = parked
-                && !worker.is_finished()
-                && sends.load(Ordering::SeqCst) == 0
-                && rows(&store, "budget_attempts") == 0;
-            if allowance_test {
-                tokio::time::sleep(Duration::from_secs(11)).await;
-                retained &= !worker.is_finished()
-                    && handle
-                        .budget_remember_claim_is_quiescent("%1".into())
+                        && sends.load(Ordering::SeqCst) == 0;
+                }
+                if disposition == Disposition::HeldStop {
+                    handle
+                        .execute_agent_shell_command(primary.clone(), "/stop".into())
                         .await
-                        .unwrap()
-                    && sends.load(Ordering::SeqCst) == 0;
-            }
-            if disposition == Disposition::HeldStop {
-                handle
-                    .execute_agent_shell_command(primary.clone(), "/stop".into())
+                        .unwrap();
+                }
+                if human {
+                    waiting::browser_input(&handle, &primary, b"/list-agents --all\r").await;
+                    waiting::browser_input(&handle, &primary, b"p").await;
+                    waiting::assert_browser_paused(&handle, "%1", true).await;
+                    if disposition == Disposition::HumanFirst {
+                        waiting::browser_input(&handle, &primary, b"p").await;
+                        tokio::time::sleep(Duration::from_millis(2100)).await;
+                        retained &= handle
+                            .budget_remember_claim_is_quiescent("%1".into())
+                            .await
+                            .unwrap()
+                            && sends.load(Ordering::SeqCst) == 0
+                            && rows(&store, "budget_attempts") == 0;
+                    }
+                }
+                publish_policy(&store, "remember-release", 'e', BudgetLimits::default()).await;
+                if let (Some(clock), Some(samples)) = (&clock, &mut samples) {
+                    tokio::time::timeout(Duration::from_secs(5), grant_gate.0.notified())
+                        .await
+                        .unwrap();
+                    // Actor resume has ended the inactive span. This genuine
+                    // pre-authorization barrier spends four seconds of the same
+                    // original allowance without issuing an HTTP request.
+                    let carried = Duration::from_secs(4);
+                    let at = clock.advance(carried);
+                    allowance_sample(samples, false, Some(at), carried).await;
+                    assert!(
+                        !worker.is_finished(),
+                        "original request expired before authorization"
+                    );
+                    assert_eq!(sends.load(Ordering::SeqCst), 0);
+                    assert_eq!(rows(&store, "budget_attempts"), 0);
+                    publish_policy(
+                        &store,
+                        "remember-rehold",
+                        'f',
+                        BudgetLimits {
+                            input: mez_agent::token_budget::TokenLimit::Limited(0),
+                            output: mez_agent::token_budget::TokenLimit::Unlimited,
+                        },
+                    )
+                    .await;
+                    grant_gate.1.notify_one();
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        loop {
+                            if handle
+                                .budget_remember_claim_is_quiescent("%1".into())
+                                .await
+                                .unwrap()
+                            {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
                     .await
                     .unwrap();
-            }
-            if human {
-                waiting::browser_input(&handle, &primary, b"/list-agents --all\r").await;
-                waiting::browser_input(&handle, &primary, b"p").await;
-                waiting::assert_browser_paused(&handle, "%1", true).await;
-                if disposition == Disposition::HumanFirst {
-                    waiting::browser_input(&handle, &primary, b"p").await;
+                    allowance_sample(samples, true, None, carried).await;
+                    let at = clock.advance(Duration::from_secs(11));
+                    allowance_sample(samples, true, Some(at), carried).await;
+                    retained &= !worker.is_finished()
+                        && sends.load(Ordering::SeqCst) == 0
+                        && rows(&store, "budget_attempts") == 0;
+                    publish_policy(
+                        &store,
+                        "remember-release-again",
+                        'a',
+                        BudgetLimits::default(),
+                    )
+                    .await;
+                    tokio::time::timeout(Duration::from_secs(5), grant_gate.0.notified())
+                        .await
+                        .unwrap();
+                    allowance_sample(samples, false, Some(at), carried).await;
+                    assert_eq!(sends.load(Ordering::SeqCst), 0);
+                    assert_eq!(rows(&store, "budget_attempts"), 0);
+                    grant_gate.1.notify_one();
+                    tokio::time::timeout(Duration::from_secs(5), sent.notified())
+                        .await
+                        .expect("authorized request must reach the real server");
+                    assert_eq!(sends.load(Ordering::SeqCst), 1);
+                    let active = if disposition == Disposition::AllowanceTimeout {
+                        tokio::time::timeout(Duration::from_secs(5), decoded.notified())
+                            .await
+                            .expect("real SSE decoder must capture the partial usage prefix");
+                        Duration::from_millis(9990)
+                    } else {
+                        Duration::from_secs(6)
+                    };
+                    let at = clock.advance(active - carried);
+                    allowance_sample(samples, false, Some(at), active).await;
+                    assert!(
+                        !worker.is_finished(),
+                        "original request expired before its allowance"
+                    );
+                    if disposition == Disposition::AllowanceTimeout {
+                        let at = clock.advance(Duration::from_millis(20));
+                        allowance_sample(
+                            samples,
+                            false,
+                            Some(at),
+                            active + Duration::from_millis(20),
+                        )
+                        .await;
+                    } else {
+                        release.notify_one();
+                    }
+                }
+                if disposition == Disposition::BudgetFirst {
                     tokio::time::sleep(Duration::from_millis(2100)).await;
+                    waiting::assert_browser_paused(&handle, "%1", true).await;
                     retained &= handle
                         .budget_remember_claim_is_quiescent("%1".into())
                         .await
                         .unwrap()
                         && sends.load(Ordering::SeqCst) == 0
                         && rows(&store, "budget_attempts") == 0;
+                    waiting::browser_input(&handle, &primary, b"p").await;
                 }
+                retained
+            } else {
+                true
             }
-            publish_policy(&store, "remember-release", 'e', BudgetLimits::default()).await;
-            if allowance_test {
-                tokio::time::timeout(Duration::from_secs(5), grant_gate.0.notified())
-                    .await
-                    .unwrap();
-                // Actor resume has ended the inactive span. This genuine
-                // pre-authorization barrier spends four seconds of the same
-                // original allowance without issuing an HTTP request.
-                tokio::time::sleep(Duration::from_secs(4)).await;
-                publish_policy(
-                    &store,
-                    "remember-rehold",
-                    'f',
-                    BudgetLimits {
-                        input: mez_agent::token_budget::TokenLimit::Limited(0),
-                        output: mez_agent::token_budget::TokenLimit::Unlimited,
-                    },
-                )
-                .await;
-                grant_gate.1.notify_one();
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    loop {
-                        if handle
-                            .budget_remember_claim_is_quiescent("%1".into())
-                            .await
-                            .unwrap()
-                        {
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                })
-                .await
-                .unwrap();
-                tokio::time::sleep(Duration::from_secs(11)).await;
-                retained &= !worker.is_finished() && sends.load(Ordering::SeqCst) == 0;
-                publish_policy(
-                    &store,
-                    "remember-release-again",
-                    'a',
-                    BudgetLimits::default(),
-                )
-                .await;
-                tokio::time::timeout(Duration::from_secs(5), grant_gate.0.notified())
-                    .await
-                    .unwrap();
-                grant_gate.1.notify_one();
-            }
-            if disposition == Disposition::BudgetFirst {
-                tokio::time::sleep(Duration::from_millis(2100)).await;
-                waiting::assert_browser_paused(&handle, "%1", true).await;
-                retained &= handle
-                    .budget_remember_claim_is_quiescent("%1".into())
-                    .await
-                    .unwrap()
-                    && sends.load(Ordering::SeqCst) == 0
-                    && rows(&store, "budget_attempts") == 0;
-                waiting::browser_input(&handle, &primary, b"p").await;
-            }
-            retained
-        } else {
-            true
-        };
+        })
+        .catch_unwind()
+        .await;
+        if preflight.is_err() {
+            workers.abort_all();
+        }
         let stop_result = if disposition == Disposition::IssuedStop {
             let result = tokio::time::timeout(Duration::from_secs(10), sent.notified()).await;
             if result.is_ok() {
@@ -459,6 +581,12 @@ async fn qualify(disposition: Disposition) {
             Ok::<_, MezError>(())
         })
         .await;
+        if allowance_test {
+            // Release an intentionally incomplete response only after the
+            // client and its original custody have been observed.
+            release.notify_one();
+            server_done.notify_one();
+        }
         let mut server = server;
         let served = tokio::time::timeout(Duration::from_secs(1), &mut server).await;
         if served.is_err() {
@@ -475,11 +603,11 @@ async fn qualify(disposition: Disposition) {
             cleanup,
             served,
             stop_result,
-            retained_original,
+            preflight,
             stopped_root,
         )
     };
-    let ((result, cleanup, served, stop_result, retained_original, stopped_root), mut exit) =
+    let ((result, cleanup, served, stop_result, preflight, stopped_root), mut exit) =
         tokio::join!(control, actor.run());
     exit.service.terminate_all_pane_processes().unwrap();
     let known = store.budget_account(&member.root).unwrap().known;
@@ -493,6 +621,7 @@ async fn qualify(disposition: Disposition) {
     if matches!(cleanup, Ok(Ok(()))) {
         root.cleanup();
     }
+    let retained_original = preflight.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
     cleanup.unwrap().unwrap();
     assert!(
         retained_original,
@@ -515,6 +644,9 @@ async fn qualify(disposition: Disposition) {
         .unwrap();
     assert_eq!(outstanding, 0);
     if allowance_test {
+        served
+            .expect("allowance loopback server must retire")
+            .expect("allowance loopback server failed");
         assert!(
             receipts >= 2,
             "the original exchange retains terminal custody"
