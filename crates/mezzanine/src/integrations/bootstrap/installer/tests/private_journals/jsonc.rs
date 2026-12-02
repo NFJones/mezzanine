@@ -402,86 +402,97 @@ fn bootstrap_jsonc_nested_tui_plugin_normalization_preserves_effective_authors()
 /// filenames can settle original intent then honor the requested operation.
 /// Previews are write-free, comments survive, v6 labels cannot grant v7 semantics,
 /// and current private missing-file repair remains available under exact receipts.
-#[test]
-fn bootstrap_jsonc_private_all_operations_and_publication_edges_recover() {
-    let current = crate::integrations::bootstrap::compiled_manifest("opencode", None).unwrap();
-    for name in ["tui.json", "tui.jsonc"] {
-        for original in [Operation::Install, Operation::Uninstall] {
-            for requested in [Operation::Install, Operation::Uninstall] {
-                let probe = Fixture::new();
-                fs::write(
-                    probe.root.join(name),
-                    b"{/*authored*/\"plugin\":[\"user\",],\"theme\":true,}",
-                )
-                .unwrap();
-                if matches!(original, Operation::Uninstall) {
-                    probe
-                        .plan(&current, Operation::Install)
-                        .unwrap()
-                        .apply()
-                        .unwrap();
-                }
-                let effects = probe.plan(&current, original).unwrap().changes().len();
-                for boundary in 1..=effects {
-                    let fixture = Fixture::new();
-                    fs::write(
-                        fixture.root.join(name),
-                        b"{/*authored*/\"plugin\":[\"user\",],\"theme\":true,}",
-                    )
-                    .unwrap();
-                    if matches!(original, Operation::Uninstall) {
-                        fixture
-                            .plan(&current, Operation::Install)
-                            .unwrap()
-                            .apply()
-                            .unwrap();
-                    }
-                    let accepted = fixture.plan(&current, original).unwrap();
-                    accepted.fixture_interrupt_after(boundary);
-                    assert!(accepted.apply().is_err());
-                    let original_bytes = fs::read(fixture.journal()).unwrap();
-                    let mut journal: serde_json::Value =
-                        serde_json::from_slice(&original_bytes).unwrap();
-                    assert_eq!(journal["version"], 8);
-                    journal["version"] = 6.into();
-                    fs::write(fixture.journal(), serde_json::to_vec(&journal).unwrap()).unwrap();
-                    let before = tree_snapshot(&fixture.workspace);
-                    assert!(recover_private(&fixture.root, &fixture.home, &current).is_err());
-                    assert_eq!(tree_snapshot(&fixture.workspace), before);
-                    fs::write(fixture.journal(), original_bytes).unwrap();
-                    let before = tree_snapshot(&fixture.workspace);
-                    let retry = fixture.plan(&current, requested).unwrap();
-                    assert!(retry.recovery_pending());
-                    assert_eq!(tree_snapshot(&fixture.workspace), before);
-                    retry.apply().unwrap();
-                    let text = fs::read_to_string(fixture.root.join(name)).unwrap();
-                    assert!(text.contains("/*authored*/"));
-                    assert!(text.contains("\"user\""));
-                    assert!(text.ends_with("\"theme\":true,}"));
-                    assert_eq!(
-                        text.contains("./plugins/mezzanine/opencode_tui.mjs"),
-                        matches!(requested, Operation::Install)
-                    );
-                    assert!(
-                        fixture
-                            .plan(&current, requested)
-                            .unwrap()
-                            .changed_paths()
-                            .is_empty()
-                    );
-                    if matches!(requested, Operation::Install) {
-                        let helper = fixture.root.join("plugins/mezzanine/opencode_tui.mjs");
-                        fs::remove_file(&helper).unwrap();
-                        fixture
-                            .plan(&current, Operation::Install)
-                            .unwrap()
-                            .apply()
-                            .unwrap();
-                        assert!(helper.is_file());
-                    }
-                }
+macro_rules! jsonc_recovery_cases {
+    ($($case:ident: $file:literal, $original:ident, $requested:ident;)+) => {
+        $(
+            #[test]
+            fn $case() {
+                recover_jsonc_edges($file, Operation::$original, Operation::$requested);
             }
+        )+
+    };
+}
+
+jsonc_recovery_cases! {
+    jsonc_edges_json_install_install: "tui.json", Install, Install;
+    jsonc_edges_json_install_uninstall: "tui.json", Install, Uninstall;
+    jsonc_edges_json_uninstall_install: "tui.json", Uninstall, Install;
+    jsonc_edges_json_uninstall_uninstall: "tui.json", Uninstall, Uninstall;
+    jsonc_edges_jsonc_install_install: "tui.jsonc", Install, Install;
+    jsonc_edges_jsonc_install_uninstall: "tui.jsonc", Install, Uninstall;
+    jsonc_edges_jsonc_uninstall_install: "tui.jsonc", Uninstall, Install;
+    jsonc_edges_jsonc_uninstall_uninstall: "tui.jsonc", Uninstall, Uninstall;
+}
+
+fn recover_jsonc_edges(name: &str, original: Operation, requested: Operation) {
+    let current = crate::integrations::bootstrap::compiled_manifest("opencode", None).unwrap();
+    let run = |boundary, expected_effects| {
+        let fixture = Fixture::new();
+        fs::write(
+            fixture.root.join(name),
+            b"{/*authored*/\"plugin\":[\"user\",],\"theme\":true,}",
+        )
+        .unwrap();
+        if matches!(original, Operation::Uninstall) {
+            fixture
+                .plan(&current, Operation::Install)
+                .unwrap()
+                .apply()
+                .unwrap();
         }
+        let accepted = fixture.plan(&current, original).unwrap();
+        let effects = accepted.changes().len();
+        assert!(boundary <= effects);
+        if let Some(expected) = expected_effects {
+            assert_eq!(effects, expected);
+        }
+        accepted.fixture_interrupt_after(boundary);
+        assert!(accepted.apply().is_err());
+        let original_bytes = fs::read(fixture.journal()).unwrap();
+        let mut journal: serde_json::Value = serde_json::from_slice(&original_bytes).unwrap();
+        assert_eq!(journal["version"], 8);
+        journal["version"] = 6.into();
+        fs::write(fixture.journal(), serde_json::to_vec(&journal).unwrap()).unwrap();
+        let before = tree_snapshot(&fixture.workspace);
+        assert!(recover_private(&fixture.root, &fixture.home, &current).is_err());
+        assert_eq!(tree_snapshot(&fixture.workspace), before);
+        fs::write(fixture.journal(), original_bytes).unwrap();
+        let before = tree_snapshot(&fixture.workspace);
+        let retry = fixture.plan(&current, requested).unwrap();
+        assert!(retry.recovery_pending());
+        assert_eq!(tree_snapshot(&fixture.workspace), before);
+        retry.apply().unwrap();
+        let text = fs::read_to_string(fixture.root.join(name)).unwrap();
+        assert!(text.contains("/*authored*/"));
+        assert!(text.contains("\"user\""));
+        assert!(text.ends_with("\"theme\":true,}"));
+        assert_eq!(
+            text.contains("./plugins/mezzanine/opencode_tui.mjs"),
+            matches!(requested, Operation::Install)
+        );
+        assert!(
+            fixture
+                .plan(&current, requested)
+                .unwrap()
+                .changed_paths()
+                .is_empty()
+        );
+        if matches!(requested, Operation::Install) {
+            let helper = fixture.root.join("plugins/mezzanine/opencode_tui.mjs");
+            fs::remove_file(&helper).unwrap();
+            fixture
+                .plan(&current, Operation::Install)
+                .unwrap()
+                .apply()
+                .unwrap();
+            assert!(helper.is_file());
+        }
+        effects
+    };
+    // Count edges on the first real fault rather than provisioning a probe.
+    let effects = run(1, None);
+    for boundary in 2..=effects {
+        run(boundary, Some(effects));
     }
 }
 

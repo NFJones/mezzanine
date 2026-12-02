@@ -340,103 +340,109 @@ fn bootstrap_normal_plan_recovers_historical_target_before_refresh() {
 /// uninstall, even when the caller selects the latest compiled adapter.
 /// After settlement, normal current reconciliation remains idempotent and
 /// unrelated authored siblings survive both historical operations.
-#[test]
-fn bootstrap_recovery_all_frozen_targets_keep_original_operation() {
-    for harness in ["pi", "opencode"] {
-        let current = super::super::compiled_manifest(harness, None).unwrap();
-        let history = super::super::compiled_history(&current);
-        assert_eq!(
-            history.len(),
-            if harness == "pi" { 17 } else { 38 },
-            "all frozen targets must remain qualified for {harness}"
-        );
-        if harness == "pi" {
-            assert_eq!(current.revision, 19);
-            assert_eq!(history[0].revision, 18);
-            assert!(
-                (2..=18).all(|revision| history.iter().any(|target| target.revision == revision))
-            );
+macro_rules! frozen_recovery_cases {
+    ($($harness:literal => {$($case:ident: $first:literal ..= $last:literal),+ $(,)?}),+ $(,)?) => {
+        $($(
+            #[test]
+            fn $case() {
+                recover_frozen_targets($harness, $first..=$last);
+            }
+        )+)+
+
+        #[test]
+        fn frozen_recovery_revision_bands_cover_all_targets() {
+            $(
+                let (_, history) = frozen_recovery_history($harness);
+                let bands = [$($first..=$last),+];
+                assert!(bands.iter().all(|band| history.iter().any(|m| band.contains(&m.revision))));
+                for target in &history {
+                    assert_eq!(bands.iter().filter(|band| band.contains(&target.revision)).count(), 1,
+                        "{} revision {} must belong to exactly one band", $harness, target.revision);
+                }
+            )+
         }
-        assert!(history.iter().any(|target| target.revision == 9));
-        for target in history {
-            for operation in [Operation::Install, Operation::Uninstall] {
-                let root = std::env::temp_dir().join(format!(
-                    "mez-all-pending-targets-{}",
-                    crate::storage::token_usage::new_token_usage_event_id()
-                ));
-                super::super::fixtures::create_private_directory(&root).unwrap();
-                fs::write(root.join("authored"), b"preserved").unwrap();
-                if target.entries.iter().any(|entry| {
-                    matches!(
-                        entry.artifact,
-                        super::super::reconciliation::Artifact::JsoncArrayEntry { .. }
-                    )
-                }) {
-                    fixture_seed_nested_layout(&root, &target);
-                    if matches!(operation, Operation::Uninstall) {
-                        plan_private(&root, &root, &target, Operation::Install)
-                            .unwrap()
-                            .apply()
-                            .unwrap();
-                    }
-                    let accepted = plan_private(&root, &root, &target, operation).unwrap();
-                    accepted.fixture_interrupt_after(1);
-                    assert!(accepted.apply().is_err());
-                    assert!(
-                        preview_recovery_private(&root, &root, &current)
-                            .unwrap()
-                            .is_some()
-                    );
-                    assert!(recover_private(&root, &root, &current).unwrap());
-                    let inspected = Publisher::inspect_private(&root, &root).unwrap();
-                    let receipt = inspected
-                        .read(&super::super::publication::private_receipt_path(harness).unwrap())
-                        .unwrap();
-                    if matches!(operation, Operation::Install) {
-                        let receipt: Receipt =
-                            serde_json::from_slice(receipt.as_deref().unwrap()).unwrap();
-                        assert_eq!(receipt.manifest, target);
-                    } else {
-                        assert!(receipt.is_none());
-                    }
-                    assert_eq!(fs::read(root.join("authored")).unwrap(), b"preserved");
-                    plan_private(&root, &root, &current, Operation::Install)
-                        .unwrap()
-                        .apply()
-                        .unwrap();
-                    assert!(
-                        plan_private(&root, &root, &current, Operation::Install)
-                            .unwrap()
-                            .changed_paths()
-                            .is_empty()
-                    );
-                    assert!(!recover_private(&root, &root, &current).unwrap());
-                    fs::remove_dir_all(root).unwrap();
-                    continue;
-                }
+    };
+}
+
+frozen_recovery_cases! {
+    "pi" => {
+        frozen_recovery_pi_02_08: 2..=8,
+        frozen_recovery_pi_09_13: 9..=13,
+        frozen_recovery_pi_14_18: 14..=18,
+    },
+    "opencode" => {
+        frozen_recovery_opencode_01_06: 1..=6,
+        frozen_recovery_opencode_07_08: 7..=8,
+        frozen_recovery_opencode_09_10: 9..=10,
+        frozen_recovery_opencode_11_12: 11..=12,
+        frozen_recovery_opencode_13_14: 13..=14,
+    },
+}
+
+fn frozen_recovery_history(harness: &str) -> (Manifest, Vec<Manifest>) {
+    let current = super::super::compiled_manifest(harness, None).unwrap();
+    let history = super::super::compiled_history(&current);
+    assert_eq!(
+        history.len(),
+        if harness == "pi" { 17 } else { 38 },
+        "all frozen targets must remain qualified for {harness}"
+    );
+    if harness == "pi" {
+        assert_eq!(current.revision, 19);
+        assert_eq!(history[0].revision, 18);
+        assert!((2..=18).all(|revision| history.iter().any(|target| target.revision == revision)));
+    }
+    assert!(history.iter().any(|target| target.revision == 9));
+    (current, history)
+}
+
+fn recover_frozen_targets(harness: &str, revisions: std::ops::RangeInclusive<u32>) {
+    let (current, history) = frozen_recovery_history(harness);
+    // Filter complete manifest entries, not a map keyed by revision: several
+    // OpenCode layouts at the same revision have distinct artifact authority.
+    for target in history
+        .into_iter()
+        .filter(|target| revisions.contains(&target.revision))
+    {
+        for operation in [Operation::Install, Operation::Uninstall] {
+            let root = std::env::temp_dir().join(format!(
+                "mez-all-pending-targets-{}",
+                crate::storage::token_usage::new_token_usage_event_id()
+            ));
+            super::super::fixtures::create_private_directory(&root).unwrap();
+            fs::write(root.join("authored"), b"preserved").unwrap();
+            if target.entries.iter().any(|entry| {
+                matches!(
+                    entry.artifact,
+                    super::super::reconciliation::Artifact::JsoncArrayEntry { .. }
+                )
+            }) {
+                fixture_seed_nested_layout(&root, &target);
                 if matches!(operation, Operation::Uninstall) {
-                    plan(&root, &target, Operation::Install)
+                    plan_private(&root, &root, &target, Operation::Install)
                         .unwrap()
                         .apply()
                         .unwrap();
                 }
-                let accepted = plan(&root, &target, operation).unwrap();
-                accepted.publisher().stop_after.set(Some(1));
+                let accepted = plan_private(&root, &root, &target, operation).unwrap();
+                accepted.fixture_interrupt_after(1);
                 assert!(accepted.apply().is_err());
-                let journal = fs::read(root.join(".mez-bootstrap-journal")).unwrap();
-                assert!(preview_recovery(&root, &current).unwrap().is_some());
-                assert_eq!(
-                    fs::read(root.join(".mez-bootstrap-journal")).unwrap(),
-                    journal
+                assert!(
+                    preview_recovery_private(&root, &root, &current)
+                        .unwrap()
+                        .is_some()
                 );
-                assert!(recover(&root, &current).unwrap());
-                let receipt_path = root.join(format!("mez-bootstrap-ownership-{harness}.json"));
+                assert!(recover_private(&root, &root, &current).unwrap());
+                let inspected = Publisher::inspect_private(&root, &root).unwrap();
+                let receipt = inspected
+                    .read(&super::super::publication::private_receipt_path(harness).unwrap())
+                    .unwrap();
                 if matches!(operation, Operation::Install) {
                     let receipt: Receipt =
-                        serde_json::from_slice(&fs::read(&receipt_path).unwrap()).unwrap();
+                        serde_json::from_slice(receipt.as_deref().unwrap()).unwrap();
                     assert_eq!(receipt.manifest, target);
                 } else {
-                    assert!(!receipt_path.exists());
+                    assert!(receipt.is_none());
                 }
                 assert_eq!(fs::read(root.join("authored")).unwrap(), b"preserved");
                 plan_private(&root, &root, &current, Operation::Install)
@@ -449,9 +455,47 @@ fn bootstrap_recovery_all_frozen_targets_keep_original_operation() {
                         .changed_paths()
                         .is_empty()
                 );
-                assert!(!recover(&root, &current).unwrap());
+                assert!(!recover_private(&root, &root, &current).unwrap());
                 fs::remove_dir_all(root).unwrap();
+                continue;
             }
+            if matches!(operation, Operation::Uninstall) {
+                plan(&root, &target, Operation::Install)
+                    .unwrap()
+                    .apply()
+                    .unwrap();
+            }
+            let accepted = plan(&root, &target, operation).unwrap();
+            accepted.publisher().stop_after.set(Some(1));
+            assert!(accepted.apply().is_err());
+            let journal = fs::read(root.join(".mez-bootstrap-journal")).unwrap();
+            assert!(preview_recovery(&root, &current).unwrap().is_some());
+            assert_eq!(
+                fs::read(root.join(".mez-bootstrap-journal")).unwrap(),
+                journal
+            );
+            assert!(recover(&root, &current).unwrap());
+            let receipt_path = root.join(format!("mez-bootstrap-ownership-{harness}.json"));
+            if matches!(operation, Operation::Install) {
+                let receipt: Receipt =
+                    serde_json::from_slice(&fs::read(&receipt_path).unwrap()).unwrap();
+                assert_eq!(receipt.manifest, target);
+            } else {
+                assert!(!receipt_path.exists());
+            }
+            assert_eq!(fs::read(root.join("authored")).unwrap(), b"preserved");
+            plan_private(&root, &root, &current, Operation::Install)
+                .unwrap()
+                .apply()
+                .unwrap();
+            assert!(
+                plan_private(&root, &root, &current, Operation::Install)
+                    .unwrap()
+                    .changed_paths()
+                    .is_empty()
+            );
+            assert!(!recover(&root, &current).unwrap());
+            fs::remove_dir_all(root).unwrap();
         }
     }
 }
