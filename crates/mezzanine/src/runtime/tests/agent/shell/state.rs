@@ -997,6 +997,9 @@ fn runtime_bubblewrap_preflight_refreshes_external_project_trust() {
         path_resolution_environment(&working_directory),
     );
     service.set_pane_current_working_directory("%1".to_string(), working_directory);
+    // This fixture tests trust reload, not the sink process's startup. Keep
+    // its dialect stable across both path-resolution identity observations.
+    service.set_pane_process_executable_for_tests("%1", "/bin/sh");
     mark_test_pane_ready(&mut service, "%1");
     let initial_generation = service.session.config_generation;
     ProjectTrustStore::update_file(&trust_path, |store| {

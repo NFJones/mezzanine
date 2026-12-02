@@ -13,6 +13,10 @@ is normative for user-visible behavior, configuration, protocols, and security.
 | `crates/mez-agent` | Provider-independent agent harness, protocols, and deterministic policy. |
 | `crates/mez-sqlite` | Shared SQLite lifecycle, durability, and private-file primitives. |
 | `crates/mez-snapshot-store` | Snapshot codecs, private publication, derived index and repair, and validated restore input. |
+| `crates/mez-transcript-store`, `crates/mez-usage-store`, `crates/mez-mmp-custody-store` | Transcript and prompt-history repository, usage ledger, and MMP custody repository, respectively. |
+| `crates/mez-presentation`, `crates/mez-terminal-host`, `crates/mez-host-platform` | Captured-input rendering, attached-terminal I/O, and native platform operations, respectively. |
+| `crates/mez-client`, `crates/mez-inference` | Attach/control transport and provider wire execution; product callers retain admission, credentials, and adoption. |
+| `crates/mez-harness-adapters` | Compiled vendor catalog and predecessor history through the shared installer. |
 
 Keep `main.rs` thin and the product `lib.rs` deliberately narrow. Product
 subsystems are adapters and composition: import lower-crate contracts directly,

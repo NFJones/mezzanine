@@ -15,20 +15,8 @@ this page as a behavioral contract.
 
 The Rust 2024 workspace has a product composition root and independently
 testable lower crates. No lower crate depends on the product package, including
-through dev, build, or target-specific dependencies. The core and snapshot
-dependencies are:
-
-```text
-mezzanine -> mez-agent -> mez-core
-          -> mez-mux -> mez-terminal
-                     -> mez-core
-          -> mez-terminal -> mez-core
-          -> mez-core
-          -> mez-snapshot-store -> mez-sqlite
-                                -> mez-agent, mez-core, mez-mux, mez-terminal
-```
-
-This is a subset of workspace-crate dependencies, not the third-party graph.
+through dev, build, or target-specific dependencies. `Cargo.toml` is the member
+inventory; the ownership map below is not a dependency graph.
 Use `scripts/check_workspace_graph.py` to verify declared and resolved edges
 against the locked workspace, including inactive target declarations.
 
@@ -40,7 +28,20 @@ against the locked workspace, including inactive target declarations.
 | `mez-agent` | Provider-independent agent harness, MAAP, context, provider shaping, policies, scheduling, and integration ports | Leaves credentials, persistence, transport, process execution, and UI to product adapters. |
 | `mez-sqlite` | Shared SQLite lifecycle, durability, and private-file primitives | Does not own any product schema. |
 | `mez-snapshot-store` | Manifest and payload codecs, private publication, latest selection, index repair, and checked restore input | Accepts captured values; does not choose roots, capture live state, start shells, or apply a restore. |
-| `mezzanine` | The `mez` binary, CLI, configuration, control, host I/O, integrations, runtime, security, storage, and UI composition | Imports lower-crate contracts directly instead of re-exporting compatibility layers. |
+| `mez-transcript-store` | Canonical transcript rows, archives, receipts, prompt history, saved-session catalogs, and private repository I/O | Product schedules writes and adopts publication or recovery. |
+| `mez-usage-store` | Usage schema, budget and expense transactions, replay and reporting, and storage-proven retry refusal | Product selects accounting origins, budgets and cross-store publication order. |
+| `mez-mmp-custody-store` | Schema-3 custody repository, bounded recovery and authenticated-origin qualification | Does not activate recovered endpoints, schedule delivery or adopt ACKs. |
+| `mez-context-store` | Persisted context documents and deterministic inclusion rules | Does not choose live agent sessions or admit requests. |
+| `mez-presentation` | Shared base compositor, diff cleanup, and detached streaming projection | Product shapes input and owns freshness, replay/resize, installation and presentation receipts. |
+| `mez-host-platform` | Native locks, boot-scoped clocks, inhibition leases, executable probe and child-wait mechanics | Product selects state roots, shell, desired power mode and child lifetime. |
+| `mez-terminal-host` | Local terminal FD I/O, presentation modes, output cadence and clipboard adapters | Product owns live routing, completed-output proof and client lifetime. |
+| `mez-wire`, `mez-control-wire`, `mez-view-wire` | Bounded generic framing and strict JSON; inert control and terminal-view codecs | No authorization, I/O orchestration or receipt adoption. |
+| `mez-client` | Negotiated Iroh transport, control exchanges and event decoding | Product chooses endpoints and credentials and owns broker startup, attach grants, reconnect intent and effects. |
+| `mez-http`, `mez-inference`, `mez-mcp-transport` | Bounded HTTP, concrete inference wire execution, and MCP HTTP/stdio exchange, respectively | Product owns credentials, policy, admission, usage custody and result adoption. |
+| `mez-harness-install`, `mez-harness-claude`, `mez-harness-adapters` | Shared installer transactions, Claude artifacts, and compiled vendor catalog/history, respectively | Product authorizes roots and activation and retains private installation branches. |
+| `mez-config`, `mez-settings` | Pure configuration documents and editor/frame/theme settings rules | Product resolves live config paths, admission and effects. |
+| `mez-managed-handoff` | Value-only managed-shell handoff lifecycle | Product observes native foreground identity and executes or retires effects. |
+| `mezzanine` | The `mez` binary and live product composition | Keeps the session service, actor and supervision together; retains the supported `mezzanine::control_client` framing facade. |
 
 ## Product composition
 
@@ -67,7 +68,8 @@ focused children implement append/rebase, range compaction, legacy history
 policy, validation, provider-message storage, request projection, and errors.
 There is one context store and one checked candidate-before-commit boundary.
 Behavior-grouped tests preserve event identity, causal ownership, trust, and
-byte-exact projection contracts. Transcript filesystem I/O remains product-owned.
+byte-exact projection contracts. `mez-transcript-store` owns transcript repository
+I/O; product code retains scheduling, live state application and receipt adoption.
 
 `context/canonical/epoch/mod.rs` owns the shared replay-epoch foundation.
 `ReplayEpochContext` moves an existing `AgentContext`; it does not keep another
@@ -117,7 +119,7 @@ Optional display caches such as the published agent objective use a separate
 nonessential ownership boundary. `runtime/persistence/objective_mirrors.rs`
 keeps the actor-side coalescing queue of bounded newest values, revision
 tokens, clone-local deletion fences, and content-free status;
-`storage/transcript/store/mod.rs` retains unchanged suppression, recovery, atomic
+`crates/mez-transcript-store/src/store/mod.rs` owns unchanged suppression, recovery, atomic
 write, and finite nonblocking lock admission; and
 `host/async_runtime/side_effects.rs` polls the lane from the existing
 persistence service without awaiting it inside essential settlement. At most one

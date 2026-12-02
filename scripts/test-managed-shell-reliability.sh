@@ -104,11 +104,12 @@ run_agent_exact() {
 
 mezzanine_test_binary="$(build_test_binary mezzanine mezzanine)"
 mez_agent_test_binary="$(build_test_binary mez-agent mez_agent)"
+handoff_test_binary="$(build_test_binary mez-managed-handoff mez_managed_handoff)"
 
 run_suite "$mezzanine_test_binary" runtime::processes::bash_compat::tests
 run_suite "$mezzanine_test_binary" runtime::processes::fish_compat::tests
 run_suite "$mezzanine_test_binary" runtime::processes::zsh_compat::tests
-run_suite "$mezzanine_test_binary" runtime::processes::managed_shell_handoff::tests
+run_suite "$handoff_test_binary" handoff::tests
 run_suite "$mezzanine_test_binary" runtime::tests::actions::shell_protocol
 run_agent_exact "$mez_agent_test_binary" shell::tests::shell_transport::managed_zsh_maximum_source_uses_bounded_acknowledgement_frames
 run_exact "$mezzanine_test_binary" host::async_runtime::pane_io::delivery::tests::managed_zsh_physical_records_wait_only_at_logical_frame_boundaries
