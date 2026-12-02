@@ -374,6 +374,9 @@ async fn objective_mirror_actor_case(run_service: bool) {
     } else {
         None
     };
+    // Collecting a mirror receipt can refresh prompt selectors. Actor exit
+    // returns their pool with the service; mirror idle does not join it.
+    exit.service.clear_agent_prompt_inputs();
     if idle {
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -562,6 +565,7 @@ async fn async_objective_write_does_not_starve_essential_persistence_or_replacem
         None
     };
     let essential = std::fs::read(&path).unwrap();
+    exit.service.clear_agent_prompt_inputs();
     if idle {
         std::fs::remove_dir_all(&root).unwrap();
     }
