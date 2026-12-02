@@ -2650,6 +2650,9 @@ fn qualify_refused_pane_shell_result(fallback_with_missing_context: bool, patch_
     register_dispatch_fixture_chronology(&mut service, &turn_id);
     let mut process = service.take_running_pane_process_for_adapter("%1").unwrap();
     let instance = service.adapter_owned_pane_process_instance("%1").unwrap();
+    // The detached adapter is an inert sink, not an executable-identity test.
+    // Supply its POSIX dialect independently of the placeholder's exec timing.
+    service.set_pane_process_executable_for_tests("%1", "/bin/sh");
     mark_test_pane_ready(&mut service, "%1");
     service.set_audit_log(AuditLog::new(crate::security::audit::AuditConfig {
         enabled: false,
@@ -2720,7 +2723,9 @@ fn qualify_refused_pane_shell_result(fallback_with_missing_context: bool, patch_
         .unwrap();
     service.terminate_all_pane_processes().unwrap();
 
-    let marker = marker.expect("queued wrapper must retain its original transaction");
+    let marker = marker.unwrap_or_else(|| {
+        panic!("queued wrapper must retain its original transaction: {dispatched:?}")
+    });
     let [
         RuntimeSideEffect::PaneProcessIo {
             instance: target,
