@@ -20,13 +20,20 @@ pub(super) async fn settle_success(
 ) -> serde_json::Value {
     let started = Instant::now();
     let native = work.clone();
-    let observed = tokio::task::spawn_blocking(move || native.observe())
-        .await
-        .unwrap();
-    let observation_ms = started.elapsed().as_millis();
+    let (observed, worker_started, worker_finished) = tokio::task::spawn_blocking(move || {
+        let worker_started = Instant::now();
+        let observed = native.observe();
+        (observed, worker_started, Instant::now())
+    })
+    .await
+    .unwrap();
+    let resumed = Instant::now();
+    let queue_ms = (worker_started - started).as_millis();
+    let worker_ms = (worker_finished - worker_started).as_millis();
+    let resume_ms = (resumed - worker_finished).as_millis();
     let native_kind = observed.as_ref().err().map(|error| error.kind());
     let ancestry_present = work.ancestry.get().is_some();
-    let admission_expired = Instant::now() >= work.deadline;
+    let admission_expired = resumed >= work.deadline;
     let reservation_current = Arc::ptr_eq(
         &work.registry_incarnation,
         &fixture
@@ -48,7 +55,7 @@ pub(super) async fn settle_success(
         .and_then(serde_json::Value::as_i64);
     assert!(
         native_kind.is_none() && reply.get("error").is_none() && reply["result"][field] == true,
-        "external success qualification failed: stage={stage} native={native_kind:?} rpc_code={rpc_code:?} observation_ms={observation_ms} admission_expired={admission_expired} ancestry_present={ancestry_present} reservation_current={reservation_current}",
+        "external success qualification failed: stage={stage} native={native_kind:?} rpc_code={rpc_code:?} queue_ms={queue_ms} worker_ms={worker_ms} resume_ms={resume_ms} admission_expired={admission_expired} ancestry_present={ancestry_present} reservation_current={reservation_current}",
     );
     reply
 }

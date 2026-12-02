@@ -289,9 +289,13 @@ async fn external_cursor_actual_root_replacement_fences_queued_callbacks() {
             panic!("Cursor root replacement requires native evidence");
         };
         let usage = fixture.directory.join("cursor-root-usage.sqlite");
-        fixture
-            .service
-            .set_token_usage_store(crate::storage::token_usage::TokenUsageStore::new(&usage));
+        // This case checks lifetime and namespace continuity, not first-use
+        // migrations. Do setup before the real native admission budget starts.
+        let store = crate::storage::token_usage::TokenUsageStore::new(&usage);
+        store
+            .initialize(crate::runtime::current_unix_seconds())
+            .unwrap();
+        fixture.service.set_token_usage_store(store);
         let original_root = fixture.service.pane_process_identity("%1").unwrap();
         let (_old_socket, old_connection) = child(&mut fixture).await;
         let work = fixture
