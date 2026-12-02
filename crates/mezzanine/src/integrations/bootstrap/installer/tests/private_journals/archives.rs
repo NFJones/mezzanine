@@ -2,6 +2,79 @@
 
 use super::*;
 
+/// Immutable preimage from one completed install. Only the vendor tree and
+/// one exact receipt are reusable; each fault row binds its own private state.
+struct PiArchivePreimage {
+    vendor: Vec<(String, u32, Option<Vec<u8>>)>,
+    receipt: Vec<u8>,
+}
+
+impl PiArchivePreimage {
+    fn install(old: &Manifest) -> Self {
+        let fixture = Fixture::new();
+        fixture
+            .plan(old, Operation::Install)
+            .unwrap()
+            .apply()
+            .unwrap();
+        assert!(!fixture.journal().exists());
+        assert!(!fixture.root.join(".mez-bootstrap-journal").exists());
+        let receipt = fixture_private_receipt(&fixture.root, &fixture.home, "pi")
+            .unwrap()
+            .unwrap();
+        let decoded: Receipt = serde_json::from_slice(&receipt).unwrap();
+        assert_eq!(decoded.schema, 1);
+        assert_eq!(&decoded.manifest, old);
+        let mut vendor = tree_snapshot(&fixture.root);
+        vendor.retain(|(path, _, _)| path != ".mez-bootstrap-lock");
+        for (path, _, bytes) in &vendor {
+            let kind = fs::symlink_metadata(fixture.root.join(path))
+                .unwrap()
+                .file_type();
+            assert!(
+                kind.is_dir() || (kind.is_file() && bytes.is_some()),
+                "{path}"
+            );
+        }
+        Self { vendor, receipt }
+    }
+
+    fn fresh_fixture(&self) -> Fixture {
+        let fixture = Fixture::new();
+        // Snapshot entries are in path order, so parents precede their leaves.
+        for (path, mode, bytes) in &self.vendor {
+            let destination = fixture.root.join(path);
+            if let Some(bytes) = bytes {
+                fs::write(&destination, bytes).unwrap();
+            } else if !path.is_empty() {
+                fs::create_dir(&destination).unwrap();
+            }
+            // Keep inherited setgid on directories, not just access bits.
+            fs::set_permissions(&destination, fs::Permissions::from_mode(mode & 0o7777)).unwrap();
+        }
+        assert_eq!(tree_snapshot(&fixture.root), self.vendor);
+        let mut state =
+            StateDirectory::inspect(&fixture.home, &File::open(&fixture.root).unwrap()).unwrap();
+        state.acquire().unwrap();
+        state
+            .publish(
+                "ownership-pi.json",
+                None,
+                Some(&self.receipt),
+                self.receipt.len(),
+            )
+            .unwrap();
+        drop(state);
+        assert_eq!(
+            fixture_private_receipt(&fixture.root, &fixture.home, "pi")
+                .unwrap()
+                .as_deref(),
+            Some(self.receipt.as_slice())
+        );
+        fixture
+    }
+}
+
 /// A compiled receipt qualifies exact duplicate registrations, not lookalike
 /// authored values. Current private planning collapses duplicates at the first
 /// owned position, or removes all exact copies on uninstall, preserving siblings.
@@ -135,14 +208,10 @@ fn recover_pi_package_metadata(revision: u32) {
         .chain(&history)
         .find(|target| target.revision == revision)
         .unwrap();
+    let preimage = PiArchivePreimage::install(old);
     for operation in [Operation::Install, Operation::Uninstall] {
         let prepare = || {
-            let fixture = Fixture::new();
-            fixture
-                .plan(old, Operation::Install)
-                .unwrap()
-                .apply()
-                .unwrap();
+            let fixture = preimage.fresh_fixture();
             fs::write(fixture.root.join(path), edited).unwrap();
             fixture
         };
@@ -197,8 +266,8 @@ fn recover_pi_package_metadata(revision: u32) {
             effects
         };
         // Count edges on the first real interruption instead of installing a
-        // separate preimage solely to inspect its plan. Later rows still use
-        // separate roots and repeat the genuine installation and planning.
+        // separate preimage solely to inspect its plan. Later rows still plan
+        // against independent physical copies with fresh private namespaces.
         let effects = run(first, 1, None);
         for boundary in 2..=effects {
             run(prepare(), boundary, Some(effects));
