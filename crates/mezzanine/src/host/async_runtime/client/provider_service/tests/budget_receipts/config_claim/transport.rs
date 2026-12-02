@@ -399,6 +399,18 @@ async fn qualify_mixed_prefix(fork: bool, fault: bool) {
         serde_json::from_str(child.structured_content_json.as_deref().unwrap()).unwrap();
     let child_id = spawned["spawn"]["agent"]["id"].as_str().unwrap().to_owned();
     assert!(service.persistent_subagent(&child_id).is_some());
+    // Observe the next normal submission, from the connected fork below.
+    let selector = fault.then(|| {
+        use std::sync::mpsc::sync_channel;
+        let (claimed, claim) = sync_channel(1);
+        let (release, gate) = sync_channel(1);
+        let (completed, completion) = sync_channel(1);
+        let (shutdown, shutdown_started) = sync_channel(1);
+        let pool = service.agent_prompt_selector_refresh_pool();
+        pool.observe_next_refresh_for_tests(claimed, gate, completed);
+        pool.observe_shutdown_for_tests(shutdown);
+        (claim, release, shutdown_started, completion)
+    });
     let mut actions =
         vec![serde_json::json!({"type":"list_agents","agent_type":"all","scope":"project"})];
     if fork {
@@ -732,7 +744,7 @@ async fn qualify_mixed_prefix(fork: bool, fault: bool) {
     };
     let (exercise, mut exit) = tokio::join!(control, actor.run());
     let joined = tokio::time::timeout(Duration::from_secs(10), history.join()).await;
-    exit.service.terminate_all_pane_processes().unwrap();
+    let native_retirement = exit.service.terminate_all_pane_processes();
     let settled = exit
         .service
         .agent_turn_executions()
@@ -740,16 +752,18 @@ async fn qualify_mixed_prefix(fork: bool, fault: bool) {
         .cloned();
     let after_reload = config_events(&exit.service);
     let child_closed = exit.service.persistent_subagent(&child_id).is_none();
-    let fork_child_present = settled.as_ref().and_then(|execution| {
+    let fork_child_id = settled.as_ref().and_then(|execution| {
         let payload = execution
             .action_results
             .get(1)?
             .structured_content_json
             .as_deref()?;
         let payload: serde_json::Value = serde_json::from_str(payload).ok()?;
-        let id = payload["spawn"]["agent"]["id"].as_str()?;
-        Some(id != child_id && exit.service.persistent_subagent(id).is_some())
+        Some(payload["spawn"]["agent"]["id"].as_str()?.to_owned())
     });
+    let fork_child_present = fork_child_id
+        .as_deref()
+        .map(|id| id != child_id && exit.service.persistent_subagent(id).is_some());
     let retained_failure = exit
         .service
         .provider_failure_cause_for_tests(&dispatch.turn.turn_id)
@@ -758,8 +772,45 @@ async fn qualify_mixed_prefix(fork: bool, fault: bool) {
         .service
         .provider_failure_source_for_tests(&dispatch.turn.turn_id)
         .and_then(|(_, execution)| execution.cloned());
+    if let Some((claim, release, shutdown_started, completion)) = selector {
+        let claim = claim.recv_timeout(Duration::from_secs(5));
+        let pending = completion.try_recv().is_err();
+        let releaser = std::thread::spawn(move || {
+            let observed = shutdown_started
+                .recv_timeout(Duration::from_secs(5))
+                .is_ok();
+            // Also release on a missing shutdown so a failing test can retire safely.
+            drop(release);
+            observed
+        });
+        exit.service.clear_agent_prompt_inputs();
+        let completed_before_removal = completion.try_recv().is_ok();
+        let shutdown_observed = releaser.join().unwrap();
+        if !shutdown_observed {
+            exit.service.clear_agent_prompt_inputs();
+        }
+        if exercise.is_ok() {
+            let ((_, pane_id), transcript_root) = claim.expect("original fork selector claimed");
+            assert_eq!(
+                fork_child_id
+                    .as_deref()
+                    .and_then(|id| id.strip_prefix("agent-")),
+                Some(pane_id.as_str())
+            );
+            assert_eq!(transcript_root, Some(path.join("transcripts")));
+            assert!(pending, "selector must still be held after the other joins");
+            assert!(shutdown_observed, "fixture must start selector retirement");
+            assert!(
+                completed_before_removal,
+                "fixture must join the claimed selector"
+            );
+        }
+    } else {
+        exit.service.clear_agent_prompt_inputs();
+    }
     drop((exit, handle, dispatch, store));
     joined.unwrap().unwrap();
+    native_retirement.unwrap();
     root.cleanup();
     if let Err(panic) = exercise {
         std::panic::resume_unwind(panic);

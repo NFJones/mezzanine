@@ -55,6 +55,16 @@ pub(crate) struct RuntimeAgentSelectorRefreshRequest {
     snapshot: RuntimeAgentSelectorRefreshSnapshot,
     /// Result channel the actor polls.
     sender: SyncSender<Vec<SelectorExtraCandidate>>,
+    #[cfg(test)]
+    observation: Option<SelectorRefreshObservation>,
+}
+
+/// Fixture-only observation of a normally submitted request.
+#[cfg(test)]
+struct SelectorRefreshObservation {
+    claimed: SyncSender<(RuntimeAgentSelectorRefreshKey, Option<std::path::PathBuf>)>,
+    release: Receiver<()>,
+    completed: SyncSender<()>,
 }
 
 /// Outcome of submitting one refresh request.
@@ -85,6 +95,8 @@ pub(crate) struct RuntimeAgentSelectorRefreshPool {
     /// Nonblocking test observation after stop is set and before joins begin.
     #[cfg(test)]
     shutdown_started: Option<SyncSender<()>>,
+    #[cfg(test)]
+    next_observation: Mutex<Option<SelectorRefreshObservation>>,
 }
 
 impl RuntimeAgentSelectorRefreshPool {
@@ -129,6 +141,8 @@ impl RuntimeAgentSelectorRefreshPool {
             handles,
             #[cfg(test)]
             shutdown_started: None,
+            #[cfg(test)]
+            next_observation: Mutex::new(None),
         }
     }
 
@@ -159,6 +173,8 @@ impl RuntimeAgentSelectorRefreshPool {
             generation,
             snapshot,
             sender,
+            #[cfg(test)]
+            observation: self.next_observation.lock().unwrap().take(),
         };
         match pool_sender.try_send(request) {
             Ok(()) => RuntimeAgentSelectorRefreshOutcome::Queued,
@@ -191,6 +207,21 @@ impl RuntimeAgentSelectorRefreshPool {
     #[cfg(test)]
     pub(crate) fn observe_shutdown_for_tests(&mut self, observer: SyncSender<()>) {
         self.shutdown_started = Some(observer);
+    }
+
+    /// Holds the next normal submission after it passes the worker's claim checks.
+    #[cfg(test)]
+    pub(crate) fn observe_next_refresh_for_tests(
+        &mut self,
+        claimed: SyncSender<(RuntimeAgentSelectorRefreshKey, Option<std::path::PathBuf>)>,
+        release: Receiver<()>,
+        completed: SyncSender<()>,
+    ) {
+        *self.next_observation.get_mut().unwrap() = Some(SelectorRefreshObservation {
+            claimed,
+            release,
+            completed,
+        });
     }
 
     /// Returns how many workers this pool started.
@@ -237,6 +268,16 @@ fn run_selector_refresh_worker(
         if let Some(gate) = request.snapshot.test_gate.as_ref() {
             let _ = gate.recv();
         }
+        #[cfg(test)]
+        if let Some(observation) = &request.observation {
+            let root = request
+                .snapshot
+                .transcript_store
+                .as_ref()
+                .map(|store| store.root().to_owned());
+            let _ = observation.claimed.try_send((request.key.clone(), root));
+            let _ = observation.release.recv();
+        }
         let candidates = super::input::runtime_agent_selector_extra_candidates_from_snapshot(
             request.snapshot.candidates,
             request.snapshot.user_config_root,
@@ -246,6 +287,10 @@ fn run_selector_refresh_worker(
             request.snapshot.session_title_policy,
         );
         let _ = request.sender.send(candidates);
+        #[cfg(test)]
+        if let Some(observation) = request.observation {
+            let _ = observation.completed.try_send(());
+        }
     }
 }
 
