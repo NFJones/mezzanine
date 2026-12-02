@@ -78,12 +78,44 @@ fn bootstrap_private_array_duplicates_reconcile_and_recover_without_sibling_loss
     assert_eq!(tree_snapshot(&fixture.workspace), before);
 }
 
+/// Names every shipped Pi archive basis independently; a changing catalog
+/// must update this list instead of silently dropping recovery coverage.
+macro_rules! pi_archive_recovery_cases {
+    ($($name:ident: $revision:literal),+ $(,)?) => {
+        $(
+            #[test]
+            fn $name() {
+                recover_pi_package_metadata($revision);
+            }
+        )+
+
+        #[test]
+        fn pi_archive_recovery_revision_census() {
+            let current = crate::integrations::bootstrap::compiled_manifest("pi", None).unwrap();
+            let mut revisions = crate::integrations::bootstrap::compiled_history(&current)
+                .into_iter()
+                .chain(std::iter::once(current))
+                .map(|target| target.revision)
+                .collect::<Vec<_>>();
+            revisions.sort_unstable();
+            assert_eq!(revisions, [$($revision),+]);
+        }
+    };
+}
+
+pi_archive_recovery_cases! {
+    pi_archive_recovery_02: 2, pi_archive_recovery_03: 3, pi_archive_recovery_04: 4,
+    pi_archive_recovery_05: 5, pi_archive_recovery_06: 6, pi_archive_recovery_07: 7,
+    pi_archive_recovery_08: 8, pi_archive_recovery_09: 9, pi_archive_recovery_10: 10,
+    pi_archive_recovery_11: 11, pi_archive_recovery_12: 12, pi_archive_recovery_13: 13,
+    pi_archive_recovery_14: 14, pi_archive_recovery_15: 15, pi_archive_recovery_16: 16,
+    pi_archive_recovery_17: 17, pi_archive_recovery_18: 18, pi_archive_recovery_19: 19,
+}
+
 /// The private Pi loader package is generated metadata, not shared vendor config.
-/// Current and every compiled historical receipt must preserve its exact edited
-/// bytes before repair/removal. Preview is write-free, every publication boundary
-/// recovers original intent, and the requested state is byte-exact and idempotent.
-#[test]
-fn bootstrap_private_archive_preserves_pi_package_metadata_across_recovery() {
+/// Every interruption must preserve the exact edited bytes before repair or
+/// removal, with a write-free preview and byte-exact, idempotent settlement.
+fn recover_pi_package_metadata(revision: u32) {
     use crate::integrations::bootstrap::reconciliation::Artifact;
     let current = crate::integrations::bootstrap::compiled_manifest("pi", None).unwrap();
     let path = "extensions/mezzanine/package.json";
@@ -98,68 +130,78 @@ fn bootstrap_private_archive_preserves_pi_package_metadata_across_recovery() {
         Artifact::File { bytes } => bytes,
         _ => unreachable!(),
     };
-    for old in std::iter::once(current.clone())
-        .chain(crate::integrations::bootstrap::compiled_history(&current))
-    {
-        for operation in [Operation::Install, Operation::Uninstall] {
-            let probe = Fixture::new();
-            probe
-                .plan(&old, Operation::Install)
+    let history = crate::integrations::bootstrap::compiled_history(&current);
+    let old = std::iter::once(&current)
+        .chain(&history)
+        .find(|target| target.revision == revision)
+        .unwrap();
+    for operation in [Operation::Install, Operation::Uninstall] {
+        let prepare = || {
+            let fixture = Fixture::new();
+            fixture
+                .plan(old, Operation::Install)
                 .unwrap()
                 .apply()
                 .unwrap();
-            fs::write(probe.root.join(path), edited).unwrap();
-            let effects = probe.plan(&current, operation).unwrap().changes().len();
-            for boundary in 1..=effects {
-                let fixture = Fixture::new();
-                fixture
-                    .plan(&old, Operation::Install)
-                    .unwrap()
-                    .apply()
-                    .unwrap();
-                let file = fixture.root.join(path);
-                fs::write(&file, edited).unwrap();
-                let before = tree_snapshot(&fixture.workspace);
-                let accepted = fixture.plan(&current, operation).unwrap();
-                assert_eq!(tree_snapshot(&fixture.workspace), before);
-                let archive = accepted.intent().archives.get(path).unwrap().clone();
-                let archive_index = accepted
-                    .changes()
-                    .iter()
-                    .position(|change| change.path == archive)
-                    .unwrap();
-                let file_index = accepted
-                    .changes()
-                    .iter()
-                    .position(|change| change.path == path)
-                    .unwrap();
-                assert!(archive_index < file_index);
-                accepted.fixture_interrupt_after(boundary);
-                assert!(accepted.apply().is_err());
-                assert!(recover_private(&fixture.root, &fixture.home, &current).unwrap());
-                assert!(!recover_private(&fixture.root, &fixture.home, &current).unwrap());
-                let publisher = Publisher::inspect_private(&fixture.root, &fixture.home).unwrap();
-                assert_eq!(
-                    publisher.read(&archive).unwrap().as_deref(),
-                    Some(edited.as_slice())
-                );
-                if matches!(operation, Operation::Install) {
-                    assert_eq!(fs::read(&file).unwrap(), *expected);
-                } else {
-                    assert!(!file.exists());
-                }
-                assert!(
-                    fixture
-                        .plan(&current, operation)
-                        .unwrap()
-                        .changed_paths()
-                        .is_empty()
-                );
-                assert_eq!(
-                    fs::read(fixture.root.join("authored")).unwrap(),
-                    b"preserved"
-                );
+            fs::write(fixture.root.join(path), edited).unwrap();
+            fixture
+        };
+        let first = prepare();
+        let run = |fixture: Fixture, boundary, expected_effects| {
+            let file = fixture.root.join(path);
+            let before = tree_snapshot(&fixture.workspace);
+            let accepted = fixture.plan(&current, operation).unwrap();
+            assert_eq!(tree_snapshot(&fixture.workspace), before);
+            let effects = accepted.changes().len();
+            assert!(boundary <= effects);
+            if let Some(expected) = expected_effects {
+                assert_eq!(effects, expected);
             }
+            let archive = accepted.intent().archives.get(path).unwrap().clone();
+            let archive_index = accepted
+                .changes()
+                .iter()
+                .position(|change| change.path == archive)
+                .unwrap();
+            let file_index = accepted
+                .changes()
+                .iter()
+                .position(|change| change.path == path)
+                .unwrap();
+            assert!(archive_index < file_index);
+            accepted.fixture_interrupt_after(boundary);
+            assert!(accepted.apply().is_err());
+            assert!(recover_private(&fixture.root, &fixture.home, &current).unwrap());
+            assert!(!recover_private(&fixture.root, &fixture.home, &current).unwrap());
+            let publisher = Publisher::inspect_private(&fixture.root, &fixture.home).unwrap();
+            assert_eq!(
+                publisher.read(&archive).unwrap().as_deref(),
+                Some(edited.as_slice())
+            );
+            if matches!(operation, Operation::Install) {
+                assert_eq!(fs::read(&file).unwrap(), *expected);
+            } else {
+                assert!(!file.exists());
+            }
+            assert!(
+                fixture
+                    .plan(&current, operation)
+                    .unwrap()
+                    .changed_paths()
+                    .is_empty()
+            );
+            assert_eq!(
+                fs::read(fixture.root.join("authored")).unwrap(),
+                b"preserved"
+            );
+            effects
+        };
+        // Count edges on the first real interruption instead of installing a
+        // separate preimage solely to inspect its plan. Later rows still use
+        // separate roots and repeat the genuine installation and planning.
+        let effects = run(first, 1, None);
+        for boundary in 2..=effects {
+            run(prepare(), boundary, Some(effects));
         }
     }
 }

@@ -128,78 +128,7 @@ fn tree_snapshot(root: &Path) -> Vec<(String, u32, Option<Vec<u8>>)> {
     entries
 }
 
-/// Current Pi19 and every exact frozen Pi18..2 target, plus the existing
-/// historical OpenCode basis and its five predecessors, can be interrupted
-/// at every artifact/receipt boundary, then normally installed or uninstalled.
-/// Preview is tree-identical without even recreating the removed fixture lock;
-/// settlement preserves authored files, reaches requested current state once,
-/// and a second normal plan has neither recovery nor publication work.
-#[test]
-fn bootstrap_normal_recovery_all_targets_boundaries_and_requested_operations() {
-    for harness in ["pi", "opencode"] {
-        let current = if harness == "opencode" {
-            super::super::opencode_artifact::historical_manifest()
-        } else {
-            super::super::compiled_manifest(harness, None).unwrap()
-        };
-        let mut targets = super::super::compiled_history(&current);
-        assert_eq!(targets.len(), if harness == "pi" { 17 } else { 5 });
-        if harness == "pi" {
-            assert_eq!(current.revision, 19);
-            assert!(
-                (2..=18).all(|revision| targets.iter().any(|target| target.revision == revision))
-            );
-        }
-        targets.push(current.clone());
-        for target in targets {
-            for original in [Operation::Install, Operation::Uninstall] {
-                for requested in [Operation::Install, Operation::Uninstall] {
-                    for boundary in 1..=target.entries.len() + 1 {
-                        let root = std::env::temp_dir().join(format!(
-                            "mez-auto-recovery-matrix-{}",
-                            crate::storage::token_usage::new_token_usage_event_id()
-                        ));
-                        fs::create_dir(&root).unwrap();
-                        fs::write(root.join("authored"), b"preserved").unwrap();
-                        if matches!(original, Operation::Uninstall) {
-                            plan(&root, &target, Operation::Install)
-                                .unwrap()
-                                .apply()
-                                .unwrap();
-                        }
-                        let accepted = plan(&root, &target, original).unwrap();
-                        assert_eq!(accepted.changes().len(), target.entries.len() + 1);
-                        accepted.publisher().stop_after.set(Some(boundary));
-                        assert!(accepted.apply().is_err());
-                        fs::remove_file(root.join(".mez-bootstrap-lock")).unwrap();
-                        let before = tree_snapshot(&root);
-                        let refresh = plan(&root, &current, requested).unwrap();
-                        assert!(refresh.recovery_pending());
-                        assert!(!refresh.changed_paths().is_empty());
-                        assert_eq!(tree_snapshot(&root), before);
-                        refresh.apply().unwrap();
-                        let receipt_path =
-                            root.join(format!("mez-bootstrap-ownership-{harness}.json"));
-                        if matches!(requested, Operation::Install) {
-                            let receipt: Receipt =
-                                serde_json::from_slice(&fs::read(receipt_path).unwrap()).unwrap();
-                            assert_eq!(receipt.manifest, current);
-                        } else {
-                            assert!(!receipt_path.exists());
-                        }
-                        assert_eq!(fs::read(root.join("authored")).unwrap(), b"preserved");
-                        assert!(!root.join(".mez-bootstrap-journal").exists());
-                        let repeat = plan(&root, &current, requested).unwrap();
-                        assert!(!repeat.recovery_pending());
-                        assert!(repeat.changed_paths().is_empty());
-                        repeat.apply().unwrap();
-                        fs::remove_dir_all(root).unwrap();
-                    }
-                }
-            }
-        }
-    }
-}
+mod normal_recovery_matrix;
 
 /// An inspected pending journal is fenced by exact serialized identity,
 /// compiled authorization and the root/preimage/lock boundary. Changing even
