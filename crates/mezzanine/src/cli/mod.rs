@@ -194,12 +194,13 @@ use attach::{run_attach, run_list};
 use auth::run_auth;
 use config::{json_string_array, run_config};
 #[cfg(test)]
+use control_client::read_control_response_frames;
+#[cfg(test)]
 pub(crate) use control_client::{IrohControlTarget, exchange_iroh_control_request};
 use control_client::{
-    check_iroh_profile, force_kill_iroh_host_session, incomplete_control_response_error,
-    inspect_iroh_invitation_file, list_iroh_host_sessions, open_persistent_iroh_control_channel,
-    pair_iroh_invitation, read_control_response_frames, request_control_body, run_control_request,
-    run_control_request_for_target,
+    check_iroh_profile, force_kill_iroh_host_session, inspect_iroh_invitation_file,
+    list_iroh_host_sessions, open_persistent_iroh_control_channel, pair_iroh_invitation,
+    request_control_body, run_control_request, run_control_request_for_target,
 };
 use env::{
     CliCommand, CliInvocation, ControlTargetSelection, SocketSelection, cli_idempotency_key,

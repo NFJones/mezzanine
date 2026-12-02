@@ -17,11 +17,12 @@ use super::responses::{
 };
 use super::{
     Args, AsRawFd, CliEnv, CliOutputFormat, IsTerminal, MezError, Result, SessionRecord,
-    SessionRegistry, Size, SocketSelection, UnixStream, Write, decode_control_frame,
-    encode_control_body, io, json_escape, read_control_response_frames, records_to_json,
-    registry_root, resolve_session_record_target, selected_socket_path,
-    terminal_size_from_fd_or_environment, write_control_response, write_json_or_plain,
+    SessionRegistry, Size, SocketSelection, UnixStream, Write, decode_control_frame, io,
+    json_escape, records_to_json, registry_root, resolve_session_record_target,
+    selected_socket_path, terminal_size_from_fd_or_environment, write_control_response,
+    write_json_or_plain,
 };
+use mez_client::control_exchange::exchange_control_frames;
 
 /// Runs the run list operation for this subsystem.
 ///
@@ -204,9 +205,7 @@ pub(in crate::cli) async fn run_attach<W: Write>(
         json_escape(&term)
     );
     if request.requested_role == "observer" {
-        stream.write_all(&encode_control_body(&initialize))?;
-        stream.flush()?;
-        let response = read_control_response_frames(&mut stream, 1024 * 1024, 1)?;
+        let response = exchange_control_frames(&mut stream, &[&initialize], 1024 * 1024)?;
         let (body, _) = decode_control_frame(&response, 1024 * 1024)?;
         if io::stdin().is_terminal() && io::stdout().is_terminal() {
             ensure_control_response_success(body.as_str())?;
@@ -225,9 +224,7 @@ pub(in crate::cli) async fn run_attach<W: Write>(
         return Ok(());
     }
     if io::stdin().is_terminal() && io::stdout().is_terminal() {
-        stream.write_all(&encode_control_body(&initialize))?;
-        stream.flush()?;
-        let response = read_control_response_frames(&mut stream, 1024 * 1024, 1)?;
+        let response = exchange_control_frames(&mut stream, &[&initialize], 1024 * 1024)?;
         let (body, _) = decode_control_frame(&response, 1024 * 1024)?;
         let primary_client_id = attached_client_id_from_initialize_response(body.as_str())?;
         let event_binding_token = event_binding_token_from_initialize_response(body.as_str())?;
@@ -241,10 +238,7 @@ pub(in crate::cli) async fn run_attach<W: Write>(
         .await;
     }
     let get = r#"{"jsonrpc":"2.0","id":"cli","method":"session/get","params":{}}"#;
-    stream.write_all(&encode_control_body(&initialize))?;
-    stream.write_all(&encode_control_body(get))?;
-    stream.flush()?;
-    let response = read_control_response_frames(&mut stream, 1024 * 1024, 2)?;
+    let response = exchange_control_frames(&mut stream, &[&initialize, get], 1024 * 1024)?;
     let (first_body, first_consumed) = decode_control_frame(&response, 1024 * 1024)?;
     if first_body.contains(r#""error""#) || first_consumed >= response.len() {
         write_control_response(stdout, output_format, &first_body)?;

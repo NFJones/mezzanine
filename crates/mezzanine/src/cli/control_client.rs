@@ -15,10 +15,11 @@ use tokio::io::AsyncWriteExt;
 use zeroize::Zeroizing;
 
 use super::{
-    CliOutputFormat, MezError, Read, Result, SocketSelection, UnixStream, Write,
-    decode_control_frame, encode_control_body, json_escape, selected_socket_path,
-    write_control_response,
+    CliOutputFormat, MezError, Read, Result, SocketSelection, UnixStream, Write, json_escape,
+    selected_socket_path, write_control_response,
 };
+#[cfg(test)]
+use super::{decode_control_frame, encode_control_body};
 use crate::runtime::{
     IrohCompressionBridge, IrohCompressionPolicy, RuntimeIrohTransportPolicy,
     bind_runtime_iroh_client_endpoint,
@@ -78,35 +79,13 @@ pub(super) fn exchange_control_request<S: Read + Write>(
         json_escape(method),
         params
     );
-    stream.write_all(&encode_control_body(initialize))?;
-    stream.flush()?;
-    let initialize_response =
-        read_control_response_frames(stream, CLI_CONTROL_MAX_CONTENT_LENGTH, 1)?;
-    let (initialize_body, _) =
-        decode_control_frame(&initialize_response, CLI_CONTROL_MAX_CONTENT_LENGTH)?;
-    ensure_one_shot_initialize_success(&initialize_body)?;
-    stream.write_all(&encode_control_body(&request))?;
-    stream.flush()?;
-    let response = read_control_response_frames(stream, CLI_CONTROL_MAX_CONTENT_LENGTH, 1)?;
-    let (body, _) = decode_control_frame(&response, CLI_CONTROL_MAX_CONTENT_LENGTH)?;
-    Ok(body)
-}
-
-/// Rejects a failed one-shot initialization before a follow-up request can
-/// replace the causal JSON-RPC error with an uninitialized-connection error.
-fn ensure_one_shot_initialize_success(body: &str) -> Result<()> {
-    let value: serde_json::Value = serde_json::from_str(body)
-        .map_err(|_| MezError::invalid_state("control initialize response is not valid JSON"))?;
-    let Some(error) = value.get("error") else {
-        return Ok(());
-    };
-    let message = error
-        .get("message")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("control initialization was rejected");
-    Err(MezError::invalid_state(format!(
-        "control initialize failed: {message}"
-    )))
+    mez_client::control_exchange::exchange_initialized_request(
+        stream,
+        initialize,
+        &request,
+        CLI_CONTROL_MAX_CONTENT_LENGTH,
+    )
+    .map_err(Into::into)
 }
 
 /// Runs one direct request through the explicitly selected transport.
@@ -751,14 +730,14 @@ pub(super) async fn open_persistent_iroh_control_channel(
         }
         client["metadata"]["pushed_render_updates"] = serde_json::Value::Bool(true);
     }
-    let event_stream_version_candidates = iroh_event_stream_version_candidates(requested_role)?;
-    let mut requested_event_stream_version = event_stream_version_candidates[0];
+    let event_stream_version_candidates =
+        mez_client::attach_negotiation::event_stream_version_candidates(requested_role)?;
     let mut params = serde_json::json!({
         "client_name": "remote-cli",
         "requested_version": if host_scoped { 3 } else { 2 },
         "requested_role": requested_role,
         "detach_primary_on_disconnect": requested_role == "primary",
-        "event_stream_version": requested_event_stream_version,
+        "event_stream_version": event_stream_version_candidates[0],
         "client": client,
         "authentication": {
             "mechanism": mechanism,
@@ -785,30 +764,21 @@ pub(super) async fn open_persistent_iroh_control_channel(
             "takeover": offer.takeover,
         });
     }
-    let mut initialize = serde_json::json!({
+    let initialize = serde_json::json!({
         "jsonrpc": "2.0",
         "id": "cli-init",
         "method": "control/initialize",
         "params": params
-    })
-    .to_string();
-    let mut response = String::new();
-    for (index, candidate) in event_stream_version_candidates.iter().copied().enumerate() {
-        requested_event_stream_version = candidate;
-        let mut initialize_value: serde_json::Value = serde_json::from_str(&initialize)
-            .map_err(|_| MezError::invalid_state("invalid local Iroh initialize request"))?;
-        initialize_value["params"]["event_stream_version"] = serde_json::Value::from(candidate);
-        initialize = initialize_value.to_string();
-        write_iroh_control_frame(bridge.stream_mut(), &initialize, policy.idle_timeout).await?;
-        response =
-            read_persistent_iroh_control_frame(bridge.stream_mut(), policy.idle_timeout).await?;
-        if !iroh_initialize_rejected_event_stream_version(&response) {
-            break;
-        }
-        if index + 1 == event_stream_version_candidates.len() {
-            break;
-        }
-    }
+    });
+    let (response, requested_event_stream_version) =
+        mez_client::attach_negotiation::initialize_with_event_versions(
+            bridge.stream_mut(),
+            initialize,
+            event_stream_version_candidates,
+            policy.idle_timeout,
+            CLI_CONTROL_MAX_CONTENT_LENGTH,
+        )
+        .await?;
     let validated = validate_persistent_iroh_initialize_response(
         &response,
         requested_role,
@@ -1231,6 +1201,7 @@ fn resolve_iroh_control_target(
     }
 }
 
+#[cfg(test)]
 async fn read_persistent_iroh_control_frame<S>(
     stream: &mut S,
     timeout: std::time::Duration,
@@ -2533,51 +2504,22 @@ async fn write_iroh_control_frame<S>(
 where
     S: tokio::io::AsyncWrite + Unpin,
 {
-    tokio::time::timeout(
-        timeout,
-        tokio::io::AsyncWriteExt::write_all(send, &encode_control_body(body)),
-    )
-    .await
-    .map_err(|_| MezError::invalid_state("Iroh control write timed out"))?
-    .map_err(|_| MezError::invalid_state("Iroh control write failed"))
+    mez_client::attach_negotiation::write_control_frame(send, body, timeout)
+        .await
+        .map_err(Into::into)
 }
 
 async fn read_iroh_control_frame<S>(recv: &mut S, timeout: std::time::Duration) -> Result<String>
 where
     S: tokio::io::AsyncRead + Unpin,
 {
-    tokio::time::timeout(timeout, async {
-        let mut response = Vec::new();
-        let mut buffer = [0u8; 8192];
-        loop {
-            let read = tokio::io::AsyncReadExt::read(recv, &mut buffer)
-                .await
-                .map_err(|_| MezError::invalid_state("Iroh control read failed"))?;
-            if read == 0 {
-                return Err(incomplete_control_response_error(
-                    &response,
-                    CLI_CONTROL_MAX_CONTENT_LENGTH,
-                    1,
-                ));
-            }
-            response.extend_from_slice(&buffer[..read]);
-            if response.len() > CLI_CONTROL_MAX_CONTENT_LENGTH + 8192 {
-                return Err(MezError::invalid_state("control response exceeds limit"));
-            }
-            if let Ok((body, consumed)) =
-                decode_control_frame(&response, CLI_CONTROL_MAX_CONTENT_LENGTH)
-            {
-                if consumed != response.len() {
-                    return Err(MezError::invalid_state(
-                        "Iroh server sent more than one response frame at once",
-                    ));
-                }
-                return Ok(body);
-            }
-        }
-    })
+    mez_client::control_exchange::read_iroh_control_frame(
+        recv,
+        timeout,
+        CLI_CONTROL_MAX_CONTENT_LENGTH,
+    )
     .await
-    .map_err(|_| MezError::invalid_state("Iroh control read timed out"))?
+    .map_err(Into::into)
 }
 
 /// Connects with configured codec preference before any application stream is opened.
@@ -2594,38 +2536,31 @@ async fn connect_iroh_with_compression(
     let max_decoded_bytes = CLI_CONTROL_MAX_CONTENT_LENGTH
         .checked_add(1024)
         .ok_or_else(|| MezError::invalid_state("Iroh control frame limit overflow"))?;
-    let mut last_error = None;
-    let mut timed_out = false;
-    for codec in IrohCompressionPolicy::negotiation_codecs(&policy.compression_codecs) {
-        match tokio::time::timeout(
-            policy.setup_timeout,
-            endpoint.connect(target.server_addr().clone(), codec.alpn()),
-        )
-        .await
-        {
-            Ok(Ok(connection)) => {
-                let compression = IrohCompressionPolicy::new(
-                    codec,
-                    policy.compression_min_bytes,
-                    policy.compression_zstd_level,
-                    max_decoded_bytes,
-                )?;
-                return Ok((connection, compression));
-            }
-            Ok(Err(error)) => last_error = Some(error),
-            Err(_) => timed_out = true,
+    use mez_client::connect::{ConnectFailure, connect_with_codecs};
+
+    let (connection, codec) = connect_with_codecs(
+        endpoint,
+        target.server_addr(),
+        &policy.compression_codecs,
+        policy.setup_timeout,
+    )
+    .await
+    .map_err(|failure| match failure {
+        ConnectFailure::TimedOut => {
+            iroh_setup_timeout_error(policy, target, "codec negotiation and connection setup")
         }
-    }
-    if timed_out {
-        return Err(iroh_setup_timeout_error(
-            policy,
-            target,
-            "codec negotiation and connection setup",
-        ));
-    }
-    Err(last_error.map(iroh_connect_error).unwrap_or_else(|| {
-        MezError::invalid_state("Iroh compression policy contains no usable codec")
-    }))
+        ConnectFailure::Transport(error) => iroh_connect_error(error),
+        ConnectFailure::NoCodec => {
+            MezError::invalid_state("Iroh compression policy contains no usable codec")
+        }
+    })?;
+    let compression = IrohCompressionPolicy::new(
+        codec,
+        policy.compression_min_bytes,
+        policy.compression_zstd_level,
+        max_decoded_bytes,
+    )?;
+    Ok((connection, compression))
 }
 
 fn ensure_iroh_attach_role_allowed(
@@ -2721,42 +2656,11 @@ fn validate_iroh_x11_initialize_response(
     crate::host::terminal::wire_x11::validate_route(body, requested_mode)
 }
 
-/// Returns the role-limited event-stream versions attempted by Iroh attach.
-fn iroh_event_stream_version_candidates(requested_role: &str) -> Result<Vec<u32>> {
-    match requested_role {
-        "primary" => Ok(vec![5, 4, 3, 2, 1]),
-        "observer" => Ok(vec![5, 4, 3, 1]),
-        _ => Err(MezError::invalid_args("unsupported Iroh requested role")),
-    }
-}
-
-/// Returns whether an initialize response permits a same-connection retry.
-fn iroh_initialize_rejected_event_stream_version(body: &str) -> bool {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
-        return false;
-    };
-    let Some(error) = value.get("error") else {
-        return false;
-    };
-    let code = error.get("code").and_then(serde_json::Value::as_i64);
-    let message = error.get("message").and_then(serde_json::Value::as_str);
-    let mezzanine_code = error
-        .get("data")
-        .and_then(|data| data.get("mezzanine_code"))
-        .and_then(serde_json::Value::as_str);
-    matches!(
-        (code, message, mezzanine_code),
-        (
-            Some(-32003),
-            Some("unsupported event stream version"),
-            Some("unsupported_event_stream_version")
-        ) | (
-            Some(-32602),
-            Some("unsupported event stream version"),
-            Some("invalid_params")
-        )
-    )
-}
+#[cfg(test)]
+use mez_client::attach_negotiation::{
+    event_stream_version_candidates as iroh_event_stream_version_candidates,
+    initialize_rejected_event_stream_version as iroh_initialize_rejected_event_stream_version,
+};
 
 /// Returns whether client clipboard effects were explicitly negotiated.
 fn iroh_client_clipboard_negotiated(
@@ -2895,69 +2799,18 @@ fn current_unix_seconds_for_iroh_client() -> Result<u64> {
 /// The function keeps parsing, state changes, and error propagation in
 /// the owning module so callers receive typed results instead of relying
 /// on duplicated control-flow logic.
+#[cfg(test)]
 pub(super) fn read_control_response_frames<R: Read>(
     stream: &mut R,
     max_content_length: usize,
     expected_frames: usize,
 ) -> Result<Vec<u8>> {
-    let mut response = Vec::new();
-    let mut buffer = vec![0; 8192];
-    loop {
-        let read = stream.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        response.extend_from_slice(&buffer[..read]);
-        if response.len() > max_content_length {
-            return Err(MezError::invalid_state("control response exceeds limit"));
-        }
-        if count_complete_control_frames(&response, max_content_length) >= expected_frames {
-            return Ok(response);
-        }
-    }
-    Err(incomplete_control_response_error(
-        &response,
+    mez_client::control_exchange::read_control_response_frames(
+        stream,
         max_content_length,
         expected_frames,
-    ))
-}
-
-/// Runs the count complete control frames operation for this subsystem.
-///
-/// The function keeps parsing, state changes, and error propagation in
-/// the owning module so callers receive typed results instead of relying
-/// on duplicated control-flow logic.
-pub(super) fn count_complete_control_frames(input: &[u8], max_content_length: usize) -> usize {
-    let mut count = 0;
-    let mut consumed = 0;
-    while consumed < input.len() {
-        let Ok((_, next)) = decode_control_frame(&input[consumed..], max_content_length) else {
-            break;
-        };
-        if next == 0 {
-            break;
-        }
-        count += 1;
-        consumed += next;
-    }
-    count
-}
-
-/// Returns a diagnostic for a closed control socket with missing response frames.
-///
-/// # Parameters
-/// - `input`: The bytes received before the socket closed.
-/// - `max_content_length`: The maximum control frame body length.
-/// - `expected_frames`: The number of frames the caller was waiting for.
-pub(super) fn incomplete_control_response_error(
-    input: &[u8],
-    max_content_length: usize,
-    expected_frames: usize,
-) -> MezError {
-    let complete_frames = count_complete_control_frames(input, max_content_length);
-    MezError::invalid_state(format!(
-        "control socket closed before complete response frame ({complete_frames}/{expected_frames})"
-    ))
+    )
+    .map_err(Into::into)
 }
 
 #[cfg(test)]
@@ -3754,18 +3607,25 @@ mod tests {
     /// unsupported-version results and never hides unrelated failures.
     #[test]
     fn iroh_initialize_event_stream_fallback_rejects_unrelated_failures() {
+        let id = serde_json::json!("cli-init");
         assert!(iroh_initialize_rejected_event_stream_version(
             r#"{"jsonrpc":"2.0","id":"cli-init","error":{"code":-32003,"message":"unsupported event stream version","data":{"mezzanine_code":"unsupported_event_stream_version"}}}"#,
+            &id,
         ));
         assert!(iroh_initialize_rejected_event_stream_version(
             r#"{"jsonrpc":"2.0","id":"cli-init","error":{"code":-32602,"message":"unsupported event stream version","data":{"mezzanine_code":"invalid_params"}}}"#,
+            &id,
         ));
         assert!(!iroh_initialize_rejected_event_stream_version(
             r#"{"jsonrpc":"2.0","id":"cli-init","error":{"code":-32001,"message":"unsupported event stream version","data":{"mezzanine_code":"forbidden"}}}"#,
+            &id,
         ));
         assert!(!iroh_initialize_rejected_event_stream_version(
             r#"{"jsonrpc":"2.0","id":"cli-init","error":{"code":-32001,"message":"authentication failed","data":{"mezzanine_code":"forbidden"}}}"#,
+            &id,
         ));
-        assert!(!iroh_initialize_rejected_event_stream_version("not-json"));
+        assert!(!iroh_initialize_rejected_event_stream_version(
+            "not-json", &id
+        ));
     }
 }

@@ -1,5 +1,7 @@
 //! Attached-client JSON-RPC request construction and control transport helpers.
 
+#[cfg(test)]
+use super::encode_control_body;
 use super::responses::{
     control_response_forbidden, ensure_control_response_success,
     terminal_step_response_refresh_requirement,
@@ -7,12 +9,12 @@ use super::responses::{
 use super::{
     AsyncAttachedTerminalIo, AttachedTerminalOutputModes, ClientId, MezError,
     PrimaryResizeRequestOutcome, PrimaryViewRenderOutcome, Result, Size, TerminalStyleSpan,
-    attached_terminal_output_disconnected, decode_control_frame, encode_control_body,
-    incomplete_control_response_error, json_escape,
+    attached_terminal_output_disconnected, decode_control_frame, json_escape,
 };
 use crate::host::async_runtime::{
     AsyncTerminalOutputWriteReport, DEFAULT_ATTACHED_TERMINAL_OUTPUT_WRITE_LIMIT_BYTES,
 };
+#[cfg(test)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Runs the terminal step control request operation for this subsystem.
@@ -319,24 +321,22 @@ async fn bounded_attachment_exchange<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let exchange = async {
-        if !write_async_control_body_or_disconnected(stream, request).await? {
-            return Ok(None);
+    use mez_client::control_exchange::{AttachmentExchangeFailure, exchange_attachment_request};
+    match exchange_attachment_request(stream, request, request_timeout.into(), 1024 * 1024).await {
+        Ok(response) => Ok(Some(response)),
+        Err(AttachmentExchangeFailure::Write(error)) => {
+            let error = MezError::from(error);
+            if attached_terminal_output_disconnected(&error) {
+                Ok(None)
+            } else {
+                Err(error)
+            }
         }
-        read_async_control_response_frames_or_disconnected(stream, 1024 * 1024, 1).await
-    };
-    let Some(request_timeout) = request_timeout.into() else {
-        // Unix primary attachment has no supplied RPC deadline. Preserve that
-        // existing policy rather than inventing one in its rendering adapter.
-        return exchange.await;
-    };
-    tokio::time::timeout(request_timeout, exchange)
-        .await
-        .map_err(|_| {
-            MezError::invalid_state(format!(
-                "attachment {operation} timed out; outcome unknown, reattach required"
-            ))
-        })?
+        Err(AttachmentExchangeFailure::Read(error)) => Err(attachment_response_error(error.into())),
+        Err(AttachmentExchangeFailure::TimedOut) => Err(MezError::invalid_state(format!(
+            "attachment {operation} timed out; outcome unknown, reattach required"
+        ))),
+    }
 }
 
 /// Notifies the runtime that the attached primary terminal size changed.
@@ -506,12 +506,9 @@ pub(super) async fn write_async_control_body_or_disconnected<S>(
 where
     S: tokio::io::AsyncWrite + Unpin,
 {
-    let result = async {
-        stream.write_all(&encode_control_body(body)).await?;
-        stream.flush().await?;
-        Ok::<(), MezError>(())
-    }
-    .await;
+    let result = mez_client::control_exchange::write_async_control_body(stream, body)
+        .await
+        .map_err(MezError::from);
     match result {
         Ok(()) => Ok(true),
         Err(error) if attached_terminal_output_disconnected(&error) => Ok(false),
@@ -532,26 +529,13 @@ pub(in crate::cli) async fn read_async_control_response_frames<S>(
 where
     S: tokio::io::AsyncRead + Unpin,
 {
-    let mut response = Vec::new();
-    let mut buffer = vec![0; 8192];
-    loop {
-        let read = stream.read(&mut buffer).await?;
-        if read == 0 {
-            break;
-        }
-        response.extend_from_slice(&buffer[..read]);
-        if response.len() > max_content_length {
-            return Err(MezError::invalid_state("control response exceeds limit"));
-        }
-        if count_complete_async_control_frames(&response, max_content_length) >= expected_frames {
-            return Ok(response);
-        }
-    }
-    Err(incomplete_control_response_error(
-        &response,
+    mez_client::control_exchange::read_async_control_response_frames(
+        stream,
         max_content_length,
         expected_frames,
-    ))
+    )
+    .await
+    .map_err(Into::into)
 }
 
 /// Reads async control response frames and treats socket closure as disconnect.
@@ -568,21 +552,22 @@ pub(super) async fn read_async_control_response_frames_or_disconnected<S>(
 where
     S: tokio::io::AsyncRead + Unpin,
 {
-    match read_async_control_response_frames(stream, max_content_length, expected_frames).await {
-        Ok(response) => Ok(Some(response)),
-        Err(error) if control_response_socket_closed_before_complete_frame(&error) => {
-            Err(MezError::invalid_state(format!(
-                "attached daemon control socket disconnected while awaiting a response: {}",
-                error.message()
-            )))
-        }
-        Err(error) if attached_terminal_output_disconnected(&error) => {
-            Err(MezError::invalid_state(format!(
-                "attached daemon control socket disconnected while awaiting a response: {}",
-                error.message()
-            )))
-        }
-        Err(error) => Err(error),
+    read_async_control_response_frames(stream, max_content_length, expected_frames)
+        .await
+        .map(Some)
+        .map_err(attachment_response_error)
+}
+
+fn attachment_response_error(error: MezError) -> MezError {
+    if control_response_socket_closed_before_complete_frame(&error)
+        || attached_terminal_output_disconnected(&error)
+    {
+        MezError::invalid_state(format!(
+            "attached daemon control socket disconnected while awaiting a response: {}",
+            error.message()
+        ))
+    } else {
+        error
     }
 }
 
@@ -591,30 +576,6 @@ pub(super) fn control_response_socket_closed_before_complete_frame(error: &MezEr
     error
         .message()
         .starts_with("control socket closed before complete response frame")
-}
-
-/// Runs the count complete async control frames operation for this subsystem.
-///
-/// The function keeps parsing, state changes, and error propagation in
-/// the owning module so callers receive typed results instead of relying
-/// on duplicated control-flow logic.
-pub(super) fn count_complete_async_control_frames(
-    input: &[u8],
-    max_content_length: usize,
-) -> usize {
-    let mut count = 0usize;
-    let mut consumed = 0usize;
-    while consumed < input.len() {
-        let Ok((_, next)) = decode_control_frame(&input[consumed..], max_content_length) else {
-            break;
-        };
-        if next == 0 {
-            break;
-        }
-        count = count.saturating_add(1);
-        consumed = consumed.saturating_add(next);
-    }
-    count
 }
 
 /// Includes the exact committed presentation identity only when available.

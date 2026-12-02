@@ -1395,6 +1395,11 @@ impl IrohStreamDecoder {
         Ok(Self { policy, state })
     }
 
+    /// Returns the immutable policy that bounds this direction's records.
+    pub(crate) fn policy(&self) -> IrohCompressionPolicy {
+        self.policy
+    }
+
     /// Decodes one complete record when enough bytes are available.
     pub fn decode_record(&mut self, input: &[u8]) -> Result<Option<IrohDecodedRecord>> {
         let Some(header) = parse_stream_record_header(input, self.policy)? else {

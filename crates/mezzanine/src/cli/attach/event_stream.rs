@@ -14,7 +14,9 @@ use base64::Engine as _;
 use std::io::Write;
 use tokio::io::AsyncReadExt;
 
-use crate::runtime::{IrohCompressionPolicy, IrohStreamDecoder, RuntimeIrohCompressionCodec};
+#[cfg(test)]
+use crate::runtime::RuntimeIrohCompressionCodec;
+use crate::runtime::{IrohCompressionPolicy, IrohStreamDecoder};
 
 use crate::host::terminal::iroh_clipboard::IrohClipboardAssembler;
 const IROH_RENDER_FRAGMENT_MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
@@ -436,36 +438,8 @@ async fn receive_iroh_runtime_events(
             "unsupported negotiated Iroh event stream version",
         ));
     }
-    let setup = async {
-        let mut stream = tokio::select! {
-            accepted = connection.accept_uni() => accepted.map_err(|_| {
-                MezError::invalid_state("failed to accept negotiated Iroh event stream")
-            })?,
-            _ = connection.closed() => {
-                return Err(MezError::invalid_state(
-                    "Iroh connection closed before the negotiated event stream arrived",
-                ));
-            }
-        };
-        let expected_preface = match event_stream_version {
-            5 => crate::runtime::MEZZANINE_IROH_EVENT_STREAM_V5_PREFACE,
-            4 => crate::runtime::MEZZANINE_IROH_EVENT_STREAM_V4_PREFACE,
-            3 => crate::runtime::MEZZANINE_IROH_EVENT_STREAM_V3_PREFACE,
-            2 => crate::runtime::MEZZANINE_IROH_EVENT_STREAM_V2_PREFACE,
-            _ => crate::runtime::MEZZANINE_IROH_EVENT_STREAM_PREFACE,
-        };
-        let mut preface = vec![0u8; expected_preface.len()];
-        stream
-            .read_exact(&mut preface)
-            .await
-            .map_err(|_| MezError::invalid_state("Iroh event stream preface was truncated"))?;
-        if preface != expected_preface {
-            return Err(MezError::invalid_state(
-                "Iroh event stream used an unsupported preface or version",
-            ));
-        }
-        Ok(stream)
-    };
+    let setup =
+        mez_client::event_stream::accept_negotiated_stream(&connection, event_stream_version);
     let setup_result = tokio::select! {
         biased;
         _ = sender.closed() => return Ok(()),
@@ -613,57 +587,15 @@ fn drain_negotiated_iroh_event_frames(
 ) -> Result<IrohAttachRenderWakeup> {
     let mut wakeup = IrohAttachRenderWakeup::new(AttachRenderAction::None, None);
     loop {
-        let (decoded, consumed) = if compression.codec() == RuntimeIrohCompressionCodec::None {
-            let Some((frame, consumed)) = crate::protocol::framing::decode_frame_incremental(
-                pending,
-                ATTACH_EVENT_STREAM_MAX_CONTENT_LENGTH,
-            )
-            .map_err(|_| MezError::invalid_args("invalid plaintext Iroh event frame"))?
-            else {
-                return Ok(wakeup);
-            };
-            if frame.content_type != crate::control::CONTROL_CONTENT_TYPE {
-                return Err(MezError::invalid_args(
-                    "unexpected plaintext Iroh event content type",
-                ));
-            }
-            wakeup = wakeup.combine(apply_negotiated_iroh_attach_frame(
-                frame.body.as_str(),
-                clipboard_assembler.as_deref_mut(),
-                clipboard_sender,
-                allow_pushed_render,
-                render_state,
-            )?);
-            pending.drain(..consumed);
-            continue;
-        } else if compression.is_streaming() {
-            let decoder = stream_decoder.as_deref_mut().ok_or_else(|| {
-                MezError::invalid_state("stateful Iroh event stream omitted its decoder")
-            })?;
-            let Some(record) = decoder.decode_record(pending)? else {
-                return Ok(wakeup);
-            };
-            (record.as_bytes().to_vec(), record.consumed())
-        } else {
-            if pending.len() < IrohCompressionPolicy::envelope_header_length() {
-                return Ok(wakeup);
-            }
-            let envelope_length = compression.declared_envelope_length(pending)?;
-            if pending.len() < envelope_length {
-                return Ok(wakeup);
-            }
-            (
-                compression.decode_frame(&pending[..envelope_length])?,
-                envelope_length,
-            )
+        let Some((body, consumed)) = mez_client::event_stream::decode_event_frame(
+            pending,
+            compression,
+            stream_decoder.as_deref_mut(),
+            ATTACH_EVENT_STREAM_MAX_CONTENT_LENGTH,
+        )?
+        else {
+            return Ok(wakeup);
         };
-        let (body, inner_consumed) =
-            decode_control_frame(&decoded, ATTACH_EVENT_STREAM_MAX_CONTENT_LENGTH)?;
-        if inner_consumed != decoded.len() {
-            return Err(MezError::invalid_args(
-                "negotiated Iroh event envelope must contain exactly one frame",
-            ));
-        }
         wakeup = wakeup.combine(apply_negotiated_iroh_attach_frame(
             body.as_str(),
             clipboard_assembler.as_deref_mut(),

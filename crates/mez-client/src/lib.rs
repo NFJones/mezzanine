@@ -1,8 +1,12 @@
 //! Client-consumable control transport mechanics. Callers supply selected,
 //! authenticated streams and retain connection and route authority.
 
+pub mod attach_negotiation;
 pub mod compression;
+pub mod connect;
+pub mod control_exchange;
 mod error;
+pub mod event_stream;
 
 #[cfg(test)]
 use mez_control_wire as control;

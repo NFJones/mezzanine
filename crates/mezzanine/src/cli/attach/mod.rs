@@ -10,10 +10,9 @@ use super::{
     DEFAULT_ASYNC_ATTACHED_TERMINAL_POLL_TIMEOUT, IsTerminal, MezError, Result, SessionRecord,
     SessionRegistry, Size, SocketSelection, TerminalStyleSpan, UnixStream, Write,
     attached_terminal_output_disconnected, auxiliary_socket_path_for_control_socket,
-    decode_control_frame, encode_control_body, incomplete_control_response_error, io, json_escape,
-    read_control_response_frames, records_to_json, registry_root, resolve_session_record_target,
-    selected_socket_path, terminal_size_from_fd_or_environment, write_control_response,
-    write_json_or_plain,
+    decode_control_frame, encode_control_body, io, json_escape, records_to_json, registry_root,
+    resolve_session_record_target, selected_socket_path, terminal_size_from_fd_or_environment,
+    write_control_response, write_json_or_plain,
 };
 // Attach clients and interactive control-socket attachment helpers.
 
@@ -174,6 +173,7 @@ pub(super) use primary::{
     run_control_socket_attached_primary_client_loop_async_with_runtime_events,
     run_iroh_attached_primary_client_loop_async,
 };
+#[cfg(test)]
 pub(in crate::cli) use requests::read_async_control_response_frames;
 #[cfg(test)]
 pub(super) use requests::terminal_step_control_request;
