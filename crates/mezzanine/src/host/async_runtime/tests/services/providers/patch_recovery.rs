@@ -516,13 +516,14 @@ async fn qualify_with_lifecycle(
         writer_stopped.notified().await;
         handle.shutdown().await.unwrap();
     };
-    // Keep the composite five-owner join off this enclosing poll frame. Its
-    // debug construction/poll temporaries otherwise consume over half a MiB
-    // before entering actual actor/native work on an ordinary test stack.
-    // This changes neither task scheduling nor the original cleanup deadline.
+    // Keep the larger futures out of the join tuple itself: boxing only the
+    // outer join still leaves its construction and poll temporaries inline.
+    // Poll the same five owners together under the original cleanup deadline.
+    let provider = Box::pin(provider);
+    let actor = Box::pin(actor.run());
     let ((), report, (), (), mut exit) = tokio::time::timeout(
         Duration::from_secs(30),
-        Box::pin(async { tokio::join!(client, provider, server, writer, actor.run()) }),
+        Box::pin(async { tokio::join!(client, provider, server, writer, actor) }),
     )
     .await
     .unwrap();
