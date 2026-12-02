@@ -782,12 +782,26 @@ async fn external_curated_snapshot_message_restore_retires_proof_not_expense() {
         panic!("snapshot curated qualification requires native peer evidence");
     };
     let path = fixture.directory.join("usage.sqlite");
-    fixture
-        .service
-        .set_token_usage_store(crate::storage::token_usage::TokenUsageStore::new(&path));
+    // Schema creation is fixture setup, not part of the snapshot contract.
+    // Enrollment still allocates the real source owner under its own deadline.
+    let store = crate::storage::token_usage::TokenUsageStore::new(&path);
+    store
+        .initialize(crate::runtime::current_unix_seconds())
+        .unwrap();
+    fixture.service.set_token_usage_store(store);
     let (_socket, connection) = child(&mut fixture).await;
-    let first = enroll(&mut fixture, &connection).await;
-    assert_eq!(first["result"]["registered"], true);
+    let work = fixture
+        .service
+        .prepare_external_enrollment(&super::curated_admission::curated_request(), &connection)
+        .unwrap();
+    let first = super::settlement::settle_success(
+        &mut fixture,
+        work,
+        &connection,
+        "registered",
+        "curated-snapshot-initial-enrollment",
+    )
+    .await;
     let work = fixture
         .service
         .prepare_external_helper_presentation(&begin(&first), &connection)
