@@ -773,7 +773,7 @@ async fn shutdown_host_iroh_connection(
     let bridge_result = bridge.settle_until(deadline).await;
     finish_result?;
     outbound_result?;
-    bridge_result
+    bridge_result.map_err(Into::into)
 }
 
 #[allow(

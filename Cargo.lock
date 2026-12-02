@@ -2705,6 +2705,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "mez-client"
+version = "0.5.1"
+dependencies = [
+ "futures-util",
+ "iroh",
+ "lz4_flex",
+ "mez-control-wire",
+ "mez-wire",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "zstd",
+]
+
+[[package]]
 name = "mez-config"
 version = "0.5.1"
 dependencies = [
@@ -3002,10 +3017,10 @@ dependencies = [
  "jsonschema",
  "keyring-core",
  "libc",
- "lz4_flex",
  "merman",
  "merman-ascii",
  "mez-agent",
+ "mez-client",
  "mez-config",
  "mez-context-store",
  "mez-control-wire",
@@ -3053,7 +3068,6 @@ dependencies = [
  "urlencoding",
  "zbus-secret-service-keyring-store",
  "zeroize",
- "zstd",
 ]
 
 [[package]]

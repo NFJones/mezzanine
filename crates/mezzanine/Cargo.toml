@@ -39,6 +39,7 @@ mez-wire = { path = "../mez-wire", version = "0.5.1", features = ["tokio-codec"]
 mez-http = { path = "../mez-http", version = "=0.5.1" }
 mez-host-platform = { path = "../mez-host-platform", version = "=0.5.1" }
 mez-terminal-host = { path = "../mez-terminal-host", version = "=0.5.1" }
+mez-client = { path = "../mez-client", version = "=0.5.1" }
 mez-inference = { path = "../mez-inference", version = "=0.5.1" }
 mez-mcp-transport = { path = "../mez-mcp-transport", version = "=0.5.1" }
 base64 = "0.22"
@@ -49,7 +50,6 @@ futures-util = "0.3"
 include_dir = "0.7"
 iroh = { version = "=1.0.3", default-features = false, features = ["platform-verifier", "portmapper", "tls-ring"] }
 keyring-core = "1.0"
-lz4_flex = { version = "0.11", default-features = false }
 merman = { version = "=0.7.0", default-features = false, features = ["ascii"] }
 merman-ascii = "=0.7.0"
 rand = "0.10"
@@ -74,12 +74,12 @@ unicode-segmentation = "1.12"
 unicode-width = "0.2"
 urlencoding = "2"
 zeroize = "1.8"
-zstd = "0.13"
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 zbus-secret-service-keyring-store = { version = "1.0", features = ["rt-tokio-crypto-rust"] }
 
 [dev-dependencies]
+mez-client = { path = "../mez-client", version = "=0.5.1", features = ["test-support"] }
 mez-host-platform = { path = "../mez-host-platform", version = "=0.5.1", features = ["test-support"] }
 mez-terminal-host = { path = "../mez-terminal-host", version = "=0.5.1", features = ["test-support"] }
 mez-harness-install = { path = "../mez-harness-install", features = ["test-hooks"] }

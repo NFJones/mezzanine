@@ -105,6 +105,7 @@ impl X11IrohEncoder {
             Some(encoder) => encoder.encode_frame(bytes, mode),
             None => self.policy.encode_frame(bytes, mode),
         }
+        .map_err(Into::into)
     }
 }
 

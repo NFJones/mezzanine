@@ -8,11 +8,6 @@
 //! declared sizes before allocation or decompression, and version 3 reset
 //! records keep sensitive traffic outside reusable compression history.
 
-#![allow(
-    dead_code,
-    reason = "the framing foundation is consumed by the dependent Iroh runtime integration task"
-)]
-
 use futures_util::StreamExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,10 +18,8 @@ use zstd::stream::raw::{
     Operation, OutBuffer,
 };
 
-use crate::error::{MezError, Result};
-use crate::protocol::framing::{ProtocolFrameCodec, decode_frame, encode_frame};
-
-use super::RuntimeIrohCompressionCodec;
+use crate::{ClientError as MezError, IrohCompressionCodec as RuntimeIrohCompressionCodec, Result};
+use mez_wire::{ProtocolFrameCodec, decode_frame, encode_frame};
 
 /// ALPN identity for version 2 Iroh frames using Zstandard compression.
 pub(crate) const MEZZANINE_IROH_ZSTD_ALPN: &[u8] = b"mezzanine/transport/2/zstd";
@@ -50,7 +43,7 @@ const STREAM_CODEC_SCRATCH_BYTES: usize = 16 * 1024;
 
 impl RuntimeIrohCompressionCodec {
     /// Returns the deterministic ALPN associated with this configured codec.
-    pub(crate) const fn alpn(self) -> &'static [u8] {
+    pub const fn alpn(self) -> &'static [u8] {
         match self {
             Self::ZstdStream => MEZZANINE_IROH_ZSTD_STREAM_ALPN,
             Self::Lz4Stream => MEZZANINE_IROH_LZ4_STREAM_ALPN,
@@ -61,7 +54,7 @@ impl RuntimeIrohCompressionCodec {
     }
 
     /// Maps a negotiated ALPN to its closed codec value.
-    pub(crate) fn from_alpn(alpn: &[u8]) -> Result<Self> {
+    pub fn from_alpn(alpn: &[u8]) -> Result<Self> {
         match alpn {
             MEZZANINE_IROH_ZSTD_STREAM_ALPN => Ok(Self::ZstdStream),
             MEZZANINE_IROH_LZ4_STREAM_ALPN => Ok(Self::Lz4Stream),
@@ -77,7 +70,7 @@ impl RuntimeIrohCompressionCodec {
 
 /// Per-record policy controlling whether compression is permitted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum IrohFrameCompressionMode {
+pub enum IrohFrameCompressionMode {
     /// Apply the negotiated codec when the threshold and size benefit permit.
     Eligible,
     /// Emit an identity envelope even on a compressed version 2 ALPN.
@@ -86,7 +79,7 @@ pub(crate) enum IrohFrameCompressionMode {
 
 /// Immutable bounded framing policy for one negotiated Iroh connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct IrohCompressionPolicy {
+pub struct IrohCompressionPolicy {
     codec: RuntimeIrohCompressionCodec,
     min_bytes: usize,
     zstd_level: i32,
@@ -95,7 +88,7 @@ pub(crate) struct IrohCompressionPolicy {
 
 /// Privacy-safe aggregate application-record counters for one Iroh connection.
 #[derive(Debug, Clone)]
-pub(crate) struct IrohCompressionMetrics {
+pub struct IrohCompressionMetrics {
     codec: RuntimeIrohCompressionCodec,
     inner: Arc<IrohCompressionMetricsInner>,
 }
@@ -122,29 +115,29 @@ struct IrohCompressionMetricsInner {
 
 /// Copyable compression counter snapshot containing no payload or topology data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct IrohCompressionMetricsSnapshot {
-    pub(crate) codec: RuntimeIrohCompressionCodec,
-    pub(crate) wire_bytes: u64,
-    pub(crate) decoded_bytes: u64,
-    pub(crate) compressed_frames: u64,
-    pub(crate) identity_frames: u64,
-    pub(crate) render_snapshot_frames: u64,
-    pub(crate) render_delta_frames: u64,
-    pub(crate) render_changed_rows: u64,
-    pub(crate) render_selected_wire_bytes: u64,
-    pub(crate) render_selected_decoded_bytes: u64,
-    pub(crate) render_snapshot_candidate_bytes: u64,
-    pub(crate) render_triggers_coalesced: u64,
-    pub(crate) render_updates_suppressed: u64,
-    pub(crate) render_snapshot_fallbacks: u64,
-    pub(crate) render_ready_depth_max: u64,
-    pub(crate) render_write_wait_micros: u64,
-    pub(crate) render_write_wait_max_micros: u64,
+pub struct IrohCompressionMetricsSnapshot {
+    pub codec: RuntimeIrohCompressionCodec,
+    pub wire_bytes: u64,
+    pub decoded_bytes: u64,
+    pub compressed_frames: u64,
+    pub identity_frames: u64,
+    pub render_snapshot_frames: u64,
+    pub render_delta_frames: u64,
+    pub render_changed_rows: u64,
+    pub render_selected_wire_bytes: u64,
+    pub render_selected_decoded_bytes: u64,
+    pub render_snapshot_candidate_bytes: u64,
+    pub render_triggers_coalesced: u64,
+    pub render_updates_suppressed: u64,
+    pub render_snapshot_fallbacks: u64,
+    pub render_ready_depth_max: u64,
+    pub render_write_wait_micros: u64,
+    pub render_write_wait_max_micros: u64,
 }
 
 impl IrohCompressionMetrics {
     /// Creates counters scoped to one immutable negotiated codec.
-    pub(crate) fn new(codec: RuntimeIrohCompressionCodec) -> Self {
+    pub fn new(codec: RuntimeIrohCompressionCodec) -> Self {
         Self {
             codec,
             inner: Arc::new(IrohCompressionMetricsInner::default()),
@@ -152,7 +145,7 @@ impl IrohCompressionMetrics {
     }
 
     /// Returns the current privacy-safe cumulative counters.
-    pub(crate) fn snapshot(&self) -> IrohCompressionMetricsSnapshot {
+    pub fn snapshot(&self) -> IrohCompressionMetricsSnapshot {
         IrohCompressionMetricsSnapshot {
             codec: self.codec,
             wire_bytes: self.inner.wire_bytes.load(Ordering::Relaxed),
@@ -187,7 +180,7 @@ impl IrohCompressionMetrics {
     }
 
     /// Records one encoded or decoded application frame without retaining data.
-    pub(crate) fn record_frame(&self, wire_bytes: usize, decoded_bytes: usize, compressed: bool) {
+    pub fn record_frame(&self, wire_bytes: usize, decoded_bytes: usize, compressed: bool) {
         self.inner.wire_bytes.fetch_add(
             u64::try_from(wire_bytes).unwrap_or(u64::MAX),
             Ordering::Relaxed,
@@ -204,7 +197,7 @@ impl IrohCompressionMetrics {
     }
 
     /// Records one successfully flushed render update without retaining rows.
-    pub(crate) fn record_render_update(
+    pub fn record_render_update(
         &self,
         delta: bool,
         changed_rows: usize,
@@ -240,7 +233,7 @@ impl IrohCompressionMetrics {
     }
 
     /// Records bounded latest-state render coalescing without terminal content.
-    pub(crate) fn record_render_coalescing(
+    pub fn record_render_coalescing(
         &self,
         ready_depth: usize,
         suppressed: bool,
@@ -266,7 +259,7 @@ impl IrohCompressionMetrics {
     }
 
     /// Records time spent awaiting one complete render update write and flush.
-    pub(crate) fn record_render_write_wait(&self, elapsed: std::time::Duration) {
+    pub fn record_render_write_wait(&self, elapsed: std::time::Duration) {
         let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
         self.inner
             .render_write_wait_micros
@@ -279,7 +272,7 @@ impl IrohCompressionMetrics {
 
 /// Encoded bounded application record plus non-sensitive accounting metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct IrohEncodedFrame {
+pub struct IrohEncodedFrame {
     bytes: Vec<u8>,
     compressed: bool,
     decoded_bytes: usize,
@@ -287,17 +280,17 @@ pub(crate) struct IrohEncodedFrame {
 
 impl IrohEncodedFrame {
     /// Returns the record bytes to write to the negotiated Iroh stream.
-    pub(crate) fn as_bytes(&self) -> &[u8] {
+    pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }
 
     /// Reports whether this individual version 2 envelope used compression.
-    pub(crate) const fn compressed(&self) -> bool {
+    pub const fn compressed(&self) -> bool {
         self.compressed
     }
 
     /// Returns the complete application record size before envelope compression.
-    pub(crate) const fn decoded_bytes(&self) -> usize {
+    pub const fn decoded_bytes(&self) -> usize {
         self.decoded_bytes
     }
 }
@@ -307,7 +300,7 @@ impl IrohCompressionPolicy {
     ///
     /// The decoded limit must be non-zero, the threshold cannot exceed it, and
     /// the Zstandard level remains constrained to the documented safe range.
-    pub(crate) fn new(
+    pub fn new(
         codec: RuntimeIrohCompressionCodec,
         min_bytes: usize,
         zstd_level: i32,
@@ -340,7 +333,7 @@ impl IrohCompressionPolicy {
     ///
     /// This preserves configured order within each class while ensuring a
     /// mutually supported version 3 codec is attempted before version 2.
-    pub(crate) fn negotiation_codecs(
+    pub fn negotiation_codecs(
         codecs: &[RuntimeIrohCompressionCodec],
     ) -> impl Iterator<Item = RuntimeIrohCompressionCodec> + '_ {
         codecs
@@ -363,19 +356,19 @@ impl IrohCompressionPolicy {
     }
 
     /// Returns ALPNs in deterministic streaming-first negotiation order.
-    pub(crate) fn ordered_alpns(codecs: &[RuntimeIrohCompressionCodec]) -> Vec<Vec<u8>> {
+    pub fn ordered_alpns(codecs: &[RuntimeIrohCompressionCodec]) -> Vec<Vec<u8>> {
         Self::negotiation_codecs(codecs)
             .map(|codec| codec.alpn().to_vec())
             .collect()
     }
 
     /// Returns the fixed number of bytes required to inspect one v2 header.
-    pub(crate) const fn envelope_header_length() -> usize {
+    pub const fn envelope_header_length() -> usize {
         ENVELOPE_HEADER_LENGTH
     }
 
     /// Returns the immutable codec selected for this connection.
-    pub(crate) const fn codec(self) -> RuntimeIrohCompressionCodec {
+    pub const fn codec(self) -> RuntimeIrohCompressionCodec {
         self.codec
     }
 
@@ -384,7 +377,7 @@ impl IrohCompressionPolicy {
     /// The configured compression threshold is retained even when it exceeds
     /// the narrower limit; in that case independent codecs emit identity
     /// records because no subordinate record can reach the threshold.
-    pub(crate) fn with_max_decoded_bytes(self, max_decoded_bytes: usize) -> Result<Self> {
+    pub fn with_max_decoded_bytes(self, max_decoded_bytes: usize) -> Result<Self> {
         if max_decoded_bytes == 0 || max_decoded_bytes > self.max_decoded_bytes {
             return Err(MezError::invalid_args(
                 "derived Iroh compression record limit is invalid",
@@ -397,7 +390,7 @@ impl IrohCompressionPolicy {
     }
 
     /// Reports whether this policy selected a stateful version 3 codec.
-    pub(crate) const fn is_streaming(self) -> bool {
+    pub const fn is_streaming(self) -> bool {
         matches!(
             self.codec,
             RuntimeIrohCompressionCodec::ZstdStream | RuntimeIrohCompressionCodec::Lz4Stream
@@ -405,7 +398,7 @@ impl IrohCompressionPolicy {
     }
 
     /// Returns the maximum buffered wire bytes for one version 3 record.
-    pub(crate) fn stream_record_wire_limit(self) -> usize {
+    pub fn stream_record_wire_limit(self) -> usize {
         self.stream_record_payload_limit().saturating_add(11)
     }
 
@@ -427,7 +420,7 @@ impl IrohCompressionPolicy {
     /// codecs use an identity envelope below the threshold, when explicitly
     /// required for sensitive initialization traffic, or when compression
     /// would not reduce the payload size.
-    pub(crate) fn encode_frame(
+    pub fn encode_frame(
         self,
         frame: &[u8],
         mode: IrohFrameCompressionMode,
@@ -498,10 +491,15 @@ impl IrohCompressionPolicy {
     ///
     /// Callers can use this before reading a payload. Declared encoded and
     /// decoded lengths are bounded before allocation or decompression.
-    pub(crate) fn declared_envelope_length(self, header: &[u8]) -> Result<usize> {
+    pub fn declared_envelope_length(self, header: &[u8]) -> Result<usize> {
         if self.codec == RuntimeIrohCompressionCodec::None {
             return Err(MezError::invalid_state(
                 "version 1 Iroh framing does not use compression envelopes",
+            ));
+        }
+        if self.is_streaming() {
+            return Err(MezError::invalid_state(
+                "stateful Iroh framing does not use compression envelopes",
             ));
         }
         let parsed = self.parse_header(header)?;
@@ -511,10 +509,15 @@ impl IrohCompressionPolicy {
     }
 
     /// Decodes one exact negotiated frame and enforces all declared limits.
-    pub(crate) fn decode_frame(self, encoded: &[u8]) -> Result<Vec<u8>> {
+    pub fn decode_frame(self, encoded: &[u8]) -> Result<Vec<u8>> {
         if self.codec == RuntimeIrohCompressionCodec::None {
             self.validate_decoded_length(encoded.len())?;
             return Ok(encoded.to_vec());
+        }
+        if self.is_streaming() {
+            return Err(MezError::invalid_state(
+                "stateful Iroh codecs require a direction-local stream decoder",
+            ));
         }
         let header = self.parse_header(encoded)?;
         let expected_length = ENVELOPE_HEADER_LENGTH
@@ -633,6 +636,26 @@ impl IrohCompressionPolicy {
     }
 }
 
+/// A connection-local signal that survives a cancelled or timed-out waiter.
+enum OutboundSignal {
+    Pending(tokio::sync::oneshot::Receiver<()>),
+    Observed(Result<()>),
+}
+
+impl OutboundSignal {
+    async fn observe(&mut self, closed_message: &'static str) -> Result<()> {
+        let receiver = match self {
+            Self::Pending(receiver) => receiver,
+            Self::Observed(result) => return result.clone(),
+        };
+        let result = receiver
+            .await
+            .map_err(|_| MezError::invalid_state(closed_message));
+        *self = Self::Observed(result.clone());
+        result
+    }
+}
+
 /// Iroh-only bridge between raw Mezzanine frames and negotiated wire frames.
 ///
 /// Existing control and attach code continues to read and write the unchanged
@@ -640,16 +663,16 @@ impl IrohCompressionPolicy {
 /// stream pair and translates each complete frame independently. Its first
 /// outbound frame is always identity-only so initialization credentials and
 /// initialization responses cannot be compressed.
-pub(crate) struct IrohCompressionBridge {
+pub struct IrohCompressionBridge {
     stream: DuplexStream,
     task: tokio::task::JoinHandle<Result<()>>,
-    outbound_done: Option<tokio::sync::oneshot::Receiver<()>>,
-    outbound_settled: Option<tokio::sync::oneshot::Receiver<()>>,
+    outbound_done: OutboundSignal,
+    outbound_settled: OutboundSignal,
 }
 
 impl IrohCompressionBridge {
     /// Starts one connection-local frame bridge over an accepted Iroh stream.
-    pub(crate) fn spawn(
+    pub fn spawn(
         recv: iroh::endpoint::RecvStream,
         send: iroh::endpoint::SendStream,
         policy: IrohCompressionPolicy,
@@ -665,7 +688,7 @@ impl IrohCompressionBridge {
     }
 
     /// Starts a bridge that records counters in a shared connection-local handle.
-    pub(crate) fn spawn_with_metrics(
+    pub fn spawn_with_metrics(
         recv: iroh::endpoint::RecvStream,
         send: iroh::endpoint::SendStream,
         policy: IrohCompressionPolicy,
@@ -711,13 +734,13 @@ impl IrohCompressionBridge {
         Ok(Self {
             stream,
             task,
-            outbound_done: Some(outbound_finished),
-            outbound_settled: Some(outbound_settled),
+            outbound_done: OutboundSignal::Pending(outbound_finished),
+            outbound_settled: OutboundSignal::Pending(outbound_settled),
         })
     }
 
     /// Returns the unchanged raw frame stream consumed by existing adapters.
-    pub(crate) fn stream_mut(&mut self) -> &mut DuplexStream {
+    pub fn stream_mut(&mut self) -> &mut DuplexStream {
         &mut self.stream
     }
 
@@ -726,18 +749,16 @@ impl IrohCompressionBridge {
     /// Peer acknowledgement and the inbound pump remain owned by this bridge
     /// so callers may close the connection after FIN and then drain the full
     /// bridge.
-    pub(crate) async fn finish_outbound_until(
-        &mut self,
-        deadline: tokio::time::Instant,
-    ) -> Result<()> {
-        let Some(mut outbound_done) = self.outbound_done.take() else {
-            return Ok(());
-        };
+    pub async fn finish_outbound_until(&mut self, deadline: tokio::time::Instant) -> Result<()> {
         let result = tokio::time::timeout_at(deadline, async {
-            self.stream.shutdown().await?;
-            (&mut outbound_done).await.map_err(|_| {
-                MezError::invalid_state("Iroh compression bridge stopped before outbound FIN")
-            })
+            if matches!(self.outbound_done, OutboundSignal::Pending(_))
+                && let Err(error) = self.stream.shutdown().await
+            {
+                self.outbound_done = OutboundSignal::Observed(Err(error.into()));
+            }
+            self.outbound_done
+                .observe("Iroh compression bridge stopped before outbound FIN")
+                .await
         })
         .await;
         match result {
@@ -755,18 +776,15 @@ impl IrohCompressionBridge {
     /// FIN, so a peer draining the framed stream observes a connection error
     /// where the orderly stream end belongs. Callers that close the connection
     /// after `finish_outbound_until` must await this settlement first.
-    pub(crate) async fn settle_outbound_until(
-        &mut self,
-        deadline: tokio::time::Instant,
-    ) -> Result<()> {
-        let Some(mut settled) = self.outbound_settled.take() else {
-            return Ok(());
-        };
-        match tokio::time::timeout_at(deadline, &mut settled).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(_)) => Err(MezError::invalid_state(
-                "Iroh compression bridge stopped before outbound settlement",
-            )),
+    pub async fn settle_outbound_until(&mut self, deadline: tokio::time::Instant) -> Result<()> {
+        match tokio::time::timeout_at(
+            deadline,
+            self.outbound_settled
+                .observe("Iroh compression bridge stopped before outbound settlement"),
+        )
+        .await
+        {
+            Ok(result) => result,
             Err(_) => Err(MezError::invalid_state(
                 "Iroh compression bridge outbound settlement timed out",
             )),
@@ -774,7 +792,7 @@ impl IrohCompressionBridge {
     }
 
     /// Waits for the complete bridge task until one absolute deadline.
-    pub(crate) async fn settle_until(mut self, deadline: tokio::time::Instant) -> Result<()> {
+    pub async fn settle_until(mut self, deadline: tokio::time::Instant) -> Result<()> {
         let settled = tokio::time::timeout_at(deadline, &mut self.task).await;
         match settled {
             Ok(result) => result.map_err(|error| {
@@ -793,8 +811,8 @@ impl IrohCompressionBridge {
     /// Drops the pump-owned raw peer before a response write in handoff tests.
     /// This creates a real broken-pipe boundary rather than assuming QUIC close
     /// immediately defeats the duplex bridge's buffered write.
-    #[cfg(test)]
-    pub(crate) async fn fail_raw_peer_for_test(&mut self) {
+    #[cfg(feature = "test-support")]
+    pub async fn fail_raw_peer_for_test(&mut self) {
         self.task.abort();
         while !self.task.is_finished() {
             tokio::task::yield_now().await;
@@ -802,7 +820,7 @@ impl IrohCompressionBridge {
     }
 
     /// Stops the local stream and waits boundedly for the bridge task.
-    pub(crate) async fn shutdown(mut self, timeout: std::time::Duration) -> Result<()> {
+    pub async fn shutdown(mut self, timeout: std::time::Duration) -> Result<()> {
         let deadline = tokio::time::Instant::now() + timeout;
         if let Err(error) = self.finish_outbound_until(deadline).await {
             self.task.abort();
@@ -819,6 +837,7 @@ impl Drop for IrohCompressionBridge {
     }
 }
 
+#[cfg(test)]
 async fn pump_raw_frames_to_iroh<R>(
     raw: R,
     send: iroh::endpoint::SendStream,
@@ -968,6 +987,7 @@ fn json_contains_sensitive_transport_key(value: &serde_json::Value) -> bool {
     }
 }
 
+#[cfg(test)]
 async fn pump_iroh_frames_to_raw<W>(
     recv: iroh::endpoint::RecvStream,
     raw: W,
@@ -1147,7 +1167,7 @@ struct ParsedEnvelopeHeader {
 }
 
 /// Direction-local encoder for one version 3 Iroh application stream.
-pub(crate) struct IrohStreamEncoder {
+pub struct IrohStreamEncoder {
     policy: IrohCompressionPolicy,
     state: IrohStreamEncoderState,
 }
@@ -1158,7 +1178,7 @@ enum IrohStreamEncoderState {
 }
 
 /// Direction-local decoder for one version 3 Iroh application stream.
-pub(crate) struct IrohStreamDecoder {
+pub struct IrohStreamDecoder {
     policy: IrohCompressionPolicy,
     state: IrohStreamDecoderState,
 }
@@ -1194,7 +1214,7 @@ impl ParsedStreamRecordHeader {
 
 impl IrohStreamEncoder {
     /// Creates an encoder with fresh history for exactly one stream direction.
-    pub(crate) fn new(policy: IrohCompressionPolicy) -> Result<Self> {
+    pub fn new(policy: IrohCompressionPolicy) -> Result<Self> {
         let state = match policy.codec() {
             RuntimeIrohCompressionCodec::ZstdStream => {
                 let mut encoder = ZstdStreamEncoder::new(policy.zstd_level).map_err(|_| {
@@ -1223,7 +1243,7 @@ impl IrohStreamEncoder {
     ///
     /// Identity-only records reset history before and after their payload so
     /// sensitive bytes neither reference nor seed reusable compression state.
-    pub(crate) fn encode_frame(
+    pub fn encode_frame(
         &mut self,
         frame: &[u8],
         mode: IrohFrameCompressionMode,
@@ -1350,7 +1370,7 @@ fn update_stream_history(history: &mut Vec<u8>, decoded: &[u8]) {
 
 impl IrohStreamDecoder {
     /// Creates a decoder with fresh history for exactly one stream direction.
-    pub(crate) fn new(policy: IrohCompressionPolicy) -> Result<Self> {
+    pub fn new(policy: IrohCompressionPolicy) -> Result<Self> {
         let state = match policy.codec() {
             RuntimeIrohCompressionCodec::ZstdStream => {
                 let mut decoder = ZstdStreamDecoder::new().map_err(|_| {
@@ -1376,7 +1396,7 @@ impl IrohStreamDecoder {
     }
 
     /// Decodes one complete record when enough bytes are available.
-    pub(crate) fn decode_record(&mut self, input: &[u8]) -> Result<Option<IrohDecodedRecord>> {
+    pub fn decode_record(&mut self, input: &[u8]) -> Result<Option<IrohDecodedRecord>> {
         let Some(header) = parse_stream_record_header(input, self.policy)? else {
             return Ok(None);
         };
@@ -1438,7 +1458,7 @@ impl IrohStreamDecoder {
 }
 
 /// One decoded v3 application record plus wire accounting metadata.
-pub(crate) struct IrohDecodedRecord {
+pub struct IrohDecodedRecord {
     bytes: Vec<u8>,
     consumed: usize,
     compressed: bool,
@@ -1446,17 +1466,17 @@ pub(crate) struct IrohDecodedRecord {
 
 impl IrohDecodedRecord {
     /// Returns the complete decoded application record.
-    pub(crate) fn as_bytes(&self) -> &[u8] {
+    pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }
 
     /// Returns the number of v3 wire bytes consumed by this record.
-    pub(crate) const fn consumed(&self) -> usize {
+    pub const fn consumed(&self) -> usize {
         self.consumed
     }
 
     /// Reports whether the record payload used the negotiated codec.
-    pub(crate) const fn compressed(&self) -> bool {
+    pub const fn compressed(&self) -> bool {
         self.compressed
     }
 }
@@ -1583,6 +1603,84 @@ mod tests {
     use iroh::endpoint::{PortmapperConfig, presets};
     use iroh::{Endpoint, RelayMode};
     use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn outbound_waits_retain_pending_signals_and_repeat_only_observed_results() {
+        use std::task::Poll;
+        use std::time::Duration;
+        use tokio::time::Instant;
+
+        async fn wait(
+            bridge: &mut IrohCompressionBridge,
+            finish: bool,
+            deadline: Instant,
+        ) -> Result<()> {
+            if finish {
+                bridge.finish_outbound_until(deadline).await
+            } else {
+                bridge.settle_outbound_until(deadline).await
+            }
+        }
+
+        for finish in [true, false] {
+            for signal_success in [true, false] {
+                let (stream, _peer) = tokio::io::duplex(64);
+                let (fin_tx, fin_rx) = tokio::sync::oneshot::channel();
+                let (settle_tx, settle_rx) = tokio::sync::oneshot::channel();
+                let mut bridge = IrohCompressionBridge {
+                    stream,
+                    task: tokio::spawn(std::future::pending()),
+                    outbound_done: OutboundSignal::Pending(fin_rx),
+                    outbound_settled: OutboundSignal::Pending(settle_rx),
+                };
+                let (signal, _other) = if finish {
+                    (fin_tx, settle_tx)
+                } else {
+                    (settle_tx, fin_tx)
+                };
+
+                {
+                    let mut first = std::pin::pin!(wait(
+                        &mut bridge,
+                        finish,
+                        Instant::now() + Duration::from_secs(2)
+                    ));
+                    std::future::poll_fn(|cx| {
+                        assert!(first.as_mut().poll(cx).is_pending());
+                        Poll::Ready(())
+                    })
+                    .await;
+                }
+                let timeout = wait(
+                    &mut bridge,
+                    finish,
+                    Instant::now() + Duration::from_millis(1),
+                )
+                .await
+                .unwrap_err();
+                assert!(timeout.message().ends_with("timed out"));
+
+                if signal_success {
+                    signal.send(()).unwrap();
+                } else {
+                    drop(signal);
+                }
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let observed = wait(&mut bridge, finish, deadline).await;
+                if signal_success {
+                    assert_eq!(observed, Ok(()));
+                } else {
+                    let expected = if finish {
+                        "outbound FIN"
+                    } else {
+                        "outbound settlement"
+                    };
+                    assert!(observed.as_ref().unwrap_err().message().ends_with(expected));
+                }
+                assert_eq!(wait(&mut bridge, finish, deadline).await, observed);
+            }
+        }
+    }
 
     struct CountingAllocator;
 
@@ -2606,5 +2704,25 @@ mod tests {
             .bytes;
         compressed[12..16].copy_from_slice(&255u32.to_be_bytes());
         assert!(compressed_policy.decode_frame(&compressed).is_err());
+    }
+
+    #[test]
+    fn streaming_policies_refuse_version_two_envelope_operations() {
+        let frame = policy(RuntimeIrohCompressionCodec::Zstd, 1)
+            .encode_frame(&[b'x'; 512], IrohFrameCompressionMode::Eligible)
+            .unwrap();
+        assert!(frame.compressed());
+        for codec in [
+            RuntimeIrohCompressionCodec::ZstdStream,
+            RuntimeIrohCompressionCodec::Lz4Stream,
+        ] {
+            let policy = policy(codec, 1);
+            let error = policy.decode_frame(frame.as_bytes()).unwrap_err();
+            assert_eq!(error.kind(), crate::ClientErrorKind::InvalidState);
+            let error = policy
+                .declared_envelope_length(frame.as_bytes())
+                .unwrap_err();
+            assert_eq!(error.kind(), crate::ClientErrorKind::InvalidState);
+        }
     }
 }

@@ -391,9 +391,7 @@ mod hooks;
 mod integration;
 /// Owns optional Iroh endpoint construction and lifecycle.
 mod iroh;
-/// Owns bounded application-layer compression for versioned Iroh frames.
-#[path = "iroh/compression.rs"]
-mod iroh_compression;
+use mez_client::compression as iroh_compression;
 /// Owns connection-local event worker supervision and bounded task settlement.
 #[path = "iroh/event_task.rs"]
 mod iroh_event_task;
@@ -714,15 +712,16 @@ use hook_support::{
     focused_shell_pre_action_failed_result, focused_shell_pre_action_timeout_result,
     runtime_hook_event_for_lifecycle, runtime_hook_event_name,
 };
+#[cfg(test)]
+pub(crate) use iroh::MEZZANINE_IROH_ALPN;
 pub(crate) use iroh::{
-    MEZZANINE_IROH_ALPN, MEZZANINE_IROH_EVENT_STREAM_PREFACE,
-    MEZZANINE_IROH_EVENT_STREAM_V2_PREFACE, MEZZANINE_IROH_EVENT_STREAM_V3_PREFACE,
-    MEZZANINE_IROH_EVENT_STREAM_V4_PREFACE, MEZZANINE_IROH_EVENT_STREAM_V5_PREFACE,
-    RuntimeIrohBindError, RuntimeIrohConnectionGuard, RuntimeIrohConnectionQualitySnapshot,
-    RuntimeIrohDiagnostics, RuntimeIrohDiagnosticsSnapshot, RuntimeIrohEndpoint,
-    RuntimeIrohShutdownHandle, bind_runtime_iroh_client_endpoint, bind_runtime_iroh_endpoint,
-    build_runtime_iroh_control_service, classify_runtime_iroh_connection_quality,
-    serve_host_routed_iroh_event_stream,
+    MEZZANINE_IROH_EVENT_STREAM_PREFACE, MEZZANINE_IROH_EVENT_STREAM_V2_PREFACE,
+    MEZZANINE_IROH_EVENT_STREAM_V3_PREFACE, MEZZANINE_IROH_EVENT_STREAM_V4_PREFACE,
+    MEZZANINE_IROH_EVENT_STREAM_V5_PREFACE, RuntimeIrohBindError, RuntimeIrohConnectionGuard,
+    RuntimeIrohConnectionQualitySnapshot, RuntimeIrohDiagnostics, RuntimeIrohDiagnosticsSnapshot,
+    RuntimeIrohEndpoint, RuntimeIrohShutdownHandle, bind_runtime_iroh_client_endpoint,
+    bind_runtime_iroh_endpoint, build_runtime_iroh_control_service,
+    classify_runtime_iroh_connection_quality, serve_host_routed_iroh_event_stream,
 };
 pub(crate) use iroh_compression::{
     IrohCompressionBridge, IrohCompressionMetrics, IrohCompressionPolicy, IrohFrameCompressionMode,

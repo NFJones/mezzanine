@@ -84,7 +84,7 @@ release-load-check:
 
 # Run the reproducible application-frame compression benchmark in release mode.
 iroh-compression-bench:
-    report="${MEZ_IROH_COMPRESSION_BENCH_REPORT:-target/iroh-compression-bench.json}"; case "$report" in /*) ;; *) report="$(pwd)/$report";; esac; mkdir -p "$(dirname "$report")"; MEZ_IROH_COMPRESSION_BENCH_REPORT="$report" cargo test -p mezzanine --release --lib --all-features --quiet runtime::iroh_compression::tests::iroh_compression_release_benchmark -- --exact --ignored --nocapture --test-threads=1
+    report="${MEZ_IROH_COMPRESSION_BENCH_REPORT:-target/iroh-compression-bench.json}"; case "$report" in /*) ;; *) report="$(pwd)/$report";; esac; mkdir -p "$(dirname "$report")"; MEZ_IROH_COMPRESSION_BENCH_REPORT="$report" timeout 1200 cargo test -p mez-client --release --lib --all-features --quiet compression::tests::iroh_compression_release_benchmark -- --exact --ignored --nocapture --test-threads=1
 
 # Run the content-safe Iroh render-update and RTT-model benchmark in release mode.
 iroh-render-bench:

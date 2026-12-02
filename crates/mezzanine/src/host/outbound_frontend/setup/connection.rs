@@ -82,6 +82,7 @@ pub(super) async fn connect_to_pinned(
                 1024 * 1024 + 1024,
             )
             .map(|compression| (codec, compression))
+            .map_err(MezError::from)
         })
         .collect::<Result<Vec<_>>>()?;
     if codecs.is_empty() {

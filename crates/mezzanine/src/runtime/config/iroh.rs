@@ -8,33 +8,7 @@ use crate::error::{MezError, Result};
 
 use super::{runtime_json_bool, runtime_json_object, runtime_json_string_array, runtime_json_u64};
 
-/// Compression algorithms supported by the versioned Iroh application framing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RuntimeIrohCompressionCodec {
-    /// Stateful Zstandard compression on the version 3 Iroh ALPN.
-    ZstdStream,
-    /// Stateful linked-history LZ4 compression on the version 3 Iroh ALPN.
-    Lz4Stream,
-    /// Zstandard compression on the version 2 Iroh ALPN.
-    Zstd,
-    /// LZ4 block compression on the version 2 Iroh ALPN.
-    Lz4,
-    /// The unchanged version 1 Iroh framing contract.
-    None,
-}
-
-impl RuntimeIrohCompressionCodec {
-    /// Returns the stable configuration name for this codec.
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::ZstdStream => "zstd-stream",
-            Self::Lz4Stream => "lz4-stream",
-            Self::Zstd => "zstd",
-            Self::Lz4 => "lz4",
-            Self::None => "none",
-        }
-    }
-}
+pub(crate) use mez_client::IrohCompressionCodec as RuntimeIrohCompressionCodec;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RuntimeIrohIdentityPolicy {

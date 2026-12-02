@@ -21,6 +21,7 @@ members = [
     "crates/mez-http",
     "crates/mez-host-platform",
     "crates/mez-terminal-host",
+    "crates/mez-client",
     "crates/mez-inference",
     "crates/mez-harness-install",
     "crates/mez-harness-claude",

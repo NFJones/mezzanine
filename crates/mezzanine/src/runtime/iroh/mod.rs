@@ -66,13 +66,13 @@ use super::{
     IrohStreamEncoder,
 };
 
-/// ALPN identity for the first Mezzanine Iroh transport contract.
-pub(crate) const MEZZANINE_IROH_ALPN: &[u8] = b"mezzanine/transport/1";
-pub(crate) const MEZZANINE_IROH_EVENT_STREAM_PREFACE: &[u8] = b"mezzanine/events/1\n";
-pub(crate) const MEZZANINE_IROH_EVENT_STREAM_V2_PREFACE: &[u8] = b"mezzanine/events/2\n";
-pub(crate) const MEZZANINE_IROH_EVENT_STREAM_V3_PREFACE: &[u8] = b"mezzanine/events/3\n";
-pub(crate) const MEZZANINE_IROH_EVENT_STREAM_V4_PREFACE: &[u8] = b"mezzanine/events/4\n";
-pub(crate) const MEZZANINE_IROH_EVENT_STREAM_V5_PREFACE: &[u8] = b"mezzanine/events/5\n";
+#[cfg(test)]
+pub(crate) use mez_client::MEZZANINE_IROH_ALPN;
+pub(crate) use mez_client::{
+    MEZZANINE_IROH_EVENT_STREAM_PREFACE, MEZZANINE_IROH_EVENT_STREAM_V2_PREFACE,
+    MEZZANINE_IROH_EVENT_STREAM_V3_PREFACE, MEZZANINE_IROH_EVENT_STREAM_V4_PREFACE,
+    MEZZANINE_IROH_EVENT_STREAM_V5_PREFACE,
+};
 const IROH_EVENT_BATCH_LIMIT: usize = 64;
 const IROH_CLIPBOARD_CHUNK_BYTES: usize = 256 * 1024;
 /// Keeps each version-4 render-fragment envelope comfortably below the 1 MiB

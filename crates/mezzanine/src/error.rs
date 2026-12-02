@@ -13,6 +13,19 @@ mod teardown;
 pub(crate) use compaction::CompactionFailureEvidence;
 pub(crate) use teardown::TeardownErrors;
 
+impl From<mez_client::ClientError> for MezError {
+    fn from(error: mez_client::ClientError) -> Self {
+        let kind = match error.kind() {
+            mez_client::ClientErrorKind::InvalidArgs => MezErrorKind::InvalidArgs,
+            mez_client::ClientErrorKind::InvalidState => MezErrorKind::InvalidState,
+            mez_client::ClientErrorKind::Io => MezErrorKind::Io,
+        };
+        let mut converted = Self::new(kind, error.message());
+        converted.io_kind = error.io_kind();
+        converted
+    }
+}
+
 /// Defines the Result type used by this subsystem.
 ///
 /// Keeping this value documented makes the contract explicit at the module
