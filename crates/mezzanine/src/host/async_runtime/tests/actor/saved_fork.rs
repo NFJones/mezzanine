@@ -219,20 +219,232 @@ async fn async_actor_saved_fork_supervisor_observes_retirement_on_all_exit_paths
 /// not depend on a successful copy or leave a delayed target writer behind.
 #[tokio::test(flavor = "current_thread")]
 async fn async_actor_saved_fork_stop_retires_blocked_publication_owner() {
-    blocked_saved_fork_retirement(false).await;
+    blocked_saved_fork_retirement().await;
 }
 
-/// Exercises the real unchanged 120-second command deadline, not a shortened
-/// test budget. Its error must settle while source ownership remains unavailable,
-/// then service stop must observe the original blocking owner before returning.
+/// Advance the actual execution timeout, not the actor settlement timeout.
+/// Keep the original blocking task behind a retirement gate after cancellation
+/// so the supervisor must demonstrate that it owns the join, not just the reply.
 #[tokio::test(flavor = "current_thread")]
 async fn async_actor_saved_fork_deadline_observes_blocked_owner_retirement() {
-    blocked_saved_fork_retirement(true).await;
+    use futures_util::FutureExt;
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    use tokio::time::{Instant, advance, pause, resume};
+
+    struct ReleaseOnDrop<'a>(&'a tokio::sync::Notify);
+    impl Drop for ReleaseOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+
+    let root = std::env::temp_dir().join(format!("mez-fork-deadline-{}", rand::random::<u64>()));
+    std::fs::create_dir(&root).unwrap();
+    let store = crate::storage::transcript::AgentTranscriptStore::new(root.clone());
+    let source = "stop-source";
+    let target = "stop-target";
+    store
+        .append(&mez_agent::transcript::TranscriptEntry {
+            conversation_id: source.into(),
+            sequence: 1,
+            created_at_unix_seconds: 1,
+            role: mez_agent::transcript::TranscriptRole::User,
+            turn_id: "fixture-turn".into(),
+            agent_id: "agent-%1".into(),
+            pane_id: "%1".into(),
+            content: "owned source".into(),
+        })
+        .unwrap();
+    store
+        .save_compaction_epoch(source, 1, "owned summary")
+        .unwrap();
+    let entries = store.inspect(source).unwrap();
+    let epoch = store.compaction_epoch(source).unwrap();
+    let mut service = test_service();
+    service.set_agent_transcript_store(store.clone());
+    let primary = service
+        .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
+        .unwrap();
+    service
+        .start_initial_pane_process(Some("cat >/dev/null"))
+        .unwrap();
+    service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap();
+    service
+        .agent_shell_store_mut()
+        .bind_conversation("%1", source, 1)
+        .unwrap();
+    let (source_lock, _, _) = store.lock_presentation_snapshot(source).unwrap();
+    let contention = store.observe_fork_lock_contention_for_tests(source);
+    let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
+        .build()
+        .unwrap();
+    let command_service = crate::host::async_runtime::provider::build_async_agent_command_service(
+        "commands",
+        handle.clone(),
+        AsyncAgentProviderServiceConfig::new(1).unwrap(),
+    )
+    .unwrap();
+    let retirement = command_service.saved_fork_retirement.clone().unwrap();
+    let probe = retirement.observe_deadline_for_tests();
+
+    let client = async {
+        // A real-time watchdog also inhibits Tokio's idle auto-advance even
+        // before the fork starts and after it retires (Tokio's blocking pool).
+        let (done, watchdog) = std::sync::mpsc::channel::<()>();
+        let mut watchdog = tokio::task::spawn_blocking(move || {
+            let _ = watchdog.recv_timeout(Duration::from_secs(10));
+        });
+        let (stop, cancelled) = tokio::sync::oneshot::channel();
+        let mut supervisor = tokio::spawn(supervise_async_runtime_services(
+            vec![command_service],
+            async move {
+                let _ = cancelled.await;
+            },
+        ));
+        let mut supervisor_observed = false;
+        pause();
+        let scenario = async {
+            let source_lock = source_lock;
+            let release = ReleaseOnDrop(&probe.release_blocking);
+            handle
+                .apply_attached_terminal_step_plan(
+                    primary,
+                    AttachedTerminalClientStepPlan {
+                        actions: vec![TerminalClientLoopAction::ForwardToPane(
+                            b"/fork stop-target\r".to_vec(),
+                        )],
+                        output_lines: Vec::new(),
+                        output_line_style_spans: Vec::new(),
+                        input_hangup: false,
+                        output_hangup: false,
+                        error_roles: Vec::new(),
+                    },
+                )
+                .await
+                .unwrap();
+            probe.registered.notified().await;
+            let registered = probe.registration.lock().unwrap().take().unwrap();
+            let deadline = registered.deadline;
+            assert_eq!(deadline - registered.armed_at, Duration::from_secs(120));
+            tokio::task::spawn_blocking(move || contention.recv_timeout(Duration::from_secs(5)))
+                .await
+                .unwrap()
+                .expect("original worker must contend on the held source flock");
+
+            let margin = Duration::from_millis(10);
+            advance(deadline - Instant::now() - margin).await;
+            // Advancing the clock does not itself poll a still-pending timer.
+            // Ask its owning task to poll the same Timeout at this instant.
+            probe.repoll_requested.store(true, Release);
+            probe.repoll.wake();
+            probe.still_pending.notified().await;
+            assert_eq!(Instant::now(), deadline - margin);
+            let settled = probe.settled.notified();
+            tokio::pin!(settled);
+            tokio::select! {
+                biased;
+                _ = &mut settled => panic!("fork settled before execution deadline"),
+                _ = std::future::ready(()) => {}
+            }
+            assert!(!registered.cancelled.load(Acquire));
+            assert_eq!(retirement.retained_workers_for_tests(), 1);
+            assert!(!supervisor.is_finished());
+            assert!(!root.join(target).exists());
+
+            advance(margin * 2).await;
+            settled.await;
+            assert!(
+                registered.cancelled.load(Acquire),
+                "timeout must cancel the exact fork before requesting service stop"
+            );
+            probe.blocking_done.notified().await;
+            assert!(
+                probe.acquisition_cancelled.load(Acquire),
+                "the original worker must report storage cancellation"
+            );
+            assert_eq!(
+                Instant::now(),
+                deadline + margin,
+                "do not advance the settlement clock"
+            );
+            let view = handle
+                .render_client_view(
+                    ClientViewRole::Primary,
+                    Size::new(80, 24).unwrap(),
+                    TerminalClientLoopConfig::default(),
+                )
+                .await
+                .unwrap()
+                .unwrap()
+                .lines
+                .join("\n");
+            assert!(view.contains("exceeded its"));
+            assert!(!view.contains("forked=true"));
+            assert!(!root.join(target).exists());
+            stop.send(()).unwrap();
+            tokio::select! {
+                biased;
+                _ = &mut supervisor => {
+                    supervisor_observed = true;
+                    panic!("supervisor returned before the original blocking owner retired");
+                }
+                _ = retirement.wait_for_takeover_for_tests() => {}
+            }
+            assert!(!supervisor.is_finished());
+            assert!(!probe.joined.load(Acquire));
+            drop(release);
+            let report = (&mut supervisor).await;
+            supervisor_observed = true;
+            let report = report.unwrap().unwrap();
+            assert!(report.shutdown_requested);
+            assert!(
+                probe.joined.load(Acquire),
+                "supervisor must observe the original blocking join"
+            );
+            assert_eq!(retirement.retained_workers_for_tests(), 0);
+            assert!(!root.join(target).exists());
+            drop(source_lock);
+            assert!(store.saved_session(target).unwrap().is_none());
+            assert_eq!(store.inspect(source).unwrap(), entries);
+            assert_eq!(store.compaction_epoch(source).unwrap(), epoch);
+        };
+        let outcome = tokio::select! {
+            outcome = std::panic::AssertUnwindSafe(scenario).catch_unwind() => Some(outcome),
+            _ = &mut watchdog => None,
+        };
+        resume();
+        drop(done);
+        if outcome.is_some() {
+            watchdog.await.unwrap();
+        }
+        // On failure, dropping the scenario releases the source and the
+        // blocking gate and closes the stop sender. Keep actor ingress alive
+        // while the supervisor performs ordinary retirement.
+        if !supervisor_observed
+            && tokio::time::timeout(Duration::from_secs(5), &mut supervisor)
+                .await
+                .is_err()
+        {
+            supervisor.abort();
+            let _ = supervisor.await;
+        }
+        handle.shutdown().await.unwrap();
+        outcome
+    };
+    let (outcome, mut exit) = tokio::join!(client, actor.run());
+    exit.service.terminate_all_pane_processes().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+    if let Err(panic) = outcome.expect("saved fork scenario exceeded the real watchdog") {
+        std::panic::resume_unwind(panic);
+    }
 }
 
-/// Runs either deadline or explicit-stop retirement with an owned source lease.
+/// Runs explicit-stop retirement with an owned source lease.
 /// The source remains locked until both supervisor and its fork owner have exited.
-async fn blocked_saved_fork_retirement(deadline: bool) {
+async fn blocked_saved_fork_retirement() {
     let root = std::env::temp_dir().join(format!("mez-fork-stop-{}", rand::random::<u64>()));
     let store = crate::storage::transcript::AgentTranscriptStore::new(root.clone());
     store
@@ -308,27 +520,6 @@ async fn blocked_saved_fork_retirement(deadline: bool) {
             .await
             .unwrap();
         release.notify_one();
-        if deadline {
-            tokio::time::timeout(Duration::from_secs(150), async {
-                loop {
-                    let view = handle
-                        .render_client_view(
-                            ClientViewRole::Primary,
-                            Size::new(80, 24).unwrap(),
-                            TerminalClientLoopConfig::default(),
-                        )
-                        .await
-                        .unwrap()
-                        .unwrap();
-                    if view.lines.join("\n").contains("exceeded its") {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            })
-            .await
-            .expect("unchanged command deadline must settle without releasing source");
-        }
         stop.store(true, std::sync::atomic::Ordering::Release);
         tokio::time::timeout(Duration::from_secs(2), worker)
             .await

@@ -190,6 +190,17 @@ impl AgentTranscriptStore {
         Ok(file)
     }
 
+    /// Observes the first kernel-refused fork lock acquisition for this source.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn observe_fork_lock_contention_for_tests(
+        &self,
+        conversation_id: &str,
+    ) -> std::sync::mpsc::Receiver<()> {
+        let (send, receive) = std::sync::mpsc::channel();
+        *self.fork_lock_contention.lock().unwrap() = Some((conversation_id.into(), send));
+        receive
+    }
+
     /// Acquires ordinary mutation ownership for a cancellable fork worker. The
     /// deadline owner sets cancellation; no store-specific deadline is extended.
     pub(super) fn acquire_fork_conversation_lock(
@@ -216,6 +227,17 @@ impl AgentTranscriptStore {
                     return Ok(file);
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    #[cfg(any(test, feature = "test-support"))]
+                    {
+                        let mut observation = self.fork_lock_contention.lock().unwrap();
+                        if observation
+                            .as_ref()
+                            .is_some_and(|(id, _)| id == conversation_id)
+                        {
+                            let (_, send) = observation.take().unwrap();
+                            let _ = send.send(());
+                        }
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
                 Err(error) => return Err(error.into()),

@@ -25,6 +25,9 @@ pub(in crate::host::async_runtime) struct SavedForkServiceRetirement {
     /// Owned-fixture pause after durable publication, before actor adoption.
     #[cfg(test)]
     publication_gate: Arc<Mutex<Option<ForkPublicationGate>>>,
+    /// One deadline fixture, consumed by the original fork command wrapper.
+    #[cfg(test)]
+    deadline_probe: Arc<Mutex<Option<Arc<ForkDeadlineProbe>>>>,
     /// Owned-fixture evidence that normal service retirement has begun.
     #[cfg(test)]
     draining: Arc<AtomicBool>,
@@ -47,7 +50,46 @@ struct SavedForkFailures {
 pub(in crate::host::async_runtime) type ForkPublicationGate =
     (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 
+/// Test-only observations of the real timeout, actor acknowledgment, and join.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(in crate::host::async_runtime) struct ForkDeadlineProbe {
+    pub registered: tokio::sync::Notify,
+    pub registration: Mutex<Option<ForkDeadlineRegistration>>,
+    pub repoll: futures_util::task::AtomicWaker,
+    pub repoll_requested: AtomicBool,
+    pub still_pending: tokio::sync::Notify,
+    pub settled: tokio::sync::Notify,
+    pub blocking_done: tokio::sync::Notify,
+    pub acquisition_cancelled: AtomicBool,
+    pub release_blocking: tokio::sync::Notify,
+    pub joined: AtomicBool,
+}
+
+/// The timeout constructor's clock sample and the original fork's cancel flag.
+#[cfg(test)]
+#[derive(Debug)]
+pub(in crate::host::async_runtime) struct ForkDeadlineRegistration {
+    pub armed_at: tokio::time::Instant,
+    pub deadline: tokio::time::Instant,
+    pub cancelled: Arc<AtomicBool>,
+}
+
 impl SavedForkServiceRetirement {
+    #[cfg(test)]
+    pub(in crate::host::async_runtime) fn observe_deadline_for_tests(
+        &self,
+    ) -> Arc<ForkDeadlineProbe> {
+        let probe = Arc::new(ForkDeadlineProbe::default());
+        *self.deadline_probe.lock().unwrap() = Some(probe.clone());
+        probe
+    }
+
+    #[cfg(test)]
+    pub(super) fn take_deadline_probe_for_tests(&self) -> Option<Arc<ForkDeadlineProbe>> {
+        self.deadline_probe.lock().unwrap().take()
+    }
+
     /// Inserts a failed sibling in an owned two-slot command-lane fixture.
     #[cfg(test)]
     pub(in crate::host::async_runtime) fn fail_worker_for_tests(&self) {

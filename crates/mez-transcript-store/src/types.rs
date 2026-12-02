@@ -187,6 +187,10 @@ pub struct AgentCompactionEpoch {
     pub summary_records: Option<super::compaction_records::CompactionSummaryRecords>,
 }
 
+/// One-shot notification scoped to the observed fork source conversation.
+#[cfg(any(test, feature = "test-support"))]
+type ForkLockContention = (String, std::sync::mpsc::Sender<()>);
+
 /// Filesystem-backed transcript store.
 #[derive(Debug, Clone)]
 pub struct AgentTranscriptStore {
@@ -241,6 +245,9 @@ pub struct AgentTranscriptStore {
     /// Enables a competing nonblocking writer probe at restart replay adoption.
     #[cfg(any(test, feature = "test-support"))]
     pub(super) check_restart_replay_lease: Arc<AtomicBool>,
+    /// One-shot observation of actual fork lock contention for this store's clones.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fork_lock_contention: Arc<Mutex<Option<ForkLockContention>>>,
     /// One-shot fixture handshake immediately before presentation ownership acquisition.
     #[cfg(any(test, feature = "test-support"))]
     pub(super) presentation_lock_barrier: Arc<Mutex<Option<ArchiveRecoveryReadBarrier>>>,

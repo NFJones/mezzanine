@@ -758,6 +758,8 @@ impl AgentTranscriptStore {
             #[cfg(any(test, feature = "test-support"))]
             check_restart_replay_lease: Arc::new(AtomicBool::new(false)),
             #[cfg(any(test, feature = "test-support"))]
+            fork_lock_contention: Arc::new(Mutex::new(None)),
+            #[cfg(any(test, feature = "test-support"))]
             presentation_lock_barrier: Arc::new(Mutex::new(None)),
             #[cfg(any(test, feature = "test-support"))]
             receipt_enumeration_barrier: Arc::new(Mutex::new(None)),
@@ -814,6 +816,8 @@ impl AgentTranscriptStore {
             restart_intervening_append: Arc::new(Mutex::new(None)),
             #[cfg(any(test, feature = "test-support"))]
             check_restart_replay_lease: Arc::new(AtomicBool::new(false)),
+            #[cfg(any(test, feature = "test-support"))]
+            fork_lock_contention: Arc::new(Mutex::new(None)),
             #[cfg(any(test, feature = "test-support"))]
             presentation_lock_barrier: Arc::new(Mutex::new(None)),
             receipt_enumeration_barrier: Arc::new(Mutex::new(None)),

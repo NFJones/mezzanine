@@ -761,6 +761,10 @@ async fn execute_deferred_agent_command(
     let publication_gate = fork_owner
         .as_ref()
         .and_then(|owner| owner.take_publication_gate_for_tests());
+    #[cfg(test)]
+    let deadline_probe = fork_owner
+        .as_ref()
+        .and_then(|owner| owner.take_deadline_probe_for_tests());
     if let (Some(owner), crate::runtime::RuntimeAgentCommandPrepared::SavedFork(fork)) =
         (fork_owner, &mut work.prepared)
     {
@@ -799,6 +803,8 @@ async fn execute_deferred_agent_command(
     // task or actor filesystem deletion may guess whether adoption succeeded.
     let adoption_handle = handle.clone();
     let adoption_runtime = tokio::runtime::Handle::current();
+    #[cfg(test)]
+    let blocking_probe = deadline_probe.clone();
     let mut execution = tokio::task::spawn_blocking(move || {
         // The second source/fork probe proves the blocking owner actually started,
         // not merely that its async wrapper passed command claim.
@@ -810,6 +816,14 @@ async fn execute_deferred_agent_command(
         }
         let outcome =
             crate::runtime::RuntimeSessionService::execute_deferred_agent_command(&execution_work);
+        #[cfg(test)]
+        if let Some(probe) = &blocking_probe {
+            probe.acquisition_cancelled.store(
+                matches!(&outcome, RuntimeAgentCommandAsyncOutcome::Failed { message, kind: MezErrorKind::InvalidState }
+                    if message == "saved fork worker cancelled before publication"),
+                std::sync::atomic::Ordering::Release,
+            );
+        }
         let outcome = if let crate::runtime::RuntimeAgentCommandAsyncOutcome::SavedFork(read) =
             outcome
         {
@@ -853,6 +867,11 @@ async fn execute_deferred_agent_command(
         if let Some((blocking_done, _)) = &execution_work.deferred_agent_command_completion {
             blocking_done.notify_one();
         }
+        #[cfg(test)]
+        if let Some(probe) = blocking_probe {
+            probe.blocking_done.notify_one();
+            adoption_runtime.block_on(probe.release_blocking.notified());
+        }
         outcome.unwrap_or_else(
             |error| crate::runtime::RuntimeAgentCommandAsyncOutcome::Failed {
                 message: error.message().to_string(),
@@ -861,7 +880,45 @@ async fn execute_deferred_agent_command(
         )
     });
     let outcome = if let Some(cancelled) = &cancellation.0 {
-        match tokio::time::timeout(DEFERRED_AGENT_COMMAND_DEADLINE, &mut execution).await {
+        let duration = DEFERRED_AGENT_COMMAND_DEADLINE;
+        // The fixture freezes this clock before dispatch; Timeout samples the
+        // same instant synchronously in its constructor below.
+        #[cfg(test)]
+        let armed_at = tokio::time::Instant::now();
+        let timeout = tokio::time::timeout(duration, &mut execution);
+        #[cfg(test)]
+        let timeout = async {
+            let mut timeout = std::pin::pin!(timeout);
+            let mut observer = deadline_probe.as_ref();
+            std::future::poll_fn(|cx| {
+                use std::sync::atomic::Ordering;
+
+                if let Some(probe) = &deadline_probe {
+                    probe.repoll.register(cx.waker());
+                }
+                let result = std::future::Future::poll(timeout.as_mut(), cx);
+                if result.is_pending()
+                    && let Some(probe) = &deadline_probe
+                    && probe.repoll_requested.swap(false, Ordering::AcqRel)
+                {
+                    probe.still_pending.notify_one();
+                }
+                if result.is_pending()
+                    && let Some(probe) = observer.take()
+                {
+                    *probe.registration.lock().unwrap() =
+                        Some(super::saved_fork_retirement::ForkDeadlineRegistration {
+                            armed_at,
+                            deadline: armed_at + duration,
+                            cancelled: cancelled.clone(),
+                        });
+                    probe.registered.notify_one();
+                }
+                result
+            })
+            .await
+        };
+        match timeout.await {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(error)) => RuntimeAgentCommandAsyncOutcome::Failed {
                 message: format!(
@@ -888,12 +945,24 @@ async fn execute_deferred_agent_command(
                 .map_err(|_| {
                     MezError::invalid_state("saved fork timeout settlement reply unavailable")
                 });
+                #[cfg(test)]
+                if matches!(&settlement, Ok(Ok(true)))
+                    && let Some(probe) = &deadline_probe
+                {
+                    probe.settled.notify_one();
+                }
                 // Keep the command concurrency slot until its real owner has
                 // retired. Cancellation interrupts flock acquisition; an actor
                 // reply has the same finite bound, never an indefinite block_on.
                 execution.await.map_err(|error| {
                     MezError::invalid_state(format!("saved fork retirement join failed: {error}",))
                 })?;
+                #[cfg(test)]
+                if let Some(probe) = &deadline_probe {
+                    probe
+                        .joined
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
                 settlement??;
                 cancellation.0.take();
                 return Ok(());
