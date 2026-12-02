@@ -9,7 +9,7 @@
 
 /// Tracks the local animation refresh deadline for an interactive attach.
 #[derive(Debug, Default)]
-pub(crate) struct AttachAnimationRefresh {
+pub struct AttachAnimationRefresh {
     /// Current refresh interval advertised by the last rendered view.
     interval_ms: Option<u64>,
     /// Next local deadline for an animation-only terminal view.
@@ -18,12 +18,12 @@ pub(crate) struct AttachAnimationRefresh {
 
 impl AttachAnimationRefresh {
     /// Returns the next animation refresh deadline, when animation is active.
-    pub(crate) fn deadline(&self) -> Option<tokio::time::Instant> {
+    pub fn deadline(&self) -> Option<tokio::time::Instant> {
         self.deadline
     }
 
     /// Updates the local refresh schedule from the latest completed view.
-    pub(crate) fn update_from_rendered_view(&mut self, refresh_interval_ms: u64) {
+    pub fn update_from_rendered_view(&mut self, refresh_interval_ms: u64) {
         if refresh_interval_ms == 0 {
             self.interval_ms = None;
             self.deadline = None;
@@ -39,7 +39,7 @@ impl AttachAnimationRefresh {
 /// Paces only ordinary view fetches; pending work represents latest server state,
 /// not a queue of frames captured at event arrival.
 #[derive(Debug, Default)]
-pub(crate) struct AttachOrdinaryRenderRate {
+pub struct AttachOrdinaryRenderRate {
     /// Minimum interval resolved from the latest view, if pacing is enabled.
     min_interval: Option<std::time::Duration>,
     /// Completion time of the latest rendered view or inline repaint.
@@ -49,7 +49,7 @@ pub(crate) struct AttachOrdinaryRenderRate {
 impl AttachOrdinaryRenderRate {
     /// Applies policy from the most recent exact-client view. Missing policy on
     /// an older server means no inferred rate ceiling.
-    pub(crate) fn update_from_rendered_view(&mut self, fps: Option<u64>) {
+    pub fn update_from_rendered_view(&mut self, fps: Option<u64>) {
         self.min_interval = fps.filter(|fps| *fps != 0).map(|fps| {
             std::time::Duration::from_millis(1_000u64.saturating_add(fps.saturating_sub(1)) / fps)
         });
@@ -57,17 +57,17 @@ impl AttachOrdinaryRenderRate {
     }
 
     /// Records an inline repaint without replacing the last advertised policy.
-    pub(crate) fn mark_inline_rendered(&mut self) {
+    pub fn mark_inline_rendered(&mut self) {
         self.last_rendered_at = Some(tokio::time::Instant::now());
     }
 
     /// Returns the earliest permitted pending ordinary render, if gated.
-    pub(crate) fn deadline(&self) -> Option<tokio::time::Instant> {
+    pub fn deadline(&self) -> Option<tokio::time::Instant> {
         Some(self.last_rendered_at? + self.min_interval?)
     }
 
     /// Reports whether an ordinary render may fetch the current server view.
-    pub(crate) fn ready(&self) -> bool {
+    pub fn ready(&self) -> bool {
         self.deadline()
             .is_none_or(|deadline| deadline <= tokio::time::Instant::now())
     }

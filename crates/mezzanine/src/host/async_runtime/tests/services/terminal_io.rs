@@ -1,6 +1,7 @@
 //! Async-runtime tests owned by terminal io behavior.
 
 use super::super::*;
+use std::os::fd::AsFd;
 
 /// Cancelling entry while output is full must retain a restoration obligation,
 /// even though the complete entry frame has not committed. Once the peer drains
@@ -9,13 +10,12 @@ use super::super::*;
 #[tokio::test]
 async fn async_fd_cancelled_presentation_entry_retains_cleanup() {
     let (driver, mut peer) = StdUnixStream::pair().unwrap();
-    let mut driver_output = driver.try_clone().unwrap();
+    let driver_output = driver.try_clone().unwrap();
     let mut io =
-        AsyncAttachedTerminalFdLoopIo::new(driver.as_raw_fd(), driver_output.as_raw_fd(), None)
-            .unwrap();
+        AsyncAttachedTerminalFdLoopIo::new(driver.as_fd(), driver_output.as_fd(), None).unwrap();
     let filler = vec![b'x'; 64 * 1024];
     loop {
-        match driver_output.write(&filler) {
+        match (&driver_output).write(&filler) {
             Ok(0) => panic!("fixture output made no progress"),
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -105,20 +105,19 @@ async fn async_fake_attached_terminal_io_records_ordered_operations() {
     assert_eq!(io.written_frames[0].modes.cursor_column, 3);
 }
 
-/// Verifies that the shared attached-terminal presentation guard validates the
-/// raw-mode descriptor before entering the foreground terminal path. This keeps
-/// daemon and control-socket attach clients on one setup boundary and prevents
-/// invalid descriptors from partially constructing async fd state that would
-/// later be difficult to clean up.
+/// A non-TTY input must fail before the presentation guard changes the
+/// descriptors' status flags or registers them with the reactor.
 #[test]
-fn async_attached_terminal_presentation_guard_rejects_invalid_raw_fd() {
-    let error = AsyncAttachedTerminalPresentationGuard::new(-1, -1, None).unwrap_err();
+fn async_attached_terminal_presentation_guard_rejects_non_tty_input() {
+    let (input, output) = StdUnixStream::pair().unwrap();
+    let flags = rustix::fs::fcntl_getfl(&output).unwrap();
+    let error = AsyncAttachedTerminalPresentationGuard::new(input.as_fd(), output.as_fd(), None)
+        .unwrap_err();
     assert!(
-        error
-            .to_string()
-            .contains("terminal raw mode file descriptor is invalid"),
+        error.to_string().contains("terminal raw mode failed"),
         "{error}"
     );
+    assert_eq!(rustix::fs::fcntl_getfl(&output).unwrap(), flags);
 }
 
 /// Verifies that the transitional sync-to-async terminal adapter preserves the
@@ -170,8 +169,7 @@ async fn async_fd_attached_terminal_io_reads_and_writes_socket_pair() {
     peer.write_all(b"input").unwrap();
 
     let mut io =
-        AsyncAttachedTerminalFdLoopIo::new(driver.as_raw_fd(), driver_output.as_raw_fd(), None)
-            .unwrap();
+        AsyncAttachedTerminalFdLoopIo::new(driver.as_fd(), driver_output.as_fd(), None).unwrap();
     let input = io.read_input(5).await.unwrap();
     assert_eq!(input, b"input");
 
@@ -205,8 +203,7 @@ async fn async_fd_attached_terminal_io_unbounded_write_completes_large_frame() {
     });
 
     let mut io =
-        AsyncAttachedTerminalFdLoopIo::new(driver.as_raw_fd(), driver_output.as_raw_fd(), None)
-            .unwrap();
+        AsyncAttachedTerminalFdLoopIo::new(driver.as_fd(), driver_output.as_fd(), None).unwrap();
     let large_line = format!(
         "{}tail-marker",
         "x".repeat(DEFAULT_ATTACHED_TERMINAL_OUTPUT_WRITE_LIMIT_BYTES + 1024)
@@ -244,8 +241,7 @@ async fn async_fd_attached_terminal_io_invalidation_preserves_started_output() {
         .unwrap();
 
     let mut io =
-        AsyncAttachedTerminalFdLoopIo::new(driver.as_raw_fd(), driver_output.as_raw_fd(), None)
-            .unwrap();
+        AsyncAttachedTerminalFdLoopIo::new(driver.as_fd(), driver_output.as_fd(), None).unwrap();
     let lines = vec![format!("{}stale-tail-marker", "x".repeat(4096))];
     let first = io
         .write_styled_output_with_modes_bounded(
@@ -307,13 +303,12 @@ async fn async_fd_attached_terminal_io_invalidation_preserves_started_output() {
 #[tokio::test]
 async fn async_fd_attached_terminal_io_bounded_flush_does_not_wait_for_writability() {
     let (driver, _peer) = StdUnixStream::pair().unwrap();
-    let mut driver_output = driver.try_clone().unwrap();
+    let driver_output = driver.try_clone().unwrap();
     let mut io =
-        AsyncAttachedTerminalFdLoopIo::new(driver.as_raw_fd(), driver_output.as_raw_fd(), None)
-            .unwrap();
+        AsyncAttachedTerminalFdLoopIo::new(driver.as_fd(), driver_output.as_fd(), None).unwrap();
     let filler = vec![b'x'; 64 * 1024];
     loop {
-        match driver_output.write(&filler) {
+        match (&driver_output).write(&filler) {
             Ok(0) => panic!("socket output made no progress while filling"),
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -352,8 +347,7 @@ async fn async_fd_attached_terminal_io_completes_started_frame_before_newer_fram
     peer.set_read_timeout(Some(Duration::from_millis(200)))
         .unwrap();
     let mut io =
-        AsyncAttachedTerminalFdLoopIo::new(driver.as_raw_fd(), driver_output.as_raw_fd(), None)
-            .unwrap();
+        AsyncAttachedTerminalFdLoopIo::new(driver.as_fd(), driver_output.as_fd(), None).unwrap();
 
     let first = io
         .write_styled_output_with_modes_bounded(
@@ -392,8 +386,7 @@ async fn async_fd_attached_terminal_io_receipts_follow_partial_and_deferred_fram
     let (driver, _peer) = StdUnixStream::pair().unwrap();
     let driver_output = driver.try_clone().unwrap();
     let mut io =
-        AsyncAttachedTerminalFdLoopIo::new(driver.as_raw_fd(), driver_output.as_raw_fd(), None)
-            .unwrap();
+        AsyncAttachedTerminalFdLoopIo::new(driver.as_fd(), driver_output.as_fd(), None).unwrap();
 
     let first = io
         .write_owned_styled_output_with_modes_bounded_and_receipts(
@@ -438,8 +431,7 @@ async fn async_fd_attached_terminal_io_balances_keyboard_transitions_once() {
     peer.set_read_timeout(Some(Duration::from_millis(200)))
         .unwrap();
     let mut io =
-        AsyncAttachedTerminalFdLoopIo::new(driver.as_raw_fd(), driver_output.as_raw_fd(), None)
-            .unwrap();
+        AsyncAttachedTerminalFdLoopIo::new(driver.as_fd(), driver_output.as_fd(), None).unwrap();
     let enabled = AttachedTerminalOutputModes {
         enhanced_keyboard_reporting: true,
         ..AttachedTerminalOutputModes::default()
@@ -492,8 +484,7 @@ async fn async_fd_attached_terminal_io_commits_keyboard_push_after_full_prefix()
     peer.set_read_timeout(Some(Duration::from_millis(200)))
         .unwrap();
     let mut io =
-        AsyncAttachedTerminalFdLoopIo::new(driver.as_raw_fd(), driver_output.as_raw_fd(), None)
-            .unwrap();
+        AsyncAttachedTerminalFdLoopIo::new(driver.as_fd(), driver_output.as_fd(), None).unwrap();
     io.enter_presentation().await.unwrap();
     let enabled = AttachedTerminalOutputModes {
         enhanced_keyboard_reporting: true,
@@ -543,10 +534,9 @@ async fn async_fd_attached_terminal_io_commits_keyboard_push_after_full_prefix()
 #[tokio::test]
 async fn async_fd_attached_terminal_io_restore_is_bounded_by_backpressure() {
     let (driver, mut peer) = StdUnixStream::pair().unwrap();
-    let mut driver_output = driver.try_clone().unwrap();
+    let driver_output = driver.try_clone().unwrap();
     let mut io =
-        AsyncAttachedTerminalFdLoopIo::new(driver.as_raw_fd(), driver_output.as_raw_fd(), None)
-            .unwrap();
+        AsyncAttachedTerminalFdLoopIo::new(driver.as_fd(), driver_output.as_fd(), None).unwrap();
     io.enter_presentation().await.unwrap();
 
     peer.set_nonblocking(true).unwrap();
@@ -561,7 +551,7 @@ async fn async_fd_attached_terminal_io_restore_is_bounded_by_backpressure() {
     }
     let filler = vec![b'x'; 64 * 1024];
     loop {
-        match driver_output.write(&filler) {
+        match (&driver_output).write(&filler) {
             Ok(0) => panic!("socket output made no progress while filling"),
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -586,10 +576,9 @@ async fn async_fd_attached_terminal_io_restore_is_bounded_by_backpressure() {
 #[tokio::test]
 async fn async_fd_attached_terminal_io_drop_is_prompt_under_backpressure() {
     let (driver, mut peer) = StdUnixStream::pair().unwrap();
-    let mut driver_output = driver.try_clone().unwrap();
+    let driver_output = driver.try_clone().unwrap();
     let mut io =
-        AsyncAttachedTerminalFdLoopIo::new(driver.as_raw_fd(), driver_output.as_raw_fd(), None)
-            .unwrap();
+        AsyncAttachedTerminalFdLoopIo::new(driver.as_fd(), driver_output.as_fd(), None).unwrap();
     io.enter_presentation().await.unwrap();
 
     peer.set_nonblocking(true).unwrap();
@@ -604,7 +593,7 @@ async fn async_fd_attached_terminal_io_drop_is_prompt_under_backpressure() {
     }
     let filler = vec![b'x'; 64 * 1024];
     loop {
-        match driver_output.write(&filler) {
+        match (&driver_output).write(&filler) {
             Ok(0) => panic!("socket output made no progress while filling"),
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -613,15 +602,19 @@ async fn async_fd_attached_terminal_io_drop_is_prompt_under_backpressure() {
     }
 
     let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        drop(io);
-        drop(driver_output);
-        drop(driver);
-        let _ = dropped_tx.send(());
+    let dropped = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            drop(io);
+            let _ = dropped_tx.send(());
+        });
+        let result = dropped_rx.recv_timeout(Duration::from_millis(100));
+        if result.is_err() {
+            // Unblock a regressed writer before the scoped thread is joined.
+            let _ = peer.shutdown(std::net::Shutdown::Both);
+        }
+        result
     });
-    dropped_rx
-        .recv_timeout(Duration::from_millis(100))
-        .expect("drop-time presentation cleanup blocked on terminal output");
+    dropped.expect("drop-time presentation cleanup blocked on terminal output");
 }
 
 /// Verifies that the native async terminal endpoint reports pending input
@@ -635,8 +628,7 @@ async fn async_fd_attached_terminal_io_prioritizes_input_over_writable_output() 
     peer.write_all(b"x").unwrap();
 
     let mut io =
-        AsyncAttachedTerminalFdLoopIo::new(driver.as_raw_fd(), driver_output.as_raw_fd(), None)
-            .unwrap();
+        AsyncAttachedTerminalFdLoopIo::new(driver.as_fd(), driver_output.as_fd(), None).unwrap();
     let readiness = io.poll_readiness().await.unwrap();
 
     assert!(
@@ -659,8 +651,7 @@ async fn async_fd_attached_terminal_input_readiness_clears_after_read() {
     peer.write_all(b"x").unwrap();
 
     let mut io =
-        AsyncAttachedTerminalFdLoopIo::new(driver.as_raw_fd(), driver_output.as_raw_fd(), None)
-            .unwrap();
+        AsyncAttachedTerminalFdLoopIo::new(driver.as_fd(), driver_output.as_fd(), None).unwrap();
     let readiness = io.poll_input_readiness().await.unwrap();
     assert!(
         readiness
@@ -686,8 +677,7 @@ async fn async_fd_attached_terminal_input_readiness_ignores_writable_output() {
     let (driver, mut peer) = StdUnixStream::pair().unwrap();
     let driver_output = driver.try_clone().unwrap();
     let mut io =
-        AsyncAttachedTerminalFdLoopIo::new(driver.as_raw_fd(), driver_output.as_raw_fd(), None)
-            .unwrap();
+        AsyncAttachedTerminalFdLoopIo::new(driver.as_fd(), driver_output.as_fd(), None).unwrap();
 
     let idle = tokio::time::timeout(Duration::from_millis(1), io.poll_input_readiness()).await;
     assert!(idle.is_err(), "writable output should not wake input wait");

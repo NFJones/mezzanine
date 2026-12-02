@@ -9,7 +9,7 @@
 use super::HostClipboard;
 
 /// Cleanup owner for one client's best-effort, latest-value clipboard worker.
-pub(crate) struct ClipboardWorker {
+pub struct ClipboardWorker {
     sender: Option<tokio::sync::watch::Sender<Option<String>>>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -17,7 +17,7 @@ pub(crate) struct ClipboardWorker {
 impl ClipboardWorker {
     /// Starts the established clipboard adapter outside the terminal loop. Only
     /// a completed, independently validated effect should enter the sender.
-    pub(crate) fn new(clipboard: HostClipboard) -> Self {
+    pub fn new(clipboard: HostClipboard) -> Self {
         let (sender, mut receiver) = tokio::sync::watch::channel(None::<String>);
         let task = tokio::spawn(async move {
             while receiver.changed().await.is_ok() {
@@ -36,14 +36,14 @@ impl ClipboardWorker {
 
     /// Borrows the bounded latest-value queue without transferring cleanup
     /// ownership. Publishing replaces pending work; it does not confirm copying.
-    pub(crate) fn sender(&self) -> Option<&tokio::sync::watch::Sender<Option<String>>> {
+    pub fn sender(&self) -> Option<&tokio::sync::watch::Sender<Option<String>>> {
         self.sender.as_ref()
     }
 
     /// Disposes queued work and joins the async worker on explicit return. This
     /// does not await or cancel any backend operation already handed to blocking
     /// execution. Drop retains abortion responsibility if this wait is cancelled.
-    pub(crate) async fn shutdown(mut self) {
+    pub async fn shutdown(mut self) {
         self.sender.take();
         if let Some(task) = self.task.as_mut() {
             task.abort();

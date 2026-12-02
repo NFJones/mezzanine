@@ -19,8 +19,6 @@ use crate::host::terminal::{
 };
 use mez_mux::attached_client::{
     AttachedTerminalModeTransitions, AttachedTerminalOutputFrameState,
-    attached_terminal_enhanced_keyboard_reporting_frame,
-    attached_terminal_enter_presentation_frame, attached_terminal_restore_presentation_frame,
     encode_attached_terminal_output_update_frame_with_verified_size,
 };
 use mez_terminal::TerminalStyleSpan;
@@ -31,10 +29,9 @@ use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 use std::pin::Pin;
 use std::time::{Duration, Instant};
-use tokio::io::unix::AsyncFd;
 
-use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
-use rustix::io::{Errno, read as rustix_read, write as rustix_write};
+use mez_terminal_host::async_fd::{AsyncTerminalFds, TerminalReady};
+use mez_terminal_host::presentation::TerminalPresentation;
 
 /// Default maximum attached-terminal output bytes written in one flush pass.
 pub const DEFAULT_ATTACHED_TERMINAL_OUTPUT_WRITE_LIMIT_BYTES: usize = 64 * 1024;
@@ -45,8 +42,6 @@ const MIN_ATTACHED_TERMINAL_OUTPUT_WRITE_LIMIT_BYTES: usize = 8 * 1024;
 const ATTACHED_TERMINAL_OUTPUT_WRITE_RECOVERY_FLUSHES: u8 = 3;
 /// Flush duration that indicates the current output budget is too large.
 const ATTACHED_TERMINAL_OUTPUT_SLOW_FLUSH_THRESHOLD: Duration = Duration::from_millis(25);
-/// Maximum time cleanup may wait to emit terminal presentation reset bytes.
-const ATTACHED_TERMINAL_PRESENTATION_RESTORE_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// Boxed future returned by async terminal I/O trait methods.
 pub type AsyncTerminalIoFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
@@ -309,37 +304,13 @@ where
 /// Raw-mode ownership remains separate and should stay guarded by terminal
 /// raw-mode setup code at the attach boundary.
 #[derive(Debug)]
-pub struct AsyncAttachedTerminalFdLoopIo {
-    /// Stores the input value for this data structure.
-    ///
-    /// The field is part of structured state exchanged across this module
-    /// boundary and should remain aligned with the owning type invariant.
-    input: AsyncFd<AsyncTerminalRawFd>,
-    /// Stores the output value for this data structure.
-    ///
-    /// The field is part of structured state exchanged across this module
-    /// boundary and should remain aligned with the owning type invariant.
-    output: AsyncFd<AsyncTerminalRawFd>,
-    /// Stores the control value for this data structure.
-    ///
-    /// The field is part of structured state exchanged across this module
-    /// boundary and should remain aligned with the owning type invariant.
-    control: Option<AsyncFd<AsyncTerminalRawFd>>,
-    /// Stores the original flags value for this data structure.
-    ///
-    /// The field is part of structured state exchanged across this module
-    /// boundary and should remain aligned with the owning type invariant.
-    original_flags: Vec<(RawFd, OFlags)>,
+pub struct AsyncAttachedTerminalFdLoopIo<'fd> {
+    presentation: TerminalPresentation<'fd>,
     /// Stores the application keypad mode value for this data structure.
     ///
     /// The field is part of structured state exchanged across this module
     /// boundary and should remain aligned with the owning type invariant.
     application_keypad_mode: bool,
-    /// Whether Mez has fully committed one Kitty keyboard-stack push.
-    ///
-    /// This state changes when the complete transition prefix is accepted,
-    /// independently of the larger screen frame that follows it.
-    enhanced_keyboard_reporting_committed: bool,
     /// Stores the previous output frame value for this data structure.
     ///
     /// The field is part of structured state exchanged across this module
@@ -358,37 +329,18 @@ pub struct AsyncAttachedTerminalFdLoopIo {
     output_write_limit_bytes: usize,
     /// Consecutive completed flushes since the last output short write.
     completed_output_flushes_since_short_write: u8,
-    /// Stores the presentation active value for this data structure.
-    ///
-    /// The field is part of structured state exchanged across this module
-    /// boundary and should remain aligned with the owning type invariant.
-    presentation_active: bool,
-    /// Cleanup obligation armed before entry writes; retained across cancelled
-    /// or failed entry even when the entire entry frame did not complete.
-    presentation_entry_pending: bool,
 }
 
-impl AsyncAttachedTerminalFdLoopIo {
-    /// Creates a Tokio-backed attached-terminal endpoint from raw file
-    /// descriptors. The descriptors must remain valid for the lifetime of this
-    /// value.
-    pub fn new(input_fd: RawFd, output_fd: RawFd, control_fd: Option<RawFd>) -> Result<Self> {
-        let mut original_flags = Vec::new();
-        remember_original_flags(&mut original_flags, input_fd)?;
-        remember_original_flags(&mut original_flags, output_fd)?;
-        if let Some(control_fd) = control_fd {
-            remember_original_flags(&mut original_flags, control_fd)?;
-        }
-
+impl<'fd> AsyncAttachedTerminalFdLoopIo<'fd> {
+    /// Registers borrowed descriptors for the lifetime of the endpoint.
+    pub fn new(
+        input: BorrowedFd<'fd>,
+        output: BorrowedFd<'fd>,
+        control: Option<BorrowedFd<'fd>>,
+    ) -> Result<Self> {
         Ok(Self {
-            input: AsyncFd::new(AsyncTerminalRawFd { fd: input_fd })?,
-            output: AsyncFd::new(AsyncTerminalRawFd { fd: output_fd })?,
-            control: control_fd
-                .map(|fd| AsyncFd::new(AsyncTerminalRawFd { fd }))
-                .transpose()?,
-            original_flags,
+            presentation: TerminalPresentation::new(AsyncTerminalFds::new(input, output, control)?),
             application_keypad_mode: false,
-            enhanced_keyboard_reporting_committed: false,
             previous_output_frame: None,
             pending_output_frame: None,
             deferred_output_frame: None,
@@ -396,9 +348,16 @@ impl AsyncAttachedTerminalFdLoopIo {
             pending_output_invalidates_next_frame: false,
             output_write_limit_bytes: DEFAULT_ATTACHED_TERMINAL_OUTPUT_WRITE_LIMIT_BYTES,
             completed_output_flushes_since_short_write: 0,
-            presentation_active: false,
-            presentation_entry_pending: false,
         })
+    }
+
+    fn fds(&self) -> &AsyncTerminalFds<'fd> {
+        self.presentation.fds()
+    }
+
+    fn keyboard_transition(&self, modes: AttachedTerminalOutputModes) -> Option<bool> {
+        (modes.enhanced_keyboard_reporting != self.presentation.keyboard_reporting())
+            .then_some(modes.enhanced_keyboard_reporting)
     }
 
     /// Runs the readiness for operation for this subsystem.
@@ -440,9 +399,7 @@ impl AsyncAttachedTerminalFdLoopIo {
         } else {
             None
         };
-        let enhanced_keyboard_transition = (modes.enhanced_keyboard_reporting
-            != self.enhanced_keyboard_reporting_committed)
-            .then_some(modes.enhanced_keyboard_reporting);
+        let enhanced_keyboard_transition = self.keyboard_transition(modes);
         let transitions = AttachedTerminalModeTransitions {
             enhanced_keyboard_reporting: enhanced_keyboard_transition,
         };
@@ -454,7 +411,7 @@ impl AsyncAttachedTerminalFdLoopIo {
             modes,
             self.previous_output_frame.as_ref(),
             transitions,
-            read_attached_terminal_size(self.output.get_ref().fd)
+            read_attached_terminal_size(self.fds().output().as_raw_fd())
                 .ok()
                 .flatten(),
         );
@@ -484,9 +441,7 @@ impl AsyncAttachedTerminalFdLoopIo {
         } else {
             None
         };
-        let enhanced_keyboard_transition = (modes.enhanced_keyboard_reporting
-            != self.enhanced_keyboard_reporting_committed)
-            .then_some(modes.enhanced_keyboard_reporting);
+        let enhanced_keyboard_transition = self.keyboard_transition(modes);
         let transitions = AttachedTerminalModeTransitions {
             enhanced_keyboard_reporting: enhanced_keyboard_transition,
         };
@@ -498,7 +453,7 @@ impl AsyncAttachedTerminalFdLoopIo {
             modes,
             self.previous_output_frame.as_ref(),
             transitions,
-            read_attached_terminal_size(self.output.get_ref().fd)
+            read_attached_terminal_size(self.fds().output().as_raw_fd())
                 .ok()
                 .flatten(),
         );
@@ -570,7 +525,7 @@ impl AsyncAttachedTerminalFdLoopIo {
             let write_start = pending.written;
             let bytes = pending.bytes[write_start..write_end].to_vec();
             let attempted_bytes = bytes.len();
-            let Some(count) = write_some_nonblocking_fd(&self.output, &bytes)? else {
+            let Some(count) = self.fds().try_write(&bytes).map_err(output_write_error)? else {
                 short_write_observed = true;
                 return Ok(AttachedTerminalOutputFlushAttempt {
                     report: AsyncTerminalOutputWriteReport {
@@ -598,7 +553,7 @@ impl AsyncAttachedTerminalFdLoopIo {
                 }
             };
             if let Some(enabled) = committed_enhanced_keyboard_transition {
-                self.enhanced_keyboard_reporting_committed = enabled;
+                self.presentation.record_keyboard_transition(enabled);
             }
             bytes_written = bytes_written.saturating_add(count);
             let Some(pending) = self.pending_output_frame.as_ref() else {
@@ -779,30 +734,34 @@ struct DeferredAttachedTerminalOutputFrame {
 /// best-effort presentation reset. Callers should still prefer explicit
 /// `restore` so cleanup errors can be reported.
 #[derive(Debug)]
-pub struct AsyncAttachedTerminalPresentationGuard {
+pub struct AsyncAttachedTerminalPresentationGuard<'fd> {
     /// Stores the raw mode value for this data structure.
     ///
     /// The field is part of structured state exchanged across this module
     /// boundary and should remain aligned with the owning type invariant.
-    raw_mode: TerminalRawModeGuard,
+    raw_mode: TerminalRawModeGuard<'fd>,
     /// Stores the io value for this data structure.
     ///
     /// The field is part of structured state exchanged across this module
     /// boundary and should remain aligned with the owning type invariant.
-    io: AsyncAttachedTerminalFdLoopIo,
+    io: AsyncAttachedTerminalFdLoopIo<'fd>,
 }
 
-impl AsyncAttachedTerminalPresentationGuard {
+impl<'fd> AsyncAttachedTerminalPresentationGuard<'fd> {
     /// Enables raw mode and creates an async attached-terminal endpoint for the
     /// supplied foreground terminal file descriptors.
-    pub fn new(input_fd: RawFd, output_fd: RawFd, control_fd: Option<RawFd>) -> Result<Self> {
-        let raw_mode = TerminalRawModeGuard::enable(input_fd)?;
-        let io = AsyncAttachedTerminalFdLoopIo::new(input_fd, output_fd, control_fd)?;
+    pub fn new(
+        input: BorrowedFd<'fd>,
+        output: BorrowedFd<'fd>,
+        control: Option<BorrowedFd<'fd>>,
+    ) -> Result<Self> {
+        let raw_mode = TerminalRawModeGuard::enable(input)?;
+        let io = AsyncAttachedTerminalFdLoopIo::new(input, output, control)?;
         Ok(Self { io, raw_mode })
     }
 
     /// Returns the guarded async terminal endpoint.
-    pub fn io_mut(&mut self) -> &mut AsyncAttachedTerminalFdLoopIo {
+    pub fn io_mut(&mut self) -> &mut AsyncAttachedTerminalFdLoopIo<'fd> {
         &mut self.io
     }
 
@@ -823,36 +782,7 @@ impl AsyncAttachedTerminalPresentationGuard {
     }
 }
 
-impl Drop for AsyncAttachedTerminalFdLoopIo {
-    /// Runs the drop operation for this subsystem.
-    ///
-    /// The function keeps parsing, state changes, and error propagation in
-    /// the owning module so callers receive typed results instead of relying
-    /// on duplicated control-flow logic.
-    fn drop(&mut self) {
-        let output_fd = self.output.get_ref().fd;
-        if self.enhanced_keyboard_reporting_committed {
-            let _ = write_all_raw_fd_best_effort(
-                output_fd,
-                attached_terminal_enhanced_keyboard_reporting_frame(false),
-            );
-            self.enhanced_keyboard_reporting_committed = false;
-        }
-        if self.presentation_active || self.presentation_entry_pending {
-            let _ = write_all_raw_fd_best_effort(
-                output_fd,
-                attached_terminal_restore_presentation_frame(),
-            );
-            self.presentation_active = false;
-            self.presentation_entry_pending = false;
-        }
-        for (fd, flags) in &self.original_flags {
-            let _ = fcntl_setfl(borrow_async_raw_fd(*fd), *flags);
-        }
-    }
-}
-
-impl AsyncAttachedTerminalIo for AsyncAttachedTerminalFdLoopIo {
+impl AsyncAttachedTerminalIo for AsyncAttachedTerminalFdLoopIo<'_> {
     /// Runs the poll readiness operation for this subsystem.
     ///
     /// The function keeps parsing, state changes, and error propagation in
@@ -861,48 +791,7 @@ impl AsyncAttachedTerminalIo for AsyncAttachedTerminalFdLoopIo {
     fn poll_readiness<'a>(
         &'a mut self,
     ) -> AsyncTerminalIoFuture<'a, Vec<AttachedTerminalFdReadiness>> {
-        Box::pin(async move {
-            let input = &self.input;
-            let output = &self.output;
-            let control = self.control.as_ref();
-            tokio::select! {
-                biased;
-                result = input.readable() => {
-                    let _guard = result?;
-                    Ok(vec![Self::readiness_for(
-                        AttachedTerminalFdRole::Input,
-                        input.get_ref().fd,
-                        true,
-                        false,
-                    )])
-                }
-                result = async {
-                    match control {
-                        Some(control) => control.readable().await.map(Some),
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    let Some(guard) = result? else {
-                        return Ok(Vec::new());
-                    };
-                    Ok(vec![Self::readiness_for(
-                        AttachedTerminalFdRole::Control,
-                        guard.get_ref().get_ref().fd,
-                        true,
-                        false,
-                    )])
-                }
-                result = output.writable() => {
-                    let _guard = result?;
-                    Ok(vec![Self::readiness_for(
-                        AttachedTerminalFdRole::Output,
-                        output.get_ref().fd,
-                        false,
-                        true,
-                    )])
-                }
-            }
-        })
+        Box::pin(async move { Ok(vec![map_terminal_ready(self.fds().ready(true).await?)]) })
     }
 
     /// Runs the poll input readiness operation for this subsystem.
@@ -913,38 +802,7 @@ impl AsyncAttachedTerminalIo for AsyncAttachedTerminalFdLoopIo {
     fn poll_input_readiness<'a>(
         &'a mut self,
     ) -> AsyncTerminalIoFuture<'a, Vec<AttachedTerminalFdReadiness>> {
-        Box::pin(async move {
-            let input = &self.input;
-            let control = self.control.as_ref();
-            tokio::select! {
-                biased;
-                result = input.readable() => {
-                    let _guard = result?;
-                    Ok(vec![Self::readiness_for(
-                        AttachedTerminalFdRole::Input,
-                        input.get_ref().fd,
-                        true,
-                        false,
-                    )])
-                }
-                result = async {
-                    match control {
-                        Some(control) => control.readable().await.map(Some),
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    let Some(guard) = result? else {
-                        return Ok(Vec::new());
-                    };
-                    Ok(vec![Self::readiness_for(
-                        AttachedTerminalFdRole::Control,
-                        guard.get_ref().get_ref().fd,
-                        true,
-                        false,
-                    )])
-                }
-            }
-        })
+        Box::pin(async move { Ok(vec![map_terminal_ready(self.fds().ready(false).await?)]) })
     }
 
     /// Runs the read input operation for this subsystem.
@@ -959,17 +817,7 @@ impl AsyncAttachedTerminalIo for AsyncAttachedTerminalFdLoopIo {
                     "async attached terminal input read limit must be greater than zero",
                 ));
             }
-            loop {
-                let mut guard = self.input.readable().await?;
-                match guard.try_io(|inner| read_nonblocking_fd(inner.get_ref().fd, max_bytes)) {
-                    Ok(result) => {
-                        let bytes = result?;
-                        guard.clear_ready();
-                        return Ok(bytes);
-                    }
-                    Err(_would_block) => continue,
-                }
-            }
+            Ok(self.fds().read_input(max_bytes).await?)
         })
     }
 
@@ -991,8 +839,7 @@ impl AsyncAttachedTerminalIo for AsyncAttachedTerminalFdLoopIo {
                 let report = self.flush_pending_output_bounded(usize::MAX).await?;
                 bytes_written = bytes_written.saturating_add(report.bytes_written);
                 if report.is_partial() && report.bytes_written == 0 {
-                    let mut readiness = self.output.writable().await?;
-                    readiness.clear_ready();
+                    self.fds().wait_output_writable().await?;
                 }
             }
             Ok(bytes_written)
@@ -1098,7 +945,7 @@ impl AsyncAttachedTerminalIo for AsyncAttachedTerminalFdLoopIo {
     /// the owning module so callers receive typed results instead of relying
     /// on duplicated control-flow logic.
     fn terminal_size<'a>(&'a mut self) -> AsyncTerminalIoFuture<'a, Option<Size>> {
-        Box::pin(async move { read_attached_terminal_size(self.output.get_ref().fd) })
+        Box::pin(async move { read_attached_terminal_size(self.fds().output().as_raw_fd()) })
     }
 
     /// Runs the invalidate output frame operation for this subsystem.
@@ -1131,16 +978,7 @@ impl AsyncAttachedTerminalIo for AsyncAttachedTerminalFdLoopIo {
     /// the owning module so callers receive typed results instead of relying
     /// on duplicated control-flow logic.
     fn enter_presentation<'a>(&'a mut self) -> AsyncTerminalIoFuture<'a, ()> {
-        Box::pin(async move {
-            if self.presentation_active {
-                return Ok(());
-            }
-            self.presentation_entry_pending = true;
-            write_all_async_fd(&self.output, attached_terminal_enter_presentation_frame()).await?;
-            self.presentation_active = true;
-            self.presentation_entry_pending = false;
-            Ok(())
-        })
+        Box::pin(async move { self.presentation.enter().await.map_err(output_write_error) })
     }
 
     /// Runs the restore presentation operation for this subsystem.
@@ -1154,204 +992,33 @@ impl AsyncAttachedTerminalIo for AsyncAttachedTerminalFdLoopIo {
             self.deferred_output_frame = None;
             self.pending_output_invalidates_next_frame = false;
             self.previous_output_frame = None;
-            if !self.presentation_active
-                && !self.presentation_entry_pending
-                && !self.enhanced_keyboard_reporting_committed
+            match self
+                .presentation
+                .restore()
+                .await
+                .map_err(output_write_error)
             {
-                return Ok(());
-            }
-            let mut restore_bytes = Vec::new();
-            if self.enhanced_keyboard_reporting_committed {
-                restore_bytes
-                    .extend_from_slice(attached_terminal_enhanced_keyboard_reporting_frame(false));
-            }
-            if self.presentation_active || self.presentation_entry_pending {
-                restore_bytes.extend_from_slice(attached_terminal_restore_presentation_frame());
-            }
-            let restore = tokio::time::timeout(
-                ATTACHED_TERMINAL_PRESENTATION_RESTORE_TIMEOUT,
-                write_all_async_fd(&self.output, &restore_bytes),
-            )
-            .await;
-            self.presentation_active = false;
-            self.presentation_entry_pending = false;
-            self.enhanced_keyboard_reporting_committed = false;
-            match restore {
-                Ok(Ok(())) | Err(_) => Ok(()),
-                Ok(Err(error)) if attached_terminal_output_disconnected(&error) => Ok(()),
-                Ok(Err(error)) => Err(error),
+                Err(error) if attached_terminal_output_disconnected(&error) => Ok(()),
+                result => result,
             }
         })
     }
 }
 
-/// Carries Async Terminal Raw Fd state for this subsystem.
-///
-/// The type keeps related data explicit so callers can inspect and move
-/// structured runtime state without parsing display text.
-#[derive(Debug)]
-struct AsyncTerminalRawFd {
-    /// Stores the fd value for this data structure.
-    ///
-    /// The field is part of structured state exchanged across this module
-    /// boundary and should remain aligned with the owning type invariant.
-    fd: RawFd,
+fn map_terminal_ready(ready: TerminalReady) -> AttachedTerminalFdReadiness {
+    let (role, fd, readable, writable) = match ready {
+        TerminalReady::Input(fd) => (AttachedTerminalFdRole::Input, fd, true, false),
+        TerminalReady::Control(fd) => (AttachedTerminalFdRole::Control, fd, true, false),
+        TerminalReady::Output(fd) => (AttachedTerminalFdRole::Output, fd, false, true),
+    };
+    AsyncAttachedTerminalFdLoopIo::readiness_for(role, fd, readable, writable)
 }
 
-impl AsRawFd for AsyncTerminalRawFd {
-    /// Runs the as raw fd operation for this subsystem.
-    ///
-    /// The function keeps parsing, state changes, and error propagation in
-    /// the owning module so callers receive typed results instead of relying
-    /// on duplicated control-flow logic.
-    fn as_raw_fd(&self) -> RawFd {
-        self.fd
-    }
-}
-
-/// Runs the remember original flags operation for this subsystem.
-///
-/// The function keeps parsing, state changes, and error propagation in
-/// the owning module so callers receive typed results instead of relying
-/// on duplicated control-flow logic.
-fn remember_original_flags(flags: &mut Vec<(RawFd, OFlags)>, fd: RawFd) -> Result<()> {
-    if fd < 0 {
-        return Err(MezError::invalid_args(
-            "async attached terminal file descriptor is invalid",
-        ));
-    }
-    if flags.iter().any(|(known_fd, _)| *known_fd == fd) {
-        return Ok(());
-    }
-    let original = fcntl_getfl(borrow_async_raw_fd(fd)).map_err(io::Error::from)?;
-    if !original.contains(OFlags::NONBLOCK) {
-        fcntl_setfl(borrow_async_raw_fd(fd), original | OFlags::NONBLOCK)
-            .map_err(io::Error::from)?;
-    }
-    flags.push((fd, original));
-    Ok(())
-}
-
-/// Runs the borrow async raw fd operation for this subsystem.
-///
-/// The function keeps parsing, state changes, and error propagation in
-/// the owning module so callers receive typed results instead of relying
-/// on duplicated control-flow logic.
-fn borrow_async_raw_fd(fd: RawFd) -> BorrowedFd<'static> {
-    // SAFETY: The async terminal adapter validates descriptors before
-    // registering them and borrows each fd only for one immediate syscall.
-    unsafe { BorrowedFd::borrow_raw(fd) }
-}
-
-/// Runs the read nonblocking fd operation for this subsystem.
-///
-/// The function keeps parsing, state changes, and error propagation in
-/// the owning module so callers receive typed results instead of relying
-/// on duplicated control-flow logic.
-fn read_nonblocking_fd(fd: RawFd, max_bytes: usize) -> io::Result<Vec<u8>> {
-    let mut buffer = vec![0u8; max_bytes];
-    loop {
-        match rustix_read(borrow_async_raw_fd(fd), buffer.as_mut_slice()) {
-            Ok(count) => {
-                buffer.truncate(count);
-                return Ok(buffer);
-            }
-            Err(Errno::INTR) => continue,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                return Err(io::Error::from(io::ErrorKind::WouldBlock));
-            }
-            Err(error) => return Err(io::Error::from(error)),
-        }
-    }
-}
-
-/// Runs the write nonblocking fd operation for this subsystem.
-///
-/// The function keeps parsing, state changes, and error propagation in
-/// the owning module so callers receive typed results instead of relying
-/// on duplicated control-flow logic.
-fn write_nonblocking_fd(fd: RawFd, bytes: &[u8]) -> io::Result<usize> {
-    match rustix_write(borrow_async_raw_fd(fd), bytes) {
-        Ok(count) => Ok(count),
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-            Err(io::Error::from(io::ErrorKind::WouldBlock))
-        }
-        Err(error) => Err(io::Error::from(error)),
-    }
-}
-
-/// Attempts one output write without awaiting terminal writability.
-fn write_some_nonblocking_fd(
-    fd: &AsyncFd<AsyncTerminalRawFd>,
-    bytes: &[u8],
-) -> Result<Option<usize>> {
-    if bytes.is_empty() {
-        return Ok(Some(0));
-    }
-    match write_nonblocking_fd(fd.get_ref().fd, bytes) {
-        Ok(count) if count > 0 => Ok(Some(count)),
-        Ok(_) => Err(MezError::invalid_state(
-            "async attached terminal output write made no progress",
-        )),
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
-        Err(error) => Err(error.into()),
-    }
-}
-
-/// Runs the write all raw fd best effort operation for this subsystem.
-///
-/// The function keeps parsing, state changes, and error propagation in
-/// the owning module so callers receive typed results instead of relying
-/// on duplicated control-flow logic.
-fn write_all_raw_fd_best_effort(fd: RawFd, bytes: &[u8]) -> io::Result<()> {
-    let mut written = 0usize;
-    while written < bytes.len() {
-        match rustix_write(borrow_async_raw_fd(fd), &bytes[written..]) {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "attached terminal drop restore made no progress",
-                ));
-            }
-            Ok(count) => written = written.saturating_add(count),
-            Err(Errno::INTR) => continue,
-            Err(error) => return Err(io::Error::from(error)),
-        }
-    }
-    Ok(())
-}
-
-/// Runs the write all async fd operation for this subsystem.
-///
-/// The function keeps parsing, state changes, and error propagation in
-/// the owning module so callers receive typed results instead of relying
-/// on duplicated control-flow logic.
-async fn write_all_async_fd(fd: &AsyncFd<AsyncTerminalRawFd>, bytes: &[u8]) -> Result<()> {
-    let mut written = 0usize;
-    while written < bytes.len() {
-        let count = write_some_async_fd(fd, &bytes[written..]).await?;
-        written = written.saturating_add(count);
-    }
-    Ok(())
-}
-
-/// Writes one non-empty output chunk after Tokio reports output readiness.
-async fn write_some_async_fd(fd: &AsyncFd<AsyncTerminalRawFd>, bytes: &[u8]) -> Result<usize> {
-    if bytes.is_empty() {
-        return Ok(0);
-    }
-    loop {
-        let mut guard = fd.writable().await?;
-        match guard.try_io(|inner| write_nonblocking_fd(inner.get_ref().fd, bytes)) {
-            Ok(Ok(count)) if count > 0 => return Ok(count),
-            Ok(Ok(_)) => {
-                return Err(MezError::invalid_state(
-                    "async attached terminal output write made no progress",
-                ));
-            }
-            Ok(Err(error)) => return Err(error.into()),
-            Err(_would_block) => continue,
-        }
+fn output_write_error(error: io::Error) -> MezError {
+    if error.kind() == io::ErrorKind::WriteZero {
+        MezError::invalid_state("async attached terminal output write made no progress")
+    } else {
+        error.into()
     }
 }
 

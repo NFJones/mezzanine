@@ -207,13 +207,12 @@ async fn outbound_output_commit_requires_complete_exact_frame_evidence() {
 async fn outbound_output_commit_uses_production_fd_writer() {
     use crate::host::async_runtime::AsyncAttachedTerminalFdLoopIo;
     use std::io::Read;
-    use std::os::fd::AsRawFd;
+    use std::os::fd::AsFd;
     let (driver, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
     let driver_output = driver.try_clone().unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let mut writer =
-        AsyncAttachedTerminalFdLoopIo::new(driver.as_raw_fd(), driver_output.as_raw_fd(), None)
-            .unwrap();
+        AsyncAttachedTerminalFdLoopIo::new(driver.as_fd(), driver_output.as_fd(), None).unwrap();
     let lines = vec!["snapshot-marker".to_string()];
     commit_snapshot(
         &mut writer,

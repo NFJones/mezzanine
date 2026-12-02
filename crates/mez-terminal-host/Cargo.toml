@@ -1,0 +1,27 @@
+[package]
+name = "mez-terminal-host"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+categories.workspace = true
+description = "Local terminal I/O for Mezzanine"
+documentation.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+test-support = []
+
+[dependencies]
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "sync", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+mez-mux = { path = "../mez-mux", version = "0.5.1" }
+rustix = { version = "1.1", features = ["fs", "termios"] }
+tokio = { version = "1", features = ["net"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }

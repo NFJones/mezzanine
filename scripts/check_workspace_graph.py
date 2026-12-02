@@ -38,6 +38,7 @@ SIBLINGS = {
     "mez-managed-handoff": {"mez-core"},
     "mez-http": {"mez-agent"},
     "mez-host-platform": set(),
+    "mez-terminal-host": {"mez-mux"},
     "mez-inference": {"mez-http", "mez-agent"},
     "mez-mcp-transport": {"mez-agent", "mez-http", "mez-wire"},
     "mez-harness-install": {"mez-wire"},

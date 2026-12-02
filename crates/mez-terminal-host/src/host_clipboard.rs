@@ -1,4 +1,4 @@
-//! Product-owned host clipboard process adapters.
+//! Host clipboard process adapters for caller-selected clipboard effects.
 //!
 //! Generic paste-buffer state lives in `mez_mux::paste`; this module retains
 //! platform command discovery and host clipboard process execution.
@@ -44,7 +44,7 @@ enum HostClipboardCopyBackend {
     /// Uses the ordered command list until one command succeeds.
     Commands(Vec<HostClipboardCommand>),
     /// Uses a fixed function pointer.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     Function(fn(&str) -> bool),
 }
 
@@ -78,7 +78,7 @@ pub struct HostClipboardReadPlan {
     max_bytes: usize,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl HostClipboardReadPlan {
     /// Returns the total deadline shared by all ordered clipboard backends.
     pub const fn timeout(&self) -> Duration {
@@ -137,7 +137,7 @@ impl HostClipboard {
     }
 
     /// Returns a strategy that silently ignores copy and paste requests.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn disabled() -> Self {
         Self {
             copy: HostClipboardCopyBackend::Function(disabled_host_clipboard_copy),
@@ -152,11 +152,7 @@ impl HostClipboard {
     /// # Parameters
     /// - `copy`: The ordered copy commands that receive clipboard content on stdin.
     /// - `read`: The ordered paste commands whose stdout is read as clipboard text.
-    #[cfg(test)]
-    #[allow(
-        dead_code,
-        reason = "test-only adapter retained for focused boundary coverage"
-    )]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn commands(copy: Vec<HostClipboardCommand>, read: Vec<HostClipboardCommand>) -> Self {
         Self {
             copy: HostClipboardCopyBackend::Commands(copy),
@@ -191,8 +187,8 @@ impl HostClipboard {
     }
 
     /// Returns a strategy backed by explicit function pointers.
-    #[cfg(test)]
-    pub(crate) fn new(copy: fn(&str) -> bool, read: fn() -> Option<String>) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new(copy: fn(&str) -> bool, read: fn() -> Option<String>) -> Self {
         Self {
             copy: HostClipboardCopyBackend::Function(copy),
             read: HostClipboardReadBackend::Function(read),
@@ -216,7 +212,7 @@ impl HostClipboard {
     /// Only DISPLAY and XAUTHORITY are overridden; test function backends and
     /// independent client adapters remain unchanged. Rebinding replaces old
     /// values and read plans retain the environment of their adapter snapshot.
-    pub(crate) fn with_x11_environment(mut self, display: &str, authority: &Path) -> Self {
+    pub fn with_x11_environment(mut self, display: &str, authority: &Path) -> Self {
         let environment = vec![
             (OsString::from("DISPLAY"), OsString::from(display)),
             (
@@ -230,7 +226,7 @@ impl HostClipboard {
                     command.environment = environment.clone();
                 }
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             HostClipboardCopyBackend::Function(_) => {}
         }
         if let HostClipboardReadBackend::Commands(commands) = &mut self.read {
@@ -249,7 +245,7 @@ impl HostClipboard {
             HostClipboardCopyBackend::Commands(commands) => {
                 copy_to_host_clipboard_with_commands(content, commands)
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             HostClipboardCopyBackend::Function(copy) => copy(content),
         }
     }
@@ -293,7 +289,7 @@ impl fmt::Debug for HostClipboard {
 /// The function keeps parsing, state changes, and error propagation in
 /// the owning module so callers receive typed results instead of relying
 /// on duplicated control-flow logic.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn disabled_host_clipboard_copy(_: &str) -> bool {
     false
 }
@@ -303,7 +299,7 @@ fn disabled_host_clipboard_copy(_: &str) -> bool {
 /// The function keeps parsing, state changes, and error propagation in
 /// the owning module so callers receive typed results instead of relying
 /// on duplicated control-flow logic.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn disabled_host_clipboard_read() -> Option<String> {
     None
 }
@@ -342,10 +338,7 @@ impl HostClipboardCommand {
 /// The function keeps parsing, state changes, and error propagation in
 /// the owning module so callers receive typed results instead of relying
 /// on duplicated control-flow logic.
-pub(super) fn copy_to_host_clipboard_with_commands(
-    content: &str,
-    commands: &[HostClipboardCommand],
-) -> bool {
+fn copy_to_host_clipboard_with_commands(content: &str, commands: &[HostClipboardCommand]) -> bool {
     if commands.is_empty() {
         return false;
     }

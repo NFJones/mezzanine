@@ -11,10 +11,11 @@ use super::requests::{
     request_conditional_view_async, request_observer_resize_async,
 };
 use super::{
-    AsRawFd, AsyncAttachedTerminalIo, AsyncAttachedTerminalPresentationGuard,
-    AttachAnimationRefresh, AttachOrdinaryRenderRate, AttachTerminalSizeRefresh, ClientId,
-    MezError, Result, Size, UnixStream, io,
+    AsyncAttachedTerminalIo, AsyncAttachedTerminalPresentationGuard, AttachAnimationRefresh,
+    AttachOrdinaryRenderRate, AttachTerminalSizeRefresh, ClientId, MezError, Result, Size,
+    UnixStream, io,
 };
+use std::os::fd::AsFd;
 
 /// Runs the run control socket attached observer client operation for this subsystem.
 ///
@@ -28,8 +29,7 @@ pub(in crate::cli) async fn run_control_socket_attached_observer_client(
     client_size: Size,
     event_binding_token: String,
 ) -> Result<()> {
-    let input_fd = io::stdin().as_raw_fd();
-    let output_fd = io::stdout().as_raw_fd();
+    let (input, output) = (io::stdin(), io::stdout());
     let control_stream = stream.try_clone()?;
     control_stream.set_nonblocking(true)?;
     let mut control_stream = tokio::net::UnixStream::from_std(control_stream)?;
@@ -37,7 +37,7 @@ pub(in crate::cli) async fn run_control_socket_attached_observer_client(
         optional_control_socket_event_stream(control_socket_path, event_binding_token.as_str())?;
     let mut event_stream = event_stream.map(AttachedRuntimeEventStream::new);
     let mut terminal_guard =
-        AsyncAttachedTerminalPresentationGuard::new(input_fd, output_fd, None)?;
+        AsyncAttachedTerminalPresentationGuard::new(input.as_fd(), output.as_fd(), None)?;
     let run_result = run_attached_observer_client_loop_async(
         &mut control_stream,
         terminal_guard.io_mut(),
@@ -73,10 +73,9 @@ pub(in crate::cli) async fn run_iroh_attached_observer_client<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let input_fd = io::stdin().as_raw_fd();
-    let output_fd = io::stdout().as_raw_fd();
+    let (input, output) = (io::stdin(), io::stdout());
     let mut terminal_guard =
-        AsyncAttachedTerminalPresentationGuard::new(input_fd, output_fd, None)?;
+        AsyncAttachedTerminalPresentationGuard::new(input.as_fd(), output.as_fd(), None)?;
     let run_result = run_attached_observer_client_loop_async(
         stream,
         terminal_guard.io_mut(),

@@ -6,9 +6,8 @@
 
 use super::{
     BTreeMap, BorrowedFd, Errno, FramePillColorOverrides, MezError, MousePaneAgentSelectorCell,
-    MousePaneAgentStatusCell, MouseWindowActionFrameCell, OptionalActions, PaneStatusConfig, RawFd,
-    Result, Termios, WindowFrameAction, borrow_raw_fd, fcntl_getfl, tcgetattr, tcgetwinsize,
-    tcsetattr,
+    MousePaneAgentStatusCell, MouseWindowActionFrameCell, PaneStatusConfig, RawFd, Result,
+    WindowFrameAction, borrow_raw_fd, fcntl_getfl,
 };
 use crate::ui::readline::ReadlinePrompt;
 use mez_mux::copy::CopyPosition;
@@ -490,39 +489,20 @@ impl TerminalFdInterest {
 
 /// Restores a terminal file descriptor after temporarily enabling raw mode.
 #[derive(Debug)]
-pub struct TerminalRawModeGuard {
-    /// Stores the fd value for this data structure.
-    ///
-    /// The field is part of the structured state exchanged across this module
-    /// boundary and should remain aligned with the owning type invariant.
-    pub(super) fd: RawFd,
-    /// Stores the original value for this data structure.
-    ///
-    /// The field is part of structured state exchanged across this module
-    /// boundary and should remain aligned with the owning type invariant.
-    pub(super) original: Option<Termios>,
+pub struct TerminalRawModeGuard<'fd> {
+    inner: mez_terminal_host::fd::TerminalRawModeGuard<'fd>,
 }
 
-impl TerminalRawModeGuard {
+impl<'fd> TerminalRawModeGuard<'fd> {
     /// Runs the enable operation for this subsystem.
     ///
     /// The function keeps parsing, state changes, and error propagation in
     /// the owning module so callers receive typed results instead of relying
     /// on duplicated control-flow logic.
-    pub fn enable(fd: RawFd) -> Result<Self> {
-        if fd < 0 {
-            return Err(MezError::invalid_args(
-                "terminal raw mode file descriptor is invalid",
-            ));
-        }
-        let borrowed = borrow_raw_terminal_fd(fd);
-        let original = tcgetattr(borrowed).map_err(raw_mode_io_error)?;
-        let mut raw = original.clone();
-        raw.make_raw();
-        tcsetattr(borrowed, OptionalActions::Now, &raw).map_err(raw_mode_io_error)?;
+    pub fn enable(fd: BorrowedFd<'fd>) -> Result<Self> {
         Ok(Self {
-            fd,
-            original: Some(original),
+            inner: mez_terminal_host::fd::TerminalRawModeGuard::enable(fd)
+                .map_err(raw_mode_io_error)?,
         })
     }
 
@@ -532,26 +512,7 @@ impl TerminalRawModeGuard {
     /// the owning module so callers receive typed results instead of relying
     /// on duplicated control-flow logic.
     pub fn restore(&mut self) -> Result<()> {
-        let Some(original) = self.original.take() else {
-            return Ok(());
-        };
-        tcsetattr(
-            borrow_raw_terminal_fd(self.fd),
-            OptionalActions::Now,
-            &original,
-        )
-        .map_err(raw_mode_io_error)
-    }
-}
-
-impl Drop for TerminalRawModeGuard {
-    /// Runs the drop operation for this subsystem.
-    ///
-    /// The function keeps parsing, state changes, and error propagation in
-    /// the owning module so callers receive typed results instead of relying
-    /// on duplicated control-flow logic.
-    fn drop(&mut self) {
-        let _ = self.restore();
+        self.inner.restore().map_err(raw_mode_io_error)
     }
 }
 
@@ -746,14 +707,11 @@ pub fn poll_attached_terminal_fd_readiness(
 /// Reads the current terminal size from a terminal file descriptor.
 pub fn read_attached_terminal_size(fd: RawFd) -> Result<Option<Size>> {
     validate_terminal_size_fd(fd)?;
-    match tcgetwinsize(borrow_raw_terminal_fd(fd)) {
-        Ok(size) if size.ws_col > 0 && size.ws_row > 0 => {
-            Ok(Some(Size::new(size.ws_col, size.ws_row)?))
-        }
-        Ok(_) => Ok(None),
-        Err(Errno::NOTTY) => Ok(None),
-        Err(error) => Err(std::io::Error::from(error).into()),
-    }
+    Ok(
+        mez_terminal_host::fd::terminal_dimensions(borrow_raw_terminal_fd(fd))?
+            .map(|(cols, rows)| Size::new(cols, rows))
+            .transpose()?,
+    )
 }
 
 /// Runs the validate terminal size fd operation for this subsystem.

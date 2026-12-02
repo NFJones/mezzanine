@@ -950,15 +950,15 @@ async fn qualify_session_siblings(codec: crate::runtime::RuntimeIrohCompressionC
             // Commit the exact retained snapshot through the production fd
             // writer before forwarding its receipt. A disposable Unix endpoint
             // qualifies byte commitment, not visibility in a physical terminal.
-            use std::os::fd::AsRawFd;
+            use std::os::fd::AsFd;
             let (output, mut output_peer) = std::os::unix::net::UnixStream::pair().unwrap();
             let output_clone = output.try_clone().unwrap();
             output_peer
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             let mut terminal = crate::host::async_runtime::AsyncAttachedTerminalFdLoopIo::new(
-                output.as_raw_fd(),
-                output_clone.as_raw_fd(),
+                output.as_fd(),
+                output_clone.as_fd(),
                 None,
             )
             .unwrap();

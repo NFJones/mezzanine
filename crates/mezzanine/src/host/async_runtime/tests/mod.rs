@@ -62,7 +62,6 @@ use mez_mux::presentation::{AttachedTerminalOutputModes, ClientViewRole};
 use mez_mux::process::{PaneProcessLaunch, spawn_pane_process};
 use std::ffi::OsString;
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

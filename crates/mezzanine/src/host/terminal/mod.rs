@@ -13,7 +13,6 @@ use std::time::Duration;
 use rustix::fd::BorrowedFd;
 use rustix::fs::fcntl_getfl;
 use rustix::io::Errno;
-use rustix::termios::{OptionalActions, Termios, tcgetattr, tcgetwinsize, tcsetattr};
 
 use crate::error::{MezError, Result};
 use mez_terminal::{
@@ -21,13 +20,12 @@ use mez_terminal::{
     TerminalStyledLine, parse_sgr_mouse,
 };
 
-pub(crate) mod cadence;
+pub(crate) use mez_terminal_host::{cadence, clipboard_worker};
 /// Exposes the client loop module boundary.
 ///
 /// The nested module keeps its implementation details isolated while this
 /// declaration makes the boundary available to the crate.
 mod client_loop;
-pub(crate) mod clipboard_worker;
 /// Exposes the copy module boundary.
 ///
 /// The nested module keeps its implementation details isolated while this
@@ -38,11 +36,6 @@ mod copy;
 /// The nested module keeps its implementation details isolated while this
 /// declaration makes the boundary available to the crate.
 mod fd;
-/// Exposes the host clipboard adapter boundary.
-///
-/// The nested module keeps its implementation details isolated while this
-/// declaration makes the boundary available to the crate.
-mod host_clipboard;
 pub(crate) mod iroh_clipboard;
 pub(crate) mod iroh_health;
 pub(crate) mod iroh_pill;
@@ -101,7 +94,7 @@ pub use fd::{
     TerminalIrohStatusSlot, TerminalPaneFrameContext, TerminalRawModeGuard,
     read_attached_terminal_size,
 };
-pub use host_clipboard::{
+pub use mez_terminal_host::{
     DEFAULT_HOST_CLIPBOARD_READ_MAX_BYTES, DEFAULT_HOST_CLIPBOARD_READ_TIMEOUT, HostClipboard,
     HostClipboardCommand, HostClipboardReadPlan, read_host_clipboard_plan_async,
 };

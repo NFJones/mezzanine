@@ -19,10 +19,11 @@ use super::responses::{
     terminal_step_response_refresh_requirement,
 };
 use super::{
-    AsRawFd, AsyncAttachedTerminalIo, AsyncAttachedTerminalPresentationGuard,
-    AttachAnimationRefresh, AttachOrdinaryRenderRate, AttachTerminalSizeRefresh, ClientId,
-    MezError, Result, Size, UnixStream, decode_control_frame, io,
+    AsyncAttachedTerminalIo, AsyncAttachedTerminalPresentationGuard, AttachAnimationRefresh,
+    AttachOrdinaryRenderRate, AttachTerminalSizeRefresh, ClientId, MezError, Result, Size,
+    UnixStream, decode_control_frame, io,
 };
+use std::os::fd::AsFd;
 
 /// Runs the run control socket attached primary client operation for this subsystem.
 ///
@@ -36,15 +37,14 @@ pub(in crate::cli) async fn run_control_socket_attached_primary_client(
     client_size: Size,
     event_binding_token: String,
 ) -> Result<()> {
-    let input_fd = io::stdin().as_raw_fd();
-    let output_fd = io::stdout().as_raw_fd();
+    let (input, output) = (io::stdin(), io::stdout());
     let control_stream = stream.try_clone()?;
     control_stream.set_nonblocking(true)?;
     let mut control_stream = tokio::net::UnixStream::from_std(control_stream)?;
     let event_stream =
         optional_control_socket_event_stream(control_socket_path, event_binding_token.as_str())?;
     let mut terminal_guard =
-        AsyncAttachedTerminalPresentationGuard::new(input_fd, output_fd, None)?;
+        AsyncAttachedTerminalPresentationGuard::new(input.as_fd(), output.as_fd(), None)?;
     let run_result = run_control_socket_attached_primary_client_loop_async_with_runtime_events(
         &mut control_stream,
         terminal_guard.io_mut(),
@@ -76,10 +76,9 @@ pub(in crate::cli) async fn run_iroh_attached_primary_client<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let input_fd = io::stdin().as_raw_fd();
-    let output_fd = io::stdout().as_raw_fd();
+    let (input, output) = (io::stdin(), io::stdout());
     let mut terminal_guard =
-        AsyncAttachedTerminalPresentationGuard::new(input_fd, output_fd, None)?;
+        AsyncAttachedTerminalPresentationGuard::new(input.as_fd(), output.as_fd(), None)?;
     let run_result = run_iroh_attached_primary_client_loop_async_with_events(
         stream,
         terminal_guard.io_mut(),

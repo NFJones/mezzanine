@@ -9,8 +9,9 @@
 //! foreground restoration. This adapter does not launch brokers, pair identities,
 //! retry creation or negotiate pushed renders. Discovery precedes this owner.
 
-use super::{AsRawFd, AsyncAttachedTerminalPresentationGuard, MezError, Result, Size, io};
+use super::{AsyncAttachedTerminalPresentationGuard, MezError, Result, Size, io};
 use crate::cli::control_client::broker_attach::BrokerAttachment;
+use std::os::fd::AsFd;
 
 /// Drives the exact prepared attachment on stdin/stdout with retained cleanup.
 /// Signals retire only this consumed frontend. Backend clipboard work already
@@ -23,11 +24,9 @@ pub(super) async fn run(attachment: BrokerAttachment, size: Size) -> Result<()> 
         primary,
         x11,
     } = attachment;
-    let mut terminal = AsyncAttachedTerminalPresentationGuard::new(
-        io::stdin().as_raw_fd(),
-        io::stdout().as_raw_fd(),
-        None,
-    )?;
+    let (input, output) = (io::stdin(), io::stdout());
+    let mut terminal =
+        AsyncAttachedTerminalPresentationGuard::new(input.as_fd(), output.as_fd(), None)?;
     let result = if let Some(x11) = x11 {
         Box::pin(x11.prepared.run_broker_attachment(
             x11.opener,

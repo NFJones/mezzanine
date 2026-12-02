@@ -1081,13 +1081,13 @@ pub(super) fn build_foreground_attached_primary_client_service(
     primary_client_id: ClientId,
     client_size: Size,
 ) -> Result<AsyncRuntimeService> {
-    let input_fd = io::stdin().as_raw_fd();
-    let output_fd = io::stdout().as_raw_fd();
+    use std::os::fd::AsFd;
     Ok(AsyncRuntimeService::new(
         "attached-terminal-primary",
         async move {
+            let (input, output) = (io::stdin(), io::stdout());
             let mut terminal_guard =
-                AsyncAttachedTerminalPresentationGuard::new(input_fd, output_fd, None)?;
+                AsyncAttachedTerminalPresentationGuard::new(input.as_fd(), output.as_fd(), None)?;
             terminal_guard.enter_presentation().await?;
             let run_result = run_async_attached_terminal_client_service(
                 &handle,

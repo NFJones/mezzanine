@@ -2923,6 +2923,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mez-terminal-host"
+version = "0.5.1"
+dependencies = [
+ "libc",
+ "mez-mux",
+ "rustix",
+ "tokio",
+]
+
+[[package]]
 name = "mez-transcript-store"
 version = "0.5.1"
 dependencies = [
@@ -3015,6 +3025,7 @@ dependencies = [
  "mez-snapshot-store",
  "mez-sqlite",
  "mez-terminal",
+ "mez-terminal-host",
  "mez-transcript-store",
  "mez-usage-store",
  "mez-view-wire",

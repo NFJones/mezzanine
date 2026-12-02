@@ -7,7 +7,7 @@ use crate::host::terminal::{
 };
 use std::fs::File;
 use std::io::Write;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::net::UnixStream;
 
 fn pipe_pair() -> std::io::Result<(File, File)> {
@@ -36,15 +36,13 @@ fn attached_terminal_fd_rejects_negative_fd_and_empty_interest() {
     );
 }
 
-/// Verifies terminal raw mode rejects invalid fd before termios calls.
-///
-/// This regression scenario documents the behavior being protected so a
-/// failure points at a concrete contract change rather than an incidental
-/// implementation detail.
+/// The borrowed-descriptor API excludes invalid raw IDs; a real non-TTY
+/// descriptor must still preserve the product's termios error classification.
 #[test]
-fn terminal_raw_mode_rejects_invalid_fd_before_termios_calls() {
-    let error = TerminalRawModeGuard::enable(-1).unwrap_err();
-    assert_eq!(error.kind(), crate::error::MezErrorKind::InvalidArgs);
+fn terminal_raw_mode_rejects_non_tty_descriptor() {
+    let (socket, _peer) = UnixStream::pair().unwrap();
+    let error = TerminalRawModeGuard::enable(socket.as_fd()).unwrap_err();
+    assert_eq!(error.kind(), crate::error::MezErrorKind::Io);
 }
 
 /// Verifies attached terminal readiness reports readable input.
