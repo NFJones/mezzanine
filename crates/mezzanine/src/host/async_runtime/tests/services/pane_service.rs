@@ -1411,8 +1411,11 @@ async fn async_fish_dirty_draft_no_prompt_exit_discards_draft_and_restores_respo
         "command touch {}",
         mez_agent::shell::fish_quote(discarded_path.to_str().unwrap())
     );
+    // Redirection creates the file before stty runs. Publish the marker only
+    // after stty succeeds, and split it so the echoed input cannot match it.
+    const PARENT_PROBE_COMPLETE: &str = "__MEZ_ASYNC_FISH_PARENT_RESPONSIVE__";
     let fresh_input = format!(
-        "builtin printf '__MEZ_ASYNC_FISH_PARENT_RESPONSIVE__\\n'; command stty -a > {}\n",
+        "command stty -a > {}; and builtin printf '%s%s\\n' '__MEZ_ASYNC_FISH_PARENT_' 'RESPONSIVE__'\n",
         mez_agent::shell::fish_quote(executed_path.to_str().unwrap())
     );
     let mut service = test_service_with_shell(fixture_fish.to_str().unwrap());
@@ -1589,26 +1592,19 @@ async fn async_fish_dirty_draft_no_prompt_exit_discards_draft_and_restores_respo
             .await
             .unwrap();
         assert!(input.forwarded_bytes > 1);
-        let execution_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while !client_executed_path.is_file() {
-            assert!(
-                tokio::time::Instant::now() < execution_deadline,
-                "fresh Fish command did not execute after no-prompt exit"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
         let output_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             let screen = client_handle
                 .managed_shell_process_screen_text("%1")
                 .await
                 .unwrap();
-            if screen.contains("__MEZ_ASYNC_FISH_PARENT_RESPONSIVE__") {
+            if screen.lines().any(|line| line == PARENT_PROBE_COMPLETE) {
                 break;
             }
             assert!(
                 tokio::time::Instant::now() < output_deadline,
-                "fresh Fish command output was not ingested before shutdown: {screen:?}"
+                "fresh Fish terminal probe did not complete before shutdown (file exists={}): {screen:?}",
+                client_executed_path.is_file()
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -1708,15 +1704,16 @@ async fn async_fish_dirty_draft_no_prompt_exit_discards_draft_and_restores_respo
     );
     assert_eq!(actor_close.unwrap(), RuntimeLifecycleState::Stopping);
     let responsive_terminal_state = responsive_terminal_state.unwrap();
+    let terminal_fields = responsive_terminal_state
+        .split(|character: char| character.is_whitespace() || character == ';');
     assert!(
-        !responsive_terminal_state
-            .split(|character: char| character.is_whitespace() || character == ';')
-            .any(|field| field == "-echo"),
+        terminal_fields.clone().any(|field| field == "echo")
+            && !terminal_fields.clone().any(|field| field == "-echo"),
         "Fish parent terminal echo remained disabled after no-prompt exit: {responsive_terminal_state}"
     );
     let pane_text = pane_text.expect("capture Fish output before lifecycle stop");
     assert!(
-        pane_text.contains("__MEZ_ASYNC_FISH_PARENT_RESPONSIVE__"),
+        pane_text.lines().any(|line| line == PARENT_PROBE_COMPLETE),
         "returned Fish parent output remained hidden after no-prompt exit: {pane_text:?}"
     );
     assert!(
