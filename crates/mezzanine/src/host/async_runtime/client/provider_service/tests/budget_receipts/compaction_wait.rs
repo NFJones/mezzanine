@@ -136,9 +136,10 @@ async fn qualify(stop: bool, budget_first: Option<bool>) {
         socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
     });
     let drains: ProviderObservationDrains = Default::default();
-    let (handle, actor) =
+    let (handle, mut actor) =
         crate::host::async_runtime::AsyncRuntimeSessionActor::new(service, Default::default())
             .unwrap();
+    let history = actor.retain_history_workers_for_tests();
     let control = async {
         let mut dispatch = handle
             .claim_agent_compaction_task("%1".into(), generation)
@@ -307,12 +308,16 @@ async fn qualify(stop: bool, budget_first: Option<bool>) {
         (exercise, cleanup)
     };
     let ((exercise, cleanup), mut exit) = tokio::join!(control, actor.run());
+    // The actor can exit while its original transcript receipt workers still
+    // own the generated store. Observe those handles before deleting the root.
+    let history_joined = tokio::time::timeout(Duration::from_secs(10), history.join()).await;
     exit.service.terminate_all_pane_processes().unwrap();
     let known = store.budget_account(&member.root).unwrap().known;
     let outstanding: i64 = rusqlite::Connection::open(store.path()).unwrap().query_row(
         "SELECT COUNT(*) FROM (SELECT id FROM budget_attempts WHERE terminal=0 UNION SELECT attempt FROM budget_admissions WHERE retired_receipt IS NULL)", [], |row| row.get(0),
     ).unwrap();
     drop((exit, handle, drains));
+    history_joined.expect("original history must join").unwrap();
     if matches!(cleanup, Ok(Ok(()))) {
         root.cleanup();
     }
