@@ -7,9 +7,7 @@
 //! offsets. Selection state lives with the client-local prompt, not history.
 
 use super::{CopyPosition, MouseAction, Result, RuntimeSessionService};
-use mez_mux::presentation::ReadlinePromptRegion;
-use mez_mux::readline::ReadlineSourceProjection;
-use mez_mux::render::WrappedPromptLayout;
+use mez_mux::readline::{DraftSelectionView, ReadlineSourceProjection, draft_keyboard_endpoint};
 use std::sync::Arc;
 
 /// One exact draft selection using UTF-8 display endpoints.
@@ -33,92 +31,9 @@ pub(crate) struct DraftSelection {
     click: Option<(CopyPosition, u64)>,
 }
 
-/// Exact visible draft geometry and source, rebuilt without filesystem I/O.
-struct DraftView {
-    region: ReadlinePromptRegion,
-    layout: WrappedPromptLayout,
-    projection: Arc<ReadlineSourceProjection>,
-}
-
-impl DraftView {
-    /// Checks ordered source associations without scanning an entire draft for
-    /// every visible cell. Provisional completion ranges have no authority.
-    fn entered_cell(&self, cell: &mez_mux::render::PromptSourceSpan) -> bool {
-        let first = self
-            .projection
-            .spans
-            .partition_point(|span| span.display.end <= cell.input.start);
-        self.projection.spans[first..]
-            .iter()
-            .take_while(|span| span.display.start < cell.input.end)
-            .any(|span| span.source.is_some())
-    }
-
-    /// Requires an actual entered cell for a gesture start, never padding,
-    /// marker, continuation indentation or an unaccepted completion.
-    fn entered_at(&self, position: CopyPosition) -> bool {
-        if !self.contains(position) {
-            return false;
-        }
-        let row = position.line - self.region.row;
-        let column = position.column - self.region.column;
-        self.layout.source_spans.get(row).is_some_and(|spans| {
-            spans.iter().any(|cell| {
-                column >= cell.start && column < cell.start + cell.length && self.entered_cell(cell)
-            })
-        })
-    }
-
-    /// Maps a visible cell to a whole-grapheme display boundary. Outside drag
-    /// positions clamp to this draft's visible extent, not to another domain.
-    fn endpoint(&self, position: CopyPosition, end: bool) -> Option<usize> {
-        let row = position
-            .line
-            .saturating_sub(self.region.row)
-            .min(self.region.rows.saturating_sub(1));
-        let column = position.column.saturating_sub(self.region.column);
-        let spans = self.layout.source_spans.get(row)?;
-        let entered = spans
-            .iter()
-            .filter(|cell| self.entered_cell(cell))
-            .collect::<Vec<_>>();
-        let Some(first) = entered.first() else {
-            return spans
-                .iter()
-                .find(|cell| cell.length == 0)
-                .map(|cell| cell.input.start);
-        };
-        for cell in &entered {
-            if column < cell.start {
-                return Some(cell.input.start);
-            }
-            if column < cell.start + cell.length {
-                return Some(if end {
-                    cell.input.end
-                } else {
-                    cell.input.start
-                });
-            }
-        }
-        Some(
-            entered
-                .last()
-                .map_or(first.input.start, |cell| cell.input.end),
-        )
-    }
-
-    /// Tests membership in the actual editable rectangle, excluding decoration.
-    fn contains(&self, position: CopyPosition) -> bool {
-        position.line >= self.region.row
-            && position.line < self.region.row + self.region.rows
-            && position.column >= self.region.column
-            && position.column < self.region.column + self.region.columns
-    }
-}
-
 impl RuntimeSessionService {
     /// Captures the exact current editable rectangle and canonical source map.
-    fn draft_selection_view(&self, pane_id: &str) -> Option<DraftView> {
+    fn draft_selection_view(&self, pane_id: &str) -> Option<DraftSelectionView> {
         if self.presentation.primary_display_overlay.is_some()
             || self.presentation.primary_prompt_input.is_some()
             || self.external_editor_session_is_active(pane_id)
@@ -147,7 +62,7 @@ impl RuntimeSessionService {
             region.columns,
             region.rows,
         )?;
-        Some(DraftView {
+        Some(DraftSelectionView {
             region,
             layout,
             projection,
@@ -254,29 +169,8 @@ impl RuntimeSessionService {
         if let Some(input) = self.presentation.agent_prompt_inputs.get_mut(pane_id)
             && let Some(state) = input.draft_selection.as_mut()
         {
-            let text = &state.projection.display;
-            let mut boundaries = vec![0];
-            let mut offset = 0;
-            for grapheme in mez_terminal::terminal_graphemes(text) {
-                offset += grapheme.len();
-                boundaries.push(offset);
-            }
-            state.end = match action {
-                CopyModeKeyAction::MoveLeft | CopyModeKeyAction::MoveWordLeft => boundaries
-                    .iter()
-                    .copied()
-                    .take_while(|boundary| *boundary < state.end)
-                    .last()
-                    .unwrap_or(state.anchor),
-                CopyModeKeyAction::MoveRight | CopyModeKeyAction::MoveWordRight => boundaries
-                    .iter()
-                    .copied()
-                    .find(|boundary| *boundary > state.end)
-                    .unwrap_or(text.len()),
-                CopyModeKeyAction::Top | CopyModeKeyAction::LineStart => state.anchor,
-                CopyModeKeyAction::Bottom | CopyModeKeyAction::LineEnd => text.len(),
-                _ => state.end,
-            };
+            state.end =
+                draft_keyboard_endpoint(&state.projection.display, state.anchor, state.end, action);
         }
         Ok((true, None))
     }
@@ -403,23 +297,22 @@ impl RuntimeSessionService {
                 }
                 return Ok(Some((true, None)));
             }
-            let Some(start) = view.endpoint(position, false) else {
+            let endpoints = self
+                .presentation
+                .agent_prompt_inputs
+                .get(&pane_id)
+                .and_then(|input| input.draft_selection.as_ref())
+                .and_then(|state| view.drag_endpoints(position, &state.anchor_cell));
+            let Some((anchor, end)) = endpoints else {
                 if matches!(action, MouseAction::CopySelectionFinish(_)) {
                     self.clear_draft_selection(&pane_id);
                 }
                 return Ok(Some((true, None)));
             };
-            let end = view.endpoint(position, true).unwrap_or(start);
             if let Some(input) = self.presentation.agent_prompt_inputs.get_mut(&pane_id)
                 && let Some(state) = input.draft_selection.as_mut()
             {
-                if start < state.anchor_cell.start {
-                    state.anchor = state.anchor_cell.end;
-                    state.end = start;
-                } else {
-                    state.anchor = state.anchor_cell.start;
-                    state.end = end;
-                }
+                (state.anchor, state.end) = (anchor, end);
                 state.dragging = !matches!(action, MouseAction::CopySelectionFinish(_));
             }
             if matches!(action, MouseAction::CopySelectionFinish(_)) {
@@ -455,20 +348,14 @@ impl RuntimeSessionService {
                     })
             });
         let word = matches!(action, MouseAction::CopyWord(_)) || repeated;
-        let mut selected = anchor..anchor;
-        if word {
-            let display = &view.projection.display;
-            let start = display[..anchor]
-                .char_indices()
-                .rev()
-                .find(|(_, ch)| ch.is_whitespace())
-                .map_or(0, |(at, ch)| at + ch.len_utf8());
-            let end = display[anchor..]
-                .char_indices()
-                .find(|(_, ch)| ch.is_whitespace())
-                .map_or(display.len(), |(at, _)| anchor + at);
-            selected = start..end;
-        }
+        let selected = if word {
+            let Some(range) = view.word_range(anchor) else {
+                return Ok(Some((true, None)));
+            };
+            range
+        } else {
+            anchor..anchor
+        };
         let conversation = self
             .agent_shell_store()
             .get(&pane_id)

@@ -21,22 +21,8 @@ use std::sync::{Arc, Mutex};
 
 use super::AGENT_PROMPT_TEXT_PREFIX;
 use super::types::{ReadlinePrompt, ReadlinePromptKind};
-use mez_mux::readline::{ReadlineOutcome, ReadlinePromptMode};
+use mez_mux::readline::{ReadlineOutcome, ReadlinePromptMode, ReadlinePromptRenderSnapshot};
 use mez_mux::selector::SelectorShadowHint;
-use unicode_width::UnicodeWidthStr;
-
-/// One immutable prompt presentation computed from a single shadow-hint result.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ReadlinePromptRenderSnapshot {
-    /// Complete prompt text including any transient shadow hint.
-    pub(crate) text: String,
-    /// Cursor column in terminal display cells.
-    pub(crate) cursor_column: usize,
-    /// Shadow hint start and width in terminal display cells.
-    pub(crate) shadow_hint_columns: Option<(usize, usize)>,
-    /// Entered-source associations for this exact display, absent during search.
-    pub(crate) source: Option<Arc<mez_mux::readline::ReadlineSourceProjection>>,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ReadlinePromptRenderSnapshotKey {
@@ -251,57 +237,16 @@ impl ReadlinePrompt {
         key: &ReadlinePromptRenderSnapshotKey,
         filesystem_snapshot: &AsyncFilesystemSelectorSnapshot,
     ) -> ReadlinePromptRenderSnapshot {
-        if let Some(search) = key.rendered_reverse_search.as_ref() {
-            return ReadlinePromptRenderSnapshot {
-                text: search.clone(),
-                cursor_column: self.state.reverse_search_cursor_column().unwrap_or(0),
-                shadow_hint_columns: None,
-                source: None,
-            };
-        }
-        let line = self.state.buffer.line();
-        let hint = self
-            .shadow_hint(filesystem_snapshot)
-            .filter(|hint| hint.insert_at <= line.len() && line.is_char_boundary(hint.insert_at));
-        let rendered_line = hint
-            .as_ref()
-            .and_then(|hint| {
-                self.state
-                    .buffer
-                    .rendered_line_with_insert(hint.insert_at, &hint.text)
-            })
-            .unwrap_or_else(|| key.rendered_line.clone());
-        let shadow_hint_columns = hint.as_ref().map(|hint| {
-            let start = UnicodeWidthStr::width(self.prefix())
-                .saturating_add(self.state.buffer.rendered_columns_before(hint.insert_at));
-            (start, UnicodeWidthStr::width(hint.text.as_str()))
-        });
-        let source = self
-            .state
-            .buffer
-            .source_projection(
-                hint.as_ref()
-                    .map(|hint| (hint.insert_at, hint.text.as_str())),
-            )
-            .map(|mut projection| {
-                let prefix = self.prefix();
-                for span in &mut projection.spans {
-                    span.display.start += prefix.len();
-                    span.display.end += prefix.len();
-                }
-                projection.display.insert_str(0, prefix);
-                Arc::new(projection)
-            });
-        ReadlinePromptRenderSnapshot {
-            text: format!("{}{}", self.prefix(), rendered_line),
-            cursor_column: UnicodeWidthStr::width(self.prefix()).saturating_add(
-                self.state
-                    .buffer
-                    .rendered_columns_before(self.state.buffer.cursor()),
-            ),
-            shadow_hint_columns,
-            source,
-        }
+        let hint = key
+            .rendered_reverse_search
+            .is_none()
+            .then(|| self.shadow_hint(filesystem_snapshot))
+            .flatten();
+        self.state.render_snapshot(
+            self.prefix(),
+            hint.as_ref()
+                .map(|hint| (hint.insert_at, hint.text.as_str())),
+        )
     }
 
     #[cfg(test)]

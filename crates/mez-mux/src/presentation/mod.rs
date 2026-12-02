@@ -800,7 +800,7 @@ mod window_plan;
 pub use window_plan::*;
 
 mod focus_label;
-pub use focus_label::{FocusLabelScope, focus_label_region};
+pub use focus_label::{FocusLabelScope, FocusSnapshot, focus_label_region, paint_focus_label};
 
 /// Style applied to a rendered frame row when styled terminal output is used.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

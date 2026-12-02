@@ -44,6 +44,31 @@ pub enum ReadlineDecodedInput {
     BracketedPasteRejected(ReadlineBracketedPasteRejection),
 }
 
+/// Frames paste text for the readline decoder without applying input.
+pub fn readline_paste_bytes(content: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(content.len().saturating_add(12));
+    append_paste_frame(&mut bytes, content);
+    bytes
+}
+
+fn append_paste_frame(output: &mut Vec<u8>, content: &str) {
+    output.extend_from_slice(BRACKETED_PASTE_START);
+    output.extend_from_slice(content.as_bytes());
+    output.extend_from_slice(BRACKETED_PASTE_END);
+}
+
+impl ReadlineDecodedInput {
+    /// Re-encodes an accepted item for later prompt input in the original order.
+    /// Rejected paste is diagnostic evidence, not input to replay.
+    pub fn append_terminal_bytes(self, output: &mut Vec<u8>) {
+        match self {
+            Self::Sequence(sequence) => output.extend_from_slice(&sequence),
+            Self::BracketedPaste(content) => append_paste_frame(output, &content),
+            Self::BracketedPasteRejected(_) => (),
+        }
+    }
+}
+
 /// Framing state of the decoder's bracketed-paste machine.
 ///
 /// Falling back to ordinary decoding as soon as a payload is rejected is unsafe:

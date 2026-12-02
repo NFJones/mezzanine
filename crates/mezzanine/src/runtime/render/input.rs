@@ -359,7 +359,7 @@ impl RuntimeSessionService {
         let mut prompt_input = Vec::with_capacity(decoded_input.len());
         for decoded in decoded_input {
             if clipboard_requested {
-                append_deferred_readline_input(&mut deferred_clipboard_input, decoded);
+                decoded.append_terminal_bytes(&mut deferred_clipboard_input);
                 continue;
             }
             match decoded {
@@ -1379,16 +1379,5 @@ impl RuntimeSessionService {
             self.presentation.settings.terminal_agent_wrap_column_cap,
         )?;
         self.set_agent_prompt_display_output(pane_id, display_output)
-    }
-}
-
-/// Re-encodes one decoded prompt item for ordered replay after clipboard I/O.
-fn append_deferred_readline_input(output: &mut Vec<u8>, input: ReadlineDecodedInput) {
-    match input {
-        ReadlineDecodedInput::Sequence(sequence) => output.extend_from_slice(&sequence),
-        ReadlineDecodedInput::BracketedPaste(content) => {
-            output.extend_from_slice(&super::paste::runtime_readline_paste_bytes(&content));
-        }
-        ReadlineDecodedInput::BracketedPasteRejected(_) => {}
     }
 }

@@ -9,18 +9,8 @@ use crate::host::terminal::{TerminalClientLoopConfig, render_focus_label};
 use mez_mux::layout::Window;
 use mez_mux::presentation::{
     FocusLabelScope, PresentationRegion, RenderedClientView, WindowPresentationPlan,
-    focus_label_region,
+    focus_label_region, paint_focus_label,
 };
-
-/// Reports intersection of two absolute cell rectangles.
-fn intersects(a: PresentationRegion, b: PresentationRegion) -> bool {
-    !a.is_empty()
-        && !b.is_empty()
-        && a.row < b.row.saturating_add(b.rows)
-        && b.row < a.row.saturating_add(a.rows)
-        && a.column < b.column.saturating_add(b.columns)
-        && b.column < a.column.saturating_add(a.columns)
-}
 
 impl RuntimeSessionService {
     /// Paints live identities without touching pane screens, geometry or hits.
@@ -91,7 +81,7 @@ impl RuntimeSessionService {
             };
             region.columns =
                 u16::try_from(mez_mux::render::char_count(&pill.text)).unwrap_or(u16::MAX);
-            if painted.iter().any(|other| intersects(region, *other)) {
+            if painted.iter().any(|other| region.intersects(*other)) {
                 continue;
             }
             if self.presentation.primary_prompt_input.is_some()
@@ -105,15 +95,12 @@ impl RuntimeSessionService {
                     view.authoritative_size,
                 );
                 if layout.visible_items.iter().any(|item| {
-                    intersects(
-                        region,
-                        PresentationRegion {
-                            row: item.row,
-                            column: layout.column,
-                            columns: layout.width,
-                            rows: 1,
-                        },
-                    )
+                    region.intersects(PresentationRegion {
+                        row: item.row,
+                        column: layout.column,
+                        columns: layout.width,
+                        rows: 1,
+                    })
                 }) {
                     continue;
                 }
@@ -135,7 +122,7 @@ impl RuntimeSessionService {
                     rows: u16::try_from(rows).unwrap_or(u16::MAX),
                     columns: u16::try_from(prompt.columns).unwrap_or(u16::MAX),
                 };
-                if intersects(region, protected) {
+                if region.intersects(protected) {
                     continue;
                 }
             }
@@ -146,7 +133,7 @@ impl RuntimeSessionService {
             else {
                 continue;
             };
-            paint_pill(line, spans, usize::from(region.column), &pill);
+            paint_focus_label(line, spans, usize::from(region.column), &pill);
             if region.contains(
                 u16::try_from(view.cursor_row).unwrap_or(u16::MAX),
                 u16::try_from(view.cursor_column).unwrap_or(u16::MAX),
@@ -158,44 +145,6 @@ impl RuntimeSessionService {
         }
         presentation_ids
     }
-}
-
-/// Replaces only pill cells while blanking cut wide-glyph halves in place.
-/// The existing slice helpers also remove styles from synthesized boundary
-/// blanks; following content never shifts left when a glyph is cut.
-fn paint_pill(
-    line: &mut String,
-    spans: &mut Vec<mez_terminal::TerminalStyleSpan>,
-    column: usize,
-    pill: &mez_terminal::TerminalStyledLine,
-) {
-    use mez_mux::render::{char_count, fit_width, line_slice, line_slice_style_spans};
-    let end = column.saturating_add(char_count(&pill.text));
-    let width = char_count(line).max(end);
-    let mut output_spans = line_slice_style_spans(line, spans, 0, column);
-    output_spans.extend(
-        pill.style_spans
-            .iter()
-            .map(|span| mez_terminal::TerminalStyleSpan {
-                start: column.saturating_add(span.start),
-                ..*span
-            }),
-    );
-    output_spans.extend(
-        line_slice_style_spans(line, spans, end, width.saturating_sub(end))
-            .into_iter()
-            .map(|span| mez_terminal::TerminalStyleSpan {
-                start: end.saturating_add(span.start),
-                ..span
-            }),
-    );
-    *line = format!(
-        "{}{}{}",
-        fit_width(&line_slice(line, 0, column), column),
-        pill.text,
-        line_slice(line, end, width)
-    );
-    *spans = output_spans;
 }
 
 #[cfg(test)]
@@ -279,43 +228,6 @@ mod tests {
             pane.size
         );
         assert_eq!(shown.authoritative_size, expired.authoritative_size);
-    }
-
-    /// Cutting a wide glyph must blank its uncovered half without shifting the
-    /// following text or retaining the cut glyph's rendition.
-    #[test]
-    fn zen_focus_composition_wide_boundary_preserves_cells_and_styles() {
-        use mez_terminal::{GraphicRendition, TerminalStyleSpan, TerminalStyledLine};
-        let bold = GraphicRendition {
-            bold: true,
-            ..GraphicRendition::default()
-        };
-        for (column, expected) in [(0, "x Z"), (1, " xZ")] {
-            let mut line = "界Z".to_string();
-            let mut spans = vec![TerminalStyleSpan {
-                start: 0,
-                length: 3,
-                rendition: bold,
-            }];
-            let pill = TerminalStyledLine {
-                text: "x".to_string(),
-                copy_text: None,
-                copy_source: None,
-                presentation: None,
-                style_spans: Vec::new(),
-            };
-            paint_pill(&mut line, &mut spans, column, &pill);
-            assert_eq!(line, expected);
-            assert_eq!(mez_mux::render::char_count(&line), 3);
-            assert_eq!(
-                spans,
-                vec![TerminalStyleSpan {
-                    start: 2,
-                    length: 1,
-                    rendition: bold
-                }]
-            );
-        }
     }
 
     /// Group transitions paint the top-left identity, while pane transitions
@@ -987,25 +899,5 @@ mod tests {
         let _ = view(&mut service, &primary);
         assert!(service.prepare_pane_status_provider_refreshes(4).is_empty());
         service.terminate_all_pane_processes().unwrap();
-    }
-
-    /// Rectangle boundary contact alone is not intersection.
-    #[test]
-    fn zen_focus_composition_rectangle_boundaries() {
-        let region = PresentationRegion {
-            row: 0,
-            column: 0,
-            columns: 5,
-            rows: 1,
-        };
-        assert!(intersects(region, region));
-        assert!(!intersects(
-            region,
-            PresentationRegion {
-                column: 5,
-                ..region
-            }
-        ));
-        assert!(!intersects(region, PresentationRegion { row: 1, ..region }));
     }
 }

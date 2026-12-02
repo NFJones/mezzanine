@@ -8,6 +8,7 @@ use mez_core::{IdFactory, PaneId, WindowId};
 
 pub use mez_terminal::TerminalSize as Size;
 
+mod divider_drag;
 /// Exposes the sizing module boundary.
 ///
 /// The nested module keeps its implementation details isolated while this
@@ -34,6 +35,7 @@ mod types;
 /// declaration makes the boundary available to the crate.
 mod window;
 
+pub use divider_drag::DividerDrag;
 pub use sizing::{
     EVEN_GRID_TARGET_COLUMNS, EVEN_GRID_TARGET_ROWS, even_layout_minimum_pane_size,
     new_window_pane_size, split_size, validate_pane_size,

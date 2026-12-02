@@ -1,8 +1,7 @@
 //! Runtime render paste helpers.
 //!
-//! This module owns readline paste framing and executes mux-selected paste
-//! sources through product prompt or pane-input adapters. Host clipboard reads
-//! remain product I/O while deterministic source precedence belongs to mux.
+//! Executes mux-selected paste sources through product prompt or pane-input
+//! adapters. Host clipboard reads and live input delivery remain product I/O.
 
 use super::{
     AgentShellVisibility, ClipboardPasteSource, ClipboardPasteSourceKind, EventKind,
@@ -12,18 +11,7 @@ use super::{
 use crate::runtime::{
     HostClipboardEvent, HostClipboardPasteTarget, RenderInvalidationReason, RuntimeTransition,
 };
-
-/// Wraps pasted text for the readline decoder as one bracketed-paste payload.
-///
-/// # Parameters
-/// - `content`: Plain text paste content.
-pub(super) fn runtime_readline_paste_bytes(content: &str) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(content.len().saturating_add(12));
-    bytes.extend_from_slice(b"\x1b[200~");
-    bytes.extend_from_slice(content.as_bytes());
-    bytes.extend_from_slice(b"\x1b[201~");
-    bytes
-}
+use mez_mux::readline::readline_paste_bytes;
 
 impl RuntimeSessionService {
     /// Runs the paste most recent buffer to active pane operation for this subsystem.
@@ -83,7 +71,7 @@ impl RuntimeSessionService {
         source: ClipboardPasteSource,
         queue_for_adapter: bool,
     ) -> Result<bool> {
-        let paste_bytes = runtime_readline_paste_bytes(source.content());
+        let paste_bytes = readline_paste_bytes(source.content());
         if self.presentation.primary_prompt_input.is_some() {
             return self.apply_primary_prompt_input(
                 primary_client_id,
@@ -260,7 +248,7 @@ impl RuntimeSessionService {
             } => {
                 let mut pasted = false;
                 if let Some(source) = source {
-                    let paste_bytes = runtime_readline_paste_bytes(source.content());
+                    let paste_bytes = readline_paste_bytes(source.content());
                     pasted |= self.apply_attached_agent_prompt_input_for_pane(
                         &client_id,
                         &pane_id,

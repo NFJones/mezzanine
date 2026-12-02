@@ -1,6 +1,6 @@
 //! Mouse, command binding, config report, prompt, history, and placement records.
 
-use super::{AgentShellVisibility, AgentTurnState, PaneGeometry, SplitDirection};
+use super::{AgentShellVisibility, AgentTurnState, SplitDirection};
 use crate::ui::readline::{ReadlineInputDecoder, ReadlinePrompt};
 use mez_mux::copy::CopyPosition;
 
@@ -47,81 +47,7 @@ pub(crate) struct RuntimeMouseClickState {
     pub clicked_at_unix_ms: u64,
 }
 
-/// Carries Mouse Resize Drag State state for this subsystem.
-///
-/// The type keeps related data explicit so callers can inspect and move
-/// structured runtime state without parsing display text.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum MouseResizeDragState {
-    /// Represents the Vertical case for this enumeration.
-    ///
-    /// Callers use this variant to describe one explicit state or command path
-    /// without relying on stringly typed status values.
-    Vertical {
-        /// Stores the min column value for this data structure.
-        ///
-        /// The field is part of structured state exchanged across this module
-        /// boundary and should remain aligned with the owning type invariant.
-        min_column: u16,
-        /// Stores the max column value for this data structure.
-        ///
-        /// The field is part of structured state exchanged across this module
-        /// boundary and should remain aligned with the owning type invariant.
-        max_column: u16,
-        /// Stores the left indices value for this data structure.
-        ///
-        /// The field is part of structured state exchanged across this module
-        /// boundary and should remain aligned with the owning type invariant.
-        left_indices: Vec<usize>,
-        /// Stores the right indices value for this data structure.
-        ///
-        /// The field is part of structured state exchanged across this module
-        /// boundary and should remain aligned with the owning type invariant.
-        right_indices: Vec<usize>,
-        /// Stores the geometries value for this data structure.
-        ///
-        /// The field is part of structured state exchanged across this module
-        /// boundary and should remain aligned with the owning type invariant.
-        geometries: Vec<PaneGeometry>,
-    },
-    /// Represents the Horizontal case for this enumeration.
-    ///
-    /// Callers use this variant to describe one explicit state or command path
-    /// without relying on stringly typed status values.
-    Horizontal {
-        /// Stores the min row value for this data structure.
-        ///
-        /// The field is part of structured state exchanged across this module
-        /// boundary and should remain aligned with the owning type invariant.
-        min_row: u16,
-        /// Stores the max row value for this data structure.
-        ///
-        /// The field is part of structured state exchanged across this module
-        /// boundary and should remain aligned with the owning type invariant.
-        max_row: u16,
-        /// Stores the row offset value for this data structure.
-        ///
-        /// The field is part of structured state exchanged across this module
-        /// boundary and should remain aligned with the owning type invariant.
-        row_offset: u16,
-        /// Stores the top indices value for this data structure.
-        ///
-        /// The field is part of structured state exchanged across this module
-        /// boundary and should remain aligned with the owning type invariant.
-        top_indices: Vec<usize>,
-        /// Stores the bottom indices value for this data structure.
-        ///
-        /// The field is part of structured state exchanged across this module
-        /// boundary and should remain aligned with the owning type invariant.
-        bottom_indices: Vec<usize>,
-        /// Stores the geometries value for this data structure.
-        ///
-        /// The field is part of structured state exchanged across this module
-        /// boundary and should remain aligned with the owning type invariant.
-        geometries: Vec<PaneGeometry>,
-    },
-}
-
+pub(crate) use mez_mux::layout::DividerDrag as MouseResizeDragState;
 pub(crate) use mez_settings::frames::RuntimeCommandBinding;
 
 /// Identifies runtime subsystem families affected by one prepared configuration change.

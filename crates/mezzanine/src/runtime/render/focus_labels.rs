@@ -12,20 +12,10 @@ use super::{
     current_unix_millis,
 };
 use mez_core::ids::{ClientId, PaneId, WindowGroupId, WindowId};
+use mez_mux::presentation::FocusLabelScope;
 use mez_mux::session::{ClientRole, ClientState};
 
-/// Stable visible focus chain for one attached primary at a mutation boundary.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct RuntimeZenFocusSnapshot {
-    /// Monotonic navigation revision used only to deduplicate nested hooks.
-    revision: u64,
-    /// Active group when the repaired navigation chain remains valid.
-    group_id: Option<WindowGroupId>,
-    /// Active window when the repaired navigation chain remains valid.
-    window_id: Option<WindowId>,
-    /// Active pane when the repaired navigation chain remains valid.
-    pane_id: Option<PaneId>,
-}
+pub(crate) use mez_mux::presentation::FocusSnapshot as RuntimeZenFocusSnapshot;
 
 /// All attached-primary focus snapshots captured before one mutation.
 pub(crate) type RuntimeZenFocusSnapshots =
@@ -215,51 +205,49 @@ impl RuntimePresentationComponent {
         }) {
             state.pane = None;
         }
-        if before.group_id == after.group_id
-            && before.window_id == after.window_id
-            && before.pane_id == after.pane_id
-        {
+        let Some(scope) = before.changed_scope(after) else {
             return false;
-        }
+        };
 
         state.group = None;
         state.window = None;
         state.pane = None;
         state.next_presentation_id = state.next_presentation_id.saturating_add(1).max(1);
         let presentation_id = state.next_presentation_id;
-        if before.group_id != after.group_id {
-            state.group = after.group_id.clone().map(|group_id| RuntimeZenFocusLabel {
-                presentation_id,
-                target: RuntimeZenFocusLabelTarget::Group(group_id),
-                group_id: after.group_id.clone(),
-                window_id: after.window_id.clone(),
-                duration_ms,
-                expires_at_unix_ms: None,
-            });
-            state.window = None;
-            state.pane = None;
-        } else if before.window_id != after.window_id {
-            state.window = after
-                .window_id
-                .clone()
-                .map(|window_id| RuntimeZenFocusLabel {
+        match scope {
+            FocusLabelScope::Group => {
+                state.group = after.group_id.clone().map(|group_id| RuntimeZenFocusLabel {
                     presentation_id,
-                    target: RuntimeZenFocusLabelTarget::Window(window_id),
+                    target: RuntimeZenFocusLabelTarget::Group(group_id),
                     group_id: after.group_id.clone(),
                     window_id: after.window_id.clone(),
                     duration_ms,
                     expires_at_unix_ms: None,
                 });
-            state.pane = None;
-        } else if before.pane_id != after.pane_id {
-            state.pane = after.pane_id.clone().map(|pane_id| RuntimeZenFocusLabel {
-                presentation_id,
-                target: RuntimeZenFocusLabelTarget::Pane(pane_id),
-                group_id: after.group_id.clone(),
-                window_id: after.window_id.clone(),
-                duration_ms,
-                expires_at_unix_ms: None,
-            });
+            }
+            FocusLabelScope::Window => {
+                state.window = after
+                    .window_id
+                    .clone()
+                    .map(|window_id| RuntimeZenFocusLabel {
+                        presentation_id,
+                        target: RuntimeZenFocusLabelTarget::Window(window_id),
+                        group_id: after.group_id.clone(),
+                        window_id: after.window_id.clone(),
+                        duration_ms,
+                        expires_at_unix_ms: None,
+                    });
+            }
+            FocusLabelScope::Pane => {
+                state.pane = after.pane_id.clone().map(|pane_id| RuntimeZenFocusLabel {
+                    presentation_id,
+                    target: RuntimeZenFocusLabelTarget::Pane(pane_id),
+                    group_id: after.group_id.clone(),
+                    window_id: after.window_id.clone(),
+                    duration_ms,
+                    expires_at_unix_ms: None,
+                });
+            }
         }
         client_state.presentation_revision = client_state.presentation_revision.saturating_add(1);
         true

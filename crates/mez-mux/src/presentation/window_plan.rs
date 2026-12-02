@@ -99,6 +99,16 @@ impl PresentationRegion {
         self.columns == 0 || self.rows == 0
     }
 
+    /// Tests overlap in absolute cells. Adjacent and empty regions do not overlap.
+    pub fn intersects(self, other: Self) -> bool {
+        !self.is_empty()
+            && !other.is_empty()
+            && self.row < other.row.saturating_add(other.rows)
+            && other.row < self.row.saturating_add(self.rows)
+            && self.column < other.column.saturating_add(other.columns)
+            && other.column < self.column.saturating_add(self.columns)
+    }
+
     /// Returns whether an absolute terminal cell is inside the region.
     pub fn contains(self, row: u16, column: u16) -> bool {
         row >= self.row

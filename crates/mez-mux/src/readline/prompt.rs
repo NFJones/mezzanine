@@ -6,11 +6,27 @@
 //! Product crates remain responsible for prefixes, completion candidates, and
 //! selector presentation.
 
+use std::sync::Arc;
+
 use super::{
-    ReadlineBuffer, ReadlineDraft, ReadlineEdit, ReadlineOutcome, apply_readline_terminal_input,
-    readline_input_is_ctrl_r, readline_input_is_ctrl_shift_r,
+    ReadlineBuffer, ReadlineDraft, ReadlineEdit, ReadlineOutcome, ReadlineSourceProjection,
+    apply_readline_terminal_input, readline_input_is_ctrl_r, readline_input_is_ctrl_shift_r,
 };
 use crate::{MuxError, Result};
+use unicode_width::UnicodeWidthStr;
+
+/// Display values and entered-source associations for one exact prompt state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadlinePromptRenderSnapshot {
+    /// Complete prompt text including any transient shadow hint.
+    pub text: String,
+    /// Cursor column in terminal display cells.
+    pub cursor_column: usize,
+    /// Shadow hint start and width in terminal display cells.
+    pub shadow_hint_columns: Option<(usize, usize)>,
+    /// Entered-source associations for this exact display, absent during search.
+    pub source: Option<Arc<ReadlineSourceProjection>>,
+}
 
 /// Editing behavior selected by the product prompt adapter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +109,49 @@ impl ReadlinePromptState {
             unicode_width::UnicodeWidthStr::width("(reverse-i-search'")
                 .saturating_add(unicode_width::UnicodeWidthStr::width(search.query.as_str())),
         )
+    }
+
+    /// Shapes a prompt from the current buffer, a caller-selected prefix, and
+    /// an optional provisional insertion. No completion discovery occurs here.
+    pub fn render_snapshot(
+        &self,
+        prefix: &str,
+        hint: Option<(usize, &str)>,
+    ) -> ReadlinePromptRenderSnapshot {
+        if let Some(text) = self.rendered_reverse_search() {
+            return ReadlinePromptRenderSnapshot {
+                text,
+                cursor_column: self.reverse_search_cursor_column().unwrap_or(0),
+                shadow_hint_columns: None,
+                source: None,
+            };
+        }
+        let hint = hint.filter(|(at, _)| self.buffer.line().is_char_boundary(*at));
+        let rendered = hint
+            .and_then(|(at, text)| self.buffer.rendered_line_with_insert(at, text))
+            .unwrap_or_else(|| self.buffer.rendered_line());
+        let prefix_width = UnicodeWidthStr::width(prefix);
+        let shadow_hint_columns = hint.map(|(at, text)| {
+            (
+                prefix_width.saturating_add(self.buffer.rendered_columns_before(at)),
+                UnicodeWidthStr::width(text),
+            )
+        });
+        let source = self.buffer.source_projection(hint).map(|mut projection| {
+            for span in &mut projection.spans {
+                span.display.start += prefix.len();
+                span.display.end += prefix.len();
+            }
+            projection.display.insert_str(0, prefix);
+            Arc::new(projection)
+        });
+        ReadlinePromptRenderSnapshot {
+            text: format!("{prefix}{rendered}"),
+            cursor_column: prefix_width
+                .saturating_add(self.buffer.rendered_columns_before(self.buffer.cursor())),
+            shadow_hint_columns,
+            source,
+        }
     }
 
     /// Applies reverse-search input before product selector policy runs.

@@ -2421,10 +2421,7 @@ impl RuntimePresentationComponent {
         baseline_view: RenderedClientView,
         baseline_border_cells: Vec<MouseBorderCell>,
     ) {
-        let initial_geometries = match &state {
-            MouseResizeDragState::Vertical { geometries, .. }
-            | MouseResizeDragState::Horizontal { geometries, .. } => geometries.clone(),
-        };
+        let initial_geometries = state.baseline().to_vec();
         if self.mouse_resize_drag_baseline_view.is_none() {
             self.mouse_resize_drag_baseline_view = Some(std::sync::Arc::new(baseline_view));
             self.mouse_resize_drag_baseline_border_cells = baseline_border_cells;
