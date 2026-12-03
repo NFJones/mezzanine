@@ -145,8 +145,16 @@ same runner. Doctests, managed shells, Xvfb, and release-load jobs stay separate
 The runner requires a named outcome matching discovery for every discovered
 case, including ignores. Failed jobs, malformed events, timeouts, and incomplete
 censuses fail the workspace run; tests are not retried. Build and execution
-share a 20-minute deadline. A failed run prints the location of its stdout and
-stderr receipts under `target/`; successful runs remove those receipts.
+share a 20-minute deadline. Elapsed-time progress on stderr marks build,
+discovery, execution, verification, and cleanup. A failed or interrupted run
+prints the location of its receipts under `target/`; successful runs remove
+those receipts.
+
+On interrupt, termination, hangup, or timeout, the runner stops launching work
+and terminates its owned process groups. Linux also adopts and reaps orphaned
+descendants, including those that start a new session, before reporting success.
+macOS process-group cleanup cannot reach descendants that detach from their
+group. A forced kill of the wrapper itself cannot run its cleanup handlers.
 
 ### Historical warm-profile benchmark
 

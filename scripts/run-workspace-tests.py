@@ -2,6 +2,7 @@
 """Run the locked workspace suite using Cargo's launch context and bounded libtest batches."""
 
 import concurrent.futures
+import ctypes
 import json
 import math
 import os
@@ -10,14 +11,15 @@ import signal
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 
 
 JSON_FLAGS = ['-Z', 'unstable-options', '--format', 'json']
 ROOT = Path(__file__).resolve().parent.parent
 MAX_LOG_BYTES = 16 * 1024 * 1024
-STOP = threading.Event()
+MAX_CARGO_BYTES = 64 * 1024 * 1024
+STARTED = time.monotonic()
+STOP_SIGNAL = None
 # These fixtures failed during parallel qualification. They retain their
 # original deadlines and assertions, but do not overlap other harnesses.
 SERIAL_PRODUCT_CASES = frozenset({
@@ -33,6 +35,27 @@ class RunError(Exception):
 def require(ok, message):
     if not ok:
         raise RunError(message)
+
+
+def log(stage, message):
+    try:
+        print(f'[workspace-tests +{time.monotonic() - STARTED:.1f}s] {stage}: {message}',
+              file=sys.stderr, flush=True)
+    except OSError:
+        # A disconnected log consumer must not prevent process retirement.
+        pass
+
+
+def request_stop(signum, _frame):
+    # A Python signal can interrupt the main thread inside a lock or print.
+    # Don't take a lock or perform I/O here.
+    global STOP_SIGNAL
+    if STOP_SIGNAL is None:
+        STOP_SIGNAL = signum
+
+
+def running(deadline):
+    return STOP_SIGNAL is None and time.monotonic() < deadline
 
 
 def unique_object(pairs):
@@ -132,6 +155,65 @@ def group_exists(pid):
     return True
 
 
+def become_subreaper():
+    """On Linux, keep orphaned test descendants under this runner's ownership."""
+    if sys.platform != 'linux':
+        return False
+    # Fail before starting Cargo if this host cannot provide Linux custody.
+    Path('/proc/thread-self/children').read_text()
+    prctl = ctypes.CDLL(None, use_errno=True).prctl
+    prctl.argtypes = [ctypes.c_int, *([ctypes.c_ulong] * 4)]
+    prctl.restype = ctypes.c_int
+    if prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+        errno = ctypes.get_errno()
+        raise OSError(errno, os.strerror(errno))
+    return True
+
+
+def reap_adopted_children():
+    """Retire this run's Linux children after all worker threads have joined.
+
+    Each adoption is owned by the kernel. Only this thread reaps now, so a
+    listed child cannot lose its PID and be replaced before it is signaled.
+    Killing a child can adopt another generation; only ECHILD proves done.
+    """
+    signaled = set()
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        deadline = time.monotonic() + 2
+        while True:
+            try:
+                while True:
+                    pid, _ = os.waitpid(-1, os.WNOHANG)
+                    if not pid:
+                        break
+                    signaled.discard(pid)
+            except ChildProcessError:
+                return
+            if time.monotonic() >= deadline:
+                break
+            for pid in map(int, Path('/proc/thread-self/children').read_text().split()):
+                if sig == signal.SIGTERM and pid in signaled:
+                    continue
+                if pid not in signaled:
+                    log('cleanup', f'retiring remaining child PID {pid}')
+                try:
+                    os.kill(pid, sig)
+                    signaled.add(pid)
+                except ProcessLookupError:
+                    pass
+            time.sleep(0.025)
+    raise RunError('owned Linux descendants did not retire within the cleanup deadline')
+
+
+def reap_group_children(pid):
+    # Call only after Popen has collected the group leader's exit status.
+    try:
+        while os.waitpid(-pid, os.WNOHANG)[0]:
+            pass
+    except ChildProcessError:
+        pass
+
+
 def stop_group(child):
     # Start each command in a private process group. Never signal by name or
     # assume this can reach descendants that created a new session themselves.
@@ -142,7 +224,8 @@ def stop_group(child):
             break
         end = time.monotonic() + grace
         while time.monotonic() < end:
-            child.poll()
+            if child.poll() is not None:
+                reap_group_children(child.pid)
             if not group_exists(child.pid):
                 break
             time.sleep(0.05)
@@ -157,7 +240,7 @@ def run_harness(launch, flags, path, deadline):
     env = {**captured, 'RUSTC_BOOTSTRAP': '1'}
     env.pop('RUST_TEST_THREADS', None)
     with path.open('wb') as output, path.with_suffix('.err').open('wb') as errors:
-        require(not STOP.is_set() and time.monotonic() < deadline, 'test run cancelled or timed out')
+        require(running(deadline), 'test run cancelled or timed out')
         child = subprocess.Popen([exe, *JSON_FLAGS, *flags], cwd=cwd, env=env,
                                  stdin=subprocess.DEVNULL, stdout=output, stderr=errors,
                                  start_new_session=True)
@@ -165,14 +248,15 @@ def run_harness(launch, flags, path, deadline):
             while True:
                 require(all(os.fstat(f.fileno()).st_size <= MAX_LOG_BYTES for f in (output, errors)),
                         f'{path.name}: test output exceeded limit')
-                require(not STOP.is_set() and time.monotonic() < deadline,
+                require(running(deadline),
                         f'{path.name}: test run cancelled or timed out')
                 rc = child.poll()
                 if rc is not None:
+                    reap_group_children(child.pid)
                     require(not group_exists(child.pid), f'{path.name}: surviving process group')
                     require(rc == 0, f'{path.name}: libtest exited {rc}')
                     break
-                STOP.wait(0.025)
+                time.sleep(0.025)
         finally:
             if child.returncode is None or group_exists(child.pid):
                 stop_group(child)
@@ -189,20 +273,41 @@ def cargo_launches(deadline):
     env = dict(os.environ, TMPDIR=os.path.realpath('/tmp'))
     env.pop('RUSTC_BOOTSTRAP', None)
     env.pop('RUST_TEST_THREADS', None)
+    require(running(deadline), 'Cargo cancelled or timed out')
     child = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE,
                              stdin=subprocess.DEVNULL, start_new_session=True)
+    raw = bytearray()
     try:
+        fd = child.stdout.fileno()
+        os.set_blocking(fd, False)
         while True:
-            require(not STOP.is_set() and time.monotonic() < deadline, 'Cargo cancelled or timed out')
-            try:
-                raw, _ = child.communicate(timeout=0.25)
+            require(running(deadline), 'Cargo cancelled or timed out')
+            rc = child.poll()
+            # Drain after observing Cargo exit so its last records are included.
+            # A detached descendant can keep the write end open indefinitely.
+            for _ in range(64):
+                try:
+                    chunk = os.read(fd, 65536)
+                except BlockingIOError:
+                    break
+                if not chunk:
+                    break
+                raw.extend(chunk)
+                require(len(raw) <= MAX_CARGO_BYTES, 'Cargo launch output exceeded limit')
+            else:
+                continue
+            if rc is not None:
+                reap_group_children(child.pid)
+                require(rc == 0, f'Cargo launch discovery exited {rc}')
+                require(not group_exists(child.pid), 'surviving Cargo process group')
                 break
-            except subprocess.TimeoutExpired:
-                pass
-        require(child.returncode == 0, f'Cargo launch discovery exited {child.returncode}')
+            time.sleep(0.025)
     finally:
-        if child.returncode is None or group_exists(child.pid):
-            stop_group(child)
+        try:
+            if child.returncode is None or group_exists(child.pid):
+                stop_group(child)
+        finally:
+            child.stdout.close()
 
     builds = {}
     launches = []
@@ -253,6 +358,7 @@ def suite(launches, out, deadline):
     lane = min(4, max(1, slots // 7)) if slots >= 2 else 0
     workers = min(4, max(1, (slots - lane) // 6))
     product_threads = min(6, (slots - lane) // workers)
+    log('discovery', f'listing tests in {len(launches)} Cargo harnesses')
     inventory = []
     for index, (identity, launch) in enumerate(launches):
         found = discovery(run_harness(launch, ['--list'], out / f'{index:02}-list.jsonl', deadline))
@@ -264,6 +370,8 @@ def suite(launches, out, deadline):
     product_cases = inventory[product][2]
     serial_cases = sorted(SERIAL_PRODUCT_CASES.intersection(product_cases)) if slots > 1 else []
     parallel_cases = product_cases.keys() - set(serial_cases)
+    log('discovery', f'{sum(len(found) for _, _, found in inventory)} cases found, '
+        f'{sum(sum(found.values()) for _, _, found in inventory)} ignored')
 
     def execute(i, part, names, threads, filtered):
         identity, launch, found = inventory[i]
@@ -276,6 +384,8 @@ def suite(launches, out, deadline):
             times = outcomes(rows, {n: found[n] for n in names}, len(found) - len(names))
         except RunError as exc:
             raise RunError(f'{identity[2]} batch {part}: {exc}') from exc
+        log('test', f'{identity[2]} batch {part:02}: {len(times)} passed, '
+            f'{len(names) - len(times)} ignored')
         return len(times), len(names) - len(times)
 
     def execute_product():
@@ -285,7 +395,7 @@ def suite(launches, out, deadline):
                 'invalid product partition')
 
         def batch(item):
-            if STOP.is_set() or time.monotonic() >= deadline:
+            if not running(deadline):
                 return 'product batch cancelled or timed out'
             try:
                 return execute(product, *item, product_threads, len(parts) > 1 or bool(serial_cases))
@@ -302,7 +412,7 @@ def suite(launches, out, deadline):
     failures = []
 
     def collect(fn, *args):
-        if not STOP.is_set() and time.monotonic() < deadline:
+        if running(deadline):
             try:
                 results.append(fn(*args))
             except (RunError, OSError, subprocess.TimeoutExpired) as exc:
@@ -317,6 +427,8 @@ def suite(launches, out, deadline):
 
     early = [i for i, (identity, _, _) in enumerate(inventory)
              if i > product and identity[1:] == (('test',), 'foreground_cli')]
+    log('execution', f'product: {workers} harness slot(s) × {product_threads} test thread(s); '
+        f'overlap lane: {lane} test thread(s)')
     if lane:
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             pending = pool.submit(execute_product)
@@ -327,16 +439,21 @@ def suite(launches, out, deadline):
         for i in range(product):
             collect(one, i, 1)
         collect_product(execute_product())
-    for i in range(product + 1, len(inventory)):
-        if not lane or i not in early:
-            collect(one, i, max(1, lane))
+    remaining = [i for i in range(product + 1, len(inventory)) if not lane or i not in early]
+    if remaining and running(deadline):
+        log('execution', f'running {len(remaining)} remaining harnesses without overlap')
+    for i in remaining:
+        collect(one, i, max(1, lane))
     if serial_cases:
+        if running(deadline):
+            log('execution', f'running {len(serial_cases)} timing-sensitive cases serially')
         collect(execute, product, 32, serial_cases, 1, True)
-    require(not STOP.is_set() and time.monotonic() < deadline, 'workspace tests cancelled or timed out')
+    require(running(deadline), 'workspace tests cancelled or timed out')
     require(not failures, '\n'.join(failures))
+    log('verification', 'checking complete workspace census')
     passed, ignored = map(sum, zip(*results))
     require(passed + ignored == sum(len(found) for _, _, found in inventory), 'incomplete workspace census')
-    print(f'{len(inventory)} harnesses: {passed} passed, {ignored} ignored')
+    return len(inventory), passed, ignored
 
 
 def main():
@@ -346,19 +463,36 @@ def main():
         return 0
     require(len(sys.argv) == 1, 'this runner always selects the complete workspace suite')
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(sig, lambda *_: STOP.set())
+        signal.signal(sig, request_stop)
     deadline = time.monotonic() + 1200
     target = ROOT / 'target'
     target.mkdir(exist_ok=True)
     out = Path(tempfile.mkdtemp(prefix='workspace-tests-', dir=target))
+    failures = []
     try:
-        suite(cargo_launches(deadline), out, deadline)
+        subreaper = become_subreaper()
+        try:
+            log('build', 'building the locked workspace and collecting Cargo harness launches')
+            result = suite(cargo_launches(deadline), out, deadline)
+        finally:
+            log('cleanup', 'checking for remaining owned processes')
+            if subreaper:
+                try:
+                    reap_adopted_children()
+                except (RunError, OSError) as exc:
+                    failures.append(f'cleanup: {exc}')
     except (RunError, OSError, subprocess.TimeoutExpired) as exc:
-        print(f'Workspace tests failed: {exc}\nTest receipts retained in {out}', file=sys.stderr)
-        return 1
+        failures.insert(0, str(exc))
+    if STOP_SIGNAL is not None:
+        failures.insert(0, f'interrupted by {signal.Signals(STOP_SIGNAL).name}')
+    if failures:
+        log('failed', '\n'.join(failures) + f'\nTest receipts retained in {out}')
+        return 128 + STOP_SIGNAL if STOP_SIGNAL is not None else 1
     for path in out.iterdir():
         path.unlink()
     out.rmdir()
+    harnesses, passed, ignored = result
+    log('complete', f'{harnesses} harnesses: {passed} passed, {ignored} ignored')
     return 0
 
 

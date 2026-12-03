@@ -1,8 +1,11 @@
 """Test the workspace runner's result and process boundaries without rebuilding Rust."""
 
 import json
+import os
 from pathlib import Path
 import runpy
+import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -105,6 +108,124 @@ class WorkspaceRunnerTests(unittest.TestCase):
             with self.assertRaisesRegex(error, 'simulated harness failure'):
                 suite(launches, Path('.'), time.monotonic() + 5)
         self.assertCountEqual(started, [*cases, 'integration'])
+
+    def run_wrapper_with_child(self, mode, detached, phase='test', inherit_stdout=False):
+        script = str(Path(__file__).with_name('run-workspace-tests.py').resolve())
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            marker = root / 'pids'
+            # The inner process has a finite lifetime even against a broken
+            # runner. In the build-pipe case it inherits Cargo's private pipe,
+            # never the outer test's capture pipes.
+            workload = """
+import os, pathlib, subprocess, sys, time
+marker = pathlib.Path(sys.argv[1])
+detached = sys.argv[2] == 'True'
+child_code = ('import pathlib, signal, sys, time; '
+              'ready = pathlib.Path(sys.argv[1]); '
+              'signal.signal(signal.SIGTERM, signal.SIG_IGN); '
+              'ready.touch(); time.sleep(12)' if detached and sys.argv[3] == 'cancel'
+              else 'import time; time.sleep(12)')
+child_ready = marker.with_suffix('.child-ready')
+if sys.argv[3] == 'exited_child':
+    child_pid = os.fork()
+    if child_pid == 0:
+        os._exit(0)
+    # Leave an already-exited child for the subreaper, not a live group leak.
+    os.waitid(os.P_PID, child_pid, os.WEXITED | os.WNOWAIT)
+else:
+    child_pid = subprocess.Popen([sys.executable, '-c', child_code, str(child_ready)],
+                         stdin=subprocess.DEVNULL,
+                         stdout=None if sys.argv[4] == 'True' else subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=detached).pid
+if detached and sys.argv[3] == 'cancel':
+    deadline = time.monotonic() + 3
+    while not child_ready.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert child_ready.exists(), 'detached child did not arm its signal handler'
+marker.with_suffix('.new').write_text(f'{os.getpid()} {child_pid}')
+marker.with_suffix('.new').replace(marker)
+if sys.argv[3] == 'cancel':
+    time.sleep(12)
+elif sys.argv[3] == 'failure':
+    sys.exit(9)
+"""
+            driver = """
+import pathlib, runpy, subprocess, sys
+script, root, workload, detached, mode, phase, inherit_stdout = sys.argv[1:]
+runner = runpy.run_path(script)
+main = runner['main']
+state = main.__globals__
+state['ROOT'] = pathlib.Path(root)
+state['JSON_FLAGS'] = []
+args = ['-c', workload, str(pathlib.Path(root) / 'pids'), detached, mode, inherit_stdout]
+def suite(launches, out, deadline):
+    state['run_harness']((sys.executable, root, {}), args,
+                         out / 'fixture.jsonl', deadline)
+    return (1, 0, 0)
+if phase == 'build':
+    popen = subprocess.Popen
+    def build(cmd, **kwargs):
+        assert cmd[0] == 'cargo', 'expected the real build launch path'
+        return popen([sys.executable, *args], **kwargs)
+    subprocess.Popen = build
+else:
+    state.update(cargo_launches=lambda deadline: [], suite=suite)
+sys.argv = [script]
+sys.exit(main())
+"""
+            with subprocess.Popen([sys.executable, '-B', '-c', driver, script,
+                                   directory, workload, str(detached), mode, phase, str(inherit_stdout)],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  text=True) as wrapper:
+                try:
+                    if mode == 'cancel':
+                        deadline = time.monotonic() + 4
+                        while not marker.is_file() and wrapper.poll() is None and time.monotonic() < deadline:
+                            time.sleep(0.025)
+                        self.assertTrue(marker.is_file(), 'workload did not publish its readiness')
+                        wrapper.send_signal(signal.SIGTERM)
+                    _, stderr = wrapper.communicate(timeout=10)
+                finally:
+                    if wrapper.poll() is None:
+                        wrapper.terminate()
+                        wrapper.wait(timeout=8)
+                self.assertEqual(wrapper.returncode,
+                                 {'success': 0, 'exited_child': 0, 'failure': 1, 'cancel': 143}[mode],
+                                 stderr)
+            pids = list(map(int, marker.read_text().split()))
+            if sys.platform == 'linux':
+                for pid in pids:
+                    self.assertFalse(Path(f'/proc/{pid}').exists(), f'owned PID {pid} was not reaped\n{stderr}')
+            self.assertIn('build: building the locked workspace', stderr)
+            self.assertIn('cleanup: checking for remaining owned processes', stderr)
+            if mode in ('success', 'exited_child'):
+                self.assertIn('complete: 1 harnesses: 0 passed, 0 ignored', stderr)
+                self.assertEqual(list((root / 'target').iterdir()), [])
+            else:
+                self.assertIn('Test receipts retained in', stderr)
+                expected = 'Cargo launch discovery exited 9' if phase == 'build' else 'libtest exited 9'
+                self.assertIn('interrupted by SIGTERM' if mode == 'cancel' else expected, stderr)
+
+    def test_cancellation_reaps_direct_child_and_its_group(self):
+        self.run_wrapper_with_child('cancel', detached=False)
+
+    def test_build_cancellation_reaps_cargo_group(self):
+        self.run_wrapper_with_child('cancel', detached=False, phase='build')
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux subreaper custody')
+    def test_exited_group_child_is_reaped_without_failing_the_run(self):
+        self.run_wrapper_with_child('exited_child', detached=False)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux subreaper custody')
+    def test_detached_writer_cannot_hold_cargo_cleanup_open(self):
+        self.run_wrapper_with_child('failure', detached=True, phase='build', inherit_stdout=True)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux subreaper custody')
+    def test_linux_reaps_detached_children_on_success_failure_and_cancellation(self):
+        for mode in ('success', 'failure', 'cancel'):
+            with self.subTest(mode=mode):
+                self.run_wrapper_with_child(mode, detached=True)
 
 
 if __name__ == '__main__':
