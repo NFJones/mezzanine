@@ -1452,34 +1452,41 @@ fn runtime_grouped_native_results_persist_exact_bounded_continuity() {
         .persist_runtime_agent_turn_execution_transcript(&turn, &execution)
         .unwrap();
     let entries = store.inspect(&conversation).unwrap();
-    assert!(
-        entries
-            .iter()
-            .filter_map(
-                |entry| mez_agent::TranscriptContextEvent::from_transcript_content(&entry.content)
-            )
-            .any(
-                |event| matches!(event, mez_agent::TranscriptContextEvent::ExecutionBlock {
-            source: ContextSourceKind::TranscriptTool, content, ..
-        } if content == native)
-            )
-    );
-    for action in &actions {
-        assert!(
-            entries
-                .iter()
-                .filter_map(
-                    |entry| mez_agent::TranscriptContextEvent::from_transcript_content(
-                        &entry.content
-                    )
-                )
-                .any(
-                    |event| matches!(event, mez_agent::TranscriptContextEvent::ExecutionBlock {
-                source: ContextSourceKind::ActionResult, label, ..
-            } if label == format!("action result {}", action.id))
-                )
-        );
+    let mut native_persisted = false;
+    let mut missing_results: std::collections::BTreeSet<_> = actions
+        .iter()
+        .map(|action| format!("action result {}", action.id))
+        .collect();
+    // The native event and individual results share one physical read. Decode
+    // each potentially large archived row once for all of these assertions.
+    for entry in &entries {
+        match mez_agent::TranscriptContextEvent::from_transcript_content(&entry.content) {
+            Some(mez_agent::TranscriptContextEvent::ExecutionBlock {
+                source: ContextSourceKind::TranscriptTool,
+                content,
+                ..
+            }) => native_persisted |= content == native,
+            Some(mez_agent::TranscriptContextEvent::ExecutionBlock {
+                source: ContextSourceKind::ActionResult,
+                label,
+                ..
+            }) => {
+                missing_results.remove(&label);
+            }
+            _ => {}
+        }
+        if native_persisted && missing_results.is_empty() {
+            break;
+        }
     }
+    assert!(
+        native_persisted,
+        "exact bounded native event was not persisted"
+    );
+    assert!(
+        missing_results.is_empty(),
+        "missing action results: {missing_results:?}"
+    );
 }
 
 /// Verifies ordinary provider preparation does not duplicate the immutable

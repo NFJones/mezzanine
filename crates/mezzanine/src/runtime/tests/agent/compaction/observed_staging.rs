@@ -632,7 +632,8 @@ pub(super) fn second_range_failure_keeps_original_epoch() {
 /// synthetic response counter or arbitrary semantic retry ceiling is injected.
 #[test]
 fn runtime_compaction_completes_source_requiring_more_than_32_actual_calls() {
-    let mut fixture = StagedFixture::new(&["finite source evidence ".repeat(300_000)], 1);
+    // Size the real source for the call-count boundary, not excess input.
+    let mut fixture = StagedFixture::new(&["finite source evidence ".repeat(235_000)], 1);
     fixture.publish("one accepted head covering the entire finite source");
     assert!(
         fixture.requests.len() > 32,

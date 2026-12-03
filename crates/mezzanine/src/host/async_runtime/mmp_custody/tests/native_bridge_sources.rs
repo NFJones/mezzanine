@@ -150,132 +150,146 @@ async fn actor_native_bridge_and_action_share_fifo_in_both_orders() {
 /// result slot is authorized by the ordinary planner and belongs to the exact
 /// retained canonical action. No lower reservation or storage write may occur.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn actor_native_bridge_and_actions_share_count_and_byte_budget() {
-    for bytes in [false, true] {
-        for bridge_first in [false, true] {
-            let fixture = Fixture::new(true);
-            let (handle, mut actor, root, turn, target, _) =
-                super::native_actions::actor_fixture_with_transcript(
-                    &fixture,
-                    mez_agent::ApprovalPolicy::AutoAllow,
-                    true,
-                )
-                .await;
-            drop(root);
-            let (_, mut execution) = planned(&mut actor, &turn, &target).await;
-            let mut envelope = bridge(&actor, &turn, "budget-bridge");
-            envelope.recipient = Recipient::Agent(target.agent_id.clone());
-            if bytes {
-                envelope.payload = format!(
-                    r#"{{"task_id":"{}","state":"running","summary":"{}"}}"#,
-                    turn.turn_id,
-                    "b".repeat(40_000)
-                );
-            }
-            if bridge_first {
-                assert!(
-                    !actor
-                        .service
-                        .accept_runtime_bridge_message(
-                            &turn,
-                            envelope.clone(),
-                            crate::runtime::current_unix_millis()
-                        )
-                        .unwrap()
-                );
-            }
-            // Nine larger bodies reach the same aggregate byte boundary while
-            // avoiding 32 repeated full canonical transitions in this control.
-            let count = if bytes { 9 } else { 64 };
-            let template = execution.response.action_batch.as_ref().unwrap().actions[0].clone();
-            let actions = (0..count)
-                .map(|index| {
-                    let mut action = template.clone();
-                    action.id = format!("bounded-source-{index}");
-                    if bytes
-                        && let mez_agent::AgentActionPayload::SendMessage { payload, .. } =
-                            &mut action.payload
-                    {
-                        *payload = "n".repeat(925_000);
-                    }
-                    action
-                })
-                .collect::<Vec<_>>();
-            execution.action_results = actions
-                .iter()
-                .map(|action| {
-                    mez_agent::plan_action_result(
-                        &turn,
-                        action,
-                        mez_agent::ActionPlanningInput {
-                            approval_policy: mez_agent::ApprovalPolicy::AutoAllow,
-                            message_rule_decision: Some(
-                                mez_agent::permissions::RuleDecision::Allow,
-                            ),
-                            ..Default::default()
-                        },
-                    )
-                    .unwrap()
-                })
-                .collect();
-            assert!(
-                execution
-                    .action_results
-                    .iter()
-                    .all(|result| result.status == ActionStatus::Running)
-            );
-            execution.response.action_batch.as_mut().unwrap().actions = actions;
-            actor
-                .service
-                .append_agent_execution_chronology(&turn, &execution)
-                .unwrap();
-            let sequence = actor.service.message_service().next_message_sequence();
-            let writes = fixture.probe.attempts.load(Ordering::SeqCst);
-            actor
-                .service
-                .execute_running_message_actions_for_turn(&turn, &mut execution)
-                .unwrap();
-            let queued = actor.service.pending_stored_message_actions().len();
-            if !bridge_first {
-                assert!(
-                    actor
-                        .service
-                        .accept_runtime_bridge_message(
-                            &turn,
-                            envelope,
-                            crate::runtime::current_unix_millis()
-                        )
-                        .is_err()
-                );
-            }
-            let expected = count - usize::from(bridge_first);
-            assert_eq!(
-                queued, expected,
-                "bytes={bytes} bridge_first={bridge_first}"
-            );
-            assert_eq!(
-                actor.service.has_pending_stored_bridge_message(),
-                bridge_first
-            );
-            assert_eq!(
-                execution
-                    .action_results
-                    .iter()
-                    .filter(|result| result.status == ActionStatus::Failed)
-                    .count(),
-                usize::from(bridge_first)
-            );
-            assert_eq!(
-                actor.service.message_service().next_message_sequence(),
-                sequence
-            );
-            assert_eq!(fixture.probe.attempts.load(Ordering::SeqCst), writes);
-            assert!(!actor.service.message_service().has_unpublished_acceptance());
-            // These sources have never issued. Stop must cancel exact native
-            // slots and the bridge without creating accepted storage evidence.
-            shutdown(&mut actor).await;
-            assert!(!actor.service.has_pending_stored_message_actions());
-            cleanup(&fixture, handle, actor).await;
-        }
+async fn actor_native_bridge_shared_budget_count_actions_first() {
+    qualify_shared_budget(false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn actor_native_bridge_shared_budget_count_bridge_first() {
+    qualify_shared_budget(false, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn actor_native_bridge_shared_budget_bytes_actions_first() {
+    qualify_shared_budget(true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn actor_native_bridge_shared_budget_bytes_bridge_first() {
+    qualify_shared_budget(true, true).await;
+}
+
+/// Each row owns a fresh actor and custody root through shutdown.
+async fn qualify_shared_budget(bytes: bool, bridge_first: bool) {
+    let fixture = Fixture::new(true);
+    let (handle, mut actor, root, turn, target, _) =
+        super::native_actions::actor_fixture_with_transcript(
+            &fixture,
+            mez_agent::ApprovalPolicy::AutoAllow,
+            true,
+        )
+        .await;
+    drop(root);
+    let (_, mut execution) = planned(&mut actor, &turn, &target).await;
+    let mut envelope = bridge(&actor, &turn, "budget-bridge");
+    envelope.recipient = Recipient::Agent(target.agent_id.clone());
+    if bytes {
+        envelope.payload = format!(
+            r#"{{"task_id":"{}","state":"running","summary":"{}"}}"#,
+            turn.turn_id,
+            "b".repeat(40_000)
+        );
     }
+    if bridge_first {
+        assert!(
+            !actor
+                .service
+                .accept_runtime_bridge_message(
+                    &turn,
+                    envelope.clone(),
+                    crate::runtime::current_unix_millis()
+                )
+                .unwrap()
+        );
+    }
+    // Nine larger bodies reach the same aggregate byte boundary while
+    // avoiding 32 repeated full canonical transitions in this control.
+    let count = if bytes { 9 } else { 64 };
+    let template = execution.response.action_batch.as_ref().unwrap().actions[0].clone();
+    let actions = (0..count)
+        .map(|index| {
+            let mut action = template.clone();
+            action.id = format!("bounded-source-{index}");
+            if bytes
+                && let mez_agent::AgentActionPayload::SendMessage { payload, .. } =
+                    &mut action.payload
+            {
+                *payload = "n".repeat(925_000);
+            }
+            action
+        })
+        .collect::<Vec<_>>();
+    execution.action_results = actions
+        .iter()
+        .map(|action| {
+            mez_agent::plan_action_result(
+                &turn,
+                action,
+                mez_agent::ActionPlanningInput {
+                    approval_policy: mez_agent::ApprovalPolicy::AutoAllow,
+                    message_rule_decision: Some(mez_agent::permissions::RuleDecision::Allow),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        })
+        .collect();
+    assert!(
+        execution
+            .action_results
+            .iter()
+            .all(|result| result.status == ActionStatus::Running)
+    );
+    execution.response.action_batch.as_mut().unwrap().actions = actions;
+    actor
+        .service
+        .append_agent_execution_chronology(&turn, &execution)
+        .unwrap();
+    let sequence = actor.service.message_service().next_message_sequence();
+    let writes = fixture.probe.attempts.load(Ordering::SeqCst);
+    actor
+        .service
+        .execute_running_message_actions_for_turn(&turn, &mut execution)
+        .unwrap();
+    let queued = actor.service.pending_stored_message_actions().len();
+    if !bridge_first {
+        assert!(
+            actor
+                .service
+                .accept_runtime_bridge_message(
+                    &turn,
+                    envelope,
+                    crate::runtime::current_unix_millis()
+                )
+                .is_err()
+        );
+    }
+    let expected = count - usize::from(bridge_first);
+    assert_eq!(
+        queued, expected,
+        "bytes={bytes} bridge_first={bridge_first}"
+    );
+    assert_eq!(
+        actor.service.has_pending_stored_bridge_message(),
+        bridge_first
+    );
+    assert_eq!(
+        execution
+            .action_results
+            .iter()
+            .filter(|result| result.status == ActionStatus::Failed)
+            .count(),
+        usize::from(bridge_first)
+    );
+    assert_eq!(
+        actor.service.message_service().next_message_sequence(),
+        sequence
+    );
+    assert_eq!(fixture.probe.attempts.load(Ordering::SeqCst), writes);
+    assert!(!actor.service.message_service().has_unpublished_acceptance());
+    // These sources have never issued. Stop must cancel exact native
+    // slots and the bridge without creating accepted storage evidence.
+    shutdown(&mut actor).await;
+    assert!(!actor.service.has_pending_stored_message_actions());
+    cleanup(&fixture, handle, actor).await;
 }

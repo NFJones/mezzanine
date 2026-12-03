@@ -47,20 +47,45 @@ async fn async_openai_manual_compaction_accepts_usable_long_final_once() {
 /// Actual auxiliary retries preserve canonical omission. Transport retains
 /// exact input, generation cutoffs add bounded guidance, and context rejection
 /// splits private source before chunk/synthesis work, in both streaming routes.
-#[tokio::test(flavor = "current_thread")]
-async fn async_openai_compaction_retry_wires_omit_max_output_tokens() {
-    for streaming in [false, true] {
-        for retry in [
-            RetryPath::Transport,
-            RetryPath::OutputLimit,
-            RetryPath::ContextSplit,
-        ] {
-            for allocation in [false, true] {
-                Box::pin(qualify(false, streaming, allocation, retry, false)).await;
-                Box::pin(qualify(true, streaming, allocation, retry, false)).await;
+mod async_openai_compaction_retry_wires_omit_max_output_tokens {
+    use super::*;
+
+    // Each named route runs automatic and manual compaction with both
+    // allocation modes. Each call still owns its actor, listener and store.
+    macro_rules! route {
+        ($name:ident, $streaming:literal, $retry:ident) => {
+            mod $name {
+                use super::*;
+
+                #[tokio::test(flavor = "current_thread")]
+                async fn automatic_uncapped() {
+                    Box::pin(qualify(false, $streaming, false, RetryPath::$retry, false)).await;
+                }
+
+                #[tokio::test(flavor = "current_thread")]
+                async fn automatic_allocated() {
+                    Box::pin(qualify(false, $streaming, true, RetryPath::$retry, false)).await;
+                }
+
+                #[tokio::test(flavor = "current_thread")]
+                async fn manual_uncapped() {
+                    Box::pin(qualify(true, $streaming, false, RetryPath::$retry, false)).await;
+                }
+
+                #[tokio::test(flavor = "current_thread")]
+                async fn manual_allocated() {
+                    Box::pin(qualify(true, $streaming, true, RetryPath::$retry, false)).await;
+                }
             }
-        }
+        };
     }
+
+    route!(unary_transport, false, Transport);
+    route!(unary_output_limit, false, OutputLimit);
+    route!(unary_context_split, false, ContextSplit);
+    route!(streaming_transport, true, Transport);
+    route!(streaming_output_limit, true, OutputLimit);
+    route!(streaming_context_split, true, ContextSplit);
 }
 
 /// A second authoritative rejection of the accepted head must terminalize as
