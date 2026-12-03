@@ -129,6 +129,52 @@ TMPDIR="$canonical_tmp" timeout 120s cargo test -p mez-agent --lib --all-feature
 Increase the timeout when compilation or the selected suite needs more time;
 120 seconds is a minimum, not the expected duration of the workspace suite.
 
+### Optional local test-profile benchmark
+
+Keep stock `test` for required validation. To experiment with a warm local
+workspace run on Linux, use an isolated cache and an opt-in Cargo profile:
+
+```sh
+canonical_tmp="$(cd /tmp && pwd -P)"
+TMPDIR="$canonical_tmp" timeout 1200s cargo \
+  --config 'profile.test-opt1.inherits="test"' \
+  --config 'profile.test-opt1.debug="line-tables-only"' \
+  --config 'profile.test-opt1.opt-level=1' \
+  --config 'profile.test-opt1.debug-assertions=true' \
+  --config 'profile.test-opt1.overflow-checks=true' \
+  test --profile test-opt1 --target-dir target/test-profile-opt1 \
+  --workspace --all-targets --all-features --no-fail-fast --locked --quiet \
+  -j 8 -- --test-threads=8
+```
+
+To measure warm execution rather than compilation, first run the same Cargo
+command with `--no-run` in place of `-- --test-threads=8`. Use the same Rust
+toolchain, revision, selection, and thread cap for the stock comparison, with a
+separate target directory. Keep caches out of commits and budget space for
+large debug executables and the physical temporary directory.
+
+On one Linux reference machine with Rust 1.99.1, at `709b95b3b`, warm workspace
+runs took 473.68 s stock and 186.41 s at opt-level 1 (2.54× faster in this pair).
+Both finished with 11,656 passes and 103 ignores, and exact discovery matched
+across all 35 targets. In the narrower product-library and two CLI targets,
+stock and opt-level 1 passed in 392.89 s and 160.89 s. The line-tables-only and
+opt-level 2 product runs each had a failure; their elapsed times are not
+passing comparisons.
+
+Earlier matched build-only samples at `002ad0a3e` tell a different story:
+stock, line tables, opt-level 1 and opt-level 2 took 387/292/552/600 s cold and
+167/75/249/290 s after the same reverse edit. Line tables reduced the current
+`mez` executable from 1.51 GB to 0.57 GB (0.53 GB at opt-level 1). A separate
+paired CLI probe measured stock byte copies and comparisons at roughly half a
+second each, versus 6–7 ms for direct helper invocation; that probe did not
+assign the remaining installer time to copying. No fixture assertions or
+production profile were changed to obtain the gains.
+
+Use this only as a local experiment for repeated runs with a warm cache; the
+single Linux pair is not a reliability qualification, a macOS/MSRV result,
+or a basis for changing CI. Keep the stock run, doctests and separate
+qualification lanes in the required path.
+
 Positive bootstrap fixtures must create their synthetic HOME anchors with
 explicit owner-only directory permissions and synthetic private/legacy state
 files with explicit owner-only file permissions. Do not assume the developer's
