@@ -90,6 +90,11 @@ fn default_runtime_native_and_compaction_handoffs_complete() {
                 .env_remove("TOKIO_WORKER_THREADS")
                 .env(CHILD, workers.to_string())
                 .env(RECEIPT, &receipt)
+                // Keep nested libtest diagnostics out of the parent event stream.
+                .stdout({
+                    use std::os::fd::AsFd;
+                    std::io::stderr().as_fd().try_clone_to_owned().unwrap()
+                })
                 .spawn()
                 .unwrap(),
         );

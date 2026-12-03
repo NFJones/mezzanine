@@ -652,6 +652,11 @@ fn auxiliary_actor_panics_retire_exact_claims_and_keep_ingress_live() {
                 .env_remove("RUST_MIN_STACK")
                 .env_remove("RUST_TEST_THREADS")
                 .env_remove("TOKIO_WORKER_THREADS")
+                // Keep nested libtest diagnostics out of the parent event stream.
+                .stdout({
+                    use std::os::fd::AsFd;
+                    std::io::stderr().as_fd().try_clone_to_owned().unwrap()
+                })
                 .spawn()
                 .unwrap(),
         );
