@@ -41,6 +41,17 @@ impl TokenUsageStore {
     }
 
     #[cfg(test)]
+    fn authorize_budget_attempt(
+        &self,
+        attempt: &BudgetAttempt,
+        member: &BudgetMembership,
+        owner: &str,
+        lease: &BudgetBindingLease,
+    ) -> Result<BudgetAttemptAdmission> {
+        self.authorize_budget_attempt_if_current(attempt, member, owner, lease, || true)
+    }
+
+    #[cfg(test)]
     fn open_budget(&self) -> Result<rusqlite::Connection> {
         Ok(mez_usage_store::test_support::open_budget_fixture(
             self.path(),
@@ -66,7 +77,7 @@ budget_forward! {
     budget_admission_wait_state(member: &BudgetMembership, owner: &str, lease: &BudgetBindingLease) -> BudgetAdmissionWaitState;
     claim_budget_activity(member: &BudgetMembership, owner: &str, lease: &BudgetBindingLease, claim: impl FnOnce()) -> BudgetAdmissionWaitState;
     budget_attempt_admission(attempt: &BudgetAttempt) -> Option<BudgetAdmissionOutcome>;
-    authorize_budget_attempt(attempt: &BudgetAttempt, member: &BudgetMembership, owner: &str, lease: &BudgetBindingLease) -> BudgetAttemptAdmission;
+    authorize_budget_attempt_if_current(attempt: &BudgetAttempt, member: &BudgetMembership, owner: &str, lease: &BudgetBindingLease, is_current: impl FnOnce() -> bool) -> BudgetAttemptAdmission;
     budget_attempt_registration(attempt: &BudgetAttempt) -> bool;
     register_budget_attempt(attempt: &BudgetAttempt) -> bool;
     budget_receipt_outcome(receipt: &BudgetReceipt) -> Option<BudgetReceiptOutcome>;

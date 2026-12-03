@@ -284,6 +284,22 @@ impl BudgetStore {
         owner: &str,
         lease: &BudgetBindingLease,
     ) -> Result<BudgetAttemptAdmission> {
+        self.authorize_budget_attempt_if_current(attempt, member, owner, lease, || true)
+    }
+
+    /// Orders a fresh grant against an additional caller-owned claim fence.
+    /// `is_current` must be an I/O-free liveness check, not a new grant. A
+    /// revoked claim rolls back the transaction; existing grant evidence
+    /// remains readable and any already committed permit still needs its
+    /// separate consumption-time liveness check.
+    pub fn authorize_budget_attempt_if_current(
+        &self,
+        attempt: &BudgetAttempt,
+        member: &BudgetMembership,
+        owner: &str,
+        lease: &BudgetBindingLease,
+        is_current: impl FnOnce() -> bool,
+    ) -> Result<BudgetAttemptAdmission> {
         attempt.validate()?;
         validate_id(owner)?;
         if attempt.namespace != member.namespace
@@ -417,6 +433,11 @@ impl BudgetStore {
             params![attempt.id.as_str(), attempt.root.as_str(), body],
         )?;
         lease.revalidate()?;
+        if !is_current() {
+            return Err(MezError::conflict(
+                "budget admission claim retired before grant",
+            ));
+        }
         tx.commit()?;
         Ok(BudgetAttemptAdmission::Authorized(BudgetSendPermit {
             outcome,

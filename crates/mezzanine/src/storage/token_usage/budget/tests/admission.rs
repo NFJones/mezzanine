@@ -297,6 +297,37 @@ fn budget_admission_capacity_counts_terminal_authorizations_and_old_unsettled_un
     assert_eq!(f.store.budget_account(&member.root).unwrap(), account);
 }
 
+/// Revocation before publication must leave neither attempt registration nor
+/// exposure, while a grant that already committed remains evidence only.
+#[test]
+fn budget_admission_revoked_claim_rolls_back_without_erasing_existing_grant() {
+    let f = Fixture::new();
+    let (member, lease) = native(&f, "root", None);
+    publish(&f, TokenLimit::Unlimited, TokenLimit::Unlimited);
+    let fresh = attempt(&member, "revoked");
+    let account = f.store.budget_account(&member.root).unwrap();
+
+    let error = f
+        .store
+        .authorize_budget_attempt_if_current(&fresh, &member, "root", &lease, || false)
+        .unwrap_err();
+    assert_eq!(error.kind(), crate::MezErrorKind::Conflict);
+    assert!(!f.store.budget_attempt_registration(&fresh).unwrap());
+    assert!(f.store.budget_attempt_admission(&fresh).unwrap().is_none());
+    assert_eq!(f.store.budget_account(&member.root).unwrap(), account);
+
+    let committed = attempt(&member, "committed");
+    let outcome = authorized(grant(&f, &member, &lease, "committed"));
+    match f
+        .store
+        .authorize_budget_attempt_if_current(&committed, &member, "root", &lease, || false)
+        .unwrap()
+    {
+        BudgetAttemptAdmission::PreviouslyAuthorized(evidence) => assert_eq!(evidence, outcome),
+        other => panic!("revocation must not erase or reissue evidence: {other:?}"),
+    }
+}
+
 #[test]
 fn budget_admission_consumed_permit_retains_native_lifetime_custody() {
     let f = Fixture::new();

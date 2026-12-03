@@ -769,6 +769,12 @@ async fn qualify_retirement(input_limit: u64, case: RequestCase, retirement: Com
         "SELECT COUNT(*) FROM (SELECT id FROM budget_attempts WHERE terminal=0 UNION SELECT attempt FROM budget_admissions WHERE retired_receipt IS NULL)",
         [], |row| row.get(0),
     ).unwrap();
+    let stale_compaction_rows = retire_compaction.then(|| {
+        (
+            rows(&store, "budget_attempts"),
+            rows(&store, "budget_admissions"),
+        )
+    });
     drop((exit, handle, pending));
     if cold
         || matches!(
@@ -803,14 +809,11 @@ async fn qualify_retirement(input_limit: u64, case: RequestCase, retirement: Com
             );
         }
         assert_eq!(known, UsageTotals::default());
-        if retire_compaction {
-            assert!(receipts > 0, "original unused native grant must settle");
-            assert_eq!(
-                outstanding, 0,
-                "original unused grant cannot retain exposure"
-            );
-        } else {
-            assert_eq!(receipts, 0);
+        assert_eq!(receipts, 0);
+        if let Some((attempts, admissions)) = stale_compaction_rows {
+            // Revocation precedes execution in every stale-dispatch row here.
+            // Stop during an already committed grant is covered in compaction_waves.
+            assert_eq!((attempts, admissions, outstanding), (0, 0, 0));
         }
     } else {
         let mut purposes = case.purposes();

@@ -394,9 +394,10 @@ impl RuntimeBudgetAttemptWork {
             && self.auxiliary_is_live()
     }
 
-    /// Called only after the native binding validation. This atomic admission
-    /// point orders against claim retirement; no await or I/O follows before
-    /// the original permit is consumed. Prior admission remains issued exposure.
+    /// Checks the original auxiliary allocation against retirement. Compaction
+    /// checks before committing a new grant and again before consuming it: a
+    /// grant that passed the first check may still commit after revocation,
+    /// but the second check then leaves it available only for withdrawal.
     fn auxiliary_is_live(&self) -> bool {
         if !matches!(
             self.0.owner.auxiliary,
@@ -482,11 +483,17 @@ impl RuntimeBudgetAttemptWork {
     /// existing frozen identity survives a held result or uncertain grant ACK.
     pub(crate) fn authorize(&self) -> Result<RuntimeBudgetAttemptAdmission> {
         let owner = &self.0.owner;
-        match owner.store.authorize_budget_attempt(
+        match owner.store.authorize_budget_attempt_if_current(
             &self.0.attempt,
             &owner.member,
             &owner.binding_owner,
             &owner.lease,
+            || {
+                !matches!(
+                    owner.auxiliary,
+                    Some(super::auxiliary::RuntimeBudgetAuxiliaryClaim::Compaction { .. })
+                ) || self.auxiliary_is_live()
+            },
         )? {
             BudgetAttemptAdmission::Authorized(permit) => Ok(
                 RuntimeBudgetAttemptAdmission::Authorized(RuntimeBudgetSendPermit {
