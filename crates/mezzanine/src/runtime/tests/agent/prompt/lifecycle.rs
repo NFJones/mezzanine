@@ -1930,7 +1930,27 @@ fn runtime_subagent_missing_parent_session_rejects_without_mutation() {
 /// foreign-shell boundary or claiming provider capacity early.
 #[test]
 fn runtime_posix_subagent_startup_releases_queued_turn_after_bootstrap() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::DirBuilderExt;
+
+    // This test injects bootstrap completion, so the real shell may still
+    // own materialized files when it is stopped. Keep those files private
+    // and retain the root for diagnosis if process retirement fails.
+    let scratch = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("mez-posix-startup-{:016x}", rand::random::<u64>()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&scratch)
+        .unwrap();
     let mut service = test_runtime_service();
+    service.inject_agent_owned_pane_daemon_environment_for_tests(vec![
+        mez_mux::process::RawEnvironmentEntry {
+            key: b"TMPDIR".to_vec(),
+            value: scratch.as_os_str().as_bytes().to_vec(),
+        },
+    ]);
     let primary = service
         .attach_primary("primary", true, Size::new(100, 30).unwrap(), 120)
         .unwrap();
@@ -2060,7 +2080,19 @@ bootstrap\tcomplete\t1714500000\n";
     assert_eq!(service.agent_scheduler().snapshot().running, 1);
     assert!(service.agent_provider_task_is_pending(&turn_id));
     assert!(!service.pane_bootstrap_is_pending_for_tests(&pane_id));
-    service.terminate_all_pane_processes().unwrap();
+    let retired = service
+        .terminate_all_pane_processes()
+        .unwrap_or_else(|error| panic!("retirement failed; retained {scratch:?}: {error}"));
+    assert!(
+        retired.iter().any(|process| process.pane_id == pane_id),
+        "child retirement unproved; retained {scratch:?}"
+    );
+    assert!(
+        retired.iter().any(|process| process.pane_id == "%1"),
+        "parent retirement unproved; retained {scratch:?}"
+    );
+    std::fs::remove_dir_all(&scratch)
+        .unwrap_or_else(|error| panic!("fixture scratch cleanup failed at {scratch:?}: {error}"));
 }
 
 /// Verifies a managed pane startup admission timeout fails the queued child
