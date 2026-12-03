@@ -31,24 +31,23 @@ fn test_temp_dir(label: &str) -> PathBuf {
     path
 }
 
-/// Creates a leading `PATH` entry whose `realpath` rejects GNU `-m` probes.
+/// Runs the generated resolver setup with GNU `realpath` unavailable.
 ///
-/// Native-resolver tests use this to exercise the pane fallback even on Linux
-/// development hosts where GNU coreutils would otherwise take the fast path.
+/// A shell-local rejection cannot fall through to an ambient executable.
+/// Assert the selected branch before any test invokes the component walker.
 #[cfg(unix)]
-fn path_with_failing_realpath(root: &Path) -> String {
-    use std::os::unix::fs::PermissionsExt;
-
-    let fake_bin = root.join("no-gnu-realpath");
-    std::fs::create_dir_all(&fake_bin).unwrap();
-    let fake_realpath = fake_bin.join("realpath");
-    std::fs::write(&fake_realpath, "#!/bin/sh\nexit 1\n").unwrap();
-    std::fs::set_permissions(&fake_realpath, std::fs::Permissions::from_mode(0o755)).unwrap();
-    format!(
-        "{}:{}",
-        fake_bin.display(),
-        std::env::var("PATH").unwrap_or_default()
-    )
+fn native_resolver_fixture_lines(cwd: &Path) -> Vec<String> {
+    let physical_cwd = std::fs::canonicalize(cwd).unwrap();
+    let mut lines = vec![
+        "realpath() { return 1; }".to_string(),
+        format!(
+            "MEZ_APPLY_CWD={}",
+            crate::shell_quote(&physical_cwd.to_string_lossy())
+        ),
+    ];
+    lines.extend(apply_patch_path_resolution_lines());
+    lines.push("if [ -n \"$MEZ_APPLY_USE_REALPATH_M\" ] || [ ! -x \"$MEZ_APPLY_READLINK\" ]; then printf '%s\\n' 'fixture did not select native readlink' >&2; exit 2; fi".to_string());
+    lines
 }
 
 /// Builds a Mezzanine add-file patch for one relative path and exact content.
