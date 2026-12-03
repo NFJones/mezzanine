@@ -54,15 +54,20 @@ mod tests {
     /// caller instead of blocking past the requested deadline.
     #[test]
     fn bounded_child_wait_reports_timeout() {
+        // Keep the direct child blocked in a shell builtin. Killing a shell
+        // that launched `sleep` can leave the grandchild holding output pipes.
         let mut child = Command::new("/bin/sh")
-            .args(["-c", "sleep 1"])
+            .args(["-c", "IFS= read -r line"])
+            .stdin(std::process::Stdio::piped())
             .spawn()
             .unwrap();
 
-        let status = wait_for_child_with_timeout(&mut child, Duration::from_millis(1)).unwrap();
+        let status = wait_for_child_with_timeout(&mut child, Duration::from_millis(1));
+        let killed = child.kill();
+        let reaped = child.wait();
 
-        assert!(status.is_none());
-        child.kill().unwrap();
-        child.wait().unwrap();
+        assert!(status.unwrap().is_none());
+        killed.unwrap();
+        assert!(!reaped.unwrap().success());
     }
 }
