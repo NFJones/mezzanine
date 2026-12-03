@@ -100,7 +100,7 @@ pub enum ShellChildArgument {
 pub struct ShellChildLaunch {
     /// Absolute executable path resolved in the pane environment.
     pub executable: String,
-    /// Ordered argv elements excluding argv[0].
+    /// Ordered argv elements excluding `argv[0]`.
     pub arguments: Vec<ShellChildArgument>,
     /// Bounded inert files materialized before this child starts.
     pub artifacts: Vec<ShellLaunchArtifact>,

@@ -1334,7 +1334,7 @@ impl AgentContext {
     /// This boundary is reserved for transcript restoration, staged initial
     /// composition, migration, and fixtures that do not already own typed
     /// event records. It never sorts input and applies the explicit safe import
-    /// policy documented by [`compatibility_event_contract`].
+    /// policy defined by the internal `compatibility_event_contract` function.
     pub fn import_ordered_blocks(blocks: Vec<ContextBlock>) -> AgentContextResult<Self> {
         let mut context = Self::empty();
         context.initialize_typed_storage_from_blocks(blocks)?;
