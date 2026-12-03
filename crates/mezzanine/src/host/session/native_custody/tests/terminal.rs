@@ -70,13 +70,31 @@ pub(super) async fn commit_then_crash(
             .prepare_storage_native_retirement(root.storage_scope(), &witness, first, usize::MAX)
             .unwrap()
             .unwrap()
-    } else {
+    } else if release {
         assert!(observation.into_commit().is_none());
         service
             .message_service_mut()
             .prepare_storage_expiry(root.storage_scope(), first, usize::MAX)
             .unwrap()
             .unwrap()
+    } else {
+        assert!(observation.into_commit().is_none());
+        // In this case the store uses its real elapsed clock, not `first`.
+        // Selection is inert until the original slot is strictly past its TTL.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(ticket) = service
+                    .message_service_mut()
+                    .prepare_storage_expiry(root.storage_scope(), first, usize::MAX)
+                    .unwrap()
+                {
+                    break ticket;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("original slot must become eligible on the real elapsed clock")
     };
     root.start_terminal(service.message_service_mut(), &ticket)
         .unwrap();
