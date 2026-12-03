@@ -1225,9 +1225,10 @@ async fn async_actor_persistence_validates_complete_action_frame_before_writes()
             .map(|action| mez_agent::ActionResult::running(&turn, action, Vec::new(), None))
             .collect();
         execution.response.action_batch.as_mut().unwrap().actions = actions;
-        let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
+        let (handle, mut actor) = AsyncRuntimeActorFixture::from_service(service)
             .build()
             .unwrap();
+        let history_workers = actor.retain_history_workers_for_tests();
         let shutdown = handle.clone();
         let client_root = root.clone();
         let client = tokio::spawn(async move {
@@ -1676,12 +1677,19 @@ async fn async_actor_persistence_validates_complete_action_frame_before_writes()
             },
             actor.run()
         );
+        // Actor shutdown closes ingress but does not join a receipt writer
+        // already running off actor, including a receipt produced by Stop.
+        let history_result =
+            tokio::time::timeout(Duration::from_secs(10), history_workers.join()).await;
         exit.service.terminate_all_pane_processes().unwrap();
         drop(exit);
+        history_result
+            .expect("original history workers must retire before removing the fixture root")
+            .unwrap();
         std::fs::remove_dir_all(&root).unwrap();
         assert!(!root.exists());
         retained.0 = None;
-        // Re-raise only after the actor/processes and exact root retire.
+        // Re-raise only after the actor, workers, processes and exact root retire.
         result.unwrap();
     }
 }
