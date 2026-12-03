@@ -1087,6 +1087,8 @@ async fn budget_config_transport_retains_original_between_writer_claims() {
     let (exercise, mut exit) = tokio::join!(control, actor.run());
     let joined = tokio::time::timeout(Duration::from_secs(10), history.join()).await;
     exit.service.terminate_all_pane_processes().unwrap();
+    // Selector refreshes can still open the fixture's issue database.
+    exit.service.clear_agent_prompt_inputs();
     drop((exit, handle, dispatch, store));
     joined.unwrap().unwrap();
     root.cleanup();
