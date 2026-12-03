@@ -141,6 +141,8 @@ async fn qualify_spawn_creation_hooks(submit_policy: Option<&str>) {
         .filter(|record| record.agent_id != turn.agent_id)
         .count();
     exit.service.terminate_all_pane_processes().unwrap();
+    // Join selector refreshes before removing the fixture's catalog directory.
+    exit.service.clear_agent_prompt_inputs();
     drop((exit, handle, store));
     joined.unwrap().unwrap();
     root.cleanup();

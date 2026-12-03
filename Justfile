@@ -30,11 +30,17 @@ fmt:
 clippy:
     cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-# Run tests below the short physical system temporary directory. macOS exposes
-# /tmp through /private/tmp while its inherited TMPDIR is both symlink-bearing
-# and too long for test-specific Unix-domain socket names.
+# Use the optimized profile on Linux above the minimum Rust series. Keep
+# stock tests elsewhere and retain serial execution on macOS.
 test:
-    canonical_tmp="$(cd /tmp && pwd -P)"; if [ "$(uname -s)" = Darwin ]; then TMPDIR="$canonical_tmp" cargo test --workspace --all-targets --all-features --no-fail-fast --quiet -- --test-threads=1; else TMPDIR="$canonical_tmp" cargo test --workspace --all-targets --all-features --no-fail-fast --quiet; fi
+    canonical_tmp="$(cd /tmp && pwd -P)" || exit; \
+        platform="$(uname -s)" || exit; \
+        profile=test; set --; \
+        case "$platform" in \
+            Linux) compiler="$(rustc --version)" || exit; case "$compiler" in 'rustc 1.95.'*) ;; *) profile=test-opt1 ;; esac ;; \
+            Darwin) set -- -- --test-threads=1 ;; \
+        esac; \
+        TMPDIR="$canonical_tmp" timeout 1200s cargo test --profile "$profile" --workspace --all-targets --all-features --no-fail-fast --locked --quiet "$@"
 
 # Require real Bash, Fish, and Zsh and run the focused managed-shell acceptance
 # suite. macOS additionally exercises acknowledged PTY pacing and the large

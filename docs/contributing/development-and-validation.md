@@ -96,8 +96,9 @@ remain unchanged. An observation timeout is not proof that a build or test
 stopped: inspect the existing run rather than start a duplicate. Report actual
 failures and unavailable required checks separately.
 
-Run the final code gates from the workspace root; the locked commands match
-the [CI definitions](../../.github/workflows/ci.yml):
+Run the final code gates from the workspace root. These locked commands match
+the [stable Linux CI lane](../../.github/workflows/ci.yml); use `--profile test`
+for the Rust 1.95.0 and macOS lanes:
 
 ```sh
 cargo fmt --all --check
@@ -105,7 +106,7 @@ cargo check --workspace --all-targets --all-features --locked
 cargo build --workspace --all-targets --all-features --locked
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 canonical_tmp="$(cd /tmp && pwd -P)"
-TMPDIR="$canonical_tmp" timeout 1200s cargo test --workspace --all-targets --all-features --no-fail-fast --locked --quiet
+TMPDIR="$canonical_tmp" timeout 1200s cargo test --profile test-opt1 --workspace --all-targets --all-features --no-fail-fast --locked --quiet
 timeout 1200s cargo test --workspace --all-features --doc --locked --quiet
 ```
 
@@ -129,29 +130,32 @@ TMPDIR="$canonical_tmp" timeout 120s cargo test -p mez-agent --lib --all-feature
 Increase the timeout when compilation or the selected suite needs more time;
 120 seconds is a minimum, not the expected duration of the workspace suite.
 
-### Optional local test-profile benchmark
+### Workspace test profile and warm benchmark
 
-Keep stock `test` for required validation. To experiment with a warm local
-workspace run on Linux, use an isolated cache and an opt-in Cargo profile:
+Stable Linux CI uses the workspace `test-opt1` profile with Cargo's normal
+runner. It uses opt-level 1 and line-table debug info while retaining debug
+assertions and overflow checks. CI keeps the stock profile on Rust 1.95.0
+and macOS. Locally, `just test` selects `test-opt1` on Linux outside the
+Rust 1.95 series and uses the stock profile elsewhere. It still runs tests
+serially on macOS and needs GNU `timeout` on `PATH` (Homebrew coreutils'
+`gnubin` directory on macOS). Doctests and separate qualification lanes are
+unchanged.
+
+To reproduce the capped warm benchmark on Linux, use an isolated cache:
 
 ```sh
 canonical_tmp="$(cd /tmp && pwd -P)"
-TMPDIR="$canonical_tmp" timeout 1200s cargo \
-  --config 'profile.test-opt1.inherits="test"' \
-  --config 'profile.test-opt1.debug="line-tables-only"' \
-  --config 'profile.test-opt1.opt-level=1' \
-  --config 'profile.test-opt1.debug-assertions=true' \
-  --config 'profile.test-opt1.overflow-checks=true' \
-  test --profile test-opt1 --target-dir target/test-profile-opt1 \
+TMPDIR="$canonical_tmp" timeout 1200s cargo test \
+  --profile test-opt1 --target-dir target/test-profile-opt1 \
   --workspace --all-targets --all-features --no-fail-fast --locked --quiet \
   -j 8 -- --test-threads=8
 ```
 
 To measure warm execution rather than compilation, first run the same Cargo
 command with `--no-run` in place of `-- --test-threads=8`. Use the same Rust
-toolchain, revision, selection, and thread cap for the stock comparison, with a
-separate target directory. Keep caches out of commits and budget space for
-large debug executables and the physical temporary directory.
+toolchain, revision, selection, and thread cap for the stock comparison, using
+`--profile test` and a separate target directory. Keep caches out of commits
+and budget space for large debug executables and the physical temporary directory.
 
 On one Linux reference machine with Rust 1.99.1, at `709b95b3b`, warm workspace
 runs took 473.68 s stock and 186.41 s at opt-level 1 (2.54× faster in this pair).
@@ -170,10 +174,9 @@ second each, versus 6–7 ms for direct helper invocation; that probe did not
 assign the remaining installer time to copying. No fixture assertions or
 production profile were changed to obtain the gains.
 
-Use this only as a local experiment for repeated runs with a warm cache; the
-single Linux pair is not a reliability qualification, a macOS/MSRV result,
-or a basis for changing CI. Keep the stock run, doctests and separate
-qualification lanes in the required path.
+The single Linux pair measures warm execution, not cold compilation or total
+CI time. It does not establish the speedup on macOS or at the minimum Rust
+version. Use stock `--profile test` for a diagnostic comparison if needed.
 
 ### Advisory runner comparison
 
@@ -209,7 +212,7 @@ corroborate that exclusion; it is not a pass of the vendor lane.
 The selected child, PTY and copied-helper cleanup controls passed with
 private scratch, but that does not prove cleanup for every workspace fixture.
 The 24-slot nextest sample failed an X11 cancellation test and is not a
-passing speed comparison. Keep stock Cargo required; use the eight-slot
+passing speed comparison. CI keeps Cargo's normal runner; use the eight-slot
 nextest experiment or bounded batches only for local measurement. Doctests,
 managed shells, Xvfb, native qualification and release-load checks remain
 separate. The runner pilot did not qualify macOS or the full minimum-Rust

@@ -40,3 +40,11 @@ license = "Apache-2.0"
 repository = "https://github.com/NFJones/mezzanine"
 rust-version = "1.95"
 version = "0.5.1"
+
+# Optimize workspace test execution without disabling test-time checks.
+[profile.test-opt1]
+inherits = "test"
+opt-level = 1
+debug = "line-tables-only"
+debug-assertions = true
+overflow-checks = true

@@ -41,7 +41,9 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: Test
         timeout-minutes: 25
-        run: canonical_tmp="$(cd /tmp && pwd -P)"; TMPDIR="$canonical_tmp" timeout 1200s cargo test --workspace --all-targets --all-features --no-fail-fast --locked --quiet
+        env:
+          TEST_PROFILE: ${{ matrix.toolchain == 'stable' && 'test-opt1' || 'test' }}
+        run: canonical_tmp="$(cd /tmp && pwd -P)"; TMPDIR="$canonical_tmp" timeout 1200s cargo test --profile "$TEST_PROFILE" --workspace --all-targets --all-features --no-fail-fast --locked --quiet
       - name: Test documentation
         run: timeout 1200s cargo test --workspace --all-features --doc --locked --quiet
       - name: Validate X11 forwarding against Xvfb
