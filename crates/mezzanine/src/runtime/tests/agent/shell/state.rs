@@ -1543,6 +1543,8 @@ fn pending_nested_trust_decision_blocks_then_resumes_after_decision() {
         path_resolution_environment(&working_directory),
     );
     service.set_pane_current_working_directory("%1".to_string(), working_directory);
+    // The pane is a transport sink; this test does not qualify its executable.
+    service.set_pane_process_executable_for_tests("%1", "/bin/sh");
     mark_test_pane_ready(&mut service, "%1");
     let evaluation = path_resolution_evaluation(
         mez_agent::permissions::EffectCompleteness::Unknown,
