@@ -7,6 +7,7 @@
 //! Causal assertions run after the worker and original pane root are settled.
 
 use super::*;
+use std::os::fd::AsFd;
 
 /// Owns one abort-capable harness until its actual exit is observed.
 struct NativeProfileChild(std::process::Child);
@@ -78,6 +79,8 @@ fn native_monitor_faults_retire_claims_on_default_runtime_workers() {
                 .env_remove("RUST_MIN_STACK").env_remove("RUST_TEST_THREADS")
                 .env_remove("TOKIO_WORKER_THREADS")
                 .env(CHILD, workers.to_string()).env(RECEIPT, &receipt)
+                // Keep nested libtest diagnostics out of the parent event stream.
+                .stdout(std::io::stderr().as_fd().try_clone_to_owned().unwrap())
                 .spawn().unwrap(),
         );
         let deadline = Instant::now() + Duration::from_secs(45);

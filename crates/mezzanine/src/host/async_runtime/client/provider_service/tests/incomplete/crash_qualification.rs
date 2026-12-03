@@ -7,6 +7,7 @@
 //! This qualifies main inference, not auxiliary or native-action panic paths.
 
 use super::*;
+use std::os::fd::AsFd;
 use std::sync::Arc;
 
 /// Retains the waitable harness even if an assertion or OS observation fails.
@@ -87,6 +88,8 @@ fn concurrent_inference_fault_profiles_preserve_actor_siblings() {
                     .env_remove("RUST_MIN_STACK")
                     .env_remove("RUST_TEST_THREADS")
                     .env_remove("TOKIO_WORKER_THREADS")
+                    // Keep nested libtest diagnostics out of the parent event stream.
+                    .stdout(std::io::stderr().as_fd().try_clone_to_owned().unwrap())
                     .spawn()
                     .unwrap(),
             );

@@ -8,6 +8,7 @@
 //! this controlled unwind case, and panic payloads never become status text.
 
 use super::*;
+use std::os::fd::AsFd;
 
 /// Retains the exact abort-capable harness until its exit is observed.
 struct PanicProfileChild(std::process::Child);
@@ -80,6 +81,8 @@ fn runtime_actor_panic_preserves_cause_cleanup_and_healthy_sibling() {
                 .env_remove("TOKIO_WORKER_THREADS")
                 .env(CHILD_ENV, workers.to_string())
                 .env(RECEIPT, &receipt)
+                // Keep nested libtest diagnostics out of the parent event stream.
+                .stdout(std::io::stderr().as_fd().try_clone_to_owned().unwrap())
                 .spawn()
                 .unwrap(),
         );
