@@ -194,8 +194,23 @@ pub(super) fn quarantine_unrestorable_legacy_subagents_at_retention(
 /// import transaction and integrity check succeed. One previous database is
 /// retained for diagnostics and rollback.
 pub(super) fn rebuild(store: &AgentTranscriptStore, now_unix_seconds: u64) -> Result<()> {
+    rebuild_with_lock_budget(store, now_unix_seconds, CATALOG_LOCK_TIMEOUT)
+}
+
+/// Rebuild under the same exclusive lock with a caller-selected deadline.
+/// Only unit fixtures use a shorter deadline than the production entrypoint.
+pub(super) fn rebuild_with_lock_budget(
+    store: &AgentTranscriptStore,
+    now_unix_seconds: u64,
+    lock_budget: Duration,
+) -> Result<()> {
     ensure_root(store)?;
-    let _lock = acquire_lock(store)?;
+    let _lock = acquire_lock_with_operation(
+        store,
+        FlockOperation::NonBlockingLockExclusive,
+        lock_budget,
+        CATALOG_MIGRATION_BUSY_MESSAGE,
+    )?;
     reject_future_schema_rebuild(store)?;
     rebuild_locked(store, now_unix_seconds)
 }
@@ -739,5 +754,10 @@ mod tests {
         assert!(!interactive.is_zero());
         assert!(interactive <= Duration::from_millis(250));
         assert!(interactive < CATALOG_LOCK_TIMEOUT);
+    }
+
+    #[test]
+    fn catalog_startup_and_rebuild_lock_budget_is_five_seconds() {
+        assert_eq!(CATALOG_LOCK_TIMEOUT, Duration::from_secs(5));
     }
 }

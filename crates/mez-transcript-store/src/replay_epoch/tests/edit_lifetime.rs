@@ -3,7 +3,7 @@
 //! owners; removing a required synthetic file exercises corruption handling,
 //! never authorizes a production per-payload garbage collector.
 
-use super::raw_edits::{CID, load, save, saved_raw};
+use super::raw_edits::{CID, SavedRawPreimage, load, save, saved_raw};
 use super::*;
 use crate::{CompareAndSwapTranscriptEntryResult as Cas, SavedSessionRetentionPolicy};
 use mez_agent::transcript::TranscriptContextRecord;
@@ -30,9 +30,10 @@ fn manifest(fixture: &Fixture) -> serde_json::Value {
 /// recovery intent; restoring exact bytes completes one original replacement.
 #[test]
 fn raw_edit_missing_required_backing_fences_recovery_and_lifecycle_cleanup() {
+    let preimage = SavedRawPreimage::new();
     for phase in [Phase::AfterRawEditIntent, Phase::AfterRawEditArchive] {
         for role in ["original", "replacement", "base", "base_raw", "new_raw"] {
-            let (fixture, row) = saved_raw();
+            let (fixture, row) = preimage.reopen();
             let first = saved(&fixture, &row, "first actual durable edit");
             let (identity, before) = load(&fixture);
             fixture.store.inject_replay_epoch_fault(phase, 1, false);

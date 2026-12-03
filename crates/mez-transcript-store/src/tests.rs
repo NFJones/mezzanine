@@ -8323,6 +8323,26 @@ fn transcript_store_catalog_status_reports_lock_contention() {
 /// waiting indefinitely or entering the recovery scanner concurrently.
 #[test]
 fn transcript_store_catalog_rebuild_reports_bounded_lock_contention() {
+    let budget = std::time::Duration::from_millis(50);
+    check_rebuild_lock_contention(budget, |store| {
+        crate::catalog::rebuild_with_lock_budget(store, 101, budget)
+    });
+}
+
+/// Keep a real production-entrypoint deadline check available without making
+/// every default harness spend five seconds holding an intentionally busy lock.
+#[test]
+#[ignore = "exercises the full five-second production catalog lock budget"]
+fn transcript_store_catalog_rebuild_reports_production_lock_contention() {
+    check_rebuild_lock_contention(std::time::Duration::from_secs(5), |store| {
+        store.rebuild_catalog(101)
+    });
+}
+
+fn check_rebuild_lock_contention(
+    minimum_wait: std::time::Duration,
+    rebuild: impl FnOnce(&AgentTranscriptStore) -> crate::error::Result<()>,
+) {
     let root = temp_root("catalog-lock-rebuild");
     let _ = fs::remove_dir_all(&root);
     let store = AgentTranscriptStore::new(root.clone());
@@ -8334,11 +8354,14 @@ fn transcript_store_catalog_rebuild_reports_bounded_lock_contention() {
         .unwrap();
     rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
 
-    let error = store.rebuild_catalog(101).unwrap_err();
+    let start = std::time::Instant::now();
+    let error = rebuild(&store).unwrap_err();
 
+    assert!(start.elapsed() >= minimum_wait);
     assert!(error.message().contains("migration lock is busy"));
     assert!(!root.join(".catalog.sqlite3.rebuild").exists());
     assert!(store.catalog_status().integrity_ok);
+    drop(lock);
     let _ = fs::remove_dir_all(root);
 }
 

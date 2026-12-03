@@ -75,6 +75,54 @@ pub(super) fn saved_raw() -> (Fixture, mez_agent::TranscriptEntry) {
     (fixture, rows[1].clone())
 }
 
+/// A verified, quiescent fixture image. Keep the generating fixture private
+/// and read-only after construction; each row opens a new store in a new root.
+pub(super) struct SavedRawPreimage {
+    source: Fixture,
+    row: mez_agent::TranscriptEntry,
+    identity: ReplayEpochIdentity,
+}
+
+impl SavedRawPreimage {
+    pub(super) fn new() -> Self {
+        let (source, row) = saved_raw();
+        let (identity, _) = load(&source);
+        Self {
+            source,
+            row,
+            identity,
+        }
+    }
+
+    pub(super) fn reopen(&self) -> (Fixture, mez_agent::TranscriptEntry) {
+        fn copy_closed_tree(source: &std::path::Path, destination: &std::path::Path) {
+            fs::create_dir(destination).unwrap();
+            crate::permissions::set_private_dir_permissions(destination).unwrap();
+            for entry in fs::read_dir(source).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name();
+                assert!(!name.to_string_lossy().ends_with("-wal"));
+                assert!(!name.to_string_lossy().ends_with("-shm"));
+                assert!(!name.to_string_lossy().ends_with("-journal"));
+                let target = destination.join(name);
+                let kind = entry.file_type().unwrap();
+                if kind.is_dir() {
+                    copy_closed_tree(&entry.path(), &target);
+                } else {
+                    assert!(kind.is_file(), "fixture must contain regular files only");
+                    fs::copy(entry.path(), target).unwrap();
+                }
+            }
+        }
+
+        let fixture = Fixture::new();
+        copy_closed_tree(&self.source.root, &fixture.root);
+        assert_eq!(load(&fixture).0, self.identity);
+        assert_eq!(fixture.store.inspect(CID).unwrap()[1], self.row);
+        (fixture, self.row.clone())
+    }
+}
+
 /// The initial fork owner actually appends its independent raw rows and
 /// accounting. A saved copy of a memory-backed parent alone is not that ACK.
 pub(super) fn archive_retained_source(
@@ -443,6 +491,7 @@ fn raw_edit_updates_archive_accounting_and_cold_head_without_new_epoch() {
 /// never allocates another head/publication or overwrites a newer edit.
 #[test]
 fn raw_edit_recovers_exact_result_at_each_durability_boundary() {
+    let preimage = SavedRawPreimage::new();
     for phase in [
         Phase::BeforePayloadSync,
         Phase::BeforeSourceReceiptSync,
@@ -453,7 +502,7 @@ fn raw_edit_recovers_exact_result_at_each_durability_boundary() {
         Phase::AfterRawEditManifest,
         Phase::BeforeRawEditAcknowledgment,
     ] {
-        let (fixture, row) = saved_raw();
+        let (fixture, row) = preimage.reopen();
         let (old_identity, old) = load(&fixture);
         fixture.store.inject_replay_epoch_fault(phase, 1, false);
         assert!(
