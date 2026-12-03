@@ -175,6 +175,46 @@ single Linux pair is not a reliability qualification, a macOS/MSRV result,
 or a basis for changing CI. Keep the stock run, doctests and separate
 qualification lanes in the required path.
 
+### Advisory runner comparison
+
+On Linux with Rust 1.99.1 and the same locked stock binaries at `3e14fce91`,
+the instrumented Cargo launch replay took 405.71 s. Splitting only the
+product library into 32 disjoint batches, up to four harnesses with six
+threads each, took 340.82 s. Pinned nextest 0.9.114 with eight slots took
+377.33 s. Each run selected the same 35 targets and 11,759 cases, with
+11,656 required passes and 103 discovery ignores. These are single-run
+observations at different concurrency ceilings, not a comparison at equal
+CPU budgets or a reason to change the required runner.
+
+To reproduce the process-per-test experiment with an independently verified
+copy of that nextest version on `PATH`:
+
+```sh
+canonical_tmp="$(cd /tmp && pwd -P)"
+TMPDIR="$canonical_tmp" NEXTEST_EXPERIMENTAL_LIBTEST_JSON=1 \
+  timeout 1200s cargo +1.99.1 nextest run --workspace --all-targets \
+  --all-features --locked --offline --build-jobs 8 --test-threads 8 \
+  --retries 0 --no-fail-fast --message-format libtest-json-plus
+```
+
+Prebuild with stock Cargo and use the same target directory for both runners.
+Compare Cargo and nextest discovery by package, target, exact test name and
+ignore status. Require exactly one successful terminal result per required
+case and reject failed, missing, duplicate or unexpected results. Check the
+human diagnostics for leaks separately: the experimental JSON can report a
+leaky pass as `ok`, and in this pilot it omitted the terminal ignore event
+for the excluded Claude vendor case. Discovery and the aggregate skip count
+corroborate that exclusion; it is not a pass of the vendor lane.
+
+The selected child, PTY and copied-helper cleanup controls passed with
+private scratch, but that does not prove cleanup for every workspace fixture.
+The 24-slot nextest sample failed an X11 cancellation test and is not a
+passing speed comparison. Keep stock Cargo required; use the eight-slot
+nextest experiment or bounded batches only for local measurement. Doctests,
+managed shells, Xvfb, native qualification and release-load checks remain
+separate. The runner pilot did not qualify macOS or the full minimum-Rust
+workspace matrix.
+
 Positive bootstrap fixtures must create their synthetic HOME anchors with
 explicit owner-only directory permissions and synthetic private/legacy state
 files with explicit owner-only file permissions. Do not assume the developer's
