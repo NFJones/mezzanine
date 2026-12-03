@@ -1539,7 +1539,15 @@ mod tests {
             if source == "PI_CODING_AGENT_DIR" {
                 child.env(source, &root);
             }
-            assert!(child.status().unwrap().success());
+            // Keep the nested libtest stream separate from the outer harness's
+            // output, and reject a successful invocation that ran zero tests.
+            let output = child.output().unwrap();
+            assert!(output.status.success(), "source={source}: {output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stdout)
+                    .contains("test result: ok. 1 passed; 0 failed"),
+                "the exact child fixture must run: source={source}: {output:?}"
+            );
             assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
             assert_eq!(std::fs::read(root.join("authored")).unwrap(), b"unchanged");
         }
