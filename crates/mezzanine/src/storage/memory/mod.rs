@@ -15,6 +15,8 @@ mod persistent_store;
 mod retrieval;
 
 #[cfg(test)]
+pub(crate) use persistent_store::{MemoryContentionGate, with_memory_contention_gate};
+#[cfg(test)]
 pub use retrieval::retrieve_persistent_memory;
 
 use permissions::{set_private_dir_permissions, set_private_file_permissions};

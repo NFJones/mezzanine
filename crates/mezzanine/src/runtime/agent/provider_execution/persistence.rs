@@ -243,14 +243,20 @@ pub(crate) fn execute_agent_provider_persistence_work(
             if panic_at_effect_for_tests == Some(false) {
                 panic!("fixture persistence executor before effect");
             }
-            let result = super::super::memory::execute_memory_action_with_context(
+            let run = || super::super::memory::execute_memory_action_with_context(
                 &turn,
                 action,
                 memory_enabled,
                 memory_store.as_ref(),
                 &memory_scopes,
                 memory_default_ttl_days,
+            );
+            #[cfg(test)]
+            let result = crate::storage::memory::with_memory_contention_gate(
+                issuance.take_memory_contention_gate_for_tests(), run,
             )?;
+            #[cfg(not(test))]
+            let result = run()?;
             #[cfg(test)]
             if panic_at_effect_for_tests == Some(true) {
                 panic!("fixture persistence executor after effect");

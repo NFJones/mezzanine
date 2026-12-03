@@ -979,9 +979,30 @@ impl RuntimeAgentProviderPersistenceOwner {
 /// retirement may permanently withdraw only an unclaimed phase; it cannot
 /// cancel an issued worker or revoke individual actions inside that worker.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct RuntimeProviderPersistenceIssuance(std::sync::Arc<std::sync::atomic::AtomicU8>);
+pub(crate) struct RuntimeProviderPersistenceIssuance(
+    std::sync::Arc<std::sync::atomic::AtomicU8>,
+    #[cfg(test)]
+    std::sync::Arc<std::sync::Mutex<Option<crate::storage::memory::MemoryContentionGate>>>,
+);
 
 impl RuntimeProviderPersistenceIssuance {
+    #[cfg(test)]
+    pub(crate) fn gate_memory_contention_for_tests(
+        &self,
+        gate: crate::storage::memory::MemoryContentionGate,
+    ) {
+        let mut slot = self.1.lock().unwrap();
+        assert!(slot.is_none() && self.unclaimed());
+        *slot = Some(gate);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_memory_contention_gate_for_tests(
+        &self,
+    ) -> Option<crate::storage::memory::MemoryContentionGate> {
+        self.1.lock().unwrap().take()
+    }
+
     pub(crate) fn claim(&self) -> bool {
         self.0
             .compare_exchange(

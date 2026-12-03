@@ -118,6 +118,18 @@ async fn qualify(
             .as_ref()
             .expect("budget-enabled original phase")
             .clone();
+        let memory_contention = saved_stop.then(|| {
+            let (contended, observed) = tokio::sync::oneshot::channel();
+            let (resume, release) = std::sync::mpsc::channel();
+            original.issuance.gate_memory_contention_for_tests(
+                crate::storage::memory::MemoryContentionGate { contended, release },
+            );
+            (observed, resume)
+        });
+        let (memory_contended, resume_memory) = match memory_contention {
+            Some((observed, resume)) => (Some(observed), Some(resume)),
+            None => (None, None),
+        };
         // Retain the other drained descriptors until the lock is released; an
         // essential usage write could otherwise hold the serialized lane ahead
         // of the specific query under test. None are discarded or regenerated.
@@ -206,6 +218,12 @@ async fn qualify(
                 })
                 .await
                 .expect("original executor must issue before Stop");
+                if let Some(contended) = memory_contended {
+                    tokio::time::timeout(Duration::from_secs(5), contended)
+                        .await
+                        .expect("original memory connection must reach the held SQLite lock")
+                        .expect("original memory connection exited without observing contention");
+                }
                 limit(&store, &member, TokenLimit::Limited(0), TokenLimit::Unlimited).await;
                 handle
                     .execute_agent_shell_command(primary.clone(), "/stop".into())
@@ -265,6 +283,11 @@ async fn qualify(
         // Connection drop rolls back the exact fixture transaction even when
         // the preceding assertions failed. No issued writer is cancelled.
         drop(executor_lock);
+        if let Some(resume) = resume_memory {
+            // A failed worker may already have closed its receiver. Preserve
+            // the original assertion or storage outcome in that case.
+            let _ = resume.send(());
+        }
         let archive = std::panic::AssertUnwindSafe(async {
             if let Some((committed, release)) = saved_ack {
                 let event = tokio::time::timeout(Duration::from_secs(10), committed)
@@ -291,6 +314,16 @@ async fn qualify(
                 let retained = writer.saved_sqlite_outcome_for_tests().unwrap();
                 assert_eq!(retained.issuance, original.issuance);
                 assert_eq!(retained.generation, original.generation);
+                assert!(retained.execution_failure.is_none());
+                let [(_, memory)] = retained.memory_results.as_slice() else {
+                    panic!("original SQLite phase must return exactly one memory result");
+                };
+                assert_eq!(
+                    memory.status,
+                    mez_agent::ActionStatus::Succeeded,
+                    "original memory write failed: {:?}",
+                    memory.error.as_ref().map(|error| &error.code)
+                );
                 assert!(
                     handle
                         .provider_persistence_audit_probe_for_tests(retained.clone(), None)

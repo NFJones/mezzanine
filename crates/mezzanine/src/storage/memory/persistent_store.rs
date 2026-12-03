@@ -32,6 +32,58 @@ const LEGACY_TSV_FILE_NAME: &str = "memory.tsv";
 /// small stores.
 const MEMORY_STORE_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// One original blocking operation can observe its connection's first busy
+/// callback. The fixture releases the real competing transaction before resuming.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct MemoryContentionGate {
+    pub(crate) contended: tokio::sync::oneshot::Sender<()>,
+    pub(crate) release: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+thread_local! {
+    // rusqlite's busy callback is a function pointer. Scope its state to the
+    // synchronous worker call, not the runtime, process or other connections.
+    static MEMORY_CONTENTION_GATE: std::cell::RefCell<Option<MemoryContentionGate>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_memory_contention_gate<T>(
+    gate: Option<MemoryContentionGate>,
+    run: impl FnOnce() -> T,
+) -> T {
+    let Some(gate) = gate else { return run() };
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            MEMORY_CONTENTION_GATE.with(|slot| {
+                slot.take();
+            });
+        }
+    }
+    MEMORY_CONTENTION_GATE.with(|slot| {
+        assert!(slot.borrow().is_none());
+        slot.replace(Some(gate));
+    });
+    let _clear = Clear;
+    run()
+}
+
+#[cfg(test)]
+fn wait_for_fixture_writer_release(_: i32) -> bool {
+    MEMORY_CONTENTION_GATE.with(|slot| {
+        slot.take().is_some_and(|gate| {
+            gate.contended.send(()).is_ok()
+                && gate
+                    .release
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .is_ok()
+        })
+    })
+}
+
 impl PersistentMemoryStore {
     /// Runs the under config root operation for this subsystem.
     ///
@@ -343,7 +395,17 @@ impl PersistentMemoryStore {
         let existed = self.path.exists();
         let mut connection = Connection::open(&self.path)?;
         connection.busy_timeout(MEMORY_STORE_BUSY_TIMEOUT)?;
+        #[cfg(test)]
+        let gated = MEMORY_CONTENTION_GATE.with(|slot| slot.borrow().is_some());
+        #[cfg(test)]
+        if gated {
+            connection.busy_handler(Some(wait_for_fixture_writer_release))?;
+        }
         initialize_schema(&mut connection, self.fts_enabled)?;
+        #[cfg(test)]
+        if gated {
+            connection.busy_timeout(MEMORY_STORE_BUSY_TIMEOUT)?;
+        }
         if !existed {
             self.import_legacy_tsv(&mut connection)?;
         }
