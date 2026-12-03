@@ -50,7 +50,7 @@ with rustfmt and Clippy; no repository toolchain override is required.
 
 ```sh
 rustup toolchain install 1.95.0 --profile minimal --component rustfmt,clippy
-timeout 1200s cargo +1.95.0 test --workspace --all-targets --all-features --locked --quiet
+RUSTUP_TOOLCHAIN=1.95.0 just test
 ```
 
 A successful newer-compiler build does not establish compatibility with the
@@ -96,17 +96,15 @@ remain unchanged. An observation timeout is not proof that a build or test
 stopped: inspect the existing run rather than start a duplicate. Report actual
 failures and unavailable required checks separately.
 
-Run the final code gates from the workspace root. These locked commands match
-the [stable Linux CI lane](../../.github/workflows/ci.yml); use `--profile test`
-for the Rust 1.95.0 and macOS lanes:
+Run the final code gates from the workspace root. These commands match the
+[Linux and macOS CI lanes](../../.github/workflows/ci.yml):
 
 ```sh
 cargo fmt --all --check
 cargo check --workspace --all-targets --all-features --locked
 cargo build --workspace --all-targets --all-features --locked
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-canonical_tmp="$(cd /tmp && pwd -P)"
-TMPDIR="$canonical_tmp" timeout 1200s cargo test --profile test-opt1 --workspace --all-targets --all-features --no-fail-fast --locked --quiet
+python3 -B scripts/run-workspace-tests.py
 timeout 1200s cargo test --workspace --all-features --doc --locked --quiet
 ```
 
@@ -130,16 +128,27 @@ TMPDIR="$canonical_tmp" timeout 120s cargo test -p mez-agent --lib --all-feature
 Increase the timeout when compilation or the selected suite needs more time;
 120 seconds is a minimum, not the expected duration of the workspace suite.
 
-### Workspace test profile and warm benchmark
+### Workspace test runner
 
-Stable Linux CI uses the workspace `test-opt1` profile with Cargo's normal
-runner. It uses opt-level 1 and line-table debug info while retaining debug
-assertions and overflow checks. CI keeps the stock profile on Rust 1.95.0
-and macOS. Locally, `just test` selects `test-opt1` on Linux outside the
-Rust 1.95 series and uses the stock profile elsewhere. It still runs tests
-serially on macOS and needs GNU `timeout` on `PATH` (Homebrew coreutils'
-`gnubin` directory on macOS). Doctests and separate qualification lanes are
-unchanged.
+`just test` and both GitHub Actions test matrices use the same Python runner,
+with no alternate workspace-suite entry point. It builds the locked workspace
+with all targets and features using Cargo's `test-opt1` profile. That profile
+keeps debug assertions and overflow checks. The runner takes each harness's
+working directory and environment from Cargo and uses the short physical `/tmp`.
+
+On Linux, the runner splits the product library into disjoint batches with up
+to four six-thread harnesses and one four-thread lane, scaled down to available
+CPUs. Two timing-sensitive fixtures run once, serially after the parallel phase,
+with their original assertions. macOS runs the same suite serially through the
+same runner. Doctests, managed shells, Xvfb, and release-load jobs stay separate.
+
+The runner requires a named outcome matching discovery for every discovered
+case, including ignores. Failed jobs, malformed events, timeouts, and incomplete
+censuses fail the workspace run; tests are not retried. Build and execution
+share a 20-minute deadline. A failed run prints the location of its stdout and
+stderr receipts under `target/`; successful runs remove those receipts.
+
+### Historical warm-profile benchmark
 
 To reproduce the capped warm benchmark on Linux, use an isolated cache:
 
@@ -212,11 +221,9 @@ corroborate that exclusion; it is not a pass of the vendor lane.
 The selected child, PTY and copied-helper cleanup controls passed with
 private scratch, but that does not prove cleanup for every workspace fixture.
 The 24-slot nextest sample failed an X11 cancellation test and is not a
-passing speed comparison. CI keeps Cargo's normal runner; use the eight-slot
-nextest experiment or bounded batches only for local measurement. Doctests,
-managed shells, Xvfb, native qualification and release-load checks remain
-separate. The runner pilot did not qualify macOS or the full minimum-Rust
-workspace matrix.
+passing speed comparison. These pilot measurements predate the current
+workspace runner and did not qualify macOS or the full minimum-Rust matrix.
+Nextest was not adopted.
 
 Positive bootstrap fixtures must create their synthetic HOME anchors with
 explicit owner-only directory permissions and synthetic private/legacy state

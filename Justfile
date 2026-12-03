@@ -30,17 +30,9 @@ fmt:
 clippy:
     cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-# Use the optimized profile on Linux above the minimum Rust series. Keep
-# stock tests elsewhere and retain serial execution on macOS.
+# Run the complete locked workspace suite with the same runner as CI.
 test:
-    canonical_tmp="$(cd /tmp && pwd -P)" || exit; \
-        platform="$(uname -s)" || exit; \
-        profile=test; set --; \
-        case "$platform" in \
-            Linux) compiler="$(rustc --version)" || exit; case "$compiler" in 'rustc 1.95.'*) ;; *) profile=test-opt1 ;; esac ;; \
-            Darwin) set -- -- --test-threads=1 ;; \
-        esac; \
-        TMPDIR="$canonical_tmp" timeout 1200s cargo test --profile "$profile" --workspace --all-targets --all-features --no-fail-fast --locked --quiet "$@"
+    python3 -B scripts/run-workspace-tests.py
 
 # Require real Bash, Fish, and Zsh and run the focused managed-shell acceptance
 # suite. macOS additionally exercises acknowledged PTY pacing and the large
