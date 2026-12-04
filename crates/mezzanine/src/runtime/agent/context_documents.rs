@@ -8,7 +8,7 @@ impl RuntimeSessionService {
     pub(in crate::runtime) fn apply_persisted_context_documents(
         &self,
         pane_id: &str,
-        mut context: AgentContext,
+        context: AgentContext,
     ) -> Result<AgentContext> {
         let Some(config_root) = self.integration.config_root() else {
             return Ok(context);
@@ -36,8 +36,8 @@ impl RuntimeSessionService {
                 ))
             })
             .collect::<Result<Vec<ContextBlock>>>()?;
-        context
-            .insert_task_preludes_before_active_user(snapshots)
+        let context = context
+            .with_task_preludes_before_active_user(snapshots)
             .map_err(crate::error::MezError::from)?;
         context.validate_durable()?;
         Ok(context)

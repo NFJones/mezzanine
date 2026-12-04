@@ -4030,3 +4030,75 @@ fn runtime_persisted_context_documents_affect_only_future_turns() {
     assert!(second_document.label.contains(&document.id));
     let _ = fs::remove_dir_all(root);
 }
+
+/// The document injection used by prompt admission owns its candidate. A
+/// large historical payload should keep both allocations and its original record.
+#[test]
+fn runtime_persisted_context_documents_do_not_clone_owned_chronology() {
+    let root = temp_root("persisted-context-owned-chronology");
+    let mut service = test_runtime_service();
+    service.set_config_root(root.clone());
+    let store = crate::storage::context_documents::ContextDocumentStore::under_config_root(&root);
+    for title in ["First prelude", "Second prelude"] {
+        store
+            .create(
+                crate::storage::context_documents::ContextDocumentScope::Global,
+                title.to_string(),
+                "document snapshot".to_string(),
+                true,
+                10,
+            )
+            .unwrap();
+    }
+    for direct_prompt in [false, true] {
+        let mut blocks = vec![mez_agent::ContextBlock::reference_event(
+            ContextSourceKind::RuntimeHint,
+            "historical payload",
+            "prior evidence ".repeat(4096),
+        )];
+        if direct_prompt {
+            blocks.push(mez_agent::ContextBlock::user_event(
+                "user prompt",
+                "new task",
+            ));
+        }
+        let context = mez_agent::AgentContext::new_durable(blocks).unwrap();
+        let history = &context.chronology()[0];
+        let allocation = history.block().content.as_ptr();
+        let projection = context.blocks()[0].content.as_ptr();
+        let record = history.record();
+        let sequence = history.sequence();
+        let prompt = context
+            .chronology()
+            .get(1)
+            .map(|event| (event.record(), event.sequence()));
+        let context = service
+            .apply_persisted_context_documents("%1", context)
+            .unwrap();
+        let events = context.chronology();
+        assert_eq!(events.len(), 3 + usize::from(direct_prompt));
+        assert_eq!(events[0].record(), record);
+        assert_eq!(events[0].sequence(), sequence);
+        assert_eq!(events[0].block().content.as_ptr(), allocation);
+        assert_eq!(context.blocks()[0].content.as_ptr(), projection);
+        for event in &events[1..3] {
+            assert_eq!(
+                event.block().source,
+                ContextSourceKind::PersistedContextDocument
+            );
+        }
+        if let Some((record, sequence)) = prompt {
+            assert_eq!(
+                (events[3].record(), events[3].sequence()),
+                (record, sequence)
+            );
+        }
+        assert!(
+            events
+                .windows(2)
+                .all(|pair| pair[0].sequence() < pair[1].sequence())
+        );
+        context.validate_durable().unwrap();
+    }
+    fs::remove_dir_all(root).unwrap();
+}

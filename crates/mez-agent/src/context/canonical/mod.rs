@@ -1476,6 +1476,22 @@ impl AgentContext {
         if preludes.is_empty() {
             return Ok(());
         }
+        *self = self
+            .clone()
+            .with_task_preludes_before_active_user(preludes)?;
+        Ok(())
+    }
+
+    /// Inserts preludes into an owned, unpublished candidate without copying
+    /// its existing chronology for rollback. On error the candidate is
+    /// consumed; use the mutable insertion API to preserve a live context.
+    pub fn with_task_preludes_before_active_user(
+        mut self,
+        preludes: Vec<ContextBlock>,
+    ) -> AgentContextResult<Self> {
+        if preludes.is_empty() {
+            return Ok(self);
+        }
         if preludes.iter().any(|block| {
             block.placement != ContextPlacement::ConversationAppend
                 || block.semantic_kind() != ContextSemanticKind::TaskPrelude
@@ -1485,8 +1501,7 @@ impl AgentContext {
                 "prompt-boundary insertion requires exact chronological task preludes",
             ));
         }
-        let mut candidate = self.clone();
-        let active_users = candidate
+        let active_users = self
             .chronology
             .iter()
             .enumerate()
@@ -1504,23 +1519,36 @@ impl AgentContext {
         }
         let Some(active_user_index) = active_users.first().copied() else {
             for block in preludes {
-                candidate.append_conversation_event(
+                let sequence = self.allocate_event_sequence()?;
+                let event = ConversationEvent {
+                    record: ContextBlockRecord::allocate(&block)?,
                     block,
-                    ContextSemanticKind::TaskPrelude,
-                    ContextRetention::Exact,
-                    None,
-                    None,
-                    true,
+                    semantic_kind: ContextSemanticKind::TaskPrelude,
+                    retention: ContextRetention::Exact,
+                    sequence,
+                    execution_group_id: None,
+                    provider_owner: None,
+                    recoverable_for_compaction: true,
+                };
+                let metadata = event.metadata();
+                validate_context_block_metadata(
+                    self.stable_slots.len() + self.chronology.len(),
+                    &event.block,
+                    &metadata,
                 )?;
+                self.protect_replay_arrival(&event)?;
+                self.blocks.push(event.block.clone());
+                self.block_metadata.push(metadata);
+                self.chronology.push(event);
             }
-            *self = candidate;
-            return Ok(());
+            self.validate_stored_metadata()?;
+            return Ok(self);
         };
         let previous_sequence = active_user_index
             .checked_sub(1)
-            .and_then(|index| candidate.chronology.get(index))
+            .and_then(|index| self.chronology.get(index))
             .map_or(0, |event| event.sequence.get());
-        let active_user_sequence = candidate.chronology[active_user_index].sequence.get();
+        let active_user_sequence = self.chronology[active_user_index].sequence.get();
         let required_gaps = u64::try_from(preludes.len())
             .ok()
             .and_then(|count| count.checked_add(1))
@@ -1559,16 +1587,24 @@ impl AgentContext {
                 })
             })
             .collect::<AgentContextResult<Vec<_>>>()?;
-        if let Some(continuation) = &mut candidate.replay_continuation {
+        if let Some(continuation) = &mut self.replay_continuation {
             continuation.admit_preludes(&events);
         }
-        candidate
-            .chronology
+        // Insertion does not remove or reclassify existing events. Keep the
+        // original projections and add only the newly admitted preludes.
+        let block_index = self.stable_slots.len() + active_user_index;
+        self.blocks.splice(
+            block_index..block_index,
+            events.iter().map(|event| event.block.clone()),
+        );
+        self.block_metadata.splice(
+            block_index..block_index,
+            events.iter().map(ConversationEvent::metadata),
+        );
+        self.chronology
             .splice(active_user_index..active_user_index, events);
-        candidate.rebuild_projections();
-        candidate.validate_stored_metadata()?;
-        *self = candidate;
-        Ok(())
+        self.validate_stored_metadata()?;
+        Ok(self)
     }
 
     /// Reclassifies one exact direct-user event as an exact neutral reference
