@@ -22,6 +22,12 @@ impl RuntimeSessionService {
         self.finish_completion_replay_group(turn_id)
     }
 
+    /// Isolates the original source check from earlier publication gates.
+    #[cfg(test)]
+    pub(crate) fn check_completion_replay_source_for_tests(&mut self, turn_id: &str) -> Result<()> {
+        self.finish_completion_replay_group(turn_id)
+    }
+
     /// Qualifies all candidate append fences before adopting any live body or
     /// metadata. A multi-group result commit cannot leave a partially advanced
     /// retirement owner when another original source conflicts.
@@ -191,8 +197,11 @@ impl RuntimeSessionService {
                     owner.finish_execution_group(&receipt)
                 }
             })
-            .map_err(|_| {
-                MezError::conflict("completion original replay source changed before retirement")
+            .map_err(|error| {
+                // Replay-owner validation reports violated invariants, not
+                // modeled source contents. Keep it distinct from request assembly.
+                MezError::conflict(error.message())
+                    .with_context("completion original replay retirement refused")
             })
     }
 }

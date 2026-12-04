@@ -281,7 +281,41 @@ async fn runtime_completion_replay_retired_receipt_cannot_close_renewed_protecti
 /// must preserve continuation and Stop without replaying its completed actions.
 #[tokio::test]
 async fn runtime_completion_replay_retirement_survives_compaction() {
-    let mut fixture = fixture().await;
+    qualify_compacted_completion_handoff(false).await;
+}
+
+/// Reopen the compacted group after continuation is eligible so the real
+/// claim sees a stale allocation, rather than a publication hold.
+#[test]
+fn runtime_completion_replay_stale_compacted_receipt_is_refused_at_claim() {
+    // Match the existing supervised provider fixture's test stack.
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(qualify_compacted_completion_handoff(true));
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+async fn qualify_compacted_completion_handoff(reopen_source: bool) {
+    let listener = if reopen_source {
+        Some(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap())
+    } else {
+        None
+    };
+    let mut fixture = match &listener {
+        Some(listener) => {
+            let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+            fixture_with_endpoint(false, &endpoint).await
+        }
+        None => fixture().await,
+    };
     let completed = settle_with_publication_held(&mut fixture);
     fixture
         .service
@@ -380,6 +414,17 @@ async fn runtime_completion_replay_retirement_survives_compaction() {
                 .unwrap()
         );
     }
+    if let Some(listener) = listener {
+        fixture
+            .service
+            .agent_turn_contexts_mut()
+            .get_mut(&fixture.turn.turn_id)
+            .unwrap()
+            .append_assistant_event("reopened source", "new source outside receipt", group)
+            .unwrap();
+        qualify_supervised_replay_refusal(&mut fixture, listener).await;
+        return;
+    }
     let dispatch = fixture
         .service
         .claim_configured_agent_provider_task(
@@ -423,6 +468,166 @@ async fn runtime_completion_replay_retirement_survives_compaction() {
             .get(&fixture.turn.turn_id)
             .is_none()
     );
+}
+
+/// Drives the production supervisor, claim handler, and writer. Only the
+/// independent pane may reach the loopback provider after handoff refusal.
+async fn qualify_supervised_replay_refusal(
+    fixture: &mut CompletionFixture,
+    listener: tokio::net::TcpListener,
+) {
+    use crate::host::async_runtime::*;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let original = fixture.retained();
+    let turn = fixture.turn.clone();
+    let pane = fixture
+        .service
+        .session
+        .split_active_pane(&fixture.primary, SplitDirection::Vertical)
+        .unwrap()
+        .to_string();
+    let root = &fixture._root.0;
+    fixture
+        .service
+        .set_pane_current_working_directory(&pane, root.clone());
+    fixture
+        .service
+        .set_pane_environment_signature_for_tests(&pane, test_environment_signature(root));
+    mark_test_pane_ready(&mut fixture.service, &pane);
+    fixture
+        .service
+        .agent_shell_store_mut()
+        .enter_or_resume(&pane)
+        .unwrap();
+    let safe = fixture
+        .service
+        .start_agent_prompt_turn(&pane, "independent replay sibling")
+        .unwrap();
+    if let Some(request) = fixture
+        .service
+        .primary_path_resolution_request(&pane)
+        .unwrap()
+    {
+        let command = mez_agent::shell::pane_path_resolution_command(
+            &request,
+            mez_agent::ShellClassification::PosixSh,
+        )
+        .unwrap();
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(command)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let key = fixture
+            .service
+            .path_resolution_cache_key(&pane, &request)
+            .unwrap();
+        fixture
+            .service
+            .observe_path_resolution_transaction_end(
+                "safe-replay-sibling-resolution",
+                &pane,
+                0,
+                key,
+                std::str::from_utf8(&output.stdout).unwrap(),
+                false,
+            )
+            .unwrap();
+    }
+    let service = std::mem::replace(&mut fixture.service, test_runtime_service());
+    let (handle, actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+    let effects = AsyncRuntimeSideEffectServiceConfig {
+        max_polls: u64::MAX,
+        drain_limit: 32,
+        idle_interval: Duration::from_millis(1),
+    };
+    let services = vec![
+        build_async_persistence_side_effect_service("persistence", handle.clone(), effects)
+            .unwrap(),
+        build_async_agent_provider_service(
+            "providers",
+            handle.clone(),
+            AsyncAgentProviderServiceConfig::new(1).unwrap(),
+        )
+        .unwrap(),
+        build_async_runtime_timer_side_effect_service(
+            "timers",
+            handle.clone(),
+            effects,
+            crate::runtime::current_unix_millis(),
+        )
+        .unwrap(),
+    ];
+    let (finish, finished) = tokio::sync::oneshot::channel();
+    let supervision = async {
+        let result = supervise_async_runtime_services(services, async {
+            let _ = finished.await;
+        })
+        .await;
+        (result, handle.shutdown().await)
+    };
+    let client = async {
+        let result = tokio::time::timeout(Duration::from_secs(15), async {
+            while handle.provider_turn_state_and_ownership_for_tests(&turn.turn_id).await.unwrap().0 != Some(AgentTurnState::Blocked) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            while !bytes.ends_with(b"\r\n\r\n") {
+                bytes.push(socket.read_u8().await.unwrap());
+                assert!(bytes.len() <= 64 * 1024);
+            }
+            let headers = std::str::from_utf8(&bytes).unwrap();
+            let length: usize = headers.lines().find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                key.eq_ignore_ascii_case("content-length").then(|| value.trim().parse().unwrap())
+            }).unwrap();
+            assert!(length <= 1024 * 1024);
+            let mut body = vec![0; length];
+            socket.read_exact(&mut body).await.unwrap();
+            let wire = std::str::from_utf8(&body).unwrap();
+            assert!(wire.contains("independent replay sibling"));
+            let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let content = serde_json::json!({"rationale":"finish independent work", "actions":[{
+                "type":"say", "status":"final", "content_type":"text/plain; charset=utf-8", "text":"replay sibling completed"
+            }]}).to_string();
+            let (kind, response) = if request["stream"] == true {
+                let delta = serde_json::json!({"id":"safe","model":"test","choices":[{"index":0,"delta":{"role":"assistant","content":content},"finish_reason":null}]});
+                let end = serde_json::json!({"id":"safe","model":"test","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+                ("text/event-stream", format!("data: {delta}\n\ndata: {end}\n\ndata: [DONE]\n\n"))
+            } else {
+                ("application/json", serde_json::json!({"id":"safe","model":"test","choices":[{"index":0,"message":{"role":"assistant","content":content},"finish_reason":"stop"}]}).to_string())
+            };
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).as_bytes()).await.unwrap();
+            drop(socket);
+            while handle.provider_turn_state_and_ownership_for_tests(&safe.turn_id).await.unwrap().0 != Some(AgentTurnState::Completed) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            assert_eq!(handle.lifecycle_state().await.unwrap(), crate::runtime::RuntimeLifecycleState::Running);
+            assert_eq!(handle.provider_turn_state_and_ownership_for_tests(&turn.turn_id).await.unwrap(), (Some(AgentTurnState::Blocked), (false, false)));
+        }).await;
+        let _ = finish.send(());
+        result
+    };
+    let ((supervision, shutdown), result, exit) = tokio::join!(supervision, client, actor.run());
+    fixture.service = exit.service;
+    assert!(supervision.is_ok(), "{supervision:?}");
+    shutdown.unwrap();
+    let refusal = fixture
+        .service
+        .ensure_provider_failure_pane_open(&turn.pane_id)
+        .unwrap_err();
+    assert!(refusal.message().contains("completion original replay retirement refused: execution closure has a stale owner or source frontier"), "{refusal}");
+    let (_, execution) = fixture
+        .service
+        .provider_failure_source_for_tests(&turn.turn_id)
+        .unwrap();
+    assert_eq!(execution.unwrap().action_results, original.action_results);
+    result.expect("supervised refusal and independent provider completion");
 }
 
 /// A completed no-action response has no native/effect retirement obligation.
@@ -527,6 +732,10 @@ async fn fixture() -> CompletionFixture {
 
 /// Selects real terminal versus continuation settlement before source admission.
 async fn fixture_with_final_turn(final_turn: bool) -> CompletionFixture {
+    fixture_with_endpoint(final_turn, "http://127.0.0.1:9/v1").await
+}
+
+async fn fixture_with_endpoint(final_turn: bool, endpoint: &str) -> CompletionFixture {
     let root = CompletionRoot(
         temp_root("replay-completion-source"),
         CompletionRootCleanup::RemoveOwned,
@@ -535,8 +744,7 @@ async fn fixture_with_final_turn(final_turn: bool) -> CompletionFixture {
     let mut service = RuntimeServiceFixture::new()
         .control_socket(root.0.join("control.sock"))
         .build();
-    // Only prepare dispatch descriptors; the isolated endpoint is never called
-    // and the auth store cannot consult real user credentials.
+    // Any issued request stays on loopback and auth cannot consult user state.
     service.set_config_root(root.0.clone());
     service.set_auth_store(crate::security::auth::AuthStore::new(
         crate::security::auth::AuthPaths::under_config_root(&root.0),
@@ -548,7 +756,7 @@ async fn fixture_with_final_turn(final_turn: bool) -> CompletionFixture {
             format: crate::config::ConfigFormat::Toml,
             scope: crate::config::ConfigScope::Primary,
             trusted: true,
-            text: "[agents]\ndefault_provider=\"runtime-batch\"\ndefault_model_profile=\"default\"\nshell_mode=\"pane\"\n[providers.runtime-batch]\nkind=\"openai-compatible\"\nbase_url=\"http://127.0.0.1:9/v1\"\nmodels=[\"test\"]\ndefault_model=\"test\"\n[model_profiles.default]\nprovider=\"runtime-batch\"\nmodel=\"test\"\ncontext_window_tokens=128000\n[permissions]\napproval_policy=\"ask\"\nsandbox=\"policy-only\"\n".into(),
+            text: format!("[agents]\nrouting=false\ndefault_provider=\"runtime-batch\"\ndefault_model_profile=\"default\"\nshell_mode=\"pane\"\n[providers.runtime-batch]\nkind=\"openai-compatible\"\nbase_url=\"{endpoint}\"\nmodels=[\"test\"]\ndefault_model=\"test\"\n[providers.runtime-batch.options]\nmaap_output=\"structured_json\"\nstructured_output=\"json_schema\"\n[model_profiles.default]\nprovider=\"runtime-batch\"\nmodel=\"test\"\ncontext_window_tokens=128000\n[permissions]\napproval_policy=\"ask\"\nsandbox=\"policy-only\"\n"),
         }])
         .unwrap();
     service.set_agent_transcript_store(AgentTranscriptStore::new(root.0.join("transcripts")));
@@ -787,6 +995,15 @@ async fn runtime_completion_replay_duplicate_does_not_adopt_newer_frontier() {
             .service
             .completion_replay_owner_for_tests(&fixture.turn.turn_id),
         Some(&original)
+    );
+    let refusal = fixture
+        .service
+        .check_completion_replay_source_for_tests(&fixture.turn.turn_id)
+        .unwrap_err();
+    assert_eq!(refusal.kind(), crate::error::MezErrorKind::Conflict);
+    assert_eq!(
+        refusal.message(),
+        "completion original replay retirement refused: execution closure has a stale owner or source frontier"
     );
     fixture
         .service
