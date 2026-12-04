@@ -13,17 +13,19 @@ use crate::{ProviderApiCompatibility, ProviderTranscriptEvent};
 /// Returns the stable insertion boundary for one lifecycle placement.
 ///
 /// New stable blocks are placed after the existing stable prefix, new
-/// conversation blocks after existing immutable chronology, and new ephemeral
-/// blocks at the end. This preserves producer order within each phase without
-/// globally sorting context and changing transcript semantics.
+/// conversation blocks at the end. Finding the final phase's boundary does
+/// not require examining existing rows, even if their order is invalid.
 pub fn context_placement_insertion_index(
     blocks: &[ContextBlock],
     placement: ContextPlacement,
 ) -> usize {
-    blocks
-        .iter()
-        .position(|block| block.placement > placement)
-        .unwrap_or(blocks.len())
+    match placement {
+        ContextPlacement::StablePrefix => blocks
+            .iter()
+            .position(|block| block.placement == ContextPlacement::ConversationAppend)
+            .unwrap_or(blocks.len()),
+        ContextPlacement::ConversationAppend => blocks.len(),
+    }
 }
 
 /// Inserts one context block at its lifecycle phase boundary.
