@@ -113,6 +113,7 @@ async fn accepted_history_completion_recovers_new_provider_source() {
         actor.handle_request(AsyncRuntimeRequest::CompleteAgentPromptHistoryPreparation {
             dispatch,
             history,
+            worker_elapsed_ms: None,
         }),
     )
     .await;
@@ -184,6 +185,7 @@ async fn accepted_history_completion_excludes_previously_ready_sources() {
         actor.handle_request(AsyncRuntimeRequest::CompleteAgentPromptHistoryPreparation {
             dispatch,
             history,
+            worker_elapsed_ms: None,
         }),
     )
     .await;
@@ -222,6 +224,7 @@ async fn accepted_history_completion_failure_does_not_invent_sources() {
             history: Err(crate::MezError::invalid_state(
                 "generated immutable history failure",
             )),
+            worker_elapsed_ms: None,
         }),
     )
     .await;
@@ -253,6 +256,7 @@ async fn accepted_history_completion_stale_callback_preserves_replacement() {
         actor.handle_request(AsyncRuntimeRequest::CompleteAgentPromptHistoryPreparation {
             dispatch: dispatch.clone(),
             history: history.clone(),
+            worker_elapsed_ms: None,
         }),
     )
     .await;
@@ -275,6 +279,7 @@ async fn accepted_history_completion_stale_callback_preserves_replacement() {
         actor.handle_request(AsyncRuntimeRequest::CompleteAgentPromptHistoryPreparation {
             dispatch,
             history,
+            worker_elapsed_ms: None,
         }),
     )
     .await;
@@ -286,6 +291,7 @@ async fn accepted_history_completion_stale_callback_preserves_replacement() {
         actor.handle_request(AsyncRuntimeRequest::CompleteAgentPromptHistoryPreparation {
             dispatch: replacement,
             history,
+            worker_elapsed_ms: None,
         }),
     )
     .await;
@@ -315,6 +321,7 @@ async fn accepted_history_completion_available_capacity_and_duplicate_are_exact(
         actor.handle_request(AsyncRuntimeRequest::CompleteAgentPromptHistoryPreparation {
             dispatch,
             history: history.clone(),
+            worker_elapsed_ms: None,
         }),
     )
     .await;
@@ -325,6 +332,7 @@ async fn accepted_history_completion_available_capacity_and_duplicate_are_exact(
         actor.handle_request(AsyncRuntimeRequest::CompleteAgentPromptHistoryPreparation {
             dispatch: duplicate,
             history,
+            worker_elapsed_ms: None,
         }),
     )
     .await;

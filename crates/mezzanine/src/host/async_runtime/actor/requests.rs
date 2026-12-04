@@ -15,6 +15,7 @@ use super::{
     DEFAULT_PROVIDER_CLAIM_TIMEOUT_MS, MezError, RuntimeSessionService, RuntimeSideEffect,
     RuntimeTimerKey, RuntimeTimerKind, decode_control_frame, encode_control_body,
 };
+use crate::host::async_runtime::AsyncRuntimeLatencyPhase;
 use crate::host::async_runtime::actor_types::AsyncClientRenderToken;
 use crate::host::terminal::AttachedTerminalClientStepPlan;
 
@@ -767,21 +768,30 @@ impl AsyncRuntimeSessionActor {
                 }
                 // Completion needs the claim metadata, not its worker input.
                 let history_work = std::mem::take(&mut dispatch.history_work);
-                let history = tokio::task::spawn_blocking(move || {
-                    crate::runtime::execute_runtime_agent_prompt_history_work(history_work)
+                let prepared = tokio::task::spawn_blocking(move || {
+                    let started = std::time::Instant::now();
+                    let history =
+                        crate::runtime::execute_runtime_agent_prompt_history_work(history_work);
+                    let elapsed_ms =
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    (history, elapsed_ms)
                 })
-                .await
-                .map_err(|error| {
-                    crate::error::MezError::invalid_state(format!(
-                        "prompt history worker failed: {error}"
-                    ))
-                })
-                .and_then(|history| history);
+                .await;
+                let (history, worker_elapsed_ms) = match prepared {
+                    Ok((history, elapsed_ms)) => (history, Some(elapsed_ms)),
+                    Err(error) => (
+                        Err(crate::error::MezError::invalid_state(format!(
+                            "prompt history worker failed: {error}"
+                        ))),
+                        None,
+                    ),
+                };
                 let _ = sender
                     .send(AsyncRuntimeRequestEnvelope::new(
                         AsyncRuntimeRequest::CompleteAgentPromptHistoryPreparation {
                             dispatch,
                             history,
+                            worker_elapsed_ms,
                         },
                     ))
                     .await;
@@ -3158,13 +3168,28 @@ impl AsyncRuntimeSessionActor {
                 }
                 false
             }
-            AsyncRuntimeRequest::CompleteAgentPromptHistoryPreparation { dispatch, history } => {
+            AsyncRuntimeRequest::CompleteAgentPromptHistoryPreparation {
+                dispatch,
+                history,
+                worker_elapsed_ms,
+            } => {
+                if let Some(elapsed_ms) = worker_elapsed_ms {
+                    self.metrics.record_phase_latency(
+                        AsyncRuntimeLatencyPhase::PromptHistoryWorker,
+                        elapsed_ms,
+                    );
+                }
                 let previous_lifecycle_state = self.service.lifecycle_state();
                 let primary_client_id = dispatch.primary_client_id.clone();
                 let previous_sources = self.ready_dispatch_sources();
+                let apply_started = std::time::Instant::now();
                 let result = self
                     .service
                     .complete_agent_prompt_history_preparation(&dispatch, history);
+                self.metrics.record_phase_latency(
+                    AsyncRuntimeLatencyPhase::PromptHistoryApply,
+                    u64::try_from(apply_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                );
                 let should_notify =
                     result.as_ref().is_ok_and(|applied| *applied) || result.is_err();
                 if should_notify {

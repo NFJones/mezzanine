@@ -567,6 +567,15 @@ async fn qualify_prompt_history_worker(control: bool, snapshots: bool) {
             .unwrap();
         assert_eq!(other_pane.agent_prompt_inputs_applied, 1);
 
+        let phases = [
+            AsyncRuntimeLatencyPhase::PromptHistoryWorker,
+            AsyncRuntimeLatencyPhase::PromptHistoryApply,
+        ];
+        let held = handle.metrics().await.unwrap();
+        for phase in phases {
+            assert_eq!(held.phase_latency(phase).observations, 0, "{phase:?}");
+        }
+
         release.notify_one();
         let offer = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -588,6 +597,10 @@ async fn qualify_prompt_history_worker(control: bool, snapshots: bool) {
                 handle.pending_agent_provider_tasks().await.unwrap(),
                 vec![offer]
             );
+        }
+        let applied = handle.metrics().await.unwrap();
+        for phase in phases {
+            assert_eq!(applied.phase_latency(phase).observations, 1, "{phase:?}");
         }
     };
 

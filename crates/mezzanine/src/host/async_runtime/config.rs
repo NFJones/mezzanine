@@ -324,11 +324,15 @@ pub enum AsyncRuntimeLatencyPhase {
     OutputFlush,
     /// Age of the current continuously non-empty side-effect queue generation.
     SideEffectQueueAge,
+    /// Canonical prompt history preparation inside the blocking worker, excluding queue wait.
+    PromptHistoryWorker,
+    /// Actor application of a prompt history outcome, including refusal or stale retirement.
+    PromptHistoryApply,
 }
 
 impl AsyncRuntimeLatencyPhase {
     /// Every phase in stable diagnostics order.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 13] = [
         Self::EventBatchApply,
         Self::EventReconciliation,
         Self::RenderComposition,
@@ -340,6 +344,8 @@ impl AsyncRuntimeLatencyPhase {
         Self::PersistenceBatch,
         Self::OutputFlush,
         Self::SideEffectQueueAge,
+        Self::PromptHistoryWorker,
+        Self::PromptHistoryApply,
     ];
 
     /// Returns this fixed phase index without allocating a label.
@@ -361,6 +367,8 @@ impl AsyncRuntimeLatencyPhase {
             Self::PersistenceBatch => "persistence_batch_ms",
             Self::OutputFlush => "output_flush_ms",
             Self::SideEffectQueueAge => "side_effect_queue_age_ms",
+            Self::PromptHistoryWorker => "prompt_history_worker_ms",
+            Self::PromptHistoryApply => "prompt_history_apply_ms",
         }
     }
 }
@@ -471,7 +479,7 @@ pub struct AsyncRuntimeActorMetrics {
     ///
     /// Phase storage follows the same layout rule as request-family storage so
     /// cloning or moving actor metrics does not inflate async worker frames.
-    phase_latencies: Box<[RuntimeHistogram; 11]>,
+    phase_latencies: Box<[RuntimeHistogram; AsyncRuntimeLatencyPhase::ALL.len()]>,
 }
 
 impl AsyncRuntimeActorMetrics {

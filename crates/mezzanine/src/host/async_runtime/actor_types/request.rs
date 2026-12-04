@@ -978,6 +978,8 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
         dispatch: crate::runtime::RuntimeAgentPromptHistoryDispatch,
         /// Canonical history epoch prepared without accessing live actor state.
         history: Result<crate::runtime::RuntimeAgentTranscriptContext>,
+        /// Execution time inside the blocking closure, absent if no timing returned.
+        worker_elapsed_ms: Option<u64>,
     },
     /// Starts the pinned internal reuse iteration after its original source read.
     CompleteLoopContinuationSource {
