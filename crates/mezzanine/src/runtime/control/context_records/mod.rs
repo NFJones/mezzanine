@@ -346,16 +346,19 @@ impl RuntimeContextRecords {
         &self,
         snapshot: &crate::storage::transcript::ConversationReplaySnapshot,
     ) -> Result<Vec<(u64, ContextBlockRecord)>> {
-        let committed = snapshot
-            .view
-            .committed
-            .iter()
-            .map(|row| row.sequence)
-            .collect::<std::collections::BTreeSet<_>>();
+        self.ensure_valid()?;
+        // Checked views retain committed rows in sequence order. Search exact
+        // membership, not a sequence range: some views can omit interior rows.
+        let committed = &snapshot.view.committed;
         Ok(self
-            .rendered_row_records()?
-            .into_iter()
-            .filter(|(sequence, _)| committed.contains(sequence))
+            .rendered_rows
+            .iter()
+            .filter_map(|(&sequence, &record)| {
+                committed
+                    .binary_search_by_key(&sequence, |row| row.sequence)
+                    .ok()
+                    .map(|_| (sequence, record))
+            })
             .collect())
     }
 
