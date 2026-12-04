@@ -859,7 +859,7 @@ fn start_session(
                 start_directory.as_deref(),
                 environment.as_deref(),
             )?;
-            service.restore_agent_sessions_from_transcript_store()?;
+            service.restore_agent_sessions_for_initial_startup()?;
             Ok(())
         }
         SessionRuntimeStartup::RestoredSnapshot {
@@ -1575,6 +1575,276 @@ mod tests {
             self.service.terminate_all_pane_processes().unwrap();
             let _ = fs::remove_dir_all(&self.transcript_root);
         }
+    }
+
+    /// The production Initial startup path must withhold a broken conversation
+    /// without losing the original binding or preventing a healthy restore.
+    #[test]
+    fn initial_startup_withholds_missing_required_conversation_archive() {
+        assert_initial_startup_withholds_required_archive(None);
+    }
+
+    #[test]
+    fn initial_startup_withholds_malformed_required_conversation_archive() {
+        assert_initial_startup_withholds_required_archive(Some(b"fixture torn row"));
+    }
+
+    #[test]
+    fn initial_startup_retains_receipt_that_cannot_complete_required_history() {
+        assert_initial_startup_receipt_coverage(3);
+    }
+
+    #[test]
+    fn initial_startup_recovers_receipt_that_completes_required_history() {
+        assert_initial_startup_receipt_coverage(2);
+    }
+
+    fn assert_initial_startup_receipt_coverage(required: u64) {
+        let mut fixture = RestoredAgentBindingFixture::new("initial-receipt-coverage");
+        let store = AgentTranscriptStore::new(fixture.transcript_root.clone());
+        let session_id = fixture.service.session().id.as_str().to_owned();
+        let mut records = store.load_agent_session_metadata(&session_id).unwrap();
+        records[0].transcript_entries = required;
+        let conversation = records[0].conversation_id.clone();
+        let mut sibling = records[0].clone();
+        sibling.pane_id.clone_from(&fixture.unbound_pane_id);
+        sibling.conversation_id = "initial-receipt-sibling".into();
+        sibling.prompt_cache_lineage_id = "initial-receipt-sibling-lineage".into();
+        sibling.transcript_entries = 1;
+        let healthy_id = sibling.conversation_id.clone();
+        records.push(sibling);
+        store
+            .save_agent_session_metadata(&session_id, &records)
+            .unwrap();
+        assert_eq!(
+            store.load_agent_session_metadata(&session_id).unwrap()[0].transcript_entries,
+            required
+        );
+        let first = mez_agent::TranscriptEntry {
+            conversation_id: conversation.clone(),
+            sequence: 1,
+            created_at_unix_seconds: 1,
+            role: mez_agent::TranscriptRole::User,
+            turn_id: "prior-turn".into(),
+            agent_id: format!("agent-{}", fixture.bound_pane_id),
+            pane_id: fixture.bound_pane_id.clone(),
+            content: "original durable row".into(),
+        };
+        let mut pending = first.clone();
+        pending.sequence = 2;
+        pending.content = "original accepted row".into();
+        let mut sibling_row = first.clone();
+        sibling_row.conversation_id.clone_from(&healthy_id);
+        sibling_row.pane_id.clone_from(&fixture.unbound_pane_id);
+        sibling_row.agent_id = format!("agent-{}", fixture.unbound_pane_id);
+        store.append(&first).unwrap();
+        store.append(&sibling_row).unwrap();
+        store
+            .accept_append_receipt(std::slice::from_ref(&pending), 1)
+            .unwrap();
+        let receipt_dir = fixture.transcript_root.join(".append-receipts");
+        let receipt = fs::read_dir(receipt_dir)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let receipt_before = fs::read(&receipt).unwrap();
+        let archive = store.transcript_path(&conversation).unwrap();
+        let raw_before = fs::read(&archive).unwrap();
+        let started = start_session(
+            &mut fixture.service,
+            SessionRuntimeStartup::Initial {
+                explicit_command: Some("cat >/dev/null".into()),
+                start_directory: None,
+                environment: None,
+            },
+        );
+        let installed = fixture
+            .service
+            .agent_shell_store()
+            .get(&fixture.bound_pane_id)
+            .filter(|session| session.session_id == conversation)
+            .map(|session| (session.session_id.clone(), session.transcript_entries));
+        let sibling_restored = fixture
+            .service
+            .agent_shell_store()
+            .get(&fixture.unbound_pane_id)
+            .is_some_and(|session| {
+                session.session_id == healthy_id && session.transcript_entries == 1
+            });
+        let refusal = store.startup_refusal_is_retained(&conversation).unwrap();
+        let raw_unchanged = fs::read(&archive).unwrap() == raw_before;
+        let receipt_after = fs::read(&receipt);
+        let rows = store.inspect(&conversation).unwrap();
+        let no_provider_work = fixture.service.pending_agent_provider_tasks().is_empty();
+        fixture.cleanup();
+        started.unwrap();
+        if required == 2 {
+            assert_eq!(installed, Some((conversation, 2)));
+            assert_eq!(rows, [first, pending]);
+            assert_eq!(
+                receipt_after.unwrap_err().kind(),
+                std::io::ErrorKind::NotFound
+            );
+            assert!(!refusal);
+        } else {
+            assert!(
+                raw_unchanged,
+                "insufficient recovery must not write accepted rows"
+            );
+            assert_eq!(receipt_after.unwrap(), receipt_before);
+            assert!(installed.is_none() && refusal);
+        }
+        assert!(sibling_restored && no_provider_work);
+    }
+
+    #[test]
+    fn initial_startup_propagates_shared_refusal_namespace_failure() {
+        let mut fixture = RestoredAgentBindingFixture::new("initial-refusal-namespace");
+        let store = AgentTranscriptStore::new(fixture.transcript_root.clone());
+        let session_id = fixture.service.session().id.as_str().to_owned();
+        let checkpoint = store.agent_session_metadata_checkpoint_file(&session_id);
+        let original_checkpoint = fs::read(&checkpoint).unwrap();
+        let namespace = fixture.transcript_root.join(".startup-refusals-v1");
+        fs::write(&namespace, b"not a directory").unwrap();
+
+        let started = start_session(
+            &mut fixture.service,
+            SessionRuntimeStartup::Initial {
+                explicit_command: Some("cat >/dev/null".into()),
+                start_directory: None,
+                environment: None,
+            },
+        );
+        let unpublished = !fs::read_dir(checkpoint.parent().unwrap())
+            .unwrap()
+            .any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("startup-refusal-")
+            });
+        let preserved = fs::read(&checkpoint).unwrap() == original_checkpoint
+            && fs::read(&namespace).unwrap() == b"not a directory";
+        let not_installed = fixture
+            .service
+            .agent_shell_store()
+            .get(&fixture.bound_pane_id)
+            .is_none();
+        fixture.cleanup();
+        assert_eq!(
+            started.unwrap_err().io_kind(),
+            Some(std::io::ErrorKind::NotADirectory)
+        );
+        assert!(unpublished && preserved && not_installed);
+    }
+
+    fn assert_initial_startup_withholds_required_archive(raw: Option<&[u8]>) {
+        let mut fixture = RestoredAgentBindingFixture::new("initial-broken-history");
+        let store = AgentTranscriptStore::new(fixture.transcript_root.clone());
+        let session_id = fixture.service.session().id.as_str().to_owned();
+        let mut records = store.load_agent_session_metadata(&session_id).unwrap();
+        records[0].transcript_entries = 1;
+        let missing = records[0].conversation_id.clone();
+        let mut sibling = records[0].clone();
+        sibling.pane_id.clone_from(&fixture.unbound_pane_id);
+        sibling.conversation_id = "initial-healthy-conversation".into();
+        sibling.prompt_cache_lineage_id = "initial-healthy-lineage".into();
+        let healthy = sibling.conversation_id.clone();
+        records.push(sibling);
+        store
+            .save_agent_session_metadata(&session_id, &records)
+            .unwrap();
+        store
+            .append(&mez_agent::TranscriptEntry {
+                conversation_id: healthy.clone(),
+                sequence: 1,
+                created_at_unix_seconds: 1,
+                role: mez_agent::TranscriptRole::User,
+                turn_id: "prior-turn".into(),
+                agent_id: format!("agent-{}", fixture.unbound_pane_id),
+                pane_id: fixture.unbound_pane_id.clone(),
+                content: "healthy retained prompt".into(),
+            })
+            .unwrap();
+        let checkpoint = store.agent_session_metadata_checkpoint_file(&session_id);
+        let original_checkpoint = fs::read(&checkpoint).unwrap();
+        let archive = store.transcript_path(&missing).unwrap();
+        if let Some(raw) = raw {
+            fs::create_dir_all(archive.parent().unwrap()).unwrap();
+            fs::write(&archive, raw).unwrap();
+        }
+        let started = start_session(
+            &mut fixture.service,
+            SessionRuntimeStartup::Initial {
+                explicit_command: Some("cat >/dev/null".into()),
+                start_directory: None,
+                environment: None,
+            },
+        );
+        let withheld = fixture
+            .service
+            .agent_shell_store()
+            .get(&fixture.bound_pane_id)
+            .is_none_or(|session| session.session_id != missing);
+        let restored = fixture
+            .service
+            .agent_shell_store()
+            .get(&fixture.unbound_pane_id)
+            .is_some_and(|session| {
+                session.session_id == healthy && session.transcript_entries == 1
+            });
+        let refused = store.startup_refusal_is_retained(&missing).unwrap();
+        let backup = fs::read_dir(checkpoint.parent().unwrap())
+            .unwrap()
+            .find_map(|entry| {
+                let entry = entry.unwrap();
+                (entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("startup-refusal-")
+                    && fs::read(entry.path()).unwrap() == original_checkpoint)
+                    .then(|| entry.path())
+            });
+        let replayed = fixture
+            .service
+            .event_log()
+            .unwrap()
+            .replay_for(&crate::protocol::event::EventAudience::AllPrimaries);
+        let notices = replayed
+            .iter()
+            .filter_map(|event| serde_json::from_str::<serde_json::Value>(&event.payload).ok())
+            .filter(|event| event["kind"] == "transcript_startup_recovery_refused")
+            .collect::<Vec<_>>();
+        let source_unchanged = match raw {
+            Some(raw) => fs::read(&archive).is_ok_and(|bytes| bytes == raw),
+            None => !archive.exists(),
+        };
+        let no_provider_work = fixture.service.pending_agent_provider_tasks().is_empty();
+        fixture.cleanup();
+        started.unwrap();
+        assert!(withheld, "the refused binding must not install");
+        assert!(restored, "the healthy sibling must restore");
+        assert!(refused, "the refused source must retain a durable hold");
+        let backup = backup.expect("the original checkpoint must be preserved");
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0]["conversation_id"], missing);
+        assert_eq!(notices[0]["metadata_backup"].as_str(), backup.to_str());
+        let detail = notices[0]["detail"].as_str().unwrap();
+        let reason = if raw.is_some() {
+            "malformed"
+        } else {
+            "missing"
+        };
+        assert!(detail.contains("was not restored") && detail.contains(reason));
+        assert!(!detail.contains("fixture torn row"));
+        assert!(
+            source_unchanged,
+            "startup must not reconstruct or rewrite the archive"
+        );
+        assert!(no_provider_work, "startup must not replay work");
     }
 
     /// Reads one restored pane root process's exec-time environment.

@@ -3260,7 +3260,9 @@ impl AgentTranscriptStore {
         Ok((count, matches))
     }
 
-    fn visit_validated_transcript(
+    /// Streams raw rows from an already selected and opened archive. The
+    /// caller owns path selection, locking and any required recovery.
+    pub(super) fn visit_validated_transcript(
         conversation_id: &str,
         file: std_fs::File,
         mut observe: impl FnMut(TranscriptEntry),
@@ -5836,11 +5838,11 @@ impl AgentTranscriptStore {
     /// on duplicated control-flow logic.
     pub(super) fn existing_transcript_path_for(&self, conversation_id: &str) -> Result<PathBuf> {
         let path = self.transcript_path_for(conversation_id)?;
-        if path.exists() {
+        if path.try_exists()? {
             return Ok(path);
         }
         let legacy_path = self.legacy_transcript_path_for(conversation_id)?;
-        if legacy_path.exists() {
+        if legacy_path != path && legacy_path.try_exists()? {
             return Ok(legacy_path);
         }
         Ok(path)

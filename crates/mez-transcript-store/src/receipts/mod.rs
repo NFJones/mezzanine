@@ -958,12 +958,15 @@ impl AgentTranscriptStore {
     }
 
     /// Checks the entire selected recovery inventory before replay writes rows.
-    fn preflight_append_recovery(
+    /// Returns the prospective contiguous frontier of each checked owner, not
+    /// evidence that the pending suffix has already been durably published.
+    fn preflight_append_recovery<'a>(
         &self,
-        receipts: &[(PathBuf, AppendReceipt, Vec<TranscriptEntry>)],
-    ) -> Result<()> {
+        receipts: &'a [(PathBuf, AppendReceipt, Vec<TranscriptEntry>)],
+    ) -> Result<std::collections::BTreeMap<&'a str, u64>> {
         self.preflight_initial_projection_receipts(receipts)?;
         let claimed = self.preflight_ordinary_accounting_receipts(receipts)?;
+        let mut frontiers = std::collections::BTreeMap::new();
         // Detect conflicting committed history across every conversation
         // before replay mutates any archive. The append path repeats these
         // checks under its conversation lock when it actually writes.
@@ -1005,8 +1008,9 @@ impl AgentTranscriptStore {
                     TranscriptStoreError::invalid_state("transcript recovery sequence overflow")
                 })?;
             }
+            frontiers.insert(conversation_id, next - 1);
         }
-        Ok(())
+        Ok(frontiers)
     }
 
     /// Replays only inventories already checked by the caller's recovery policy.

@@ -10,11 +10,57 @@ use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 impl AgentTranscriptStore {
+    /// Checks the raw source of an active binding before ordinary hydration.
+    /// Lock and recovery failures remain startup errors. Only a missing,
+    /// malformed, or incomplete raw archive is returned as a local refusal.
+    fn preflight_startup_raw_transcript(
+        &self,
+        conversation: &str,
+        required_entries: u64,
+    ) -> Result<Option<TranscriptStoreError>> {
+        if required_entries == 0 {
+            return Ok(None);
+        }
+        let _lease = self.acquire_conversation_lock(conversation)?;
+        use crate::error::TranscriptStoreErrorKind;
+        // Resolve the archive before classifying read errors. Namespace and
+        // recovery errors must never be interpreted as damage to raw rows.
+        let path = self.existing_transcript_path_for(conversation)?;
+        let file = match fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Some(TranscriptStoreError::new(
+                    TranscriptStoreErrorKind::NotFound,
+                    "required transcript archive is missing",
+                )));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        match Self::visit_validated_transcript(conversation, file, |_| {}) {
+            Ok(count) if count >= required_entries => Ok(None),
+            Ok(_) => Ok(Some(TranscriptStoreError::invalid_state(
+                "required transcript archive is incomplete",
+            ))),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    TranscriptStoreErrorKind::InvalidArgs | TranscriptStoreErrorKind::InvalidState
+                ) || error.io_kind() == Some(std::io::ErrorKind::InvalidData) =>
+            {
+                Ok(Some(TranscriptStoreError::invalid_state(
+                    "required transcript archive has malformed or unordered rows",
+                )))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Recovers independent ordinary append owners, returning explicit local
     /// refusals. A refusal grants neither append settlement nor usable history.
     /// Namespace/routing failures still fail the complete startup operation.
     pub fn recover_append_receipts_for_startup(
         &self,
+        required: &BTreeMap<&str, u64>,
     ) -> Result<BTreeMap<String, TranscriptStoreError>> {
         let mut subjects = BTreeSet::new();
         for path in self.append_receipt_paths()? {
@@ -24,7 +70,11 @@ impl AgentTranscriptStore {
         }
         let mut failures = BTreeMap::new();
         let mut ready = Vec::new();
+        let mut checked_frontiers = BTreeSet::new();
         for id in subjects {
+            if self.startup_refusal_is_retained(&id)? {
+                continue;
+            }
             let lease = match self.acquire_conversation_lock(&id) {
                 Ok(lease) => lease,
                 Err(error) => {
@@ -52,10 +102,33 @@ impl AgentTranscriptStore {
                 }
             };
             match self.preflight_append_recovery(&receipts) {
-                Ok(()) => ready.push((id, receipts)),
+                Ok(frontiers) => {
+                    if let Some(&frontier) = frontiers.get(id.as_str()) {
+                        if required
+                            .get(id.as_str())
+                            .is_some_and(|count| frontier < *count)
+                        {
+                            failures.insert(id, TranscriptStoreError::invalid_state(
+                                "required transcript archive is incomplete even with checked append receipts",
+                            ));
+                            continue;
+                        }
+                        checked_frontiers.insert(id.clone());
+                    }
+                    ready.push((id, receipts));
+                }
                 Err(error) => {
                     failures.insert(id, error);
                 }
+            }
+        }
+        for (&id, &count) in required {
+            if !checked_frontiers.contains(id)
+                && !failures.contains_key(id)
+                && !self.startup_refusal_is_retained(id)?
+                && let Some(error) = self.preflight_startup_raw_transcript(id, count)?
+            {
+                failures.insert(id.to_owned(), error);
             }
         }
         for (id, receipts) in ready {

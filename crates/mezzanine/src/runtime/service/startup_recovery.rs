@@ -16,13 +16,30 @@ impl RuntimeSessionService {
         &mut self,
         store: &AgentTranscriptStore,
         records: Vec<AgentSessionMetadata>,
+        check_required_raw: bool,
     ) -> Result<Vec<AgentSessionMetadata>> {
-        let mut failures = store.recover_append_receipts_for_startup()?;
+        let mut required = std::collections::BTreeMap::<&str, u64>::new();
+        if check_required_raw {
+            for record in &records {
+                if record.transcript_entries > 0
+                    && runtime_pane_by_id(&self.session, &record.pane_id).is_ok()
+                {
+                    let count = required.entry(&record.conversation_id).or_default();
+                    *count = (*count).max(record.transcript_entries);
+                }
+            }
+        }
+        let mut failures = store.recover_append_receipts_for_startup(&required)?;
         for record in &records {
-            if let Err(error) = store.require_no_startup_refusal(&record.conversation_id) {
+            if store.startup_refusal_is_retained(&record.conversation_id)? {
                 failures
                     .entry(record.conversation_id.clone())
-                    .or_insert(error);
+                    .or_insert_with(|| {
+                        MezError::conflict(
+                            "conversation startup recovery was refused; repair the saved source and clear its startup refusal before resuming",
+                        )
+                        .into_transcript_store_error()
+                    });
             }
         }
         if failures.is_empty() {

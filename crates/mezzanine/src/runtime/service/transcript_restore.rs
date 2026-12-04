@@ -152,13 +152,24 @@ impl RuntimeSessionService {
     /// session id so a fresh daemon or different pane cannot inherit another
     /// session's context automatically.
     pub fn restore_agent_sessions_from_transcript_store(&mut self) -> Result<usize> {
+        self.restore_active_agent_sessions(false)
+    }
+
+    /// Ordinary Initial startup can withhold a binding whose counted raw
+    /// history cannot be recovered, while preserving the original checkpoint.
+    pub(crate) fn restore_agent_sessions_for_initial_startup(&mut self) -> Result<usize> {
+        self.restore_active_agent_sessions(true)
+    }
+
+    fn restore_active_agent_sessions(&mut self, check_required_raw: bool) -> Result<usize> {
         self.begin_subagent_cleanup_restore();
         let Some(store) = self.persistence.cloned_transcript_store() else {
             return Ok(0);
         };
         let session_id = self.session.id.as_str().to_string();
         let records = store.load_agent_session_metadata(&session_id)?;
-        let records = self.prepare_startup_transcript_restore(&store, records)?;
+        let records =
+            self.prepare_startup_transcript_restore(&store, records, check_required_raw)?;
         self.restore_agent_sessions_from_records(store, records, true)
     }
 
@@ -325,24 +336,10 @@ impl RuntimeSessionService {
             let position = snapshot.position;
             let presentation_entries = snapshot.presentation_entries;
             let snapshot_lease = snapshot.lease;
-            if metadata.transcript_entries > 0 {
-                match store.validate_restored_transcript(&conversation_id) {
-                    Ok(count) if count >= metadata.transcript_entries => {}
-                    Ok(_) => {
-                        return Err(MezError::invalid_state(
-                            "restored conversation has incomplete required transcript history",
-                        ));
-                    }
-                    Err(error)
-                        if crate::error::MezErrorKind::from(error.kind())
-                            == crate::error::MezErrorKind::NotFound =>
-                    {
-                        return Err(MezError::invalid_state(
-                            "restored conversation is missing required transcript history",
-                        ));
-                    }
-                    Err(error) => return Err(error.into()),
-                }
+            if position.logical_high_water < metadata.transcript_entries {
+                return Err(MezError::invalid_state(
+                    "restored conversation has incomplete required transcript history",
+                ));
             }
             let transcript_fallback_entries =
                 if presentation_entries.is_empty() && metadata.transcript_entries > 0 {

@@ -22534,10 +22534,15 @@ remain authoritative and MUST NOT resurrect legacy bindings on restart.
 
 Ordinary daemon startup MUST isolate failures in canonically routed conversation
 append receipts without discarding or replacing refused source, original receipts
-or required identity state. Preflight refusal MUST leave that conversation's bytes
+or required identity state. It MUST also withhold an active binding whose required
+raw archive is malformed or cannot meet its checkpoint's required frontier after
+checked append recovery. Startup MUST check that frontier before replaying the
+conversation's receipts; an insufficient suffix MUST NOT be appended or settled.
+Lock, shared metadata, and authority failures MUST NOT be classified as raw
+archive refusals. Preflight refusal MUST leave that conversation's bytes
 unchanged; a failed replay MUST retain any original-owned partial publication and
-its receipt for checked recovery. Startup MUST preflight every recoverable inventory before
-replaying independent healthy conversations, withhold refused bindings and their
+its receipt for checked recovery. Startup MUST preflight every recoverable inventory
+before replaying independent healthy conversations, withhold refused bindings and their
 persistent dependent children, and report each refusal explicitly. Before later
 checkpoints can omit a refused binding, startup MUST durably preserve the complete
 exact original active checkpoint in a private content-addressed

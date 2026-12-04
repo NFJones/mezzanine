@@ -59,8 +59,11 @@ daemon; add
 
 Ordinary daemon launch recovers independent transcript append receipts before
 restoring saved agent bindings. If a conversation's receipt conflicts with its
-saved source, the daemon reports that conversation as not restored and leaves
-its pane available as a user shell. Healthy conversations can still restore.
+saved source, its raw transcript is malformed, or its missing history cannot be
+completed by checked receipts, the daemon reports that conversation as not
+restored and leaves its pane available as a user shell. Healthy conversations can
+still restore. A valid receipt can supply missing rows, but startup leaves an
+insufficient set of receipts untouched rather than replaying part of the history.
 The refused transcript, receipt, and identity database remain in place; a new
 conversation can be started without repairing or discarding the old one.
 
