@@ -459,7 +459,7 @@ pub(in crate::runtime) fn runtime_agent_history_epoch_from_snapshot(
 /// The actor captures this complete history projection boundary before a worker
 /// decodes durable transcript storage. Prompt-specific context assembly remains
 /// actor-owned after the worker returns.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct RuntimeAgentPromptHistoryWork {
     /// Exact already-captured NoStore source; mutually exclusive with new I/O.
     pub(crate) frozen_replay: Option<super::RuntimeFrozenReplayHistory>,

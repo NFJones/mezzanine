@@ -1913,7 +1913,6 @@ impl RuntimeSessionService {
             claim_generation,
             &steering_receipts,
         );
-        let history_work = self.prepare_runtime_agent_prompt_history_work(pane_id);
         #[cfg(test)]
         let (prompt_history_preparation_started, prompt_history_preparation_release) =
             self.integration.prompt_history_preparation_probe();
@@ -1935,7 +1934,9 @@ impl RuntimeSessionService {
                     claim_generation,
                     prompt: prompt.to_string(),
                     steering_receipts,
-                    history_work,
+                    // The drain captures current history only after bookkeeping
+                    // releases this exact conversation.
+                    history_work: Default::default(),
                     #[cfg(test)]
                     prompt_history_preparation_started,
                     #[cfg(test)]

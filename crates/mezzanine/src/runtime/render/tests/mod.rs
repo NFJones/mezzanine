@@ -23,6 +23,52 @@ use mez_mux::overlay::{
 use mez_mux::theme::default_ui_theme;
 use mez_terminal::{GraphicRendition, TerminalStyleSpan};
 
+/// The admission claim does not retain an early transcript snapshot. Capture
+/// the actual source only when the worker queue releases this prompt.
+#[test]
+fn queued_prompt_captures_history_only_on_dispatch_drain() {
+    let root = std::env::temp_dir().join(format!(
+        "mez-prompt-capture-{:032x}",
+        rand::random::<u128>()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let outcome = std::panic::catch_unwind(|| {
+        let mut service = crate::test_support::runtime::RuntimeServiceFixture::new().build();
+        // No native pane or history worker is needed to observe this handoff.
+        service.set_agent_transcript_store(crate::storage::transcript::AgentTranscriptStore::new(
+            root.clone(),
+        ));
+        let primary = service
+            .attach_primary("capture-primary", true, Size::new(80, 24).unwrap(), 120)
+            .unwrap();
+        service
+            .agent_shell_store_mut()
+            .enter_or_resume("%1")
+            .unwrap();
+        service
+            .begin_agent_prompt_history_preparation(primary, "%1", "capture once")
+            .unwrap();
+        let [crate::runtime::RuntimeAgentHistoryPreparationDispatch::Prompt(queued)] =
+            service.presentation.pending_agent_prompt_history.as_slice()
+        else {
+            panic!("expected exactly one queued prompt");
+        };
+        assert!(queued.history_work.transcript_work.is_none());
+        let generation = queued.claim_generation;
+        let mut ready = service.take_pending_agent_prompt_history_for_tests();
+        assert_eq!(ready.len(), 1);
+        let dispatch = ready.pop().unwrap();
+        assert_eq!(dispatch.claim_generation, generation);
+        assert!(dispatch.history_work.transcript_work.is_some());
+        assert!(service.claim_agent_prompt_history_preparation(&dispatch));
+    });
+    std::fs::remove_dir_all(&root).unwrap();
+    assert!(!root.exists());
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
 /// Visual-only pane pill changes preserve provider cache state, while an
 /// executable provider change still invalidates the retained value.
 #[test]

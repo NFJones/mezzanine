@@ -697,7 +697,7 @@ impl AsyncRuntimeSessionActor {
     /// Transfers already accepted history work without reconciling waiting loops.
     fn dispatch_queued_agent_history_preparations(&mut self) {
         for preparation in self.service.take_pending_agent_history_preparations() {
-            let dispatch = match preparation {
+            let mut dispatch = match preparation {
                 crate::runtime::RuntimeAgentHistoryPreparationDispatch::Prompt(dispatch) => {
                     *dispatch
                 }
@@ -765,7 +765,8 @@ impl AsyncRuntimeSessionActor {
                     started.notify_one();
                     release.notified().await;
                 }
-                let history_work = dispatch.history_work.clone();
+                // Completion needs the claim metadata, not its worker input.
+                let history_work = std::mem::take(&mut dispatch.history_work);
                 let history = tokio::task::spawn_blocking(move || {
                     crate::runtime::execute_runtime_agent_prompt_history_work(history_work)
                 })
