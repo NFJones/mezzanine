@@ -396,6 +396,9 @@ impl RuntimeSessionService {
         // validates pending-trust overlays that composition skips.
         let effective = compose_effective_config(&layers)?;
         let structured = runtime_effective_config_value(&layers)?;
+        // Applying a new policy can change live state before returning an
+        // error. Fence work captured under the old layers before publication.
+        self.session.advance_config_generation();
         self.integration.replace_config_layers(layers);
         let report = self.apply_prepared_runtime_config(
             effective,
@@ -420,6 +423,7 @@ impl RuntimeSessionService {
             .retain(|layer| layer.scope != ConfigScope::ProjectOverlay);
         let removed = before_len.saturating_sub(self.integration.config_layers().len());
         if removed > 0 {
+            self.session.advance_config_generation();
             self.apply_runtime_config_layers()?;
         }
         Ok(removed)

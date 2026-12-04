@@ -4992,6 +4992,77 @@ fn runtime_prompt_history_preclaim_is_invalidated_by_compaction_epoch() {
     );
 }
 
+/// An observed overlay change must invalidate an already claimed prompt. An
+/// unchanged refresh is not a policy change and must leave the claim usable.
+#[test]
+fn runtime_deferred_prompt_checks_observed_overlay_revision() {
+    for change in [None, Some(true), Some(false)] {
+        let root = temp_root("prompt-adoption-overlay-revision");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join(".mezzanine")).unwrap();
+        let overlay = root.join(".mezzanine/config.toml");
+        let config = |lines| {
+            format!(
+                "version = {}\n[history]\nlines = {lines}\n",
+                crate::config::CURRENT_CONFIG_SCHEMA_VERSION
+            )
+        };
+        fs::write(&overlay, config(7)).unwrap();
+        let mut trust = ProjectTrustStore::default();
+        trust
+            .decide(root.clone(), TrustDecision::Trusted, None)
+            .unwrap();
+        let mut service = test_runtime_service();
+        service.set_project_trust_store(trust, None);
+        let primary = service
+            .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
+            .unwrap();
+        service.set_pane_current_working_directory("%1", root.clone());
+        service
+            .agent_shell_store_mut()
+            .enter_or_resume("%1")
+            .unwrap();
+        service
+            .begin_agent_prompt_history_preparation(primary, "%1", "prepared prompt")
+            .unwrap();
+        let dispatch = service
+            .take_pending_agent_prompt_history_for_tests()
+            .pop()
+            .unwrap();
+        assert!(service.claim_agent_prompt_history_preparation(&dispatch));
+        let history = crate::runtime::control::execute_runtime_agent_prompt_history_work(
+            dispatch.history_work.clone(),
+        )
+        .unwrap();
+
+        match change {
+            Some(true) => fs::write(&overlay, config(9)).unwrap(),
+            Some(false) => fs::remove_file(&overlay).unwrap(),
+            None => {}
+        }
+        let refreshed = service
+            .refresh_project_config_layers_for_pane("%1")
+            .unwrap();
+        let result = service.complete_agent_prompt_history_preparation(&dispatch, Ok(history));
+        fs::remove_dir_all(root).unwrap();
+
+        assert_eq!(refreshed > 0, change.is_some());
+        assert_eq!(
+            result.unwrap(),
+            change.is_none(),
+            "overlay change: {change:?}"
+        );
+        assert_eq!(
+            service.agent_turn_ledger().turns().len(),
+            usize::from(change.is_none())
+        );
+        assert!(!service.agent_command_is_active("%1"));
+        if change.is_some() {
+            assert!(service.pending_agent_provider_tasks().is_empty());
+        }
+    }
+}
+
 /// A claimed history read cannot admit a prompt after persisted trust changes.
 #[test]
 fn runtime_deferred_prompt_refuses_persisted_trust_revoked_after_read() {
