@@ -2022,6 +2022,140 @@ mod tests {
         fixture.cleanup();
     }
 
+    /// A refused binding must not prevent the daemon from answering control
+    /// requests or restoring an independent interrupted conversation.
+    #[tokio::test(flavor = "current_thread")]
+    async fn initial_session_startup_serves_control_with_refused_history() {
+        let seed = RestoredAgentBindingFixture::new("initial-control-seed");
+        let seed_store = AgentTranscriptStore::new(seed.transcript_root.clone());
+        let mut records = seed_store
+            .load_agent_session_metadata(seed.service.session().id.as_str())
+            .unwrap();
+        let restore_input = crate::storage::snapshot::session_restore_input(&seed.payload).unwrap();
+        let mut session = Session::from_restore_input(
+            ResolvedShell::new(PathBuf::from("/bin/sh"), ShellSource::FallbackBinSh),
+            restore_input,
+        )
+        .unwrap();
+        let healthy_pane = seed.unbound_pane_id.clone();
+        let refused_pane = seed.bound_pane_id.clone();
+        seed.cleanup();
+
+        let root = test_root("initial-control-ready");
+        let control = root.join("control.sock");
+        let mut request = test_request("initial-control", root.clone(), control.clone());
+        session.id = request.session.id.clone();
+        session.name.clone_from(&request.session.name);
+        request.session = session;
+        request.sockets.publish_control = true;
+        let store = AgentTranscriptStore::under_config_root(&root);
+        // This is a restart of an existing store, not a cold catalog import.
+        store.initialize(request.created_at_unix_seconds).unwrap();
+        let id = request.session.id.to_string();
+
+        let refused = &mut records[0];
+        refused.mezzanine_session_id.clone_from(&id);
+        refused.transcript_entries = 1;
+        let refused_cid = refused.conversation_id.clone();
+        let mut healthy = refused.clone();
+        healthy.pane_id.clone_from(&healthy_pane);
+        healthy.conversation_id = "initial-control-healthy".into();
+        healthy.prompt_cache_lineage_id = "initial-control-healthy-lineage".into();
+        healthy.running_turn_id = Some("interrupted-workflow".into());
+        healthy.running_turn_kind = Some("routed-workflow".into());
+        let row = mez_agent::TranscriptEntry {
+            conversation_id: healthy.conversation_id.clone(),
+            sequence: 1,
+            created_at_unix_seconds: 1,
+            role: mez_agent::TranscriptRole::User,
+            turn_id: healthy.running_turn_id.clone().unwrap(),
+            agent_id: format!("agent-{healthy_pane}"),
+            pane_id: healthy_pane.clone(),
+            // Escaping makes the encoded row larger than the restart tail budget.
+            content: "\\".repeat(1024 * 1024 + 1),
+        };
+        records.push(healthy);
+        store.save_agent_session_metadata(&id, &records).unwrap();
+        store.append(&row).unwrap();
+        let healthy_archive = store.transcript_path(&row.conversation_id).unwrap();
+        assert!(fs::metadata(healthy_archive).unwrap().len() > 2 * 1024 * 1024);
+        let archive = store.transcript_path(&refused_cid).unwrap();
+        fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        fs::write(&archive, b"torn private fixture row").unwrap();
+
+        let (runtime, native, witnesses) = create_metadata_runtime(request).await;
+        let witnessed_child = !witnesses.is_empty();
+        let handle = runtime.handle();
+        let task = tokio::spawn(runtime.run(Vec::new(), std::future::pending()));
+        let reply = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut stream = tokio::net::UnixStream::connect(&control).await.unwrap();
+            mez_client::control_exchange::write_async_control_body(
+                &mut stream,
+                r#"{"jsonrpc":"2.0","id":"startup-ready","method":"control/initialize","params":{"client_name":"primary","requested_version":2,"requested_role":"primary","client":{"name":"primary","interactive":true,"terminal":{"columns":80,"rows":24,"term":"xterm-256color"}},"authentication":{"mechanism":"peer_credentials"}}}"#,
+            )
+            .await
+            .unwrap();
+            mez_client::control_exchange::read_async_control_response_frames(
+                &mut stream,
+                1024 * 1024,
+                1,
+            )
+            .await
+            .unwrap()
+        })
+        .await;
+        handle
+            .force_shutdown("startup readiness fixture complete")
+            .await
+            .unwrap();
+        let completion = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        retire_metadata_fixture(native, witnesses).await;
+        assert!(
+            witnessed_child,
+            "startup must spawn an observable native child"
+        );
+
+        let bytes = reply.expect("live listener must answer the initialization request");
+        let (body, _) = crate::control::decode_control_frame(&bytes, 1024 * 1024).unwrap();
+        let response: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(response["id"], "startup-ready");
+        assert!(response.get("result").is_some(), "{body}");
+        assert!(
+            completion
+                .service
+                .agent_shell_store()
+                .get(&refused_pane)
+                .is_none_or(|session| session.session_id != refused_cid)
+        );
+        assert!(
+            completion
+                .service
+                .agent_shell_store()
+                .get(&healthy_pane)
+                .is_some_and(|session| session.session_id == row.conversation_id)
+        );
+        assert!(completion.service.pending_agent_provider_tasks().is_empty());
+        assert!(store.startup_refusal_is_retained(&refused_cid).unwrap());
+        assert_eq!(fs::read(archive).unwrap(), b"torn private fixture row");
+        let restored = store.inspect(&row.conversation_id).unwrap();
+        assert_eq!(restored.len(), 2);
+        assert_eq!(restored[0], row);
+        assert_eq!(restored[1].sequence, 2);
+        assert_eq!(restored[1].role, mez_agent::TranscriptRole::System);
+        assert_eq!(restored[1].turn_id, row.turn_id);
+        assert!(
+            restored[1]
+                .content
+                .contains("interrupted by runtime restart")
+        );
+        assert!(!control.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     /// Initial daemon startup imports the exact legacy bracket incident only
     /// after preserving its source, then reaches a live Unix control socket.
     /// The foreign binding is not inherited by the newly created session and
@@ -2163,9 +2297,11 @@ mod tests {
         let (spawned, witnesses) = tokio::sync::oneshot::channel();
         let (release, released) = tokio::sync::oneshot::channel();
         let observer = async {
-            let witnesses = witnesses.await.unwrap();
-            release.send(false).unwrap();
-            witnesses
+            let witnesses = witnesses.await?;
+            release
+                .send(false)
+                .expect("factory must await probe release");
+            Ok::<_, tokio::sync::oneshot::error::RecvError>(witnesses)
         };
         let (runtime, witnesses) = tokio::join!(
             SessionFactory::create_with_native_owner(
@@ -2178,7 +2314,7 @@ mod tests {
             ),
             observer
         );
-        (runtime.unwrap(), native, witnesses)
+        (runtime.unwrap(), native, witnesses.unwrap())
     }
 
     /// Explicit fixture retirement occurs AFTER original metadata/artifact
