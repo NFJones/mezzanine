@@ -4992,6 +4992,79 @@ fn runtime_prompt_history_preclaim_is_invalidated_by_compaction_epoch() {
     );
 }
 
+/// A claimed history read cannot admit a prompt after persisted trust changes.
+#[test]
+fn runtime_deferred_prompt_refuses_persisted_trust_revoked_after_read() {
+    assert_deferred_prompt_persisted_trust_adoption(true);
+}
+
+#[test]
+fn runtime_deferred_prompt_admits_unchanged_persisted_trust() {
+    assert_deferred_prompt_persisted_trust_adoption(false);
+}
+
+fn assert_deferred_prompt_persisted_trust_adoption(revoke: bool) {
+    let root = temp_root("prompt-adoption-trust-revocation");
+    let project = root.join("project");
+    fs::create_dir_all(&project).unwrap();
+    let trust_path = root.join("trust.sqlite");
+    let mut trust = ProjectTrustStore::default();
+    trust
+        .decide(project.clone(), TrustDecision::Trusted, None)
+        .unwrap();
+    trust.save_to_file(&trust_path).unwrap();
+    let mut service = test_runtime_service();
+    service.set_project_trust_store(trust.clone(), Some(trust_path.clone()));
+    let primary = service
+        .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
+        .unwrap();
+    service.set_pane_current_working_directory("%1", project.clone());
+    service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap();
+    service
+        .begin_agent_prompt_history_preparation(primary, "%1", "prepared prompt")
+        .unwrap();
+    let dispatch = service
+        .take_pending_agent_prompt_history_for_tests()
+        .pop()
+        .unwrap();
+    assert!(service.claim_agent_prompt_history_preparation(&dispatch));
+    let history = crate::runtime::control::execute_runtime_agent_prompt_history_work(
+        dispatch.history_work.clone(),
+    )
+    .unwrap();
+    if revoke {
+        trust
+            .decide(project.clone(), TrustDecision::Revoked, None)
+            .unwrap();
+        trust.save_to_file(&trust_path).unwrap();
+    }
+    let result = service.complete_agent_prompt_history_preparation(&dispatch, Ok(history));
+    fs::remove_dir_all(root).unwrap();
+
+    assert!(!service.agent_command_is_active("%1"));
+    if !revoke {
+        assert!(result.unwrap());
+        assert_eq!(service.agent_turn_ledger().turns().len(), 1);
+        return;
+    }
+    let error = result.expect_err("prepared prompt must not adopt after trust revocation");
+    assert!(error.message().contains("project trust changed"), "{error}");
+    assert!(service.agent_turn_ledger().turns().is_empty());
+    assert!(service.pending_agent_provider_tasks().is_empty());
+    assert_eq!(
+        service
+            .project_trust_store()
+            .unwrap()
+            .get(&project)
+            .unwrap()
+            .state,
+        TrustDecision::Revoked
+    );
+}
+
 /// Verifies a failed prompt-history worker result settles the accepted prompt
 /// lifecycle and emits an error in the owning terminal, so the user can retry
 /// instead of seeing a permanent preparing state without feedback.

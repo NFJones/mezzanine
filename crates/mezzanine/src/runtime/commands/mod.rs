@@ -2095,6 +2095,14 @@ impl RuntimeSessionService {
                     "transcript source changed during prompt history preparation",
                 ));
             }
+            // External trust decisions need not advance the actor's generation
+            // until observed. Do not install a turn under the old admission.
+            self.refresh_project_trust_store_from_disk_if_changed()?;
+            if self.session.config_generation != dispatch.config_generation {
+                return Err(MezError::conflict(
+                    "project trust changed during prompt history preparation",
+                ));
+            }
             Ok(history)
         }) {
             Ok(history) => history,
