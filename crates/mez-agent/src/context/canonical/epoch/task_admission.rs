@@ -21,6 +21,25 @@ impl ReplayEpochContext {
         execution: &[ImportedExecutionEvent],
         prompt_index: usize,
     ) -> AgentContextResult<()> {
+        Self::validate_instruction_task_root(&blocks, prompt_index)?;
+        *self =
+            self.clone()
+                .append_instruction_task(blocks, records, execution, prompt_index, None)?;
+        Ok(())
+    }
+
+    /// Admits a task into an owned, unpublished candidate without cloning it
+    /// for rollback. On failure the candidate is consumed and no replacement
+    /// owner is returned. Use `admit_instruction_task` when retaining a live
+    /// owner across failure is required.
+    pub fn into_instruction_task(
+        self,
+        blocks: Vec<ContextBlock>,
+        records: &[(usize, ContextBlockRecord)],
+        execution: &[ImportedExecutionEvent],
+        prompt_index: usize,
+    ) -> AgentContextResult<Self> {
+        Self::validate_instruction_task_root(&blocks, prompt_index)?;
         self.append_instruction_task(blocks, records, execution, prompt_index, None)
     }
 
@@ -38,18 +57,20 @@ impl ReplayEpochContext {
         prompt_index: usize,
         sequences: &[(usize, ContextEventSequence)],
     ) -> AgentContextResult<()> {
-        self.append_instruction_task(blocks, records, execution, prompt_index, Some(sequences))
+        Self::validate_instruction_task_root(&blocks, prompt_index)?;
+        *self = self.clone().append_instruction_task(
+            blocks,
+            records,
+            execution,
+            prompt_index,
+            Some(sequences),
+        )?;
+        Ok(())
     }
 
-    /// Shares actual lifecycle semantics while retaining the stronger source
-    /// accounting requirements of checked durable arrivals.
-    fn append_instruction_task(
-        &mut self,
-        blocks: Vec<ContextBlock>,
-        records: &[(usize, ContextBlockRecord)],
-        execution: &[ImportedExecutionEvent],
+    fn validate_instruction_task_root(
+        blocks: &[ContextBlock],
         prompt_index: usize,
-        sequences: Option<&[(usize, ContextEventSequence)]>,
     ) -> AgentContextResult<()> {
         if blocks.get(prompt_index).is_none_or(|block| {
             block.source != ContextSourceKind::UserInstruction
@@ -59,8 +80,20 @@ impl ReplayEpochContext {
                 "task admission requires an explicit user root",
             ));
         }
-        let mut candidate = self.clone();
-        let instructions = candidate
+        Ok(())
+    }
+
+    /// Applies a root-validated task to an unpublished owner, retaining the
+    /// stronger source accounting requirements of checked durable arrivals.
+    fn append_instruction_task(
+        mut self,
+        blocks: Vec<ContextBlock>,
+        records: &[(usize, ContextBlockRecord)],
+        execution: &[ImportedExecutionEvent],
+        prompt_index: usize,
+        sequences: Option<&[(usize, ContextEventSequence)]>,
+    ) -> AgentContextResult<Self> {
+        let instructions = self
             .context()
             .chronology()
             .iter()
@@ -71,13 +104,13 @@ impl ReplayEpochContext {
             .map(|event| event.sequence())
             .collect::<Vec<_>>();
         if !instructions.is_empty() {
-            let task = candidate.begin_instruction_task()?;
-            candidate.bind_instruction_occurrences(&task, &instructions)?;
-            candidate.complete_instruction_task(&task)?;
+            let task = self.begin_instruction_task()?;
+            self.bind_instruction_occurrences(&task, &instructions)?;
+            self.complete_instruction_task(&task)?;
         }
-        let start = candidate.context().chronology().len();
-        let conversation = candidate.conversation.clone();
-        let mut body = candidate.into_owned_context();
+        let start = self.context().chronology().len();
+        let conversation = self.conversation.clone();
+        let mut body = self.into_owned_context();
         match sequences {
             Some(sequences) => {
                 body.append_imported_replay_arrivals(blocks, records, execution, sequences)?;
@@ -96,8 +129,7 @@ impl ReplayEpochContext {
             .task_admissions
             .insert(prompt, first);
         candidate.validate_membership()?;
-        *self = candidate;
-        Ok(())
+        Ok(candidate)
     }
 
     /// Descriptive original boundary for immutable source backing and export.

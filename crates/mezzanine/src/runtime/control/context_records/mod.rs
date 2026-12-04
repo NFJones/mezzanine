@@ -774,8 +774,9 @@ impl RuntimeContextRecords {
                             && block.label == "user prompt"
                     })
                     .ok_or_else(|| MezError::conflict("new task has no original user root"))?;
-                owner.admit_instruction_task(suffix, &suffix_records, execution, prompt)?;
-                return Ok(owner.into_owned_context());
+                return Ok(owner
+                    .into_instruction_task(suffix, &suffix_records, execution, prompt)?
+                    .into_owned_context());
             }
             let mut context = owner.into_owned_context();
             context.append_imported_history_with_execution(suffix, &suffix_records, execution)?;

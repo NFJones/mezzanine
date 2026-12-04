@@ -247,6 +247,28 @@ fn recorded_task_admission_rejects_invalid_source_atomically_and_peer_cannot_ret
         .is_err()
     );
     assert_eq!(base, before);
+    // A genuine root passes initial validation. Reject the invalid suffix
+    // after attempting instruction retirement, without publishing that change.
+    let invalid_suffix = || {
+        vec![
+            ContextBlock::user_event("user prompt", "replacement"),
+            ContextBlock::stable_instruction(
+                ContextSourceKind::Configuration,
+                "invalid",
+                "not a suffix",
+            ),
+        ]
+    };
+    assert!(
+        base.admit_instruction_task(invalid_suffix(), &[], &[], 0)
+            .is_err()
+    );
+    assert_eq!(base, before);
+    assert!(
+        base.clone()
+            .into_instruction_task(invalid_suffix(), &[], &[], 0)
+            .is_err()
+    );
     base.append_pending_peer("user prompt", "replacement")
         .unwrap();
     assert_eq!(
