@@ -554,11 +554,13 @@ v2 removes those methods and adds `client/set_layout_owner`.
 
 ### Queued agent prompts
 
-When the runtime queues an ordinary idle-pane prompt for history preparation,
+When the runtime queues an ordinary idle-pane prompt for preparation,
 `agent/shell/command` returns `kind: "mutated"`, `command: "prompt"`,
 `body: null`, and `turn: null`. This acknowledges the submission, not a
-started turn or provider execution. A turn becomes visible in `agent/task/list`
-after admission; preparation failures are reported in the source shell. An
+started turn or provider execution. Project configuration and history preparation
+can still be pending. Trust and prompt-submit hooks must permit admission before
+provider work begins. A turn becomes visible in `agent/task/list` after admission;
+preparation failures are reported in the source shell. An
 idempotency-key replay returns the original reply even after preparation
 finishes. A prompt admitted inline may still return `kind: "turn_started"`.
 

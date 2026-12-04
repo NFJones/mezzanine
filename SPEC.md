@@ -20025,12 +20025,14 @@ The baseline control methods are:
 | `event/list` | `{ "after_event_id": integer \| null, "limit": integer \| null }` | `{ "events": [EventRecord], "latest_event_id": integer, "retained_from_event_id": integer \| null, "replay_retention": integer, "truncated": boolean }` | Read-only replay filtered to the caller's authorized audience. `limit` MUST NOT exceed the advertised replay-retention limit. |
 
 When an authenticated primary `agent/shell/command` queues an ordinary idle-pane
-prompt for history preparation, its result MUST have `kind: "mutated"`,
+prompt for preparation, its result MUST have `kind: "mutated"`,
 `command: "prompt"`, `body: null`, and `turn: null`. This acknowledges acceptance,
-not creation of a turn or provider execution. The turn becomes observable through
-`agent/task/list` after admission. Preparation failure MUST be observable in the
-source shell. A replay within the control idempotency window MUST return the
-original acknowledgement without new prompt work, even after preparation ends.
+not creation of a turn or provider execution. Project configuration preparation
+MAY follow that acknowledgement. Applicable trust and prompt-submit hooks MUST
+permit admission before any provider work begins. The turn becomes observable
+through `agent/task/list` after admission. Preparation failure MUST be observable
+in the source shell. A replay within the control idempotency window MUST return
+the original acknowledgement without new prompt work, even after preparation ends.
 
 Control endpoint schemas MUST use JSON objects. Time values MUST be RFC 3339
 strings with an offset. IDs MUST be opaque stable strings and MUST NOT require
