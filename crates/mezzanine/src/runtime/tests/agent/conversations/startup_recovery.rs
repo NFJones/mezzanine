@@ -2,6 +2,132 @@
 
 use super::*;
 
+/// A valid child archive does not authorize restore without its original parent.
+#[test]
+fn runtime_initial_startup_withholds_persistent_child_of_refused_parent() {
+    let root = temp_root("startup-refused-parent");
+    let store = AgentTranscriptStore::new(root.clone());
+    let mut source = test_runtime_service();
+    source.set_agent_transcript_store(store.clone());
+    let primary = source
+        .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
+        .unwrap();
+    let child_pane = source
+        .session
+        .split_active_pane(&primary, SplitDirection::Vertical)
+        .unwrap();
+    let parent = source
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap()
+        .session_id
+        .clone();
+    let child = source
+        .agent_shell_store_mut()
+        .enter_or_resume(child_pane.as_str())
+        .unwrap()
+        .session_id
+        .clone();
+    let id = source.session.id.to_string();
+    source.checkpoint_agent_session_metadata().unwrap();
+    let mut records = store.load_agent_session_metadata(&id).unwrap();
+    assert_eq!(records.len(), 2);
+    for record in &mut records {
+        record.transcript_entries = 1;
+        record.persistent_subagent_owned = record.conversation_id == child;
+    }
+    let lineage = mez_agent::SubagentSessionLineage {
+        parent_agent_id: "agent-%1".into(),
+        root_agent_id: "agent-%1".into(),
+        depth: 1,
+        display_name: "persistent child".into(),
+        terminal: false,
+    };
+    store
+        .save_persistent_subagent_conversation_contract(
+            &child,
+            lineage.clone(),
+            mez_agent::AllowedActionSet::say_only(),
+            &parent,
+            "Preserve original child history",
+            mez_agent::SubagentScopeDeclaration {
+                cooperation_mode: mez_agent::CooperationMode::OwnedWrite,
+                approval_provenance: mez_agent::SubagentApprovalProvenance::Requested,
+                current_directory: root.to_str().unwrap().into(),
+                read_scopes: vec![root.to_str().unwrap().into()],
+                write_scopes: vec![root.to_str().unwrap().into()],
+                permission_preset: Some(mez_agent::PermissionPreset::Auto),
+            },
+        )
+        .unwrap();
+    let child_row = TranscriptEntry {
+        conversation_id: child.clone(),
+        sequence: 1,
+        created_at_unix_seconds: 1,
+        role: TranscriptRole::User,
+        turn_id: "original-child-turn".into(),
+        agent_id: format!("agent-{child_pane}"),
+        pane_id: child_pane.to_string(),
+        content: "original child history".into(),
+    };
+    store.append(&child_row).unwrap();
+    store.save_agent_session_metadata(&id, &records).unwrap();
+    let child_archive = store.transcript_path(&child).unwrap();
+    let original_child = fs::read(&child_archive).unwrap();
+    let checkpoint = store.agent_session_metadata_checkpoint_file(&id);
+    let original_checkpoint = fs::read(&checkpoint).unwrap();
+
+    let mut restarted = RuntimeServiceFixture::new().build_with_session(source.session().clone());
+    restarted.set_agent_transcript_store(store.clone());
+    assert_eq!(
+        restarted
+            .restore_agent_sessions_for_initial_startup()
+            .unwrap(),
+        0
+    );
+
+    for (pane, cid) in [("%1", &parent), (child_pane.as_str(), &child)] {
+        assert!(
+            restarted
+                .agent_shell_store()
+                .get(pane)
+                .is_none_or(|session| &session.session_id != cid)
+        );
+        assert!(store.startup_refusal_is_retained(cid).unwrap());
+    }
+    assert!(
+        restarted
+            .persistent_subagent(&format!("agent-{child_pane}"))
+            .is_none()
+    );
+    assert!(restarted.pending_agent_provider_tasks().is_empty());
+    assert_eq!(fs::read(child_archive).unwrap(), original_child);
+    assert_eq!(
+        store.conversation_subagent_lineage(&child).unwrap(),
+        Some(lineage)
+    );
+    assert_eq!(
+        store
+            .persistent_subagent_parent_conversation(&child)
+            .unwrap()
+            .as_deref(),
+        Some(parent.as_str())
+    );
+    assert!(
+        fs::read_dir(checkpoint.parent().unwrap())
+            .unwrap()
+            .any(|entry| {
+                let entry = entry.unwrap();
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("startup-refusal-")
+                    && fs::read(entry.path()).unwrap() == original_checkpoint
+            })
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// A retained accepted receipt whose raw source conflicts must not kill daemon
 /// startup. Before normal checkpoints can omit that binding, its exact original
 /// file is backed up durably. Repeated launches retain the receipt and source.
