@@ -508,30 +508,34 @@ impl RuntimePersistenceComponent {
         conversation_id: &str,
     ) -> Vec<mez_agent::transcript::TranscriptEntry> {
         let mut entries = self
-            .in_flight_transcript_entries
-            .iter()
-            .filter(|((owner, _), _)| owner == conversation_id)
-            .flat_map(|(_, batches)| {
-                batches
-                    .iter()
-                    .flat_map(|(_, batch)| batch.entries().iter().cloned())
-            })
+            .pending_ordinary_transcript_rows(conversation_id)
+            .cloned()
             .collect::<Vec<_>>();
-        entries.extend(
-            self.queued_transcript_effects
-                .iter()
-                .filter_map(|effect| match effect {
-                    RuntimeSideEffect::PersistTranscriptEntries { batch, .. } => {
-                        Some(batch.entries())
-                    }
-                    _ => None,
-                })
-                .flatten()
-                .filter(|entry| entry.conversation_id == conversation_id)
-                .cloned(),
-        );
         entries.extend(self.pending_initial_transcript_entries(conversation_id));
         entries
+    }
+
+    /// Borrows ordinary queued and worker-owned rows in projection order.
+    pub(super) fn pending_ordinary_transcript_rows<'a>(
+        &'a self,
+        conversation_id: &'a str,
+    ) -> impl Iterator<Item = &'a mez_agent::transcript::TranscriptEntry> {
+        self.in_flight_transcript_entries
+            .iter()
+            .filter(move |((owner, _), _)| owner == conversation_id)
+            .flat_map(|(_, batches)| batches.iter().flat_map(|(_, batch)| batch.entries()))
+            .chain(
+                self.queued_transcript_effects
+                    .iter()
+                    .filter_map(|effect| match effect {
+                        RuntimeSideEffect::PersistTranscriptEntries { batch, .. } => {
+                            Some(batch.entries())
+                        }
+                        _ => None,
+                    })
+                    .flatten()
+                    .filter(move |entry| entry.conversation_id == conversation_id),
+            )
     }
 
     /// Queues one presentation append in transcript/archive ordering.
@@ -737,6 +741,47 @@ impl RuntimePersistenceComponent {
 mod tests {
     use super::super::test_support::drain_batches;
     use super::*;
+
+    /// A terminal handoff fences only its own conversation while queued or
+    /// in flight. Identical marker text in a user row is not a handoff.
+    #[test]
+    fn bookkeeping_fence_tracks_original_pending_handoff() {
+        let store = crate::storage::transcript::AgentTranscriptStore::new(
+            std::env::temp_dir().join(format!("mez-fence-{:032x}", rand::random::<u128>())),
+        );
+        let mut component = RuntimePersistenceComponent::default();
+        let mut queue = |cid: &str, role| {
+            let path = store.transcript_path(cid).unwrap();
+            let batch = crate::storage::transcript::TranscriptAppendBatch::owned_rows(vec![
+                mez_agent::TranscriptEntry {
+                    conversation_id: cid.into(),
+                    sequence: 1,
+                    created_at_unix_seconds: 1,
+                    role,
+                    turn_id: "turn-1".into(),
+                    agent_id: "agent-%1".into(),
+                    pane_id: "%1".into(),
+                    content: crate::storage::transcript::compaction_handoff::MARKER.into(),
+                },
+            ])
+            .unwrap();
+            component.queue_transcript(RuntimeSideEffect::PersistTranscriptEntries {
+                path: path.clone(),
+                store: store.clone(),
+                batch: batch.clone(),
+            });
+            (path, batch)
+        };
+        queue("ordinary", mez_agent::transcript::TranscriptRole::User);
+        let (path, handoff) = queue("handoff", mez_agent::transcript::TranscriptRole::System);
+        assert!(component.bookkeeping_pending("handoff"));
+        assert!(!component.bookkeeping_pending("ordinary"));
+        assert_eq!(drain_batches(&mut component).len(), 2);
+        assert!(component.bookkeeping_pending("handoff"));
+        assert!(!component.bookkeeping_pending("ordinary"));
+        assert!(component.settle_transcript_write_at_path("handoff", 1, &path, &handoff));
+        assert!(!component.bookkeeping_pending("handoff"));
+    }
 
     /// Drained rows remain logically visible until their exact write settles;
     /// a different conversation's settlement cannot retire them.

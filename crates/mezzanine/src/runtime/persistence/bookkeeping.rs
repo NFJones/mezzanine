@@ -355,9 +355,9 @@ impl RuntimePersistenceComponent {
                 .bookkeeping_candidates
                 .iter()
                 .any(|candidate| candidate.fences_history_at(conversation_id, store))
+            // Initial publications already fence above, including empty batches.
             || self
-                .pending_transcript_entries(conversation_id)
-                .iter()
+                .pending_ordinary_transcript_rows(conversation_id)
                 .any(|entry| {
                     entry.role == mez_agent::transcript::TranscriptRole::System
                         && entry
