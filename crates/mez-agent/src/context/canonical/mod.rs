@@ -1637,17 +1637,25 @@ impl AgentContext {
     /// interrupted conversation events remain byte-for-byte intact.
     pub fn replace_stable_slots(
         &mut self,
-        mut slots: Vec<StableContextBlock>,
+        slots: Vec<StableContextBlock>,
     ) -> AgentContextResult<()> {
         let mut candidate = self.clone();
-        candidate.preserve_stable_record_origins(&mut slots)?;
-        candidate.stable_slots = slots;
-        candidate.rebuild_projections();
-        candidate.validate_stored_metadata()?;
-        validate_context_placement_order(&candidate.blocks)?;
-        candidate.validate_owned_semantics()?;
+        candidate.replace_candidate_stable_slots(slots)?;
         *self = candidate;
         Ok(())
+    }
+
+    /// Refreshes an unpublished candidate that the caller discards on failure.
+    fn replace_candidate_stable_slots(
+        &mut self,
+        mut slots: Vec<StableContextBlock>,
+    ) -> AgentContextResult<()> {
+        self.preserve_stable_record_origins(&mut slots)?;
+        self.stable_slots = slots;
+        self.rebuild_projections();
+        self.validate_stored_metadata()?;
+        validate_context_placement_order(&self.blocks)?;
+        self.validate_owned_semantics()
     }
 
     /// Applies one already isolated user-event reclassification candidate.

@@ -197,14 +197,27 @@ impl ReplayEpochContext {
         &mut self,
         slots: Vec<StableContextBlock>,
     ) -> AgentContextResult<()> {
-        let mut candidate = self.clone();
-        candidate.context.replace_stable_slots(slots).map_err(|_| {
-            AgentContextError::new("replay stable-prefix replacement failed canonical validation")
-        })?;
-        candidate.refresh_accounting_stable()?;
-        candidate.validate_membership()?;
-        *self = candidate;
+        *self = self.clone().with_replaced_stable_slots(slots)?;
         Ok(())
+    }
+
+    /// Refreshes stable slots on an unpublished owner without a rollback copy.
+    /// Failure consumes the candidate and returns no replacement. Call
+    /// [`Self::replace_stable_slots`] to preserve a live owner on failure.
+    pub fn with_replaced_stable_slots(
+        mut self,
+        slots: Vec<StableContextBlock>,
+    ) -> AgentContextResult<Self> {
+        self.context
+            .replace_candidate_stable_slots(slots)
+            .map_err(|_| {
+                AgentContextError::new(
+                    "replay stable-prefix replacement failed canonical validation",
+                )
+            })?;
+        self.refresh_accounting_stable()?;
+        self.validate_membership()?;
+        Ok(self)
     }
 
     /// Appends actual execution events and conservatively protects every touched

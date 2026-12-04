@@ -141,13 +141,13 @@ impl RuntimeContextRecords {
     /// Only an explicit source copy restores a fresh descriptive incarnation.
     pub(super) fn from_replay_owner(
         conversation: mez_agent::ReplayConversationId,
-        mut owner: mez_agent::ReplayEpochContext,
+        owner: mez_agent::ReplayEpochContext,
         snapshot: Option<
             std::sync::Arc<crate::storage::transcript::replay_epoch::ReplayEpochSnapshot>,
         >,
     ) -> Result<(Self, Vec<ContextBlock>)> {
         let stable_records = owner.context().stable_block_records();
-        owner.replace_stable_slots(Vec::new())?;
+        let owner = owner.with_replaced_stable_slots(Vec::new())?;
         let blocks = owner.context().blocks().to_vec();
         let records = blocks
             .iter()
@@ -747,8 +747,8 @@ impl RuntimeContextRecords {
                     (replay.conversation.clone(), replay.body.clone())
                 }
             };
-            let mut owner = mez_agent::ReplayEpochContext::from_owned_context(conversation, body)?;
-            owner.replace_stable_slots(current_prefix.stable_slots().to_vec())?;
+            let owner = mez_agent::ReplayEpochContext::from_owned_context(conversation, body)?
+                .with_replaced_stable_slots(current_prefix.stable_slots().to_vec())?;
             if !owner
                 .context()
                 .chronology()
