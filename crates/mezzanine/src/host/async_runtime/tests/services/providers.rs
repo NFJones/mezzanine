@@ -409,7 +409,24 @@ enum HeldPromptChange {
     Config,
 }
 
+/// Diagnostic timing only: there is no wall-clock performance threshold.
+#[tokio::test(flavor = "current_thread")]
+async fn async_framed_prompt_adoption_scaling_observation() {
+    for rows in [32, 320] {
+        qualify_prompt_history_worker_with_archive(true, false, HeldPromptChange::None, rows).await;
+    }
+}
+
 async fn qualify_prompt_history_worker(control: bool, snapshots: bool, change: HeldPromptChange) {
+    qualify_prompt_history_worker_with_archive(control, snapshots, change, 0).await;
+}
+
+async fn qualify_prompt_history_worker_with_archive(
+    control: bool,
+    snapshots: bool,
+    change: HeldPromptChange,
+    rows: u64,
+) {
     use futures_util::FutureExt;
 
     let started = StdArc::new(tokio::sync::Notify::new());
@@ -434,6 +451,33 @@ async fn qualify_prompt_history_worker(control: bool, snapshots: bool, change: H
         .unwrap()
         .session_id
         .clone();
+    let seed = (1..=rows)
+        .map(|sequence| mez_agent::TranscriptEntry {
+            conversation_id: conversation.clone(),
+            sequence,
+            created_at_unix_seconds: sequence,
+            role: mez_agent::TranscriptRole::User,
+            turn_id: format!("turn-seed-{sequence:04}"),
+            agent_id: "agent-%1".into(),
+            pane_id: "%1".into(),
+            content: format!("{sequence:04}: {}", "generated history ".repeat(32)),
+        })
+        .collect::<Vec<_>>();
+    let archive_bytes = if rows > 0 {
+        transcript_store.append_many(&seed).unwrap();
+        service
+            .agent_shell_store_mut()
+            .restore_transcript_position(
+                "%1",
+                mez_agent::AgentTranscriptPosition::uncompacted(rows),
+            )
+            .unwrap();
+        std::fs::metadata(transcript_store.transcript_path(&conversation).unwrap())
+            .unwrap()
+            .len()
+    } else {
+        0
+    };
     let second_pane = service
         .split_pane_with_process(
             &primary,
@@ -723,6 +767,17 @@ async fn qualify_prompt_history_worker(control: bool, snapshots: bool, change: H
                 "{phase:?}"
             );
         }
+        if rows > 0 {
+            eprintln!(
+                "FRAMED_PROMPT rows={rows} archive_bytes={archive_bytes} worker_ms={} apply_ms={}",
+                applied
+                    .phase_latency(AsyncRuntimeLatencyPhase::PromptHistoryWorker)
+                    .sum,
+                applied
+                    .phase_latency(AsyncRuntimeLatencyPhase::PromptHistoryApply)
+                    .sum,
+            );
+        }
     };
 
     let client = async {
@@ -764,6 +819,22 @@ async fn qualify_prompt_history_worker(control: bool, snapshots: bool, change: H
     );
     assert_eq!(&turn.conversation_id, bound);
     let contexts = exit.service.agent_turn_contexts();
+    if rows > 0 {
+        let chronology = contexts[&turn.turn_id].chronology();
+        assert!(chronology.len() > seed.len());
+        assert!(chronology.iter().zip(&seed).all(|(event, row)| {
+            event.block().source == mez_agent::ContextSourceKind::TranscriptUser
+                && event.block().content == row.content
+        }));
+        assert_eq!(
+            chronology
+                .iter()
+                .filter(|event| event.block().source == mez_agent::ContextSourceKind::TranscriptUser)
+                .count(),
+            seed.len(),
+            "the measured adoption must not duplicate legacy user rows"
+        );
+    }
     assert_eq!(
         contexts
             .values()
