@@ -310,10 +310,17 @@ fn git_marker_path_for_project(project_root: &Path) -> Option<PathBuf> {
 /// on duplicated control-flow logic.
 pub fn discover_existing_overlays(project_root: &Path, current_dir: &Path) -> Result<Vec<PathBuf>> {
     let mut by_directory: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
-    for candidate in discover_overlay_candidates(project_root, current_dir)
-        .into_iter()
-        .filter(|path| path.is_file())
-    {
+    for candidate in discover_overlay_candidates(project_root, current_dir) {
+        // A failed lookup is not proof that a previously applied overlay is gone.
+        match std::fs::metadata(&candidate) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(crate::MezError::from(error)
+                    .with_context(format!("inspect project overlay {}", candidate.display())));
+            }
+        }
         if let Some(directory) = candidate.parent() {
             by_directory
                 .entry(directory.to_path_buf())

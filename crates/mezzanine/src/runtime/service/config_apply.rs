@@ -353,8 +353,10 @@ impl RuntimeSessionService {
             })
         };
         let selected = overlay_files.iter().cloned().collect::<BTreeSet<_>>();
-        let before = self.integration.config_layers().to_vec();
-        self.integration.config_layers_mut().retain(|layer| {
+        // Build the replacement in isolation: a later read failure must not
+        // leave the layer list out of sync with the applied configuration.
+        let mut layers = self.integration.config_layers().to_vec();
+        layers.retain(|layer| {
             layer.scope != ConfigScope::ProjectOverlay
                 || layer
                     .path
@@ -377,24 +379,20 @@ impl RuntimeSessionService {
                 trusted: overlay_is_trusted(&overlay_path),
                 text: fs::read_to_string(&overlay_path)?,
             };
-            if let Some(existing) = self
-                .integration
-                .config_layers_mut()
-                .iter_mut()
-                .find(|layer| {
-                    layer.scope == ConfigScope::ProjectOverlay
-                        && layer.path.as_ref() == Some(&overlay_path)
-                })
-            {
+            if let Some(existing) = layers.iter_mut().find(|layer| {
+                layer.scope == ConfigScope::ProjectOverlay
+                    && layer.path.as_ref() == Some(&overlay_path)
+            }) {
                 *existing = refreshed;
             } else {
-                self.integration.config_layers_mut().push(refreshed);
+                layers.push(refreshed);
             }
         }
 
-        if self.integration.config_layers() == before {
+        if self.integration.config_layers() == layers {
             return Ok(0);
         }
+        self.integration.replace_config_layers(layers);
         let report = self.apply_runtime_config_layers()?;
         Ok(report.applied_layers.len() + report.skipped_layers.len())
     }

@@ -1146,6 +1146,101 @@ fn runtime_unknown_project_trust_method_uses_generic_method_not_found() {
     assert!(!response.contains("project trust method"), "{response}");
 }
 
+/// A failed read of the newly selected overlay must not remove the previous
+/// layer from the configuration that is still installed.
+#[test]
+fn runtime_project_overlay_read_failure_preserves_installed_layers() {
+    let mut service = test_runtime_service();
+    let root = temp_root("project-overlay-failed-read");
+    let previous = root.join("previous");
+    let next = root.join("next");
+    for directory in [&previous, &next] {
+        fs::create_dir_all(directory.join(".git")).unwrap();
+        fs::create_dir_all(directory.join(".mezzanine")).unwrap();
+    }
+    let old_overlay = previous.join(".mezzanine/config.toml");
+    let new_overlay = next.join(".mezzanine/config.toml");
+    let old_text = format!(
+        "version = {}\n[history]\nlines = 7\n",
+        crate::config::CURRENT_CONFIG_SCHEMA_VERSION
+    );
+    fs::write(&old_overlay, &old_text).unwrap();
+    // A regular file with invalid UTF-8 is selected but cannot be read as text.
+    fs::write(&new_overlay, [0xff]).unwrap();
+    service
+        .replace_config_layers(vec![ConfigLayer {
+            name: "project".into(),
+            path: Some(old_overlay),
+            format: ConfigFormat::Toml,
+            scope: ConfigScope::ProjectOverlay,
+            trusted: false,
+            text: old_text,
+        }])
+        .unwrap();
+    let expected = service.config_layers().to_vec();
+    service.set_pane_current_working_directory("%1".to_string(), next);
+    let result = service.refresh_project_config_layers_for_pane("%1");
+    fs::remove_dir_all(root).unwrap();
+    assert!(result.is_err(), "invalid UTF-8 must refuse refresh");
+    assert_eq!(service.config_layers(), expected);
+}
+
+/// A lookup error is not evidence that an overlay has been removed. A
+/// symlink loop gives a deterministic metadata error even when tests run as root.
+#[test]
+fn runtime_project_overlay_lookup_error_refuses_prompt_until_overlay_is_absent() {
+    let mut service = test_runtime_service();
+    let primary = service
+        .attach_primary("primary", true, Size::new(100, 40).unwrap(), 120)
+        .unwrap();
+    let root = temp_root("project-overlay-failed-lookup");
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::create_dir_all(root.join(".mezzanine")).unwrap();
+    let path = root.join(".mezzanine/config.toml");
+    let text = format!(
+        "version = {}\n[history]\nlines = 7\n",
+        crate::config::CURRENT_CONFIG_SCHEMA_VERSION
+    );
+    fs::write(&path, &text).unwrap();
+    service
+        .replace_config_layers(vec![ConfigLayer {
+            name: "project".into(),
+            path: Some(path.clone()),
+            format: ConfigFormat::Toml,
+            scope: ConfigScope::ProjectOverlay,
+            trusted: false,
+            text,
+        }])
+        .unwrap();
+    let expected = service.config_layers().to_vec();
+    service.set_pane_current_working_directory("%1".to_string(), root.clone());
+    service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap();
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink("config.toml", &path).unwrap();
+    let refused = service.begin_agent_prompt_history_preparation(primary.clone(), "%1", "first");
+    let retained = service.config_layers().to_vec();
+    let rejected_dispatches = service.take_pending_agent_prompt_history_for_tests();
+    fs::remove_file(&path).unwrap();
+    let admitted = service.begin_agent_prompt_history_preparation(primary, "%1", "second");
+    fs::remove_dir_all(root).unwrap();
+
+    assert!(
+        refused.is_err(),
+        "lookup failure must refuse prompt admission"
+    );
+    assert_eq!(retained, expected);
+    assert!(rejected_dispatches.is_empty());
+    admitted.unwrap();
+    assert!(service.config_layers().is_empty());
+    assert_eq!(
+        service.take_pending_agent_prompt_history_for_tests().len(),
+        1
+    );
+}
+
 /// Verifies runtime project trust decision applies and removes project overlays.
 ///
 /// This regression scenario documents the behavior being protected so a
