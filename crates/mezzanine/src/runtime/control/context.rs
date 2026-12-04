@@ -102,6 +102,12 @@ pub(crate) struct RuntimeAgentHistoryEpochWork {
 }
 
 impl RuntimeAgentHistoryEpochWork {
+    /// Identifies the same logical archive target used to capture pending rows.
+    pub(in crate::runtime) fn admission_target(&self) -> Result<(std::path::PathBuf, &str)> {
+        let cid = self.inputs.conversation_id.as_str();
+        Ok((self.store.transcript_path(cid)?, cid))
+    }
+
     /// Refuses a failed pending capture at the worker boundary without reading
     /// or publishing anything. Infallible actor queue assembly retains this
     /// diagnostic instead of silently treating malformed ownership as no rows.

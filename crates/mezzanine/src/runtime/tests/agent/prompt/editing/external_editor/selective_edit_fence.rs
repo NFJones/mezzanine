@@ -27,6 +27,71 @@ fn draft_path(root: &Path, session_id: &str) -> PathBuf {
         .join("draft.md")
 }
 
+/// An editor save changes history without changing the conversation or its
+/// row count. A prepared prompt must not admit the pre-edit source.
+#[test]
+fn runtime_deferred_prompt_refuses_history_edited_after_read() {
+    let (mut service, primary, root) = prompt_editor_fixture("deferred-history-editor-save");
+    let store = AgentTranscriptStore::new(root.join("agent-sessions"));
+    let cid = service
+        .agent_shell_store()
+        .get("%1")
+        .unwrap()
+        .session_id
+        .clone();
+    store
+        .append(&mez_agent::TranscriptEntry {
+            conversation_id: cid.clone(),
+            sequence: 1,
+            created_at_unix_seconds: 1,
+            role: mez_agent::TranscriptRole::User,
+            turn_id: "prior-turn".into(),
+            agent_id: "agent-%1".into(),
+            pane_id: "%1".into(),
+            content: "old archived prompt".into(),
+        })
+        .unwrap();
+    service.set_agent_transcript_store(store.clone());
+    service
+        .agent_shell_store_mut()
+        .restore_transcript_position("%1", mez_agent::AgentTranscriptPosition::uncompacted(1))
+        .unwrap();
+    service
+        .start_transcript_entry_external_edit(&primary, "%1", &cid, 1)
+        .unwrap();
+    let transaction = editor_transaction(&service);
+    complete_prompt_editor(&mut service, &root, &transaction, b"new archived prompt", 9);
+    service
+        .begin_agent_prompt_history_preparation(primary.clone(), "%1", "next prompt")
+        .unwrap();
+    let dispatch = service
+        .take_pending_agent_prompt_history_for_tests()
+        .pop()
+        .unwrap();
+    assert!(service.claim_agent_prompt_history_preparation(&dispatch));
+    let history = crate::runtime::control::execute_runtime_agent_prompt_history_work(
+        dispatch.history_work.clone(),
+    )
+    .unwrap();
+    service
+        .apply_external_editor_recovery(&primary, "%1", &transaction.2)
+        .unwrap();
+    assert_eq!(
+        store.inspect(&cid).unwrap()[0].content,
+        "new archived prompt"
+    );
+    let applied = service.complete_agent_prompt_history_preparation(&dispatch, Ok(history));
+    let turns = service.agent_turn_ledger().turns().len();
+    service.terminate_all_pane_processes().unwrap();
+    fs::remove_dir_all(root).unwrap();
+    let error = applied.expect_err("history from before the edit is stale");
+    assert!(
+        error.message().contains("transcript source changed"),
+        "{error}"
+    );
+    assert_eq!(turns, 0);
+}
+
 /// The real editor/recovery SAVE reaches the single-head content transaction,
 /// normalizes cached costs and reopens the exact saved row. A user-facing edit
 /// preserves the original summary/epoch and does not dispatch provider work.

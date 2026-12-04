@@ -642,6 +642,8 @@ pub(crate) struct RuntimeAgentPromptHistoryDispatch {
     pub steering_receipts: Vec<crate::runtime::agent::RuntimeSteeringReceipt>,
     /// Immutable compact-memory and durable-transcript worker inputs.
     pub history_work: crate::runtime::control::RuntimeAgentPromptHistoryWork,
+    /// Exact disk source pinned at dispatch; retained after worker inputs move.
+    pub history_admission: Option<crate::runtime::persistence::RuntimeTranscriptAdmissionStamp>,
     /// Test-only notification emitted when the worker begins preparation.
     #[cfg(test)]
     pub prompt_history_preparation_started: Option<std::sync::Arc<tokio::sync::Notify>>,

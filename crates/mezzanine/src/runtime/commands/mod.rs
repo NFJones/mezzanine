@@ -1937,6 +1937,7 @@ impl RuntimeSessionService {
                     // The drain captures current history only after bookkeeping
                     // releases this exact conversation.
                     history_work: Default::default(),
+                    history_admission: None,
                     #[cfg(test)]
                     prompt_history_preparation_started,
                     #[cfg(test)]
@@ -2082,6 +2083,18 @@ impl RuntimeSessionService {
         // transcript count. Recheck live history custody before admission.
         let history = match history.and_then(|history| {
             self.check_agent_history_admission(&dispatch.pane_id)?;
+            if let Some(stamp) = &dispatch.history_admission
+                && (!self.persistence.transcript_admission_matches(stamp)
+                    || !self.persistence.transcript_store().is_some_and(|store| {
+                        store
+                            .transcript_path(&stamp.conversation_id)
+                            .is_ok_and(|path| path == stamp.path)
+                    }))
+            {
+                return Err(MezError::conflict(
+                    "transcript source changed during prompt history preparation",
+                ));
+            }
             Ok(history)
         }) {
             Ok(history) => history,

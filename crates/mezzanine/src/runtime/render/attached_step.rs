@@ -448,6 +448,15 @@ impl RuntimeSessionService {
                     };
                     dispatch.history_work =
                         self.prepare_runtime_agent_prompt_history_work(&dispatch.pane_id);
+                    dispatch.history_admission = dispatch
+                        .history_work
+                        .transcript_work
+                        .as_ref()
+                        .and_then(|work| work.admission_target().ok())
+                        .map(|(path, cid)| {
+                            self.persistence
+                                .capture_transcript_admission_stamp(&path, cid)
+                        });
                 }
                 ready
                     .push(crate::runtime::RuntimeAgentHistoryPreparationDispatch::Prompt(dispatch));
