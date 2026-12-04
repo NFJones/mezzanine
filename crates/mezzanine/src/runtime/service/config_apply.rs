@@ -43,6 +43,17 @@ use crate::runtime::{RuntimeConfigAffectedSubsystems, RuntimePreparedConfigReloa
 use crate::security::project::{ProjectTrustProvenance, resolve_project_trust_provenance};
 use mez_agent::ModelProfileDefinition;
 
+/// A validated layer replacement. Preparing it does not change live policy or
+/// authorize installation; the caller must still own the captured inputs.
+struct PreparedProjectOverlay {
+    layers: Vec<ConfigLayer>,
+    effective: crate::config::EffectiveConfig,
+    structured: serde_json::Value,
+    /// With no selected overlays, refresh reports the number removed instead
+    /// of the number of layers processed by configuration application.
+    removal_count: Option<usize>,
+}
+
 /// One unbound session catalog captured while preparing a configuration change.
 ///
 /// Captures are committed to durable session metadata before live policy moves.
@@ -330,21 +341,46 @@ impl RuntimeSessionService {
         let Some(current_dir) = self.agent_effective_working_directory(pane_id) else {
             return Ok(0);
         };
-        let project_root = discover_project_root(&current_dir);
-        let overlay_files = discover_existing_overlays(&project_root, &current_dir)?;
-        if overlay_files.is_empty() {
-            return self.remove_project_config_layers_for_root(&project_root);
-        }
+        let Some(prepared) = Self::prepare_project_overlay(
+            &current_dir,
+            self.integration.config_layers(),
+            self.project_trust_store(),
+        )?
+        else {
+            return Ok(0);
+        };
+        // Applying a new policy can change live state before returning an
+        // error. Fence work captured under the old layers before publication.
+        self.session.advance_config_generation();
+        self.integration.replace_config_layers(prepared.layers);
+        let report = self.apply_prepared_runtime_config(
+            prepared.effective,
+            prepared.structured,
+            RuntimeConfigAffectedSubsystems::all(),
+        )?;
+        Ok(prepared
+            .removal_count
+            .unwrap_or_else(|| report.applied_layers.len() + report.skipped_layers.len()))
+    }
+
+    /// Reads and validates project overlays against captured configuration and
+    /// trust inputs. Does not access live runtime state or publish anything.
+    fn prepare_project_overlay(
+        current_dir: &Path,
+        installed: &[ConfigLayer],
+        trust_store: Option<&crate::security::project::ProjectTrustStore>,
+    ) -> Result<Option<PreparedProjectOverlay>> {
+        let project_root = discover_project_root(current_dir);
+        let overlay_files = discover_existing_overlays(&project_root, current_dir)?;
 
         // Overlay trust is resolved against each overlay file's own directory
         // rather than the discovered repository root. Repository discovery
         // walks past a marker-less nested root up to a trusted ancestor, so the
         // ancestor decision must not mark an overlay under a deeper rejected or
         // revoked root as trusted.
-        let trust_store = self.project_trust_store().cloned();
         let overlay_is_trusted = |path: &Path| {
             path.parent().is_some_and(|directory| {
-                trust_store.as_ref().is_some_and(|store| {
+                trust_store.is_some_and(|store| {
                     matches!(
                         resolve_project_trust_provenance(store, directory),
                         ProjectTrustProvenance::TrustedRoot(_)
@@ -355,7 +391,7 @@ impl RuntimeSessionService {
         let selected = overlay_files.iter().cloned().collect::<BTreeSet<_>>();
         // Build the replacement in isolation: a later read failure must not
         // leave the layer list out of sync with the applied configuration.
-        let mut layers = self.integration.config_layers().to_vec();
+        let mut layers = installed.to_vec();
         layers.retain(|layer| {
             layer.scope != ConfigScope::ProjectOverlay
                 || layer
@@ -389,44 +425,20 @@ impl RuntimeSessionService {
             }
         }
 
-        if self.integration.config_layers() == layers {
-            return Ok(0);
+        if installed == layers {
+            return Ok(None);
         }
         // Prepare both views before publishing: the structured view also
         // validates pending-trust overlays that composition skips.
         let effective = compose_effective_config(&layers)?;
         let structured = runtime_effective_config_value(&layers)?;
-        // Applying a new policy can change live state before returning an
-        // error. Fence work captured under the old layers before publication.
-        self.session.advance_config_generation();
-        self.integration.replace_config_layers(layers);
-        let report = self.apply_prepared_runtime_config(
+        let removal_count = (overlay_count == 0).then(|| installed.len() - layers.len());
+        Ok(Some(PreparedProjectOverlay {
+            layers,
             effective,
             structured,
-            RuntimeConfigAffectedSubsystems::all(),
-        )?;
-        Ok(report.applied_layers.len() + report.skipped_layers.len())
-    }
-
-    /// Removes stale project overlay layers when the active pane has no
-    /// discoverable overlay files.
-    ///
-    /// # Parameters
-    /// - `_project_root`: Current project root, retained for call-site clarity.
-    pub(super) fn remove_project_config_layers_for_root(
-        &mut self,
-        _project_root: &Path,
-    ) -> Result<usize> {
-        let before_len = self.integration.config_layers().len();
-        self.integration
-            .config_layers_mut()
-            .retain(|layer| layer.scope != ConfigScope::ProjectOverlay);
-        let removed = before_len.saturating_sub(self.integration.config_layers().len());
-        if removed > 0 {
-            self.session.advance_config_generation();
-            self.apply_runtime_config_layers()?;
-        }
-        Ok(removed)
+            removal_count,
+        }))
     }
 
     /// Runs the reload config layers from disk operation for this subsystem.
