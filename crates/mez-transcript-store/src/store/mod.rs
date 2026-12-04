@@ -3172,9 +3172,48 @@ impl AgentTranscriptStore {
         let file = std_fs::File::open(path)?;
         Self::visit_validated_transcript(conversation_id, file, |entry| {
             if let Some(stable) = stable.as_deref_mut() {
-                stable.observe(entry);
+                stable.observe(&entry);
             }
         })
+    }
+
+    /// Validates every committed row, then returns only the retained tail.
+    /// Stable provenance can still come from rows outside that tail. A zero
+    /// window validates an existing archive but does not retain any rows.
+    fn inspect_validated_latest_transcript(
+        &self,
+        conversation_id: &str,
+        count: usize,
+        committed_prefix_required: bool,
+        mut stable: Option<&mut crate::StableRecordCapture>,
+    ) -> Result<Vec<TranscriptEntry>> {
+        let path = self.existing_transcript_path_for(conversation_id)?;
+        let file = match std_fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if count == 0 && !committed_prefix_required {
+                    return Ok(Vec::new());
+                }
+                return Err(TranscriptStoreError::new(
+                    TranscriptStoreErrorKind::NotFound,
+                    "conversation transcript not found",
+                ));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let mut tail = std::collections::VecDeque::new();
+        Self::visit_validated_transcript(conversation_id, file, |entry| {
+            if let Some(stable) = stable.as_deref_mut() {
+                stable.observe(&entry);
+            }
+            if count > 0 {
+                if tail.len() == count {
+                    tail.pop_front();
+                }
+                tail.push_back(entry);
+            }
+        })?;
+        Ok(tail.into())
     }
 
     /// Checks chronology and exact receipt overlap in one streaming scan.
@@ -3204,7 +3243,7 @@ impl AgentTranscriptStore {
                 .and_then(|index| usize::try_from(index).ok())
                 && let Some(expected) = entries.get(index)
             {
-                matches &= durable == expected;
+                matches &= &durable == expected;
             }
         })?;
         Ok((count, matches))
@@ -3213,7 +3252,7 @@ impl AgentTranscriptStore {
     fn visit_validated_transcript(
         conversation_id: &str,
         file: std_fs::File,
-        mut observe: impl FnMut(&TranscriptEntry),
+        mut observe: impl FnMut(TranscriptEntry),
     ) -> Result<u64> {
         let mut reader = BufReader::new(file);
         let mut count = 0u64;
@@ -3233,7 +3272,7 @@ impl AgentTranscriptStore {
                     "restored transcript contains missing, reordered, or foreign rows",
                 ));
             }
-            observe(&entry);
+            observe(entry);
             line.clear();
         }
         Ok(count)
@@ -3510,21 +3549,6 @@ impl AgentTranscriptStore {
                 "conversation publication or deletion is incomplete",
             ));
         }
-        if matches!(read, ConversationTranscriptRead::Latest(_)) {
-            let path = self.existing_transcript_path_for(conversation_id)?;
-            if !path.exists() {
-                if committed_prefix_required {
-                    return Err(TranscriptStoreError::invalid_state(
-                        "required transcript archive is missing",
-                    ));
-                }
-            } else {
-                self.validate_restored_transcript_with_stable_records(
-                    conversation_id,
-                    stable.as_deref_mut(),
-                )?;
-            }
-        }
         if let ConversationTranscriptRead::After(through_sequence) = read
             && through_sequence > 0
             && self.next_sequence(conversation_id)? <= through_sequence
@@ -3569,9 +3593,12 @@ impl AgentTranscriptStore {
             ConversationTranscriptRead::Through(sequence) => {
                 self.inspect_validated_transcript_through(conversation_id, sequence)
             }
-            ConversationTranscriptRead::Latest(count) => {
-                self.inspect_latest_entries(conversation_id, count)
-            }
+            ConversationTranscriptRead::Latest(count) => self.inspect_validated_latest_transcript(
+                conversation_id,
+                count,
+                committed_prefix_required,
+                stable.as_deref_mut(),
+            ),
             ConversationTranscriptRead::After(sequence) => {
                 self.inspect_after_sequence(conversation_id, sequence)
             }

@@ -56,6 +56,12 @@ fn prompt_history_scaling_observation() {
             let history = execute_runtime_agent_prompt_history_work(work).unwrap();
             let elapsed = started.elapsed();
             let decoded = transcript_decode_count() - before;
+            // A legacy handoff check and the validated latest-window read may
+            // each scan this archive once, but tail selection needs no reread.
+            assert!(
+                decoded <= 2 * count as u64,
+                "{phase}: {decoded} decodes for {count} rows"
+            );
             history.records.ensure_valid().unwrap();
             assert_eq!(history.blocks.len(), count);
             assert!(
