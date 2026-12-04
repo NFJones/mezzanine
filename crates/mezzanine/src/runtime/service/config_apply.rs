@@ -43,6 +43,13 @@ use crate::runtime::{RuntimeConfigAffectedSubsystems, RuntimePreparedConfigReloa
 use crate::security::project::{ProjectTrustProvenance, resolve_project_trust_provenance};
 use mez_agent::ModelProfileDefinition;
 
+/// Outcome of checking the overlay for one admission. A local preparation
+/// refusal cannot publish policy; shared trust and install failures are errors.
+pub(in crate::runtime) enum ProjectOverlayRefresh {
+    Ready(usize),
+    Refused(MezError),
+}
+
 /// Immutable inputs for an interactive prompt's overlay parse. Reading and
 /// validating these inputs does not authorize any prompt or config change.
 #[derive(Debug, Clone)]
@@ -373,19 +380,34 @@ impl RuntimeSessionService {
         &mut self,
         pane_id: &str,
     ) -> Result<usize> {
+        match self.refresh_project_config_layers_for_admission(pane_id)? {
+            ProjectOverlayRefresh::Ready(count) => Ok(count),
+            ProjectOverlayRefresh::Refused(error) => Err(error),
+        }
+    }
+
+    /// A refused candidate is local to the selected pane and has not changed
+    /// its overlay layers. Trust refresh and live application errors may have
+    /// shared effects and remain outer errors, not recipient dispositions.
+    pub(in crate::runtime) fn refresh_project_config_layers_for_admission(
+        &mut self,
+        pane_id: &str,
+    ) -> Result<ProjectOverlayRefresh> {
         self.refresh_project_trust_store_from_disk_if_changed()?;
         let Some(current_dir) = self.agent_effective_working_directory(pane_id) else {
-            return Ok(0);
+            return Ok(ProjectOverlayRefresh::Ready(0));
         };
-        let Some(prepared) = Self::prepare_project_overlay(
+        match Self::prepare_project_overlay(
             &current_dir,
             self.integration.config_layers(),
             self.project_trust_store(),
-        )?
-        else {
-            return Ok(0);
-        };
-        self.install_prepared_project_overlay(prepared)
+        ) {
+            Ok(Some(prepared)) => self
+                .install_prepared_project_overlay(prepared)
+                .map(ProjectOverlayRefresh::Ready),
+            Ok(None) => Ok(ProjectOverlayRefresh::Ready(0)),
+            Err(error) => Ok(ProjectOverlayRefresh::Refused(error)),
+        }
     }
 
     pub(crate) fn capture_prompt_overlay_work(&self, pane: &str) -> RuntimePromptOverlayWork {

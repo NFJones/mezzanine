@@ -567,14 +567,13 @@ impl RuntimeSessionService {
     /// The context carries unread peer messages as lower-priority reference
     /// events followed by runtime-authored turn framing. No synthetic user
     /// instruction is created, so peer text never enters the conversation at
-    /// user-input priority. The caller stores this context on the new turn
-    /// before acknowledging delivered messages.
+    /// user-input priority. The caller refreshes project configuration first
+    /// and stores this context before acknowledging delivered messages.
     pub(super) fn peer_message_turn_context(
         &mut self,
         pane_id: &str,
         now_ms: u64,
     ) -> Result<RuntimePeerMessageTurnContext> {
-        self.refresh_project_config_layers_for_pane(pane_id)?;
         self.settle_recoverable_pane_readiness_for_agent_prompt(pane_id)?;
         self.ensure_primary_agent_name(pane_id)?;
         let history = self.runtime_agent_history_epoch_context(pane_id)?;

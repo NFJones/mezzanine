@@ -210,6 +210,7 @@ fn runtime_agent_total_token_usage_by_model(
 mod accessors;
 mod accounting;
 mod config_apply;
+pub(in crate::runtime) use config_apply::ProjectOverlayRefresh;
 pub(crate) use config_apply::{RuntimePreparedPromptOverlay, RuntimePromptOverlayWork};
 mod construction;
 mod mcp_helpers;

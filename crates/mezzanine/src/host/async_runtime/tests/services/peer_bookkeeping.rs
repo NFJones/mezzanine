@@ -15,11 +15,101 @@ use mez_agent::messaging::{Envelope, MessageScope, Recipient};
 /// the existing timer, without another envelope or action/provider replay.
 #[tokio::test]
 async fn async_peer_bookkeeping_deferral_preserves_timer_supervisor_and_panes() {
-    let store = AgentTranscriptStore::new(std::env::temp_dir().join(format!(
+    qualify_peer_delivery_deferral(None).await;
+}
+
+/// A selected overlay can fail before the recipient has any history to read.
+/// Both bad syntax and bad encoding must preserve the original delivery.
+#[tokio::test]
+async fn async_peer_overlay_refusal_preserves_timer_supervisor_and_mail() {
+    for malformed in [b"[history\n".as_slice(), b"\xff".as_slice()] {
+        qualify_peer_delivery_deferral(Some(malformed)).await;
+    }
+}
+
+/// Repair may tighten the admission budget; the old policy cannot authorize
+/// a turn or consume the original envelope after the new overlay is applied.
+#[test]
+fn peer_overlay_repair_rechecks_current_loop_limit() {
+    use crate::security::project::{ProjectTrustStore, TrustDecision};
+
+    let root = PeerFixtureRoot(std::env::temp_dir().join(format!(
+        "mez-peer-overlay-limit-{:032x}",
+        rand::random::<u128>()
+    )));
+    std::fs::create_dir_all(root.0.join(".git")).unwrap();
+    std::fs::create_dir_all(root.0.join(".mezzanine")).unwrap();
+    let overlay = root.0.join(".mezzanine/config.toml");
+    std::fs::write(&overlay, "[agents\n").unwrap();
+    let mut trust = ProjectTrustStore::default();
+    trust
+        .decide(root.0.clone(), TrustDecision::Trusted, None)
+        .unwrap();
+    let mut service = test_service();
+    service.set_project_trust_store(trust, None);
+    service.set_pane_current_working_directory("%1", root.0.clone());
+    service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap();
+    service.set_agent_peer_message_loop_limit(2);
+    service.set_agent_peer_message_turn_count("agent-%1", 1);
+    let now = crate::runtime::current_unix_millis();
+    let original = accept_service_peer(&mut service, "%1", now);
+    assert_eq!(
+        service.deliver_pending_runtime_agent_messages(now).unwrap(),
+        0
+    );
+
+    std::fs::write(
+        &overlay,
+        format!(
+            "version = {}\n[agents]\npeer_message_loop_limit = 1\n",
+            crate::config::CURRENT_CONFIG_SCHEMA_VERSION,
+        ),
+    )
+    .unwrap();
+    let retry = now + 1_000;
+    assert_eq!(
+        service
+            .deliver_pending_runtime_agent_messages(retry)
+            .unwrap(),
+        0
+    );
+    assert_eq!(service.agent_peer_message_loop_limit(), 1);
+    assert_eq!(service.agent_peer_message_turn_count("agent-%1"), 1);
+    assert!(service.agent_turn_ledger().turns().is_empty());
+    assert!(service.pending_agent_provider_tasks().is_empty());
+    let recipient = AgentId::opaque("agent-%1").unwrap();
+    let messages = service.message_service_mut();
+    assert_eq!(messages.subscription(&recipient).unwrap().last_sequence, 0);
+    let unread = messages.receive_subscribed(&recipient, retry, 1).unwrap();
+    assert_eq!(unread.messages.len(), 1);
+    assert_eq!(unread.messages[0].sequence, original.sequence);
+    assert_eq!(unread.messages[0].envelope.id, original.message_id);
+}
+
+struct PeerFixtureRoot(std::path::PathBuf);
+
+impl Drop for PeerFixtureRoot {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.0) {
+            eprintln!(
+                "peer fixture cleanup failed at {}: {error}",
+                self.0.display()
+            );
+        }
+    }
+}
+
+async fn qualify_peer_delivery_deferral(malformed_overlay: Option<&[u8]>) {
+    let root = PeerFixtureRoot(std::env::temp_dir().join(format!(
         "mez-peer-bookkeeping-service-{}-{}",
         std::process::id(),
         rand::random::<u64>()
     )));
+    std::fs::create_dir(&root.0).unwrap();
+    let store = AgentTranscriptStore::new(root.0.join("transcripts"));
     let mut service = test_service();
     service.set_agent_transcript_store(store);
     service.use_transcript_effect_adapter();
@@ -32,19 +122,39 @@ async fn async_peer_bookkeeping_deferral_preserves_timer_supervisor_and_panes() 
         .agent_shell_store_mut()
         .enter_or_resume("%1")
         .unwrap();
-    service
-        .execute_agent_shell_command(&primary, "retain interrupted chronology")
-        .unwrap();
-    let stopped = service.pending_agent_provider_tasks().pop().unwrap();
-    service
-        .execute_agent_shell_command(&primary, "/stop")
-        .unwrap();
-    let work = service.claim_bookkeeping_candidates().pop().unwrap();
+    let interruption = malformed_overlay.is_none().then(|| {
+        service
+            .execute_agent_shell_command(&primary, "retain interrupted chronology")
+            .unwrap();
+        let stopped = service.pending_agent_provider_tasks().pop().unwrap();
+        service
+            .execute_agent_shell_command(&primary, "/stop")
+            .unwrap();
+        (
+            stopped.turn_id,
+            service.claim_bookkeeping_candidates().pop().unwrap(),
+        )
+    });
     service
         .split_pane_with_process(&primary, SplitDirection::Vertical, Some(command))
         .unwrap();
+    let overlay = malformed_overlay.map(|bytes| {
+        use crate::security::project::{ProjectTrustStore, TrustDecision};
+        let project = root.0.join("project");
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        std::fs::create_dir_all(project.join(".mezzanine")).unwrap();
+        let overlay = project.join(".mezzanine/config.toml");
+        let mut trust = ProjectTrustStore::default();
+        trust
+            .decide(project.clone(), TrustDecision::Trusted, None)
+            .unwrap();
+        service.set_project_trust_store(trust, None);
+        service.set_pane_current_working_directory("%1", project);
+        std::fs::write(&overlay, bytes).unwrap();
+        overlay
+    });
     let now = crate::runtime::current_unix_millis();
-    accept_service_peer(&mut service, "%1", now);
+    let original = accept_service_peer(&mut service, "%1", now);
     service
         .agent_shell_store_mut()
         .enter_or_resume("%2")
@@ -134,18 +244,33 @@ async fn async_peer_bookkeeping_deferral_preserves_timer_supervisor_and_panes() 
     ).await.unwrap();
     let (body, _) = crate::control::decode_control_frame(&shown.output, 1024 * 1024).unwrap();
     assert!(body.contains(r#""visible":true"#), "{body}");
-    prove_live_peer_panes(&handle).await;
-    let duplicate = work.clone();
-    let history = work.execute();
-    handle
-        .sender
-        .send(AsyncRuntimeRequestEnvelope::new(
-            AsyncRuntimeRequest::CompleteBookkeepingCandidate { work, history },
-        ))
-        .await
+    if overlay.is_none() {
+        prove_live_peer_panes(&handle).await;
+    }
+    let duplicate = if let Some((stopped, work)) = interruption {
+        let duplicate = work.clone();
+        let history = work.execute();
+        handle
+            .sender
+            .send(AsyncRuntimeRequestEnvelope::new(
+                AsyncRuntimeRequest::CompleteBookkeepingCandidate { work, history },
+            ))
+            .await
+            .unwrap();
+        Some((stopped, duplicate))
+    } else {
+        std::fs::write(
+            overlay.as_ref().unwrap(),
+            format!(
+                "version = {}\n[agents]\nnative_shell_timeout_ms = 37003\n",
+                crate::config::CURRENT_CONFIG_SCHEMA_VERSION,
+            ),
+        )
         .unwrap();
-    // FIFO request proves checked adoption; the same continuously supervised
-    // timer worker must consume its ordinary settlement wake.
+        None
+    };
+    // The same continuously supervised timer must adopt the retained source
+    // after bookkeeping settlement or overlay repair, without another send.
     assert_eq!(
         handle.lifecycle_state().await.unwrap(),
         RuntimeLifecycleState::Running
@@ -159,22 +284,29 @@ async fn async_peer_bookkeeping_deferral_preserves_timer_supervisor_and_panes() 
             .count(),
         1
     );
-    assert!(!tasks.iter().any(|task| task.turn_id == stopped.turn_id));
-    handle
-        .sender
-        .send(AsyncRuntimeRequestEnvelope::new(
-            AsyncRuntimeRequest::CompleteBookkeepingCandidate {
-                work: duplicate,
-                history: Ok((Vec::new(), 1)),
-            },
-        ))
-        .await
-        .unwrap();
+    if let Some((stopped, duplicate)) = duplicate {
+        assert!(!tasks.iter().any(|task| task.turn_id == stopped));
+        handle
+            .sender
+            .send(AsyncRuntimeRequestEnvelope::new(
+                AsyncRuntimeRequest::CompleteBookkeepingCandidate {
+                    work: duplicate,
+                    history: Ok((Vec::new(), 1)),
+                },
+            ))
+            .await
+            .unwrap();
+    }
     assert_eq!(
         handle.lifecycle_state().await.unwrap(),
         RuntimeLifecycleState::Running
     );
     assert!(!supervision.is_finished());
+    if overlay.is_some() {
+        // PTY transfer changes the actor's cwd observation. Exercise the
+        // unchanged original binding through repair before taking the PTYs.
+        prove_live_peer_panes(&handle).await;
+    }
     stop_tx.send(()).unwrap();
     assert!(!supervision.await.unwrap().unwrap().shutdown_requested);
     let mut exit = actor_task.await.unwrap();
@@ -185,7 +317,7 @@ async fn async_peer_bookkeeping_deferral_preserves_timer_supervisor_and_panes() 
             .iter()
             .filter(|turn| turn.agent_id == "agent-%1")
             .count(),
-        2
+        if overlay.is_some() { 1 } else { 2 }
     );
     let recipient = AgentId::opaque("agent-%1").unwrap();
     let sequence = exit
@@ -194,7 +326,34 @@ async fn async_peer_bookkeeping_deferral_preserves_timer_supervisor_and_panes() 
         .subscription(&recipient)
         .unwrap()
         .last_sequence;
-    assert!(sequence > 0);
+    assert_eq!(sequence, original.sequence);
+    if overlay.is_some() {
+        let turn = exit
+            .service
+            .agent_turn_ledger()
+            .turns()
+            .iter()
+            .find(|turn| turn.agent_id == "agent-%1")
+            .unwrap();
+        let label = format!(
+            "peer message sequence {sequence} id {}",
+            original.message_id
+        );
+        assert_eq!(
+            exit.service.agent_turn_contexts()[&turn.turn_id]
+                .blocks()
+                .iter()
+                .filter(|block| block.label == label
+                    && block.content.contains("retained ordinary peer evidence"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            exit.service
+                .agent_native_shell_timeout_ms_for_turn(&turn.turn_id),
+            37003
+        );
+    }
     assert_eq!(
         exit.service
             .deliver_pending_runtime_agent_messages(crate::runtime::current_unix_millis())
@@ -370,7 +529,11 @@ async fn wait_for_peer_task(
 }
 
 /// Accepts ordinary model-originated mail, not a runtime lifecycle bridge.
-fn accept_service_peer(service: &mut RuntimeSessionService, pane: &str, now: u64) {
+fn accept_service_peer(
+    service: &mut RuntimeSessionService,
+    pane: &str,
+    now: u64,
+) -> mez_agent::messaging::Delivery {
     let recipient = service
         .ensure_runtime_message_identity(
             &format!("agent-{pane}"),
@@ -407,7 +570,7 @@ fn accept_service_peer(service: &mut RuntimeSessionService, pane: &str, now: u64
             MessageScope::Session,
             now,
         )
-        .unwrap();
+        .unwrap()
 }
 
 /// Proves actual native children remain responsive after the deferred sweep.

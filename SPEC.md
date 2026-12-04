@@ -4870,6 +4870,12 @@ finite-TTL expiry and bounded delivery maintenance MUST remain effective.
 Retained receive work MAY keep the existing one-second delivery maintenance
 timer; checking the exact pending fence MUST NOT retry an archive read, construct
 speculative history/context, or expand the existing fair-fanout work budgets.
+An idle recipient whose selected project overlay cannot be discovered, read, or
+validated MUST defer receive admission without installing the rejected layers,
+advancing its cursor, or blocking other recipients. While the original work is
+still eligible, the runtime MAY retry on the existing delivery cadence and MUST
+recheck current policy before admitting it. This refusal grants no trust and
+does not change expiry, ownership, or canonical commit requirements.
 Context continuation MUST NOT restart cancelled actions or processes.
 Interruption admission MUST be distinguished from worker settlement. Native
 shell attempts MUST share a monotonic exact-owned cancellation fence with the

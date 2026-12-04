@@ -90,6 +90,15 @@ impl RuntimeSessionService {
         if self.message_restore_pending() {
             return Ok(0);
         }
+        let agent = &mut *self.agent;
+        let shells = &agent.agent_shell_store;
+        agent
+            .peer_message_overlay_refusals
+            .retain(|pane, (conversation, _)| {
+                shells
+                    .get(pane)
+                    .is_some_and(|session| session.session_id == *conversation)
+            });
         self.refresh_native_message_bindings()?;
         self.recover_received_peer_message_turn_scheduling(now_ms)?;
         self.recover_joined_coordination_wakes()?;
@@ -651,6 +660,9 @@ impl RuntimeSessionService {
         if self.subagent_descendant_is_fenced(&agent_id) {
             return Ok(0);
         }
+        if !self.prepare_peer_receive_overlay(pane_id, now_ms, session.session_id.clone())? {
+            return Ok(0);
+        }
         let loop_limit = self.agent_peer_message_loop_limit();
         let started_turns = self.agent_peer_message_turn_count(&agent_id);
         if started_turns >= loop_limit {
@@ -678,6 +690,58 @@ impl RuntimeSessionService {
             }
             return Ok(0);
         }
+        self.commit_runtime_received_context_turn(pane_id, now_ms, failure, agent_id, started_turns)
+    }
+
+    /// Refusal leaves the original receive source untouched. Only preparation
+    /// failures are recipient-local; shared trust or installation errors escape.
+    fn prepare_peer_receive_overlay(
+        &mut self,
+        pane_id: &str,
+        now_ms: u64,
+        conversation: String,
+    ) -> Result<bool> {
+        let previous_refusal = self
+            .agent
+            .peer_message_overlay_refusals
+            .get(pane_id)
+            .filter(|(owner, _)| *owner == conversation);
+        if previous_refusal.is_some_and(|(_, retry_at)| now_ms < *retry_at) {
+            return Ok(false);
+        }
+        let already_reported = previous_refusal.is_some();
+        if let crate::runtime::service::ProjectOverlayRefresh::Refused(_) =
+            self.refresh_project_config_layers_for_admission(pane_id)?
+        {
+            self.agent.peer_message_overlay_refusals.insert(
+                pane_id.to_string(),
+                (
+                    conversation,
+                    now_ms.saturating_add(PEER_MESSAGE_DELIVERY_INTERVAL_MS),
+                ),
+            );
+            if !already_reported {
+                let _ = self.append_agent_status_text_to_terminal_buffer(
+                    pane_id,
+                    "agent: project overlay unavailable; leaving peer mail pending",
+                );
+            }
+            return Ok(false);
+        }
+        self.agent.peer_message_overlay_refusals.remove(pane_id);
+        Ok(true)
+    }
+
+    /// Builds and adopts the receive context after current overlay policy and
+    /// the peer-turn budget have both admitted the original recipient.
+    fn commit_runtime_received_context_turn(
+        &mut self,
+        pane_id: &str,
+        now_ms: u64,
+        failure: Option<&super::child_failures::OwnedChildFailure>,
+        agent_id: String,
+        started_turns: usize,
+    ) -> Result<usize> {
         let crate::runtime::control::RuntimePeerMessageTurnContext {
             history_source,
             mut context,

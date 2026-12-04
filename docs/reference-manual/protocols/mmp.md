@@ -1409,6 +1409,13 @@ Pending work retains the existing one-second maintenance timer and fair fanout
 budgets. A deferred sweep checks the exact history fence without retrying the
 archive read or constructing a receive context.
 
+An idle recipient whose project overlay cannot be read or validated leaves its
+accepted mail unread while other recipients continue. The runtime reports the
+blockage in that pane and retries on the existing delivery cadence. If the
+overlay is repaired before the original mail expires, the same mail can be
+admitted without a resend. This does not bypass trust checks or acknowledge
+mail before canonical context commits.
+
 Text payloads use `text/plain; charset=utf-8`; JSON uses
 `application/json`. Binary data is base64 text with `payload_encoding` set to
 `base64`. Receivers enforce configured payload limits.

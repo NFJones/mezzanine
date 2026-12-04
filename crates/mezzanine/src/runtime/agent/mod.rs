@@ -459,6 +459,9 @@ pub(crate) struct RuntimeAgentComponent {
     /// delivery tick. The marker clears with the counter on direct user input
     /// (see `reset_agent_peer_message_turns`) and whenever a peer turn starts.
     agent_peer_message_limit_reported: std::collections::BTreeSet<String>,
+    /// Most recent recipient-local overlay refusal per pane (conversation and
+    /// next retry time). Never owns mail or grants admission authority.
+    peer_message_overlay_refusals: BTreeMap<String, (String, u64)>,
     /// Active loop controller state keyed by stable logical loop id.
     agent_loops_by_id: BTreeMap<String, RuntimeAgentLoopState>,
     /// Active logical loop id indexed by invoking or execution pane id.
