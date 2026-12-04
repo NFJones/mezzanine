@@ -18,7 +18,61 @@ use super::{
 use crate::host::async_runtime::actor_types::AsyncClientRenderToken;
 use crate::host::terminal::AttachedTerminalClientStepPlan;
 
+/// Recognizes the server-generated acceptance reply, including a cached replay.
+/// Other command results (including steering and admission errors) still use
+/// the ordinary control effect settlement path.
+fn is_queued_control_prompt(input: &[u8], output: &[u8], max_content_length: usize) -> bool {
+    let Ok((body, _)) = decode_control_frame(input, max_content_length) else {
+        return false;
+    };
+    if !crate::control::parse_json_rpc_request(&body)
+        .is_ok_and(|request| request.method == "agent/shell/command")
+    {
+        return false;
+    }
+    // The server may echo more bytes in its reply than the input frame limit.
+    let Ok((body, _)) = decode_control_frame(output, output.len()) else {
+        return false;
+    };
+    serde_json::from_str::<serde_json::Value>(&body).is_ok_and(|reply| {
+        let result = &reply["result"];
+        result["kind"] == "mutated"
+            && result["command"] == "prompt"
+            && result.get("body").is_some_and(serde_json::Value::is_null)
+            && result.get("turn").is_some_and(serde_json::Value::is_null)
+    })
+}
+
 impl AsyncRuntimeSessionActor {
+    /// Settles an ordinary control frame or transfers a queued prompt's own
+    /// effects. The latter has not changed provider readiness or shell/client
+    /// timer ownership. Do not make its reply wait for those unrelated owners.
+    fn settle_control_frame_effects(
+        &mut self,
+        queued_prompt: bool,
+        transition: crate::runtime::RuntimeTransition,
+        connection: &crate::control::ControlConnectionState,
+    ) -> crate::Result<()> {
+        if queued_prompt {
+            // Control ingress emits at most capacity-exempt registry persistence.
+            self.queue_runtime_side_effects(transition.side_effects)?;
+            // Both transfers leave the unfitting suffix with the service; its
+            // next real drain refills the corresponding lanes.
+            self.queue_fitting_deferred_service_side_effects()?;
+            self.queue_fitting_divider_resize_debounce()?;
+        } else {
+            self.queue_deferred_pane_io_side_effects_from_service()?;
+            self.queue_runtime_side_effects(transition.side_effects)?;
+            self.queue_pending_provider_dispatch_side_effects()?;
+            self.queue_pending_deferred_agent_command_side_effects()?;
+            self.queue_shell_lifecycle_timer_side_effects()?;
+            if let Some(client_id) = connection.caller_client_id().cloned() {
+                self.ensure_client_render_timers_or_defer_to_pending_render(&client_id)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Releases only exact socket-owned membership, never independent pane-less
     /// identities. Fresh ids cannot rebind in this actor; restore happens before
     /// construction. Integrity failures preserve membership for critical final
@@ -637,6 +691,11 @@ impl AsyncRuntimeSessionActor {
                 error.kind(),
             ));
         }
+        self.dispatch_queued_agent_history_preparations();
+    }
+
+    /// Transfers already accepted history work without reconciling waiting loops.
+    fn dispatch_queued_agent_history_preparations(&mut self) {
         for preparation in self.service.take_pending_agent_history_preparations() {
             let dispatch = match preparation {
                 crate::runtime::RuntimeAgentHistoryPreparationDispatch::Prompt(dispatch) => {
@@ -1693,15 +1752,11 @@ impl AsyncRuntimeSessionActor {
                         },
                     )
                 });
+                self.dispatch_queued_agent_history_preparations();
                 let mut result = transition_result.and_then(|(output, consumed, transition)| {
-                    self.queue_deferred_pane_io_side_effects_from_service()?;
-                    self.queue_runtime_side_effects(transition.side_effects)?;
-                    self.queue_pending_provider_dispatch_side_effects()?;
-                    self.queue_pending_deferred_agent_command_side_effects()?;
-                    self.queue_shell_lifecycle_timer_side_effects()?;
-                    if let Some(client_id) = connection.caller_client_id().cloned() {
-                        self.ensure_client_render_timers_or_defer_to_pending_render(&client_id)?;
-                    }
+                    let queued_prompt =
+                        is_queued_control_prompt(&input[..frame_len], &output, max_content_length);
+                    self.settle_control_frame_effects(queued_prompt, transition, &connection)?;
                     Ok(AsyncControlInputResult {
                         output,
                         consumed,
@@ -2009,21 +2064,18 @@ impl AsyncRuntimeSessionActor {
                         &mut connection,
                         &snapshots,
                     )
-                    .await
-                    .and_then(|(output, consumed, transition)| {
-                        output_prefix.extend_from_slice(&output);
-                        self.queue_deferred_pane_io_side_effects_from_service()?;
-                        self.queue_runtime_side_effects(transition.side_effects)?;
-                        self.queue_pending_provider_dispatch_side_effects()?;
-                        self.queue_pending_deferred_agent_command_side_effects()?;
-                        self.queue_shell_lifecycle_timer_side_effects()?;
-                        if let Some(client_id) = connection.caller_client_id().cloned() {
-                            self.ensure_client_render_timers_or_defer_to_pending_render(
-                                &client_id,
-                            )?;
-                        }
-                        Ok(consumed)
-                    });
+                    .await;
+                self.dispatch_queued_agent_history_preparations();
+                let result = result.and_then(|(output, consumed, transition)| {
+                    let queued_prompt = is_queued_control_prompt(
+                        &input[..frame_consumed],
+                        &output,
+                        max_content_length,
+                    );
+                    self.settle_control_frame_effects(queued_prompt, transition, &connection)?;
+                    output_prefix.extend_from_slice(&output);
+                    Ok(consumed)
+                });
                 let mut terminal_lifecycle_deferred = false;
                 match result {
                     Err(error) => {

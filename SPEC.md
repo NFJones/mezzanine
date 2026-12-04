@@ -20016,6 +20016,14 @@ The baseline control methods are:
 | `mcp/retry` | `{ "server_id": string, "idempotency_key": string }` | `{ "server_id": string, "retried": boolean, "previous_status": string, "status": string, "retryable_before_retry": boolean, "rediscovered": boolean, "tools": number, "reason": string \| null, "diagnostics": [Diagnostic] }` | Primary-only mutating method. Clears session blacklist state for the configured enabled server, drops stale MCP transport state, attempts rediscovery, and reports whether the retry succeeded or was blacklisted again. |
 | `event/list` | `{ "after_event_id": integer \| null, "limit": integer \| null }` | `{ "events": [EventRecord], "latest_event_id": integer, "retained_from_event_id": integer \| null, "replay_retention": integer, "truncated": boolean }` | Read-only replay filtered to the caller's authorized audience. `limit` MUST NOT exceed the advertised replay-retention limit. |
 
+When an authenticated primary `agent/shell/command` queues an ordinary idle-pane
+prompt for history preparation, its result MUST have `kind: "mutated"`,
+`command: "prompt"`, `body: null`, and `turn: null`. This acknowledges acceptance,
+not creation of a turn or provider execution. The turn becomes observable through
+`agent/task/list` after admission. Preparation failure MUST be observable in the
+source shell. A replay within the control idempotency window MUST return the
+original acknowledgement without new prompt work, even after preparation ends.
+
 Control endpoint schemas MUST use JSON objects. Time values MUST be RFC 3339
 strings with an offset. IDs MUST be opaque stable strings and MUST NOT require
 clients to infer structure from prefixes. Object fields not defined by this
@@ -22978,7 +22986,8 @@ their immediate mutation result has `command: "fork"`, `body: null`, and
 failure MUST remain observable in the visible source shell. Repeating the same
 control idempotency key MUST return its original acknowledgment without starting
 another fork, including after completion. Other control commands retain their
-existing inline-result behavior and admission/origin restrictions.
+existing inline-result behavior and admission/origin restrictions unless an
+explicit deferred control contract applies.
 Fork persistence and pane setup MUST be atomic from the user's perspective. If
 durable transcript or presentation cloning fails, the incomplete target MUST be
 removed. If any later pane or agent-mode setup step fails, Mezzanine MUST remove

@@ -407,7 +407,7 @@ impl RuntimeSessionService {
             AgentShellCommandIngress {
                 target_pane_id: None,
                 origin: AgentShellCommandOrigin::AuthenticatedControlRequest,
-                defer_prompt_history_to_worker: false,
+                defer_prompt_history_to_worker: self.agent_source_preparation_uses_adapter(),
                 prompt_capture: None,
             },
             input,
@@ -714,18 +714,29 @@ impl RuntimeSessionService {
         }
         if is_prompt
             && defer_prompt_history_to_worker
-            && origin.is_authenticated_primary_input()
+            && matches!(
+                origin,
+                AgentShellCommandOrigin::AuthenticatedPrimaryInput
+                    | AgentShellCommandOrigin::AuthenticatedControlRequest
+            )
+            && (origin != AgentShellCommandOrigin::AuthenticatedControlRequest
+                || !self.agent_is_compacting(&pane_id))
             && parse_macro_prompt_invocation(input).is_none()
             && !self.agent_shell_pane_has_active_turn(&pane_id)
         {
-            self.begin_agent_prompt_history_preparation(
+            let admission = self.begin_agent_prompt_history_preparation(
                 primary_client_id.clone(),
                 &pane_id,
                 input,
-            )?;
-            return Ok(runtime_agent_shell_deferred_command_response_json(
-                &pane_id, input, "prompt",
-            ));
+            );
+            return match admission {
+                Err(error) if origin == AgentShellCommandOrigin::AuthenticatedControlRequest => Ok(
+                    agent_shell_invalid_command_response_json(&pane_id, input, &error),
+                ),
+                result => result.map(|()| {
+                    runtime_agent_shell_deferred_command_response_json(&pane_id, input, "prompt")
+                }),
+            };
         }
         if let Some(invocation) = parse_macro_prompt_invocation(input) {
             let catalog = self.effective_macro_catalog_for_pane(&pane_id);

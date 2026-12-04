@@ -368,6 +368,25 @@ async fn async_command_worker_keeps_other_panes_responsive_while_command_runs() 
 /// pane input and cannot queue provider work before its actor-side commit.
 #[tokio::test(flavor = "current_thread")]
 async fn async_prompt_history_worker_keeps_other_panes_responsive_before_commit() {
+    qualify_prompt_history_worker(false, false).await;
+}
+
+/// The authenticated control route must not synchronously read history or
+/// submit provider work ahead of the deferred history preparation.
+#[tokio::test(flavor = "current_thread")]
+async fn async_control_prompt_uses_history_worker_before_provider_offer() {
+    qualify_prompt_history_worker(true, false).await;
+}
+
+/// Snapshot-enabled ingress must preserve the same prompt acceptance contract.
+#[tokio::test(flavor = "current_thread")]
+async fn async_snapshot_control_prompt_uses_history_worker_before_provider_offer() {
+    qualify_prompt_history_worker(true, true).await;
+}
+
+async fn qualify_prompt_history_worker(control: bool, snapshots: bool) {
+    use futures_util::FutureExt;
+
     let started = StdArc::new(tokio::sync::Notify::new());
     let release = StdArc::new(tokio::sync::Notify::new());
     let mut service = test_service();
@@ -379,7 +398,7 @@ async fn async_prompt_history_worker_keeps_other_panes_responsive_before_commit(
             .unwrap()
             .as_nanos()
     ));
-    std::fs::create_dir_all(&transcript_root).unwrap();
+    std::fs::create_dir(&transcript_root).unwrap();
     let transcript_store = AgentTranscriptStore::new(transcript_root.clone());
     service.set_agent_transcript_store(transcript_store);
     let primary = service
@@ -409,27 +428,76 @@ async fn async_prompt_history_worker_keeps_other_panes_responsive_before_commit(
         .select_pane(&primary, "%1")
         .unwrap();
     service.set_prompt_history_preparation_probe_for_tests(started.clone(), release.clone());
-    let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
+    let (handle, mut actor) = AsyncRuntimeActorFixture::from_service(service)
         .build()
         .unwrap();
+    let workers = actor.retain_history_workers_for_tests();
+    let snapshots = snapshots.then(|| {
+        crate::storage::snapshot::SnapshotRepository::new(transcript_root.join("snapshots"))
+    });
+    let control_request = async |input, connection| {
+        match &snapshots {
+            Some(snapshots) => {
+                handle
+                    .handle_control_input_for_connection_with_snapshots(
+                        input,
+                        4096,
+                        connection,
+                        snapshots.clone(),
+                    )
+                    .await
+            }
+            None => {
+                handle
+                    .handle_control_input_for_connection(input, 4096, connection)
+                    .await
+            }
+        }
+        .unwrap()
+    };
 
-    let client = async {
-        handle
-            .apply_attached_terminal_step_plan(
-                primary.clone(),
-                AttachedTerminalClientStepPlan {
-                    actions: vec![TerminalClientLoopAction::ForwardToPane(
-                        b"prepare the transcript history\r".to_vec(),
-                    )],
-                    output_lines: Vec::new(),
-                    output_line_style_spans: Vec::new(),
-                    input_hangup: false,
-                    output_hangup: false,
-                    error_roles: Vec::new(),
-                },
+    let scenario = async {
+        let replay = if control {
+            let frame = crate::control::encode_control_body(
+                r#"{"jsonrpc":"2.0","id":"prompt","method":"agent/shell/command","params":{"idempotency_key":"prompt-once","input":"prepare the transcript history"}}"#,
+            );
+            let result = control_request(
+                frame.clone(),
+                crate::control::ControlConnectionState::trusted_existing_client(primary.clone()),
             )
-            .await
-            .unwrap();
+            .await;
+            let (body, _) = crate::control::decode_control_frame(&result.output, 4096).unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(
+                parsed["result"],
+                serde_json::json!({
+                    "pane_id": "%1", "input": "prepare the transcript history",
+                    "kind": "mutated", "command": "prompt", "body": null, "turn": null,
+                }),
+                "{body}"
+            );
+            let replay = control_request(frame.clone(), result.connection).await;
+            assert_eq!(replay.output, result.output);
+            Some((frame, replay))
+        } else {
+            handle
+                .apply_attached_terminal_step_plan(
+                    primary.clone(),
+                    AttachedTerminalClientStepPlan {
+                        actions: vec![TerminalClientLoopAction::ForwardToPane(
+                            b"prepare the transcript history\r".to_vec(),
+                        )],
+                        output_lines: Vec::new(),
+                        output_line_style_spans: Vec::new(),
+                        input_hangup: false,
+                        output_hangup: false,
+                        error_roles: Vec::new(),
+                    },
+                )
+                .await
+                .unwrap();
+            None
+        };
         tokio::time::timeout(Duration::from_secs(2), started.notified())
             .await
             .expect("prompt history worker must reach its deterministic gate");
@@ -441,6 +509,19 @@ async fn async_prompt_history_worker_keeps_other_panes_responsive_before_commit(
                 .is_empty(),
             "provider work must wait for history commit"
         );
+        if let Some((frame, replay)) = replay.as_ref() {
+            // A framed read and a duplicate mutation must both complete while
+            // the original history worker is held, without admitting a turn.
+            let list = crate::control::encode_control_body(
+                r#"{"jsonrpc":"2.0","id":"held","method":"agent/task/list","params":{"target":{"pane_id":"%1"}}}"#,
+            );
+            let result = control_request(list, replay.connection.clone()).await;
+            let (body, _) = crate::control::decode_control_frame(&result.output, 4096).unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(parsed["result"]["tasks"], serde_json::json!([]), "{body}");
+            let duplicate = control_request(frame.clone(), result.connection).await;
+            assert_eq!(duplicate.output, replay.output);
+        }
 
         handle
             .execute_terminal_command(primary.clone(), format!("select-pane -t {second_pane}"))
@@ -463,27 +544,63 @@ async fn async_prompt_history_worker_keeps_other_panes_responsive_before_commit(
         assert_eq!(other_pane.agent_prompt_inputs_applied, 1);
 
         release.notify_one();
-        tokio::time::timeout(Duration::from_secs(2), async {
+        let offer = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                if !handle
-                    .pending_agent_provider_tasks()
-                    .await
-                    .unwrap()
-                    .is_empty()
-                {
-                    break;
+                let mut offers = handle.pending_agent_provider_tasks().await.unwrap();
+                if !offers.is_empty() {
+                    assert_eq!(offers.len(), 1);
+                    break offers.pop().unwrap();
                 }
                 tokio::task::yield_now().await;
             }
         })
         .await
         .expect("released history worker must commit before shutdown");
-        handle.shutdown().await.unwrap();
+        assert_eq!(offer.pane_id, "%1");
+        if let Some((frame, replay)) = replay {
+            let again = control_request(frame, replay.connection).await;
+            assert_eq!(again.output, replay.output);
+            assert_eq!(
+                handle.pending_agent_provider_tasks().await.unwrap(),
+                vec![offer]
+            );
+        }
     };
 
-    let ((), mut exit) = tokio::join!(client, actor.run());
-    exit.service.terminate_all_pane_processes().unwrap();
-    let _ = std::fs::remove_dir_all(transcript_root);
+    let client = async {
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            std::panic::AssertUnwindSafe(scenario).catch_unwind(),
+        )
+        .await;
+        release.notify_waiters();
+        release.notify_one();
+        (outcome, handle.shutdown().await)
+    };
+    let ((outcome, shutdown), mut exit) = tokio::join!(client, actor.run());
+    let retirement = exit.service.terminate_all_pane_processes();
+    let joined = tokio::time::timeout(Duration::from_secs(5), workers.join())
+        .await
+        .expect("retire the original history workers before removing their store");
+    std::fs::remove_dir_all(&transcript_root).unwrap();
+    assert!(!transcript_root.exists());
+    retirement.unwrap();
+    shutdown.unwrap();
+    if let Err(panic) = outcome.expect("prompt history scenario timed out") {
+        std::panic::resume_unwind(panic);
+    }
+    assert_eq!(joined.unwrap(), 1);
+    assert_eq!(exit.service.agent_turn_ledger().turns().len(), 1);
+    let contexts = exit.service.agent_turn_contexts();
+    assert_eq!(
+        contexts
+            .values()
+            .flat_map(|context| context.chronology())
+            .filter(|event| { event.block().content == "prepare the transcript history" })
+            .count(),
+        1,
+        "exactly one original prompt must enter canonical context"
+    );
 }
 
 /// Verifies that an idle provider service performs a bounded actor-state probe

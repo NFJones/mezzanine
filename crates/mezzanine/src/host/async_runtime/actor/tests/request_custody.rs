@@ -23,6 +23,105 @@ fn actor_at_request_boundary() -> AsyncRuntimeSessionActor {
     actor
 }
 
+/// The control acknowledgement must not be replaced by pressure from an
+/// unrelated, already accepted pane input. Drain the original input exactly
+/// once and replay the prompt key without a second prompt claim.
+#[tokio::test(flavor = "current_thread")]
+async fn framed_prompt_acknowledgement_survives_retained_source_pressure() {
+    use crate::control::{ControlConnectionState, decode_control_frame, encode_control_body};
+
+    for with_snapshots in [false, true] {
+        let mut actor = actor_at_request_boundary();
+        let primary = actor
+            .service
+            .attach_primary("prompt-primary", true, Size::new(80, 24).unwrap(), 120)
+            .unwrap();
+        actor
+            .service
+            .agent_shell_store_mut()
+            .enter_or_resume("%1")
+            .unwrap();
+        let workers = actor.retain_history_workers_for_tests();
+        let capacity = 1 + actor.committed_side_effect_overshoot();
+        actor
+            .admit_committed_side_effects(
+                (0..capacity)
+                    .map(|index| RuntimeSideEffect::ScheduleTimer {
+                        key: RuntimeTimerKey::new(
+                            RuntimeTimerKind::PanePipeHealth,
+                            format!("prompt-blocker-{index}"),
+                            1,
+                        ),
+                        delay_ms: 25,
+                    })
+                    .collect(),
+            )
+            .unwrap();
+        let original = RuntimeSideEffect::WritePaneInput {
+            pane_id: "%1".into(),
+            bytes: b"unrelated retained input".to_vec(),
+        };
+        actor
+            .service
+            .queue_deferred_pane_input_for_tests(original.clone());
+        let frame = encode_control_body(
+            r#"{"jsonrpc":"2.0","id":"prompt","method":"agent/shell/command","params":{"idempotency_key":"prompt-once","input":"prepare history under pressure"}}"#,
+        );
+        let (reply, response) = tokio::sync::oneshot::channel();
+        let connection = ControlConnectionState::trusted_existing_client(primary.clone());
+        let request = if with_snapshots {
+            AsyncRuntimeRequest::HandleControlInputWithSnapshots {
+                input: frame.clone(),
+                output_prefix: Vec::new(),
+                consumed_prefix: 0,
+                record_metrics: true,
+                max_content_length: 4096,
+                connection,
+                snapshots: crate::storage::snapshot::SnapshotRepository::new(
+                    std::env::temp_dir()
+                        .join(format!("mez-prompt-unused-{:032x}", rand::random::<u128>())),
+                ),
+                reply,
+            }
+        } else {
+            AsyncRuntimeRequest::HandleControlInput {
+                input: frame.clone(),
+                max_content_length: 4096,
+                connection,
+                retain_connection_cleanup: false,
+                reply,
+            }
+        };
+        Box::pin(actor.handle_request(request)).await;
+        let response = response.await.unwrap();
+        let blockers = actor.drain_timer_side_effects(64).unwrap();
+        let recovered = actor.drain_pane_io_side_effects("%1", 64).unwrap();
+        let (reply, replay) = tokio::sync::oneshot::channel();
+        Box::pin(
+            actor.handle_request(AsyncRuntimeRequest::HandleControlInput {
+                input: frame,
+                max_content_length: 4096,
+                connection: ControlConnectionState::trusted_existing_client(primary),
+                retain_connection_cleanup: false,
+                reply,
+            }),
+        )
+        .await;
+        let replay = replay.await.unwrap();
+        actor.sender.close();
+        drop(actor);
+        assert_eq!(workers.join().await.unwrap(), 1);
+        assert_eq!(blockers.len(), capacity);
+        assert_eq!(recovered, vec![original]);
+        let response = response.unwrap();
+        let (body, _) = decode_control_frame(&response.output, 4096).unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(reply["result"]["kind"], "mutated", "{body}");
+        assert_eq!(reply["result"]["command"], "prompt", "{body}");
+        assert_eq!(replay.unwrap().output, response.output);
+    }
+}
+
 /// Full transient reserve must refuse the shared request boundary without
 /// destroying unrelated accepted source. Equal input bytes are two occurrences,
 /// not coalescible status. Durable work must transfer independently, and actual

@@ -552,6 +552,16 @@ v2 removes those methods and adds `client/set_layout_owner`.
 | MCP | `mcp/list`, `mcp/retry` | Inspect configured server/tool availability (RO) or retry a server. |
 | Events | `event/list` | Replay retained, authorized events after `after_event_id`; RO. |
 
+### Queued agent prompts
+
+When the runtime queues an ordinary idle-pane prompt for history preparation,
+`agent/shell/command` returns `kind: "mutated"`, `command: "prompt"`,
+`body: null`, and `turn: null`. This acknowledges the submission, not a
+started turn or provider execution. A turn becomes visible in `agent/task/list`
+after admission; preparation failures are reported in the source shell. An
+idempotency-key replay returns the original reply even after preparation
+finishes. A prompt admitted inline may still return `kind: "turn_started"`.
+
 ## Terminal frontend contract
 
 ### Restricted external harness registration
