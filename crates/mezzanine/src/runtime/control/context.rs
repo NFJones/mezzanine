@@ -484,13 +484,16 @@ impl RuntimeAgentPromptHistoryWork {
     /// Selects an actual typed head or the original admitted legacy window in
     /// one leased read. A count-only NoStore source cannot select a typed head.
     /// Legacy summaries crossing the window are refused rather than expanding
-    /// compacted raw material or importing later summaries into the loop.
+    /// compacted raw material or importing later summaries into the loop. A
+    /// qualified first-write prefix is model history, not durable evidence.
     pub(crate) fn execute_loop_history(
         self,
         legacy_frontier: u64,
+        allow_pending_first_prefix: bool,
     ) -> Result<(
         RuntimeAgentTranscriptContext,
         Option<super::RuntimeFrozenReplayHistory>,
+        Option<u64>,
     )> {
         if let Some(frozen) = self.frozen_replay {
             if self.transcript_work.is_some() {
@@ -498,7 +501,7 @@ impl RuntimeAgentPromptHistoryWork {
                     "frozen replay source has duplicate I/O ownership",
                 ));
             }
-            return Ok((frozen.history(), Some(frozen)));
+            return Ok((frozen.history(), Some(frozen), None));
         }
         let Some(work) = self.transcript_work else {
             let history = execute_runtime_agent_prompt_history_work(Self {
@@ -506,18 +509,31 @@ impl RuntimeAgentPromptHistoryWork {
                 memory_blocks: self.memory_blocks,
                 transcript_work: None,
             })?;
-            return Ok((history, None));
+            return Ok((history, None, None));
         };
         work.validate_pending_capture()?;
+        let pending = work.inputs.pending_entries.entries();
+        // Slot numbers, not just row count, must cover the captured frontier.
+        // The store independently validates chronology, overlap and ownership
+        // under its lease; typed heads and compaction epochs stay mandatory.
+        let pending_covers_frontier = allow_pending_first_prefix
+            && usize::try_from(legacy_frontier).is_ok_and(|frontier| {
+                work.inputs.active_entries == Some(frontier)
+                    && pending.get(..frontier).is_some_and(|prefix| {
+                        (1..=legacy_frontier)
+                            .zip(prefix)
+                            .all(|(sequence, row)| row.sequence == sequence)
+                    })
+            });
         let (snapshot, (mut history, epoch)) = work.store.conversation_loop_source_projection(
             &work.inputs.conversation_id,
-            work.inputs.pending_entries.entries(),
+            pending,
             work.inputs.ephemeral_source_entries,
             legacy_frontier,
             |epoch| {
                 Some((
                     ConversationTranscriptRead::All,
-                    epoch.is_some() || legacy_frontier > 0,
+                    epoch.is_some() || (legacy_frontier > 0 && !pending_covers_frontier),
                 ))
             },
             |snapshot| {
@@ -571,10 +587,16 @@ impl RuntimeAgentPromptHistoryWork {
                     .as_ref()
                     .map_or(0, |snapshot| snapshot.covered_archive_frontier()),
             );
+        let committed_through = snapshot.view.committed.last().map_or(0, |row| row.sequence);
+        let pending_prefix_committed_through = (pending_covers_frontier
+            && committed_through < legacy_frontier
+            && snapshot.replay.is_none()
+            && epoch.is_none())
+        .then_some(committed_through);
         super::RuntimeAgentHistorySource::attach(&mut history, work, epoch, snapshot.view.logical);
         let history = runtime_agent_prompt_history_from_transcript(self.memory_blocks, history);
         let frozen = super::RuntimeFrozenReplayHistory::from_history(history.clone(), frontier)?;
-        Ok((history, frozen))
+        Ok((history, frozen, pending_prefix_committed_through))
     }
 
     /// Captures typed source under its original leased projection. A legacy

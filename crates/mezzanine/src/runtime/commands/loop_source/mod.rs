@@ -10,6 +10,7 @@ use super::*;
 use crate::runtime::control::{
     RuntimeAgentPromptHistoryWork, RuntimeAgentTranscriptContext, RuntimeFrozenReplayHistory,
 };
+use crate::runtime::persistence::RuntimeTranscriptAdmissionStamp;
 use std::sync::Arc;
 
 mod continuation;
@@ -37,6 +38,7 @@ struct Inputs {
     store: Option<crate::storage::transcript::AgentTranscriptStore>,
     history: Option<RuntimeAgentPromptHistoryWork>,
     source_frontier: u64,
+    pending_first_prefix: Option<RuntimeTranscriptAdmissionStamp>,
     /// Original parent and optional count-only source, at most two entries.
     /// A later binding cannot redirect the adoption-time chronology fence.
     admission_conversations: Vec<String>,
@@ -85,6 +87,8 @@ pub(crate) struct LoopSourceRead {
     frozen: Option<RuntimeFrozenReplayHistory>,
     history: Option<RuntimeAgentTranscriptContext>,
     objective: Option<String>,
+    /// Present only when the exceptional first-prefix read needed pending rows.
+    pending_prefix_committed_through: Option<u64>,
 }
 
 /// Immutable legacy loop projection, not a synthetic typed head. The loop
@@ -161,15 +165,23 @@ impl LoopSourceWork {
             .inner
             .history
             .clone()
-            .map(|history| history.execute_loop_history(self.inner.source_frontier))
+            .map(|history| {
+                history.execute_loop_history(
+                    self.inner.source_frontier,
+                    self.inner.pending_first_prefix.is_some(),
+                )
+            })
             .transpose()?;
-        let (history, frozen) =
-            prepared.map_or((None, None), |(history, frozen)| (Some(history), frozen));
+        let (history, frozen, pending_prefix_committed_through) = prepared.map_or(
+            (None, None, None),
+            |(history, frozen, committed_through)| (Some(history), frozen, committed_through),
+        );
         Ok(LoopSourceRead {
             owner: self.clone(),
             frozen,
             history,
             objective,
+            pending_prefix_committed_through,
         })
     }
 
@@ -278,6 +290,23 @@ impl RuntimeSessionService {
         };
         let history = (mode != RuntimeAgentLoopMode::NewEachIteration || parent.ephemeral)
             .then(|| self.prepare_prompt_history_for_binding(pane, Some(&parent), parent_frozen));
+        // Only a new command reusing its live conversation may consume a
+        // pending-only first prefix. No frozen, restored-parent or fork source
+        // gains authority from this evidence.
+        let pending_first_prefix = (mode == RuntimeAgentLoopMode::ReuseCurrentConversation
+            && continuation.is_none()
+            && stale.is_none()
+            && !parent.ephemeral)
+            .then(|| {
+                let path = self
+                    .persistence
+                    .transcript_store()?
+                    .transcript_path(&parent.session_id)
+                    .ok()?;
+                self.persistence
+                    .uncommitted_transcript_admission_stamp(&path, &parent.session_id)
+            })
+            .flatten();
         let objective_conversation = (continuation.is_none()
             && (mode != RuntimeAgentLoopMode::ReuseCurrentConversation || stale.is_some()))
         .then(|| parent.session_id.clone());
@@ -298,6 +327,7 @@ impl RuntimeSessionService {
                 store: self.persistence.cloned_transcript_store(),
                 history,
                 source_frontier,
+                pending_first_prefix,
                 admission_conversations,
                 _permit: permit,
                 #[cfg(test)]
@@ -404,6 +434,20 @@ impl RuntimeSessionService {
         }
         self.validate_loop_source_work(work)?;
         let owner = &work.inner;
+        if let Some(read_through) = read.pending_prefix_committed_through {
+            let stamp = owner.pending_first_prefix.as_ref().ok_or_else(|| {
+                MezError::conflict("loop source has no original pending transcript owner")
+            })?;
+            if self
+                .persistence
+                .transcript_admission_committed_through(stamp)?
+                > read_through
+            {
+                return Err(MezError::conflict(
+                    "loop source did not verify the newly committed transcript prefix",
+                ));
+            }
+        }
         if let Some(state) = &owner.stale {
             self.restore_agent_loop_parent_conversation(
                 &owner.pane,

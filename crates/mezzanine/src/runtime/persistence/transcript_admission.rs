@@ -260,6 +260,14 @@ impl RuntimePersistenceComponent {
             .deferred_transcript_next_sequences
             .entry(key)
             .or_insert_with(TranscriptAdmission::new);
+        Self::transcript_admission_stamp(path, conversation_id, slot)
+    }
+
+    fn transcript_admission_stamp(
+        path: &Path,
+        conversation_id: &str,
+        slot: &TranscriptAdmission,
+    ) -> RuntimeTranscriptAdmissionStamp {
         RuntimeTranscriptAdmissionStamp {
             path: path.to_path_buf(),
             conversation_id: conversation_id.to_string(),
@@ -381,6 +389,19 @@ impl RuntimePersistenceComponent {
         if through == u64::MAX {
             slot.next = RuntimeTranscriptNextSequence::Exhausted;
         }
+    }
+
+    /// Captures an existing, not-yet-committed admission owner without creating
+    /// one. The caller must separately qualify the captured pending rows.
+    pub(crate) fn uncommitted_transcript_admission_stamp(
+        &self,
+        path: &Path,
+        conversation_id: &str,
+    ) -> Option<RuntimeTranscriptAdmissionStamp> {
+        self.deferred_transcript_next_sequences
+            .get(&(path.to_path_buf(), conversation_id.to_string()))
+            .filter(|slot| slot.committed_through == 0)
+            .map(|slot| Self::transcript_admission_stamp(path, conversation_id, slot))
     }
 
     /// Reads only the confirmed prefix of the same current private owner.

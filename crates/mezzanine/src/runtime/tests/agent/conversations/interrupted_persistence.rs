@@ -185,3 +185,272 @@ fn runtime_interrupted_continuation_persists_each_occurrence_once_and_restarts()
         fs::remove_dir_all(store.root()).unwrap();
     }
 }
+
+/// Repeats the reported reuse-mode Stop/restart with two real action batches
+/// and the accounted writer. Equal progress text must not collapse occurrences,
+/// whether the original archive is durable or still pending at restart.
+#[test]
+fn runtime_stopped_loop_restart_preserves_original_execution_occurrences() {
+    for ack_during_read in [None, Some(false), Some(true)] {
+        assert_stopped_loop_restart_preserves_occurrences(true, ack_during_read);
+    }
+    assert_stopped_loop_restart_preserves_occurrences(false, None);
+}
+
+fn assert_stopped_loop_restart_preserves_occurrences(
+    first_append_pending: bool,
+    ack_during_read: Option<bool>,
+) {
+    let store = AgentTranscriptStore::new(temp_root("stopped-loop-occurrences"));
+    let mut service = test_runtime_service();
+    service.set_agent_transcript_store(store.clone());
+    service.persistence.enable_transcript_adapter();
+    let primary = service
+        .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
+        .unwrap();
+    service.session.set_pane_live_state("%1", false).unwrap();
+    let cid = service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap()
+        .session_id
+        .clone();
+
+    let mut first_rows = Vec::new();
+    let mut archived_occurrences = std::collections::BTreeSet::new();
+    let mut previous_turn = None;
+    for (index, prompt) in ["inspect first", "inspect second"].into_iter().enumerate() {
+        if index == 1 && !first_append_pending {
+            // A logical high-water mark cannot authorize reconstructing a
+            // previously committed archive that is no longer available.
+            let path = store.transcript_path(&cid).unwrap();
+            let held_path = path.with_extension("held-by-test");
+            fs::rename(&path, &held_path).unwrap();
+            let turn_count = service.agent_turn_ledger().turns().len();
+            let refused = service.execute_agent_shell_command(
+                &primary,
+                "/loop --limit 3 do not admit without the archive",
+            );
+            fs::rename(&held_path, &path).unwrap();
+            let refused = refused.unwrap();
+            assert!(
+                refused.contains("required transcript archive is missing"),
+                "{refused}"
+            );
+            assert!(!service.agent_loop_is_active("%1"));
+            assert_eq!(service.agent_turn_ledger().turns().len(), turn_count);
+            assert_eq!(store.inspect(&cid).unwrap(), first_rows);
+        }
+        let input = format!("/loop --limit 3 {prompt}");
+        let reply = if let Some(archive_missing) = ack_during_read.filter(|_| index == 1) {
+            // Freeze the original pending owner in the actual command worker,
+            // then acknowledge the physical append before executing the read.
+            service.use_agent_source_preparation_adapter();
+            let reply = service
+                .execute_agent_shell_command(&primary, &input)
+                .unwrap();
+            let dispatch = service
+                .take_pending_deferred_agent_commands()
+                .pop()
+                .unwrap();
+            let work = service
+                .claim_agent_command_work(
+                    &dispatch.primary_client_id,
+                    &dispatch.pane_id,
+                    &dispatch.command,
+                    &dispatch.input,
+                    dispatch.claim_generation,
+                    &dispatch.conversation_id,
+                )
+                .unwrap()
+                .unwrap();
+            settle_appends(&mut service);
+            assert_eq!(store.inspect(&cid).unwrap(), first_rows);
+            let path = store.transcript_path(&cid).unwrap();
+            let held_path = path.with_extension("held-during-read");
+            if archive_missing {
+                fs::rename(&path, &held_path).unwrap();
+            }
+            let outcome = RuntimeSessionService::execute_deferred_agent_command(&work);
+            assert!(matches!(
+                outcome,
+                crate::runtime::RuntimeAgentCommandAsyncOutcome::LoopSource(_)
+            ));
+            let turn_count = service.agent_turn_ledger().turns().len();
+            let completed = service.complete_agent_command_work(&work, outcome);
+            if archive_missing {
+                fs::rename(&held_path, &path).unwrap();
+                assert!(completed.unwrap());
+                assert!(!service.agent_loop_is_active("%1"));
+                assert_eq!(service.agent_turn_ledger().turns().len(), turn_count);
+                assert_eq!(store.inspect(&cid).unwrap(), first_rows);
+                assert_eq!(
+                    service.agent_command_lifecycle_phase_for_tests("%1"),
+                    Some(crate::runtime::RuntimeAgentCommandLifecyclePhase::Failed)
+                );
+                service.terminate_all_pane_processes().unwrap();
+                fs::remove_dir_all(store.root()).unwrap();
+                assert!(!store.root().exists());
+                return;
+            }
+            assert!(completed.unwrap());
+            reply
+        } else {
+            service
+                .execute_agent_shell_command(&primary, &input)
+                .unwrap()
+        };
+        assert!(service.agent_loop_is_active("%1"), "{reply}");
+        let turn = service.agent_turn_ledger().turns().last().unwrap();
+        assert_eq!(turn.conversation_id, cid);
+        let turn_id = turn.turn_id.clone();
+        assert_ne!(previous_turn.as_ref(), Some(&turn_id));
+        if index == 1 && first_append_pending {
+            settle_appends(&mut service);
+            assert_eq!(store.inspect(&cid).unwrap(), first_rows);
+        }
+        let mut response = runtime_say_response(&turn_id, "same progress", false);
+        response
+            .action_batch
+            .as_mut()
+            .unwrap()
+            .actions
+            .push(mez_agent::AgentAction {
+                id: format!("list-{index}"),
+                payload: mez_agent::AgentActionPayload::ListAgents {
+                    agent_type: None,
+                    scope: None,
+                },
+            });
+        let execution = service
+            .execute_agent_turn_with_provider(
+                &turn_id,
+                &RuntimeBatchProvider { response },
+                runtime_model_profile("runtime-batch", "test"),
+            )
+            .unwrap();
+        let results = execution
+            .action_results
+            .iter()
+            .map(|result| {
+                assert_eq!(result.status, mez_agent::ActionStatus::Succeeded);
+                assert_eq!(result.turn_id, turn_id);
+                (result.action_id.as_str(), result.action_type)
+            })
+            .collect::<Vec<_>>();
+        let list_id = format!("list-{index}");
+        assert_eq!(
+            results,
+            [("say-1", "say"), (list_id.as_str(), "list_agents")]
+        );
+
+        let live = service.agent_turn_contexts()[&turn_id].chronology();
+        let grouped = RuntimeSessionService::canonical_execution_occurrences(live).unwrap();
+        let expected = live
+            .iter()
+            .filter_map(|event| {
+                let record = event.record();
+                (!archived_occurrences.contains(&record.occurrence_id()))
+                    .then(|| {
+                        grouped
+                            .get(&event.sequence().get())
+                            .map(|source| (record, source.clone()))
+                    })
+                    .flatten()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            expected
+                .iter()
+                .filter(|(_, event)| matches!(
+                    event,
+                    mez_agent::TranscriptContextEvent::ExecutionBlock {
+                        source: ContextSourceKind::ActionResult,
+                        ..
+                    }
+                ))
+                .count(),
+            2,
+            "both original action results must be present in live chronology"
+        );
+        service.stop_agent_turn_for_pane("%1").unwrap();
+        assert!(!service.agent_loop_is_active("%1"));
+        admit_bookkeeping(&mut service);
+        let rows = if index == 0 && first_append_pending {
+            assert!(store.inspect(&cid).is_err());
+            service.persistence.pending_transcript_entries(&cid)
+        } else {
+            settle_appends(&mut service);
+            store.inspect(&cid).unwrap()
+        };
+        assert!(rows.len() > first_rows.len());
+        assert_eq!(&rows[..first_rows.len()], first_rows);
+        assert!(
+            rows[first_rows.len()..]
+                .iter()
+                .all(|row| row.turn_id == turn_id)
+        );
+        let mut archived = Vec::new();
+        let mut task_roots = Vec::new();
+        for row in &rows[first_rows.len()..] {
+            if let Some(record) =
+                TranscriptContextRecord::from_transcript_content(&row.content).unwrap()
+            {
+                assert!(
+                    archived_occurrences.insert(record.record().occurrence_id()),
+                    "duplicate occurrence at row {}",
+                    row.sequence
+                );
+                if let mez_agent::TranscriptContextEvent::TaskAdmission { content, .. } =
+                    record.event()
+                {
+                    let (user_prompt, _) = content
+                        .as_str()
+                        .split_once("\n\n[loop controller]\n")
+                        .unwrap();
+                    task_roots.push(user_prompt.to_owned());
+                }
+                if matches!(
+                    record.event(),
+                    mez_agent::TranscriptContextEvent::ExecutionBlock {
+                        execution_group_id: Some(_),
+                        ..
+                    }
+                ) {
+                    assert_eq!(row.agent_id, "agent-%1");
+                    assert_eq!(row.pane_id, "%1");
+                    archived.push((record.record(), record.event().clone()));
+                }
+            }
+        }
+        assert_eq!(
+            archived, expected,
+            "persist exact original execution records for {turn_id}"
+        );
+        assert_eq!(task_roots, [prompt]);
+        assert!(store.pending_append_receipts().unwrap().is_empty());
+        first_rows = rows;
+        previous_turn = Some(turn_id);
+    }
+    service.checkpoint_agent_session_metadata().unwrap();
+    settle_appends(&mut service);
+    service.terminate_all_pane_processes().unwrap();
+    let mut restarted = test_runtime_service();
+    restarted.session.id = service.session().id.clone();
+    restarted.set_agent_transcript_store(AgentTranscriptStore::new(store.root()));
+    assert_eq!(
+        restarted
+            .restore_agent_sessions_from_transcript_store()
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        restarted.agent_shell_store().get("%1").unwrap().session_id,
+        cid
+    );
+    restarted
+        .agent_context_for_pane_prompt("%1", "after loop restart", 0)
+        .unwrap();
+    fs::remove_dir_all(store.root()).unwrap();
+    assert!(!store.root().exists());
+}

@@ -53,7 +53,9 @@ fn legacy_prefix_frozen_source_saves_exact_window_without_saving_parent() {
         .unwrap();
     let path = store.root().join(CID).join("compaction-epoch.json");
     let before = std::fs::read(&path).unwrap();
-    let (history, frozen) = work(store.clone(), CID).execute_loop_history(3).unwrap();
+    let (history, frozen, _) = work(store.clone(), CID)
+        .execute_loop_history(3, false)
+        .unwrap();
     let owner = history
         .replay_owner()
         .unwrap()
@@ -111,8 +113,8 @@ fn legacy_prefix_frozen_tasks_save_original_dependencies_and_mixed_framing() {
         let rows = store.inspect(CID).unwrap();
         let path = store.root().join(CID).join("compaction-epoch.json");
         let before = std::fs::read(&path).unwrap();
-        let (history, frozen) = work(store.clone(), CID)
-            .execute_loop_history(rows.len() as u64)
+        let (history, frozen, _) = work(store.clone(), CID)
+            .execute_loop_history(rows.len() as u64, false)
             .unwrap();
         let owner = history.replay_owner().unwrap().unwrap();
         let expected = owner.context().chronology().to_vec();
@@ -207,9 +209,9 @@ fn legacy_prefix_frozen_pending_identity_survives_queue_replacement() {
             .pending_entries = persistence
             .pending_transcript_context_at_path(&path, CID)
             .unwrap();
-        work.execute_loop_history(2).unwrap()
+        work.execute_loop_history(2, false).unwrap()
     };
-    let (history, frozen) = capture(&persistence);
+    let (history, frozen, _) = capture(&persistence);
     let expected = history
         .replay_owner()
         .unwrap()

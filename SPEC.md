@@ -12368,6 +12368,11 @@ fields as typed memory-only history. Required covered task dependencies MUST
 remain source backing rather than model members. Capturing or copying it MUST
 NOT migrate or save the parent. Later parent edits or summaries MUST NOT change
 the capture; only the child's actual save owner can grant restart durability.
+A new `/loop` reusing the live conversation may read an unstored first prefix
+from the original pending append owners only when their exact rows cover the
+entire captured frontier and no committed prefix is known. This is model
+history, not an append acknowledgment or permission to replace missing durable,
+compacted, or frozen history. The original writer retains settlement ownership.
 Ordinary model replay MUST capture its authoritative compaction epoch and
 checked transcript window under one conversation mutation lease, then render
 from that immutable snapshot without rereading storage. Pending rows MUST be

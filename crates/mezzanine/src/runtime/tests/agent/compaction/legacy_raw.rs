@@ -620,10 +620,10 @@ fn runtime_manual_legacy_raw_keeps_native_group_protected() {
 #[test]
 fn runtime_legacy_raw_frozen_copy_preserves_original_semantics() {
     let fixture = Fixture::new("legacy-raw-memory-copy");
-    let (history, frozen) = fixture
+    let (history, frozen, _) = fixture
         .service
         .prepare_runtime_agent_prompt_history_work("%1")
-        .execute_loop_history(3)
+        .execute_loop_history(3, false)
         .unwrap();
     let original = history.replay_owner().unwrap().unwrap();
     let source = frozen
