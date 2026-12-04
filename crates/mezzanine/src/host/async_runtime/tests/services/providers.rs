@@ -368,23 +368,32 @@ async fn async_command_worker_keeps_other_panes_responsive_while_command_runs() 
 /// pane input and cannot queue provider work before its actor-side commit.
 #[tokio::test(flavor = "current_thread")]
 async fn async_prompt_history_worker_keeps_other_panes_responsive_before_commit() {
-    qualify_prompt_history_worker(false, false).await;
+    qualify_prompt_history_worker(false, false, false).await;
 }
 
 /// The authenticated control route must not synchronously read history or
 /// submit provider work ahead of the deferred history preparation.
 #[tokio::test(flavor = "current_thread")]
 async fn async_control_prompt_uses_history_worker_before_provider_offer() {
-    qualify_prompt_history_worker(true, false).await;
+    qualify_prompt_history_worker(true, false, false).await;
 }
 
 /// Snapshot-enabled ingress must preserve the same prompt acceptance contract.
 #[tokio::test(flavor = "current_thread")]
 async fn async_snapshot_control_prompt_uses_history_worker_before_provider_offer() {
-    qualify_prompt_history_worker(true, true).await;
+    qualify_prompt_history_worker(true, true, false).await;
 }
 
-async fn qualify_prompt_history_worker(control: bool, snapshots: bool) {
+/// An accepted frame can be stopped while its worker still owns the read.
+/// The real late callback must not admit a turn into the rebound pane.
+#[tokio::test(flavor = "current_thread")]
+async fn async_control_prompt_stop_and_rebind_rejects_late_history() {
+    for snapshots in [false, true] {
+        qualify_prompt_history_worker(true, snapshots, true).await;
+    }
+}
+
+async fn qualify_prompt_history_worker(control: bool, snapshots: bool, stop_and_rebind: bool) {
     use futures_util::FutureExt;
 
     let started = StdArc::new(tokio::sync::Notify::new());
@@ -576,6 +585,76 @@ async fn qualify_prompt_history_worker(control: bool, snapshots: bool) {
             assert_eq!(held.phase_latency(phase).observations, 0, "{phase:?}");
         }
 
+        let expected_completions = if stop_and_rebind {
+            let (frame, original) = replay.as_ref().unwrap();
+            handle
+                .execute_terminal_command(primary.clone(), "select-pane -t %1".to_string())
+                .await
+                .unwrap();
+            let stop = crate::control::encode_control_body(
+                r#"{"jsonrpc":"2.0","id":"stop","method":"agent/shell/command","params":{"idempotency_key":"stop-once","input":"/stop"}}"#,
+            );
+            let stopped = control_request(stop, original.connection.clone()).await;
+            let (body, _) = crate::control::decode_control_frame(&stopped.output, 4096).unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(parsed["result"]["command"], "stop", "{body}");
+            assert!(body.contains("command_cancelled=true"), "{body}");
+            let new = crate::control::encode_control_body(
+                r#"{"jsonrpc":"2.0","id":"new","method":"agent/shell/command","params":{"idempotency_key":"new-once","input":"/new"}}"#,
+            );
+            let rebound = control_request(new, stopped.connection).await;
+            let (body, _) = crate::control::decode_control_frame(&rebound.output, 4096).unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(parsed["result"]["kind"], "mutated", "{body}");
+            assert_eq!(parsed["result"]["command"], "new", "{body}");
+
+            release.notify_one();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let metrics = handle.metrics().await.unwrap();
+                    if metrics
+                        .phase_latency(AsyncRuntimeLatencyPhase::PromptHistoryApply)
+                        .observations
+                        == 1
+                    {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the live actor must handle the original worker's late outcome");
+            assert!(
+                handle
+                    .pending_agent_provider_tasks()
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            let duplicate = control_request(frame.clone(), rebound.connection).await;
+            assert_eq!(duplicate.output, original.output);
+            let replacement = crate::control::encode_control_body(
+                r#"{"jsonrpc":"2.0","id":"replacement","method":"agent/shell/command","params":{"idempotency_key":"replacement-once","input":"prepare replacement history"}}"#,
+            );
+            let accepted = control_request(replacement, duplicate.connection).await;
+            let (body, _) = crate::control::decode_control_frame(&accepted.output, 4096).unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(parsed["result"]["command"], "prompt", "{body}");
+            assert!(parsed["result"]["turn"].is_null(), "{body}");
+            tokio::time::timeout(Duration::from_secs(2), started.notified())
+                .await
+                .expect("the replacement prompt must have its own history worker");
+            assert!(
+                handle
+                    .pending_agent_provider_tasks()
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            2
+        } else {
+            1
+        };
         release.notify_one();
         let offer = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -600,7 +679,11 @@ async fn qualify_prompt_history_worker(control: bool, snapshots: bool) {
         }
         let applied = handle.metrics().await.unwrap();
         for phase in phases {
-            assert_eq!(applied.phase_latency(phase).observations, 1, "{phase:?}");
+            assert_eq!(
+                applied.phase_latency(phase).observations,
+                expected_completions,
+                "{phase:?}"
+            );
         }
     };
 
@@ -626,8 +709,26 @@ async fn qualify_prompt_history_worker(control: bool, snapshots: bool) {
     if let Err(panic) = outcome.expect("prompt history scenario timed out") {
         std::panic::resume_unwind(panic);
     }
-    assert_eq!(joined.unwrap(), 1);
-    assert_eq!(exit.service.agent_turn_ledger().turns().len(), 1);
+    assert_eq!(joined.unwrap(), if stop_and_rebind { 2 } else { 1 });
+    let turns = exit.service.agent_turn_ledger().turns();
+    assert_eq!(turns.len(), 1);
+    let turn = &turns[0];
+    if stop_and_rebind {
+        let rebound = &exit
+            .service
+            .agent_shell_store()
+            .get("%1")
+            .unwrap()
+            .session_id;
+        assert_ne!(
+            rebound, &conversation,
+            "the pane must bind a fresh conversation"
+        );
+        assert_eq!(
+            &turn.conversation_id, rebound,
+            "the replacement turn must belong to the rebound conversation"
+        );
+    }
     let contexts = exit.service.agent_turn_contexts();
     assert_eq!(
         contexts
@@ -635,9 +736,22 @@ async fn qualify_prompt_history_worker(control: bool, snapshots: bool) {
             .flat_map(|context| context.chronology())
             .filter(|event| { event.block().content == "prepare the transcript history" })
             .count(),
-        1,
-        "exactly one original prompt must enter canonical context"
+        usize::from(!stop_and_rebind),
+        "only an unstopped original prompt may enter canonical context"
     );
+    if stop_and_rebind {
+        assert_eq!(
+            contexts
+                .get(&turn.turn_id)
+                .expect("the replacement turn must have canonical context")
+                .chronology()
+                .iter()
+                .filter(|event| event.block().content == "prepare replacement history")
+                .count(),
+            1,
+            "only the replacement prompt may be admitted after Stop and rebind"
+        );
+    }
 }
 
 /// Verifies that an idle provider service performs a bounded actor-state probe
