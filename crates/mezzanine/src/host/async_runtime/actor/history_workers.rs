@@ -7,10 +7,35 @@ use super::AsyncRuntimeSessionActor;
 #[derive(Clone, Debug, Default)]
 pub(crate) struct HistoryWorkerFixture {
     handles: std::sync::Arc<tokio::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    overlay_gate: std::sync::Arc<std::sync::Mutex<Option<OverlayWorkerGate>>>,
+}
+
+/// One-shot gate for a real overlay worker launched by a test actor.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(super) struct OverlayWorkerGate {
+    pub(super) started: std::sync::Arc<tokio::sync::Notify>,
+    pub(super) release: std::sync::Arc<tokio::sync::Notify>,
 }
 
 #[cfg(test)]
 impl HistoryWorkerFixture {
+    pub(crate) fn hold_next_overlay(
+        &self,
+    ) -> (
+        std::sync::Arc<tokio::sync::Notify>,
+        std::sync::Arc<tokio::sync::Notify>,
+    ) {
+        let gate = OverlayWorkerGate::default();
+        let signals = (gate.started.clone(), gate.release.clone());
+        assert!(self.overlay_gate.lock().unwrap().replace(gate).is_none());
+        signals
+    }
+
+    pub(super) fn take_overlay_gate(&self) -> Option<OverlayWorkerGate> {
+        self.overlay_gate.lock().unwrap().take()
+    }
+
     fn retain(&self, handle: tokio::task::JoinHandle<()>) {
         // Registration belongs to the actor; observation starts only after it
         // exits, so these phases must not compete for the handle collection.

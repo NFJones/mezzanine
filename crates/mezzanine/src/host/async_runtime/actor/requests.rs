@@ -711,7 +711,17 @@ impl AsyncRuntimeSessionActor {
                     let work = dispatch.work.take();
                     let permit = dispatch.permit.clone();
                     let sender = self.sender.clone();
+                    #[cfg(test)]
+                    let gate = self
+                        .history_workers_for_tests
+                        .as_ref()
+                        .and_then(|owner| owner.take_overlay_gate());
                     self.spawn_history_worker(async move {
+                        #[cfg(test)]
+                        if let Some(gate) = gate {
+                            gate.started.notify_one();
+                            gate.release.notified().await;
+                        }
                         let outcome = tokio::task::spawn_blocking(move || {
                             let _permit = permit;
                             work.ok_or_else(|| {

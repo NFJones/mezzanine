@@ -1261,17 +1261,12 @@ async fn async_attached_terminal_loop_routes_agent_shell_input_non_modally() {
 /// submitted prompt text stayed visible until a later agent state change caused
 /// the next render, which made queued follow-up prompts feel blocked.
 ///
-/// History preparation is held at its worker gate: paused Tokio time does not
-/// settle real blocking history reads. The one refreshed frame must show the
-/// accepted user prompt and exact preparing state with an already cleared draft,
-/// without waiting for provider work. Settled history is covered separately.
+/// The overlay worker is held before it can read configuration. The refreshed
+/// frame must show the accepted prompt and cleared draft without waiting for
+/// configuration, history, or provider work.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn async_attached_terminal_loop_clears_agent_prompt_on_submit() {
     let mut service = test_service();
-    let history_started = std::sync::Arc::new(tokio::sync::Notify::new());
-    let history_release = std::sync::Arc::new(tokio::sync::Notify::new());
-    service
-        .set_prompt_history_preparation_probe_for_tests(history_started.clone(), history_release);
     let primary = service
         .attach_primary("primary", true, Size::new(80, 24).unwrap(), 10)
         .unwrap();
@@ -1279,9 +1274,23 @@ async fn async_attached_terminal_loop_clears_agent_prompt_on_submit() {
         .agent_shell_store_mut()
         .enter_or_resume("%1")
         .unwrap();
-    let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
+    let sibling_pane = service
+        .session_mut_for_tests()
+        .split_active_pane(&primary, mez_mux::layout::SplitDirection::Horizontal)
+        .unwrap();
+    service
+        .agent_shell_store_mut()
+        .enter_or_resume(sibling_pane.as_str())
+        .unwrap();
+    service
+        .session_mut_for_tests()
+        .select_pane(&primary, "%1")
+        .unwrap();
+    let (handle, mut actor) = AsyncRuntimeActorFixture::from_service(service)
         .build()
         .unwrap();
+    let workers = actor.retain_history_workers_for_tests();
+    let (overlay_started, overlay_release) = workers.hold_next_overlay();
     let mut io = FakeAttachedTerminalLoopIo {
         readiness_batches: vec![vec![
             AttachedTerminalFdReadiness {
@@ -1347,7 +1356,7 @@ async fn async_attached_terminal_loop_clears_agent_prompt_on_submit() {
         assert!(
             refreshed
                 .iter()
-                .any(|line| { line.trim() == "│ agent: preparing conversation history" }),
+                .any(|line| line.trim() == "│ agent: preparing project configuration"),
             "{refreshed:?}"
         );
         assert!(
@@ -1363,9 +1372,47 @@ async fn async_attached_terminal_loop_clears_agent_prompt_on_submit() {
                 .any(|line| line.trim_end() == "⟩ list files"),
             "{refreshed:?}"
         );
-        tokio::time::timeout(Duration::from_secs(2), history_started.notified())
+        tokio::time::timeout(Duration::from_secs(2), overlay_started.notified())
             .await
-            .expect("prompt history worker must reach its gate before shutdown");
+            .expect("overlay worker must reach its gate before shutdown");
+        handle
+            .execute_terminal_command(primary.clone(), format!("select-pane -t {sibling_pane}"))
+            .await
+            .unwrap();
+        let sibling = handle
+            .apply_attached_terminal_step_plan(
+                primary.clone(),
+                AttachedTerminalClientStepPlan {
+                    actions: vec![TerminalClientLoopAction::ForwardToPane(
+                        b"sibling draft".to_vec(),
+                    )],
+                    output_lines: Vec::new(),
+                    output_line_style_spans: Vec::new(),
+                    input_hangup: false,
+                    output_hangup: false,
+                    error_roles: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(sibling.agent_prompt_inputs_applied, 1);
+        let view = handle
+            .render_client_frame(
+                primary.clone(),
+                ClientViewRole::Primary,
+                Size::new(80, 24).unwrap(),
+                TerminalClientLoopConfig::default(),
+                true,
+            )
+            .await
+            .unwrap()
+            .view
+            .unwrap();
+        assert!(
+            view.lines.iter().any(|line| line.contains("sibling draft")),
+            "{:?}",
+            view.lines
+        );
         assert!(
             handle
                 .pending_agent_provider_tasks()
@@ -1381,6 +1428,8 @@ async fn async_attached_terminal_loop_clears_agent_prompt_on_submit() {
 
     let ((), exit) = tokio::join!(client, actor.run());
 
+    overlay_release.notify_one();
+    assert_eq!(workers.join().await.unwrap(), 1);
     assert!(exit.service.pending_agent_provider_tasks().is_empty());
     assert!(exit.service.agent_command_is_active("%1"));
     let pane_text = exit
