@@ -21,6 +21,50 @@ fn batch(cid: &str) -> TranscriptAppendBatch {
     TranscriptAppendBatch::owned_rows(rows).unwrap()
 }
 
+/// Receipt checks must validate the whole unsealed prefix without decoding it
+/// twice to verify the exact overlap. Measure both short and longer archives.
+#[test]
+fn ordinary_receipt_admission_and_late_settlement_decode_each_row_once() {
+    let root = temp_root("ordinary-receipt-decodes");
+    let store = AgentTranscriptStore::new(&root);
+    let mut measurements = Vec::new();
+    for (cid, count) in [("short", 12u64), ("long", 120)] {
+        let prefix = TranscriptAppendBatch::owned_rows(
+            (1..=count)
+                .map(|sequence| entry(cid, sequence, TranscriptRole::Assistant))
+                .collect(),
+        )
+        .unwrap();
+        store.commit_accounted_transcript_batch(&prefix, 1).unwrap();
+        let delta = TranscriptAppendBatch::owned_rows(vec![entry(
+            cid,
+            count + 1,
+            TranscriptRole::Assistant,
+        )])
+        .unwrap();
+
+        let before = crate::transcript_decode_count();
+        store.accept_transcript_append_receipt(&delta, 2).unwrap();
+        let admission = crate::transcript_decode_count() - before;
+        let before = crate::transcript_decode_count();
+        store.commit_accounted_transcript_batch(&delta, 2).unwrap();
+        let commit = crate::transcript_decode_count() - before;
+        let before = crate::transcript_decode_count();
+        store.settle_transcript_append_receipt(&delta, 2).unwrap();
+        let late = crate::transcript_decode_count() - before;
+        measurements.push((count, admission, commit, late));
+    }
+    fs::remove_dir_all(root).unwrap();
+    eprintln!("(prefix, admission, accounted commit, late ACK) = {measurements:?}");
+    for (count, admission, _, late) in measurements {
+        assert_eq!(
+            admission, count,
+            "receipt admission decoded prior rows twice"
+        );
+        assert_eq!(late, count + 1, "late ACK decoded committed rows twice");
+    }
+}
+
 /// Captures exact journal evidence without interpreting it as source authority.
 fn journals(root: &std::path::Path) -> Vec<(PathBuf, Vec<u8>)> {
     let mut paths = fs::read_dir(root.join(".append-receipts"))

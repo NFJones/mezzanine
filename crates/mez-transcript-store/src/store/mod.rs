@@ -3169,7 +3169,53 @@ impl AgentTranscriptStore {
         mut stable: Option<&mut crate::StableRecordCapture>,
     ) -> Result<u64> {
         let path = self.existing_transcript_path_for(conversation_id)?;
-        let mut reader = BufReader::new(std_fs::File::open(path)?);
+        let file = std_fs::File::open(path)?;
+        Self::visit_validated_transcript(conversation_id, file, |entry| {
+            if let Some(stable) = stable.as_deref_mut() {
+                stable.observe(entry);
+            }
+        })
+    }
+
+    /// Checks chronology and exact receipt overlap in one streaming scan.
+    /// The caller holds the conversation lease and supplies a validated span.
+    /// Missing rows are reported separately by the committed frontier.
+    pub(super) fn inspect_receipt_overlap_locked(
+        &self,
+        conversation_id: &str,
+        entries: &[TranscriptEntry],
+    ) -> Result<(u64, bool)> {
+        let path = self.existing_transcript_path_for(conversation_id)?;
+        let file = std_fs::File::open(path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                TranscriptStoreError::new(
+                    TranscriptStoreErrorKind::NotFound,
+                    "conversation transcript not found",
+                )
+            } else {
+                error.into()
+            }
+        })?;
+        let mut matches = true;
+        let first = entries.first().map(|entry| entry.sequence);
+        let count = Self::visit_validated_transcript(conversation_id, file, |durable| {
+            if let Some(index) = first
+                .and_then(|start| durable.sequence.checked_sub(start))
+                .and_then(|index| usize::try_from(index).ok())
+                && let Some(expected) = entries.get(index)
+            {
+                matches &= durable == expected;
+            }
+        })?;
+        Ok((count, matches))
+    }
+
+    fn visit_validated_transcript(
+        conversation_id: &str,
+        file: std_fs::File,
+        mut observe: impl FnMut(&TranscriptEntry),
+    ) -> Result<u64> {
+        let mut reader = BufReader::new(file);
         let mut count = 0u64;
         let mut line = String::new();
         while reader.read_line(&mut line)? != 0 {
@@ -3187,9 +3233,7 @@ impl AgentTranscriptStore {
                     "restored transcript contains missing, reordered, or foreign rows",
                 ));
             }
-            if let Some(stable) = stable.as_deref_mut() {
-                stable.observe(&entry);
-            }
+            observe(&entry);
             line.clear();
         }
         Ok(count)

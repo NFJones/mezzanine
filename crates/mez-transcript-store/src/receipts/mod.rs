@@ -790,24 +790,17 @@ impl AgentTranscriptStore {
         // Admission must not leave a replayable receipt for a sequence that
         // already belongs to different durable content. Check the complete
         // archive off-actor so an older batch cannot hide behind a long tail.
-        let committed_count = match self.inspect(&receipt.conversation_id) {
-            Ok(durable) => {
-                let count = self.validate_restored_transcript(&receipt.conversation_id)?;
-                if entries.iter().any(|entry| {
-                    usize::try_from(entry.sequence - 1)
-                        .ok()
-                        .and_then(|index| durable.get(index))
-                        .is_some_and(|row| row != entry)
-                }) {
+        let committed_count =
+            match self.inspect_receipt_overlap_locked(&receipt.conversation_id, entries) {
+                Ok((count, true)) => count,
+                Ok((_, false)) => {
                     return Err(TranscriptStoreError::conflict(
                         "transcript receipt conflicts with durable contents",
                     ));
                 }
-                count
-            }
-            Err(error) if error.kind() == TranscriptStoreErrorKind::NotFound => 0,
-            Err(error) => return Err(error),
-        };
+                Err(error) if error.kind() == TranscriptStoreErrorKind::NotFound => 0,
+                Err(error) => return Err(error),
+            };
         let pending = self.read_locked_append_receipts(&[&receipt.conversation_id])?;
         self.check_initial_projection_admission_locked(batch, &pending, committed_count)?;
         self.check_ordinary_accounting_admission_locked(batch, &pending, committed_count)?;
@@ -1141,14 +1134,9 @@ impl AgentTranscriptStore {
         }
         // The receipt is the only recovery source until every row is proven
         // durable. A partial or damaged archive must leave it replayable.
-        self.validate_restored_transcript(&receipt.conversation_id)?;
-        let archive = self.inspect(&receipt.conversation_id)?;
-        if entries.iter().any(|entry| {
-            usize::try_from(entry.sequence - 1)
-                .ok()
-                .and_then(|index| archive.get(index))
-                .is_none_or(|durable| durable != entry)
-        }) {
+        let (count, exact_overlap) =
+            self.inspect_receipt_overlap_locked(&receipt.conversation_id, entries)?;
+        if !exact_overlap || entries.last().is_some_and(|entry| entry.sequence > count) {
             return Err(TranscriptStoreError::invalid_state(
                 "transcript receipt has uncommitted or conflicting rows",
             ));
@@ -1165,14 +1153,9 @@ impl AgentTranscriptStore {
     fn verify_missing_append_receipt(&self, batch: &TranscriptAppendBatch) -> Result<()> {
         let entries = batch.entries();
         let conversation_id = batch.conversation_id();
-        self.validate_restored_transcript(conversation_id)?;
-        let archive = self.inspect(conversation_id)?;
-        if entries.iter().any(|entry| {
-            usize::try_from(entry.sequence - 1)
-                .ok()
-                .and_then(|index| archive.get(index))
-                != Some(entry)
-        }) {
+        let (count, exact_overlap) =
+            self.inspect_receipt_overlap_locked(conversation_id, entries)?;
+        if !exact_overlap || entries.last().is_some_and(|entry| entry.sequence > count) {
             return Err(TranscriptStoreError::invalid_state(
                 "missing transcript receipt has uncommitted or conflicting rows",
             ));
