@@ -13,6 +13,7 @@ use mez_terminal::{
     terminal_graphemes, terminal_text_width,
 };
 use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 
 /// Copy-text marker for presentation-only continuation rows.
 pub const COPY_SKIP_LINE: &str = "\u{1e}mez-copy-skip-line";
@@ -177,13 +178,14 @@ pub fn classify_copy_mode_key_action(input: &[u8]) -> Option<CopyModeKeyAction> 
 /// Owns dependency-neutral copy-mode navigation and selection state.
 ///
 /// Display styling and product-specific clipboard normalization remain in the
-/// composition crate; this type only tracks a line buffer, viewport, cursor,
-/// search results, and selection transitions.
+/// composition crate. Clones share the immutable rows and geometry while
+/// retaining independent viewport, cursor, and selection state. These payloads
+/// implement `Eq`, so `Arc` equality short-circuits for shared allocations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CopyBuffer {
-    lines: Vec<String>,
+    lines: Arc<Vec<String>>,
     /// Geometry owned by these exact visual rows, never current actor settings.
-    log_frames: Vec<Option<LogFrame>>,
+    log_frames: Arc<Vec<Option<LogFrame>>>,
     viewport_rows: usize,
     scroll_top: usize,
     cursor: CopyPosition,
@@ -205,8 +207,8 @@ impl CopyBuffer {
             ));
         }
         let mut buffer = Self {
-            log_frames: vec![None; lines.len()],
-            lines,
+            log_frames: Arc::new(vec![None; lines.len()]),
+            lines: Arc::new(lines),
             viewport_rows,
             scroll_top,
             cursor,
@@ -595,18 +597,23 @@ impl CopyBuffer {
     }
 }
 
-/// Mux-owned styled copy-mode state built from one terminal surface.
-///
-/// This type keeps terminal-derived display rows, source-aware copy text, and
-/// navigation state aligned. Product adapters may interpret the copy-text
-/// metadata, but they do not own viewport, cursor, search, or selection state.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StyledCopyMode {
-    buffer: CopyBuffer,
+/// Immutable style and source metadata indexed by the frozen display rows.
+#[derive(Debug, PartialEq, Eq)]
+struct FrozenCopyStyle {
     style_spans: Vec<Vec<mez_terminal::TerminalStyleSpan>>,
     copy_overrides: Vec<Option<String>>,
     /// Shared immutable source ownership matching these exact frozen rows.
-    copy_sources: Vec<Option<std::sync::Arc<mez_terminal::TerminalCopySource>>>,
+    copy_sources: Vec<Option<Arc<mez_terminal::TerminalCopySource>>>,
+}
+
+/// Mux-owned styled copy-mode state built from one terminal surface.
+///
+/// Clones share the frozen display rows and source metadata. Navigation remains
+/// local to each clone; product adapters may interpret the copy-text metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StyledCopyMode {
+    buffer: CopyBuffer,
+    frozen_style: Arc<FrozenCopyStyle>,
     /// Legacy never-framed views retain their established copy-byte contract.
     source_associations_enabled: bool,
     alternate_screen_was_active: bool,
@@ -644,7 +651,7 @@ impl StyledCopyMode {
             cursor,
             screen.alternate_screen_active(),
         )?;
-        copy.buffer.log_frames = frames;
+        copy.buffer.log_frames = Arc::new(frames);
         copy.source_associations_enabled = screen.uses_presentation_copy_associations();
         Ok(copy)
     }
@@ -698,9 +705,11 @@ impl StyledCopyMode {
         }
         Ok(Self {
             buffer: CopyBuffer::new(lines, viewport_rows, scroll_top, cursor)?,
-            style_spans,
-            copy_overrides,
-            copy_sources,
+            frozen_style: Arc::new(FrozenCopyStyle {
+                style_spans,
+                copy_overrides,
+                copy_sources,
+            }),
             source_associations_enabled: true,
             alternate_screen_was_active,
         })
@@ -722,7 +731,8 @@ impl StyledCopyMode {
     ///
     /// Legacy string carriers remain independent of typed source associations.
     pub fn copy_line(&self, line: usize) -> Option<&str> {
-        self.copy_overrides
+        self.frozen_style
+            .copy_overrides
             .get(line)
             .and_then(Option::as_deref)
             .or_else(|| self.buffer.lines().get(line).map(String::as_str))
@@ -732,7 +742,7 @@ impl StyledCopyMode {
     /// and block declarations always outrank marker-looking authored strings.
     /// Never-framed source-line carriers retain their established string contract.
     pub fn copy_source(&self, line: usize) -> Option<&mez_terminal::TerminalCopySource> {
-        let source = self.copy_sources.get(line)?.as_deref()?;
+        let source = self.frozen_style.copy_sources.get(line)?.as_deref()?;
         (self.source_associations_enabled
             || !matches!(
                 source.id.group(),
@@ -746,11 +756,10 @@ impl StyledCopyMode {
     /// source strings. Rendered copy and navigation do not consume this check.
     pub fn validate_copy_sources(&self) -> Result<()> {
         let mut seen = std::collections::BTreeMap::new();
-        for source in self.copy_sources.iter().flatten() {
+        for source in self.frozen_style.copy_sources.iter().flatten() {
             if let Some(previous) = seen.insert(&source.id, source.as_ref())
                 && (previous.generation != source.generation
-                    || (!std::sync::Arc::ptr_eq(&previous.text, &source.text)
-                        && previous.text != source.text))
+                    || (!Arc::ptr_eq(&previous.text, &source.text) && previous.text != source.text))
             {
                 return Err(MuxError::invalid_args(
                     "copy snapshot contains conflicting source generations",
@@ -773,9 +782,9 @@ impl StyledCopyMode {
         (self.buffer.scroll_top()..self.buffer.visible_end_line())
             .map(|line| TerminalStyledLine {
                 text: self.buffer.lines()[line].clone(),
-                style_spans: self.style_spans[line].clone(),
-                copy_text: self.copy_overrides[line].clone(),
-                copy_source: self.copy_sources[line].clone(),
+                style_spans: self.frozen_style.style_spans[line].clone(),
+                copy_text: self.frozen_style.copy_overrides[line].clone(),
+                copy_source: self.frozen_style.copy_sources[line].clone(),
                 presentation: None,
             })
             .collect()
@@ -1007,6 +1016,34 @@ pub fn validate_position(lines: &[String], position: CopyPosition) -> Result<()>
 mod tests {
     use super::*;
 
+    #[test]
+    fn frozen_copy_payload_is_shared_without_sharing_selection() {
+        let build = |source: &str| {
+            let mut row = TerminalStyledLine::plain("visible row");
+            row.copy_text = Some(source.to_string());
+            StyledCopyMode::new(vec![row], 1, 0, CopyPosition { line: 0, column: 0 }, false)
+                .unwrap()
+        };
+        let original = build("frozen source");
+        let mut snapshot = original.clone();
+        assert!(Arc::ptr_eq(&original.buffer.lines, &snapshot.buffer.lines));
+        assert!(Arc::ptr_eq(
+            &original.buffer.log_frames,
+            &snapshot.buffer.log_frames
+        ));
+        assert!(Arc::ptr_eq(&original.frozen_style, &snapshot.frozen_style));
+        assert_eq!(original, build("frozen source"));
+        assert_ne!(original, build("replacement source"));
+
+        snapshot.begin_keyboard_selection();
+        snapshot.move_cursor_by(0, 3);
+        assert!(original.selection().is_none());
+        assert!(snapshot.selection().is_some());
+        assert_ne!(original.cursor(), snapshot.cursor());
+        assert!(Arc::ptr_eq(&original.frozen_style, &snapshot.frozen_style));
+        assert_eq!(snapshot.copy_line(0), Some("frozen source"));
+    }
+
     /// Raw producer declarations must remain authoritative before timestamps
     /// have ever been enabled, while SourceLine keeps the legacy OFF policy.
     /// Hidden or visible metadata cannot bypass payload/generation conflicts.
@@ -1165,7 +1202,7 @@ mod tests {
             StyledCopyMode::new(vec![line], 1, 0, CopyPosition { line: 0, column: 0 }, false)
                 .unwrap();
 
-        assert_eq!(copy.copy_overrides, [None]);
+        assert_eq!(copy.frozen_style.copy_overrides, [None]);
         assert_eq!(copy.copy_line(0), Some("shared"));
     }
 

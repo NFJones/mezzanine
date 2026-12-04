@@ -1720,6 +1720,86 @@ fn runtime_mouse_focus_targets_content_below_merged_top_pane_frame() {
     service.terminate_all_pane_processes().unwrap();
 }
 
+/// Verifies attached focus and client switches retain shared frozen rows on an
+/// inactive pane, with no copy state appearing in the other client.
+#[test]
+fn runtime_attached_focus_shares_inactive_frozen_copy_rows() {
+    let size = Size::new(80, 24).unwrap();
+    let mut service = test_runtime_service_with_size(size);
+    let first = service.attach_primary("first", true, size, 120).unwrap();
+    let second = service.attach_primary("second", true, size, 121).unwrap();
+    assert!(
+        service
+            .apply_attached_mux_action(&first, MuxAction::SplitPaneHorizontal)
+            .unwrap()
+    );
+    service.session.select_pane(&first, "%1").unwrap();
+    service.presentation.activate_client_state(&first);
+
+    for count in [32, 4096] {
+        let mut screen = TerminalScreen::new(size, count).unwrap();
+        screen.feed(
+            "\x1b[32mfrozen history row\x1b[0m\r\n"
+                .repeat(count)
+                .as_bytes(),
+        );
+        let frozen = crate::host::terminal::CopyMode::from_screen(&screen, 4).unwrap();
+        assert!(frozen.line_count() >= count);
+        let first_row = &frozen.lines()[0];
+        service.insert_active_copy_mode_for_presented_surface("%1", frozen.clone());
+
+        let report = service
+            .apply_attached_terminal_step_plan(
+                &first,
+                &AttachedTerminalClientStepPlan {
+                    actions: vec![TerminalClientLoopAction::ExecuteMux(MuxAction::FocusPane(
+                        PaneFocusDirection::Down,
+                    ))],
+                    output_lines: Vec::new(),
+                    output_line_style_spans: Vec::new(),
+                    input_hangup: false,
+                    output_hangup: false,
+                    error_roles: Vec::new(),
+                },
+            )
+            .unwrap();
+        assert!(report.view_refresh_required);
+        assert_eq!(
+            service.session().windows()[0].active_pane().id.as_str(),
+            "%2"
+        );
+
+        service.presentation.activate_client_state(&second);
+        let second_has_copy = !service.active_copy_modes().is_empty();
+        service.presentation.activate_client_state(&first);
+        let config = service
+            .terminal_client_loop_config(TerminalClientLoopConfig::default())
+            .unwrap();
+        assert!(
+            service
+                .render_client_view(ClientViewRole::Primary, size, &config)
+                .unwrap()
+                .is_some()
+        );
+        let restored = service
+            .active_copy_mode_for_presented_surface("%1")
+            .unwrap();
+        let shared = std::ptr::eq(&restored.lines()[0], first_row);
+        let cursor_matches = restored.cursor() == frozen.cursor();
+        if second_has_copy || !shared || !cursor_matches {
+            service.terminate_all_pane_processes().unwrap();
+        }
+        assert!(!second_has_copy, "copy state leaked to the second client");
+        assert!(shared, "focus and reactivation copied frozen rows");
+        assert!(
+            cursor_matches,
+            "focus and reactivation moved the copy cursor"
+        );
+        service.session.select_pane(&first, "%1").unwrap();
+    }
+    service.terminate_all_pane_processes().unwrap();
+}
+
 /// Verifies keyboard and mouse focus can move between normal and alternate-screen
 /// panes without escalating either metadata change to a full terminal redraw.
 #[test]

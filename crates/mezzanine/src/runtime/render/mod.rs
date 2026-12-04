@@ -1841,11 +1841,7 @@ impl RuntimePresentationComponent {
         let Some(client_id) = self.projected_client_id.clone() else {
             return;
         };
-        let previous = self
-            .client_states
-            .get(&client_id)
-            .cloned()
-            .unwrap_or_default();
+        let previous = self.client_states.entry(client_id).or_default();
         let mut next = RuntimeClientPresentationState {
             primary_prompt_input: self.primary_prompt_input.clone(),
             primary_prefix_key_pending: self.primary_prefix_key_pending,
@@ -1874,25 +1870,40 @@ impl RuntimePresentationComponent {
             pane_agent_status_selector: self.pane_agent_status_selector.clone(),
             presentation_revision: previous.presentation_revision,
         };
-        let mut comparable_next = next.clone();
-        if let (Some(next_source), Some(previous_source)) = (
-            comparable_next
-                .primary_display_overlay
+        // A rescheduled refresh alone does not change the rendered view. Compare
+        // in place, then restore the actual deadline before saving the state.
+        let actual_due = match (
+            next.primary_display_overlay
                 .as_mut()
                 .and_then(|overlay| overlay.live_source.as_mut()),
             previous
                 .primary_display_overlay
                 .as_ref()
                 .and_then(|overlay| overlay.live_source.as_ref()),
-        ) && next_source.source == previous_source.source
-            && next_source.refresh_interval_ms == previous_source.refresh_interval_ms
-        {
-            next_source.next_due_ms = previous_source.next_due_ms;
-        }
-        if comparable_next != previous {
+        ) {
+            (Some(next_source), Some(previous_source))
+                if next_source.source == previous_source.source
+                    && next_source.refresh_interval_ms == previous_source.refresh_interval_ms =>
+            {
+                Some(std::mem::replace(
+                    &mut next_source.next_due_ms,
+                    previous_source.next_due_ms,
+                ))
+            }
+            _ => None,
+        };
+        if next != *previous {
             next.presentation_revision = previous.presentation_revision.saturating_add(1);
         }
-        self.client_states.insert(client_id, next);
+        if let Some(actual_due) = actual_due
+            && let Some(source) = next
+                .primary_display_overlay
+                .as_mut()
+                .and_then(|overlay| overlay.live_source.as_mut())
+        {
+            source.next_due_ms = actual_due;
+        }
+        *previous = next;
     }
 
     /// Removes all transient presentation owned by one detached client.
