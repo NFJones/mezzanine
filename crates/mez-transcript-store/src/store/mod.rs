@@ -3224,6 +3224,22 @@ impl AgentTranscriptStore {
         conversation_id: &str,
         entries: &[TranscriptEntry],
     ) -> Result<(u64, bool)> {
+        let first = entries.first().map(|entry| entry.sequence);
+        self.inspect_claimed_transcript_rows_locked(conversation_id, |sequence| {
+            first
+                .and_then(|start| sequence.checked_sub(start))
+                .and_then(|index| usize::try_from(index).ok())
+                .and_then(|index| entries.get(index))
+        })
+    }
+
+    /// Checks a sparse set of original row claims against the strict archive
+    /// scan. Scan errors take precedence over overlaps that do not match.
+    pub(super) fn inspect_claimed_transcript_rows_locked<'a>(
+        &self,
+        conversation_id: &str,
+        mut expected: impl FnMut(u64) -> Option<&'a TranscriptEntry>,
+    ) -> Result<(u64, bool)> {
         let path = self.existing_transcript_path_for(conversation_id)?;
         let file = std_fs::File::open(path).map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
@@ -3236,13 +3252,8 @@ impl AgentTranscriptStore {
             }
         })?;
         let mut matches = true;
-        let first = entries.first().map(|entry| entry.sequence);
         let count = Self::visit_validated_transcript(conversation_id, file, |durable| {
-            if let Some(index) = first
-                .and_then(|start| durable.sequence.checked_sub(start))
-                .and_then(|index| usize::try_from(index).ok())
-                && let Some(expected) = entries.get(index)
-            {
+            if let Some(expected) = expected(durable.sequence) {
                 matches &= &durable == expected;
             }
         })?;

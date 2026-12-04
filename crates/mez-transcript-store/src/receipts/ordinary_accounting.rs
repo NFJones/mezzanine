@@ -392,19 +392,14 @@ impl AgentTranscriptStore {
             // Actual off-actor settlement still validates exact archive bytes.
             return Ok(());
         }
-        let committed_count = match self.inspect(cid) {
-            Ok(rows) => {
-                let count = self.validate_restored_transcript(cid)?;
-                if rows.iter().any(|row| {
-                    claimed
-                        .get(&(cid, row.sequence))
-                        .is_some_and(|expected| **expected != *row)
-                }) {
-                    return Err(TranscriptStoreError::conflict(
-                        "replay recovery receipt conflicts with durable source",
-                    ));
-                }
-                count
+        let committed_count = match self.inspect_claimed_transcript_rows_locked(cid, |sequence| {
+            claimed.get(&(cid, sequence)).copied()
+        }) {
+            Ok((count, true)) => count,
+            Ok((_, false)) => {
+                return Err(TranscriptStoreError::conflict(
+                    "replay recovery receipt conflicts with durable source",
+                ));
             }
             Err(error) if error.kind() == crate::TranscriptStoreErrorKind::NotFound => 0,
             Err(error) => return Err(error),

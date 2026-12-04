@@ -311,6 +311,52 @@ fn ordinary_accounted_cold_replay_recovers_partial_publication_under_one_lease()
     }
 }
 
+/// A conflicting retained receipt is refused after one strict archive pass.
+/// No reconciliation or row publication should take place on this path.
+#[test]
+fn ordinary_accounted_replay_recovery_conflict_scans_archive_once() {
+    let root = temp_root("ordinary-recovery-conflict-decodes");
+    let store = AgentTranscriptStore::new(&root);
+    let cid = "recovery-conflict";
+    let retained = batch(cid);
+    store
+        .accept_transcript_append_receipt(&retained, 1)
+        .unwrap();
+    let mut rows = retained.entries().to_vec();
+    rows[0].content.push_str(" different durable row");
+    rows.extend((3..=12).map(|sequence| entry(cid, sequence, TranscriptRole::Assistant)));
+    store.append_many(&rows).unwrap();
+    let path = store.transcript_path(cid).unwrap();
+    let raw = fs::read(&path).unwrap();
+    let receipts = journals(&root);
+
+    let before = crate::transcript_decode_count();
+    let result = store
+        .conversation_replay_snapshot(cid, &[], |_| Some((ConversationTranscriptRead::All, true)));
+    let decoded = crate::transcript_decode_count() - before;
+    let unchanged = fs::read(path).unwrap() == raw && journals(&root) == receipts;
+    fs::remove_dir_all(&root).unwrap();
+    assert!(!root.exists());
+
+    let error = result
+        .err()
+        .expect("conflicting durable row must refuse replay");
+    assert_eq!(error.kind(), crate::TranscriptStoreErrorKind::Conflict);
+    assert_eq!(
+        error.message(),
+        "replay recovery receipt conflicts with durable source"
+    );
+    assert!(
+        unchanged,
+        "refusal must retain the original archive and receipt"
+    );
+    // One preceding legacy handoff scan, then one checked recovery scan.
+    assert!(
+        decoded <= 2 * rows.len() as u64,
+        "{decoded} archive decodes"
+    );
+}
+
 /// Fresh proposals cannot adopt already committed unaccounted history merely
 /// because all raw fields match. Genuine legacy archive identity stays intact.
 #[test]
