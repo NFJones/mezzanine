@@ -396,17 +396,19 @@ async fn qualify_prompt_history_worker(control: bool, snapshots: bool) {
     ));
     std::fs::create_dir(&transcript_root).unwrap();
     let transcript_store = AgentTranscriptStore::new(transcript_root.clone());
-    service.set_agent_transcript_store(transcript_store);
+    service.set_agent_transcript_store(transcript_store.clone());
     let primary = service
         .attach_primary("primary", true, Size::new(80, 24).unwrap(), 10)
         .unwrap();
     service
         .start_initial_pane_process(Some("cat >/dev/null"))
         .unwrap();
-    service
+    let conversation = service
         .agent_shell_store_mut()
         .enter_or_resume("%1")
-        .unwrap();
+        .unwrap()
+        .session_id
+        .clone();
     let second_pane = service
         .split_pane_with_process(
             &primary,
@@ -517,6 +519,32 @@ async fn qualify_prompt_history_worker(control: bool, snapshots: bool) {
             assert_eq!(parsed["result"]["tasks"], serde_json::json!([]), "{body}");
             let duplicate = control_request(frame.clone(), result.connection).await;
             assert_eq!(duplicate.output, replay.output);
+            // The database is shared, and the first write must not be overtaken
+            // by a later command that takes the ordinary inline path.
+            let help = crate::control::encode_control_body(
+                r#"{"jsonrpc":"2.0","id":"help","method":"agent/shell/command","params":{"idempotency_key":"help-once","input":"/help"}}"#,
+            );
+            let help = control_request(help, duplicate.connection).await;
+            let (body, _) = crate::control::decode_control_frame(&help.output, 65_536).unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(parsed["result"]["command"], "help", "{body}");
+            let persistence = run_async_persistence_side_effect_service(
+                &handle,
+                AsyncRuntimeSideEffectServiceConfig {
+                    max_polls: 2,
+                    drain_limit: 64,
+                    idle_interval: Duration::from_millis(1),
+                },
+                |polls, _| polls >= 2,
+            )
+            .await
+            .unwrap();
+            assert_eq!(persistence.failed, 0);
+            assert_eq!(
+                transcript_store.prompt_history(&conversation).unwrap(),
+                ["prepare the transcript history", "/help"],
+                "readline recall order must match submission order"
+            );
         }
 
         handle
