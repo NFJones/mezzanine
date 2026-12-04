@@ -24,6 +24,7 @@ impl RuntimeSessionService {
             .project_trust_database_path()
             .map(Path::to_path_buf)
         else {
+            self.retry_pending_project_trust_config()?;
             return Ok(false);
         };
         let snapshot = match ProjectTrustStore::load_snapshot_from_file(&path) {
@@ -37,6 +38,7 @@ impl RuntimeSessionService {
             }
         };
         if self.integration.project_trust_revision() == Some(&snapshot.revision) {
+            self.retry_pending_project_trust_config()?;
             return Ok(false);
         }
         self.install_project_trust_snapshot(snapshot, "external_project_trust_refresh")
@@ -48,12 +50,11 @@ impl RuntimeSessionService {
         snapshot: ProjectTrustSnapshot,
         event_source: &str,
     ) -> Result<bool> {
-        let Some(changed_layers) = self.reconcile_project_trust_snapshot(snapshot)? else {
+        let changed_layers = self.reconcile_project_trust_snapshot(snapshot)?;
+        self.retry_pending_project_trust_config()?;
+        let Some(changed_layers) = changed_layers else {
             return Ok(false);
         };
-        if !changed_layers.is_empty() {
-            self.apply_runtime_config_layers()?;
-        }
         self.append_primary_lifecycle_event(
             EventKind::ConfigChanged,
             format!(
@@ -63,6 +64,21 @@ impl RuntimeSessionService {
             ),
         )?;
         Ok(true)
+    }
+
+    /// Reconcile the effective policy before a trust-sensitive caller can
+    /// proceed. A successful trust read alone does not settle the config apply.
+    fn retry_pending_project_trust_config(&mut self) -> Result<()> {
+        if self.integration.project_trust_config_apply_pending {
+            self.apply_project_trust_config()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn apply_project_trust_config(&mut self) -> Result<super::RuntimeConfigApplyReport> {
+        let report = self.apply_runtime_config_layers()?;
+        self.integration.project_trust_config_apply_pending = false;
+        Ok(report)
     }
 
     /// Replaces live trust from one persisted snapshot and invalidates every
@@ -128,7 +144,7 @@ impl RuntimeSessionService {
         let changed_layers = self.reconcile_project_overlay_trust();
         if had_state || !changed_layers.is_empty() {
             self.session.advance_config_generation();
-            let _ = self.apply_runtime_config_layers();
+            let _ = self.apply_project_trust_config();
         }
     }
 
@@ -162,6 +178,7 @@ impl RuntimeSessionService {
                 changed.push(layer.name.clone());
             }
         }
+        self.integration.project_trust_config_apply_pending |= !changed.is_empty();
         changed
     }
 }

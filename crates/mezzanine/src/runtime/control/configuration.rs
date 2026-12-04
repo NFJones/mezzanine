@@ -1066,7 +1066,7 @@ impl RuntimeSessionService {
             .ok_or_else(|| MezError::invalid_state("project trust record was not retained"))?;
         self.integration
             .clear_project_trust_root_announcement(&project_root);
-        let report = self.apply_runtime_config_layers()?;
+        let report = self.apply_project_trust_config()?;
         if database_path.is_none()
             && decision != TrustDecision::Trusted
             && let Some(config_root) = self.integration.config_root()

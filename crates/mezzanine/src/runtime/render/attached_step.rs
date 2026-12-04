@@ -475,6 +475,9 @@ impl RuntimeSessionService {
             .into_iter()
             .map(|item| match item {
                 crate::runtime::RuntimeAgentHistoryPreparationDispatch::Prompt(prompt) => *prompt,
+                crate::runtime::RuntimeAgentHistoryPreparationDispatch::PromptOverlay(_) => {
+                    panic!("history fixture received an unprepared prompt overlay")
+                }
                 crate::runtime::RuntimeAgentHistoryPreparationDispatch::LoopContinuation(_) => {
                     panic!("ordinary prompt fixture received loop continuation")
                 }

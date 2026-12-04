@@ -725,11 +725,19 @@ impl RuntimeSessionService {
             && parse_macro_prompt_invocation(input).is_none()
             && !self.agent_shell_pane_has_active_turn(&pane_id)
         {
-            let admission = self.begin_agent_prompt_history_preparation(
-                primary_client_id.clone(),
-                &pane_id,
-                input,
-            );
+            let admission = if self.agent_source_preparation_uses_adapter() {
+                self.begin_agent_prompt_overlay_preparation(
+                    primary_client_id.clone(),
+                    &pane_id,
+                    input,
+                )
+            } else {
+                self.begin_agent_prompt_history_preparation(
+                    primary_client_id.clone(),
+                    &pane_id,
+                    input,
+                )
+            };
             return match admission {
                 Err(error) if origin == AgentShellCommandOrigin::AuthenticatedControlRequest => Ok(
                     agent_shell_invalid_command_response_json(&pane_id, input, &error),

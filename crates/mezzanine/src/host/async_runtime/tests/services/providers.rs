@@ -803,7 +803,9 @@ async fn qualify_prompt_history_worker_with_archive(
         std::panic::resume_unwind(panic);
     }
     let replaced = change != HeldPromptChange::None;
-    assert_eq!(joined.unwrap(), if replaced { 2 } else { 1 });
+    // Each submission reaches the overlay and history workers before the
+    // history gate. Join both even when the original claim was cancelled.
+    assert_eq!(joined.unwrap(), if replaced { 4 } else { 2 });
     let turns = exit.service.agent_turn_ledger().turns();
     assert_eq!(turns.len(), 1);
     let turn = &turns[0];

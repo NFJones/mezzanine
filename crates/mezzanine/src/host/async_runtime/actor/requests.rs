@@ -699,6 +699,44 @@ impl AsyncRuntimeSessionActor {
     fn dispatch_queued_agent_history_preparations(&mut self) {
         for preparation in self.service.take_pending_agent_history_preparations() {
             let mut dispatch = match preparation {
+                crate::runtime::RuntimeAgentHistoryPreparationDispatch::PromptOverlay(
+                    mut dispatch,
+                ) => {
+                    if !self
+                        .service
+                        .claim_agent_prompt_overlay_preparation(&dispatch)
+                    {
+                        continue;
+                    }
+                    let work = dispatch.work.take();
+                    let permit = dispatch.permit.clone();
+                    let sender = self.sender.clone();
+                    self.spawn_history_worker(async move {
+                        let outcome = tokio::task::spawn_blocking(move || {
+                            let _permit = permit;
+                            work.ok_or_else(|| {
+                                crate::MezError::invalid_state("prompt overlay work is unavailable")
+                            })?
+                            .execute()
+                        })
+                        .await
+                        .map_err(|error| {
+                            crate::MezError::invalid_state(format!(
+                                "prompt overlay worker failed: {error}"
+                            ))
+                        })
+                        .and_then(|result| result);
+                        let _ = sender
+                            .send(AsyncRuntimeRequestEnvelope::new(
+                                AsyncRuntimeRequest::CompleteAgentPromptOverlayPreparation {
+                                    dispatch,
+                                    outcome: Box::new(outcome),
+                                },
+                            ))
+                            .await;
+                    });
+                    continue;
+                }
                 crate::runtime::RuntimeAgentHistoryPreparationDispatch::Prompt(dispatch) => {
                     *dispatch
                 }
@@ -3166,6 +3204,28 @@ impl AsyncRuntimeSessionActor {
                     let _ = self.queue_runtime_side_effects(clients);
                     self.notify_event_delivery();
                 }
+                false
+            }
+            AsyncRuntimeRequest::CompleteAgentPromptOverlayPreparation { dispatch, outcome } => {
+                let primary_client_id = dispatch.primary_client_id.clone();
+                let previous_sources = self.ready_dispatch_sources();
+                let previous_lifecycle_state = self.service.lifecycle_state();
+                let result = self
+                    .service
+                    .complete_agent_prompt_overlay_preparation(*dispatch, *outcome);
+                if !matches!(result, Ok(false)) {
+                    let _ = self.queue_fitting_deferred_service_side_effects();
+                    self.queue_newly_ready_dispatch_sources(previous_sources);
+                    self.dispatch_queued_agent_history_preparations();
+                    let _ = self.queue_runtime_side_effects(vec![
+                        crate::runtime::RuntimeSideEffect::RenderClient {
+                            client_id: primary_client_id,
+                            reason: crate::runtime::RenderInvalidationReason::AgentPrompt,
+                        },
+                    ]);
+                    self.notify_event_delivery();
+                }
+                self.notify_lifecycle_state_if_changed(previous_lifecycle_state);
                 false
             }
             AsyncRuntimeRequest::CompleteAgentPromptHistoryPreparation {

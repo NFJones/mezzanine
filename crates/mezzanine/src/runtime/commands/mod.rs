@@ -1829,6 +1829,120 @@ impl RuntimeSessionService {
         Ok(())
     }
 
+    /// Reserves one authenticated prompt before worker-owned overlay parsing.
+    /// No hook or history admission takes place until the result is checked.
+    pub(super) fn begin_agent_prompt_overlay_preparation(
+        &mut self,
+        primary_client_id: mez_core::ids::ClientId,
+        pane_id: &str,
+        prompt: &str,
+    ) -> Result<()> {
+        self.check_deferred_prompt_preconditions(pane_id)?;
+        let conversation_id = self
+            .agent_shell_store()
+            .get(pane_id)
+            .ok_or_else(|| MezError::invalid_state("agent prompt session is unavailable"))?
+            .session_id
+            .clone();
+        let permit = self.reserve_agent_source_preparation()?;
+        let claim_generation = self.begin_agent_command_claim(pane_id, &conversation_id)?;
+        let dispatch = crate::runtime::RuntimeAgentPromptOverlayDispatch {
+            primary_client_id,
+            pane_id: pane_id.to_string(),
+            conversation_id,
+            compaction_epoch: self.agent_compaction_epoch(pane_id),
+            claim_generation,
+            prompt: prompt.to_string(),
+            work: Some(self.capture_prompt_overlay_work(pane_id)),
+            permit,
+        };
+        let _ = self.append_agent_status_text_to_terminal_buffer(
+            pane_id,
+            "agent: preparing project configuration",
+        );
+        self.presentation.push_pending_agent_prompt_history(
+            crate::runtime::RuntimeAgentHistoryPreparationDispatch::PromptOverlay(Box::new(
+                dispatch,
+            )),
+        );
+        Ok(())
+    }
+
+    pub(crate) fn claim_agent_prompt_overlay_preparation(
+        &mut self,
+        dispatch: &crate::runtime::RuntimeAgentPromptOverlayDispatch,
+    ) -> bool {
+        self.agent.claim_agent_command(
+            &dispatch.pane_id,
+            &dispatch.conversation_id,
+            dispatch.claim_generation,
+        )
+    }
+
+    /// Only the original overlay owner may install policy or run submit hooks.
+    /// Retire that claim before queuing history under a new generation, so a
+    /// duplicate overlay callback can never act on the history claim.
+    pub(crate) fn complete_agent_prompt_overlay_preparation(
+        &mut self,
+        dispatch: crate::runtime::RuntimeAgentPromptOverlayDispatch,
+        outcome: Result<crate::runtime::RuntimePreparedPromptOverlay>,
+    ) -> Result<bool> {
+        use crate::runtime::RuntimeAgentCommandLifecyclePhase::{Completed, Failed};
+        let pane = &dispatch.pane_id;
+        let conversation = &dispatch.conversation_id;
+        let generation = dispatch.claim_generation;
+        if !self
+            .agent
+            .agent_command_is_claimed(pane, conversation, generation)
+        {
+            return Ok(false);
+        }
+        if !self
+            .session
+            .is_attached_primary(&dispatch.primary_client_id)
+            || self.pane_is_closing(pane)
+            || self.agent_compaction_epoch(pane) != dispatch.compaction_epoch
+            || self.agent_is_compacting(pane)
+            || self.agent_shell_pane_has_active_turn(pane)
+            || !self.agent_shell_store().get(pane).is_some_and(|session| {
+                session.session_id == *conversation
+                    && session.visibility == mez_agent::AgentShellVisibility::Visible
+            })
+        {
+            self.agent
+                .cancel_matching_agent_command(pane, conversation, generation);
+            return Ok(false);
+        }
+        let result = self
+            .check_deferred_prompt_preconditions(pane)
+            .and_then(|()| self.adopt_prompt_overlay(pane, outcome))
+            .and_then(|()| self.check_deferred_prompt_hooks(pane, &dispatch.prompt));
+        self.agent.settle_agent_command(
+            pane,
+            conversation,
+            generation,
+            if result.is_ok() { Completed } else { Failed },
+        );
+        let result = result.and_then(|()| {
+            self.queue_agent_prompt_history(
+                dispatch.primary_client_id,
+                pane,
+                &dispatch.prompt,
+                Vec::new(),
+            )
+        });
+        if let Err(error) = &result {
+            let _ = self.append_agent_error_text_to_terminal_buffer(
+                pane,
+                &format!(
+                    "agent: failed to prepare project configuration: {}",
+                    error.message()
+                ),
+            );
+        }
+        result
+    }
+
     /// Accepts one interactive prompt before its immutable history enters a worker.
     ///
     /// Trust and submit hooks stay on the actor. The worker receives only the
@@ -1857,6 +1971,13 @@ impl RuntimeSessionService {
         prompt: &str,
         steering_receipts: Vec<crate::runtime::agent::RuntimeSteeringReceipt>,
     ) -> Result<bool> {
+        self.check_deferred_prompt_preconditions(pane_id)?;
+        self.refresh_project_config_layers_for_pane(pane_id)?;
+        self.check_deferred_prompt_hooks(pane_id, prompt)?;
+        self.queue_agent_prompt_history(primary_client_id, pane_id, prompt, steering_receipts)
+    }
+
+    fn check_deferred_prompt_preconditions(&self, pane_id: &str) -> Result<()> {
         if self
             .agent_shell_store()
             .get(pane_id)
@@ -1869,8 +1990,10 @@ impl RuntimeSessionService {
                 "initial fork publication must settle before another prompt",
             ));
         }
-        self.ensure_completion_admission_open()?;
-        self.refresh_project_config_layers_for_pane(pane_id)?;
+        self.ensure_completion_admission_open()
+    }
+
+    fn check_deferred_prompt_hooks(&mut self, pane_id: &str, prompt: &str) -> Result<()> {
         if let Some(project_trust_request) = self
             .pending_project_trust_requests_for_agent_work()
             .into_iter()
@@ -1890,6 +2013,16 @@ impl RuntimeSessionService {
                 block.hook_id, block.message
             )));
         }
+        Ok(())
+    }
+
+    fn queue_agent_prompt_history(
+        &mut self,
+        primary_client_id: mez_core::ids::ClientId,
+        pane_id: &str,
+        prompt: &str,
+        steering_receipts: Vec<crate::runtime::agent::RuntimeSteeringReceipt>,
+    ) -> Result<bool> {
         let session = self
             .agent_shell_store()
             .get(pane_id)

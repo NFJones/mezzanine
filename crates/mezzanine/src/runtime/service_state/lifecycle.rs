@@ -610,8 +610,23 @@ pub(crate) struct RuntimeAgentCommandDispatch {
 /// or completion ownership; loop work retains its exact physical source permit.
 #[derive(Debug, Clone)]
 pub(crate) enum RuntimeAgentHistoryPreparationDispatch {
+    PromptOverlay(Box<RuntimeAgentPromptOverlayDispatch>),
     Prompt(Box<RuntimeAgentPromptHistoryDispatch>),
     LoopContinuation(crate::runtime::commands::LoopSourceWork),
+}
+
+/// One authenticated submission waiting for overlay policy, not yet admitted
+/// to submit hooks or transcript history. The permit follows physical work.
+#[derive(Debug, Clone)]
+pub(crate) struct RuntimeAgentPromptOverlayDispatch {
+    pub primary_client_id: mez_core::ids::ClientId,
+    pub pane_id: String,
+    pub conversation_id: String,
+    pub compaction_epoch: u64,
+    pub claim_generation: u64,
+    pub prompt: String,
+    pub work: Option<crate::runtime::RuntimePromptOverlayWork>,
+    pub permit: std::sync::Arc<tokio::sync::OwnedSemaphorePermit>,
 }
 
 /// One interactive prompt whose immutable history epoch is prepared off actor.

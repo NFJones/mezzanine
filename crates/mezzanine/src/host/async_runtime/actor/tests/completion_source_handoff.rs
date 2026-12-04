@@ -20,6 +20,259 @@ impl Drop for FixtureRoot {
     }
 }
 
+/// A disk edit which has not advanced the runtime configuration generation
+/// must still refuse the worker result before the prompt reaches history.
+#[tokio::test(flavor = "current_thread")]
+async fn prompt_overlay_completion_refuses_unobserved_edit() {
+    let root = FixtureRoot(std::env::temp_dir().join(format!(
+        "mez-prompt-overlay-handoff-{:032x}",
+        rand::random::<u128>()
+    )));
+    std::fs::create_dir_all(root.0.join(".git")).unwrap();
+    std::fs::create_dir_all(root.0.join(".mezzanine")).unwrap();
+    let path = root.0.join(".mezzanine/config.toml");
+    let config = |lines| {
+        format!(
+            "version = {}\n[history]\nlines = {lines}\n",
+            crate::config::CURRENT_CONFIG_SCHEMA_VERSION,
+        )
+    };
+    std::fs::write(&path, config(7)).unwrap();
+    let mut service = crate::test_support::runtime::RuntimeServiceFixture::new().build();
+    let primary = service
+        .attach_primary("overlay-primary", true, Size::new(160, 24).unwrap(), 10)
+        .unwrap();
+    service.set_pane_current_working_directory("%1", root.0.clone());
+    service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap();
+    let (_, mut actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+    let before = actor.service.config_layers().to_vec();
+    let response = actor
+        .service
+        .execute_agent_shell_control_command(&primary, "stale overlay prompt")
+        .unwrap();
+    let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(response["kind"], "mutated");
+    assert_eq!(response["command"], "prompt");
+    assert!(response["turn"].is_null());
+    let mut queued = actor.service.take_pending_agent_history_preparations();
+    assert_eq!(queued.len(), 1);
+    let crate::runtime::RuntimeAgentHistoryPreparationDispatch::PromptOverlay(mut dispatch) =
+        queued.remove(0)
+    else {
+        panic!("prompt must enter the overlay stage before history");
+    };
+    assert!(
+        actor
+            .service
+            .claim_agent_prompt_overlay_preparation(&dispatch)
+    );
+    let work = dispatch.work.take().unwrap();
+    let prepared = tokio::task::spawn_blocking(move || work.execute()).await;
+    let outcome = prepared.unwrap();
+    assert!(outcome.is_ok());
+    std::fs::write(&path, config(9)).unwrap();
+    let workers = actor.retain_history_workers_for_tests();
+    Box::pin(
+        actor.handle_request(AsyncRuntimeRequest::CompleteAgentPromptOverlayPreparation {
+            dispatch,
+            outcome: Box::new(outcome),
+        }),
+    )
+    .await;
+    assert!(
+        actor
+            .service
+            .pane_screen("%1")
+            .unwrap()
+            .normal_content_lines()
+            .join(" ")
+            .contains("project overlays changed during prompt preparation")
+    );
+    assert_eq!(actor.service.config_layers(), before);
+    assert!(!actor.service.agent_command_is_active("%1"));
+    assert!(actor.service.agent_turn_ledger().turns().is_empty());
+    assert!(actor.service.pending_agent_provider_tasks().is_empty());
+    assert!(
+        actor
+            .service
+            .take_pending_agent_history_preparations()
+            .is_empty()
+    );
+    drop(actor);
+    assert_eq!(workers.join().await.unwrap(), 0);
+}
+
+/// Unchanged disk bytes must not turn a failed policy installation into a
+/// successful prompt preflight. Recovery requires an actual successful apply.
+#[tokio::test(flavor = "current_thread")]
+async fn prompt_overlay_completion_rechecks_failed_install_on_retry() {
+    assert_failed_overlay_install_is_retryable(false).await;
+}
+
+/// A persisted grant may arrive while the prompt worker still holds the
+/// pending overlay. Neither a repeated grant nor unchanged bytes prove apply.
+#[tokio::test(flavor = "current_thread")]
+async fn prompt_overlay_completion_rechecks_failed_trust_apply_on_retry() {
+    assert_failed_overlay_install_is_retryable(true).await;
+}
+
+async fn assert_failed_overlay_install_is_retryable(grant_during_preparation: bool) {
+    use crate::security::project::{ProjectTrustStore, TrustDecision};
+
+    let root = FixtureRoot(std::env::temp_dir().join(format!(
+        "mez-prompt-overlay-install-{:032x}",
+        rand::random::<u128>()
+    )));
+    std::fs::create_dir_all(root.0.join(".git")).unwrap();
+    std::fs::create_dir_all(root.0.join(".mezzanine")).unwrap();
+    let submit_hook = if grant_during_preparation {
+        "\n[hooks.overlay-guard]\nevent = \"user_prompt_submit\"\nprogram = \"/bin/false\"\non_failure = \"block\"\n"
+    } else {
+        ""
+    };
+    std::fs::write(
+        root.0.join(".mezzanine/config.toml"),
+        format!(
+            "version = {}\n[history]\nlines = 7\n{submit_hook}",
+            crate::config::CURRENT_CONFIG_SCHEMA_VERSION
+        ),
+    )
+    .unwrap();
+    let mut trust = ProjectTrustStore::default();
+    let trust_path = root.0.join("trust.json");
+    if grant_during_preparation {
+        trust.save_to_file(&trust_path).unwrap();
+    } else {
+        trust
+            .decide(root.0.clone(), TrustDecision::Trusted, None)
+            .unwrap();
+    }
+    let transcript_root = root.0.join("transcripts");
+    let store = crate::storage::transcript::AgentTranscriptStore::new(transcript_root.clone());
+    let mut service = crate::test_support::runtime::RuntimeServiceFixture::new().build();
+    service.set_agent_transcript_store(store);
+    service.set_project_trust_store(
+        trust.clone(),
+        grant_during_preparation.then(|| trust_path.clone()),
+    );
+    service.set_pane_current_working_directory("%1", root.0.clone());
+    if grant_during_preparation {
+        service
+            .refresh_project_config_layers_for_pane("%1")
+            .unwrap();
+    }
+    let primary = service
+        .attach_primary(
+            "overlay-install-primary",
+            true,
+            Size::new(160, 24).unwrap(),
+            10,
+        )
+        .unwrap();
+    service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap();
+    let (_, mut actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+    let before = actor.service.config_layers().to_vec();
+    let previous_limit = actor.service.terminal_history_limit();
+    assert_ne!(previous_limit, 7);
+
+    for (attempt, fail) in [true, true, false].into_iter().enumerate() {
+        actor
+            .service
+            .execute_agent_shell_control_command(&primary, "check overlay policy")
+            .unwrap();
+        let mut queued = actor.service.take_pending_agent_history_preparations();
+        assert_eq!(queued.len(), 1);
+        let crate::runtime::RuntimeAgentHistoryPreparationDispatch::PromptOverlay(mut dispatch) =
+            queued.remove(0)
+        else {
+            panic!("prompt must enter overlay preparation first");
+        };
+        assert!(
+            actor
+                .service
+                .claim_agent_prompt_overlay_preparation(&dispatch)
+        );
+        let work = dispatch.work.take().unwrap();
+        let outcome = tokio::task::spawn_blocking(move || work.execute())
+            .await
+            .unwrap();
+        assert!(outcome.is_ok());
+        // The adapter queues checkpoint writes, but reads the old catalog
+        // synchronously during installation. Fail that exact read instead.
+        let metadata = transcript_root
+            .join(&dispatch.conversation_id)
+            .join("metadata.json");
+        if fail {
+            std::fs::create_dir_all(metadata.parent().unwrap()).unwrap();
+            std::fs::write(&metadata, "not conversation metadata").unwrap();
+        } else {
+            std::fs::remove_file(&metadata).unwrap();
+        }
+        if grant_during_preparation && attempt == 0 {
+            trust
+                .decide(root.0.clone(), TrustDecision::Trusted, None)
+                .unwrap();
+            trust.save_to_file(&trust_path).unwrap();
+        }
+        let result = actor
+            .service
+            .complete_agent_prompt_overlay_preparation(*dispatch, outcome);
+        if fail {
+            let error = result.expect_err("failed catalog read must refuse this prompt");
+            assert!(
+                error
+                    .message()
+                    .contains("conversation metadata decode failed"),
+                "{error}"
+            );
+            if !grant_during_preparation {
+                assert_eq!(actor.service.config_layers(), before);
+            }
+            assert_eq!(actor.service.terminal_history_limit(), previous_limit);
+            assert!(!actor.service.agent_command_is_active("%1"));
+            assert!(
+                actor
+                    .service
+                    .take_pending_agent_history_preparations()
+                    .is_empty()
+            );
+        } else if grant_during_preparation {
+            assert_eq!(actor.service.terminal_history_limit(), 7);
+            let error = result.expect_err("the now-applied hook must refuse this prompt");
+            assert!(
+                error
+                    .message()
+                    .contains("blocking program hook `overlay-guard`"),
+                "{error}"
+            );
+            assert!(!actor.service.agent_command_is_active("%1"));
+            assert!(
+                actor
+                    .service
+                    .take_pending_agent_history_preparations()
+                    .is_empty()
+            );
+        } else {
+            assert!(result.unwrap());
+            assert_eq!(actor.service.terminal_history_limit(), 7);
+            assert_eq!(
+                actor
+                    .service
+                    .take_pending_agent_prompt_history_for_tests()
+                    .len(),
+                1
+            );
+        }
+        assert!(actor.service.pending_agent_provider_tasks().is_empty());
+    }
+}
+
 /// Prepares a genuinely admitted history claim, then fills the existing finite
 /// reserve. The immutable history work is executed by each test, never forged.
 fn history_at_capacity() -> (

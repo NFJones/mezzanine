@@ -972,6 +972,11 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
         /// Provider catalog worker outcome.
         outcome: RuntimeProviderInfoRefreshOutcome,
     },
+    /// Checks prepared overlay policy before admitting hooks and history.
+    CompleteAgentPromptOverlayPreparation {
+        dispatch: Box<crate::runtime::RuntimeAgentPromptOverlayDispatch>,
+        outcome: Box<Result<crate::runtime::RuntimePreparedPromptOverlay>>,
+    },
     /// Commits one interactive prompt after worker-owned transcript preparation.
     CompleteAgentPromptHistoryPreparation {
         /// Actor-captured prompt identity and immutable history work.
@@ -2044,6 +2049,7 @@ impl AsyncRuntimeRequest {
             | Self::CompleteAgentShellMcpDiscovery { .. }
             | Self::CompleteAgentShellProviderInfoRefresh { .. }
             | Self::CompleteAgentPromptProviderInfoRefresh { .. }
+            | Self::CompleteAgentPromptOverlayPreparation { .. }
             | Self::CompleteAgentPromptHistoryPreparation { .. }
             | Self::CompleteLoopContinuationSource { .. }
             | Self::CompleteManualCompactionPreparation { .. }

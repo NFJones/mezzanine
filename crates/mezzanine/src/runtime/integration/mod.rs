@@ -91,6 +91,8 @@ pub(crate) struct RuntimeIntegrationComponent {
     security: RuntimeSecurityState,
     bindings: RuntimeBindingsState,
     credentials: RuntimeCredentialState,
+    /// Layer trust flags have changed but their effective config hasn't applied.
+    pub(crate) project_trust_config_apply_pending: bool,
     hooks: RuntimeHookState,
 }
 
@@ -137,6 +139,7 @@ impl RuntimeIntegrationComponent {
             security: RuntimeSecurityState::default(),
             bindings: RuntimeBindingsState::new(provider_registry, subagent_profiles),
             credentials: RuntimeCredentialState::default(),
+            project_trust_config_apply_pending: false,
             hooks: RuntimeHookState::default(),
         }
     }

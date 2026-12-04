@@ -466,9 +466,11 @@ pub(crate) use render::{
 /// The nested module keeps its implementation details isolated while this
 /// declaration makes the boundary available to the crate.
 mod service;
-pub(crate) use service::PreparedNativeCustodyContext;
 #[cfg(test)]
 pub(crate) use service::coalesce_config_persistence_effects;
+pub(crate) use service::{
+    PreparedNativeCustodyContext, RuntimePreparedPromptOverlay, RuntimePromptOverlayWork,
+};
 /// Exposes the types module boundary.
 ///
 /// The nested module keeps its implementation details isolated while this
@@ -569,11 +571,12 @@ pub(crate) use service_state::{
     RuntimeAgentCommandAsyncOutcome, RuntimeAgentCommandAsyncWork, RuntimeAgentCommandDispatch,
     RuntimeAgentCommandLifecyclePhase, RuntimeAgentCommandPrepared,
     RuntimeAgentHistoryPreparationDispatch, RuntimeAgentPromptHistoryDispatch,
-    RuntimeAgentProviderPreparationOutcome, RuntimeAgentProviderPreparationWork,
-    RuntimeDirectResumeProjection, RuntimeDirectResumeProjectionWork, RuntimeDirectResumeRead,
-    RuntimeMcpDiscoveryOutcome, RuntimeMcpDiscoverySuccess, RuntimePersistentSubagent,
-    RuntimeRecordBrowserRefreshDispatch, RuntimeRecordBrowserRefreshIntent,
-    RuntimeRecordBrowserRefreshOutcome, RuntimeRecordBrowserRefreshWork,
+    RuntimeAgentPromptOverlayDispatch, RuntimeAgentProviderPreparationOutcome,
+    RuntimeAgentProviderPreparationWork, RuntimeDirectResumeProjection,
+    RuntimeDirectResumeProjectionWork, RuntimeDirectResumeRead, RuntimeMcpDiscoveryOutcome,
+    RuntimeMcpDiscoverySuccess, RuntimePersistentSubagent, RuntimeRecordBrowserRefreshDispatch,
+    RuntimeRecordBrowserRefreshIntent, RuntimeRecordBrowserRefreshOutcome,
+    RuntimeRecordBrowserRefreshWork,
 };
 pub use sockets::{
     apply_registry_update, apply_registry_update_async, authenticated_unix_peer_uid,

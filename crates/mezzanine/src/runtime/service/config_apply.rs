@@ -43,6 +43,42 @@ use crate::runtime::{RuntimeConfigAffectedSubsystems, RuntimePreparedConfigReloa
 use crate::security::project::{ProjectTrustProvenance, resolve_project_trust_provenance};
 use mez_agent::ModelProfileDefinition;
 
+/// Immutable inputs for an interactive prompt's overlay parse. Reading and
+/// validating these inputs does not authorize any prompt or config change.
+#[derive(Debug, Clone)]
+pub(crate) struct RuntimePromptOverlayWork {
+    generation: u64,
+    cwd: Option<PathBuf>,
+    installed: Vec<ConfigLayer>,
+    trust: Option<crate::security::project::ProjectTrustStore>,
+}
+
+/// A worker result whose source must be checked again before submit hooks run.
+pub(crate) struct RuntimePreparedPromptOverlay {
+    generation: u64,
+    cwd: Option<PathBuf>,
+    prepared: Option<PreparedProjectOverlay>,
+}
+
+impl RuntimePromptOverlayWork {
+    /// Resolves and parses the candidate without access to the runtime actor.
+    pub(crate) fn execute(self) -> Result<RuntimePreparedPromptOverlay> {
+        let prepared = match &self.cwd {
+            Some(cwd) => RuntimeSessionService::prepare_project_overlay(
+                cwd,
+                &self.installed,
+                self.trust.as_ref(),
+            )?,
+            None => None,
+        };
+        Ok(RuntimePreparedPromptOverlay {
+            generation: self.generation,
+            cwd: self.cwd,
+            prepared,
+        })
+    }
+}
+
 /// A validated layer replacement. Preparing it does not change live policy or
 /// authorize installation; the caller must still own the captured inputs.
 struct PreparedProjectOverlay {
@@ -349,15 +385,80 @@ impl RuntimeSessionService {
         else {
             return Ok(0);
         };
+        self.install_prepared_project_overlay(prepared)
+    }
+
+    pub(crate) fn capture_prompt_overlay_work(&self, pane: &str) -> RuntimePromptOverlayWork {
+        RuntimePromptOverlayWork {
+            generation: self.session.config_generation,
+            cwd: self.agent_effective_working_directory(pane),
+            installed: self.integration.config_layers().to_vec(),
+            trust: self.project_trust_store().cloned(),
+        }
+    }
+
+    /// Rechecks persisted trust, cwd and ordered source bytes, including added
+    /// or removed paths. This is a fresh read, not a filesystem lease. Keep the
+    /// parse on the worker without making generation alone prove disk freshness.
+    pub(crate) fn adopt_prompt_overlay(
+        &mut self,
+        pane: &str,
+        outcome: Result<RuntimePreparedPromptOverlay>,
+    ) -> Result<()> {
+        self.refresh_project_trust_store_from_disk_if_changed()?;
+        let prepared = outcome?;
+        if self.session.config_generation != prepared.generation
+            || self.agent_effective_working_directory(pane) != prepared.cwd
+        {
+            return Err(MezError::conflict("prompt overlay preparation is stale"));
+        }
+        if let Some(cwd) = prepared.cwd {
+            let installed = self.integration.config_layers();
+            let (current, _) =
+                Self::read_project_overlay_layers(&cwd, installed, self.project_trust_store())?;
+            let expected = prepared
+                .prepared
+                .as_ref()
+                .map_or(installed, |config| config.layers.as_slice());
+            if current != expected {
+                return Err(MezError::conflict(
+                    "project overlays changed during prompt preparation",
+                ));
+            }
+        }
+        if let Some(config) = prepared.prepared {
+            self.install_prepared_project_overlay(config)?;
+        }
+        Ok(())
+    }
+
+    fn install_prepared_project_overlay(
+        &mut self,
+        prepared: PreparedProjectOverlay,
+    ) -> Result<usize> {
+        // A refused catalog freeze must not leave candidate layers looking
+        // installed: a retry with identical bytes would skip applying them.
+        let frozen_catalogs = self.freeze_unbound_agent_session_action_catalogs()?;
         // Applying a new policy can change live state before returning an
         // error. Fence work captured under the old layers before publication.
         self.session.advance_config_generation();
-        self.integration.replace_config_layers(prepared.layers);
-        let report = self.apply_prepared_runtime_config(
+        let previous = std::mem::replace(self.integration.config_layers_mut(), prepared.layers);
+        let report = match self.apply_prepared_runtime_config_unfrozen(
             prepared.effective,
             prepared.structured,
             RuntimeConfigAffectedSubsystems::all(),
-        )?;
+        ) {
+            Ok(report) => report,
+            Err(error) => {
+                self.integration.replace_config_layers(previous);
+                let catalogs =
+                    self.rollback_unbound_agent_session_action_catalog_freeze(&frozen_catalogs);
+                let runtime = self.restore_runtime_config_layers_without_catalog_freeze();
+                catalogs?;
+                runtime?;
+                return Err(error);
+            }
+        };
         Ok(prepared
             .removal_count
             .unwrap_or_else(|| report.applied_layers.len() + report.skipped_layers.len()))
@@ -370,6 +471,18 @@ impl RuntimeSessionService {
         installed: &[ConfigLayer],
         trust_store: Option<&crate::security::project::ProjectTrustStore>,
     ) -> Result<Option<PreparedProjectOverlay>> {
+        let (layers, removal_count) =
+            Self::read_project_overlay_layers(current_dir, installed, trust_store)?;
+        Self::validate_project_overlay_layers(installed, layers, removal_count)
+    }
+
+    /// Collects the ordered layer image and current trust decisions. This can
+    /// be repeated at adoption without parsing the candidate a second time.
+    fn read_project_overlay_layers(
+        current_dir: &Path,
+        installed: &[ConfigLayer],
+        trust_store: Option<&crate::security::project::ProjectTrustStore>,
+    ) -> Result<(Vec<ConfigLayer>, Option<usize>)> {
         let project_root = discover_project_root(current_dir);
         let overlay_files = discover_existing_overlays(&project_root, current_dir)?;
 
@@ -425,6 +538,15 @@ impl RuntimeSessionService {
             }
         }
 
+        let removal_count = (overlay_count == 0).then(|| installed.len() - layers.len());
+        Ok((layers, removal_count))
+    }
+
+    fn validate_project_overlay_layers(
+        installed: &[ConfigLayer],
+        layers: Vec<ConfigLayer>,
+        removal_count: Option<usize>,
+    ) -> Result<Option<PreparedProjectOverlay>> {
         if installed == layers {
             return Ok(None);
         }
@@ -432,7 +554,6 @@ impl RuntimeSessionService {
         // validates pending-trust overlays that composition skips.
         let effective = compose_effective_config(&layers)?;
         let structured = runtime_effective_config_value(&layers)?;
-        let removal_count = (overlay_count == 0).then(|| installed.len() - layers.len());
         Ok(Some(PreparedProjectOverlay {
             layers,
             effective,
