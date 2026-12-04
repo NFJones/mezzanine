@@ -555,7 +555,7 @@ impl RuntimeSessionService {
 
     /// Capture the exact predecessor before a post-metadata executor mutates
     /// it. A newer or foreign canonical execution is not an adoption witness.
-    fn metadata_suffix_predecessor(
+    pub(super) fn metadata_suffix_predecessor(
         &self,
         turn: &AgentTurnRecord,
         execution: &AgentTurnExecution,
@@ -564,6 +564,7 @@ impl RuntimeSessionService {
             .agent
             .retained_metadata_continuations
             .contains_key(&turn.turn_id)
+            && !self.completion_owns_transcript_policy(&turn.turn_id)
         {
             return Ok(None);
         }
@@ -579,7 +580,7 @@ impl RuntimeSessionService {
     /// Retain the actual partial result even on an executor error. Publication
     /// still requires the captured predecessor; its failure is not a reason to
     /// replace the earlier executor error or to repeat the action.
-    fn settle_metadata_suffix_step(
+    pub(super) fn settle_metadata_suffix_step(
         &mut self,
         turn: &AgentTurnRecord,
         expected: Option<AgentTurnExecution>,

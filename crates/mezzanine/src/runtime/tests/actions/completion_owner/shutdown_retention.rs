@@ -191,6 +191,23 @@ async fn runtime_completion_shutdown_refusal_keeps_original_and_outer_error() {
             .agent_turn_executions()
             .contains_key(&fixture.turn.turn_id)
     );
+    // Checked cleanup must report the retained refusal, not mistake detached
+    // backing for missing evidence or reattach it as live work.
+    let cleanup = fixture
+        .service
+        .complete_running_agent_turn_and_start_ready(
+            &fixture.turn,
+            AgentTurnState::Failed,
+            "fixture checked cleanup after refusal",
+        )
+        .unwrap_err();
+    assert_error_exact(&cleanup, &error);
+    assert!(
+        !fixture
+            .service
+            .agent_turn_executions()
+            .contains_key(&fixture.turn.turn_id)
+    );
     let failures = fixture
         .service
         .completion_required_failures_for_tests(&fixture.turn.turn_id);

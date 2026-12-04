@@ -295,22 +295,22 @@ impl RuntimeSessionService {
             return Box::pin(self.advance_metadata_family(response, count, family)).await;
         }
         if !self.runtime_budget_assembly_enabled() {
+            let expected = self.metadata_suffix_predecessor(&response.turn, &response.execution)?;
             let executed = match family {
-                RuntimeMetadataEffectFamily::Skills => self
-                    .execute_running_skill_actions_for_turn(
-                        &response.turn,
-                        &mut response.execution,
-                    )?,
+                RuntimeMetadataEffectFamily::Skills => self.execute_running_skill_actions_for_turn(
+                    &response.turn,
+                    &mut response.execution,
+                ),
                 RuntimeMetadataEffectFamily::McpDiscovery => self
                     .execute_running_mcp_discovery_actions_for_turn(
                         &response.turn,
                         &mut response.execution,
-                    )?,
+                    ),
                 RuntimeMetadataEffectFamily::AgentDiscovery => self
                     .execute_running_list_agents_actions_for_turn(
                         &response.turn,
                         &mut response.execution,
-                    )?,
+                    ),
                 RuntimeMetadataEffectFamily::InlineMessages => {
                     return Err(MezError::invalid_state("inline budget assembly changed"));
                 }
@@ -321,9 +321,15 @@ impl RuntimeSessionService {
                     .execute_running_close_agent_actions_for_turn(
                         &response.turn,
                         &mut response.execution,
-                    )?,
+                    ),
             };
             response.observations.observe(&response.execution);
+            let executed = self.settle_metadata_suffix_step(
+                &response.turn,
+                expected,
+                &response.execution,
+                executed,
+            )?;
             let count =
                 count.saturating_add(if family != RuntimeMetadataEffectFamily::AgentDiscovery {
                     executed

@@ -376,6 +376,7 @@ impl RuntimeSessionService {
         self.agent_turn_is_human_paused(turn_id)
             || self.retained_config_continuation_owns_turn(turn_id)
             || self.native_filesystem_turn_has_owner(turn_id)
+            || self.stored_message_action_can_progress(turn_id)
             || self.completion_publication_retry_needed_for_turn(turn_id)
             || self.agent_provider_task_is_owned(turn_id)
             || actor_progress_turn_ids.contains(turn_id)

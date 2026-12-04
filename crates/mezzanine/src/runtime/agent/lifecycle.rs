@@ -642,7 +642,13 @@ impl RuntimeSessionService {
                 .get(&turn.turn_id)
                 .cloned()
                 .ok_or_else(|| {
-                    MezError::invalid_state("terminal completion execution is unavailable")
+                    // Required failure can move the original execution into
+                    // archival custody. Report that refusal without restoring
+                    // the backing as a live execution or retrying its effects.
+                    self.completion_group_failure(&turn.turn_id)
+                        .unwrap_or_else(|| {
+                            MezError::invalid_state("terminal completion execution is unavailable")
+                        })
                 })?;
             if execution.terminal_state != state {
                 return Err(MezError::invalid_state(

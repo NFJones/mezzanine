@@ -146,7 +146,20 @@ pub(super) async fn plan(
     crate::runtime::RuntimeAgentProviderDispatch,
     AgentTurnExecution,
 ) {
-    let provider = OfflineMessage {
+    plan_with_discovery(dispatch, target, tracked, false).await
+}
+
+async fn plan_with_discovery(
+    dispatch: crate::runtime::RuntimeAgentProviderDispatch,
+    target: &SenderIdentity,
+    tracked: bool,
+    discovery: bool,
+) -> (
+    OfflineMessage,
+    crate::runtime::RuntimeAgentProviderDispatch,
+    AgentTurnExecution,
+) {
+    let mut provider = OfflineMessage {
         response: ModelResponse {
             provider: "runtime-batch".into(),
             model: "test".into(),
@@ -172,6 +185,21 @@ pub(super) async fn plan(
         },
         calls: AtomicUsize::new(0),
     };
+    if discovery {
+        provider
+            .response
+            .action_batch
+            .as_mut()
+            .unwrap()
+            .actions
+            .push(AgentAction {
+                id: "inline-discovery".into(),
+                payload: AgentActionPayload::ListAgents {
+                    agent_type: None,
+                    scope: None,
+                },
+            });
+    }
     let permissions = crate::security::permissions::ProductPermissionPlanning::new(
         &dispatch.permission_policy,
         &dispatch.session_approvals,
@@ -289,6 +317,10 @@ async fn action_control(tracked: bool) {
 /// The same real provider-produced source also waits behind registration
 /// journaling when product spill/barrier policy is enabled.
 async fn action_control_with_barrier(tracked: bool, barrier: bool) {
+    action_control_with_discovery(tracked, barrier, false).await;
+}
+
+async fn action_control_with_discovery(tracked: bool, barrier: bool, discovery: bool) {
     let fixture = Fixture::new(false);
     let (handle, mut actor, _, turn, target, _) =
         actor_fixture(&fixture, mez_agent::ApprovalPolicy::AutoAllow).await;
@@ -327,7 +359,8 @@ async fn action_control_with_barrier(tracked: bool, barrier: bool) {
             );
         }
     };
-    let (provider, dispatch, execution) = plan(dispatch, &target, tracked).await;
+    let (provider, dispatch, execution) =
+        plan_with_discovery(dispatch, &target, tracked, discovery).await;
     assert_eq!(execution.action_results[0].status, ActionStatus::Running);
     complete(&handle, &dispatch, execution).await;
     if handle
@@ -400,8 +433,15 @@ async fn action_control_with_barrier(tracked: bool, barrier: bool) {
     .expect("original parked source must fairly reacquire provider capacity after acceptance");
     handle.shutdown().await.unwrap();
     let mut exited = runner.await.unwrap();
-    accepted(&exited, &turn, tracked);
     exited.service.terminate_all_pane_processes().unwrap();
+    accepted(&exited, &turn, tracked);
+    if discovery {
+        let results = &exited.service.agent_turn_executions()[&turn.turn_id].action_results;
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().any(|result| {
+            result.action_type == "list_agents" && result.status == ActionStatus::Succeeded
+        }));
+    }
     assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
     if barrier {
         // Spill can add genuine payload reads or record a newly reconciled
@@ -458,6 +498,13 @@ async fn tracked_native_action_waits_for_storage_then_publishes_original_result(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn untracked_native_action_waits_for_storage_then_publishes_original_result() {
     action_control(false).await;
+}
+
+/// Inline discovery must settle in the canonical response while the original
+/// send waits for its actual storage acknowledgement, then continue once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stored_send_and_inline_discovery_reacquire_provider_capacity() {
+    action_control_with_discovery(false, false, true).await;
 }
 
 /// Issues a genuine raw holder so a native source must wait before reservation.

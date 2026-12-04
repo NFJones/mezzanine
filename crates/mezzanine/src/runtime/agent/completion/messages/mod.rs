@@ -636,6 +636,25 @@ impl RuntimeSessionService {
                 r.owner.turn_id == turn_id && (r.phase != Phase::Published || r.failure.is_some())
             })
     }
+
+    /// A live stored send can still progress without an active provider claim.
+    /// Failed receipts retain evidence but do not certify a progress path.
+    pub(crate) fn stored_message_action_can_progress(&self, turn_id: &str) -> bool {
+        let state = &self.agent.completion_settlements;
+        !state.message_storage_stopping
+            && state.groups.get(turn_id).is_some_and(|group| {
+                !group.paint_revoked
+                    && group.primary_failure.is_none()
+                    && self.completion_settlement_binding_current(turn_id)
+                    && state.messages.values().any(|receipt| {
+                        receipt.owner.turn_id == turn_id
+                            && receipt.owner.group == group.group
+                            && receipt.phase != Phase::Published
+                            && receipt.failure.is_none()
+                    })
+            })
+    }
+
     /// Distinguishes actual issuance from a safely cancellable queued original.
     pub(in crate::runtime::agent) fn message_completion_issued_pending(
         &self,
