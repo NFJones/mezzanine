@@ -12,6 +12,7 @@ use std::path::PathBuf;
 mod authored_cache;
 mod bootstrap;
 mod cache;
+mod history_scaling;
 mod pending_ownership;
 mod prefix_frozen;
 mod prefix_import;
