@@ -126,3 +126,51 @@ fn replay_snapshot_rejects_conflicting_pending_and_missing_required_history() {
     assert!(store.compaction_epoch("source").unwrap().is_none());
     fs::remove_dir_all(root).unwrap();
 }
+
+/// A clipped committed window may have captured pending rows on either side.
+/// Validate the whole merged interval before trimming it, and deduplicate exact
+/// overlaps without treating a pending-only row as committed.
+#[test]
+fn replay_snapshot_merges_unordered_pending_rows_around_clipped_window() {
+    let root = temp_root("coherent-replay-window");
+    let store = AgentTranscriptStore::new(&root);
+    let rows = (1..=5)
+        .map(|sequence| entry("source", sequence, TranscriptRole::Assistant))
+        .collect::<Vec<_>>();
+    store.append_many(&rows[..4]).unwrap();
+    let pending = vec![
+        rows[4].clone(),
+        rows[1].clone(),
+        rows[3].clone(),
+        rows[4].clone(),
+    ];
+    let snapshot = store
+        .conversation_replay_snapshot("source", &pending, |_| {
+            Some((ConversationTranscriptRead::Latest(2), true))
+        })
+        .unwrap();
+    assert_eq!(snapshot.view.committed, rows[2..4]);
+    assert_eq!(snapshot.view.logical, rows[3..]);
+
+    let mut conflicting = rows[4].clone();
+    conflicting.content.push_str(" different pending content");
+    let mut pending = pending;
+    pending.push(conflicting);
+    let error = store
+        .conversation_replay_snapshot("source", &pending, |_| {
+            Some((ConversationTranscriptRead::Latest(2), true))
+        })
+        .err()
+        .expect("conflicting pending row must be rejected");
+    assert!(error.message().contains("conflicting contents"));
+
+    let error = store
+        .conversation_replay_snapshot("source", &[rows[0].clone(), rows[4].clone()], |_| {
+            Some((ConversationTranscriptRead::Latest(2), true))
+        })
+        .err()
+        .expect("gap before the retained window must be rejected");
+    assert!(error.message().contains("missing sequence"));
+    assert_eq!(store.inspect("source").unwrap(), rows[..4]);
+    fs::remove_dir_all(root).unwrap();
+}

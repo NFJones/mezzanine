@@ -3640,7 +3640,10 @@ impl AgentTranscriptStore {
             }
             Err(error) => return Err(error),
         };
-        let mut logical = committed.clone();
+        // Each reader above returns a validated contiguous committed interval.
+        // Check overlaps by offset and keep only pending-only rows in the index.
+        let first_committed = committed.first().map(|row| row.sequence);
+        let mut pending_only = BTreeMap::new();
         for entry in pending {
             if entry.conversation_id != conversation_id {
                 return Err(TranscriptStoreError::invalid_state(
@@ -3657,17 +3660,29 @@ impl AgentTranscriptStore {
             {
                 continue;
             }
-            if let Some(existing) = logical.iter().find(|row| row.sequence == entry.sequence) {
+            let overlap = first_committed
+                .and_then(|first| entry.sequence.checked_sub(first))
+                .and_then(|offset| usize::try_from(offset).ok())
+                .and_then(|offset| committed.get(offset));
+            if let Some(existing) = overlap.or_else(|| pending_only.get(&entry.sequence).copied()) {
                 if existing != entry {
                     return Err(TranscriptStoreError::invalid_state(
                         "transcript snapshot sequence has conflicting contents",
                     ));
                 }
             } else {
-                logical.push(entry.clone());
+                pending_only.insert(entry.sequence, entry);
             }
         }
-        logical.sort_by_key(|entry| entry.sequence);
+        let mut logical = Vec::with_capacity(committed.len() + pending_only.len());
+        let mut pending_only = pending_only.into_values().peekable();
+        if let Some(first) = first_committed {
+            while let Some(row) = pending_only.next_if(|row| row.sequence < first) {
+                logical.push(row.clone());
+            }
+        }
+        logical.extend(committed.iter().cloned());
+        logical.extend(pending_only.cloned());
         if let ConversationTranscriptRead::Through(sequence) = read
             && logical.last().is_none_or(|entry| entry.sequence < sequence)
         {
