@@ -30,9 +30,52 @@ pub(crate) struct RuntimeAgentTranscriptContext {
     pub(in crate::runtime) records: RuntimeContextRecords,
     /// Stable identity of malformed typed execution groups excluded from replay.
     pub(super) provider_history_repair_identity: Option<String>,
+    /// Indices into the final prompt-history projection; absent for raw readers.
+    pub(super) prompt_history_lookup: Option<PromptHistoryLookup>,
+}
+
+/// The last occurrence of each prompt-state source in final projection order.
+/// This is a lookup aid, not validation or admission evidence.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct PromptHistoryLookup {
+    pub(super) environment: Option<usize>,
+    pub(super) mcp_catalog: Option<usize>,
+    pub(super) plan_mode: Option<usize>,
+}
+
+impl PromptHistoryLookup {
+    pub(super) fn scan(blocks: &[ContextBlock]) -> Self {
+        let mut lookup = Self::default();
+        for (index, block) in blocks.iter().enumerate().rev() {
+            match (block.source, block.label.as_str()) {
+                (ContextSourceKind::Configuration, super::TASK_ENVIRONMENT_SNAPSHOT_LABEL) => {
+                    lookup.environment.get_or_insert(index);
+                }
+                (ContextSourceKind::McpCatalogSnapshot, _) => {
+                    lookup.mcp_catalog.get_or_insert(index);
+                }
+                (ContextSourceKind::Policy, super::AGENT_PLAN_MODE_CONTEXT_LABEL) => {
+                    lookup.plan_mode.get_or_insert(index);
+                }
+                _ => {}
+            }
+            if lookup.environment.is_some()
+                && lookup.mcp_catalog.is_some()
+                && lookup.plan_mode.is_some()
+            {
+                break;
+            }
+        }
+        lookup
+    }
 }
 
 impl RuntimeAgentTranscriptContext {
+    fn with_prompt_history_lookup(mut self) -> Self {
+        self.prompt_history_lookup = Some(PromptHistoryLookup::scan(&self.blocks));
+        self
+    }
+
     /// Composes a hypothetical canonical head through normal prompt assembly.
     /// This carries the actual cloned owner, never a forged durable snapshot or
     /// source receipt. It must remain a preview and cannot authorize bookkeeping.
@@ -48,6 +91,7 @@ impl RuntimeAgentTranscriptContext {
             records,
             execution_events: Vec::new(),
             provider_history_repair_identity: None,
+            prompt_history_lookup: None,
         })
     }
 
@@ -368,6 +412,7 @@ pub(in crate::runtime) fn runtime_agent_history_epoch_from_snapshot(
                 records,
                 execution_events: Vec::new(),
                 provider_history_repair_identity: None,
+                prompt_history_lookup: None,
             },
             Err(error) => {
                 let mut records = RuntimeContextRecords::default();
@@ -378,6 +423,7 @@ pub(in crate::runtime) fn runtime_agent_history_epoch_from_snapshot(
                     records,
                     execution_events: Vec::new(),
                     provider_history_repair_identity: None,
+                    prompt_history_lookup: None,
                 }
             }
         };
@@ -696,6 +742,7 @@ impl RuntimeAgentPromptHistoryWork {
             execution_events: Vec::new(),
             records: RuntimeContextRecords::default(),
             provider_history_repair_identity: None,
+            prompt_history_lookup: None,
         };
         let Some(store) = store else {
             return Ok(RuntimeAgentTranscriptSnapshot {
@@ -792,7 +839,7 @@ pub(crate) fn execute_runtime_agent_prompt_history_work(
                 "frozen replay source has duplicate I/O ownership",
             ));
         }
-        return Ok(frozen.history());
+        return Ok(frozen.history().with_prompt_history_lookup());
     }
     let blocks = work.memory_blocks;
     let Some(transcript_work) = work.transcript_work else {
@@ -802,12 +849,15 @@ pub(crate) fn execute_runtime_agent_prompt_history_work(
             execution_events: Vec::new(),
             records: RuntimeContextRecords::default(),
             provider_history_repair_identity: None,
-        });
+            prompt_history_lookup: None,
+        }
+        .with_prompt_history_lookup());
     };
     let transcript = execute_runtime_agent_history_epoch_work(transcript_work)?;
-    Ok(runtime_agent_prompt_history_from_transcript(
-        blocks, transcript,
-    ))
+    Ok(
+        runtime_agent_prompt_history_from_transcript(blocks, transcript)
+            .with_prompt_history_lookup(),
+    )
 }
 
 /// Combines immutable memory with canonical transcript history exactly once.
@@ -837,6 +887,7 @@ fn runtime_agent_prompt_history_from_transcript(
         execution_events: transcript.execution_events,
         records,
         provider_history_repair_identity: transcript.provider_history_repair_identity,
+        prompt_history_lookup: None,
     }
 }
 
@@ -863,6 +914,7 @@ fn runtime_agent_history_epoch_from_selected_entries(
             execution_events: Vec::new(),
             records: RuntimeContextRecords::default(),
             provider_history_repair_identity: None,
+            prompt_history_lookup: None,
         };
     }
     let mut history = runtime_agent_transcript_context_with_ranges_and_mcp_epoch(
@@ -966,6 +1018,7 @@ fn runtime_agent_transcript_context_with_ranges_and_mcp_epoch(
             execution_events,
             records,
             provider_history_repair_identity: None,
+            prompt_history_lookup: None,
         };
     }
     if summary_records.is_some_and(|records| records.len() != ranges.len()) {
@@ -1212,7 +1265,7 @@ fn runtime_agent_transcript_context_with_ranges_and_mcp_epoch(
                 Some(ContextBlock {
                     source: ContextSourceKind::Configuration,
                     placement: mez_agent::ContextPlacement::ConversationAppend,
-                    label: "task environment snapshot".to_owned(),
+                    label: super::TASK_ENVIRONMENT_SNAPSHOT_LABEL.to_owned(),
                     content: content.clone(),
                 })
             }
@@ -1287,6 +1340,7 @@ fn runtime_agent_transcript_context_with_ranges_and_mcp_epoch(
         blocks,
         execution_events,
         records,
+        prompt_history_lookup: None,
         provider_history_repair_identity: (!repaired_execution_groups.is_empty()).then(|| {
             repaired_execution_groups
                 .iter()

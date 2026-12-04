@@ -6,6 +6,74 @@ use crate::runtime::control::context::{
     execute_runtime_agent_prompt_history_work,
 };
 
+/// Lookup indices must refer to the final projection. A checked raw replay
+/// owner supersedes cached memory; without one, memory still supplies lookups.
+#[test]
+fn prompt_history_lookup_indexes_the_final_merged_projection() {
+    use crate::runtime::control::{AGENT_PLAN_MODE_CONTEXT_LABEL, TASK_ENVIRONMENT_SNAPSHOT_LABEL};
+    use mez_agent::ContextSourceKind::{Configuration, McpCatalogSnapshot, Policy};
+    use mez_agent::{ContextBlock, TranscriptContextEvent};
+
+    let directory = Directory::new();
+    let store = AgentTranscriptStore::new(&directory.0);
+    let conversation = "history-lookups";
+    let snapshot =
+        TranscriptContextEvent::environment_snapshot("environment_state=unavailable").unwrap();
+    store
+        .append(&TranscriptEntry {
+            conversation_id: conversation.into(),
+            sequence: 1,
+            created_at_unix_seconds: 1,
+            role: TranscriptRole::System,
+            turn_id: "snapshot-turn".into(),
+            agent_id: "agent-%1".into(),
+            pane_id: "%1".into(),
+            content: snapshot.to_transcript_content(),
+        })
+        .unwrap();
+    let memory_blocks = vec![
+        ContextBlock::reference_event(Configuration, TASK_ENVIRONMENT_SNAPSHOT_LABEL, "old env"),
+        ContextBlock::reference_event(McpCatalogSnapshot, "old catalog label", "old catalog"),
+        ContextBlock::reference_event(Policy, AGENT_PLAN_MODE_CONTEXT_LABEL, "old plan"),
+        ContextBlock::reference_event(Policy, AGENT_PLAN_MODE_CONTEXT_LABEL, "latest plan"),
+        ContextBlock::reference_event(Configuration, AGENT_PLAN_MODE_CONTEXT_LABEL, "not policy"),
+    ];
+    let memory_only = execute_runtime_agent_prompt_history_work(RuntimeAgentPromptHistoryWork {
+        frozen_replay: None,
+        memory_blocks: memory_blocks.clone(),
+        transcript_work: None,
+    })
+    .unwrap();
+    let lookup = memory_only.prompt_history_lookup.unwrap();
+    assert_eq!(memory_only.blocks, memory_blocks);
+    assert_eq!(lookup.environment, Some(0));
+    assert_eq!(lookup.mcp_catalog, Some(1));
+    assert_eq!(lookup.plan_mode, Some(3));
+
+    let history = execute_runtime_agent_prompt_history_work(RuntimeAgentPromptHistoryWork {
+        frozen_replay: None,
+        memory_blocks,
+        transcript_work: Some(RuntimeAgentHistoryEpochWork {
+            pending_capture_error: None,
+            store,
+            inputs: RuntimeAgentHistoryEpochInputs {
+                pane_id: "%1".into(),
+                conversation_id: conversation.into(),
+                ephemeral_source_entries: None,
+                active_entries: Some(1),
+                pending_entries: Default::default(),
+            },
+        }),
+    })
+    .unwrap();
+    let lookup = history.prompt_history_lookup.unwrap();
+    assert_eq!(history.blocks.len(), 1);
+    assert_eq!(lookup.environment, Some(0));
+    assert_eq!(history.blocks[0].content, "environment_state=unavailable");
+    assert_eq!(lookup.mcp_catalog, None);
+    assert_eq!(lookup.plan_mode, None);
+}
+
 /// Captures separate first-use and repeat observations. Timing is diagnostic,
 /// not a threshold; a faster reader may legitimately decode fewer rows.
 #[test]

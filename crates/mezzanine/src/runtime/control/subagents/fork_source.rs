@@ -679,6 +679,7 @@ pub(super) fn child_history(
             records,
             execution_events: Vec::new(),
             provider_history_repair_identity: None,
+            prompt_history_lookup: None,
         };
         if let Some(store) = store {
             super::super::RuntimeAgentHistorySource::attach(

@@ -264,6 +264,7 @@ impl RuntimeFrozenReplayHistory {
             )?;
         history.records = records;
         history.blocks = blocks;
+        history.prompt_history_lookup = None;
         Ok(Self(Arc::new(Frozen {
             conversation: self.0.conversation.clone(),
             history,
@@ -347,6 +348,7 @@ impl RuntimeFrozenReplayHistory {
                 records,
                 execution_events: Vec::new(),
                 provider_history_repair_identity: None,
+                prompt_history_lookup: None,
             },
         })))
     }

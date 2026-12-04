@@ -133,6 +133,8 @@ pub(crate) use subagents::{RuntimeSubagentForkReadWork, RuntimeSubagentForkSnaps
 /// boundary and avoids relying on call-site inference.
 const RUNTIME_CONTROL_LIVE_OVERRIDE_LAYER: &str = "runtime-control-live-override";
 
+const TASK_ENVIRONMENT_SNAPSHOT_LABEL: &str = "task environment snapshot";
+
 /// Durable prompt-boundary identity for pane-local plan mode.
 const AGENT_PLAN_MODE_CONTEXT_LABEL: &str = "agent shell plan-only mode";
 /// Persistent plan-mode activation visible until a later deactivation event.
@@ -282,6 +284,18 @@ impl RuntimeSessionService {
         let history_source = history.source;
         let imported_records = history.records;
         let mut blocks = history.blocks;
+        let lookup = history
+            .prompt_history_lookup
+            .unwrap_or_else(|| context::PromptHistoryLookup::scan(&blocks));
+        // Later stable-prefix insertions can shift historical indices. Keep
+        // only the facts needed for the plan-mode decision at that point.
+        let previous_plan_mode = lookup.plan_mode.map(|index| {
+            let content = blocks[index].content.as_str();
+            (
+                content == AGENT_PLAN_MODE_ENABLED_CONTEXT,
+                content == AGENT_PLAN_MODE_DISABLED_CONTEXT,
+            )
+        });
         let mut stable_sources = Vec::new();
         let imported_execution_events = history.execution_events;
         let imported_history_block_count = blocks.len();
@@ -333,14 +347,9 @@ impl RuntimeSessionService {
                 delivered_messages.push((message.sequence, message.envelope.as_ref().clone()));
             }
         }
-        let previous_environment_snapshot = blocks
-            .iter()
-            .rev()
-            .find(|block| {
-                block.source == ContextSourceKind::Configuration
-                    && block.label == "task environment snapshot"
-            })
-            .map(|block| block.content.as_str());
+        let previous_environment_snapshot = lookup
+            .environment
+            .map(|index| blocks[index].content.as_str());
         let current_environment_snapshot =
             self.runtime_agent_environment_snapshot_content(pane_id, previous_environment_snapshot);
         let new_environment_snapshot = current_environment_snapshot
@@ -353,16 +362,14 @@ impl RuntimeSessionService {
                 ContextBlock {
                     source: ContextSourceKind::Configuration,
                     placement: mez_agent::ContextPlacement::ConversationAppend,
-                    label: "task environment snapshot".to_string(),
+                    label: TASK_ENVIRONMENT_SNAPSHOT_LABEL.to_string(),
                     content: content.clone(),
                 },
             );
         }
-        let previous_mcp_catalog_snapshot = blocks
-            .iter()
-            .rev()
-            .find(|block| block.source == ContextSourceKind::McpCatalogSnapshot)
-            .map(|block| block.content.as_str());
+        let previous_mcp_catalog_snapshot = lookup
+            .mcp_catalog
+            .map(|index| blocks[index].content.as_str());
         let current_mcp_catalog_snapshot = mez_agent::configured_mcp_catalog_snapshot_content(
             &self.mcp_registry().prompt_summary(),
             self.integration.always_exposed_mcp_servers(),
@@ -475,26 +482,22 @@ impl RuntimeSessionService {
                 );
             }
         }
-        let planning_enabled = self.agent_planning_enabled(pane_id);
-        let previous_plan_mode = blocks
-            .iter()
-            .rev()
-            .find(|block| {
-                block.source == ContextSourceKind::Policy
-                    && block.label == AGENT_PLAN_MODE_CONTEXT_LABEL
-            })
-            .map(|block| block.content.as_str());
-        let current_plan_mode = planning_enabled
-            .then_some(AGENT_PLAN_MODE_ENABLED_CONTEXT)
-            .or_else(|| previous_plan_mode.map(|_| AGENT_PLAN_MODE_DISABLED_CONTEXT));
-        if current_plan_mode.is_some_and(|content| previous_plan_mode != Some(content)) {
+        let plan_mode_transition = if self.agent_planning_enabled(pane_id) {
+            (!previous_plan_mode.is_some_and(|(enabled, _)| enabled))
+                .then_some(AGENT_PLAN_MODE_ENABLED_CONTEXT)
+        } else {
+            previous_plan_mode
+                .filter(|(_, disabled)| !disabled)
+                .map(|_| AGENT_PLAN_MODE_DISABLED_CONTEXT)
+        };
+        if let Some(content) = plan_mode_transition {
             insert_context_block_by_placement(
                 &mut blocks,
                 ContextBlock {
                     source: ContextSourceKind::Policy,
                     placement: mez_agent::ContextPlacement::ConversationAppend,
                     label: AGENT_PLAN_MODE_CONTEXT_LABEL.to_string(),
-                    content: current_plan_mode.unwrap_or_default().to_string(),
+                    content: content.to_string(),
                 },
             );
         }
