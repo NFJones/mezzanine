@@ -672,11 +672,12 @@ impl RuntimeSessionService {
                 mez_core::presentation::PresentationOccurrenceBasis::LocalAcceptance,
             )
         });
-        self.persist_agent_prompt_history_entry(
-            &pane_id,
-            &history_entry,
-            queue_external_effects_for_adapter,
-        )?;
+        // Framed commands share readline recall with attached input. Queue
+        // both prompts and slash commands in the same persistence order.
+        let queue_recall = queue_external_effects_for_adapter
+            || (matches!(origin, AgentShellCommandOrigin::AuthenticatedControlRequest)
+                && self.persistence.transcript_uses_adapter());
+        self.persist_agent_prompt_history_entry(&pane_id, &history_entry, queue_recall)?;
         if let Some(entry) = prompt_entry {
             self.with_presentation_entry(&pane_id, entry, |service| {
                 service.append_agent_user_prompt_to_terminal_buffer(&pane_id, display_input)

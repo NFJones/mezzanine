@@ -6169,6 +6169,9 @@ MUST be loaded whenever an agent prompt is shown, including after `/resume`
 binds a saved conversation into the pane. Loading or browsing shared prompt
 history MUST NOT append pane output, transcript entries, model context, or
 presentation-log entries.
+In the asynchronous host, framed agent-shell prompts and slash commands MUST
+queue their recall writes through the same ordered persistence path as attached
+agent input. A command reply is not an acknowledgment of durable recall.
 
 The agent shell MUST support inserting literal newlines into the current prompt
 with `Ctrl+J`; Enter MUST remain the normal prompt submission key.

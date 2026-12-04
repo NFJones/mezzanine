@@ -562,6 +562,10 @@ after admission; preparation failures are reported in the source shell. An
 idempotency-key replay returns the original reply even after preparation
 finishes. A prompt admitted inline may still return `kind: "turn_started"`.
 
+The asynchronous host writes shared readline recall for framed prompts and
+slash commands through its ordered persistence worker. A command reply does
+not mean that its recall entry has reached disk.
+
 ## Terminal frontend contract
 
 ### Restricted external harness registration

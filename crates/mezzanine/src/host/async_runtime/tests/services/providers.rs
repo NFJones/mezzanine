@@ -553,6 +553,13 @@ async fn qualify_prompt_history_worker(control: bool, snapshots: bool, change: H
             let (body, _) = crate::control::decode_control_frame(&help.output, 65_536).unwrap();
             let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
             assert_eq!(parsed["result"]["command"], "help", "{body}");
+            assert!(
+                transcript_store
+                    .prompt_history(&conversation)
+                    .unwrap()
+                    .is_empty(),
+                "neither framed submission should write recall before the persistence worker runs"
+            );
             let persistence = run_async_persistence_side_effect_service(
                 &handle,
                 AsyncRuntimeSideEffectServiceConfig {
