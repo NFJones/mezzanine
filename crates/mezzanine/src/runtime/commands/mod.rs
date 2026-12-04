@@ -2078,7 +2078,12 @@ impl RuntimeSessionService {
             );
             return Ok(false);
         }
-        let history = match history {
+        // A new unchecked candidate can arrive without changing the pane's
+        // transcript count. Recheck live history custody before admission.
+        let history = match history.and_then(|history| {
+            self.check_agent_history_admission(&dispatch.pane_id)?;
+            Ok(history)
+        }) {
             Ok(history) => history,
             Err(error) => {
                 self.settle_deferred_history_receipts(dispatch);

@@ -8,6 +8,50 @@ use super::*;
 mod receive_admission;
 mod snapshot_handoff;
 
+/// Late original bookkeeping must fence a prepared prompt even when the
+/// conversation binding and its transcript counters have not changed.
+#[test]
+fn runtime_deferred_prompt_refuses_late_bookkeeping_at_adoption() {
+    let (mut service, store, conversation) = stopped_candidate_fixture("late-prompt");
+    let work = service.claim_bookkeeping_candidates().pop().unwrap();
+    let candidate = service
+        .persistence
+        .take_bookkeeping_candidate(work.candidate.generation)
+        .unwrap();
+    seed_compaction_prefix(&mut service, &store, &conversation);
+    let primary = service
+        .attach_primary("late-prompt", true, Size::new(80, 24).unwrap(), 121)
+        .unwrap();
+    service
+        .begin_agent_prompt_history_preparation(primary, "%1", "prompt over checked history")
+        .unwrap();
+    let dispatch = service
+        .take_pending_agent_prompt_history_for_tests()
+        .pop()
+        .unwrap();
+    assert!(service.claim_agent_prompt_history_preparation(&dispatch));
+    let history = crate::runtime::control::execute_runtime_agent_prompt_history_work(
+        dispatch.history_work.clone(),
+    )
+    .unwrap();
+    let turns = service.agent_turn_ledger().turns().len();
+    service.persistence.queue_bookkeeping_candidate(candidate);
+    let result = service.complete_agent_prompt_history_preparation(&dispatch, Ok(history));
+    let turn_count = service.agent_turn_ledger().turns().len();
+    let active = service.agent_command_is_active("%1");
+    let still_pending = service.persistence.bookkeeping_pending(&conversation);
+    service.terminate_all_pane_processes().unwrap();
+    fs::remove_dir_all(store.root()).unwrap();
+    let error = result.expect_err("the shorter history cannot start a turn");
+    assert!(
+        error.message().contains("bookkeeping must settle"),
+        "{error}"
+    );
+    assert_eq!(turn_count, turns);
+    assert!(!active);
+    assert!(still_pending, "the original candidate must remain owned");
+}
+
 /// A genuine retained stopped-turn candidate is not a durable archive suffix.
 /// Saved fork must settle its failed command without consuming or bypassing
 /// queued, claimed, or failed/blocked bookkeeping work. The source archive stays
