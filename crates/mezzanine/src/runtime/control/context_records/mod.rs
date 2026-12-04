@@ -649,14 +649,17 @@ impl RuntimeContextRecords {
     /// `admission` supplies the actual bound conversation and captured model
     /// history length. None is an unbound preview; frozen replay already carries
     /// its original scope. These are structural inputs, not archive ACKs.
+    /// Takes ownership of the prepared records so the checked replay body can
+    /// be moved into admission instead of cloned from the worker result.
     pub(in crate::runtime) fn import_context_for_new_task(
-        &self,
+        mut self,
         blocks: Vec<ContextBlock>,
         sources: &[(usize, mez_agent::StableContextSlotId)],
         execution: &[mez_agent::ImportedExecutionEvent],
         admission: Option<(&str, usize)>,
     ) -> Result<AgentContext> {
-        self.import_composed_context(blocks, sources, execution, true, admission)
+        let replay = self.replay.take().map(std::borrow::Cow::Owned);
+        self.compose_context(blocks, sources, execution, true, admission, replay)
     }
 
     /// Composes a peer-triggered turn without retiring the user's protected
@@ -680,11 +683,24 @@ impl RuntimeContextRecords {
     /// never a request to import a replacement chronology.
     fn import_composed_context(
         &self,
+        blocks: Vec<ContextBlock>,
+        sources: &[(usize, mez_agent::StableContextSlotId)],
+        execution: &[mez_agent::ImportedExecutionEvent],
+        new_task: bool,
+        admission: Option<(&str, usize)>,
+    ) -> Result<AgentContext> {
+        let replay = self.replay.as_ref().map(std::borrow::Cow::Borrowed);
+        self.compose_context(blocks, sources, execution, new_task, admission, replay)
+    }
+
+    fn compose_context(
+        &self,
         mut blocks: Vec<ContextBlock>,
         sources: &[(usize, mez_agent::StableContextSlotId)],
         execution: &[mez_agent::ImportedExecutionEvent],
         new_task: bool,
         admission: Option<(&str, usize)>,
+        replay: Option<std::borrow::Cow<'_, ReplayHistory>>,
     ) -> Result<AgentContext> {
         self.ensure_valid()?;
         let prefix = blocks
@@ -703,7 +719,7 @@ impl RuntimeContextRecords {
                 ));
             }
         }
-        if let Some(replay) = &self.replay {
+        if let Some(replay) = replay {
             if admission.is_some_and(|(conversation, history)| {
                 conversation != replay.conversation.as_str() || history != replay.blocks
             }) {
@@ -724,10 +740,14 @@ impl RuntimeContextRecords {
                 stable,
                 sources,
             )?;
-            let mut owner = mez_agent::ReplayEpochContext::from_owned_context(
-                replay.conversation.clone(),
-                replay.body.clone(),
-            )?;
+            let history_block_count = replay.blocks;
+            let (conversation, body) = match replay {
+                std::borrow::Cow::Owned(replay) => (replay.conversation, replay.body),
+                std::borrow::Cow::Borrowed(replay) => {
+                    (replay.conversation.clone(), replay.body.clone())
+                }
+            };
+            let mut owner = mez_agent::ReplayEpochContext::from_owned_context(conversation, body)?;
             owner.replace_stable_slots(current_prefix.stable_slots().to_vec())?;
             if !owner
                 .context()
@@ -743,8 +763,8 @@ impl RuntimeContextRecords {
             let suffix_records = self
                 .records
                 .iter()
-                .filter(|(index, _)| *index >= replay.blocks)
-                .map(|(index, record)| (index - replay.blocks, *record))
+                .filter(|(index, _)| *index >= history_block_count)
+                .map(|(index, record)| (index - history_block_count, *record))
                 .collect::<Vec<_>>();
             if new_task {
                 let prompt = suffix

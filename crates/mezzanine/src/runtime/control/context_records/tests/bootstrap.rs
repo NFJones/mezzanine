@@ -10,21 +10,25 @@ fn raw_bootstrap_unbound_preview_and_malformed_source_cannot_invent_ownership() 
         ContextBlock::user_event("user prompt", "actual new task"),
     ];
     let preview = records
+        .clone()
         .import_context_for_new_task(blocks.clone(), &[], &[], None)
         .unwrap();
     assert!(!preview.has_replay_owner());
     assert!(
         records
+            .clone()
             .import_context_for_new_task(blocks.clone(), &[], &[], Some(("", 0)))
             .is_err()
     );
     assert!(
         records
+            .clone()
             .import_context_for_new_task(blocks.clone(), &[], &[], Some(("scope", usize::MAX)))
             .is_err()
     );
     assert!(
         records
+            .clone()
             .import_context_for_new_task(
                 vec![guidance("actual policy")],
                 &[],
@@ -44,10 +48,11 @@ fn raw_bootstrap_unbound_preview_and_malformed_source_cannot_invent_ownership() 
     );
     assert!(
         records
+            .clone()
             .import_context_for_new_task(summarized, &[], &[], Some(("scope", 0)))
             .is_err()
     );
-    let mut stale = records.clone();
+    let mut stale = records;
     stale.push_indexed_record(0, ContextBlockRecord::allocate(&blocks[1]).unwrap());
     assert!(
         stale
@@ -127,6 +132,7 @@ fn raw_bootstrap_admission_cannot_rebind_frozen_scope_or_boundary() {
     for source in [("foreign-scope", 1), ("original-scope", 0)] {
         assert!(
             records
+                .clone()
                 .import_context_for_new_task(blocks.clone(), &[], &[], Some(source))
                 .is_err()
         );

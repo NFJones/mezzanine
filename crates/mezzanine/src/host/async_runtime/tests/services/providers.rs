@@ -391,12 +391,8 @@ async fn qualify_prompt_history_worker(control: bool, snapshots: bool) {
     let release = StdArc::new(tokio::sync::Notify::new());
     let mut service = test_service();
     let transcript_root = std::env::temp_dir().join(format!(
-        "mez-async-prompt-history-worker-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
+        "mez-async-prompt-history-worker-{:032x}",
+        rand::random::<u128>()
     ));
     std::fs::create_dir(&transcript_root).unwrap();
     let transcript_store = AgentTranscriptStore::new(transcript_root.clone());
