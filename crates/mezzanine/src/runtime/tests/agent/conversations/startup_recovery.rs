@@ -81,7 +81,7 @@ fn runtime_initial_startup_withholds_persistent_child_of_refused_parent() {
     restarted.set_agent_transcript_store(store.clone());
     assert_eq!(
         restarted
-            .restore_agent_sessions_for_initial_startup()
+            .restore_agent_sessions_for_initial_startup(None, Default::default())
             .unwrap(),
         0
     );

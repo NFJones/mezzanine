@@ -61,6 +61,7 @@ impl AgentTranscriptStore {
     pub fn recover_append_receipts_for_startup(
         &self,
         required: &BTreeMap<&str, u64>,
+        mut failures: BTreeMap<String, TranscriptStoreError>,
     ) -> Result<BTreeMap<String, TranscriptStoreError>> {
         let mut subjects = BTreeSet::new();
         for path in self.append_receipt_paths()? {
@@ -68,11 +69,10 @@ impl AgentTranscriptStore {
                 subjects.insert(id.to_owned());
             }
         }
-        let mut failures = BTreeMap::new();
         let mut ready = Vec::new();
         let mut checked_frontiers = BTreeSet::new();
         for id in subjects {
-            if self.startup_refusal_is_retained(&id)? {
+            if self.startup_refusal_is_retained(&id)? || failures.contains_key(&id) {
                 continue;
             }
             let lease = match self.acquire_conversation_lock(&id) {

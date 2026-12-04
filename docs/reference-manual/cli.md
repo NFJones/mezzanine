@@ -67,6 +67,12 @@ insufficient set of receipts untouched rather than replaying part of the history
 The refused transcript, receipt, and identity database remain in place; a new
 conversation can be started without repairing or discarding the old one.
 
+If the saved-conversation catalog has not yet been imported, ordinary startup
+can omit an eligible binding whose raw rows fail to decode. The daemon can
+still index healthy conversations, but leaves the import marked incomplete so
+it can retry on a later launch. Explicit catalog rebuilds and shared catalog
+integrity checks remain strict.
+
 Before a later checkpoint can replace a refused binding, its complete original
 checkpoint is preserved under
 `agent-sessions/.active-agent-session-metadata-v1/startup-refusal-<session-key>-<sha256>.json`

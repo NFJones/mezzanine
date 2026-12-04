@@ -279,10 +279,16 @@ impl SessionFactory {
             crate::host::iroh::initialize_diagnostics::InitializeDiagnostics::new();
         #[cfg(test)]
         startup_timing.advance("session-dependencies");
-        let snapshots = initialize_session_dependencies(
+        let ordinary_initial = !durable_custody
+            && matches!(
+                startup.as_ref(),
+                Some(SessionRuntimeStartup::Initial { .. })
+            );
+        let (snapshots, initial_transcript) = initialize_session_dependencies(
             &mut service,
             request.config,
             request.created_at_unix_seconds,
+            ordinary_initial,
         )
         .await?;
         let prepared_native = if durable_custody {
@@ -359,11 +365,12 @@ impl SessionFactory {
             Some(prepared) => prepared
                 .start_panes(&mut service)
                 .map(|root| message_root = Some(root)),
-            None => start_session(
+            None => start_session_with_transcript(
                 &mut service,
                 startup
                     .take()
                     .ok_or_else(|| MezError::invalid_state("session startup input missing"))?,
+                initial_transcript,
             ),
         };
         if let Err(error) = started {
@@ -788,17 +795,46 @@ fn bind_listener(path: &Path, owner_uid: u32) -> Result<tokio::net::UnixListener
     tokio::net::UnixListener::from_std(listener).map_err(Into::into)
 }
 
+/// Keeps catalog omissions tied to the exact checkpoint used to select them.
+struct InitialTranscriptRestore {
+    records: Vec<mez_agent::transcript::AgentSessionMetadata>,
+    refusals: std::collections::BTreeMap<String, mez_transcript_store::TranscriptStoreError>,
+}
+
 async fn initialize_session_dependencies(
     service: &mut RuntimeSessionService,
     config: SessionRuntimeConfig,
     created_at_unix_seconds: u64,
-) -> Result<SnapshotRepository> {
+    ordinary_initial: bool,
+) -> Result<(SnapshotRepository, Option<InitialTranscriptRestore>)> {
     service.set_config_root(config.root.clone());
     let token_usage_store = TokenUsageStore::under_config_root(&config.root);
     token_usage_store.initialize(created_at_unix_seconds)?;
     service.set_token_usage_store(token_usage_store);
     let transcript_store = AgentTranscriptStore::under_config_root(config.root.clone());
-    transcript_store.initialize(created_at_unix_seconds)?;
+    let initial_transcript = if ordinary_initial {
+        let session = service.session();
+        let records = transcript_store.load_agent_session_metadata(session.id.as_str())?;
+        let eligible = records
+            .iter()
+            .filter(|record| {
+                record.transcript_entries > 0
+                    && session.windows().iter().any(|window| {
+                        window
+                            .panes()
+                            .iter()
+                            .any(|pane| pane.id.as_str() == record.pane_id)
+                    })
+            })
+            .map(|record| record.conversation_id.as_str())
+            .collect();
+        let refusals =
+            transcript_store.initialize_for_initial_startup(created_at_unix_seconds, &eligible)?;
+        (!refusals.is_empty()).then_some(InitialTranscriptRestore { records, refusals })
+    } else {
+        transcript_store.initialize(created_at_unix_seconds)?;
+        None
+    };
     service.set_agent_transcript_store(transcript_store);
     service.set_auth_store(AuthStore::new(AuthPaths::under_config_root(&config.root)));
     let trust_path = default_trust_database_path(&config.root);
@@ -811,7 +847,7 @@ async fn initialize_session_dependencies(
     service
         .initialize_config_layers_async(config.layers)
         .await?;
-    Ok(snapshots)
+    Ok((snapshots, initial_transcript))
 }
 
 fn spawn_auth_refresh_if_needed(service: &RuntimeSessionService) {
@@ -848,6 +884,14 @@ fn start_session(
     service: &mut RuntimeSessionService,
     startup: SessionRuntimeStartup,
 ) -> Result<()> {
+    start_session_with_transcript(service, startup, None)
+}
+
+fn start_session_with_transcript(
+    service: &mut RuntimeSessionService,
+    startup: SessionRuntimeStartup,
+    initial_transcript: Option<InitialTranscriptRestore>,
+) -> Result<()> {
     match startup {
         SessionRuntimeStartup::Initial {
             explicit_command,
@@ -859,7 +903,11 @@ fn start_session(
                 start_directory.as_deref(),
                 environment.as_deref(),
             )?;
-            service.restore_agent_sessions_for_initial_startup()?;
+            let (records, refusals) = match initial_transcript {
+                Some(initial) => (Some(initial.records), initial.refusals),
+                None => (None, Default::default()),
+            };
+            service.restore_agent_sessions_for_initial_startup(records, refusals)?;
             Ok(())
         }
         SessionRuntimeStartup::RestoredSnapshot {
@@ -2026,6 +2074,31 @@ mod tests {
     /// requests or restoring an independent interrupted conversation.
     #[tokio::test(flavor = "current_thread")]
     async fn initial_session_startup_serves_control_with_refused_history() {
+        assert_initial_startup_serves_control_with_refused_history(
+            true,
+            b"torn private fixture row",
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn initial_session_cold_catalog_serves_control_with_refused_history() {
+        assert_initial_startup_serves_control_with_refused_history(
+            false,
+            b"torn private fixture row",
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn initial_session_cold_catalog_serves_control_with_invalid_utf8() {
+        assert_initial_startup_serves_control_with_refused_history(false, b"\xff\n").await;
+    }
+
+    async fn assert_initial_startup_serves_control_with_refused_history(
+        warm_catalog: bool,
+        refused_raw: &[u8],
+    ) {
         let seed = RestoredAgentBindingFixture::new("initial-control-seed");
         let seed_store = AgentTranscriptStore::new(seed.transcript_root.clone());
         let mut records = seed_store
@@ -2049,8 +2122,9 @@ mod tests {
         request.session = session;
         request.sockets.publish_control = true;
         let store = AgentTranscriptStore::under_config_root(&root);
-        // This is a restart of an existing store, not a cold catalog import.
-        store.initialize(request.created_at_unix_seconds).unwrap();
+        if warm_catalog {
+            store.initialize(request.created_at_unix_seconds).unwrap();
+        }
         let id = request.session.id.to_string();
 
         let refused = &mut records[0];
@@ -2081,7 +2155,8 @@ mod tests {
         assert!(fs::metadata(healthy_archive).unwrap().len() > 2 * 1024 * 1024);
         let archive = store.transcript_path(&refused_cid).unwrap();
         fs::create_dir_all(archive.parent().unwrap()).unwrap();
-        fs::write(&archive, b"torn private fixture row").unwrap();
+        fs::write(&archive, refused_raw).unwrap();
+        assert_eq!(store.catalog_status().migration_complete, warm_catalog);
 
         let (runtime, native, witnesses) = create_metadata_runtime(request).await;
         let witnessed_child = !witnesses.is_empty();
@@ -2140,7 +2215,12 @@ mod tests {
         );
         assert!(completion.service.pending_agent_provider_tasks().is_empty());
         assert!(store.startup_refusal_is_retained(&refused_cid).unwrap());
-        assert_eq!(fs::read(archive).unwrap(), b"torn private fixture row");
+        assert_eq!(fs::read(archive).unwrap(), refused_raw);
+        if !warm_catalog {
+            assert!(!store.catalog_status().migration_complete);
+            assert!(store.catalog_saved_session(&refused_cid).unwrap().is_none());
+            assert!(store.rebuild_catalog(101).is_err());
+        }
         let restored = store.inspect(&row.conversation_id).unwrap();
         assert_eq!(restored.len(), 2);
         assert_eq!(restored[0], row);

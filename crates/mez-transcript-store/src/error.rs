@@ -22,6 +22,7 @@ pub struct TranscriptStoreError {
     kind: TranscriptStoreErrorKind,
     message: String,
     io_kind: Option<io::ErrorKind>,
+    raw_row_decode: bool,
     /// Set when the exact failure happened before any durable write became
     /// visible, so the same immutable original batch may be retried once.
     local_transcript_precommit_retryable: bool,
@@ -36,6 +37,7 @@ impl TranscriptStoreError {
             kind,
             message: message.into(),
             io_kind: None,
+            raw_row_decode: false,
             local_transcript_precommit_retryable: false,
         }
     }
@@ -50,6 +52,16 @@ impl TranscriptStoreError {
 
     pub fn forbidden(message: impl Into<String>) -> Self {
         Self::new(TranscriptStoreErrorKind::Forbidden, message)
+    }
+
+    /// Records that this failure came from decoding an opened raw archive row.
+    pub(super) fn mark_raw_row_decode(mut self) -> Self {
+        self.raw_row_decode = true;
+        self
+    }
+
+    pub(super) fn is_raw_row_decode(&self) -> bool {
+        self.raw_row_decode
     }
 
     /// Prepends one caller-supplied context label to the diagnostic.
@@ -87,6 +99,7 @@ impl TranscriptStoreError {
             kind,
             message: message.into(),
             io_kind,
+            raw_row_decode: false,
             local_transcript_precommit_retryable: false,
         }
     }
@@ -117,6 +130,7 @@ impl From<io::Error> for TranscriptStoreError {
             kind: TranscriptStoreErrorKind::Io,
             message: error.to_string(),
             io_kind: Some(error.kind()),
+            raw_row_decode: false,
             local_transcript_precommit_retryable: false,
         }
     }

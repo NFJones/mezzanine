@@ -1031,6 +1031,20 @@ impl AgentTranscriptStore {
         self.recover_archive_transactions()
     }
 
+    /// Initializes discovery for ordinary Initial startup. A locally omitted
+    /// raw source is returned to the caller for checked binding preservation;
+    /// it is not imported as empty, and a partial import is retried next launch.
+    pub fn initialize_for_initial_startup(
+        &self,
+        now_unix_seconds: u64,
+        eligible: &BTreeSet<&str>,
+    ) -> Result<BTreeMap<String, TranscriptStoreError>> {
+        let refusals =
+            catalog::initialize_with_initial_bindings(self, now_unix_seconds, Some(eligible))?;
+        self.recover_archive_transactions()?;
+        Ok(refusals)
+    }
+
     /// Reconstructs the saved-conversation catalog from retained session files.
     pub fn rebuild_catalog(&self, now_unix_seconds: u64) -> Result<()> {
         catalog::rebuild(self, now_unix_seconds)?;
@@ -3983,6 +3997,16 @@ impl AgentTranscriptStore {
         max_entries: usize,
         max_bytes: u64,
     ) -> Result<Vec<TranscriptEntry>> {
+        self.inspect_recent_raw(conversation_id, max_entries, max_bytes, false)
+    }
+
+    fn inspect_recent_raw(
+        &self,
+        conversation_id: &str,
+        max_entries: usize,
+        max_bytes: u64,
+        strict_utf8: bool,
+    ) -> Result<Vec<TranscriptEntry>> {
         if max_entries == 0 {
             return Ok(Vec::new());
         }
@@ -4020,7 +4044,11 @@ impl AgentTranscriptStore {
         } else {
             &[]
         };
-        let text = String::from_utf8_lossy(tail_bytes);
+        let text = if strict_utf8 {
+            std::borrow::Cow::Borrowed(raw_summary_text(tail_bytes)?)
+        } else {
+            String::from_utf8_lossy(tail_bytes)
+        };
         let lines = text
             .lines()
             .filter(|line| !line.trim().is_empty())
@@ -4306,6 +4334,16 @@ impl AgentTranscriptStore {
     /// unrelated root entries are ignored. Presentation-only metadata is read
     /// as a stream so compressed history is never inflated into one allocation.
     pub(super) fn catalog_migration_candidates(&self) -> Result<Vec<CatalogCandidate>> {
+        self.catalog_migration_candidates_with_initial_bindings(None, &mut BTreeMap::new())
+    }
+
+    /// Runs the same import scan, recording decoder-origin failures only for
+    /// exact Initial bindings or retained refusals. Other errors propagate.
+    pub(super) fn catalog_migration_candidates_with_initial_bindings(
+        &self,
+        eligible: Option<&BTreeSet<&str>>,
+        refusals: &mut BTreeMap<String, TranscriptStoreError>,
+    ) -> Result<Vec<CatalogCandidate>> {
         catalog::note_full_scan();
         let names = self.read_named_sessions_index()?;
         if !self.root.exists() {
@@ -4343,13 +4381,14 @@ impl AgentTranscriptStore {
             let candidate = if !has_transcript && !has_presentation {
                 self.objective_only_catalog_candidate(conversation_id, names.get(conversation_id))?
             } else {
-                self.catalog_candidate_for_payload(
+                let result = self.catalog_candidate_for_payload(
                     conversation_id,
                     has_transcript,
                     has_presentation,
                     CatalogPayloadLayout::Directory,
                     names.get(conversation_id),
-                )?
+                );
+                accept_catalog_import_candidate(self, result, conversation_id, eligible, refusals)?
             };
             if let Some(candidate) = candidate {
                 candidates.insert(conversation_id.to_string(), candidate);
@@ -4367,6 +4406,7 @@ impl AgentTranscriptStore {
                 continue;
             };
             if candidates.contains_key(conversation_id)
+                || refusals.contains_key(conversation_id)
                 || validate_conversation_id(conversation_id).is_err()
             {
                 continue;
@@ -4376,13 +4416,16 @@ impl AgentTranscriptStore {
                 || session_dir
                     .join(SESSION_PRESENTATION_COMPRESSED_FILE_NAME)
                     .is_file();
-            if let Some(candidate) = self.catalog_candidate_for_payload(
+            let result = self.catalog_candidate_for_payload(
                 conversation_id,
                 true,
                 has_presentation,
                 CatalogPayloadLayout::LegacyTsv,
                 names.get(conversation_id),
-            )? {
+            );
+            if let Some(candidate) =
+                accept_catalog_import_candidate(self, result, conversation_id, eligible, refusals)?
+            {
                 candidates.insert(conversation_id.to_string(), candidate);
             }
         }
@@ -4395,6 +4438,7 @@ impl AgentTranscriptStore {
                 continue;
             };
             if candidates.contains_key(conversation_id)
+                || refusals.contains_key(conversation_id)
                 || validate_conversation_id(conversation_id).is_err()
             {
                 continue;
@@ -4418,12 +4462,18 @@ impl AgentTranscriptStore {
         }
 
         for candidate in archived_catalog_candidates(self)? {
+            if refusals.contains_key(&candidate.summary.conversation_id) {
+                continue;
+            }
             candidates
                 .entry(candidate.summary.conversation_id.clone())
                 .or_insert(candidate);
         }
 
         for named in names.values() {
+            if refusals.contains_key(&named.conversation_id) {
+                continue;
+            }
             if let Some(candidate) = candidates.get_mut(&named.conversation_id) {
                 candidate.name = Some(named.name.clone());
                 candidate.named_at_unix_seconds = Some(named.named_at_unix_seconds);
@@ -5504,7 +5554,12 @@ impl AgentTranscriptStore {
         }
         let prefix = self.inspect_initial(conversation_id, DEFAULT_TRANSCRIPT_TAIL_READ_BYTES)?;
         let first = prefix.first();
-        let tail = self.inspect_recent(conversation_id, 64, DEFAULT_TRANSCRIPT_TAIL_READ_BYTES)?;
+        let tail = self.inspect_recent_raw(
+            conversation_id,
+            64,
+            DEFAULT_TRANSCRIPT_TAIL_READ_BYTES,
+            true,
+        )?;
         let Some(last) = tail.last().or(first) else {
             return Ok(None);
         };
@@ -5558,9 +5613,7 @@ impl AgentTranscriptStore {
             .split_inclusive(|byte| *byte == b'\n')
             .filter(|line| line.ends_with(b"\n") && !line.iter().all(u8::is_ascii_whitespace))
             .map(|line| {
-                let line = std::str::from_utf8(line).map_err(|error| {
-                    TranscriptStoreError::invalid_args(format!("transcript is not UTF-8: {error}"))
-                })?;
+                let line = raw_summary_text(line)?;
                 decode_archive_transcript_entry(line.trim_end_matches(['\r', '\n']))
             })
             .collect()
@@ -7249,6 +7302,42 @@ impl AgentTranscriptStore {
             return self.transcript_path_for(conversation_id);
         }
         Ok(self.root.join(format!("{conversation_id}.tsv")))
+    }
+}
+
+/// Decode only the selected raw archive bytes, not metadata or path errors.
+fn raw_summary_text(bytes: &[u8]) -> Result<&str> {
+    std::str::from_utf8(bytes).map_err(|error| {
+        TranscriptStoreError::invalid_args(format!("transcript is not UTF-8: {error}"))
+            .mark_raw_row_decode()
+    })
+}
+
+/// Omit a decoder failure only for a current Initial binding or a retained
+/// refusal from an earlier Initial launch. Neither is usable history.
+fn accept_catalog_import_candidate(
+    store: &AgentTranscriptStore,
+    result: Result<Option<CatalogCandidate>>,
+    conversation: &str,
+    eligible: Option<&BTreeSet<&str>>,
+    refusals: &mut BTreeMap<String, TranscriptStoreError>,
+) -> Result<Option<CatalogCandidate>> {
+    match result {
+        Err(error) if error.is_raw_row_decode() && eligible.is_some() => {
+            let current_binding = eligible.is_some_and(|ids| ids.contains(conversation));
+            let retained = store.startup_refusal_is_retained(conversation)?;
+            if !current_binding && !retained {
+                return Err(error);
+            }
+            refusals.insert(
+                conversation.to_owned(),
+                TranscriptStoreError::invalid_state(
+                    "required transcript archive has malformed rows during catalog import",
+                ),
+            );
+            Ok(None)
+        }
+        result => result,
     }
 }
 

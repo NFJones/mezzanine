@@ -130,7 +130,7 @@ fn startup_preserves_conflicting_receipt_and_later_rows_while_recovering_healthy
     assert!(store.recover_append_receipts().is_err());
     for _ in 0..2 {
         let failures = store
-            .recover_append_receipts_for_startup(&BTreeMap::new())
+            .recover_append_receipts_for_startup(&BTreeMap::new(), BTreeMap::new())
             .unwrap();
         assert_eq!(
             failures.keys().map(String::as_str).collect::<Vec<_>>(),
@@ -151,7 +151,7 @@ fn startup_rejects_unroutable_receipt_inventory() {
     fs::write(store.append_receipt_directory().join("unknown.json"), b"{}").unwrap();
     assert!(
         store
-            .recover_append_receipts_for_startup(&BTreeMap::new())
+            .recover_append_receipts_for_startup(&BTreeMap::new(), BTreeMap::new())
             .is_err()
     );
     fs::remove_dir_all(store.root()).unwrap();
@@ -169,8 +169,9 @@ fn startup_rejects_unknown_name_appearing_after_discovery() {
     let (release, resume) = std::sync::mpsc::channel();
     store.gate_next_receipt_enumeration_for_tests(observed, resume);
     let worker = store.clone();
-    let recovery =
-        std::thread::spawn(move || worker.recover_append_receipts_for_startup(&BTreeMap::new()));
+    let recovery = std::thread::spawn(move || {
+        worker.recover_append_receipts_for_startup(&BTreeMap::new(), BTreeMap::new())
+    });
     observation
         .recv_timeout(std::time::Duration::from_secs(10))
         .unwrap();

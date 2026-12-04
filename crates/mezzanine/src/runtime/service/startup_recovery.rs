@@ -17,6 +17,10 @@ impl RuntimeSessionService {
         store: &AgentTranscriptStore,
         records: Vec<AgentSessionMetadata>,
         check_required_raw: bool,
+        catalog_refusals: std::collections::BTreeMap<
+            String,
+            mez_transcript_store::TranscriptStoreError,
+        >,
     ) -> Result<Vec<AgentSessionMetadata>> {
         let mut required = std::collections::BTreeMap::<&str, u64>::new();
         if check_required_raw {
@@ -29,7 +33,8 @@ impl RuntimeSessionService {
                 }
             }
         }
-        let mut failures = store.recover_append_receipts_for_startup(&required)?;
+        let mut failures =
+            store.recover_append_receipts_for_startup(&required, catalog_refusals)?;
         for record in &records {
             if store.startup_refusal_is_retained(&record.conversation_id)? {
                 failures

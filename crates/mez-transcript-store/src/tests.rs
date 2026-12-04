@@ -5256,6 +5256,79 @@ fn transcript_store_catalog_migration_ignores_root_control_tsv_files() {
     let _ = fs::remove_dir_all(root);
 }
 
+/// An old marker cannot certify a replacement database after a failed import.
+/// The startup hold protects the damaged source even when no pane claims it.
+#[test]
+fn transcript_store_catalog_partial_initial_import_retries_retained_refusal() {
+    let root = temp_root("catalog-partial-initial");
+    let store = AgentTranscriptStore::new(root.clone());
+    store.initialize(100).unwrap();
+    fs::remove_file(store.catalog_path()).unwrap();
+    let healthy = entry("healthy", 1, TranscriptRole::User);
+    fs::write(
+        root.join("healthy.tsv"),
+        format!("{}\n", encode_transcript_entry(&healthy).unwrap()),
+    )
+    .unwrap();
+    let torn = root.join("torn.tsv");
+    fs::write(&torn, b"torn fixture row").unwrap();
+
+    assert!(store.initialize(101).is_err());
+    assert!(!store.catalog_status().migration_complete);
+    let refusals = store
+        .initialize_for_initial_startup(102, &std::collections::BTreeSet::from(["torn"]))
+        .unwrap();
+    assert_eq!(
+        refusals.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["torn"]
+    );
+    store.retain_startup_refusal("torn").unwrap();
+
+    let reopened = AgentTranscriptStore::new(root.clone());
+    let refusals = reopened
+        .initialize_for_initial_startup(103, &Default::default())
+        .unwrap();
+    assert!(refusals.contains_key("torn"));
+    let status = reopened.catalog_status();
+    assert!(status.integrity_ok && !status.migration_complete);
+    assert!(reopened.catalog_saved_session("healthy").unwrap().is_some());
+    assert!(reopened.catalog_saved_session("torn").unwrap().is_none());
+    assert!(reopened.rebuild_catalog(104).is_err());
+    assert_eq!(fs::read(&torn).unwrap(), b"torn fixture row");
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// A valid prefix must not hide invalid UTF-8 in a later row's content.
+#[test]
+fn transcript_store_catalog_refuses_invalid_utf8_in_tail_only() {
+    let root = temp_root("catalog-invalid-tail");
+    fs::create_dir_all(&root).unwrap();
+    let store = AgentTranscriptStore::new(root.clone());
+    let mut first = entry("bad-tail", 1, TranscriptRole::User);
+    first.content = "a".repeat(2 * 1024 * 1024);
+    let mut raw = encode_transcript_entry(&first).unwrap().into_bytes();
+    raw.push(b'\n');
+    let mut second = entry("bad-tail", 2, TranscriptRole::User);
+    second.content = "x".into();
+    let mut tail = encode_transcript_entry(&second).unwrap().into_bytes();
+    assert_eq!(*tail.last().unwrap(), b'x');
+    *tail.last_mut().unwrap() = 0xff;
+    raw.extend(tail);
+    raw.push(b'\n');
+    let path = root.join("bad-tail.tsv");
+    fs::write(&path, &raw).unwrap();
+
+    let refusals = store
+        .initialize_for_initial_startup(100, &std::collections::BTreeSet::from(["bad-tail"]))
+        .unwrap();
+    assert!(refusals.contains_key("bad-tail"));
+    assert!(!store.catalog_status().migration_complete);
+    assert!(store.catalog_saved_session("bad-tail").unwrap().is_none());
+    assert!(store.rebuild_catalog(101).is_err());
+    assert_eq!(fs::read(path).unwrap(), raw);
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// Verifies that transcript TSV escaping preserves newlines and tabs across an
 /// encode/decode round trip.
 #[test]
@@ -5788,6 +5861,10 @@ fn transcript_store_catalog_rejects_future_schema_versions() {
         error.kind(),
         crate::error::TranscriptStoreErrorKind::InvalidState
     );
+    assert!(error.message().contains("newer than supported version 4"));
+    let error = store
+        .initialize_for_initial_startup(101, &Default::default())
+        .unwrap_err();
     assert!(error.message().contains("newer than supported version 4"));
     let connection = Connection::open(store.catalog_path()).unwrap();
     let version: i64 = connection

@@ -62,7 +62,7 @@ pub(super) fn decode_transcript_entry(line: &str) -> Result<TranscriptEntry> {
 pub(super) fn decode_archive_transcript_entry(line: &str) -> Result<TranscriptEntry> {
     #[cfg(any(test, feature = "test-support"))]
     TRANSCRIPT_DECODE_COUNT.with(|count| count.set(count.get().saturating_add(1)));
-    decode_transcript_entry(line)
+    decode_transcript_entry(line).map_err(TranscriptStoreError::mark_raw_row_decode)
 }
 
 #[cfg(any(test, feature = "test-support"))]

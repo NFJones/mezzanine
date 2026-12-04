@@ -22538,6 +22538,11 @@ or required identity state. It MUST also withhold an active binding whose requir
 raw archive is malformed or cannot meet its checkpoint's required frontier after
 checked append recovery. Startup MUST check that frontier before replaying the
 conversation's receipts; an insufficient suffix MUST NOT be appended or settled.
+During first-time catalog import, ordinary Initial startup MAY omit a source
+whose raw rows fail decoding if it belongs to an eligible saved binding or has
+a retained startup refusal. It MUST NOT publish a substitute discovery row or
+mark the partial import complete. Shared catalog failures and strict rebuild
+retain their existing error behavior.
 Lock, shared metadata, and authority failures MUST NOT be classified as raw
 archive refusals. Preflight refusal MUST leave that conversation's bytes
 unchanged; a failed replay MUST retain any original-owned partial publication and

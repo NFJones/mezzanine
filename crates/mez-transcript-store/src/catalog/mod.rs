@@ -11,6 +11,7 @@ mod mutation;
 mod query;
 mod schema;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -124,25 +125,50 @@ pub(super) struct CatalogRecord {
 
 /// Initializes the schema and performs the one-time metadata import.
 pub(super) fn initialize(store: &AgentTranscriptStore, now_unix_seconds: u64) -> Result<()> {
+    initialize_with_initial_bindings(store, now_unix_seconds, None).map(|_| ())
+}
+
+/// Only a first-time import may report omitted active raw sources. Explicit
+/// rebuild and replacement of a damaged shared database remain strict.
+pub(super) fn initialize_with_initial_bindings(
+    store: &AgentTranscriptStore,
+    now_unix_seconds: u64,
+    eligible: Option<&BTreeSet<&str>>,
+) -> Result<BTreeMap<String, TranscriptStoreError>> {
     ensure_root(store)?;
     let _lock = acquire_lock(store)?;
-    let database_existed = catalog_path(store).exists();
+    let database_existed = catalog_path(store).try_exists()?;
+    let marker = migration_marker_path(store);
+    if !database_existed {
+        // Invalidate an orphaned marker before opening (and thereby creating)
+        // the replacement, even if the subsequent import fails or is interrupted.
+        match fs::remove_file(&marker) {
+            Ok(()) => fs::File::open(&store.root)?.sync_all()?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+        }
+    }
     let mut connection = match schema::open_for_initialization(&catalog_path(store))? {
         schema::InitializationOpen::Ready(connection) => connection,
         schema::InitializationOpen::RebuildRequired => {
-            return rebuild_locked(store, now_unix_seconds);
+            rebuild_locked(store, now_unix_seconds)?;
+            return Ok(BTreeMap::new());
         }
     };
     set_catalog_permissions(store)?;
 
-    let migration_required = !migration_marker_path(store).exists() || !database_existed;
-    if migration_required {
-        migration::import(store, &mut connection, now_unix_seconds)?;
-        write_migration_marker(store)?;
+    let mut refusals = BTreeMap::new();
+    if !marker.try_exists()? {
+        let candidates =
+            store.catalog_migration_candidates_with_initial_bindings(eligible, &mut refusals)?;
+        mutation::replace_all(&mut connection, &candidates, now_unix_seconds)?;
         set_catalog_permissions(store)?;
         let _ = quarantine_unrestorable_legacy_subagents(store, &connection)?;
+        if refusals.is_empty() {
+            write_migration_marker(store)?;
+        }
     }
-    Ok(())
+    Ok(refusals)
 }
 
 /// Removes indexed rows whose current version-one child sidecar cannot prove a

@@ -152,24 +152,48 @@ impl RuntimeSessionService {
     /// session id so a fresh daemon or different pane cannot inherit another
     /// session's context automatically.
     pub fn restore_agent_sessions_from_transcript_store(&mut self) -> Result<usize> {
-        self.restore_active_agent_sessions(false)
+        self.restore_active_agent_sessions(false, None, Default::default())
     }
 
     /// Ordinary Initial startup can withhold a binding whose counted raw
     /// history cannot be recovered, while preserving the original checkpoint.
-    pub(crate) fn restore_agent_sessions_for_initial_startup(&mut self) -> Result<usize> {
-        self.restore_active_agent_sessions(true)
+    pub(crate) fn restore_agent_sessions_for_initial_startup(
+        &mut self,
+        captured_records: Option<Vec<AgentSessionMetadata>>,
+        catalog_refusals: std::collections::BTreeMap<
+            String,
+            mez_transcript_store::TranscriptStoreError,
+        >,
+    ) -> Result<usize> {
+        self.restore_active_agent_sessions(true, captured_records, catalog_refusals)
     }
 
-    fn restore_active_agent_sessions(&mut self, check_required_raw: bool) -> Result<usize> {
+    fn restore_active_agent_sessions(
+        &mut self,
+        check_required_raw: bool,
+        captured_records: Option<Vec<AgentSessionMetadata>>,
+        catalog_refusals: std::collections::BTreeMap<
+            String,
+            mez_transcript_store::TranscriptStoreError,
+        >,
+    ) -> Result<usize> {
         self.begin_subagent_cleanup_restore();
         let Some(store) = self.persistence.cloned_transcript_store() else {
             return Ok(0);
         };
         let session_id = self.session.id.as_str().to_string();
         let records = store.load_agent_session_metadata(&session_id)?;
-        let records =
-            self.prepare_startup_transcript_restore(&store, records, check_required_raw)?;
+        if captured_records.is_some_and(|captured| captured != records) {
+            return Err(MezError::conflict(
+                "startup checkpoint changed during catalog import",
+            ));
+        }
+        let records = self.prepare_startup_transcript_restore(
+            &store,
+            records,
+            check_required_raw,
+            catalog_refusals,
+        )?;
         self.restore_agent_sessions_from_records(store, records, true)
     }
 
