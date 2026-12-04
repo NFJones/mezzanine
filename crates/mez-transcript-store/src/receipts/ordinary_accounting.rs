@@ -364,16 +364,17 @@ impl AgentTranscriptStore {
     /// A typed initial receipt reconciles its exact original root before source
     /// selection. No new candidate, native action or unrelated archive is
     /// published. An unsafe partial source remains a local explicit error.
+    /// Returns true when recovery could have changed the checked archive image.
     pub fn recover_accounted_appends_for_replay_locked(
         &self,
         cid: &str,
         lease: &File,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mut receipts = self.read_locked_append_receipts(&[cid])?;
         if !receipts.iter().any(|(_, receipt, _)| {
             receipt.row_accounting.is_some() || receipt.initial_replay_epoch.is_some()
         }) {
-            return Ok(());
+            return Ok(false);
         }
         let claimed = ordinary_receipt_claims(&receipts)?;
         let mut already_complete = receipts
@@ -390,7 +391,7 @@ impl AgentTranscriptStore {
             // Every retained claim was preflighted. The cut permits model I/O
             // omission, not physical receipt settlement or a synthetic ACK.
             // Actual off-actor settlement still validates exact archive bytes.
-            return Ok(());
+            return Ok(false);
         }
         let committed_count = match self.inspect_claimed_transcript_rows_locked(cid, |sequence| {
             claimed.get(&(cid, sequence)).copied()
@@ -428,6 +429,6 @@ impl AgentTranscriptStore {
                 self.settle_prepared_transcript_receipt_locked(&batch, &receipt, lease)?;
             }
         }
-        Ok(())
+        Ok(true)
     }
 }

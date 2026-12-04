@@ -3667,6 +3667,54 @@ impl AgentTranscriptStore {
             }
             Err(error) => return Err(error),
         };
+        Self::merge_checked_transcript_rows(conversation_id, read, pending, committed, stable)
+    }
+
+    /// Selects the current window from the complete checked legacy archive
+    /// captured by the caller under the same lease. No intervening recovery
+    /// may have modified that archive. Stable carriers outside the window
+    /// still participate, exactly as in the streaming Latest reader.
+    pub(super) fn latest_from_checked_legacy_rows_locked(
+        &self,
+        conversation_id: &str,
+        count: usize,
+        pending: &[TranscriptEntry],
+        mut rows: Vec<TranscriptEntry>,
+        stable: &mut crate::StableRecordCapture,
+    ) -> Result<ConversationTranscriptView> {
+        if self.active_delete_pending(conversation_id)? {
+            return Err(TranscriptStoreError::invalid_state(
+                "conversation publication or deletion is incomplete",
+            ));
+        }
+        for row in &rows {
+            stable.observe(row);
+        }
+        let first = rows.len().saturating_sub(count);
+        let rows = if first == 0 {
+            rows
+        } else {
+            // The result can outlive the lease; retain only tail-sized storage.
+            rows.split_off(first)
+        };
+        Self::merge_checked_transcript_rows(
+            conversation_id,
+            ConversationTranscriptRead::Latest(count),
+            pending,
+            rows,
+            Some(stable),
+        )
+    }
+
+    /// Shared exact pending overlap and logical chronology checks. Callers
+    /// must provide a validated contiguous committed interval.
+    fn merge_checked_transcript_rows(
+        conversation_id: &str,
+        read: ConversationTranscriptRead,
+        pending: &[TranscriptEntry],
+        committed: Vec<TranscriptEntry>,
+        stable: Option<&mut crate::StableRecordCapture>,
+    ) -> Result<ConversationTranscriptView> {
         // Each reader above returns a validated contiguous committed interval.
         // Check overlaps by offset and keep only pending-only rows in the index.
         let first_committed = committed.first().map(|row| row.sequence);

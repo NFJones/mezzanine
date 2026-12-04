@@ -257,8 +257,10 @@ impl AgentTranscriptStore {
         let lease = self.acquire_conversation_lock(conversation_id)?;
         self.require_no_startup_refusal(conversation_id)?;
         self.check_replay_compatibility_locked(conversation_id)?;
-        self.validate_terminal_compaction_handoffs_locked(conversation_id)?;
-        self.recover_accounted_appends_for_replay_locked(conversation_id, &lease)?;
+        let mut checked_legacy = self.checked_legacy_handoff_rows_locked(conversation_id)?;
+        if self.recover_accounted_appends_for_replay_locked(conversation_id, &lease)? {
+            checked_legacy = None;
+        }
         let mut replay = self.replay_epoch_snapshot_locked(conversation_id)?;
         let frontier = frontiers
             .frozen
@@ -288,6 +290,16 @@ impl AgentTranscriptStore {
         let mut view = if let Some((view, origins)) = cursor_view {
             settled_pending_origins = origins;
             view
+        } else if let (None, Some((ConversationTranscriptRead::Latest(count), _)), Some(rows)) =
+            (&replay, read, checked_legacy)
+        {
+            self.latest_from_checked_legacy_rows_locked(
+                conversation_id,
+                count,
+                pending,
+                rows,
+                &mut stable,
+            )?
         } else {
             match read {
                 Some((read, required)) => self

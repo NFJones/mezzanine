@@ -317,7 +317,37 @@ impl AgentTranscriptStore {
             }
             Err(error) => return Err(error),
         };
-        for entry in &entries {
+        self.validate_terminal_handoff_rows(conversation_id, &entries)
+    }
+
+    /// Gives canonical replay the same checked rows used for handoff validation.
+    /// If strict chronology cannot be established, keep the historical probe
+    /// and let ordinary recovery and source selection handle the archive.
+    pub(super) fn checked_legacy_handoff_rows_locked(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Option<Vec<TranscriptEntry>>> {
+        if self.has_replay_manifest(conversation_id)? {
+            return Ok(None);
+        }
+        match self.inspect_validated_transcript(conversation_id) {
+            Ok(entries) => {
+                self.validate_terminal_handoff_rows(conversation_id, &entries)?;
+                Ok(Some(entries))
+            }
+            Err(_) => {
+                self.validate_terminal_compaction_handoffs_locked(conversation_id)?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn validate_terminal_handoff_rows(
+        &self,
+        conversation_id: &str,
+        entries: &[TranscriptEntry],
+    ) -> Result<()> {
+        for entry in entries {
             if entry.role != TranscriptRole::System {
                 continue;
             }
@@ -354,7 +384,7 @@ impl AgentTranscriptStore {
             project_terminal_handoff(
                 conversation_id,
                 entry.sequence,
-                &entries,
+                entries,
                 handoff,
                 previous,
                 ProjectionPurpose::SettlementValidation,

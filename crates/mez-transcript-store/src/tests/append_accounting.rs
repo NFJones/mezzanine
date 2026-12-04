@@ -276,7 +276,9 @@ fn ordinary_accounted_cold_replay_recovers_partial_publication_under_one_lease()
             move || {
                 tx.send(
                     cold.conversation_replay_snapshot("original-partial", &[], |_| {
-                        Some((ConversationTranscriptRead::All, true))
+                        // The healthy Latest path can reuse its pre-recovery
+                        // scan; this fixture must instead see the recovered tail.
+                        Some((ConversationTranscriptRead::Latest(2), true))
                     }),
                 )
                 .unwrap()
