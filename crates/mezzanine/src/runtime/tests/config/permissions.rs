@@ -1185,6 +1185,57 @@ fn runtime_project_overlay_read_failure_preserves_installed_layers() {
     assert_eq!(service.config_layers(), expected);
 }
 
+/// Repeated submissions must not mistake a previously rejected overlay for an
+/// already installed one. Fixing the file should allow a fresh submission.
+#[test]
+fn runtime_project_overlay_parse_failure_refuses_each_prompt_until_repaired() {
+    let mut service = test_runtime_service();
+    let primary = service
+        .attach_primary("primary", true, Size::new(100, 40).unwrap(), 120)
+        .unwrap();
+    let root = temp_root("project-overlay-failed-parse");
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::create_dir_all(root.join(".mezzanine")).unwrap();
+    let path = root.join(".mezzanine/config.toml");
+    let valid = format!(
+        "version = {}\n[history]\nlines = 7\n",
+        crate::config::CURRENT_CONFIG_SCHEMA_VERSION
+    );
+    fs::write(&path, "[history\n").unwrap();
+    service.set_pane_current_working_directory("%1".to_string(), root.clone());
+    service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap();
+    let before = service.config_layers().to_vec();
+    let first = service.begin_agent_prompt_history_preparation(primary.clone(), "%1", "first");
+    let second = service.begin_agent_prompt_history_preparation(primary.clone(), "%1", "second");
+    let retained = service.config_layers().to_vec();
+    let rejected_dispatches = service.take_pending_agent_prompt_history_for_tests();
+    // Remove the malformed file before asserting, including on the old path.
+    fs::write(&path, valid).unwrap();
+    let refreshed = service.refresh_project_config_layers_for_pane("%1");
+    fs::remove_dir_all(root).unwrap();
+
+    assert!(
+        first.is_err(),
+        "invalid overlay must refuse the first prompt"
+    );
+    assert!(
+        second.is_err(),
+        "invalid overlay must also refuse unchanged retries"
+    );
+    assert_eq!(retained, before);
+    assert!(rejected_dispatches.is_empty());
+    assert!(refreshed.unwrap() > 0);
+    assert!(
+        service
+            .config_layers()
+            .iter()
+            .any(|layer| layer.path.as_ref() == Some(&path))
+    );
+}
+
 /// A lookup error is not evidence that an overlay has been removed. A
 /// symlink loop gives a deterministic metadata error even when tests run as root.
 #[test]

@@ -392,8 +392,16 @@ impl RuntimeSessionService {
         if self.integration.config_layers() == layers {
             return Ok(0);
         }
+        // Prepare both views before publishing: the structured view also
+        // validates pending-trust overlays that composition skips.
+        let effective = compose_effective_config(&layers)?;
+        let structured = runtime_effective_config_value(&layers)?;
         self.integration.replace_config_layers(layers);
-        let report = self.apply_runtime_config_layers()?;
+        let report = self.apply_prepared_runtime_config(
+            effective,
+            structured,
+            RuntimeConfigAffectedSubsystems::all(),
+        )?;
         Ok(report.applied_layers.len() + report.skipped_layers.len())
     }
 
