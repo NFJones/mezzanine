@@ -43,14 +43,23 @@ impl AgentContext {
     /// Admits original controller-owned task input that immutable publication
     /// can back before its ordinary append settles. Only actual task admission
     /// uses this port; unqualified imported history retains its conservative
-    /// default. Recoverability grants neither task completion nor durability.
-    pub(super) fn append_live_task_source(
-        &mut self,
+    /// default. Failure consumes this unpublished body. Recoverability grants
+    /// neither task completion nor durability.
+    pub(super) fn into_live_task_source(
+        self,
         blocks: Vec<ContextBlock>,
         records: &[(usize, ContextBlockRecord)],
         imported: &[ImportedExecutionEvent],
-    ) -> AgentContextResult<usize> {
-        self.append_imported_source(blocks, records, imported, &[], true)
+    ) -> AgentContextResult<Self> {
+        Self::compose_imported_source(
+            std::borrow::Cow::Owned(self),
+            blocks,
+            records,
+            imported,
+            &[],
+            true,
+        )
+        .map(|(body, _)| body)
     }
 
     /// Imports checked arrivals while preserving explicit original sequence
@@ -90,7 +99,29 @@ impl AgentContext {
         sequences: &[(usize, ContextEventSequence)],
         recoverable: bool,
     ) -> AgentContextResult<usize> {
-        self.validate_durable()?;
+        let (candidate, appended) = Self::compose_imported_source(
+            std::borrow::Cow::Borrowed(self),
+            blocks,
+            records,
+            imported,
+            sequences,
+            recoverable,
+        )?;
+        *self = candidate;
+        Ok(appended)
+    }
+
+    /// Validates both inputs before mutating the candidate. Only callers that
+    /// retain a published original need a rollback clone.
+    fn compose_imported_source(
+        base: std::borrow::Cow<'_, Self>,
+        blocks: Vec<ContextBlock>,
+        records: &[(usize, ContextBlockRecord)],
+        imported: &[ImportedExecutionEvent],
+        sequences: &[(usize, ContextEventSequence)],
+        recoverable: bool,
+    ) -> AgentContextResult<(Self, usize)> {
+        base.validate_durable()?;
         let hints = sequences.iter().copied().collect::<BTreeMap<_, _>>();
         if hints.len() != sequences.len() || hints.keys().any(|index| *index >= blocks.len()) {
             return Err(AgentContextError::new(
@@ -106,9 +137,9 @@ impl AgentContext {
             ));
         }
         let history = Self::import_durable_blocks_with_records(blocks, records, &[])?;
-        let start = self.chronology.len();
+        let start = base.chronology.len();
         let mut ordinals = BTreeMap::<ContextExecutionGroupId, u64>::new();
-        for group in self
+        for group in base
             .chronology
             .iter()
             .filter_map(|event| event.execution_group_id())
@@ -118,7 +149,7 @@ impl AgentContext {
                 AgentContextError::new("imported execution-group ordinal exhausted")
             })?;
         }
-        let mut candidate = self.clone();
+        let mut candidate = base.into_owned();
         for (index, mut event) in history.chronology.into_iter().enumerate() {
             if recoverable {
                 event.recoverable_for_compaction = true;
@@ -154,11 +185,12 @@ impl AgentContext {
         {
             candidate.validate_native_group_source(&group, false)?;
             if !candidate.execution_group_is_observational(&group) {
-                if self
-                    .chronology
+                // Metadata restoration only touched the suffix. This distinct
+                // group's pending protection has not been reconciled yet.
+                if candidate.chronology[..start]
                     .iter()
                     .any(|event| event.execution_group_id() == Some(&group))
-                    && self.execution_group_is_pending(&group)
+                    && candidate.execution_group_is_pending(&group)
                 {
                     candidate.retain_pending_execution_group(&group)?;
                 } else {
@@ -180,8 +212,7 @@ impl AgentContext {
         candidate.rebuild_projections();
         candidate.validate_durable()?;
         let appended = candidate.chronology.len() - start;
-        *self = candidate;
-        Ok(appended)
+        Ok((candidate, appended))
     }
 
     /// Applies metadata only within the selected suffix of an isolated owner.

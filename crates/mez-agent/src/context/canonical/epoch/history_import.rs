@@ -103,7 +103,7 @@ impl ReplayEpochContext {
                 .filter(|(index, _)| (start..end).contains(index))
                 .map(|(_, event)| (*event).clone())
                 .collect::<Vec<_>>();
-            body.append_live_task_source(blocks[start..end].to_vec(), &records, &execution)?;
+            body = body.into_live_task_source(blocks[start..end].to_vec(), &records, &execution)?;
         }
         body.restore_imported_history_sequences(reservations)?;
         let mut owner = Self::new(conversation, body)?;
