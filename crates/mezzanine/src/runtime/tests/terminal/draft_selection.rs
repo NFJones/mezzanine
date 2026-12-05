@@ -2,6 +2,14 @@
 
 use super::*;
 
+/// Draft gestures exercise the runtime copy path, not desktop integration.
+fn draft_selection_service() -> RuntimeSessionService {
+    let mut service = test_runtime_service_with_size(Size::new(80, 24).unwrap());
+    service.set_host_clipboard_for_tests(HostClipboard::new(|_| true, empty_host_clipboard_read));
+    service.set_frame_visibility_for_tests(false, false);
+    service
+}
+
 /// Routes a complete pointer gesture through the host classifier and runtime,
 /// retaining exact client ownership and rebuilding policy between input units.
 fn routed_draft_gesture(
@@ -36,8 +44,7 @@ fn routed_draft_gesture(
 fn runtime_draft_reverse_drag_includes_endpoint_graphemes() {
     for (text, last_row, last_column) in [("abc", 0, 4), ("e\u{301}雪c", 0, 5), ("abc\ndef", 1, 4)]
     {
-        let mut service = test_runtime_service_with_size(Size::new(80, 24).unwrap());
-        service.set_frame_visibility_for_tests(false, false);
+        let mut service = draft_selection_service();
         let primary = service
             .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
             .unwrap();
@@ -84,8 +91,7 @@ fn runtime_draft_reverse_drag_includes_endpoint_graphemes() {
 /// abandoned draft drag.
 #[test]
 fn runtime_draft_release_on_blank_row_ends_gesture() {
-    let mut service = test_runtime_service_with_size(Size::new(80, 24).unwrap());
-    service.set_frame_visibility_for_tests(false, false);
+    let mut service = draft_selection_service();
     let primary = service
         .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
         .unwrap();
@@ -169,8 +175,13 @@ fn runtime_draft_release_on_blank_row_ends_gesture() {
 /// draft bytes and must never submit a provider request or copy UI decoration.
 #[test]
 fn runtime_draft_selection_copies_entered_text_without_moving_log() {
-    let mut service = test_runtime_service_with_size(Size::new(80, 24).unwrap());
-    service.set_frame_visibility_for_tests(false, false);
+    let _guard = TEST_HOST_CLIPBOARD_TEST_LOCK.lock().unwrap();
+    TEST_HOST_CLIPBOARD_WRITES.lock().unwrap().clear();
+    let mut service = draft_selection_service();
+    service.set_host_clipboard_for_tests(HostClipboard::new(
+        record_host_clipboard_copy,
+        empty_host_clipboard_read,
+    ));
     let primary = service
         .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
         .unwrap();
@@ -246,6 +257,10 @@ fn runtime_draft_selection_copies_entered_text_without_moving_log() {
         service.paste_buffers().get("mouse"),
         Some("Exact Draft 雪\nsecond line")
     );
+    assert_eq!(
+        std::mem::take(&mut *TEST_HOST_CLIPBOARD_WRITES.lock().unwrap()),
+        ["Exact Draft 雪\nsecond line"]
+    );
     assert_eq!(service.agent_prompt_inputs_for_tests()["%1"].prompt, draft);
     assert_eq!(
         service
@@ -261,8 +276,7 @@ fn runtime_draft_selection_copies_entered_text_without_moving_log() {
 /// hidden source, preserve selection through resize, and reject changed drafts.
 #[test]
 fn runtime_draft_selection_keyboard_copy_fences_paste_and_edits() {
-    let mut service = test_runtime_service_with_size(Size::new(80, 24).unwrap());
-    service.set_frame_visibility_for_tests(false, false);
+    let mut service = draft_selection_service();
     let primary = service
         .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
         .unwrap();
@@ -336,8 +350,7 @@ fn runtime_draft_selection_keyboard_copy_fences_paste_and_edits() {
 /// cannot inherit it; returning restores its selection without sharing drafts.
 #[test]
 fn runtime_draft_selection_is_client_local_and_word_copy_is_entered_only() {
-    let mut service = test_runtime_service_with_size(Size::new(80, 24).unwrap());
-    service.set_frame_visibility_for_tests(false, false);
+    let mut service = draft_selection_service();
     let first = service
         .attach_primary("first", true, Size::new(80, 24).unwrap(), 120)
         .unwrap();
