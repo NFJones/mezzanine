@@ -28,6 +28,7 @@ async fn async_peer_overlay_refusal_preserves_timer_supervisor_and_mail() {
     qualify_peer_delivery_deferral(Some(OverlayFault::Ambiguous)).await;
     qualify_peer_delivery_deferral(Some(OverlayFault::InvalidAudit)).await;
     qualify_peer_delivery_deferral(Some(OverlayFault::UndefinedPersonality)).await;
+    qualify_peer_delivery_deferral(Some(OverlayFault::EmptyHookCommand)).await;
 }
 
 /// Unlike invalid UTF-8, this file contains valid configuration and fails at
@@ -417,6 +418,7 @@ enum OverlayFault {
     Ambiguous,
     InvalidAudit,
     UndefinedPersonality,
+    EmptyHookCommand,
     Unreadable,
 }
 
@@ -520,6 +522,14 @@ async fn qualify_peer_delivery_deferral(malformed_overlay: Option<OverlayFault>)
                 &overlay,
                 format!(
                     "version = {}\n[agents]\ndefault_personality = \"missing\"\n",
+                    crate::config::CURRENT_CONFIG_SCHEMA_VERSION
+                ),
+            )
+            .unwrap(),
+            OverlayFault::EmptyHookCommand => std::fs::write(
+                &overlay,
+                format!(
+                    "version = {}\n[hooks.empty]\nevent = \"user_prompt_submit\"\ncommand = \"\"\n",
                     crate::config::CURRENT_CONFIG_SCHEMA_VERSION
                 ),
             )

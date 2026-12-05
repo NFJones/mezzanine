@@ -1307,6 +1307,82 @@ fn runtime_project_overlay_personality_refusal_uses_the_failed_reference() {
     assert_eq!(service.session.config_generation, generation);
 }
 
+/// Unrelated hook options do not make an inherited invalid command local.
+#[test]
+fn runtime_project_overlay_hook_refusal_uses_the_failed_command() {
+    for (primary, shared_edit, diagnostic) in [
+        (
+            "\ncommand = ' '",
+            "timeout_ms = 500",
+            "command must not be empty",
+        ),
+        ("", "args = ['example']", "command is required"),
+    ] {
+        qualify_project_overlay_hook_refusal(primary, shared_edit, diagnostic);
+    }
+}
+
+fn qualify_project_overlay_hook_refusal(primary: &str, shared_edit: &str, diagnostic: &str) {
+    use crate::runtime::service::ProjectOverlayRefresh;
+    use crate::security::project::{ProjectTrustStore, TrustDecision};
+
+    let mut service = test_runtime_service();
+    let root = temp_root("project-overlay-hook-refusal");
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::create_dir_all(root.join(".mezzanine")).unwrap();
+    let path = root.join(".mezzanine/config.toml");
+    let mut trust = ProjectTrustStore::default();
+    trust
+        .decide(root.clone(), TrustDecision::Trusted, None)
+        .unwrap();
+    service.set_project_trust_store(trust, None);
+    service.set_pane_current_working_directory("%1".to_string(), root.clone());
+    let overlay = |body: &str| {
+        format!(
+            "version = {}\n[hooks.guard]\n{body}\n",
+            crate::config::CURRENT_CONFIG_SCHEMA_VERSION
+        )
+    };
+    let valid = overlay("command = ':'");
+    fs::write(&path, &valid).unwrap();
+    service
+        .replace_config_layers(vec![
+            ConfigLayer {
+                name: "primary".into(),
+                path: None,
+                format: ConfigFormat::Toml,
+                scope: ConfigScope::Primary,
+                trusted: true,
+                text: overlay(&format!("event = 'user_prompt_submit'{primary}")),
+            },
+            ConfigLayer {
+                name: "project".into(),
+                path: Some(path.clone()),
+                format: ConfigFormat::Toml,
+                scope: ConfigScope::ProjectOverlay,
+                trusted: true,
+                text: valid,
+            },
+        ])
+        .unwrap();
+    let before = service.config_layers().to_vec();
+    let generation = service.session.config_generation;
+    fs::write(&path, overlay("command = '  '")).unwrap();
+    let local = service.refresh_project_config_layers_for_admission("%1");
+    fs::write(&path, overlay(shared_edit)).unwrap();
+    let shared = service.refresh_project_config_layers_for_admission("%1");
+    fs::remove_dir_all(root).unwrap();
+    assert!(matches!(local, Ok(ProjectOverlayRefresh::Refused(error))
+        if error.message().contains("command must not be empty")));
+    match shared {
+        Err(error) => assert!(error.message().contains(diagnostic), "{error}"),
+        Ok(ProjectOverlayRefresh::Refused(error)) => panic!("unexpected local refusal: {error}"),
+        Ok(ProjectOverlayRefresh::Ready(count)) => panic!("unexpected installation: {count}"),
+    }
+    assert_eq!(service.config_layers(), before);
+    assert_eq!(service.session.config_generation, generation);
+}
+
 /// Repeated submissions must not mistake a previously rejected overlay for an
 /// already installed one. Fixing the file should allow a fresh submission.
 #[test]

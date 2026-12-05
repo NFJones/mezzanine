@@ -35,7 +35,7 @@ use super::{
     runtime_terminal_shell_output_preview_lines_from_config, runtime_terminal_term_from_config,
 };
 use crate::runtime::config::{
-    AuditOptionField, PaneSpawnPolicy, instruction_context_max_bytes_from_config,
+    AuditOptionField, HookConfigStage, PaneSpawnPolicy, instruction_context_max_bytes_from_config,
     runtime_pane_spawn_directory_policy_from_config, runtime_pane_spawn_view_policy_from_config,
     runtime_subagent_name_mode_from_config, runtime_validate_audit_options,
 };
@@ -51,6 +51,7 @@ enum RuntimeOptionSource<'a> {
     Profile(&'a str),
     DefaultProfile,
     MissingProfile(String),
+    Hook(&'a str, HookConfigStage),
 }
 
 impl RuntimeOptionSource<'_> {
@@ -64,6 +65,7 @@ impl RuntimeOptionSource<'_> {
         match self {
             Self::Audit(field) => field.is_inherited(candidate, shared),
             Self::Profile(id) => profile(candidate, id) == profile(shared, id),
+            Self::Hook(id, stage) => stage.is_inherited(id, candidate, shared),
             Self::DefaultProfile => candidate.pointer(default_path) == shared.pointer(default_path),
             Self::MissingProfile(id) => {
                 candidate.pointer(default_path) == shared.pointer(default_path)
@@ -109,6 +111,8 @@ fn validate_project_runtime_options(structured: &serde_json::Value) -> RuntimeOp
     runtime_validate_audit_options(structured)
         .map_err(|(field, error)| (RuntimeOptionSource::Audit(field), Box::new(error)))?;
     runtime_agent_personalities(structured)?;
+    runtime_hook_definitions_from_config(structured)
+        .map_err(|(id, (stage, error))| (RuntimeOptionSource::Hook(id, stage), error))?;
     Ok(())
 }
 
@@ -1080,8 +1084,9 @@ impl RuntimeSessionService {
             self.clear_provider_model_catalog_cache();
         }
         if affected.hooks {
-            self.integration
-                .replace_hook_definitions(runtime_hook_definitions_from_config(&structured)?);
+            let hooks = runtime_hook_definitions_from_config(&structured)
+                .map_err(|(_, (_, error))| *error)?;
+            self.integration.replace_hook_definitions(hooks);
         }
         let mut blacklisted = Vec::new();
         if affected.mcp {

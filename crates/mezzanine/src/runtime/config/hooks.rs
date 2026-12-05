@@ -265,57 +265,152 @@ pub(crate) fn runtime_mcp_error_code(error: &MezError) -> &'static str {
     }
 }
 
-/// Runs the runtime hook definitions from config operation for this subsystem.
-///
-/// The function keeps parsing, state changes, and error propagation in
-/// the owning module so callers receive typed results instead of relying
-/// on duplicated control-flow logic.
-pub(crate) fn runtime_hook_definitions_from_config(root: &Value) -> Result<Vec<HookDefinition>> {
+/// Identifies the inputs to one failed hook validation stage.
+#[derive(Clone, Copy)]
+pub(in crate::runtime) enum HookConfigStage {
+    Object,
+    Events,
+    Arguments,
+    MissingCommand,
+    InvocationKind,
+    Matchers,
+    FailurePolicy,
+    Definition,
+}
+
+impl HookConfigStage {
+    /// Compare only the inputs that determine this failure. In particular,
+    /// timeout and other non-validated metadata do not change a bad command.
+    pub(in crate::runtime) fn is_inherited(
+        self,
+        id: &str,
+        candidate: &Value,
+        shared: &Value,
+    ) -> bool {
+        let candidate = candidate.get("hooks").and_then(|hooks| hooks.get(id));
+        let shared = shared.get("hooks").and_then(|hooks| hooks.get(id));
+        if matches!(self, Self::Object) {
+            return candidate == shared;
+        }
+        let (Some(candidate), Some(shared)) = (
+            candidate.and_then(Value::as_object),
+            shared.and_then(Value::as_object),
+        ) else {
+            return false;
+        };
+        let same = |keys: &[&str]| {
+            keys.iter()
+                .all(|key| candidate.get(*key) == shared.get(*key))
+        };
+        if matches!(self, Self::Events) {
+            return same(&["event", "events"])
+                && runtime_hook_events_from_config(id, shared).is_err();
+        }
+        if !runtime_hook_events_from_config(id, shared).is_ok_and(|events| !events.is_empty()) {
+            return false;
+        }
+        match self {
+            Self::Arguments => same(&["args"]),
+            Self::MissingCommand => {
+                runtime_json_string(shared.get("program")).is_none()
+                    && runtime_json_string(shared.get("command")).is_none()
+            }
+            Self::InvocationKind => {
+                runtime_json_string(shared.get("program")).is_none()
+                    && runtime_json_string(shared.get("command")).is_some()
+                    && same(&["kind"])
+            }
+            Self::Matchers => same(&["match", "matches"]),
+            Self::FailurePolicy => same(&["on_failure"]),
+            Self::Definition => {
+                match (
+                    runtime_hook_invocation_from_config(id, candidate),
+                    runtime_hook_invocation_from_config(id, shared),
+                ) {
+                    (Ok(candidate), Ok(shared)) => {
+                        use HookInvocation::{FocusedShell, Program};
+                        match (candidate, shared) {
+                            (Program { command: a, .. }, Program { command: b, .. })
+                            | (FocusedShell { command: a }, FocusedShell { command: b }) => {
+                                id.is_empty() || a == b
+                            }
+                            _ => id.is_empty(),
+                        }
+                    }
+                    _ => false,
+                }
+            }
+            Self::Object | Self::Events => false,
+        }
+    }
+}
+
+type HookConfigError = (HookConfigStage, Box<MezError>);
+
+/// Materializes the merged hooks, retaining the exact failed hook and stage.
+pub(crate) fn runtime_hook_definitions_from_config(
+    root: &Value,
+) -> std::result::Result<Vec<HookDefinition>, (&str, HookConfigError)> {
     let mut definitions = Vec::new();
     let Some(hooks) = runtime_json_object(root, "hooks") else {
         return Ok(definitions);
     };
 
     for (hook_id, value) in hooks {
-        let Some(object) = value.as_object() else {
-            return Err(MezError::config(format!(
-                "hooks.{hook_id} must be an object"
-            )));
-        };
-        let events = runtime_hook_events_from_config(hook_id, object)?;
-        if events.is_empty() {
-            continue;
-        }
-        let invocation = runtime_hook_invocation_from_config(hook_id, object)?;
-        let enabled = runtime_json_bool(object.get("enabled")).unwrap_or(true);
-        let required = runtime_json_bool(object.get("required")).unwrap_or(false);
-        let agent_hook = runtime_json_bool(object.get("agent_hook")).unwrap_or(false);
-        let matcher_groups = runtime_hook_matcher_groups_from_config(hook_id, object)?;
-        let timeout_ms = runtime_json_u64(object.get("timeout_ms")).or_else(|| {
-            runtime_json_u64(object.get("timeout_sec")).map(|seconds| seconds.saturating_mul(1000))
-        });
-        let on_failure = runtime_json_string(object.get("on_failure"))
-            .map(runtime_hook_on_failure_from_config)
-            .transpose()?;
-
-        for event in events {
-            let definition = HookDefinition {
-                id: hook_id.clone(),
-                event,
-                invocation: invocation.clone(),
-                enabled,
-                required,
-                agent_hook,
-                matcher_groups: matcher_groups.clone(),
-                timeout_ms,
-                on_failure,
-            };
-            definition.validate()?;
-            definitions.push(definition);
-        }
+        append_runtime_hook_definitions(&mut definitions, hook_id, value)
+            .map_err(|error| (hook_id.as_str(), error))?;
     }
-
     Ok(definitions)
+}
+
+/// Materialize one merged hook entry without installing or invoking it.
+fn append_runtime_hook_definitions(
+    definitions: &mut Vec<HookDefinition>,
+    hook_id: &str,
+    value: &Value,
+) -> std::result::Result<(), HookConfigError> {
+    use HookConfigStage as Stage;
+
+    let at = |stage| move |error| (stage, Box::new(error));
+    let object = value.as_object().ok_or_else(|| {
+        at(Stage::Object)(MezError::config(format!(
+            "hooks.{hook_id} must be an object"
+        )))
+    })?;
+    let events = runtime_hook_events_from_config(hook_id, object).map_err(at(Stage::Events))?;
+    if events.is_empty() {
+        return Ok(());
+    }
+    let invocation = runtime_hook_invocation_from_config(hook_id, object)?;
+    let enabled = runtime_json_bool(object.get("enabled")).unwrap_or(true);
+    let required = runtime_json_bool(object.get("required")).unwrap_or(false);
+    let agent_hook = runtime_json_bool(object.get("agent_hook")).unwrap_or(false);
+    let matcher_groups =
+        runtime_hook_matcher_groups_from_config(hook_id, object).map_err(at(Stage::Matchers))?;
+    let timeout_ms = runtime_json_u64(object.get("timeout_ms")).or_else(|| {
+        runtime_json_u64(object.get("timeout_sec")).map(|seconds| seconds.saturating_mul(1000))
+    });
+    let on_failure = runtime_json_string(object.get("on_failure"))
+        .map(runtime_hook_on_failure_from_config)
+        .transpose()
+        .map_err(at(Stage::FailurePolicy))?;
+
+    for event in events {
+        let definition = HookDefinition {
+            id: hook_id.to_owned(),
+            event,
+            invocation: invocation.clone(),
+            enabled,
+            required,
+            agent_hook,
+            matcher_groups: matcher_groups.clone(),
+            timeout_ms,
+            on_failure,
+        };
+        definition.validate().map_err(at(Stage::Definition))?;
+        definitions.push(definition);
+    }
+    Ok(())
 }
 
 /// Runs the runtime hook matcher groups from config operation for this subsystem.
@@ -504,11 +599,13 @@ pub(super) fn runtime_hook_events_from_config(
 /// The function keeps parsing, state changes, and error propagation in
 /// the owning module so callers receive typed results instead of relying
 /// on duplicated control-flow logic.
-pub(super) fn runtime_hook_invocation_from_config(
+fn runtime_hook_invocation_from_config(
     hook_id: &str,
     object: &serde_json::Map<String, Value>,
-) -> Result<HookInvocation> {
-    let args = runtime_json_string_array(object.get("args"))?.unwrap_or_default();
+) -> std::result::Result<HookInvocation, HookConfigError> {
+    let args = runtime_json_string_array(object.get("args"))
+        .map_err(|error| (HookConfigStage::Arguments, Box::new(error)))?
+        .unwrap_or_default();
     if let Some(program) = runtime_json_string(object.get("program")) {
         return Ok(HookInvocation::Program {
             command: program.to_string(),
@@ -516,9 +613,12 @@ pub(super) fn runtime_hook_invocation_from_config(
         });
     }
     let Some(command) = runtime_json_string(object.get("command")) else {
-        return Err(MezError::config(format!(
-            "hooks.{hook_id}.program or hooks.{hook_id}.command is required"
-        )));
+        return Err((
+            HookConfigStage::MissingCommand,
+            Box::new(MezError::config(format!(
+                "hooks.{hook_id}.program or hooks.{hook_id}.command is required"
+            ))),
+        ));
     };
     match runtime_json_string(object.get("kind")) {
         Some("program") => Ok(HookInvocation::Program {
@@ -530,9 +630,12 @@ pub(super) fn runtime_hook_invocation_from_config(
                 command: command.to_string(),
             })
         }
-        Some(kind) => Err(MezError::config(format!(
-            "hooks.{hook_id}.kind must be program, shell, or focused_shell; got {kind}"
-        ))),
+        Some(kind) => Err((
+            HookConfigStage::InvocationKind,
+            Box::new(MezError::config(format!(
+                "hooks.{hook_id}.kind must be program, shell, or focused_shell; got {kind}"
+            ))),
+        )),
     }
 }
 

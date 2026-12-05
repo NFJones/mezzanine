@@ -80,7 +80,7 @@ pub(crate) use frames::{
     runtime_window_frames_enabled_from_config,
 };
 pub(super) use hooks::{
-    runtime_agent_turn_start_hook_payload, runtime_hook_definitions_from_config,
+    HookConfigStage, runtime_agent_turn_start_hook_payload, runtime_hook_definitions_from_config,
     runtime_hook_target_pane_id, runtime_marker_for_action, runtime_mcp_error_code,
     runtime_permission_decision_hook_payload, runtime_permission_request_hook_payload,
     runtime_post_mcp_hook_payload, runtime_post_shell_hook_payload, runtime_pre_mcp_hook_payload,
