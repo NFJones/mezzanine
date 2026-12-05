@@ -92,7 +92,10 @@ pub(crate) use iroh::{
     runtime_iroh_transport_policy_from_config,
 };
 pub(super) use key_preset::{runtime_active_key_preset, runtime_key_preset_definition_from_value};
-pub(super) use mcp::runtime_mcp_registry_from_config;
+pub(super) use mcp::{
+    runtime_mcp_registry_from_config, runtime_mcp_transport_args_are_inherited,
+    runtime_validate_mcp_transport_args,
+};
 pub(super) use model::{
     RUNTIME_LATENCY_PREFERENCES, runtime_model_command_args, runtime_model_override_scope_for_args,
     runtime_model_override_scope_name, runtime_model_profile_display,

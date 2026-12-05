@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use mez_agent::mcp::{McpApprovalSetting, McpExternalCapability, McpServerConfig, McpServerKind};
+use mez_agent::mcp::{McpApprovalSetting, McpExternalCapability, McpServerConfig};
 use serde_json::Value;
 
 use crate::error::{MezError, Result};
@@ -17,6 +17,57 @@ use super::{
     runtime_json_bool, runtime_json_object, runtime_json_string, runtime_json_string_array,
     runtime_json_string_map, runtime_json_u64,
 };
+
+fn validate_mcp_transport_args(id: &str, http: bool, args: &[String]) -> Result<()> {
+    if http && !args.is_empty() {
+        return Err(MezError::config(format!(
+            "mcp_servers.{id}.args is only valid for stdio transport"
+        )));
+    }
+    Ok(())
+}
+
+/// Detect transport argument conflicts without constructing a live registry.
+/// Other option diagnostics remain owned by the registry parser.
+pub(in crate::runtime) fn runtime_validate_mcp_transport_args(
+    root: &Value,
+) -> std::result::Result<(), (&str, Box<MezError>)> {
+    if let Some(servers) = runtime_json_object(root, "mcp_servers") {
+        for (id, server) in servers {
+            if let Ok(Some(args)) = runtime_json_string_array(server.get("args")) {
+                validate_mcp_transport_args(
+                    id,
+                    runtime_json_string(server.get("url")).is_some(),
+                    &args,
+                )
+                .map_err(|error| (id.as_str(), Box::new(error)))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The URL's presence selects HTTP; its address and unrelated server settings
+/// do not determine whether these exact stdio arguments conflict with it.
+pub(in crate::runtime) fn runtime_mcp_transport_args_are_inherited(
+    id: &str,
+    candidate: &Value,
+    shared: &Value,
+) -> bool {
+    let Some(candidate) = candidate
+        .get("mcp_servers")
+        .and_then(|servers| servers.get(id))
+    else {
+        return false;
+    };
+    let Some(shared) = shared
+        .get("mcp_servers")
+        .and_then(|servers| servers.get(id))
+    else {
+        return false;
+    };
+    runtime_json_string(shared.get("url")).is_some() && candidate.get("args") == shared.get("args")
+}
 
 /// Runs the runtime mcp registry from config operation for this subsystem.
 ///
@@ -36,8 +87,9 @@ pub(crate) fn runtime_mcp_registry_from_config(root: &Value) -> Result<McpRegist
         };
         let name = runtime_json_string(server.get("name")).unwrap_or(server_id);
         let args = runtime_json_string_array(server.get("args"))?.unwrap_or_default();
-        let has_stdio_args = !args.is_empty();
-        let mut config = if let Some(url) = runtime_json_string(server.get("url")) {
+        let url = runtime_json_string(server.get("url"));
+        validate_mcp_transport_args(server_id, url.is_some(), &args)?;
+        let mut config = if let Some(url) = url {
             McpServerConfig::streamable_http(server_id, name, url)
         } else {
             let command = runtime_json_string(server.get("command")).ok_or_else(|| {
@@ -49,11 +101,6 @@ pub(crate) fn runtime_mcp_registry_from_config(root: &Value) -> Result<McpRegist
         };
         if let Some(enabled) = runtime_json_bool(server.get("enabled")) {
             config.enabled = enabled;
-        }
-        if config.kind == McpServerKind::Http && has_stdio_args {
-            return Err(MezError::config(format!(
-                "mcp_servers.{server_id}.args is only valid for stdio transport"
-            )));
         }
         config.env = runtime_json_string_map(server.get("env"))?.unwrap_or_default();
         config.env_vars = runtime_json_string_array(server.get("env_vars"))?.unwrap_or_default();

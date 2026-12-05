@@ -29,6 +29,7 @@ async fn async_peer_overlay_refusal_preserves_timer_supervisor_and_mail() {
     qualify_peer_delivery_deferral(Some(OverlayFault::InvalidAudit)).await;
     qualify_peer_delivery_deferral(Some(OverlayFault::UndefinedPersonality)).await;
     qualify_peer_delivery_deferral(Some(OverlayFault::EmptyHookCommand)).await;
+    qualify_peer_delivery_deferral(Some(OverlayFault::ConflictingMcpTransport)).await;
 }
 
 /// Unlike invalid UTF-8, this file contains valid configuration and fails at
@@ -419,6 +420,7 @@ enum OverlayFault {
     InvalidAudit,
     UndefinedPersonality,
     EmptyHookCommand,
+    ConflictingMcpTransport,
     Unreadable,
 }
 
@@ -530,6 +532,14 @@ async fn qualify_peer_delivery_deferral(malformed_overlay: Option<OverlayFault>)
                 &overlay,
                 format!(
                     "version = {}\n[hooks.empty]\nevent = \"user_prompt_submit\"\ncommand = \"\"\n",
+                    crate::config::CURRENT_CONFIG_SCHEMA_VERSION
+                ),
+            )
+            .unwrap(),
+            OverlayFault::ConflictingMcpTransport => std::fs::write(
+                &overlay,
+                format!(
+                    "version = {}\n[mcp_servers.fixture]\nurl = \"http://127.0.0.1:1/mcp\"\nargs = [\"fixture\"]\n",
                     crate::config::CURRENT_CONFIG_SCHEMA_VERSION
                 ),
             )
