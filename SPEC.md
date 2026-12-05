@@ -5476,6 +5476,9 @@ agent screen. Divider-drag replay MAY be coalesced, but MUST remain agent-only.
 Snapshot-only presentation histories MAY retain ordinary terminal-cell resize
 behavior. Replay during reconstruction MUST NOT append duplicate durable
 presentation records.
+If an ordinary presentation append fails, resize MUST retain the affected live
+screen rather than replace it with an incomplete durable log. A later append's
+success is not proof that the earlier output was saved.
 When the agent runs a shell command, Mezzanine MUST render the MAAP shell
 action's concise summary and exact command preview before dispatch. The exact
 command preview MUST be visible in normal mode, MUST account for the pane's

@@ -338,6 +338,158 @@ fn runtime_agent_resize_projection_waits_for_presentation_persistence() {
     );
 }
 
+/// A failed adapter write must not make an older durable prefix authoritative
+/// over a screen that already contains the accepted presentation entry.
+#[test]
+fn runtime_agent_resize_keeps_visible_output_after_presentation_write_failure() {
+    assert_resize_after_presentation_write_failure(false);
+}
+
+/// A delayed failure must not fence a replacement screen with the same CID.
+#[test]
+fn runtime_agent_resize_ignores_failed_write_from_replaced_screen() {
+    assert_resize_after_presentation_write_failure(true);
+}
+
+fn assert_resize_after_presentation_write_failure(replace_screen: bool) {
+    let root = temp_root("agent-resize-failed-presentation");
+    let mut service = test_runtime_service();
+    let store = AgentTranscriptStore::new(root.clone());
+    service.set_agent_transcript_store(store.clone());
+    let conversation_id = service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap()
+        .session_id
+        .clone();
+    service
+        .append_agent_assistant_text_to_terminal_buffer("%1", "DURABLEPREFIX")
+        .unwrap();
+    let path = store.presentation_path(&conversation_id).unwrap();
+    assert!(path.is_file());
+    service.persistence.enable_transcript_adapter();
+    service
+        .append_agent_assistant_text_to_terminal_buffer("%1", "VISIBLETAIL")
+        .unwrap();
+
+    service
+        .apply_pane_resize_completion_event("%1", Size::new(20, 12).unwrap())
+        .unwrap();
+    assert!(
+        service
+            .take_agent_presentation_resize_work("%1")
+            .unwrap()
+            .is_none()
+    );
+    let writes = service
+        .drain_transcript_persistence_transition()
+        .side_effects;
+    let (entries, screen_owner) = writes
+        .iter()
+        .find_map(|effect| match effect {
+            RuntimeSideEffect::PersistPresentationEntries {
+                entries,
+                path: destination,
+                screen_owner,
+                ..
+            } if destination == &path => Some((entries.len(), screen_owner.unwrap())),
+            _ => None,
+        })
+        .expect("ordinary append should reach the persistence adapter");
+    if replace_screen {
+        let size = Size::new(20, 12).unwrap();
+        service.set_agent_pane_screen(
+            "%1",
+            &conversation_id,
+            TerminalScreen::new(size, 10).unwrap(),
+        );
+        service
+            .apply_pane_resize_completion_event("%1", size)
+            .unwrap();
+    }
+    service
+        .apply_persistence_transition(crate::runtime::PersistenceEvent::PresentationFailed {
+            conversation_id,
+            path,
+            entries,
+            screen_owners: vec![screen_owner],
+            error: "fixture: append failed before publication".into(),
+        })
+        .unwrap();
+    let work = service.take_agent_presentation_resize_work("%1").unwrap();
+    let replayed = work.is_some_and(|work| {
+        let result = RuntimeSessionService::build_agent_presentation_resize(work)
+            .unwrap()
+            .expect("the durable prefix should build a resize candidate");
+        service
+            .apply_agent_presentation_resize_result(result)
+            .unwrap()
+    });
+    let text = service
+        .agent_pane_screen("%1")
+        .unwrap()
+        .normal_content_lines()
+        .join("\n");
+    drop(service);
+    fs::remove_dir_all(root).unwrap();
+    assert!(text.contains("DURABLEPREFIX"), "{text}");
+    assert_eq!(replayed, replace_screen);
+    assert_eq!(text.contains("VISIBLETAIL"), !replace_screen, "{text}");
+}
+
+/// A later successful write cannot acknowledge an earlier failed occurrence.
+#[test]
+fn runtime_agent_resize_keeps_visible_output_after_synchronous_append_failure() {
+    let root = temp_root("agent-resize-failed-sync-presentation");
+    let mut service = test_runtime_service();
+    let store = AgentTranscriptStore::new(root.clone());
+    service.set_agent_transcript_store(store.clone());
+    let conversation_id = service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap()
+        .session_id
+        .clone();
+    service
+        .append_agent_assistant_text_to_terminal_buffer("%1", "DURABLEPREFIX")
+        .unwrap();
+    let path = store.presentation_path(&conversation_id).unwrap();
+    let backup = root.join("presentation-prefix");
+    fs::rename(&path, &backup).unwrap();
+    fs::create_dir(&path).unwrap();
+    service
+        .append_agent_assistant_text_to_terminal_buffer("%1", "VISIBLETAIL")
+        .unwrap();
+    fs::remove_dir(&path).unwrap();
+    fs::rename(&backup, &path).unwrap();
+    service
+        .append_agent_assistant_text_to_terminal_buffer("%1", "LATERDURABLE")
+        .unwrap();
+    let durable = store.inspect_presentation(&conversation_id).unwrap();
+    assert_eq!(durable.len(), 2);
+    assert_eq!(durable[1].source_text.as_deref(), Some("LATERDURABLE"));
+    service
+        .apply_pane_resize_completion_event("%1", Size::new(20, 12).unwrap())
+        .unwrap();
+    let no_replay = service
+        .take_agent_presentation_resize_work("%1")
+        .unwrap()
+        .is_none();
+    let text = service
+        .agent_pane_screen("%1")
+        .unwrap()
+        .normal_content_lines()
+        .join("\n");
+    drop(service);
+    fs::remove_dir_all(root).unwrap();
+    assert!(
+        no_replay,
+        "the failed occurrence still lacks an acknowledgement"
+    );
+    assert_eq!(text.matches("VISIBLETAIL").count(), 1, "{text}");
+    assert!(text.contains("LATERDURABLE"), "{text}");
+}
+
 /// Verifies width snapshots obey fixed entry and memory bounds, evict the
 /// least-recently-used widths, and continue reusing decoded durable source.
 #[test]

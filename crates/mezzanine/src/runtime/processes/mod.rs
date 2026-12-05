@@ -148,6 +148,10 @@ pub(crate) struct AgentPaneScreen {
     conversation_id: String,
     /// Runtime-owned monotonic lineage advanced on every screen mutation.
     lineage: u64,
+    /// Initial lineage, stable through edits and cell resize but not replacement.
+    incarnation: u64,
+    /// At least one visible ordinary entry lacks durable acknowledgement.
+    ordinary_presentation_write_failed: bool,
     /// Independently retained terminal state for agent presentation.
     screen: TerminalScreen,
 }

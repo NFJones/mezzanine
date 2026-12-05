@@ -680,6 +680,7 @@ fn qualify_peer_presentation_restart_timing(
             conversation_id: conversation_id.clone(),
             path,
             entries: entries.len(),
+            screen_owners: Vec::new(),
             error: "injected presentation write failure".to_string(),
         })
         .unwrap();
@@ -944,6 +945,7 @@ fn qualify_peer_presentation_restart_timing(
                                     conversation_id: conversation_id.clone(),
                                     path,
                                     entries: entries.len(),
+                                    screen_owners: Vec::new(),
                                     error: "injected restarted presentation failure".to_string(),
                                 },
                             )
@@ -1373,6 +1375,7 @@ fn runtime_partial_presentation_drain_defers_and_deduplicates_receipt_retry() {
             conversation_id: conversation_id.clone(),
             path: first_path,
             entries: first_entries.len(),
+            screen_owners: Vec::new(),
             error: "injected first presentation failure".to_string(),
         })
         .unwrap();
@@ -1454,6 +1457,7 @@ fn runtime_partial_presentation_drain_defers_and_deduplicates_receipt_retry() {
             conversation_id: conversation_id.clone(),
             path: retry_path,
             entries: retry_entries.len(),
+            screen_owners: Vec::new(),
             error: "injected repeated presentation failure".to_string(),
         })
         .unwrap();

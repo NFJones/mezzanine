@@ -402,8 +402,12 @@ impl RuntimeSessionService {
                 conversation_id,
                 path,
                 entries,
+                screen_owners,
                 error,
             } => {
+                if !screen_owners.is_empty() {
+                    self.mark_ordinary_presentation_write_failed(&conversation_id, &screen_owners);
+                }
                 let conversation_clear = self
                     .persistence
                     .finish_presentation_write(&conversation_id, entries);

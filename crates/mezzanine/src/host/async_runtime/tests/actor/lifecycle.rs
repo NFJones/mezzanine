@@ -392,6 +392,7 @@ async fn async_actor_peer_presentation_retry_timer_waits_for_write_and_settles()
                 conversation_id: conversation_id.clone(),
                 path,
                 entries: entries.len(),
+                screen_owners: Vec::new(),
                 error: "injected write failure".to_string(),
             },
         ));

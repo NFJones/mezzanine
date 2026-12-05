@@ -1493,7 +1493,9 @@ where
                     store,
                     path,
                     mut entries,
+                    screen_owner,
                 } => {
+                    let mut screen_owners = screen_owner.into_iter().collect::<Vec<_>>();
                     while matches!(
                         effects.peek(),
                         Some((RuntimeSideEffect::PersistPresentationEntries {
@@ -1507,6 +1509,7 @@ where
                         let Some((
                             RuntimeSideEffect::PersistPresentationEntries {
                                 entries: next_entries,
+                                screen_owner: next_screen_owner,
                                 ..
                             },
                             _,
@@ -1515,6 +1518,11 @@ where
                             unreachable!("peeked presentation effect must remain compatible");
                         };
                         entries.extend(next_entries);
+                        if let Some(owner) = next_screen_owner
+                            && !screen_owners.contains(&owner)
+                        {
+                            screen_owners.push(owner);
+                        }
                     }
                     let conversation_id = entries
                         .first()
@@ -1541,6 +1549,7 @@ where
                                     conversation_id,
                                     path,
                                     entries: entry_count,
+                                    screen_owners,
                                     error: error.message().to_string(),
                                 },
                             ));

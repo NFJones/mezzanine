@@ -771,8 +771,10 @@ pub enum PersistenceEvent {
         conversation_id: String,
         /// Destination path the worker attempted to write.
         path: PathBuf,
-        /// Number of presentation entries settled by this failure.
+        /// Number of entries no longer in flight; not a durability receipt.
         entries: usize,
+        /// Original live screens whose ordinary rows lack acknowledgement.
+        screen_owners: Vec<u64>,
         /// Human-readable write failure.
         error: String,
     },
@@ -1325,6 +1327,8 @@ pub enum RuntimeSideEffect {
         store: AgentTranscriptStore,
         /// Destination presentation file used for diagnostics.
         path: PathBuf,
+        /// Original live screen for ordinary output; peer receipts recover separately.
+        screen_owner: Option<u64>,
         /// Unsequenced entries to append in actor enqueue order.
         entries: Vec<crate::storage::transcript::AgentPresentationEntry>,
     },

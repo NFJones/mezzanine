@@ -1206,11 +1206,13 @@ async fn async_persistence_side_effect_service_batches_adjacent_presentations() 
                     RuntimeSideEffect::PersistPresentationEntries {
                         store: store.clone(),
                         path: path.clone(),
+                        screen_owner: None,
                         entries: vec![presentation("turn-1", 10)],
                     },
                     RuntimeSideEffect::PersistPresentationEntries {
                         store: store.clone(),
                         path: path.clone(),
+                        screen_owner: None,
                         entries: vec![presentation("turn-2", 11)],
                     },
                 ])
@@ -1246,6 +1248,100 @@ async fn async_persistence_side_effect_service_batches_adjacent_presentations() 
     let ((), exit) = tokio::join!(client, actor.run());
     assert!(exit.commands_processed >= 4);
     let _ = std::fs::remove_dir_all(root);
+}
+
+/// The ordered worker must carry the live screen owner across coalescing and
+/// failure so an older durable prefix cannot replace the accepted output.
+#[tokio::test(flavor = "current_thread")]
+async fn async_failed_presentation_batch_fences_live_resize() {
+    let root = std::env::temp_dir().join(format!(
+        "mez-presentation-failure-{}",
+        crate::storage::token_usage::new_token_usage_event_id()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let store = AgentTranscriptStore::new(root.clone());
+    let mut service = test_service_with_event_log();
+    service.set_agent_transcript_store(store.clone());
+    let conversation = service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap()
+        .session_id
+        .clone();
+    service
+        .append_agent_assistant_text_to_terminal_buffer("%1", "DURABLEPREFIX")
+        .unwrap();
+    let path = store.presentation_path(&conversation).unwrap();
+    let backup = root.join("prefix-backup");
+    std::fs::rename(&path, &backup).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    service.use_transcript_effect_adapter();
+    for text in ["FIRSTTAIL", "SECONDTAIL"] {
+        service
+            .append_agent_assistant_text_to_terminal_buffer("%1", text)
+            .unwrap();
+    }
+    let effects = service
+        .drain_transcript_persistence_transition()
+        .side_effects;
+    assert_eq!(
+        effects
+            .iter()
+            .filter(|effect| matches!(
+                effect,
+                RuntimeSideEffect::PersistPresentationEntries { path: destination, .. }
+                    if destination == &path
+            ))
+            .count(),
+        2
+    );
+    let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
+        .build()
+        .unwrap();
+    let client = async {
+        handle.queue_runtime_side_effects(effects).await.unwrap();
+        let report = run_async_persistence_side_effect_service(
+            &handle,
+            AsyncRuntimeSideEffectServiceConfig {
+                max_polls: 1,
+                drain_limit: 64,
+                idle_interval: Duration::from_millis(1),
+            },
+            |_, _| false,
+        )
+        .await
+        .unwrap();
+        handle.shutdown().await.unwrap();
+        report
+    };
+    let (report, mut exit) = tokio::join!(client, actor.run());
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(&backup, &path).unwrap();
+    let durable = store.inspect_presentation(&conversation).unwrap();
+    exit.service
+        .apply_pane_resize_completion_event("%1", Size::new(40, 24).unwrap())
+        .unwrap();
+    let work = exit
+        .service
+        .take_agent_presentation_resize_work("%1")
+        .unwrap();
+    let visible = exit
+        .service
+        .agent_pane_screen("%1")
+        .unwrap()
+        .normal_content_lines()
+        .join("\n");
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(
+        report.failed, 1,
+        "the adjacent writes coalesced before failure"
+    );
+    assert_eq!(durable.len(), 1);
+    assert_eq!(durable[0].source_text.as_deref(), Some("DURABLEPREFIX"));
+    assert!(work.is_none(), "failed batch must fence canonical replay");
+    for marker in ["DURABLEPREFIX", "FIRSTTAIL", "SECONDTAIL"] {
+        assert_eq!(visible.matches(marker).count(), 1, "{visible}");
+    }
 }
 
 /// Verifies saved-session archival executes on the blocking persistence worker

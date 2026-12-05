@@ -536,6 +536,7 @@ fn runtime_manual_compaction_candidate_retains_native_execution_ownership() {
                     store,
                     path,
                     entries,
+                    ..
                 } => {
                     let bytes = store.append_presentation_many(&entries).unwrap();
                     fixture

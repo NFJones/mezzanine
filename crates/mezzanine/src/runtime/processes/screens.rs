@@ -68,6 +68,38 @@ impl RuntimeSessionService {
         self.process.agent_pane_screens.get(pane_id)
     }
 
+    /// Captures the live screen that accepted an ordinary presentation entry.
+    pub(crate) fn ordinary_presentation_screen_owner(
+        &self,
+        pane_id: &str,
+        conversation_id: &str,
+    ) -> Option<u64> {
+        self.agent_pane_screen_state(pane_id)
+            .filter(|state| state.conversation_id() == conversation_id)
+            .map(|state| state.incarnation)
+    }
+
+    /// Retains an incomplete-history fence on the original live screen only.
+    /// A later successful append does not acknowledge the failed occurrence.
+    pub(crate) fn mark_ordinary_presentation_write_failed(
+        &mut self,
+        conversation_id: &str,
+        screen_owners: &[u64],
+    ) {
+        for state in self.process.agent_pane_screens.values_mut() {
+            if state.conversation_id() == conversation_id
+                && screen_owners.contains(&state.incarnation)
+            {
+                state.ordinary_presentation_write_failed = true;
+            }
+        }
+    }
+
+    pub(crate) fn ordinary_presentation_write_failed(&self, pane_id: &str) -> bool {
+        self.agent_pane_screen_state(pane_id)
+            .is_some_and(|state| state.ordinary_presentation_write_failed)
+    }
+
     /// Returns the retained agent terminal screen for one pane.
     ///
     /// Visual consumers project optional decoration separately from this source.
@@ -176,6 +208,8 @@ impl RuntimeSessionService {
             AgentPaneScreen {
                 conversation_id: conversation_id.into(),
                 lineage: self.process.next_agent_pane_screen_lineage,
+                incarnation: self.process.next_agent_pane_screen_lineage,
+                ordinary_presentation_write_failed: false,
                 screen,
             },
         );
@@ -260,6 +294,8 @@ impl RuntimeSessionService {
                 AgentPaneScreen {
                     conversation_id: conversation_id.to_string(),
                     lineage: self.process.next_agent_pane_screen_lineage,
+                    incarnation: self.process.next_agent_pane_screen_lineage,
+                    ordinary_presentation_write_failed: false,
                     screen,
                 },
             );

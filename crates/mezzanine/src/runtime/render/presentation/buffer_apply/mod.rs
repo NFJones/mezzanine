@@ -1089,6 +1089,7 @@ impl RuntimeSessionService {
                 crate::runtime::RuntimeSideEffect::PersistPresentationEntries {
                     store,
                     path,
+                    screen_owner: None,
                     entries: vec![entry],
                 },
             );
@@ -1331,6 +1332,16 @@ impl RuntimeSessionService {
             }
             return;
         }
+        let screen_owner = if peer_message_presentation_receive_identity(
+            entry.source_content_type.as_deref().unwrap_or_default(),
+            entry.source_text.as_deref().unwrap_or_default(),
+        )
+        .is_none()
+        {
+            self.ordinary_presentation_screen_owner(pane_id, &entry.conversation_id)
+        } else {
+            None
+        };
         if self.persistence.transcript_uses_adapter() {
             let Ok(path) = store.presentation_path(&entry.conversation_id) else {
                 return;
@@ -1339,12 +1350,26 @@ impl RuntimeSessionService {
                 crate::runtime::RuntimeSideEffect::PersistPresentationEntries {
                     store,
                     path,
+                    screen_owner,
                     entries: vec![entry],
                 },
             );
-        } else if let Ok(sequence) = store.next_presentation_sequence(&entry.conversation_id) {
-            entry.sequence = sequence;
-            let _ = store.append_presentation(&entry);
+        } else {
+            let result = store
+                .next_presentation_sequence(&entry.conversation_id)
+                .and_then(|sequence| {
+                    entry.sequence = sequence;
+                    store.append_presentation(&entry)
+                });
+            if result.is_err()
+                && let Some(owner) = screen_owner
+            {
+                self.mark_ordinary_presentation_write_failed(&entry.conversation_id, &[owner]);
+                let _ = self.append_lifecycle_event(
+                    crate::runtime::EventKind::Diagnostic,
+                    r#"{"diagnostic":"ordinary presentation persistence unavailable; keeping live screen on resize"}"#.to_string(),
+                );
+            }
         }
     }
 

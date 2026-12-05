@@ -33,6 +33,7 @@ impl RuntimeSessionService {
         let conversation_id = agent_session.session_id.clone();
         let eligible = agent_session.visibility == AgentShellVisibility::Visible
             && !agent_session.ephemeral
+            && !self.ordinary_presentation_write_failed(pane_id)
             && self.agent_pane_screen(pane_id).is_some_and(|screen| {
                 screen.size() == size && !screen.normal_viewport_detached_from_history()
             })
@@ -330,6 +331,7 @@ impl RuntimeSessionService {
             })
             && self.agent_pane_screen_lineage(&result.pane_id, &result.conversation_id)
                 == Some(result.captured_lineage)
+            && !self.ordinary_presentation_write_failed(&result.pane_id)
             && self
                 .agent_pane_screen(&result.pane_id)
                 .is_some_and(|screen| {
@@ -388,6 +390,7 @@ impl RuntimeSessionService {
                 .filter(|session| {
                     session.visibility == AgentShellVisibility::Visible && !session.ephemeral
                 })
+                .filter(|_| !self.ordinary_presentation_write_failed(&result.pane_id))
                 .and_then(|_session| self.agent_pane_screen(&result.pane_id))
                 .filter(|screen| !screen.normal_viewport_detached_from_history())
                 .map(TerminalScreen::size);
