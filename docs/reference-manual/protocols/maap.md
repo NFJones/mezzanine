@@ -8,6 +8,19 @@ agent-to-runtime action protocol, not a frontend API and not the local
 agent-message wire protocol. The [MAAP contract in `SPEC.md`](../../../SPEC.md#98-mezzanine-agent-action-protocol)
 is normative.
 
+## JSON schema
+
+[MAAP batch JSON schema](maap.schema.json) is a standalone reference for the
+default provider-visible action catalog, without optional skills or
+session-specific metadata. It preserves the generator's validation keywords
+and omits model-facing descriptions. Paste the raw file into LM Studio's
+Structured Output schema field to test batch generation.
+
+Mezzanine generates the authoritative schema for each live turn. It can
+restrict the action catalog and specialize fields such as `spawn_agent` size
+and reasoning effort. The reference schema does not grant permissions or
+replace runtime validation.
+
 ## Batch envelope and ownership
 
 The model-authored batch is a JSON object containing a non-empty `rationale`

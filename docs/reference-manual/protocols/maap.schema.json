@@ -1,0 +1,246 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Mezzanine Agent Action Protocol (maap/1) batch",
+  "type": "object",
+  "required": ["rationale", "objective", "actions"],
+  "additionalProperties": false,
+  "properties": {
+    "rationale": {"type": "string", "minLength": 1},
+    "objective": {"type": ["string", "null"]},
+    "actions": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "anyOf": [
+          {
+            "type": "object",
+            "required": ["type", "status", "content_type", "text"],
+            "additionalProperties": false,
+            "properties": {
+              "type": {"type": "string", "enum": ["say"]},
+              "status": {"type": "string", "enum": ["progress", "final", "blocked"]},
+              "content_type": {"type": "string", "enum": ["text/plain; charset=utf-8", "text/markdown; charset=utf-8", "text/x-diff; charset=utf-8"]},
+              "text": {"type": "string", "minLength": 1}
+            }
+          },
+          {
+            "type": "object",
+            "required": ["type", "summary", "command"],
+            "additionalProperties": false,
+            "properties": {
+              "type": {"type": "string", "enum": ["shell_command"]},
+              "summary": {"type": "string", "minLength": 1},
+              "command": {"type": "string", "minLength": 1}
+            }
+          },
+          {
+            "type": "object",
+            "required": ["type", "patch"],
+            "additionalProperties": false,
+            "properties": {
+              "type": {"type": "string", "enum": ["apply_patch"]},
+              "patch": {"type": "string", "minLength": 1}
+            }
+          },
+          {
+            "type": "object",
+            "required": ["type", "query"],
+            "additionalProperties": false,
+            "properties": {
+              "type": {"type": "string", "enum": ["web_search"]},
+              "query": {"type": "string", "minLength": 1}
+            }
+          },
+          {
+            "type": "object",
+            "required": ["type", "url"],
+            "additionalProperties": false,
+            "properties": {
+              "type": {"type": "string", "enum": ["fetch_url"]},
+              "url": {"type": "string", "minLength": 1}
+            }
+          },
+          {
+            "type": "object",
+            "required": ["type", "recipient", "scope", "content_type", "payload", "correlation_id"],
+            "additionalProperties": false,
+            "properties": {
+              "type": {"type": "string", "enum": ["send_message"]},
+              "expect_reply": {"type": "boolean", "default": false},
+              "recipient": {"type": "string"},
+              "scope": {"type": ["string", "null"], "enum": ["project", "session", null]},
+              "content_type": {"type": "string", "enum": ["text/plain; charset=utf-8", "text/markdown; charset=utf-8", "application/json"]},
+              "payload": {"type": "string"},
+              "correlation_id": {"type": ["string", "null"]}
+            }
+          },
+          {
+            "type": "object",
+            "required": ["type"],
+            "additionalProperties": false,
+            "properties": {
+              "type": {"type": "string", "enum": ["wait"]},
+              "for_message": {"type": ["string", "null"]},
+              "from_agent": {"type": ["string", "null"]}
+            }
+          },
+          {
+            "type": "object",
+            "required": ["type", "role", "task_prompt", "lifetime", "objective", "session", "size", "reasoning_effort"],
+            "additionalProperties": false,
+            "properties": {
+              "type": {"type": "string", "enum": ["spawn_agent"]},
+              "role": {"type": "string"},
+              "task_prompt": {"type": "string"},
+              "lifetime": {"type": ["string", "null"], "enum": ["task", "persistent", null]},
+              "objective": {"type": ["string", "null"]},
+              "session": {"type": ["string", "null"], "enum": ["fork", "new", null]},
+              "size": {"type": ["string", "null"], "enum": ["small", "medium", "large", null]},
+              "reasoning_effort": {"type": ["string", "null"], "enum": ["low", "medium", "high", "xhigh", null]}
+            }
+          },
+          {
+            "type": "object",
+            "required": ["type", "agent_id"],
+            "additionalProperties": false,
+            "properties": {
+              "type": {"type": "string", "enum": ["close_agent"]},
+              "agent_id": {"type": "string"}
+            }
+          },
+          {
+            "type": "object",
+            "required": ["type", "setting_path", "operation", "value"],
+            "additionalProperties": false,
+            "properties": {
+              "type": {"type": "string", "enum": ["config_change"]},
+              "setting_path": {"type": "string", "minLength": 1},
+              "operation": {"type": "string", "enum": ["set", "unset", "reset"]},
+              "value": {"type": ["string", "null"]}
+            }
+          },
+          {
+            "type": "object",
+            "required": ["type", "query", "limit"],
+            "additionalProperties": false,
+            "properties": {
+              "type": {"type": "string", "enum": ["mcp_server_search"]},
+              "query": {"type": "string", "minLength": 1, "maxLength": 512},
+              "limit": {"type": ["integer", "null"], "minimum": 1, "maximum": 20}
+            }
+          },
+          {
+            "type": "object",
+            "required": ["type", "server"],
+            "additionalProperties": false,
+            "properties": {
+              "type": {"type": "string", "enum": ["mcp_server_get"]},
+              "server": {"type": "string", "minLength": 1}
+            }
+          },
+          {
+            "type": "object",
+            "required": ["type", "server", "tool", "arguments"],
+            "additionalProperties": false,
+            "properties": {
+              "type": {"type": "string", "enum": ["mcp_call"]},
+              "server": {"type": "string", "minLength": 1},
+              "tool": {"type": "string", "minLength": 1},
+              "arguments": {"type": "string", "minLength": 2}
+            }
+          },
+          {
+            "type": "object",
+            "required": ["type", "query", "limit"],
+            "additionalProperties": false,
+            "properties": {
+              "type": {"type": "string", "enum": ["memory_search"]},
+              "query": {"type": "string", "minLength": 1},
+              "limit": {"type": ["integer", "null"], "minimum": 1, "maximum": 20}
+            }
+          },
+          {
+            "type": "object",
+            "required": ["type", "kind", "priority", "scope", "keywords", "content", "expires_in_days"],
+            "additionalProperties": false,
+            "properties": {
+              "type": {"type": "string", "enum": ["memory_store"]},
+              "kind": {"type": "string", "enum": ["preference", "fact", "procedure", "documentation", "research", "warning"]},
+              "priority": {"type": ["integer", "null"], "minimum": 0, "maximum": 100},
+              "scope": {"type": ["string", "null"], "enum": ["global", "project", null]},
+              "keywords": {"type": "array", "items": {"type": "string"}},
+              "content": {"type": "string", "minLength": 1},
+              "expires_in_days": {"type": ["integer", "null"], "minimum": 1}
+            }
+          },
+          {
+            "type": "object",
+            "required": ["type", "agent_type", "scope"],
+            "additionalProperties": false,
+            "properties": {
+              "type": {"type": "string", "enum": ["list_agents"]},
+              "agent_type": {"type": ["string", "null"], "enum": ["primary", "subagent", "internal", "all", null]},
+              "scope": {"type": ["string", "null"], "enum": ["project", "session", null]}
+            }
+          },
+          {
+            "type": "object",
+            "required": ["type", "kind", "state", "priority", "title", "body", "notes", "depends_on"],
+            "additionalProperties": false,
+            "properties": {
+              "type": {"type": "string", "enum": ["issue_add"]},
+              "kind": {"type": "string", "enum": ["defect", "task"]},
+              "state": {"type": ["string", "null"], "enum": ["open", "in-progress", "resolved", null]},
+              "priority": {"type": ["integer", "null"], "minimum": 0, "maximum": 100},
+              "title": {"type": "string", "minLength": 1},
+              "body": {"type": ["string", "null"]},
+              "notes": {"type": ["string", "null"]},
+              "depends_on": {"type": "array", "items": {"type": "string"}}
+            }
+          },
+          {
+            "type": "object",
+            "required": ["type", "id", "kind", "state", "priority", "title", "body", "clear_body", "notes", "clear_notes", "depends_on", "clear_depends_on"],
+            "additionalProperties": false,
+            "properties": {
+              "type": {"type": "string", "enum": ["issue_update"]},
+              "id": {"type": "string", "minLength": 1},
+              "kind": {"type": ["string", "null"], "enum": ["defect", "task", null]},
+              "state": {"type": ["string", "null"], "enum": ["open", "in-progress", "resolved", null]},
+              "priority": {"type": ["integer", "null"], "minimum": 0, "maximum": 100},
+              "title": {"type": ["string", "null"]},
+              "body": {"type": ["string", "null"]},
+              "clear_body": {"type": "boolean"},
+              "notes": {"type": ["string", "null"]},
+              "clear_notes": {"type": "boolean"},
+              "depends_on": {"type": ["array", "null"], "items": {"type": "string"}},
+              "clear_depends_on": {"type": "boolean"}
+            }
+          },
+          {
+            "type": "object",
+            "required": ["type", "kind", "state", "text", "limit", "refresh"],
+            "additionalProperties": false,
+            "properties": {
+              "type": {"type": "string", "enum": ["issue_query"]},
+              "kind": {"type": ["string", "null"], "enum": ["defect", "task", null]},
+              "state": {"type": ["string", "null"], "enum": ["open", "in-progress", "resolved", "all", null]},
+              "text": {"type": ["string", "null"]},
+              "limit": {"type": ["integer", "null"], "minimum": 1, "maximum": 200},
+              "refresh": {"type": "boolean"}
+            }
+          },
+          {
+            "type": "object",
+            "required": ["type", "id"],
+            "additionalProperties": false,
+            "properties": {
+              "type": {"type": "string", "enum": ["issue_delete"]},
+              "id": {"type": "string", "minLength": 1}
+            }
+          }
+        ]
+      }
+    }
+  }
+}

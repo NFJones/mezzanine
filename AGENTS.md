@@ -66,6 +66,7 @@ not through product compatibility exports. See
 - Update affected docs/examples in the same change: `SPEC.md` for changed behavior
   contracts, configuration examples for changed configuration, relevant manual
   pages for workflows, and `README.md` only for high-level overview changes.
+- Reflect MAAP schema changes in the [documented JSON schema](docs/reference-manual/protocols/maap.schema.json) in the same change.
 - Do not add legacy APIs, aliases, or compatibility shims solely for prior
   versions unless required. Remove deprecated code, but preserve explicit SPEC
   persistence/protocol contracts and required configuration/data migrations;

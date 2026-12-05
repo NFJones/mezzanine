@@ -1189,6 +1189,10 @@ metadata and copied into runtime-generated profile options as
 selection. Set `maap_output = "structured_json"` and
 `structured_output = "json_schema"` for LM Studio/local models that obey JSON
 Schema response formats more reliably than native OpenAI tool-call emission.
+Mezzanine sends the live schema automatically in this mode. To test manually
+in LM Studio, paste the [MAAP batch JSON schema](../reference-manual/protocols/maap.schema.json)
+into the Structured Output schema field.
+
 The native `anthropic-messages` adapter uses Anthropic `tool_use` as the MAAP
 carrier, maps profile `max_output_tokens` to wire `max_tokens`, and accepts
 provider options `anthropic_version`, `reasoning_effort`, plus
