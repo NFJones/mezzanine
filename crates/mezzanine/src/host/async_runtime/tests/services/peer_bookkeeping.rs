@@ -1378,6 +1378,30 @@ async fn qualify_peer_delivery_lifecycle(malformed_overlay: Option<OverlayFault>
     assert!(body.contains(r#""visible":true"#), "{body}");
     if let Some(repair_witness) = repair_witness {
         assert!(tasks.iter().all(|task| task.agent_id != "agent-%3"));
+        let sibling_turn = &tasks
+            .iter()
+            .find(|task| task.agent_id == "agent-%2")
+            .unwrap()
+            .turn_id;
+        handle
+            .execute_terminal_command(primary.clone(), "select-pane -t %2".into())
+            .await
+            .unwrap();
+        let stopped = handle.handle_control_input_for_connection(
+            crate::control::encode_control_body(r#"{"jsonrpc":"2.0","id":"stop","method":"agent/shell/command","params":{"input":"/stop","idempotency_key":"peer-overlay-stop"}}"#),
+            1024 * 1024, ControlConnectionState::trusted_existing_client(primary),
+        ).await.unwrap();
+        let (body, _) = crate::control::decode_control_frame(&stopped.output, 1024 * 1024).unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(reply["result"]["command"], "stop", "{reply}");
+        assert_eq!(reply["result"]["pane_id"], "%2", "{reply}");
+        assert!(
+            reply["result"]["body"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("turn_id={sibling_turn} ")),
+            "{reply}"
+        );
         let result = handle.handle_control_input_for_connection(
             crate::control::encode_control_body(r#"{"jsonrpc":"2.0","id":"close","method":"pane/close","params":{"target":{"pane_id":"%1"},"force":true,"idempotency_key":"peer-overlay-close"}}"#),
             1024 * 1024, shown.connection,
@@ -1396,6 +1420,14 @@ async fn qualify_peer_delivery_lifecycle(malformed_overlay: Option<OverlayFault>
         // The other affected pane stays bound and keeps the timer armed.
         // Its admission witnesses a real post-repair sweep without a new send.
         wait_for_peer_task(&handle, "agent-%3").await;
+        assert!(
+            handle
+                .pending_agent_provider_tasks()
+                .await
+                .unwrap()
+                .iter()
+                .all(|task| task.agent_id == "agent-%3")
+        );
         assert_eq!(
             handle.lifecycle_state().await.unwrap(),
             RuntimeLifecycleState::Running
@@ -1406,6 +1438,19 @@ async fn qualify_peer_delivery_lifecycle(malformed_overlay: Option<OverlayFault>
         let mut exit = actor_task.await.unwrap();
         assert!(!exit.service.session().contains_pane("%1"));
         assert!(exit.service.session().contains_pane("%2"));
+        let stopped_turns = exit
+            .service
+            .agent_turn_ledger()
+            .turns()
+            .iter()
+            .filter(|turn| turn.agent_id == "agent-%2")
+            .collect::<Vec<_>>();
+        assert_eq!(stopped_turns.len(), 1);
+        assert_eq!(&stopped_turns[0].turn_id, sibling_turn);
+        assert_eq!(
+            stopped_turns[0].state,
+            mez_agent::AgentTurnState::Interrupted
+        );
         assert!(
             exit.service
                 .agent_turn_ledger()
