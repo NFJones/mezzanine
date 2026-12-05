@@ -30,6 +30,7 @@ async fn async_peer_overlay_refusal_preserves_timer_supervisor_and_mail() {
     qualify_peer_delivery_deferral(Some(OverlayFault::UndefinedPersonality)).await;
     qualify_peer_delivery_deferral(Some(OverlayFault::EmptyHookCommand)).await;
     qualify_peer_delivery_deferral(Some(OverlayFault::ConflictingMcpTransport)).await;
+    qualify_peer_delivery_deferral(Some(OverlayFault::MissingMcpCommand)).await;
 }
 
 /// Unlike invalid UTF-8, this file contains valid configuration and fails at
@@ -421,6 +422,7 @@ enum OverlayFault {
     UndefinedPersonality,
     EmptyHookCommand,
     ConflictingMcpTransport,
+    MissingMcpCommand,
     Unreadable,
 }
 
@@ -540,6 +542,14 @@ async fn qualify_peer_delivery_deferral(malformed_overlay: Option<OverlayFault>)
                 &overlay,
                 format!(
                     "version = {}\n[mcp_servers.fixture]\nurl = \"http://127.0.0.1:1/mcp\"\nargs = [\"fixture\"]\n",
+                    crate::config::CURRENT_CONFIG_SCHEMA_VERSION
+                ),
+            )
+            .unwrap(),
+            OverlayFault::MissingMcpCommand => std::fs::write(
+                &overlay,
+                format!(
+                    "version = {}\n[mcp_servers.fixture]\nenabled = false\n",
                     crate::config::CURRENT_CONFIG_SCHEMA_VERSION
                 ),
             )
@@ -734,10 +744,17 @@ async fn qualify_peer_delivery_deferral(malformed_overlay: Option<OverlayFault>)
         if matches!(malformed_overlay, Some(OverlayFault::Unreadable)) {
             std::fs::set_permissions(overlay, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
+        // Keep the server disabled and repair its command rather than removing
+        // the server, so rejecting all stdio configurations cannot pass.
+        let server = if matches!(malformed_overlay, Some(OverlayFault::MissingMcpCommand)) {
+            "\n[mcp_servers.fixture]\nenabled = false\ncommand = \"/bin/true\"\n"
+        } else {
+            ""
+        };
         std::fs::write(
             overlay,
             format!(
-                "version = {}\n[agents]\nnative_shell_timeout_ms = 37003\n",
+                "version = {}\n[agents]\nnative_shell_timeout_ms = 37003\n{server}",
                 crate::config::CURRENT_CONFIG_SCHEMA_VERSION,
             ),
         )

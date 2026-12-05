@@ -35,10 +35,10 @@ use super::{
     runtime_terminal_shell_output_preview_lines_from_config, runtime_terminal_term_from_config,
 };
 use crate::runtime::config::{
-    AuditOptionField, HookConfigStage, PaneSpawnPolicy, instruction_context_max_bytes_from_config,
-    runtime_mcp_transport_args_are_inherited, runtime_pane_spawn_directory_policy_from_config,
+    AuditOptionField, HookConfigStage, McpTransportFailure, PaneSpawnPolicy,
+    instruction_context_max_bytes_from_config, runtime_pane_spawn_directory_policy_from_config,
     runtime_pane_spawn_view_policy_from_config, runtime_subagent_name_mode_from_config,
-    runtime_validate_audit_options, runtime_validate_mcp_transport_args,
+    runtime_validate_audit_options, runtime_validate_mcp_transport,
 };
 use crate::runtime::{
     RuntimeAgentPersonalityProfile, RuntimeConfigAffectedSubsystems, RuntimePreparedConfigReload,
@@ -53,7 +53,7 @@ enum RuntimeOptionSource<'a> {
     DefaultProfile,
     MissingProfile(String),
     Hook(&'a str, HookConfigStage),
-    McpTransportArgs(&'a str),
+    McpTransport(&'a str, McpTransportFailure),
 }
 
 impl RuntimeOptionSource<'_> {
@@ -68,9 +68,7 @@ impl RuntimeOptionSource<'_> {
             Self::Audit(field) => field.is_inherited(candidate, shared),
             Self::Profile(id) => profile(candidate, id) == profile(shared, id),
             Self::Hook(id, stage) => stage.is_inherited(id, candidate, shared),
-            Self::McpTransportArgs(id) => {
-                runtime_mcp_transport_args_are_inherited(id, candidate, shared)
-            }
+            Self::McpTransport(id, failure) => failure.is_inherited(id, candidate, shared),
             Self::DefaultProfile => candidate.pointer(default_path) == shared.pointer(default_path),
             Self::MissingProfile(id) => {
                 candidate.pointer(default_path) == shared.pointer(default_path)
@@ -118,8 +116,8 @@ fn validate_project_runtime_options(structured: &serde_json::Value) -> RuntimeOp
     runtime_agent_personalities(structured)?;
     runtime_hook_definitions_from_config(structured)
         .map_err(|(id, (stage, error))| (RuntimeOptionSource::Hook(id, stage), error))?;
-    runtime_validate_mcp_transport_args(structured)
-        .map_err(|(id, error)| (RuntimeOptionSource::McpTransportArgs(id), error))?;
+    runtime_validate_mcp_transport(structured)
+        .map_err(|(id, failure, error)| (RuntimeOptionSource::McpTransport(id, failure), error))?;
     Ok(())
 }
 

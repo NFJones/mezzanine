@@ -18,55 +18,94 @@ use super::{
     runtime_json_string_map, runtime_json_u64,
 };
 
-fn validate_mcp_transport_args(id: &str, http: bool, args: &[String]) -> Result<()> {
-    if http && !args.is_empty() {
-        return Err(MezError::config(format!(
-            "mcp_servers.{id}.args is only valid for stdio transport"
-        )));
-    }
-    Ok(())
+#[derive(Clone, Copy)]
+pub(in crate::runtime) enum McpTransportFailure {
+    Arguments,
+    HttpArguments,
+    MissingCommand,
 }
 
-/// Detect transport argument conflicts without constructing a live registry.
-/// Other option diagnostics remain owned by the registry parser.
-pub(in crate::runtime) fn runtime_validate_mcp_transport_args(
+enum McpTransportOptions<'a> {
+    Http(&'a str),
+    Stdio(&'a str, Vec<String>),
+}
+
+fn parse_mcp_transport<'a>(
+    id: &str,
+    server: &'a serde_json::Map<String, Value>,
+) -> std::result::Result<McpTransportOptions<'a>, (McpTransportFailure, MezError)> {
+    let args = runtime_json_string_array(server.get("args"))
+        .map_err(|error| (McpTransportFailure::Arguments, error))?
+        .unwrap_or_default();
+    if let Some(url) = runtime_json_string(server.get("url")) {
+        return if args.is_empty() {
+            Ok(McpTransportOptions::Http(url))
+        } else {
+            Err((
+                McpTransportFailure::HttpArguments,
+                MezError::config(format!(
+                    "mcp_servers.{id}.args is only valid for stdio transport"
+                )),
+            ))
+        };
+    }
+    let command = runtime_json_string(server.get("command")).ok_or_else(|| {
+        (
+            McpTransportFailure::MissingCommand,
+            MezError::config(format!(
+                "mcp_servers.{id}.command is required for stdio transport"
+            )),
+        )
+    })?;
+    Ok(McpTransportOptions::Stdio(command, args))
+}
+
+/// Parse transport selection without opening a connection or installing a registry.
+pub(in crate::runtime) fn runtime_validate_mcp_transport(
     root: &Value,
-) -> std::result::Result<(), (&str, Box<MezError>)> {
+) -> std::result::Result<(), (&str, McpTransportFailure, Box<MezError>)> {
     if let Some(servers) = runtime_json_object(root, "mcp_servers") {
         for (id, server) in servers {
-            if let Ok(Some(args)) = runtime_json_string_array(server.get("args")) {
-                validate_mcp_transport_args(
-                    id,
-                    runtime_json_string(server.get("url")).is_some(),
-                    &args,
-                )
-                .map_err(|error| (id.as_str(), Box::new(error)))?;
+            if let Some(server) = server.as_object() {
+                parse_mcp_transport(id, server)
+                    .map_err(|(failure, error)| (id.as_str(), failure, Box::new(error)))?;
             }
         }
     }
     Ok(())
 }
 
-/// The URL's presence selects HTTP; its address and unrelated server settings
-/// do not determine whether these exact stdio arguments conflict with it.
-pub(in crate::runtime) fn runtime_mcp_transport_args_are_inherited(
-    id: &str,
-    candidate: &Value,
-    shared: &Value,
-) -> bool {
-    let Some(candidate) = candidate
-        .get("mcp_servers")
-        .and_then(|servers| servers.get(id))
-    else {
-        return false;
-    };
-    let Some(shared) = shared
-        .get("mcp_servers")
-        .and_then(|servers| servers.get(id))
-    else {
-        return false;
-    };
-    runtime_json_string(shared.get("url")).is_some() && candidate.get("args") == shared.get("args")
+impl McpTransportFailure {
+    /// Only the failed input matters; unrelated server options cannot change its source.
+    pub(in crate::runtime) fn is_inherited(
+        self,
+        id: &str,
+        candidate: &Value,
+        shared: &Value,
+    ) -> bool {
+        let Some(shared) = shared
+            .get("mcp_servers")
+            .and_then(|servers| servers.get(id))
+            .and_then(Value::as_object)
+        else {
+            return false;
+        };
+        let same_args = || {
+            candidate
+                .get("mcp_servers")
+                .and_then(|servers| servers.get(id))
+                .and_then(|server| server.get("args"))
+                == shared.get("args")
+        };
+        match self {
+            Self::Arguments => same_args(),
+            Self::HttpArguments => runtime_json_string(shared.get("url")).is_some() && same_args(),
+            Self::MissingCommand => {
+                runtime_json_string(shared.get("url")).is_none()
+                    && runtime_json_string(shared.get("command")).is_none()
+            }
+        }
+    }
 }
 
 /// Runs the runtime mcp registry from config operation for this subsystem.
@@ -86,18 +125,13 @@ pub(crate) fn runtime_mcp_registry_from_config(root: &Value) -> Result<McpRegist
             )));
         };
         let name = runtime_json_string(server.get("name")).unwrap_or(server_id);
-        let args = runtime_json_string_array(server.get("args"))?.unwrap_or_default();
-        let url = runtime_json_string(server.get("url"));
-        validate_mcp_transport_args(server_id, url.is_some(), &args)?;
-        let mut config = if let Some(url) = url {
-            McpServerConfig::streamable_http(server_id, name, url)
-        } else {
-            let command = runtime_json_string(server.get("command")).ok_or_else(|| {
-                MezError::config(format!(
-                    "mcp_servers.{server_id}.command is required for stdio transport"
-                ))
-            })?;
-            McpServerConfig::stdio(server_id, name, command, args)
+        let mut config = match parse_mcp_transport(server_id, server).map_err(|(_, error)| error)? {
+            McpTransportOptions::Http(url) => {
+                McpServerConfig::streamable_http(server_id, name, url)
+            }
+            McpTransportOptions::Stdio(command, args) => {
+                McpServerConfig::stdio(server_id, name, command, args)
+            }
         };
         if let Some(enabled) = runtime_json_bool(server.get("enabled")) {
             config.enabled = enabled;
