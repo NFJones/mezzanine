@@ -257,18 +257,15 @@ pub(super) fn envelope_from_snapshot(
 ) -> Result<Envelope> {
     validate_protocol(&snapshot.protocol)?;
     validate_message_type(&snapshot.message_type)?;
-    if snapshot.id.is_empty()
-        || snapshot.time.is_empty()
-        || snapshot.content_type.is_empty()
-        || snapshot.extension_fields.iter().any(|field| {
-            field.key.is_empty()
-                || serde_json::from_str::<serde_json::Value>(&field.value_json).is_err()
-        })
-    {
-        return Err(MessageError::invalid_args(
-            "snapshot MMP envelope fields must be valid and non-empty",
-        ));
-    }
+    validate_envelope_metadata(
+        &snapshot.id,
+        &snapshot.time,
+        &snapshot.content_type,
+        snapshot
+            .extension_fields
+            .iter()
+            .map(|field| (field.key.as_str(), field.value_json.as_str())),
+    )?;
     Ok(Envelope {
         protocol: MMP_PROTOCOL,
         id: snapshot.id.clone(),

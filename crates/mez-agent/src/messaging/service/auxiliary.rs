@@ -176,13 +176,17 @@ impl MessageService {
                 .iter()
                 .any(|(id, _)| outcome_bytes(&envelope.id, id.as_str()) > OUTCOME_BYTES)
         {
-            return Err(MessageError::new(
-                MessageErrorKind::Capacity,
-                "MMP auxiliary metadata capacity; message not accepted",
-            ));
+            return Err(auxiliary_delivery_capacity());
         }
         Ok(())
     }
+}
+
+pub(super) fn auxiliary_delivery_capacity() -> MessageError {
+    MessageError::new(
+        MessageErrorKind::Capacity,
+        "MMP auxiliary metadata capacity; message not accepted",
+    )
 }
 
 /// Validates both canonical sources and their accepted-envelope projections

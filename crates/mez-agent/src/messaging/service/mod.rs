@@ -292,6 +292,19 @@ impl MessageService {
                 "message sender does not match authenticated agent connection",
             ));
         }
+        // Reject an envelope that cannot fit before parsing its extension JSON.
+        if auxiliary::envelope_bytes(&envelope) > self.custody_limits().auxiliary_bytes {
+            return Err(auxiliary::auxiliary_delivery_capacity());
+        }
+        validate_envelope_metadata(
+            &envelope.id,
+            &envelope.time,
+            &envelope.content_type,
+            envelope
+                .extension_fields
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str())),
+        )?;
         let audience = resolve_message_audience(registered, scope)?;
         if let Some(accepted) = self.accepted_messages.get_mut(&envelope.id) {
             if proof_budget.is_some() {
@@ -726,6 +739,28 @@ fn expired(queued: &QueuedEnvelope, now_ms: u64) -> bool {
 /// Returns true when an envelope cannot remain live long enough to be delivered.
 fn expires_before_delivery(envelope: &Envelope) -> bool {
     envelope.ttl_ms == Some(0)
+}
+
+/// Checks the fields that must round-trip through a typed snapshot without
+/// normalizing any accepted string or extension JSON.
+fn validate_envelope_metadata<'a>(
+    id: &str,
+    time: &str,
+    content_type: &str,
+    extensions: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<()> {
+    if id.is_empty()
+        || time.is_empty()
+        || content_type.is_empty()
+        || extensions.into_iter().any(|(key, value)| {
+            key.is_empty() || serde_json::from_str::<serde_json::Value>(value).is_err()
+        })
+    {
+        return Err(MessageError::invalid_args(
+            "MMP envelope fields must be valid and non-empty",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

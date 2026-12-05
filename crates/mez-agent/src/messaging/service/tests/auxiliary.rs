@@ -24,6 +24,50 @@ fn envelope(sender: &SenderIdentity, id: &str) -> Envelope {
     }
 }
 
+/// Typed acceptance must not create an envelope that its own snapshot rejects.
+#[test]
+fn typed_envelope_metadata_rejection_is_atomic() {
+    let mut service = MessageService::default();
+    let sender = service.register_agent(None, None, "source", vec![]);
+    let recipient = service.register_agent(None, None, "target", vec![]);
+    service.subscribe(&recipient.agent_id).unwrap();
+    let mut valid = envelope(&sender, "édition");
+    valid.payload = "こんにちは".into();
+    valid.extension_fields = vec![("x-fixture".into(), r#"{ "value": "é" }"#.into())];
+    let before = service.snapshot_state().unwrap();
+    for field in [
+        "id",
+        "time",
+        "content_type",
+        "extension_key",
+        "extension_value",
+    ] {
+        let mut invalid = valid.clone();
+        match field {
+            "id" => invalid.id.clear(),
+            "time" => invalid.time.clear(),
+            "content_type" => invalid.content_type.clear(),
+            "extension_key" => invalid.extension_fields[0].0.clear(),
+            "extension_value" => invalid.extension_fields[0].1 = "{".into(),
+            _ => unreachable!(),
+        }
+        let result =
+            service.accept_at_with_scope(&sender.agent_id, invalid, MessageScope::Session, 0);
+        assert_eq!(
+            result.err().map(|error| error.kind()),
+            Some(MessageErrorKind::InvalidArgs),
+            "{field}"
+        );
+        assert_eq!(service.snapshot_state().unwrap(), before, "{field}");
+    }
+    service
+        .accept_at_with_scope(&sender.agent_id, valid, MessageScope::Session, 0)
+        .unwrap();
+    let snapshot = service.snapshot_state().unwrap();
+    let restored = MessageService::from_snapshot_state(&snapshot).unwrap();
+    assert_eq!(restored.snapshot_state().unwrap(), snapshot);
+}
+
 /// A shared fanout occurrence pays once, but partial ACK cannot free metadata.
 /// Full commit permits ordinary replay eviction to admit exactly one replacement;
 /// failed reservations preserve sequence, idempotency, offer, and custody state.

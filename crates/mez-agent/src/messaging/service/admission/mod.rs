@@ -454,17 +454,15 @@ impl MessageService {
         if super::auxiliary::envelope_bytes(&envelope) > self.custody_limits().auxiliary_bytes {
             return Err(admission_capacity());
         }
-        if envelope.id.is_empty()
-            || envelope.time.is_empty()
-            || envelope.content_type.is_empty()
-            || envelope.extension_fields.iter().any(|(key, value)| {
-                key.is_empty() || serde_json::from_str::<serde_json::Value>(value).is_err()
-            })
-        {
-            return Err(MessageError::invalid_args(
-                "MMP admission envelope fields must be valid and non-empty",
-            ));
-        }
+        validate_envelope_metadata(
+            &envelope.id,
+            &envelope.time,
+            &envelope.content_type,
+            envelope
+                .extension_fields
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str())),
+        )?;
         let sender_floor = self
             .registration_floors
             .get(sender)
