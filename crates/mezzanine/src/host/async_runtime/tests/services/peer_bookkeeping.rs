@@ -89,6 +89,96 @@ fn peer_overlay_repair_rechecks_current_loop_limit() {
     assert_eq!(unread.messages[0].envelope.id, original.message_id);
 }
 
+/// A refused recipient remains subject to expiry, not a synthetic ACK.
+#[test]
+fn peer_overlay_refusal_preserves_expiry_and_reports_once() {
+    use crate::security::project::{ProjectTrustStore, TrustDecision};
+
+    let root = PeerFixtureRoot(std::env::temp_dir().join(format!(
+        "mez-peer-overlay-expiry-{:032x}",
+        rand::random::<u128>()
+    )));
+    std::fs::create_dir_all(root.0.join(".git")).unwrap();
+    std::fs::create_dir_all(root.0.join(".mezzanine")).unwrap();
+    let overlay = root.0.join(".mezzanine/config.toml");
+    std::fs::write(&overlay, "[agents\n").unwrap();
+    let mut trust = ProjectTrustStore::default();
+    trust
+        .decide(root.0.clone(), TrustDecision::Trusted, None)
+        .unwrap();
+    let mut service = test_service();
+    service.set_project_trust_store(trust, None);
+    service.set_pane_current_working_directory("%1", root.0.clone());
+    service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap();
+    let now = crate::runtime::current_unix_millis();
+    let original = accept_service_peer_with_ttl(&mut service, "%1", now, Some(2_500));
+    for offset in [0, 1, 1_000, 2_000] {
+        let transition = service
+            .apply_peer_message_delivery_timer(now + offset, 1)
+            .unwrap();
+        assert!(!transition.applied);
+        assert_eq!(transition.side_effects.len(), 1);
+    }
+    let pane = service
+        .pane_screen("%1")
+        .unwrap()
+        .normal_content_lines()
+        .join(" ");
+    assert_eq!(
+        pane.matches("project overlay unavailable").count(),
+        1,
+        "{pane}"
+    );
+    let expiry = now + 2_501;
+    service
+        .apply_peer_message_delivery_timer(expiry, 1)
+        .unwrap();
+    std::fs::write(
+        &overlay,
+        format!(
+            "version = {}\n",
+            crate::config::CURRENT_CONFIG_SCHEMA_VERSION
+        ),
+    )
+    .unwrap();
+    service
+        .apply_peer_message_delivery_timer(expiry + 1_000, 1)
+        .unwrap();
+    assert!(service.agent_turn_ledger().turns().is_empty());
+    assert!(service.pending_agent_provider_tasks().is_empty());
+    assert_eq!(service.agent_peer_message_turn_count("agent-%1"), 0);
+    let recipient = AgentId::opaque("agent-%1").unwrap();
+    let sender = AgentId::opaque("agent-service-sender").unwrap();
+    let messages = service.message_service_mut();
+    assert_eq!(messages.subscription(&recipient).unwrap().last_sequence, 0);
+    assert!(
+        messages
+            .receive_subscribed(&recipient, expiry, 1)
+            .unwrap()
+            .messages
+            .is_empty()
+    );
+    let outcomes = messages.delivery_outcomes_for(&sender, 2).unwrap();
+    assert_eq!(
+        outcomes.len(),
+        1,
+        "original sender must retain one terminal outcome"
+    );
+    assert!(original.accepted);
+    let outcome = &outcomes[0];
+    assert_eq!(outcome.sequence, original.sequence);
+    assert_eq!(outcome.message_id, original.message_id);
+    assert_eq!(outcome.recipient.recipient, recipient.as_str());
+    assert_eq!(
+        outcome.reason,
+        mez_agent::messaging::DeliveryTerminalReason::Expired
+    );
+    assert_eq!(outcome.observed_at_ms, expiry);
+}
+
 struct PeerFixtureRoot(std::path::PathBuf);
 
 impl Drop for PeerFixtureRoot {
@@ -534,6 +624,15 @@ fn accept_service_peer(
     pane: &str,
     now: u64,
 ) -> mez_agent::messaging::Delivery {
+    accept_service_peer_with_ttl(service, pane, now, None)
+}
+
+fn accept_service_peer_with_ttl(
+    service: &mut RuntimeSessionService,
+    pane: &str,
+    now: u64,
+    ttl_ms: Option<u64>,
+) -> mez_agent::messaging::Delivery {
     let recipient = service
         .ensure_runtime_message_identity(
             &format!("agent-{pane}"),
@@ -562,7 +661,7 @@ fn accept_service_peer(
                 sender: sender.clone(),
                 recipient: Recipient::Agent(recipient.agent_id),
                 correlation_id: None,
-                ttl_ms: None,
+                ttl_ms,
                 content_type: "text/plain; charset=utf-8".into(),
                 payload: "retained ordinary peer evidence".into(),
                 extension_fields: Vec::new(),
