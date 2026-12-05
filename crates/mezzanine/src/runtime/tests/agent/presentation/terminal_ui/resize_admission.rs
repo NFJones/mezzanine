@@ -538,6 +538,94 @@ fn runtime_agent_resize_ignores_failed_write_from_replaced_screen() {
     assert_resize_after_presentation_write_failure(true);
 }
 
+/// Reloading the current conversation must not treat its incomplete durable
+/// prefix as authoritative, either before or after a failed worker settlement.
+#[test]
+fn runtime_same_conversation_resume_refuses_incomplete_ordinary_presentation() {
+    for failed in [false, true] {
+        let root = temp_root("same-conversation-resume-presentation");
+        let store = AgentTranscriptStore::new(root.clone());
+        let mut service = test_runtime_service();
+        service.set_agent_transcript_store(store.clone());
+        service
+            .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
+            .unwrap();
+        let conversation_id = service
+            .agent_shell_store_mut()
+            .enter_or_resume("%1")
+            .unwrap()
+            .session_id
+            .clone();
+        store
+            .append(&mez_agent::transcript::TranscriptEntry {
+                conversation_id: conversation_id.clone(),
+                sequence: 1,
+                created_at_unix_seconds: 10,
+                role: mez_agent::transcript::TranscriptRole::User,
+                turn_id: "turn-saved".to_string(),
+                agent_id: "agent-%1".to_string(),
+                pane_id: "%1".to_string(),
+                content: "saved prompt".to_string(),
+            })
+            .unwrap();
+        service
+            .append_agent_assistant_text_to_terminal_buffer("%1", "DURABLEPREFIX")
+            .unwrap();
+        service.persistence.enable_transcript_adapter();
+        service
+            .append_agent_assistant_text_to_terminal_buffer("%1", "VISIBLETAIL")
+            .unwrap();
+        let (path, attempt, entries) = service
+            .drain_transcript_persistence_transition()
+            .side_effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                RuntimeSideEffect::PersistPresentationEntries {
+                    path,
+                    entries,
+                    attempt,
+                    screen_owner: Some(_),
+                    ..
+                } => Some((path, attempt, entries.len())),
+                _ => None,
+            })
+            .expect("ordinary append should reach the persistence adapter");
+        if failed {
+            service
+                .apply_persistence_transition(
+                    crate::runtime::PersistenceEvent::PresentationFailed {
+                        conversation_id: conversation_id.clone(),
+                        path,
+                        attempts: vec![attempt],
+                        entries,
+                        error: "fixture: append failed before publication".into(),
+                    },
+                )
+                .unwrap();
+        }
+        let lineage = service.agent_pane_screen_lineage("%1", &conversation_id);
+        let result =
+            service.execute_agent_shell_resume_command("%1", &format!("/resume {conversation_id}"));
+        let restored_lineage = service.agent_pane_screen_lineage("%1", &conversation_id);
+        let text = service
+            .agent_pane_screen("%1")
+            .unwrap()
+            .normal_content_lines()
+            .join("\n");
+        let durable_count = store.inspect_presentation(&conversation_id).unwrap().len();
+        drop(service);
+        fs::remove_dir_all(root).unwrap();
+        let error = result.unwrap_err();
+        assert!(
+            error.message().contains("incomplete presentation"),
+            "{error}"
+        );
+        assert_eq!(restored_lineage, lineage);
+        assert_eq!(text.matches("VISIBLETAIL").count(), 1, "{text}");
+        assert_eq!(durable_count, 1);
+    }
+}
+
 #[test]
 fn runtime_resume_rollback_preserves_ordinary_presentation_failure_fence() {
     assert_resume_rollback_preserves_presentation_failure(true);
