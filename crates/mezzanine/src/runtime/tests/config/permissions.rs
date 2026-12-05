@@ -1248,6 +1248,65 @@ fn runtime_project_overlay_audit_refusal_does_not_publish_and_is_not_shared_fail
     assert_eq!(service.session.config_generation, generation);
 }
 
+/// A shared default can legitimately refer to a project profile. Removing
+/// all project layers for diagnosis must not hide an invalid project override.
+#[test]
+fn runtime_project_overlay_personality_refusal_uses_the_failed_reference() {
+    use crate::runtime::service::ProjectOverlayRefresh;
+    use crate::security::project::{ProjectTrustStore, TrustDecision};
+
+    let mut service = test_runtime_service();
+    let root = temp_root("project-overlay-personality-refusal");
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::create_dir_all(root.join(".mezzanine")).unwrap();
+    let path = root.join(".mezzanine/config.toml");
+    let mut trust = ProjectTrustStore::default();
+    trust
+        .decide(root.clone(), TrustDecision::Trusted, None)
+        .unwrap();
+    service.set_project_trust_store(trust, None);
+    service.set_pane_current_working_directory("%1".to_string(), root.clone());
+    let version = crate::config::CURRENT_CONFIG_SCHEMA_VERSION;
+    let valid = format!("version = {version}\n[personalities.careful]\nname = \"Careful\"\n");
+    fs::write(&path, &valid).unwrap();
+    service
+        .replace_config_layers(vec![
+            ConfigLayer {
+                name: "primary".into(),
+                path: None,
+                format: ConfigFormat::Toml,
+                scope: ConfigScope::Primary,
+                trusted: true,
+                text: "[agents]\ndefault_personality = \"careful\"\n".into(),
+            },
+            ConfigLayer {
+                name: "project".into(),
+                path: Some(path.clone()),
+                format: ConfigFormat::Toml,
+                scope: ConfigScope::ProjectOverlay,
+                trusted: true,
+                text: valid.clone(),
+            },
+        ])
+        .unwrap();
+    let before = service.config_layers().to_vec();
+    let generation = service.session.config_generation;
+    fs::write(
+        &path,
+        format!("{valid}\n[agents]\ndefault_personality = \"missing\"\n"),
+    )
+    .unwrap();
+    let local = service.refresh_project_config_layers_for_admission("%1");
+    fs::remove_file(path).unwrap();
+    let shared = service.refresh_project_config_layers_for_admission("%1");
+    fs::remove_dir_all(root).unwrap();
+    assert!(matches!(&local, Ok(ProjectOverlayRefresh::Refused(error))
+        if error.message().contains("`missing`")));
+    assert!(matches!(shared, Err(error) if error.message().contains("`careful`")));
+    assert_eq!(service.config_layers(), before);
+    assert_eq!(service.session.config_generation, generation);
+}
+
 /// Repeated submissions must not mistake a previously rejected overlay for an
 /// already installed one. Fixing the file should allow a fresh submission.
 #[test]

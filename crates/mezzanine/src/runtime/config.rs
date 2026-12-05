@@ -60,7 +60,9 @@ pub(super) use agents::{
     runtime_subagent_profiles_from_config, runtime_subagent_wait_policy_from_config,
 };
 pub(crate) use audit::runtime_audit_log_from_config;
-pub(super) use audit::{runtime_audit_config_present, runtime_validate_audit_options};
+pub(super) use audit::{
+    AuditOptionField, runtime_audit_config_present, runtime_validate_audit_options,
+};
 pub use effective::runtime_effective_config_value;
 pub(crate) use external_editor::{
     EXTERNAL_EDITOR_MAX_CANDIDATES, RuntimeExternalEditorConfig,

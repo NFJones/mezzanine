@@ -782,16 +782,20 @@ pub(crate) fn runtime_subagent_profiles_from_config(
 /// Parses user-defined agent personality profiles.
 pub(crate) fn runtime_agent_personality_profiles_from_config(
     root: &Value,
-) -> Result<BTreeMap<String, RuntimeAgentPersonalityProfile>> {
+) -> std::result::Result<BTreeMap<String, RuntimeAgentPersonalityProfile>, (&str, Box<MezError>)> {
     let mut profiles = BTreeMap::new();
     let Some(configured) = runtime_json_object(root, "personalities") else {
         return Ok(profiles);
     };
     for (profile_id, value) in configured {
-        validate_agent_personality_profile_id(profile_id)?;
-        let object = value
-            .as_object()
-            .ok_or_else(|| MezError::config("personality profile must be an object"))?;
+        validate_agent_personality_profile_id(profile_id)
+            .map_err(|error| (profile_id.as_str(), Box::new(error)))?;
+        let object = value.as_object().ok_or_else(|| {
+            (
+                profile_id.as_str(),
+                Box::new(MezError::config("personality profile must be an object")),
+            )
+        })?;
         let profile = RuntimeAgentPersonalityProfile {
             id: profile_id.clone(),
             name: runtime_json_string(object.get("name")).map(ToOwned::to_owned),

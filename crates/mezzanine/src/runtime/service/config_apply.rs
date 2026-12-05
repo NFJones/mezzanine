@@ -35,13 +35,82 @@ use super::{
     runtime_terminal_shell_output_preview_lines_from_config, runtime_terminal_term_from_config,
 };
 use crate::runtime::config::{
-    PaneSpawnPolicy, instruction_context_max_bytes_from_config,
+    AuditOptionField, PaneSpawnPolicy, instruction_context_max_bytes_from_config,
     runtime_pane_spawn_directory_policy_from_config, runtime_pane_spawn_view_policy_from_config,
     runtime_subagent_name_mode_from_config, runtime_validate_audit_options,
 };
-use crate::runtime::{RuntimeConfigAffectedSubsystems, RuntimePreparedConfigReload};
+use crate::runtime::{
+    RuntimeAgentPersonalityProfile, RuntimeConfigAffectedSubsystems, RuntimePreparedConfigReload,
+};
 use crate::security::project::{ProjectTrustProvenance, resolve_project_trust_provenance};
 use mez_agent::ModelProfileDefinition;
+
+/// The effective input that failed, separate from its user-facing diagnostic.
+enum RuntimeOptionSource<'a> {
+    Audit(AuditOptionField),
+    Profile(&'a str),
+    DefaultProfile,
+    MissingProfile(String),
+}
+
+impl RuntimeOptionSource<'_> {
+    fn is_inherited(&self, candidate: &serde_json::Value, shared: &serde_json::Value) -> bool {
+        let default_path = "/agents/default_personality";
+        let profile = |root: &'_ serde_json::Value, id: &str| {
+            root.get("personalities")
+                .and_then(|profiles| profiles.get(id))
+                .cloned()
+        };
+        match self {
+            Self::Audit(field) => field.is_inherited(candidate, shared),
+            Self::Profile(id) => profile(candidate, id) == profile(shared, id),
+            Self::DefaultProfile => candidate.pointer(default_path) == shared.pointer(default_path),
+            Self::MissingProfile(id) => {
+                candidate.pointer(default_path) == shared.pointer(default_path)
+                    && profile(shared, id).is_none()
+            }
+        }
+    }
+}
+
+type RuntimeOptionResult<'a, T> = std::result::Result<T, (RuntimeOptionSource<'a>, Box<MezError>)>;
+
+/// Resolve the default against the complete merged profile set, not against
+/// any individual layer, which may legitimately reference another layer.
+fn runtime_agent_personalities(
+    structured: &serde_json::Value,
+) -> RuntimeOptionResult<
+    '_,
+    (
+        BTreeMap<String, RuntimeAgentPersonalityProfile>,
+        Option<String>,
+    ),
+> {
+    let profiles = runtime_agent_personality_profiles_from_config(structured)
+        .map_err(|(id, error)| (RuntimeOptionSource::Profile(id), error))?;
+    let default = runtime_default_agent_personality_from_config(structured)
+        .map_err(|error| (RuntimeOptionSource::DefaultProfile, Box::new(error)))?;
+    if let Some(id) = default.as_ref()
+        && !profiles.contains_key(id)
+    {
+        return Err((
+            RuntimeOptionSource::MissingProfile(id.clone()),
+            Box::new(MezError::config(format!(
+                "agents.default_personality `{id}` is not defined in personalities"
+            ))),
+        ));
+    }
+    Ok((profiles, default))
+}
+
+/// Check runtime constraints not enforced by layer validation. No live state
+/// or writer is touched, so a candidate failure here needs no rollback.
+fn validate_project_runtime_options(structured: &serde_json::Value) -> RuntimeOptionResult<'_, ()> {
+    runtime_validate_audit_options(structured)
+        .map_err(|(field, error)| (RuntimeOptionSource::Audit(field), Box::new(error)))?;
+    runtime_agent_personalities(structured)?;
+    Ok(())
+}
 
 /// Outcome of checking the overlay for one admission. A local preparation
 /// refusal cannot publish policy; shared trust and install failures are errors.
@@ -79,7 +148,7 @@ impl RuntimePromptOverlayWork {
             None => None,
         };
         if let Some(config) = &prepared {
-            runtime_validate_audit_options(&config.structured)?;
+            validate_project_runtime_options(&config.structured).map_err(|(_, error)| *error)?;
         }
         Ok(RuntimePreparedPromptOverlay {
             generation: self.generation,
@@ -406,9 +475,10 @@ impl RuntimeSessionService {
             self.project_trust_store(),
         ) {
             Ok(Some(prepared)) => {
-                if let Err(error) = runtime_validate_audit_options(&prepared.structured) {
-                    // Removing an overlay may expose a bad shared setting. Check
-                    // that baseline only on failure, before assigning local blame.
+                if let Err((source, error)) = validate_project_runtime_options(&prepared.structured)
+                {
+                    // Attribute only this failed input. Stripping all overlays
+                    // can expose unrelated errors not present in the candidate.
                     let shared_layers = prepared
                         .layers
                         .iter()
@@ -416,8 +486,10 @@ impl RuntimeSessionService {
                         .cloned()
                         .collect::<Vec<_>>();
                     let shared = runtime_effective_config_value(&shared_layers)?;
-                    runtime_validate_audit_options(&shared)?;
-                    return Ok(ProjectOverlayRefresh::Refused(error));
+                    if source.is_inherited(&prepared.structured, &shared) {
+                        return Err(*error);
+                    }
+                    return Ok(ProjectOverlayRefresh::Refused(*error));
                 }
                 self.install_prepared_project_overlay(prepared)
                     .map(ProjectOverlayRefresh::Ready)
@@ -901,15 +973,8 @@ impl RuntimeSessionService {
             self.start_ready_agent_turns()?;
             self.integration
                 .replace_subagent_profiles(runtime_subagent_profiles_from_config(&structured)?);
-            let personality_profiles = runtime_agent_personality_profiles_from_config(&structured)?;
-            let default_personality = runtime_default_agent_personality_from_config(&structured)?;
-            if let Some(default_personality) = default_personality.as_ref()
-                && !personality_profiles.contains_key(default_personality)
-            {
-                return Err(MezError::config(format!(
-                    "agents.default_personality `{default_personality}` is not defined in personalities"
-                )));
-            }
+            let (personality_profiles, default_personality) =
+                runtime_agent_personalities(&structured).map_err(|(_, error)| *error)?;
             self.integration
                 .replace_agent_personality_profiles(personality_profiles);
             self.integration
