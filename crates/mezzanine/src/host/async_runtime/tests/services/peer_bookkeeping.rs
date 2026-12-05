@@ -350,6 +350,42 @@ async fn qualify_peer_delivery_deferral(malformed_overlay: Option<OverlayFault>)
     std::fs::create_dir(&root.0).unwrap();
     let store = AgentTranscriptStore::new(root.0.join("transcripts"));
     let mut service = test_service();
+    let sibling_provider = if matches!(malformed_overlay, Some(OverlayFault::InvalidAudit)) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        service
+            .replace_config_layers(vec![ConfigLayer {
+                name: "primary".into(),
+                path: None,
+                format: ConfigFormat::Toml,
+                scope: ConfigScope::Primary,
+                trusted: true,
+                text: format!(
+                    "[agents]\n\
+                     default_provider = \"local-chat\"\n\
+                     default_model_profile = \"default\"\n\
+                     session_title_policy = \"first_prompt\"\n\
+                     [providers.local-chat]\n\
+                     kind = \"openai-compatible\"\n\
+                     base_url = \"http://{address}/v1\"\n\
+                     models = [\"local-chat-model\"]\n\
+                     default_model = \"local-chat-model\"\n\
+                     [providers.local-chat.options]\n\
+                     maap_output = \"structured_json\"\n\
+                     structured_output = \"json_schema\"\n\
+                     [model_profiles.default]\n\
+                     provider = \"local-chat\"\n\
+                     model = \"local-chat-model\"\n"
+                ),
+            }])
+            .unwrap();
+        service.set_auth_store(crate::security::auth::AuthStore::new(
+            crate::security::auth::AuthPaths::under_config_root(&root.0.join("auth")),
+        ));
+        Some(listener)
+    } else {
+        None
+    };
     service.set_agent_transcript_store(store);
     service.use_transcript_effect_adapter();
     let primary = service
@@ -481,6 +517,18 @@ async fn qualify_peer_delivery_deferral(malformed_overlay: Option<OverlayFault>)
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
     let timer_handle = handle.clone();
     let shutdown_handle = handle.clone();
+    let persistence = sibling_provider.as_ref().map(|_| {
+        crate::host::async_runtime::build_async_persistence_side_effect_service(
+            "peer-sibling-persistence",
+            handle.clone(),
+            AsyncRuntimeSideEffectServiceConfig {
+                max_polls: u64::MAX,
+                drain_limit: 64,
+                idle_interval: Duration::from_millis(1),
+            },
+        )
+        .unwrap()
+    });
     let supervision = tokio::spawn(async move {
         let result = supervise_async_runtime_services(
             vec![
@@ -503,7 +551,10 @@ async fn qualify_peer_delivery_deferral(malformed_overlay: Option<OverlayFault>)
                     let _ = stop_rx.await;
                     Ok(AsyncRuntimeServiceExit::completed(0))
                 }),
-            ],
+            ]
+            .into_iter()
+            .chain(persistence)
+            .collect(),
             std::future::pending(),
         )
         .await;
@@ -544,6 +595,25 @@ async fn qualify_peer_delivery_deferral(malformed_overlay: Option<OverlayFault>)
     ).await.unwrap();
     let (body, _) = crate::control::decode_control_frame(&shown.output, 1024 * 1024).unwrap();
     assert!(body.contains(r#""visible":true"#), "{body}");
+    let completed_sibling = if let Some(listener) = sibling_provider {
+        let sibling = &tasks
+            .iter()
+            .find(|task| task.agent_id == "agent-%2")
+            .unwrap()
+            .turn_id;
+        complete_peer_sibling_before_repair(&handle, listener, sibling).await;
+        assert!(!supervision.is_finished());
+        assert!(
+            handle
+                .pending_agent_provider_tasks()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        Some(sibling.clone())
+    } else {
+        None
+    };
     if overlay.is_none() {
         prove_live_peer_panes(&handle).await;
     }
@@ -617,6 +687,11 @@ async fn qualify_peer_delivery_deferral(malformed_overlay: Option<OverlayFault>)
     stop_tx.send(()).unwrap();
     assert!(!supervision.await.unwrap().unwrap().shutdown_requested);
     let mut exit = actor_task.await.unwrap();
+    if let Some(sibling) = completed_sibling {
+        let turn = exit.service.agent_turn_ledger().turn(&sibling).unwrap();
+        assert_eq!(turn.agent_id, "agent-%2");
+        assert_eq!(turn.state, mez_agent::AgentTurnState::Completed);
+    }
     assert_eq!(
         exit.service
             .agent_turn_ledger()
@@ -668,6 +743,58 @@ async fn qualify_peer_delivery_deferral(malformed_overlay: Option<OverlayFault>)
         0
     );
     exit.service.terminate_all_pane_processes().unwrap();
+}
+
+/// Run the real provider driver only until it settles the sibling's exact
+/// turn. Repair remains gated on this witness, and no auxiliary model work is
+/// configured. All three futures are scoped to the bounded test operation.
+async fn complete_peer_sibling_before_repair(
+    handle: &crate::host::async_runtime::AsyncRuntimeSessionHandle,
+    listener: tokio::net::TcpListener,
+    turn: &str,
+) {
+    let done = AtomicBool::new(false);
+    let responded = AtomicBool::new(false);
+    let server = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let request = async_provider_concurrency_read_http_request(&mut stream).await;
+        assert!(request.contains("retained ordinary peer evidence"));
+        async_provider_concurrency_write_chat_response(&mut stream, "healthy peer completed").await;
+        responded.store(true, Ordering::SeqCst);
+    };
+    let observe = async {
+        while handle
+            .provider_turn_state_and_ownership_for_tests(turn)
+            .await
+            .unwrap()
+            .0
+            != Some(mez_agent::AgentTurnState::Completed)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        done.store(true, Ordering::SeqCst);
+    };
+    let provider = Box::pin(run_async_agent_provider_service(
+        handle,
+        AsyncAgentProviderServiceConfig::new(1)
+            .unwrap()
+            .with_idle_interval(Duration::from_millis(5))
+            .unwrap(),
+        |_, _| done.load(Ordering::SeqCst),
+    ));
+    let ((), (), report) = tokio::time::timeout(Duration::from_secs(10), async {
+        let provider = async { provider.await.expect("sibling provider driver failed") };
+        tokio::join!(server, observe, provider)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "healthy peer must finish before repair (response sent: {}, completion observed: {})",
+            responded.load(Ordering::SeqCst),
+            done.load(Ordering::SeqCst)
+        )
+    });
+    assert_eq!(report.executions, 1);
 }
 
 /// Isolates the additive checked-completion wake from ordinary maintenance by
