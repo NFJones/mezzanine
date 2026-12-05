@@ -99,6 +99,134 @@ fn peer_overlay_repair_rechecks_current_loop_limit() {
     assert_eq!(unread.messages[0].envelope.id, original.message_id);
 }
 
+/// Repair alone must not reactivate a revoked overlay. The shared loop budget
+/// holds the original mail until the persisted trust decision changes again.
+#[test]
+fn peer_overlay_repair_uses_persisted_revocation_and_regrant() {
+    use crate::config::{ConfigFormat, ConfigLayer, ConfigScope};
+    use crate::security::project::{ProjectTrustStore, TrustDecision};
+
+    let root = PeerFixtureRoot(std::env::temp_dir().join(format!(
+        "mez-peer-overlay-trust-{:032x}",
+        rand::random::<u128>()
+    )));
+    std::fs::create_dir_all(root.0.join(".git")).unwrap();
+    std::fs::create_dir_all(root.0.join(".mezzanine")).unwrap();
+    let overlay = root.0.join(".mezzanine/config.toml");
+    let database = root.0.join("trust.sqlite");
+    let valid = format!(
+        "version = {}\n[agents]\npeer_message_loop_limit = 2\n",
+        crate::config::CURRENT_CONFIG_SCHEMA_VERSION
+    );
+    std::fs::write(&overlay, &valid).unwrap();
+    let mut trust = ProjectTrustStore::default();
+    trust
+        .decide_at(root.0.clone(), TrustDecision::Trusted, None, 1)
+        .unwrap();
+    trust.save_to_file(&database).unwrap();
+    let mut service = test_service();
+    service.set_project_trust_store(trust.clone(), Some(database.clone()));
+    service.set_pane_current_working_directory("%1", root.0.clone());
+    service
+        .replace_config_layers(vec![ConfigLayer {
+            name: "primary".into(),
+            path: None,
+            format: ConfigFormat::Toml,
+            scope: ConfigScope::Primary,
+            trusted: true,
+            text: "[agents]\npeer_message_loop_limit = 1\n".into(),
+        }])
+        .unwrap();
+    service
+        .refresh_project_config_layers_for_pane("%1")
+        .unwrap();
+    assert_eq!(service.agent_peer_message_loop_limit(), 2);
+    service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap();
+    service.set_agent_peer_message_turn_count("agent-%1", 1);
+
+    std::fs::write(&overlay, "[agents\n").unwrap();
+    let now = crate::runtime::current_unix_millis();
+    let original = accept_service_peer(&mut service, "%1", now);
+    assert!(
+        !service
+            .apply_peer_message_delivery_timer(now, 1)
+            .unwrap()
+            .applied
+    );
+
+    trust
+        .decide_at(root.0.clone(), TrustDecision::Revoked, None, 2)
+        .unwrap();
+    trust.save_to_file(&database).unwrap();
+    std::fs::write(&overlay, &valid).unwrap();
+    let revoked = now + 1_000;
+    assert!(
+        !service
+            .apply_peer_message_delivery_timer(revoked, 1)
+            .unwrap()
+            .applied
+    );
+    assert_eq!(service.agent_peer_message_loop_limit(), 1);
+    assert_eq!(service.agent_peer_message_turn_count("agent-%1"), 1);
+    assert!(service.agent_turn_ledger().turns().is_empty());
+    assert!(service.pending_agent_provider_tasks().is_empty());
+    let recipient = AgentId::opaque("agent-%1").unwrap();
+    assert_eq!(
+        service
+            .message_service_mut()
+            .subscription(&recipient)
+            .unwrap()
+            .last_sequence,
+        0
+    );
+
+    trust
+        .decide_at(root.0.clone(), TrustDecision::Trusted, None, 3)
+        .unwrap();
+    trust.save_to_file(&database).unwrap();
+    let regranted = now + 2_000;
+    assert!(
+        service
+            .apply_peer_message_delivery_timer(regranted, 1)
+            .unwrap()
+            .applied
+    );
+    assert_eq!(service.agent_peer_message_loop_limit(), 2);
+    assert_eq!(service.agent_peer_message_turn_count("agent-%1"), 2);
+    let tasks = service.pending_agent_provider_tasks();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].agent_id, "agent-%1");
+    let label = format!(
+        "peer message sequence {} id {}",
+        original.sequence, original.message_id
+    );
+    assert_eq!(
+        service.agent_turn_contexts()[&tasks[0].turn_id]
+            .blocks()
+            .iter()
+            .filter(|block| block.label == label)
+            .count(),
+        1
+    );
+    assert_eq!(
+        service
+            .message_service_mut()
+            .subscription(&recipient)
+            .unwrap()
+            .last_sequence,
+        original.sequence
+    );
+    assert!(
+        !service
+            .apply_peer_message_delivery_timer(regranted + 1_000, 1)
+            .unwrap()
+            .applied
+    );
+}
+
 /// A refused recipient remains subject to expiry, not a synthetic ACK.
 #[test]
 fn peer_overlay_refusal_preserves_expiry_and_reports_once() {
