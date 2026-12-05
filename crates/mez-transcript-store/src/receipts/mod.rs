@@ -827,14 +827,14 @@ impl AgentTranscriptStore {
                 ));
             }
         }
-        for (_, existing, rows) in pending {
+        for (_, existing, rows) in &pending {
             if existing.conversation_id != receipt.conversation_id {
                 continue;
             }
             if existing.first_sequence == receipt.first_sequence
                 && existing.generation == receipt.generation
             {
-                if rows == entries
+                if rows.as_slice() == entries
                     && existing.compaction_epoch == receipt.compaction_epoch
                     && existing.initial_row_accounting == receipt.initial_row_accounting
                     && existing.row_accounting == receipt.row_accounting
@@ -869,6 +869,11 @@ impl AgentTranscriptStore {
                 ));
             }
         }
+        self.check_peer_control_append_locked(
+            &receipt.conversation_id,
+            entries.iter().filter(|row| row.sequence > committed_count),
+            pending.iter().flat_map(|(_, _, rows)| rows).chain(entries),
+        )?;
         let directory = self.append_receipt_directory();
         fs::create_dir_all(&directory)?;
         set_private_dir_permissions(&directory)?;

@@ -11507,6 +11507,10 @@ scheduler continuation, request selection, instruction or model occurrence.
 Ordinary bookkeeping MUST carry these controls through saved and memory-source
 reconstruction. A crash before ordinary control persistence MAY conservatively
 retain a pin; descriptive historical mail alone MUST NOT authorize its release.
+Bookkeeping MUST include prior peer controls when selecting inherited occurrences
+for deduplication. An exact already-recorded control MUST NOT consume another
+row. New controls MUST retain the checked original source's producer and MUST
+qualify source precedence before ordinary append or receipt admission.
 Acknowledging a native input MUST NOT discard its verified transcript producer
 while the active turn can still publish a control for that occurrence. If the
 original producer is unavailable during bookkeeping, it MUST report and omit the

@@ -3,8 +3,88 @@
 //! No model body, transport ACK or scheduler capability is restored here.
 
 use super::*;
-use mez_agent::transcript::{TranscriptContextEvent, TranscriptContextRecord};
+use mez_agent::transcript::{
+    TranscriptContextEvent, TranscriptContextRecord, TranscriptPeerStateRecord,
+};
 use mez_agent::{ContextSourceKind, TranscriptEntry, TranscriptRole};
+
+impl AgentTranscriptStore {
+    /// Checks new controls under the caller's append lease. Select only the
+    /// referenced source rows, never unrelated historical controls. A replay
+    /// root may instead own the source in verified escrow or the covered index.
+    pub(crate) fn check_peer_control_append_locked<'a>(
+        &self,
+        conversation: &str,
+        controls: impl Iterator<Item = &'a TranscriptEntry>,
+        proposed_sources: impl Iterator<Item = &'a TranscriptEntry>,
+    ) -> Result<()> {
+        let mut requested = BTreeSet::new();
+        let mut rows = Vec::new();
+        for row in controls.filter(|row| row.role == TranscriptRole::System) {
+            if let Some(control) = TranscriptPeerStateRecord::from_transcript_content(&row.content)?
+            {
+                requested.insert(control.state().occurrence());
+                rows.push(row.clone());
+            }
+        }
+        if requested.is_empty() {
+            return Ok(());
+        }
+
+        let mut sources = BTreeMap::new();
+        let mut select = |row: &TranscriptEntry| -> Result<()> {
+            if row.role == TranscriptRole::System
+                && let Some(record) =
+                    TranscriptContextRecord::from_transcript_content(&row.content)?
+                && requested.contains(&record.record().occurrence_id())
+            {
+                if sources.get(&row.sequence).is_some_and(|old| old != row) {
+                    return Err(invalid("peer append source rows conflict"));
+                }
+                sources.insert(row.sequence, row.clone());
+            }
+            Ok(())
+        };
+        let path = self.existing_transcript_path_for(conversation)?;
+        match std::fs::File::open(path) {
+            Ok(file) => {
+                let mut checked = Ok(());
+                Self::visit_validated_transcript(conversation, file, |row| {
+                    if checked.is_ok() {
+                        checked = select(&row);
+                    }
+                })?;
+                checked?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        for row in proposed_sources {
+            select(row)?;
+        }
+        let found = sources.values().try_fold(BTreeSet::new(), |mut ids, row| {
+            if let Some(record) = TranscriptContextRecord::from_transcript_content(&row.content)? {
+                ids.insert(record.record().occurrence_id());
+            }
+            Ok::<_, TranscriptStoreError>(ids)
+        })?;
+        let mut snapshot = if requested.is_subset(&found) {
+            None
+        } else {
+            self.replay_epoch_snapshot_locked(conversation)?
+        };
+        if let Some(snapshot) = &mut snapshot {
+            snapshot.execution_sources = self.indexed_execution_sources_locked(
+                conversation,
+                &rows,
+                snapshot.covered_archive_frontier(),
+            )?;
+        }
+        rows.extend(sources.into_values());
+        qualify(snapshot.as_ref(), conversation, &rows)?;
+        Ok(())
+    }
+}
 
 pub fn qualify(
     snapshot: Option<&ReplayEpochSnapshot>,

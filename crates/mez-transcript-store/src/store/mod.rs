@@ -139,7 +139,7 @@ pub enum ConversationTranscriptRead<'a> {
     All,
     /// Validated rows owned by one turn plus global catalog snapshots.
     ForTurn(&'a str),
-    /// Turn rows plus exact inherited occurrences needed for continuation dedup.
+    /// Turn rows plus exact inherited occurrences and their lifecycle controls.
     ForTurnAndOccurrences(&'a str, &'a BTreeSet<mez_agent::ContextBlockOccurrenceId>),
     /// Validated committed rows through an actor-captured fork boundary.
     Through(u64),
@@ -1301,6 +1301,11 @@ impl AgentTranscriptStore {
         entry.validate()?;
         let _conversation_lock = self.acquire_conversation_lock(&entry.conversation_id)?;
         self.ensure_custody_receipts_settled_locked(&entry.conversation_id)?;
+        self.check_peer_control_append_locked(
+            &entry.conversation_id,
+            std::iter::once(entry),
+            std::iter::empty(),
+        )?;
         self.append_one_locked(entry)?;
         Ok(())
     }
@@ -1353,6 +1358,11 @@ impl AgentTranscriptStore {
                         }
                     })?;
             self.ensure_custody_receipts_settled_locked(&conversation_id)?;
+            self.check_peer_control_append_locked(
+                &conversation_id,
+                entries.iter().copied(),
+                entries.iter().copied(),
+            )?;
             bytes = bytes.saturating_add(self.append_conversation_rows_locked(
                 &conversation_id,
                 &entries,
@@ -3510,7 +3520,8 @@ impl AgentTranscriptStore {
     }
 
     /// Validates the complete archive and every captured receipt under the append lock,
-    /// retaining only turn-owned rows and conversation-wide catalog identities.
+    /// retaining turn-owned rows, catalog identities, and selected occurrences
+    /// with their lifecycle controls.
     fn inspect_validated_transcript_for_turn(
         &self,
         conversation_id: &str,
@@ -3540,6 +3551,15 @@ impl AgentTranscriptStore {
                     .members()
                     .iter()
                     .any(|(id, _)| occurrences.contains(id)));
+            }
+            if let Some(occurrences) = occurrences
+                && entry.role == mez_agent::TranscriptRole::System
+                && let Some(control) =
+                    mez_agent::transcript::TranscriptPeerStateRecord::from_transcript_content(
+                        &entry.content,
+                    )?
+            {
+                return Ok(occurrences.contains(&control.state().occurrence()));
             }
             if let Some(occurrences) = occurrences
                 && entry.role == mez_agent::TranscriptRole::System

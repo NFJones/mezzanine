@@ -34,9 +34,23 @@ use completion_archive::RuntimeCompletionArchiveRead;
 mod detached_native_tests;
 #[cfg(test)]
 mod native_input_tests;
+#[cfg(test)]
+mod peer_lifecycle_tests;
 pub(in crate::runtime::agent) use projection::{
     RuntimeTranscriptProjection, RuntimeTranscriptProjectionMetadata,
 };
+
+fn peer_source_sequence(event: &TranscriptContextEvent) -> Option<u64> {
+    match event {
+        TranscriptContextEvent::NativePeerMessage { event } => Some(event.event_sequence),
+        TranscriptContextEvent::PromptBoundary {
+            source: ContextSourceKind::PeerMessage,
+            event_sequence,
+            ..
+        } => *event_sequence,
+        _ => None,
+    }
+}
 
 /// Maximum recent execution groups retained for in-process idempotency.
 const RUNTIME_PERSISTED_EXECUTION_TRANSCRIPT_LIMIT: usize = 4096;
@@ -932,8 +946,11 @@ impl RuntimeSessionService {
         mut next: crate::runtime::persistence::RuntimeTranscriptNextSequence,
     ) -> Result<(Vec<TranscriptEntry>, u64)> {
         use crate::runtime::persistence::RuntimeTranscriptNextSequence;
+        use mez_agent::transcript::TranscriptPeerStateRecord;
+
         let mut identities = BTreeMap::<_, BTreeMap<_, u64>>::new();
         let mut original_producers = BTreeMap::new();
+        let mut peer_sources = BTreeMap::new();
         for row in existing {
             if row.role == TranscriptRole::System
                 && let Some(record) =
@@ -945,6 +962,12 @@ impl RuntimeSessionService {
                     record.record().occurrence_id(),
                     (&row.turn_id, &row.agent_id, &row.pane_id),
                 );
+                if let Some(sequence) = peer_source_sequence(record.event()) {
+                    let id = record.record().occurrence_id();
+                    if peer_sources.insert(id, (row.clone(), sequence)).is_some() {
+                        return Err(MezError::conflict("peer source has multiple original rows"));
+                    }
+                }
             }
             identities
                 .entry(canonical_transcript_entry_identity(row))
@@ -960,6 +983,28 @@ impl RuntimeSessionService {
         let mut result = Vec::new();
         let mut through = 0u64;
         for mut entry in entries {
+            let peer = if entry.role == TranscriptRole::System {
+                TranscriptPeerStateRecord::from_transcript_content(&entry.content)?
+            } else {
+                None
+            };
+            let original_peer = peer
+                .as_ref()
+                .and_then(|control| peer_sources.get(&control.state().occurrence()));
+            if let (Some(control), Some((source, sequence))) = (&peer, original_peer) {
+                if *sequence != control.state().sequence()
+                    || source.conversation_id != entry.conversation_id
+                    || source.agent_id != entry.agent_id
+                    || source.pane_id != entry.pane_id
+                {
+                    return Err(MezError::conflict(
+                        "peer lifecycle revision changed its original source or actor",
+                    ));
+                }
+                // Candidate projection can see a provisional copy attributed to
+                // this turn. Only the accepted source row owns the control.
+                entry.turn_id.clone_from(&source.turn_id);
+            }
             let identity = canonical_transcript_entry_identity(&entry);
             if !identities.contains_key(&identity)
                 && entry.role == TranscriptRole::System
@@ -1001,8 +1046,31 @@ impl RuntimeSessionService {
                     "completion transcript sequence is exhausted or unknown",
                 ));
             };
+            if let Some((source, _)) = original_peer {
+                if source.sequence >= sequence {
+                    return Err(MezError::conflict(
+                        "peer lifecycle control precedes its source",
+                    ));
+                }
+                through = through.max(source.sequence);
+            }
             identities.insert(identity, BTreeMap::from([(attribution, sequence)]));
             entry.sequence = sequence;
+            if entry.role == TranscriptRole::System
+                && let Some(record) =
+                    mez_agent::transcript::TranscriptContextRecord::from_transcript_content(
+                        &entry.content,
+                    )?
+                && let Some(peer_sequence) = peer_source_sequence(record.event())
+                && peer_sources
+                    .insert(
+                        record.record().occurrence_id(),
+                        (entry.clone(), peer_sequence),
+                    )
+                    .is_some()
+            {
+                return Err(MezError::conflict("peer source has multiple original rows"));
+            }
             through = through.max(sequence);
             next = sequence
                 .checked_add(1)
