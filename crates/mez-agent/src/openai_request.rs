@@ -327,10 +327,16 @@ pub(crate) fn openai_responses_request_control_shape_with_stream(
         body["tool_choice"] = serde_json::json!("none");
     } else if request.interaction_kind.expects_maap_batch() {
         body["tools"] = serde_json::json!(openai_maap_action_batch_tools(request));
-        body["tool_choice"] = serde_json::json!({
-            "name": OPENAI_MAAP_FUNCTION_TOOL_NAME,
-            "type": "function"
-        });
+        body["tool_choice"] = if request.model_capabilities.openai_responses_require_any_tool {
+            // Responses exposes only the canonical MAAP tool, so requiring
+            // any tool selects the same tool without the named-object syntax.
+            serde_json::json!("required")
+        } else {
+            serde_json::json!({
+                "name": OPENAI_MAAP_FUNCTION_TOOL_NAME,
+                "type": "function"
+            })
+        };
     }
     Ok(body)
 }

@@ -559,6 +559,7 @@ mod tests {
             metadata_policy: crate::ModelCapabilityMetadataPolicy::ModelMetadata,
             openai_prompt_cache_generation: None,
             openai_prompt_cache_mode: crate::OpenAiPromptCacheMode::Implicit,
+            openai_responses_require_any_tool: false,
             native_thinking: true,
             supported_reasoning_efforts: vec!["high".to_string(), "max".to_string()],
             reasoning_efforts_explicit: true,

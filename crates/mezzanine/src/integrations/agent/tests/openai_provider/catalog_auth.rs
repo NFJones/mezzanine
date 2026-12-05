@@ -1035,6 +1035,106 @@ fn openai_responses_compatible_provider_omits_auth_when_metadata_is_absent() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// Exercises an unauthenticated Responses backend that accepts a string tool
+/// choice but still returns native MAAP function calls.
+#[test]
+fn openai_responses_compatible_provider_sends_required_tool_choice() {
+    let root = std::env::temp_dir().join(format!(
+        "mez-responses-required-tool-choice-{}",
+        std::process::id()
+    ));
+    assert!(!root.exists());
+    let auth_store = AuthStore::new(crate::security::auth::AuthPaths::under_config_root(&root));
+    let mut profile = ModelProfile {
+        provider: "lmstudio".to_string(),
+        model: "local-model".to_string(),
+        model_capabilities: Default::default(),
+        reasoning_profile: None,
+        latency_preference: None,
+        multimodal_required: false,
+        provider_options: Default::default(),
+        safety_tier: None,
+    };
+    let turn = turn();
+    let context = AgentContext::new(vec![ContextBlock {
+        source: ContextSourceKind::UserInstruction,
+        placement: mez_agent::ContextPlacement::ConversationAppend,
+        label: "user".to_string(),
+        content: "hello".to_string(),
+    }])
+    .unwrap();
+    let assemble = |profile: &ModelProfile| {
+        crate::integrations::agent::context::assemble_model_request(
+            profile,
+            mez_agent::ProviderApiCompatibility::OpenAiResponses,
+            &turn,
+            &context,
+        )
+    };
+    let named = assemble(&profile).unwrap();
+    profile
+        .provider_options
+        .insert("tool_choice".into(), "auto".into());
+    assert!(
+        assemble(&profile)
+            .unwrap_err()
+            .to_string()
+            .contains("must be named or required")
+    );
+    profile
+        .provider_options
+        .insert("tool_choice".into(), "required".into());
+    let request = assemble(&profile).unwrap();
+    let arguments = serde_json::json!({
+        "rationale": "Answer the greeting",
+        "objective": null,
+        "actions": [{"type":"say", "status":"final", "content_type":"text/plain; charset=utf-8", "text":"Hello"}]
+    });
+    let provider = openai_responses_provider_from_auth_store_with_provider_options(
+        &auth_store,
+        "lmstudio",
+        Some("http://localhost:1234/v1"),
+        &profile.provider_options,
+        120_000,
+        FakeProviderHttpTransport {
+            requests: RefCell::new(Vec::new()),
+            response: ProviderHttpResponse {
+                status_code: 200,
+                headers: Default::default(),
+                body: serde_json::json!({"model":"local-model", "output":[{
+                    "type":"function_call", "id":"fc_1", "call_id":"call_1",
+                    "name":"submit_maap_action_batch", "arguments":arguments.to_string()
+                }]})
+                .to_string(),
+            },
+        },
+    )
+    .unwrap();
+
+    assert!(
+        provider
+            .send_request(&request)
+            .unwrap()
+            .action_batch
+            .is_some()
+    );
+    let sent = provider.transport.requests.borrow();
+    assert_eq!(sent[0].url, "http://localhost:1234/v1/responses");
+    let body: serde_json::Value = serde_json::from_str(&sent[0].body).unwrap();
+    let default: serde_json::Value =
+        serde_json::from_str(&mez_agent::openai_responses_request_body(&named).unwrap()).unwrap();
+    assert_eq!(default["tool_choice"]["name"], "submit_maap_action_batch");
+    assert_eq!(body["tool_choice"], "required");
+    assert_eq!(body["tools"], default["tools"]);
+    assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+    let diagnostics = mez_agent::openai_prompt_cache_diagnostics_for_request(&request).unwrap();
+    assert_eq!(
+        diagnostics.tool_choice_bytes,
+        body["tool_choice"].to_string().len()
+    );
+    assert!(!root.exists());
+}
+
 #[test]
 /// Verifies that configured OpenAI provider URLs are interpreted as API base
 /// URLs, not as literal request endpoints. This protects the config contract:

@@ -11,11 +11,7 @@ use crate::context::{ContextEpochIdentity, ContextEpochTransition, ProviderReque
 use crate::openai_request::{
     apply_openai_prompt_cache_breakpoint, openai_responses_request_control_shape_with_stream,
 };
-use crate::openai_schema::openai_maap_action_batch_tools;
-use crate::provider::{
-    MAAP_ACTION_BATCH_TOOL_NAME as OPENAI_MAAP_FUNCTION_TOOL_NAME, OpenAiPromptCacheKeyPurpose,
-    openai_prompt_cache_key_with_partition,
-};
+use crate::provider::{OpenAiPromptCacheKeyPurpose, openai_prompt_cache_key_with_partition};
 use crate::{
     ModelInteractionKind, ModelRequest, OpenAiPromptCacheDiagnostics, OpenAiPromptCacheGeneration,
     OpenAiPromptCacheKeyDiagnostics, OpenAiRenderedMessages, ProviderRequestAssemblyError,
@@ -224,30 +220,18 @@ fn openai_context_epoch_identity(
     cache_namespace: &str,
     stream: bool,
 ) -> ProviderRequestAssemblyResult<ContextEpochIdentity> {
-    let response_format = openai_response_format(request).unwrap_or(serde_json::Value::Null);
-    let (tools, tool_choice) = if request.interaction_kind.expects_structured_json() {
-        (serde_json::json!([]), serde_json::json!("none"))
-    } else if request.interaction_kind.expects_maap_batch() {
-        (
-            serde_json::json!(openai_maap_action_batch_tools(request)),
-            serde_json::json!({
-                "name": OPENAI_MAAP_FUNCTION_TOOL_NAME,
-                "type": "function"
-            }),
-        )
-    } else {
-        (serde_json::json!([]), serde_json::Value::Null)
-    };
     let request_controls = openai_responses_request_control_shape_with_stream(request, stream)?;
+    let no_tools = serde_json::json!([]);
+    let tools = request_controls.get("tools").unwrap_or(&no_tools);
     Ok(ContextEpochIdentity {
         provider_namespace: cache_namespace.to_string(),
         provider: request.provider.clone(),
         model: request.model.clone(),
         static_instructions_sha256: sha256_hex(rendered.instructions.as_bytes()),
         maap_schema_version: "maap/1".to_string(),
-        response_format_sha256: canonical_json_sha256(&response_format)?,
-        tool_schema_sha256: canonical_json_sha256(&tools)?,
-        tool_choice_sha256: canonical_json_sha256(&tool_choice)?,
+        response_format_sha256: canonical_json_sha256(&request_controls["text"]["format"])?,
+        tool_schema_sha256: canonical_json_sha256(tools)?,
+        tool_choice_sha256: canonical_json_sha256(&request_controls["tool_choice"])?,
         request_controls_sha256: canonical_json_sha256(
             &openai_responses_cache_identity_control_projection(&request_controls),
         )?,
@@ -401,26 +385,10 @@ pub fn openai_prompt_cache_diagnostics_for_request_with_stream(
         &rendered.settled_history_cache_checkpoint_positions,
         &mut rendered.input,
     )?;
-    let response_format = openai_response_format(request).unwrap_or(serde_json::Value::Null);
-    let tools = if request.interaction_kind.expects_structured_json() {
-        serde_json::json!([])
-    } else if request.interaction_kind.expects_maap_batch() {
-        serde_json::json!(openai_maap_action_batch_tools(request))
-    } else {
-        serde_json::json!([])
-    };
-    let tool_choice = if request.interaction_kind.expects_structured_json() {
-        serde_json::json!("none")
-    } else if request.interaction_kind.expects_maap_batch() {
-        serde_json::json!({
-            "name": OPENAI_MAAP_FUNCTION_TOOL_NAME,
-            "type": "function"
-        })
-    } else {
-        serde_json::Value::Null
-    };
     let provider_request_shape =
         openai_responses_request_control_shape_with_stream(request, stream)?;
+    let no_tools = serde_json::json!([]);
+    let tools = provider_request_shape.get("tools").unwrap_or(&no_tools);
     let (prompt_cache_key_purpose, prompt_cache_partition) =
         openai_prompt_cache_key_partition(request);
     let prompt_cache_key = openai_prompt_cache_key_with_partition(
@@ -441,9 +409,9 @@ pub fn openai_prompt_cache_diagnostics_for_request_with_stream(
             partition_sha256: sha256_hex(prompt_cache_partition.as_bytes()),
         },
         &rendered,
-        &response_format,
-        &tools,
-        &tool_choice,
+        &provider_request_shape["text"]["format"],
+        tools,
+        &provider_request_shape["tool_choice"],
         &provider_request_shape,
         &complete_request,
     )

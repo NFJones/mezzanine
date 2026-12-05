@@ -1147,6 +1147,16 @@ brand/defaults. Use `openai-responses` for Responses-compatible backends,
 one provider entry per backend, set `base_url` to the backend API base such as
 `https://api.example.com/v1`, and provide `models` plus `default_model` unless
 the backend's `/models` endpoint is sufficient for live catalog refresh.
+
+The `openai-responses` adapter defaults to `tool_choice = "named"` for MAAP.
+If a compatible server such as LM Studio rejects object-valued tool choice,
+set `tool_choice = "required"` in that provider's `options` table (for example,
+`[providers.lmstudio.options]`). This changes the `/responses` request to use
+a string and still sends the single MAAP function tool. Loading a JSON schema
+in the LM Studio UI does not change API tool selection. The `maap_output` and
+`structured_output` settings in the LM Studio example below are for
+`openai-chat-completions`, not `openai-responses`.
+
 For an OpenAI-branded entry (`kind = "openai"`) using
 `api = "openai-chat-completions"`, an empty `base_url` selects OpenAI's direct
 `https://api.openai.com/v1` endpoints. It requires an API key rather than a

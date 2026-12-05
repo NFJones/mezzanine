@@ -61,6 +61,9 @@ pub struct ModelCapabilities {
     /// Configured GPT-5.6-and-later cache-boundary mode.
     #[serde(default)]
     pub openai_prompt_cache_mode: OpenAiPromptCacheMode,
+    /// Use string-valued `required` rather than a named tool choice for MAAP.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub openai_responses_require_any_tool: bool,
     /// Whether the model supports the provider's native thinking control.
     pub native_thinking: bool,
     /// Ordered provider-facing reasoning efforts accepted by the model.
@@ -89,6 +92,7 @@ impl ModelCapabilities {
             metadata_policy: ModelCapabilityMetadataPolicy::ProviderApi,
             openai_prompt_cache_generation: None,
             openai_prompt_cache_mode: OpenAiPromptCacheMode::Implicit,
+            openai_responses_require_any_tool: false,
             native_thinking: provider.supports_thinking_toggle,
             supported_reasoning_efforts: Vec::new(),
             reasoning_efforts_explicit: false,
@@ -110,6 +114,7 @@ impl ModelCapabilities {
             metadata_policy: ModelCapabilityMetadataPolicy::ConservativeUnknown,
             openai_prompt_cache_generation: None,
             openai_prompt_cache_mode: OpenAiPromptCacheMode::Implicit,
+            openai_responses_require_any_tool: false,
             native_thinking: false,
             supported_reasoning_efforts: Vec::new(),
             reasoning_efforts_explicit: true,

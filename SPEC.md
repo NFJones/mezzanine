@@ -9311,7 +9311,11 @@ as an API base URL such as `https://api.openai.com/v1`; Mezzanine MUST derive
 the documented `/responses` request endpoint and `/models` catalog endpoint
 from that base. OpenAI Responses MAAP turns MUST use one deterministic,
 byte-stable function-tool schema across capability, execution, follow-up,
-configuration, and MCP phases. The late developer action-surface message and
+configuration, and MCP phases. The `tool_choice` provider option MUST default
+to `named` (an object selecting the MAAP tool) and MAY be set to `required`
+to emit the string `"required"` for compatible backends. Both modes MUST send
+the same single MAAP function tool and MUST NOT change non-MAAP tool selection.
+The late developer action-surface message and
 controller validation MUST remain authoritative for per-request action
 eligibility. The fixed schema MAY include one generic `mcp_call` variant with
 string server and tool identities and compact JSON object text for arguments;

@@ -154,12 +154,30 @@ fn assemble_model_request_from_context_for_api(
             content: format!("{}{}", model_context_block_header(block), block.content),
         });
     }
+    let mut model_capabilities = api
+        .map(|api| profile.model_capabilities.resolved_for_api(api))
+        .unwrap_or_else(|| profile.model_capabilities.clone());
+    if api == Some(ProviderApiCompatibility::OpenAiResponses) {
+        model_capabilities.openai_responses_require_any_tool = match profile
+            .provider_options
+            .get("tool_choice")
+            .map(|value| value.trim())
+        {
+            None | Some("named") => false,
+            Some("required") => true,
+            Some(_) => {
+                return Err(crate::AgentRequestAssemblyError::from(
+                    crate::AgentContextError::new(
+                        "OpenAI Responses provider option `tool_choice` must be named or required",
+                    ),
+                ));
+            }
+        };
+    }
     let request = ModelRequest {
         provider: profile.provider.clone(),
         model: profile.model.clone(),
-        model_capabilities: api
-            .map(|api| profile.model_capabilities.resolved_for_api(api))
-            .unwrap_or_else(|| profile.model_capabilities.clone()),
+        model_capabilities,
         max_input_tokens: profile.max_input_tokens(),
         reasoning_effort: profile
             .reasoning_profile
