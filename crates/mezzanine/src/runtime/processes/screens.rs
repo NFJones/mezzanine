@@ -191,28 +191,52 @@ impl RuntimeSessionService {
         &mut self,
         pane_id: impl Into<String>,
         conversation_id: impl Into<String>,
-        mut screen: TerminalScreen,
+        screen: TerminalScreen,
     ) {
-        let (policy, rendition) = self.presentation.settings.log_frame_settings();
-        screen.set_log_frame_settings(policy, rendition);
-        let pane_id = pane_id.into();
-        self.reset_steering_presentation_surface(&pane_id);
+        let lineage = self.advance_agent_pane_screen_lineage();
+        self.install_agent_pane_screen_state(
+            pane_id.into(),
+            AgentPaneScreen {
+                conversation_id: conversation_id.into(),
+                lineage,
+                incarnation: lineage,
+                ordinary_presentation_write_failed: false,
+                screen,
+            },
+        );
+    }
+
+    /// Restores the accepting screen after provisional replacement failed.
+    /// Pending writes still own its incarnation, but old projections must not
+    /// regain authority over the restored image.
+    pub(crate) fn restore_agent_pane_screen_after_rollback(
+        &mut self,
+        pane_id: &str,
+        previous: Option<AgentPaneScreen>,
+    ) {
+        if let Some(mut state) = previous {
+            state.lineage = self.advance_agent_pane_screen_lineage();
+            self.install_agent_pane_screen_state(pane_id.to_string(), state);
+        } else {
+            self.remove_agent_pane_screen(pane_id);
+        }
+    }
+
+    fn advance_agent_pane_screen_lineage(&mut self) -> u64 {
         self.process.next_agent_pane_screen_lineage = self
             .process
             .next_agent_pane_screen_lineage
             .saturating_add(1)
             .max(1);
+        self.process.next_agent_pane_screen_lineage
+    }
+
+    fn install_agent_pane_screen_state(&mut self, pane_id: String, mut state: AgentPaneScreen) {
+        let (policy, rendition) = self.presentation.settings.log_frame_settings();
+        state.screen.set_log_frame_settings(policy, rendition);
+        self.reset_steering_presentation_surface(&pane_id);
         self.clear_interaction_state_for_surface(&pane_id, PaneSurfaceKind::Agent);
-        self.process.agent_pane_screens.insert(
-            pane_id,
-            AgentPaneScreen {
-                conversation_id: conversation_id.into(),
-                lineage: self.process.next_agent_pane_screen_lineage,
-                incarnation: self.process.next_agent_pane_screen_lineage,
-                ordinary_presentation_write_failed: false,
-                screen,
-            },
-        );
+        self.process.agent_pane_screens.insert(pane_id, state);
     }
 
     /// Replaces a current conversation's agent screen without interrupting its interaction state.

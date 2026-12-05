@@ -538,6 +538,135 @@ fn runtime_agent_resize_ignores_failed_write_from_replaced_screen() {
     assert_resize_after_presentation_write_failure(true);
 }
 
+#[test]
+fn runtime_resume_rollback_preserves_ordinary_presentation_failure_fence() {
+    assert_resume_rollback_preserves_presentation_failure(true);
+}
+
+#[test]
+fn runtime_resume_rollback_preserves_inflight_ordinary_presentation_owner() {
+    assert_resume_rollback_preserves_presentation_failure(false);
+}
+
+fn assert_resume_rollback_preserves_presentation_failure(fail_before_resume: bool) {
+    let mut service = test_runtime_service();
+    let store = AgentTranscriptStore::new(temp_root("resume-ordinary-presentation-rollback"));
+    store
+        .append(&mez_agent::transcript::TranscriptEntry {
+            conversation_id: "resume-target".to_string(),
+            sequence: 1,
+            created_at_unix_seconds: 10,
+            role: mez_agent::transcript::TranscriptRole::User,
+            turn_id: "turn-resume-target".to_string(),
+            agent_id: "agent-%9".to_string(),
+            pane_id: "%9".to_string(),
+            content: "resume target".to_string(),
+        })
+        .unwrap();
+    service.set_agent_transcript_store(store.clone());
+    service
+        .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
+        .unwrap();
+    let conversation_id = service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap()
+        .session_id
+        .clone();
+    service
+        .append_agent_assistant_text_to_terminal_buffer("%1", "DURABLEPREFIX")
+        .unwrap();
+    let path = store.presentation_path(&conversation_id).unwrap();
+    assert!(path.is_file());
+    service.persistence.enable_transcript_adapter();
+    service
+        .append_agent_assistant_text_to_terminal_buffer("%1", "VISIBLETAIL")
+        .unwrap();
+    let (entries, attempt, owner) = service
+        .drain_transcript_persistence_transition()
+        .side_effects
+        .into_iter()
+        .find_map(|effect| match effect {
+            RuntimeSideEffect::PersistPresentationEntries {
+                entries,
+                path: destination,
+                attempt,
+                screen_owner: Some(owner),
+                ..
+            } if destination == path => Some((entries.len(), attempt, owner)),
+            _ => None,
+        })
+        .expect("ordinary append should reach the persistence adapter");
+    let fail = |service: &mut RuntimeSessionService| {
+        service
+            .apply_persistence_transition(crate::runtime::PersistenceEvent::PresentationFailed {
+                conversation_id: conversation_id.clone(),
+                path: path.clone(),
+                attempts: vec![attempt],
+                entries,
+                error: "fixture: append failed before publication".into(),
+            })
+            .unwrap();
+    };
+    if fail_before_resume {
+        fail(&mut service);
+    }
+    assert_eq!(
+        service.ordinary_presentation_write_failed("%1"),
+        fail_before_resume
+    );
+    let lineage = service.agent_pane_screen_lineage("%1", &conversation_id);
+
+    service.fail_next_agent_resume_after_authority_restore_for_tests();
+    let error = service
+        .execute_agent_shell_resume_command("%1", "/resume resume-target")
+        .unwrap_err();
+    assert!(
+        error.message().contains("post-authority restoration"),
+        "{error}"
+    );
+    assert_ne!(
+        service.agent_pane_screen_lineage("%1", &conversation_id),
+        lineage
+    );
+    if !fail_before_resume {
+        fail(&mut service);
+    }
+    assert!(service.ordinary_presentation_write_failed("%1"));
+    assert_eq!(
+        service.ordinary_presentation_screen_owner("%1", &conversation_id),
+        Some(owner)
+    );
+
+    service
+        .apply_pane_resize_completion_event("%1", Size::new(20, 12).unwrap())
+        .unwrap();
+    assert!(
+        service
+            .take_agent_presentation_resize_work("%1")
+            .unwrap()
+            .is_none()
+    );
+    let text = service
+        .agent_pane_screen("%1")
+        .unwrap()
+        .normal_content_lines()
+        .join("\n");
+    assert!(
+        text.contains("DURABLEPREFIX") && text.contains("VISIBLETAIL"),
+        "{text}"
+    );
+    service
+        .execute_agent_shell_resume_command("%1", "/resume resume-target")
+        .unwrap();
+    assert!(!service.ordinary_presentation_write_failed("%1"));
+    assert!(
+        service
+            .ordinary_presentation_screen_owner("%1", "resume-target")
+            .is_some_and(|new_owner| new_owner != owner)
+    );
+}
+
 fn assert_resize_after_presentation_write_failure(replace_screen: bool) {
     let root = temp_root("agent-resize-failed-presentation");
     let mut service = test_runtime_service();

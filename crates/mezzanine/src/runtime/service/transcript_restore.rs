@@ -479,9 +479,7 @@ impl RuntimeSessionService {
             let previous_authority = subagent_lineage
                 .as_ref()
                 .map(|_| self.snapshot_subagent_authority_state(&format!("agent-{pane_id}")));
-            let previous_agent_screen = self
-                .agent_pane_screen_state(&pane_id)
-                .map(|state| (state.conversation_id().to_string(), state.screen().clone()));
+            let previous_agent_screen = self.agent_pane_screen_state(&pane_id).cloned();
             let previous_presentation = self.snapshot_agent_resume_presentation(&pane_id);
             let previous_transcript_refs = self.persistence.pane_transcript_refs(&pane_id);
             let previous_working_directory = self.pane_current_working_directory(&pane_id);
@@ -687,11 +685,7 @@ impl RuntimeSessionService {
                     self.agent_shell_store_mut().remove_session(&pane_id);
                     self.rebind_runtime_message_project_scope(&pane_id, None)?;
                 }
-                if let Some((conversation_id, screen)) = previous_agent_screen {
-                    self.set_agent_pane_screen(&pane_id, conversation_id, screen);
-                } else {
-                    self.remove_agent_pane_screen(&pane_id);
-                }
+                self.restore_agent_pane_screen_after_rollback(&pane_id, previous_agent_screen);
                 self.restore_agent_resume_presentation_after_screen_rollback(
                     &pane_id,
                     previous_presentation,

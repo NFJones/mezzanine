@@ -679,9 +679,7 @@ impl RuntimeSessionService {
             self.snapshot_runtime_budget_resume(&previous_session.session_id);
         let previous_primary_names = self.snapshot_primary_agent_names();
         let previous_composer_titles = self.snapshot_composer_titles();
-        let previous_agent_screen = self
-            .agent_pane_screen_state(pane_id)
-            .map(|state| (state.conversation_id().to_string(), state.screen().clone()));
+        let previous_agent_screen = self.agent_pane_screen_state(pane_id).cloned();
         let previous_presentation = self.snapshot_agent_resume_presentation(pane_id);
         let previous_transcript_refs = self.persistence.pane_transcript_refs(pane_id);
         let previous_working_directory = self.pane_current_working_directory(pane_id);
@@ -953,11 +951,7 @@ impl RuntimeSessionService {
                         .as_ref()
                         .map(|membership| membership.scope_id()),
                 )?;
-                if let Some((conversation_id, screen)) = previous_agent_screen {
-                    self.set_agent_pane_screen(pane_id, conversation_id, screen);
-                } else {
-                    self.remove_agent_pane_screen(pane_id);
-                }
+                self.restore_agent_pane_screen_after_rollback(pane_id, previous_agent_screen);
                 self.restore_agent_resume_presentation_after_screen_rollback(
                     pane_id,
                     previous_presentation,
