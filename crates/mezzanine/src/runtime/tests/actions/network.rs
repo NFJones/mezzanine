@@ -491,7 +491,7 @@ fn runtime_repeated_identical_fetches_fail_closed() {
 /// execution group and the model repeats a call whose answer it never received.
 #[tokio::test]
 async fn runtime_deferred_fetch_url_result_reaches_model_context() {
-    run_deferred_fetch_result_context(false).await;
+    run_deferred_fetch_result_context(false, None).await;
 }
 
 /// Interrupting an issued external attempt retires its transport fence and
@@ -499,12 +499,29 @@ async fn runtime_deferred_fetch_url_result_reaches_model_context() {
 /// response must not requeue the interrupted task or replay the issued call.
 #[tokio::test]
 async fn runtime_deferred_external_interruption_retains_unknown_effects() {
-    run_deferred_fetch_result_context(true).await;
+    run_deferred_fetch_result_context(true, None).await;
+}
+
+/// Shell view hides provisional read progress but still permits terminal RESULT.
+#[tokio::test]
+async fn runtime_deferred_fetch_hidden_progress_does_not_acknowledge_result() {
+    for level in [
+        AgentLogLevel::Verbose,
+        AgentLogLevel::Trace,
+        AgentLogLevel::Normal,
+    ] {
+        run_deferred_fetch_result_context(false, Some(level)).await;
+    }
 }
 
 /// Exercises shared deferred-result setup with success or interrupted ownership.
-async fn run_deferred_fetch_result_context(interrupt: bool) {
+async fn run_deferred_fetch_result_context(interrupt: bool, progress_level: Option<AgentLogLevel>) {
     let mut service = test_runtime_service();
+    let root = progress_level.map(|_| temp_root("external-read-publication"));
+    let store = root.as_ref().map(AgentTranscriptStore::new);
+    if let Some(store) = &store {
+        service.set_agent_transcript_store(store.clone());
+    }
     let primary = service
         .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
         .unwrap();
@@ -516,7 +533,7 @@ async fn run_deferred_fetch_result_context(interrupt: bool) {
         .unwrap();
     service
         .agent_shell_store_mut()
-        .set_log_level("%1", AgentLogLevel::Verbose)
+        .set_log_level("%1", progress_level.unwrap_or(AgentLogLevel::Verbose))
         .unwrap();
     let start = service.dispatch_runtime_control_body(
         r#"{"jsonrpc":"2.0","id":"agent-prompt","method":"agent/shell/command","params":{"idempotency_key":"agent-network-deferred","input":"fetch the docs"}}"#,
@@ -596,6 +613,46 @@ async fn run_deferred_fetch_result_context(interrupt: bool) {
         .claim_approved_external_action(&turn.turn_id, &action.id)
         .unwrap()
         .expect("a deferred network action should be claimable by the worker");
+    let progress_entry = if let Some(level) = progress_level {
+        assert!(
+            service
+                .apply_approved_external_action_progress(
+                    crate::runtime::RuntimeApprovedExternalActionProgress {
+                        presentation: mez_agent::ActionPresentationProgress::new(
+                            turn.turn_id.clone(),
+                            action.id.clone(),
+                            mez_agent::ActionPresentationExecutionIdentity::Attempt(
+                                dispatch.attempt.clone(),
+                            ),
+                            1,
+                            mez_agent::ActionPresentationComponentIdentity::ProvisionalReadBody,
+                            "deferred fetch body",
+                        ),
+                    },
+                )
+                .unwrap()
+        );
+        assert!(
+            !service
+                .agent_pane_screen("%1")
+                .unwrap()
+                .normal_content_lines()
+                .join("\n")
+                .contains("deferred fetch body"),
+            "provisional body must be hidden in {level:?}"
+        );
+        let entries = service.action_presentation_progress_entries_for_tests("%1");
+        assert_eq!(entries.len(), 1);
+        if level == AgentLogLevel::Normal {
+            service
+                .agent_shell_store_mut()
+                .set_log_level("%1", AgentLogLevel::Verbose)
+                .unwrap();
+        }
+        entries.into_iter().next()
+    } else {
+        None
+    };
     let succeeded = mez_agent::ActionResult::succeeded(
         &turn,
         &action,
@@ -625,7 +682,9 @@ async fn run_deferred_fetch_result_context(interrupt: bool) {
         pane_text
             .find("agent: fetch url: https://example.test/deferred")
             .unwrap()
-            < pane_text.find("deferred fetch body").unwrap(),
+            < pane_text.find("deferred fetch body").unwrap_or_else(|| {
+                panic!("missing terminal RESULT at {progress_level:?}: {pane_text}")
+            }),
         "{pane_text}"
     );
     let replay_execution = service
@@ -646,6 +705,20 @@ async fn run_deferred_fetch_result_context(interrupt: bool) {
         1,
         "{replayed}"
     );
+    if let (Some(store), Some(entry)) = (store.as_ref(), progress_entry) {
+        let bodies = store
+            .inspect_presentation(&turn.conversation_id)
+            .unwrap()
+            .into_iter()
+            .filter(|row| {
+                row.display_lines
+                    .iter()
+                    .any(|line| line.contains("deferred fetch body"))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(bodies.len(), 1, "{bodies:?}");
+        assert_eq!(bodies[0].presentation.as_ref(), Some(&entry));
+    }
     let durable = service.agent_turn_contexts().get(&turn.turn_id).unwrap();
     assert!(
         durable.blocks().iter().any(|block| {
@@ -709,6 +782,10 @@ async fn run_deferred_fetch_result_context(interrupt: bool) {
         );
     }
     service.terminate_all_pane_processes().unwrap();
+    if let Some(root) = root {
+        drop(service);
+        fs::remove_dir_all(root).unwrap();
+    }
 }
 
 /// A deferred HTTP 404 is model-correctable and must enter the provider

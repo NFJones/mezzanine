@@ -5433,8 +5433,11 @@ kind, section index and path supplied by the executor, with `confirmed` status.
 This status describes only the released section, never whole-action success;
 later failure MUST NOT erase or duplicate that positively confirmed effect.
 Visible provisional executor output MAY become retained activity only after an
-exact successful result matches its source. Failed or mismatched provisional
-output MUST remain absent from durable disclosure. Promoted output MUST retain
+exact successful result matches its source. A retained read body without an
+installed projection MUST NOT suppress a separately eligible ordered terminal
+result. That result MUST reuse the exact matching read occurrence when retained.
+Failed or mismatched provisional output MUST remain absent from durable
+disclosure. Promoted output MUST retain
 its explicit executor identity, a valid semantic source, and bounded preview
 source; replay MUST NOT print renderer JSON or expand omitted output into logs.
 Command components MUST report `accepted`,

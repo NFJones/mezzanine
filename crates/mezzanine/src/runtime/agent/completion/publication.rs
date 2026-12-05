@@ -142,22 +142,29 @@ impl RuntimeSessionService {
         let publication = (|| -> Result<bool> {
             if !matches!(action.payload, AgentActionPayload::McpCall { .. }) {
                 self.external_completion_phase(key, ExternalCompletionPhase::ProgressPublication)?;
-                let suppressed = self.reconcile_action_presentation_progress_for_execution(
-                    &key.0,
-                    &key.1,
-                    &mez_agent::ActionPresentationExecutionIdentity::Attempt(key.2.clone()),
+                let attempt =
+                    mez_agent::ActionPresentationExecutionIdentity::Attempt(key.2.clone());
+                let progress_entry = self.matching_read_progress_entry(
+                    &owner.pane_id,
+                    &owner.conversation_id,
+                    &attempt,
                     &result,
+                );
+                let suppressed = self.reconcile_action_presentation_progress_for_execution(
+                    &key.0, &key.1, &attempt, &result,
                 )?;
                 if !result.is_error && !suppressed && self.agent_verbose_enabled(&owner.pane_id) {
                     self.external_completion_phase(
                         key,
                         ExternalCompletionPhase::ResultPublication,
                     )?;
-                    self.queue_ordered_provider_result(
+                    self.queue_ordered_provider_result_with_entry(
                         &owner.pane_id,
                         &execution,
                         &action,
                         &result,
+                        (&result.content_text(), None, false),
+                        progress_entry,
                     )?;
                     let installed = self
                         .presentation

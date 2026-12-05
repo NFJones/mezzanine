@@ -247,6 +247,22 @@ impl RuntimeSessionService {
         result: &mez_agent::ActionResult,
         source: (&str, Option<&str>, bool),
     ) -> Result<()> {
+        self.queue_ordered_provider_result_with_entry(
+            pane_id, execution, action, result, source, None,
+        )
+    }
+
+    /// Transfers matching progress provenance to this RESULT only, not to
+    /// sibling components that may install in the same ordered drain.
+    pub(crate) fn queue_ordered_provider_result_with_entry(
+        &mut self,
+        pane_id: &str,
+        execution: &AgentTurnExecution,
+        action: &mez_agent::AgentAction,
+        result: &mez_agent::ActionResult,
+        source: (&str, Option<&str>, bool),
+        entry: Option<mez_core::presentation::PresentationEntry>,
+    ) -> Result<()> {
         if result.turn_id != execution.request.turn_id
             || result.action_id != action.id
             || result.action_type != action.action_type()
@@ -297,10 +313,12 @@ impl RuntimeSessionService {
             .agent_queued_provider_results
             .contains_key(&key)
         {
-            let entry = self.presentation_entry(
-                pane_id,
-                mez_core::presentation::PresentationOccurrenceBasis::LocalAcceptance,
-            );
+            let entry = entry.unwrap_or_else(|| {
+                self.presentation_entry(
+                    pane_id,
+                    mez_core::presentation::PresentationOccurrenceBasis::LocalAcceptance,
+                )
+            });
             self.presentation.agent_queued_provider_results.insert(
                 key.clone(),
                 (

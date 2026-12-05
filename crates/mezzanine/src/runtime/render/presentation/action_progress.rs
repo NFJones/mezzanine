@@ -359,6 +359,36 @@ impl RuntimeSessionService {
         Ok(false)
     }
 
+    /// Returns provenance for an exact read body before reconciliation can
+    /// retire it. The ordered RESULT still owns final eligibility and install.
+    pub(crate) fn matching_read_progress_entry(
+        &self,
+        pane_id: &str,
+        conversation_id: &str,
+        execution: &ActionPresentationExecutionIdentity,
+        result: &ActionResult,
+    ) -> Option<mez_core::presentation::PresentationEntry> {
+        if result.status != ActionStatus::Succeeded || result.is_error {
+            return None;
+        }
+        let owner = self
+            .presentation
+            .action_presentation_progress
+            .get(pane_id)?;
+        if owner.conversation_id != conversation_id {
+            return None;
+        }
+        let key = RuntimeActionPresentationProgressKey {
+            turn_id: result.turn_id.clone(),
+            action_id: result.action_id.clone(),
+            execution: execution.clone(),
+            component: ActionPresentationComponentIdentity::ProvisionalReadBody,
+        };
+        let component = owner.components.get(&key)?;
+        (!component.source_truncated && component.source == result.content_text())
+            .then(|| component.entry.clone())
+    }
+
     /// Reconciles every retained component for one exact executor generation.
     ///
     /// The terminal result remains the only authority for success or failure.
@@ -1080,6 +1110,13 @@ impl RuntimeSessionService {
         presentation.projected_context = current_context;
         let target_sections =
             self.render_one_action_progress_component(pane_id, key, &component, &presentation)?;
+        // Retained read progress can be hidden even when terminal RESULT is
+        // eligible. Installing a screen without its rows is not publication.
+        if key.component == ActionPresentationComponentIdentity::ProvisionalReadBody
+            && target_sections.is_empty()
+        {
+            return Ok(false);
+        }
         presentation.components.remove(key);
         presentation
             .promoted_components
