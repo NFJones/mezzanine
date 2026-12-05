@@ -264,6 +264,110 @@ impl RuntimeSessionService {
         Ok(())
     }
 
+    /// Ends the resident inbox of an overlay-refused conversation after an
+    /// independent replacement commits. The replacement remains discoverable
+    /// with a fresh subscription; its cursor is not an ACK for the old inbox.
+    /// Storage-backed inboxes use their native incarnation binding instead.
+    pub(crate) fn retire_refused_resident_peer_inbox(
+        &mut self,
+        pane_id: &str,
+        conversation_id: &str,
+        incarnation: &mez_agent::messaging::MessageNativeIncarnation,
+    ) -> Result<()> {
+        if self.message_service().payload_observer().is_some() {
+            return Ok(());
+        }
+        let Some(refusal) = self.agent.peer_message_overlay_refusals.get(pane_id) else {
+            return Ok(());
+        };
+        if refusal.conversation != conversation_id || &refusal.incarnation != incarnation {
+            return Ok(());
+        }
+        let Some(recipient) = AgentId::opaque(format!("agent-{pane_id}")) else {
+            return Ok(());
+        };
+        let now_ms = crate::runtime::current_unix_millis();
+        if !refusal.sequences.iter().any(|sequence| {
+            self.message_service()
+                .recipient_has_unread_delivery(&recipient, *sequence, now_ms)
+                && !self
+                    .agent
+                    .received_peer_message_presentations
+                    .values()
+                    .any(|receipt| {
+                        receipt.recipient_agent_id == recipient
+                            && receipt.sequence == *sequence
+                            && receipt.native_commit_proven
+                    })
+        }) {
+            return Ok(());
+        }
+        let Some(mut identity) = self
+            .message_service()
+            .registered_identity(&recipient)
+            .cloned()
+        else {
+            return Ok(());
+        };
+        if identity.pane_id.as_ref().map(|id| id.as_str()) != Some(pane_id)
+            || identity
+                .capabilities
+                .iter()
+                .any(|cap| cap == "external-harness")
+        {
+            return Ok(());
+        }
+        // Application handoffs survive this transport-only rotation. The
+        // conversation cleanup and receive reducer retain their exact owners.
+        let old_cursor = self
+            .message_service()
+            .subscription(&recipient)
+            .map(|cursor| cursor.last_sequence);
+        let (_, committed) =
+            self.retire_runtime_message_transport_after_native_commits(&recipient)?;
+        for receipt in self
+            .agent
+            .received_peer_message_presentations
+            .values_mut()
+            .filter(|receipt| {
+                receipt.recipient_agent_id == recipient
+                    && receipt.durable_input.is_none()
+                    && receipt.retired_resident_ack.is_none()
+            })
+        {
+            receipt.retired_resident_ack = Some(
+                old_cursor.is_some_and(|cursor| cursor >= receipt.sequence)
+                    || committed.contains(&receipt.sequence),
+            );
+        }
+        self.agent.peer_message_overlay_refusals.remove(pane_id);
+        identity.objective = None;
+        self.message_service_mut()
+            .ensure_agent_identity(identity, now_ms)?;
+        self.message_service_mut()
+            .subscribe_from_retained_start(&recipient)?;
+        self.prune_request_wait_owners();
+        Ok(())
+    }
+
+    /// Observes the retained application handoff and any frozen transport result.
+    #[cfg(test)]
+    pub(crate) fn resident_peer_handoff_for_tests(
+        &self,
+        recipient: &AgentId,
+        sequence: u64,
+    ) -> Option<Option<bool>> {
+        self.agent
+            .received_peer_message_presentations
+            .values()
+            .find(|receipt| {
+                receipt.recipient_agent_id == *recipient
+                    && receipt.sequence == sequence
+                    && receipt.memory_handoff.is_some()
+            })
+            .map(|receipt| receipt.retired_resident_ack)
+    }
+
     /// Ends a native recipient only after committing its exact proven offers.
     /// No cumulative cursor can invent commits for other unsatisfied rows.
     /// All lower validation precedes retirement; receipt cleanup follows it.
@@ -271,6 +375,19 @@ impl RuntimeSessionService {
         &mut self,
         recipient: &AgentId,
     ) -> Result<bool> {
+        let (retired, _) = self.retire_runtime_message_transport_after_native_commits(recipient)?;
+        self.agent
+            .received_peer_message_presentations
+            .retain(|_, receipt| receipt.recipient_agent_id != *recipient);
+        self.prune_request_wait_owners();
+        Ok(retired)
+    }
+
+    /// Settles proven transport commits without removing application receipts.
+    fn retire_runtime_message_transport_after_native_commits(
+        &mut self,
+        recipient: &AgentId,
+    ) -> Result<(bool, Vec<u64>)> {
         let mut committed = Vec::new();
         if self
             .control
@@ -292,10 +409,6 @@ impl RuntimeSessionService {
             .control
             .message_service_mut()
             .retire_agent_identity_with_committed_occurrences(recipient, &committed)?;
-        self.agent
-            .received_peer_message_presentations
-            .retain(|_, receipt| receipt.recipient_agent_id != *recipient);
-        self.prune_request_wait_owners();
-        Ok(retired)
+        Ok((retired, committed))
     }
 }

@@ -130,6 +130,8 @@ struct RuntimeReceivedPeerMessagePresentation {
     durable_input: Option<messages::durable::NativeReceipt>,
     /// Actual memory-only receive handoff; never reconstructed from display.
     memory_handoff: Option<messages::durable::MemoryPeerHandoff>,
+    /// Transport result at resident rollover, independent of the next cursor.
+    retired_resident_ack: Option<bool>,
     /// Authoritative MMP recipient that accepted the delivery.
     ///
     /// A pane name is only a presentation target: group and session fanout can
@@ -162,6 +164,15 @@ struct RuntimeReceivedPeerMessagePresentation {
     presentation_eligible: bool,
     /// Whether the live renderer accepted the pane write and persistence is pending.
     presentation_attempted: bool,
+}
+
+/// Pacing state and bounded observations of unread mail, not delivery custody.
+#[derive(Debug)]
+struct PeerOverlayRefusal {
+    conversation: String,
+    incarnation: mez_agent::messaging::MessageNativeIncarnation,
+    retry_at: u64,
+    sequences: BTreeSet<u64>,
 }
 
 /// Parent handoff retained while an interrupted child awaits user redirection.
@@ -459,9 +470,8 @@ pub(crate) struct RuntimeAgentComponent {
     /// delivery tick. The marker clears with the counter on direct user input
     /// (see `reset_agent_peer_message_turns`) and whenever a peer turn starts.
     agent_peer_message_limit_reported: std::collections::BTreeSet<String>,
-    /// Most recent recipient-local overlay refusal per pane (conversation and
-    /// next retry time). Never owns mail or grants admission authority.
-    peer_message_overlay_refusals: BTreeMap<String, (String, u64)>,
+    /// Pacing and nonauthorizing observations of the original refused delivery.
+    peer_message_overlay_refusals: BTreeMap<String, PeerOverlayRefusal>,
     /// Active loop controller state keyed by stable logical loop id.
     agent_loops_by_id: BTreeMap<String, RuntimeAgentLoopState>,
     /// Active logical loop id indexed by invoking or execution pane id.
@@ -890,6 +900,9 @@ pub(crate) struct RuntimeAgentComponent {
     /// Test-only one-shot failure injected after receive cursor advancement.
     #[cfg(test)]
     fail_next_peer_message_receive_after_cursor_advance: bool,
+    /// Lets a test interleave conversation replacement before handoff settlement.
+    #[cfg(test)]
+    defer_next_memory_peer_handoff_settlement: bool,
     /// Test-only one-shot approval publication failure after accepted send paint.
     #[cfg(test)]
     fail_next_approved_message_late_publication: bool,
@@ -2393,6 +2406,12 @@ impl RuntimeSessionService {
     #[cfg(test)]
     pub(crate) fn fail_next_received_peer_message_presentation_for_tests(&mut self) {
         self.agent.fail_next_received_peer_message_presentation = true;
+    }
+
+    /// Leaves the real handoff receipt with its owner for one delivery sweep.
+    #[cfg(test)]
+    pub(crate) fn defer_next_memory_peer_handoff_settlement_for_tests(&mut self) {
+        self.agent.defer_next_memory_peer_handoff_settlement = true;
     }
 
     /// Consumes the test-only receiver presentation failure.

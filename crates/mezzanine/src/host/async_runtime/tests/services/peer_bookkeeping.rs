@@ -229,6 +229,375 @@ fn peer_overlay_repair_waits_for_idle_recipient_resume() {
     service.terminate_all_pane_processes().unwrap();
 }
 
+/// The old retry must not admit mail to a new conversation at the same pane.
+#[test]
+fn peer_overlay_repair_does_not_admit_into_new_conversation() {
+    use crate::security::project::{ProjectTrustStore, TrustDecision};
+
+    let root = PeerFixtureRoot(std::env::temp_dir().join(format!(
+        "mez-peer-overlay-replaced-{:032x}",
+        rand::random::<u128>()
+    )));
+    std::fs::create_dir_all(root.0.join(".git")).unwrap();
+    std::fs::create_dir_all(root.0.join(".mezzanine")).unwrap();
+    let overlay = root.0.join(".mezzanine/config.toml");
+    std::fs::write(&overlay, "[agents\n").unwrap();
+    let mut trust = ProjectTrustStore::default();
+    trust
+        .decide(root.0.clone(), TrustDecision::Trusted, None)
+        .unwrap();
+    let mut service = test_service();
+    let primary = service
+        .attach_primary("primary", true, Size::new(80, 24).unwrap(), 1)
+        .unwrap();
+    service.set_project_trust_store(trust, None);
+    service.set_pane_current_working_directory("%1", root.0.clone());
+    let previous = service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap()
+        .session_id
+        .clone();
+    service.set_agent_peer_message_turn_count("agent-%1", 1);
+    let now = crate::runtime::current_unix_millis();
+    let original = accept_service_peer(&mut service, "%1", now);
+    assert!(original.accepted);
+    assert!(
+        !service
+            .apply_peer_message_delivery_timer(now, 1)
+            .unwrap()
+            .applied
+    );
+
+    // The overlay is valid again, but the old conversation still has not
+    // received its mail. Refresh is not a canonical commit.
+    std::fs::write(
+        &overlay,
+        format!(
+            "version = {}\n[agents]\npeer_message_loop_limit = 1\n",
+            crate::config::CURRENT_CONFIG_SCHEMA_VERSION
+        ),
+    )
+    .unwrap();
+    assert!(
+        !service
+            .apply_peer_message_delivery_timer(now + 1_000, 2)
+            .unwrap()
+            .applied
+    );
+    assert_eq!(service.agent_peer_message_loop_limit(), 1);
+    // Enrich discovery metadata without retiring the resident delivery interval.
+    let enriched = service
+        .ensure_runtime_message_identity("agent-%1", None, "agent", &["agent-harness"], now + 1_000)
+        .unwrap();
+    assert_eq!(enriched.capabilities, ["agent-harness"]);
+    let outcome = service
+        .execute_agent_shell_command(&primary, "/new")
+        .unwrap();
+    assert!(outcome.contains("new=true"), "{outcome}");
+    let replacement = service
+        .agent_shell_store()
+        .get("%1")
+        .unwrap()
+        .session_id
+        .clone();
+    assert_ne!(replacement, previous);
+    let recipient = AgentId::opaque("agent-%1").unwrap();
+    let cursor = service
+        .message_service()
+        .subscription(&recipient)
+        .unwrap()
+        .last_sequence;
+    std::fs::write(
+        &overlay,
+        format!(
+            "version = {}\n[agents]\npeer_message_loop_limit = 2\n",
+            crate::config::CURRENT_CONFIG_SCHEMA_VERSION
+        ),
+    )
+    .unwrap();
+    let spent = service.agent_peer_message_turn_count("agent-%1");
+    service
+        .apply_peer_message_delivery_timer(now + 2_000, 3)
+        .unwrap();
+    assert!(service.agent_turn_ledger().turns().is_empty());
+    assert!(service.pending_agent_provider_tasks().is_empty());
+    assert_eq!(service.agent_peer_message_turn_count("agent-%1"), spent);
+    assert_eq!(
+        service
+            .message_service()
+            .subscription(&recipient)
+            .unwrap()
+            .last_sequence,
+        cursor
+    );
+    let sender = AgentId::opaque("agent-service-sender").unwrap();
+    let outcomes = service
+        .message_service()
+        .delivery_outcomes_for(&sender, 2)
+        .unwrap();
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].sequence, original.sequence);
+    assert_eq!(outcomes[0].message_id, original.message_id);
+    assert_eq!(
+        outcomes[0].reason,
+        mez_agent::messaging::DeliveryTerminalReason::RecipientRetired
+    );
+
+    let fresh = accept_service_peer(&mut service, "%1", now + 3_000);
+    assert!(fresh.accepted && fresh.sequence > original.sequence);
+    assert_ne!(fresh.message_id, original.message_id);
+    service
+        .apply_peer_message_delivery_timer(now + 3_000, 4)
+        .unwrap();
+    let [turn] = service.agent_turn_ledger().turns() else {
+        panic!("expected one replacement turn for fresh mail only");
+    };
+    assert_eq!(turn.conversation_id, replacement);
+    let context = &service.agent_turn_contexts()[&turn.turn_id];
+    let old_label = format!(
+        "peer message sequence {} id {}",
+        original.sequence, original.message_id
+    );
+    let fresh_label = format!(
+        "peer message sequence {} id {}",
+        fresh.sequence, fresh.message_id
+    );
+    assert!(
+        !context
+            .blocks()
+            .iter()
+            .any(|block| block.label == old_label)
+    );
+    assert_eq!(
+        context
+            .blocks()
+            .iter()
+            .filter(|block| block.label == fresh_label)
+            .count(),
+        1
+    );
+    assert_eq!(service.pending_agent_provider_tasks().len(), 1);
+    assert_eq!(
+        service
+            .message_service()
+            .subscription(&recipient)
+            .unwrap()
+            .last_sequence,
+        fresh.sequence
+    );
+}
+
+/// A stale refusal must not rotate the current registration or retire fresh
+/// mail. Exercise both an expired source and a new registration of the same
+/// pane label while the original shell binding still exists.
+#[test]
+fn peer_overlay_stale_refusal_leaves_fresh_mail_owned() {
+    use crate::security::project::{ProjectTrustStore, TrustDecision};
+
+    for replace_registration in [false, true] {
+        let root = PeerFixtureRoot(std::env::temp_dir().join(format!(
+            "mez-peer-overlay-stale-{:032x}",
+            rand::random::<u128>()
+        )));
+        std::fs::create_dir_all(root.0.join(".git")).unwrap();
+        std::fs::create_dir_all(root.0.join(".mezzanine")).unwrap();
+        let overlay = root.0.join(".mezzanine/config.toml");
+        std::fs::write(&overlay, "[agents\n").unwrap();
+        let mut trust = ProjectTrustStore::default();
+        trust
+            .decide(root.0.clone(), TrustDecision::Trusted, None)
+            .unwrap();
+        let mut service = test_service();
+        let primary = service
+            .attach_primary("primary", true, Size::new(80, 24).unwrap(), 1)
+            .unwrap();
+        service.set_project_trust_store(trust, None);
+        service.set_pane_current_working_directory("%1", root.0.clone());
+        service
+            .agent_shell_store_mut()
+            .enter_or_resume("%1")
+            .unwrap();
+        let now = crate::runtime::current_unix_millis().saturating_sub(2_000);
+        let first = accept_service_peer_with_ttl(
+            &mut service,
+            "%1",
+            now,
+            (!replace_registration).then_some(500),
+        );
+        assert!(first.accepted);
+        assert!(
+            !service
+                .apply_peer_message_delivery_timer(now, 1)
+                .unwrap()
+                .applied
+        );
+
+        let recipient = AgentId::opaque("agent-%1").unwrap();
+        if replace_registration {
+            assert!(
+                service
+                    .retire_runtime_message_identity_after_native_commits(&recipient)
+                    .unwrap()
+            );
+        } else {
+            // Settle the expiry while the refusal still belongs to the shell.
+            assert!(
+                service
+                    .apply_peer_message_delivery_timer(now + 1_000, 2)
+                    .unwrap()
+                    .applied
+            );
+        }
+        let fresh = accept_service_peer(&mut service, "%1", now + 1_500);
+        assert!(fresh.accepted && fresh.sequence > first.sequence);
+        let cursor = service
+            .message_service()
+            .subscription(&recipient)
+            .unwrap()
+            .last_sequence;
+        let old_cid = service
+            .agent_shell_store()
+            .get("%1")
+            .unwrap()
+            .session_id
+            .clone();
+        let outcome = service
+            .execute_agent_shell_command(&primary, "/new")
+            .unwrap();
+        assert!(outcome.contains("new=true"), "{outcome}");
+        assert_ne!(
+            service.agent_shell_store().get("%1").unwrap().session_id,
+            old_cid
+        );
+        assert_eq!(
+            service
+                .message_service()
+                .subscription(&recipient)
+                .unwrap()
+                .last_sequence,
+            cursor
+        );
+        let unread = service
+            .message_service()
+            .receive_subscribed(&recipient, now + 2_000, 2)
+            .unwrap();
+        assert_eq!(unread.messages.len(), 1);
+        assert_eq!(unread.messages[0].sequence, fresh.sequence);
+        assert_eq!(unread.messages[0].envelope.id, fresh.message_id);
+        assert!(service.agent_turn_ledger().turns().is_empty());
+    }
+}
+
+/// Inbox rotation ends unread delivery, not an already committed application
+/// handoff. Hold the latter at the existing post-cursor fault boundary.
+#[test]
+fn peer_overlay_rollover_preserves_committed_resident_handoff() {
+    use crate::security::project::{ProjectTrustStore, TrustDecision};
+
+    let root = PeerFixtureRoot(std::env::temp_dir().join(format!(
+        "mez-peer-overlay-handoff-{:032x}",
+        rand::random::<u128>()
+    )));
+    std::fs::create_dir_all(root.0.join(".git")).unwrap();
+    std::fs::create_dir_all(root.0.join(".mezzanine")).unwrap();
+    let overlay = root.0.join(".mezzanine/config.toml");
+    let mut trust = ProjectTrustStore::default();
+    trust
+        .decide(root.0.clone(), TrustDecision::Trusted, None)
+        .unwrap();
+    let mut service = test_service();
+    let primary = service
+        .attach_primary("primary", true, Size::new(80, 24).unwrap(), 1)
+        .unwrap();
+    service.set_project_trust_store(trust, None);
+    service.set_pane_current_working_directory("%1", root.0.clone());
+    service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap();
+    let recipient = AgentId::opaque("agent-%1").unwrap();
+    let now = crate::runtime::current_unix_millis();
+    let committed = accept_service_peer(&mut service, "%1", now);
+    assert!(committed.accepted);
+    service.fail_next_peer_message_receive_after_cursor_advance_for_tests();
+    let error = service
+        .apply_peer_message_delivery_timer(now, 1)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("after cursor advancement"),
+        "{error}"
+    );
+    let [turn] = service.agent_turn_ledger().turns() else {
+        panic!("expected the original partial receive turn");
+    };
+    let turn = turn.clone();
+    assert_eq!(
+        service.resident_peer_handoff_for_tests(&recipient, committed.sequence),
+        Some(None)
+    );
+    assert_eq!(
+        service
+            .message_service()
+            .subscription(&recipient)
+            .unwrap()
+            .last_sequence,
+        committed.sequence
+    );
+    service
+        .finish_agent_turn_without_shell_session(&turn, mez_agent::AgentTurnState::Interrupted)
+        .unwrap();
+
+    std::fs::write(&overlay, "[agents\n").unwrap();
+    let deferred = accept_service_peer(&mut service, "%1", now + 1);
+    assert!(deferred.accepted);
+    // Refuse the new envelope before letting the existing handoff settle.
+    service.defer_next_memory_peer_handoff_settlement_for_tests();
+    assert!(
+        !service
+            .apply_peer_message_delivery_timer(now + 1, 2)
+            .unwrap()
+            .applied
+    );
+    assert_eq!(
+        service.resident_peer_handoff_for_tests(&recipient, committed.sequence),
+        Some(None)
+    );
+
+    let outcome = service
+        .execute_agent_shell_command(&primary, "/new")
+        .unwrap();
+    assert!(outcome.contains("new=true"), "{outcome}");
+    assert_ne!(
+        service.agent_shell_store().get("%1").unwrap().session_id,
+        turn.conversation_id
+    );
+    assert_eq!(
+        service.resident_peer_handoff_for_tests(&recipient, committed.sequence),
+        Some(Some(true))
+    );
+    service
+        .apply_peer_message_delivery_timer(now + 1_001, 3)
+        .unwrap();
+    assert_eq!(
+        service.resident_peer_handoff_for_tests(&recipient, committed.sequence),
+        None
+    );
+    assert_eq!(service.agent_turn_ledger().turns().len(), 1);
+    assert!(service.pending_agent_provider_tasks().is_empty());
+    let sender = AgentId::opaque("agent-service-sender").unwrap();
+    let outcomes = service
+        .message_service()
+        .delivery_outcomes_for(&sender, 2)
+        .unwrap();
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].sequence, deferred.sequence);
+    assert_eq!(
+        outcomes[0].reason,
+        mez_agent::messaging::DeliveryTerminalReason::RecipientRetired
+    );
+}
+
 /// Repair alone must not reactivate a revoked overlay. The shared loop budget
 /// holds the original mail until the persisted trust decision changes again.
 #[test]
@@ -1257,7 +1626,7 @@ fn accept_service_peer_with_ttl(
             &sender.agent_id,
             Envelope {
                 protocol: "mmp/1",
-                id: format!("service-receive-{pane}"),
+                id: format!("service-receive-{pane}-{now}"),
                 message_type: "send".into(),
                 time: format!("runtime:{now}"),
                 sender: sender.clone(),

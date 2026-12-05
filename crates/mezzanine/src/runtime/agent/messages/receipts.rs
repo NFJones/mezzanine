@@ -257,6 +257,7 @@ impl RuntimeSessionService {
                 native_commit_proven: true,
                 durable_input,
                 memory_handoff,
+                retired_resident_ack: None,
                 recipient_agent_id,
                 occurrence,
                 pane_id: turn.pane_id.clone(),
@@ -288,7 +289,10 @@ impl RuntimeSessionService {
         self.agent
             .received_peer_message_presentations
             .iter()
-            .filter(|(_, receipt)| self.received_peer_message_presentation_is_acknowledged(receipt))
+            .filter(|(_, receipt)| {
+                receipt.retired_resident_ack.is_none()
+                    && self.received_peer_message_presentation_is_acknowledged(receipt)
+            })
             .map(|(identity, receipt)| {
                 crate::storage::snapshot::SnapshotUnsettledPeerPresentation {
                     identity: identity.clone(),
@@ -355,6 +359,7 @@ impl RuntimeSessionService {
                     native_commit_proven: false,
                     durable_input: None,
                     memory_handoff: None,
+                    retired_resident_ack: None,
                     recipient_agent_id,
                     occurrence: entry.occurrence,
                     pane_id: entry.pane_id.clone(),
@@ -526,6 +531,7 @@ impl RuntimeSessionService {
                             native_commit_proven: false,
                             durable_input: None,
                             memory_handoff: None,
+                            retired_resident_ack: None,
                             recipient_agent_id: recipient.clone(),
                             occurrence: Default::default(),
                             pane_id: pane_id.clone(),
@@ -766,6 +772,9 @@ impl RuntimeSessionService {
     ) -> bool {
         if let Some(state) = &receipt.durable_input {
             return matches!(state, super::durable::NativeReceipt::Acknowledged { .. });
+        }
+        if let Some(acknowledged) = receipt.retired_resident_ack {
+            return acknowledged;
         }
         self.control
             .message_service()

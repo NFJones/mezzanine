@@ -44,6 +44,24 @@ impl MessageService {
         })
     }
 
+    /// Observes an unread occurrence in the recipient's original delivery
+    /// interval. Metadata enrichment does not end a resident delivery interval;
+    /// retirement and re-registration cannot acquire any earlier sequence.
+    /// This check neither makes an offer nor advances the cursor.
+    pub fn recipient_has_unread_delivery(
+        &self,
+        recipient: &AgentId,
+        sequence: MessageSequence,
+        now_ms: u64,
+    ) -> bool {
+        self.pending.get(&sequence).is_some_and(|row| {
+            self.accepted_recipient(row, recipient)
+                && !expired(row, now_ms)
+                && !self.recipient_has_committed(row, recipient)
+                && !self.recipient_is_terminal(row, recipient)
+        })
+    }
+
     /// Reports whether finite actor maintenance remains necessary. Future TTL
     /// boundaries, exact recipient retirement and unconsumed terminal horizons
     /// keep maintenance eligible; ordinary offline mail without TTL does not.

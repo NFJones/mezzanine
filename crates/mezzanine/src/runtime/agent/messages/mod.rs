@@ -92,13 +92,12 @@ impl RuntimeSessionService {
         }
         let agent = &mut *self.agent;
         let shells = &agent.agent_shell_store;
-        agent
-            .peer_message_overlay_refusals
-            .retain(|pane, (conversation, _)| {
-                shells
-                    .get(pane)
-                    .is_some_and(|session| session.session_id == *conversation)
-            });
+        agent.peer_message_overlay_refusals.retain(|pane, refusal| {
+            shells.get(pane).is_some_and(|session| {
+                session.session_id == refusal.conversation
+                    && session.native_message_incarnation == refusal.incarnation
+            })
+        });
         self.refresh_native_message_bindings()?;
         self.recover_received_peer_message_turn_scheduling(now_ms)?;
         self.recover_joined_coordination_wakes()?;
@@ -149,7 +148,12 @@ impl RuntimeSessionService {
                 // decide whether each committed message creates a pane row.
                 // The loop limit, a missing session, and any other refusal
                 // commit nothing and create no presentation.
-                let started = self.start_runtime_peer_message_turn(&pane_id, now_ms)?;
+                let started = self.start_runtime_received_context_turn(
+                    &pane_id,
+                    now_ms,
+                    None,
+                    &fanout.batch.messages,
+                )?;
                 committed = committed.saturating_add(started);
                 continue;
             };
@@ -258,6 +262,10 @@ impl RuntimeSessionService {
         }
         self.recover_request_waits_at(now_ms)?;
         self.recover_joined_coordination_wakes()?;
+        #[cfg(test)]
+        if std::mem::take(&mut self.agent.defer_next_memory_peer_handoff_settlement) {
+            return Ok(committed);
+        }
         self.retire_memory_peer_handoffs()?;
         Ok(committed)
     }
@@ -623,10 +631,6 @@ impl RuntimeSessionService {
     /// iterations; it never caps injected message counts, payload bytes, or
     /// per-window peer turns. The durable cursor advances only after the new turn
     /// stores the canonical peer-message events.
-    fn start_runtime_peer_message_turn(&mut self, pane_id: &str, now_ms: u64) -> Result<usize> {
-        self.start_runtime_received_context_turn(pane_id, now_ms, None)
-    }
-
     /// Starts an exact-owned idle failure response through normal receive
     /// admission, including the ordinary loop limit and human inhibition.
     pub(super) fn start_runtime_owned_child_failure_turn(
@@ -635,7 +639,7 @@ impl RuntimeSessionService {
         now_ms: u64,
         receipt: &super::child_failures::OwnedChildFailure,
     ) -> Result<usize> {
-        self.start_runtime_received_context_turn(pane_id, now_ms, Some(receipt))
+        self.start_runtime_received_context_turn(pane_id, now_ms, Some(receipt), &[])
     }
 
     /// Commits ordinary unread mail and an optional local terminal reference
@@ -645,6 +649,7 @@ impl RuntimeSessionService {
         pane_id: &str,
         now_ms: u64,
         failure: Option<&super::child_failures::OwnedChildFailure>,
+        batch: &[mez_agent::messaging::SequencedEnvelope],
     ) -> Result<usize> {
         let agent_id = format!("agent-{pane_id}");
         let Some(session) = self.agent_shell_store().get(pane_id) else {
@@ -663,7 +668,13 @@ impl RuntimeSessionService {
         if self.subagent_descendant_is_fenced(&agent_id) {
             return Ok(0);
         }
-        if !self.prepare_peer_receive_overlay(pane_id, now_ms, session.session_id.clone())? {
+        if !self.prepare_peer_receive_overlay(
+            pane_id,
+            now_ms,
+            session.session_id.clone(),
+            session.native_message_incarnation.clone(),
+            batch,
+        )? {
             return Ok(0);
         }
         let loop_limit = self.agent_peer_message_loop_limit();
@@ -703,27 +714,69 @@ impl RuntimeSessionService {
         pane_id: &str,
         now_ms: u64,
         conversation: String,
+        incarnation: mez_agent::messaging::MessageNativeIncarnation,
+        batch: &[mez_agent::messaging::SequencedEnvelope],
     ) -> Result<bool> {
-        let previous_refusal = self
+        let mut previous = self
             .agent
             .peer_message_overlay_refusals
-            .get(pane_id)
-            .filter(|(owner, _)| *owner == conversation);
-        if previous_refusal.is_some_and(|(_, retry_at)| now_ms < *retry_at) {
-            return Ok(false);
-        }
-        let already_reported = previous_refusal.is_some();
-        if let crate::runtime::service::ProjectOverlayRefresh::Refused(_) =
-            self.refresh_project_config_layers_for_admission(pane_id)?
+            .remove(pane_id)
+            .filter(|refusal| {
+                refusal.conversation == conversation && refusal.incarnation == incarnation
+            });
+        let cooling_down = previous
+            .as_ref()
+            .is_some_and(|refusal| now_ms < refusal.retry_at);
+        let refresh = if cooling_down {
+            None
+        } else {
+            match self.refresh_project_config_layers_for_admission(pane_id) {
+                Ok(result) => Some(result),
+                Err(error) => {
+                    if let Some(refusal) = previous {
+                        self.agent
+                            .peer_message_overlay_refusals
+                            .insert(pane_id.to_string(), refusal);
+                    }
+                    return Err(error);
+                }
+            }
+        };
+        if cooling_down
+            || matches!(
+                refresh,
+                Some(crate::runtime::service::ProjectOverlayRefresh::Refused(_))
+            )
         {
-            self.agent.peer_message_overlay_refusals.insert(
-                pane_id.to_string(),
-                (
-                    conversation,
-                    now_ms.saturating_add(PEER_MESSAGE_DELIVERY_INTERVAL_MS),
-                ),
-            );
-            if !already_reported {
+            let report = previous
+                .as_ref()
+                .is_none_or(|refusal| refusal.retry_at == 0);
+            let refusal = previous.get_or_insert_with(|| super::PeerOverlayRefusal {
+                conversation,
+                incarnation,
+                retry_at: 0,
+                sequences: BTreeSet::new(),
+            });
+            if !cooling_down {
+                refusal.retry_at = now_ms.saturating_add(PEER_MESSAGE_DELIVERY_INTERVAL_MS);
+            }
+            if let Some(recipient) = AgentId::opaque(format!("agent-{pane_id}")) {
+                let messages = self.message_service();
+                refusal.sequences.retain(|sequence| {
+                    messages.recipient_has_unread_delivery(&recipient, *sequence, now_ms)
+                });
+                refusal.sequences.extend(batch.iter().filter_map(|message| {
+                    messages
+                        .recipient_has_unread_delivery(&recipient, message.sequence, now_ms)
+                        .then_some(message.sequence)
+                }));
+            }
+            if let Some(refusal) = previous {
+                self.agent
+                    .peer_message_overlay_refusals
+                    .insert(pane_id.to_string(), refusal);
+            }
+            if report {
                 let _ = self.append_agent_status_text_to_terminal_buffer(
                     pane_id,
                     "agent: project overlay unavailable; leaving peer mail pending",
@@ -731,7 +784,14 @@ impl RuntimeSessionService {
             }
             return Ok(false);
         }
-        self.agent.peer_message_overlay_refusals.remove(pane_id);
+        // Repair ends cooldown, not ownership of unread mail. A later gate
+        // can still defer this inbox until its conversation is replaced.
+        if let Some(mut refusal) = previous {
+            refusal.retry_at = 0;
+            self.agent
+                .peer_message_overlay_refusals
+                .insert(pane_id.to_string(), refusal);
+        }
         Ok(true)
     }
 
@@ -848,8 +908,10 @@ impl RuntimeSessionService {
                 "injected peer-message idle-turn failure after context storage",
             ));
         }
-        if let Some(delivered_message_sequence) = delivered_message_sequence {
-            self.advance_runtime_message_subscription(&recipient, delivered_message_sequence)?;
+        if let Some(delivered_message_sequence) = delivered_message_sequence
+            && self.advance_runtime_message_subscription(&recipient, delivered_message_sequence)?
+        {
+            self.agent.peer_message_overlay_refusals.remove(pane_id);
         }
         #[cfg(test)]
         if self.take_peer_message_receive_after_cursor_advance_failure_for_tests() {
