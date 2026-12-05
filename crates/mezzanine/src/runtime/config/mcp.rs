@@ -23,6 +23,25 @@ pub(in crate::runtime) enum McpTransportFailure {
     Arguments,
     HttpArguments,
     MissingCommand,
+    Timeout(McpTimeout),
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::runtime) enum McpTimeout {
+    Startup,
+    Tool,
+}
+
+impl McpTimeout {
+    fn millis(self, server: &serde_json::Map<String, Value>) -> Option<u64> {
+        let (millis, seconds) = match self {
+            Self::Startup => ("startup_timeout_ms", "startup_timeout_sec"),
+            Self::Tool => ("tool_timeout_ms", "tool_timeout_sec"),
+        };
+        runtime_json_u64(server.get(millis)).or_else(|| {
+            runtime_json_u64(server.get(seconds)).map(|value| value.saturating_mul(1000))
+        })
+    }
 }
 
 enum McpTransportOptions<'a> {
@@ -60,7 +79,7 @@ fn parse_mcp_transport<'a>(
     Ok(McpTransportOptions::Stdio(command, args))
 }
 
-/// Parse transport selection without opening a connection or installing a registry.
+/// Check transport selection and deadlines without opening a connection or installing a registry.
 pub(in crate::runtime) fn runtime_validate_mcp_transport(
     root: &Value,
 ) -> std::result::Result<(), (&str, McpTransportFailure, Box<MezError>)> {
@@ -69,6 +88,17 @@ pub(in crate::runtime) fn runtime_validate_mcp_transport(
             if let Some(server) = server.as_object() {
                 parse_mcp_transport(id, server)
                     .map_err(|(failure, error)| (id.as_str(), failure, Box::new(error)))?;
+                for timeout in [McpTimeout::Startup, McpTimeout::Tool] {
+                    if timeout.millis(server) == Some(0) {
+                        return Err((
+                            id.as_str(),
+                            McpTransportFailure::Timeout(timeout),
+                            Box::new(MezError::invalid_args(
+                                "MCP startup and tool timeouts must be non-zero",
+                            )),
+                        ));
+                    }
+                }
             }
         }
     }
@@ -104,6 +134,7 @@ impl McpTransportFailure {
                 runtime_json_string(shared.get("url")).is_none()
                     && runtime_json_string(shared.get("command")).is_none()
             }
+            Self::Timeout(timeout) => timeout.millis(shared) == Some(0),
         }
     }
 }
@@ -147,15 +178,11 @@ pub(crate) fn runtime_mcp_registry_from_config(root: &Value) -> Result<McpRegist
             runtime_json_string_array(server.get("enabled_tools"))?.unwrap_or_default();
         config.disabled_tools =
             runtime_json_string_array(server.get("disabled_tools"))?.unwrap_or_default();
-        if let Some(timeout) = runtime_json_u64(server.get("startup_timeout_ms")) {
+        if let Some(timeout) = McpTimeout::Startup.millis(server) {
             config.startup_timeout_ms = timeout;
-        } else if let Some(timeout) = runtime_json_u64(server.get("startup_timeout_sec")) {
-            config.startup_timeout_ms = timeout.saturating_mul(1000);
         }
-        if let Some(timeout) = runtime_json_u64(server.get("tool_timeout_ms")) {
+        if let Some(timeout) = McpTimeout::Tool.millis(server) {
             config.tool_timeout_ms = timeout;
-        } else if let Some(timeout) = runtime_json_u64(server.get("tool_timeout_sec")) {
-            config.tool_timeout_ms = timeout.saturating_mul(1000);
         }
         if let Some(approval) = runtime_json_string(server.get("approval")) {
             config.approval = runtime_mcp_approval_setting(approval)?;
