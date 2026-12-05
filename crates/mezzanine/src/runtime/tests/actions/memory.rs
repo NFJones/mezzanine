@@ -358,6 +358,7 @@ fn runtime_agent_remember_usage_does_not_replace_execution_context_usage() {
     let task = service
         .take_pending_agent_remember_task("%1")
         .expect("queued remember task should be available before completion");
+    let observation_id = task.observation_id.clone();
     service.claim_agent_remember_task_state("%1", task, None);
     let remember_usage = mez_agent::ModelTokenUsage {
         input_tokens: 40,
@@ -370,11 +371,26 @@ fn runtime_agent_remember_usage_does_not_replace_execution_context_usage() {
         r#"{"memories":[{"kind":"fact","summary":"release checklist","content":"Keep release checklists current."}]}"#,
     );
     response.usage = remember_usage;
+    let completion = crate::runtime::AgentRememberEvent::Completed {
+        pane_id: "%1".into(),
+        observation_id,
+        response: Box::new(response),
+    };
     assert!(
         service
-            .apply_agent_remember_completed_event("%1", response)
+            .apply_agent_remember_transition(completion.clone())
             .unwrap()
+            .applied
     );
+    let original_records = service.memory_records();
+    assert_eq!(original_records.len(), 1);
+    assert!(
+        !service
+            .apply_agent_remember_transition(completion)
+            .unwrap()
+            .applied
+    );
+    assert_eq!(service.memory_records(), original_records);
     assert_eq!(
         service
             .agent_latest_request_usage("remember-usage-history")

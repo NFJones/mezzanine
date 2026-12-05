@@ -15,7 +15,9 @@ mod persistent_store;
 mod retrieval;
 
 #[cfg(test)]
-pub(crate) use persistent_store::{MemoryContentionGate, with_memory_contention_gate};
+pub(crate) use persistent_store::{
+    MemoryContentionGate, lose_remember_commit_ack_for_tests, with_memory_contention_gate,
+};
 #[cfg(test)]
 pub use retrieval::retrieve_persistent_memory;
 
@@ -40,6 +42,16 @@ pub enum CompareAndSwapMemoryContentResult {
 pub struct PersistentMemoryStore {
     path: PathBuf,
     fts_enabled: bool,
+}
+
+/// What the store can prove about publication of a single memory batch.
+pub(crate) enum MemoryBatchWrite {
+    Committed,
+    NotCommitted(MezError),
+    Uncertain {
+        error: MezError,
+        rollback_error: Option<MezError>,
+    },
 }
 
 #[cfg(test)]

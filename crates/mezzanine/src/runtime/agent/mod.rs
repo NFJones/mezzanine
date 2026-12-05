@@ -762,6 +762,8 @@ pub(crate) struct RuntimeAgentComponent {
     pending_agent_remember_tasks: BTreeMap<String, RuntimeAgentRememberTask>,
     /// Durable-memory generation tasks claimed by provider workers.
     claimed_agent_remember_tasks: BTreeMap<String, token_budget::claim_fence::RememberClaim>,
+    /// Exact unconfirmed writes, kept across Stop or pane/conversation replacement.
+    uncertain_remember_writes: BTreeMap<String, super::agent_state::RuntimeUncertainRememberWrite>,
     /// Issued memory expense is consumed by exact observation, never pane alone.
     remember_accounting_owners: BTreeMap<String, project_accounting::RememberAccountingOwner>,
     /// Turn-less generated-title tasks waiting for provider dispatch.
@@ -4155,6 +4157,53 @@ impl RuntimeSessionService {
         }
         RuntimeAgentCompactionFailureState {
             had_task: self.agent.agent_compacting_panes.remove(pane_id).is_some(),
+        }
+    }
+
+    /// Reserves room for an uncertain result before allowing any new request.
+    pub(in crate::runtime) fn require_remember_write_capacity(&self, pane_id: &str) -> Result<()> {
+        if let Some(write) = self.agent.uncertain_remember_writes.get(pane_id) {
+            return Err(MezError::conflict(write.refusal_message()));
+        }
+        const MAX_REMEMBER_WRITE_OWNERS: usize = 64;
+        if self.agent.uncertain_remember_writes.len()
+            + self.agent.pending_agent_remember_tasks.len()
+            + self.agent.claimed_agent_remember_tasks.len()
+            >= MAX_REMEMBER_WRITE_OWNERS
+        {
+            return Err(MezError::conflict("remember result capacity exhausted"));
+        }
+        Ok(())
+    }
+
+    /// Replaces the just-retired claim with custody of a single uncertain write.
+    #[cfg(test)]
+    pub(crate) fn uncertain_remember_write_for_tests(
+        &self,
+        pane_id: &str,
+    ) -> Option<&super::agent_state::RuntimeUncertainRememberWrite> {
+        self.agent.uncertain_remember_writes.get(pane_id)
+    }
+
+    /// Replaces the just-retired claim with custody of a single uncertain write.
+    pub(in crate::runtime) fn retain_uncertain_remember_write(
+        &mut self,
+        pane_id: &str,
+        write: super::agent_state::RuntimeUncertainRememberWrite,
+    ) -> Result<()> {
+        use std::collections::btree_map::Entry;
+        match self
+            .agent
+            .uncertain_remember_writes
+            .entry(pane_id.to_string())
+        {
+            Entry::Vacant(slot) => {
+                slot.insert(write);
+                Ok(())
+            }
+            Entry::Occupied(_) => Err(MezError::invalid_state(
+                "remember storage custody would replace an unresolved write",
+            )),
         }
     }
 

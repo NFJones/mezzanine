@@ -399,6 +399,14 @@ constructor retires its original offer; no model request is replayed.
 `/stop` also retires queued or claimed remember publication when no ordinary turn
 is running. An already issued request can still finish remotely; late expense
 keeps its original accounting owner, not authority to publish cancelled memories.
+A completed model request is not a successful `/remember`. Invalid proposals
+and confirmed storage refusals are reported in the originating pane without
+stopping other panes or discarding incurred usage. Each proposal is written in
+one transaction; records enter session memory only after commit is confirmed.
+If the storage outcome is uncertain, the runtime retains the original records
+and error, refuses further `/remember` commands in that pane, and does not retry
+the model or the write. Inspect `/show-memories` before trying again in a new
+runtime: the original write may already be on disk.
 Generated-title recovery carries the exact queued dispatch, separate from its
 issued accounting attempt. No-I/O claim rollback keeps that identity; a genuine
 retry or newly admitted task gets a fresh one. Stale descriptors cannot claim or

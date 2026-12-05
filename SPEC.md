@@ -16447,13 +16447,20 @@ The baseline command capabilities are:
   arguments as the source statement and generate memory candidates only from
   that statement. The model request MUST ask for structured candidates that
   include kind, priority, summary, keywords or aliases, retrieval cues, and the
-  durable body. Runtime code MUST validate and normalize accepted candidates
-  and SHOULD opportunistically prune expired persistent-memory records before it
-  assembles the source context or queues model-backed memory generation.
-  into persistent `MemoryRecord` values, generate record ids itself, mark the
+  durable body. Runtime code SHOULD opportunistically prune expired persistent
+  memory before assembling source context or queuing model-backed generation.
+  It MUST validate and normalize accepted candidates into persistent
+  `MemoryRecord` values before writing the proposal, generate record ids itself, mark the
   source as agent-authored, prefer project scope when a pane project root is
   known and global scope otherwise, and store retrieval-friendly content that
-  includes indexing keywords and relevance cues. The command MUST reject when
+  includes indexing keywords and relevance cues. Provider completion is not
+  memory adoption. A rejected proposal or local storage refusal MUST settle only
+  the original operation, preserving incurred usage. The proposal MUST be written
+  as one SQLite transaction and added to session memory only after confirmed
+  commit. If the commit cannot be confirmed or ruled out, the runtime MUST retain
+  the exact proposal and storage error for its lifetime, refuse another
+  `/remember` in the affected pane, and not replay inference or the write.
+  The command MUST reject when
   persistent memory is disabled. Agent-authored memory candidates MUST omit
   credentials, secrets, tokens, personal data, and transient terminal noise
   unless the user explicitly supplies the exact statement to remember.

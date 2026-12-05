@@ -1505,6 +1505,17 @@ pub struct RuntimeAgentRememberTask {
     pub request: ModelRequest,
 }
 
+/// Retains the exact proposal when the store cannot confirm its disposition.
+#[derive(Debug)]
+pub(crate) struct RuntimeUncertainRememberWrite {
+    pub(crate) observation_id: String,
+    pub(crate) conversation_id: String,
+    pub(crate) store: PersistentMemoryStore,
+    pub(crate) records: Vec<mez_agent::memory::MemoryRecord>,
+    pub(crate) error: crate::MezError,
+    pub(crate) rollback_error: Option<crate::MezError>,
+}
+
 /// Claimed model memory dispatch owned by an async provider worker.
 #[derive(Debug, Clone)]
 pub struct RuntimeAgentRememberDispatch {

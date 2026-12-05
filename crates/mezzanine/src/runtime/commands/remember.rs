@@ -21,11 +21,33 @@ use super::{
     runtime_effective_config_value, runtime_single_mode_arg, runtime_string_array_json,
 };
 use crate::integrations::agent::provider::anthropic_provider_from_auth_store_with_provider_options;
+use crate::runtime::agent_state::RuntimeUncertainRememberWrite;
 use crate::runtime::config::runtime_effective_provider_options;
 use crate::runtime::{AgentRememberEvent, RenderInvalidationReason, RuntimeTransition};
 use crate::security::auth::AuthProfileCredentialSource;
+use crate::storage::memory::{MemoryBatchWrite, PersistentMemoryStore};
 use mez_agent::memory::{MemoryKind, MemoryState, new_memory_uuid};
 use std::{fs, path::PathBuf};
+
+impl RuntimeUncertainRememberWrite {
+    /// Reports retained custody without exposing the original memory bodies.
+    pub(in crate::runtime) fn refusal_message(&self) -> String {
+        let cleanup = self
+            .rollback_error
+            .as_ref()
+            .map_or_else(String::new, |error| {
+                format!("; rollback also failed: {}", error.message())
+            });
+        format!(
+            "remember storage outcome uncertain: {}{cleanup}; retained {} records for observation {} in conversation {} ({:?}); inspect stored memories before trying again in a new runtime",
+            self.error.message(),
+            self.records.len(),
+            self.observation_id,
+            self.conversation_id,
+            self.store,
+        )
+    }
+}
 
 /// Normalized memory candidate returned by the `/remember` model request.
 pub(super) struct RuntimeRememberCandidate {
@@ -400,6 +422,7 @@ impl RuntimeSessionService {
                 "cannot remember while pane {pane_id} is compacting"
             )));
         }
+        self.require_remember_write_capacity(pane_id)?;
         let _ = self.runtime_prune_expired_persistent_memory_best_effort();
         let source_text = if invocation.args.trim().is_empty() {
             let context = self.agent_context_for_pane_prompt(
@@ -508,7 +531,9 @@ impl RuntimeSessionService {
         ))
     }
 
-    /// Applies one completed `/remember` model response through actor-owned state.
+    /// Settles one `/remember` completion. `true` means the operation was handled,
+    /// including local refusal; an outer error denotes failure of runtime authority
+    /// or projection rather than a proposal/store disposition.
     pub fn apply_agent_remember_completed_event(
         &mut self,
         pane_id: &str,
@@ -530,47 +555,88 @@ impl RuntimeSessionService {
         if !current {
             return Ok(false);
         }
-        let candidates = runtime_remember_candidates_from_response(&response)?;
-        let Some(config_root) = self
-            .integration
-            .config_root()
-            .map(|path| path.to_path_buf())
-        else {
-            return Err(MezError::invalid_state(
-                "remember requires a configured Mezzanine config root",
-            ));
-        };
-        let store = crate::storage::memory::PersistentMemoryStore::under_config_root(&config_root);
+        // The exact observation and its usage are settled above. Validate the
+        // whole proposal before a record reaches either store; rejection is a
+        // local outcome, not a failure of the shared provider driver.
         let now = current_unix_seconds().max(1);
-        let mut stored = Vec::new();
-        for candidate in candidates.into_iter().take(6) {
-            let id = new_memory_uuid();
-            let record = candidate.into_record(
-                id,
-                task.scope.clone(),
-                now,
-                self.runtime_memory_default_ttl_days(),
+        let ttl = self.runtime_memory_default_ttl_days();
+        let proposal =
+            runtime_remember_candidates_from_response(&response).and_then(|candidates| {
+                if candidates.is_empty() {
+                    return Err(MezError::invalid_state(
+                        "remember model response did not contain any acceptable memories",
+                    ));
+                }
+                candidates
+                    .into_iter()
+                    .map(|candidate| {
+                        candidate.into_record(new_memory_uuid(), task.scope.clone(), now, ttl)
+                    })
+                    .collect::<Result<Vec<_>>>()
+            });
+        let records = match proposal {
+            Ok(records) => records,
+            Err(error) => {
+                self.append_agent_status_text_to_terminal_buffer(
+                    pane_id,
+                    &format!("agent: remember proposal rejected: {}", error.message()),
+                )?;
+                return Ok(true);
+            }
+        };
+        self.require_live()?;
+        let Some(config_root) = self.integration.config_root() else {
+            self.append_agent_status_text_to_terminal_buffer(
+                pane_id,
+                "agent: remember storage failed: remember requires a configured Mezzanine config root",
             )?;
-            self.upsert_session_memory(record.clone())?;
-            store.upsert(record.clone())?;
-            stored.push(record);
+            return Ok(true);
+        };
+        let store = PersistentMemoryStore::under_config_root(config_root);
+        match store.write_remember_batch(&records) {
+            MemoryBatchWrite::Committed => {}
+            MemoryBatchWrite::NotCommitted(error) => {
+                self.append_agent_status_text_to_terminal_buffer(
+                    pane_id,
+                    &format!("agent: remember storage failed: {}", error.message()),
+                )?;
+                return Ok(true);
+            }
+            MemoryBatchWrite::Uncertain {
+                error,
+                rollback_error,
+            } => {
+                let write = RuntimeUncertainRememberWrite {
+                    observation_id: task.observation_id,
+                    conversation_id: task.conversation_id,
+                    store,
+                    records,
+                    error,
+                    rollback_error,
+                };
+                let message = write.refusal_message();
+                self.retain_uncertain_remember_write(pane_id, write)?;
+                self.append_agent_status_text_to_terminal_buffer(
+                    pane_id,
+                    &format!("agent: {message}"),
+                )?;
+                return Ok(true);
+            }
         }
-        if stored.is_empty() {
-            return Err(MezError::invalid_state(
-                "remember model response did not contain any acceptable memories",
-            ));
+        for record in &records {
+            self.upsert_session_memory(record.clone())?;
         }
         self.append_agent_status_text_to_terminal_buffer(
             pane_id,
             &format!(
                 "agent: memorized durable context stored={} scope={} source=agent-remember model_profile={} provider={} model={} ids={}",
-                stored.len(),
+                records.len(),
                 runtime_remember_scope_display(&task.scope),
                 task.model_profile_name,
                 task.model_profile.provider,
                 task.model_profile.model,
                 runtime_string_array_json(
-                    &stored
+                    &records
                         .iter()
                         .map(|record| record.id.clone())
                         .collect::<Vec<_>>()

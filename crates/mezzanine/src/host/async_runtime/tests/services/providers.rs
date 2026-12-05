@@ -8,6 +8,7 @@ mod compaction;
 mod network_cancellation;
 mod patch_recovery;
 mod preparation;
+mod remember;
 mod stack_qualification;
 
 /// Verifies async agent provider service polls runtime queue.

@@ -16,8 +16,8 @@ use sha2::{Digest, Sha256};
 #[cfg(test)]
 use super::Path;
 use super::{
-    CompareAndSwapMemoryContentResult, MezError, PathBuf, PersistentMemoryStore, Result, fs,
-    set_private_dir_permissions, set_private_file_permissions,
+    CompareAndSwapMemoryContentResult, MemoryBatchWrite, MezError, PathBuf, PersistentMemoryStore,
+    Result, fs, set_private_dir_permissions, set_private_file_permissions,
 };
 
 const SCHEMA_VERSION: i64 = 5;
@@ -47,6 +47,15 @@ thread_local! {
     // synchronous worker call, not the runtime, process or other connections.
     static MEMORY_CONTENTION_GATE: std::cell::RefCell<Option<MemoryContentionGate>> =
         const { std::cell::RefCell::new(None) };
+    static REMEMBER_LOST_COMMIT_ACK: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Refuses the next commit acknowledgment for this exact fixture database,
+/// after SQLite actually commits. The current-thread test owns the slot.
+#[cfg(test)]
+pub(crate) fn lose_remember_commit_ack_for_tests(path: PathBuf) {
+    REMEMBER_LOST_COMMIT_ACK.with(|slot| assert!(slot.replace(Some(path)).is_none()));
 }
 
 #[cfg(test)]
@@ -204,6 +213,84 @@ impl PersistentMemoryStore {
         record.validate_for_persistence()?;
         let connection = self.open()?;
         upsert_record(&connection, &record)
+    }
+
+    /// Publishes one validated remember proposal without exposing a partial batch.
+    /// An unconfirmed commit is never retried here, even if the original rows
+    /// could be upserted again: another writer may have edited them since then.
+    pub(crate) fn write_remember_batch(&self, records: &[MemoryRecord]) -> MemoryBatchWrite {
+        let mut connection = match self.open() {
+            Ok(connection) => connection,
+            Err(error) => return MemoryBatchWrite::NotCommitted(error),
+        };
+        let transaction = match connection.transaction_with_behavior(TransactionBehavior::Immediate)
+        {
+            Ok(transaction) => transaction,
+            Err(error) => return MemoryBatchWrite::NotCommitted(error.into()),
+        };
+        for record in records {
+            let written = upsert_record(&transaction, record).and_then(|()| {
+                // A trigger may skip an insert without returning an error.
+                let changed = transaction.changes();
+                if changed == 1 {
+                    Ok(())
+                } else {
+                    Err(MezError::invalid_state(format!(
+                        "memory write affected {changed} rows; expected exactly one"
+                    )))
+                }
+            });
+            if let Err(error) = written {
+                // No COMMIT was issued. SQLite may already have rolled back.
+                return if transaction.is_autocommit() {
+                    MemoryBatchWrite::NotCommitted(error)
+                } else {
+                    match transaction.rollback() {
+                        Ok(()) => MemoryBatchWrite::NotCommitted(error),
+                        Err(rollback) => MemoryBatchWrite::Uncertain {
+                            error,
+                            rollback_error: Some(rollback.into()),
+                        },
+                    }
+                };
+            }
+        }
+        // Use the live transaction to distinguish an explicit rollback from
+        // an ended transaction whose commit acknowledgment failed.
+        let committed = transaction.execute_batch("COMMIT");
+        #[cfg(test)]
+        let committed = committed.and_then(|()| {
+            let lost = REMEMBER_LOST_COMMIT_ACK.with(|slot| {
+                if slot.borrow().as_deref() == Some(self.path.as_path()) {
+                    slot.take();
+                    true
+                } else {
+                    false
+                }
+            });
+            if lost {
+                Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
+                    Some("fixture lost memory commit acknowledgment".into()),
+                ))
+            } else {
+                Ok(())
+            }
+        });
+        match committed {
+            Ok(()) => MemoryBatchWrite::Committed,
+            Err(error) if !transaction.is_autocommit() => match transaction.rollback() {
+                Ok(()) => MemoryBatchWrite::NotCommitted(error.into()),
+                Err(rollback) => MemoryBatchWrite::Uncertain {
+                    error: error.into(),
+                    rollback_error: Some(rollback.into()),
+                },
+            },
+            Err(error) => MemoryBatchWrite::Uncertain {
+                error: error.into(),
+                rollback_error: None,
+            },
+        }
     }
 
     /// Runs the edit content operation for this subsystem.
