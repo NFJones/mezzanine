@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use super::AGENT_PROMPT_TEXT_PREFIX;
-use super::types::{ReadlinePrompt, ReadlinePromptKind};
+use super::types::{ReadlinePrompt, ReadlinePromptKind, SelectorCatalog};
 use mez_mux::readline::{ReadlineOutcome, ReadlinePromptMode, ReadlinePromptRenderSnapshot};
 use mez_mux::selector::SelectorShadowHint;
 
@@ -34,7 +34,7 @@ struct ReadlinePromptRenderSnapshotKey {
     cursor: usize,
     selector_revision: u64,
     selector_working_directory: Option<PathBuf>,
-    selector_extra_candidates: Vec<SelectorExtraCandidate>,
+    selector_extra_candidates: SelectorCatalog,
     filesystem_completion_generation: Option<u64>,
 }
 
@@ -86,7 +86,7 @@ impl ReadlinePrompt {
             kind,
             state: Default::default(),
             selector: None,
-            selector_extra_candidates: Vec::new(),
+            selector_extra_candidates: SelectorCatalog::default(),
             selector_working_directory: None,
             filesystem_selector_candidates: AsyncFilesystemSelectorCandidates::default(),
             selector_revision: 0,
@@ -105,11 +105,17 @@ impl ReadlinePrompt {
         candidates: impl IntoIterator<Item = SelectorExtraCandidate>,
     ) {
         let candidates = candidates.into_iter().collect::<Vec<_>>();
-        if self.selector_extra_candidates != candidates {
+        if &*self.selector_extra_candidates != candidates.as_slice() {
             self.selector = None;
-            self.selector_extra_candidates = candidates;
+            self.selector_extra_candidates = candidates.into();
             self.selector_revision = self.selector_revision.wrapping_add(1);
         }
+    }
+
+    /// Borrows the installed catalog for structural render-sharing tests.
+    #[cfg(test)]
+    pub(crate) fn selector_catalog_for_tests(&self) -> &[SelectorExtraCandidate] {
+        &self.selector_extra_candidates
     }
 
     /// Replaces the prompt-local cwd and retires selection when it changes.
@@ -285,12 +291,13 @@ impl ReadlinePrompt {
         }
         let selector = match self.selector.as_mut() {
             Some(selector) if selector.surface == surface => {
+                let selector = Arc::make_mut(selector);
                 if reverse {
                     selector.select_previous();
                 } else {
                     selector.select_next();
                 }
-                selector
+                &*selector
             }
             _ => {
                 let filesystem_snapshot = self.filesystem_selector_candidates.snapshot(
@@ -310,8 +317,8 @@ impl ReadlinePrompt {
                     self.selector = None;
                     return ReadlineOutcome::Noop;
                 };
-                self.selector = Some(selector);
-                let Some(selector) = self.selector.as_mut() else {
+                self.selector = Some(Arc::new(selector));
+                let Some(selector) = self.selector.as_deref() else {
                     return ReadlineOutcome::Noop;
                 };
                 selector
@@ -339,5 +346,43 @@ impl ReadlinePrompt {
             ReadlinePromptKind::Command => ":",
             ReadlinePromptKind::Agent => AGENT_PROMPT_TEXT_PREFIX,
         }
+    }
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+    use mez_mux::selector::{SelectorCandidate, SelectorCandidateKind};
+
+    /// The installed catalog, clone, and warm key must share candidate storage
+    /// even when the catalog carries substantial display metadata.
+    #[test]
+    fn warm_render_key_shares_installed_catalog() {
+        let mut prompt = ReadlinePrompt::new(ReadlinePromptKind::Agent);
+        prompt.buffer.set_line("ask @catalog-042");
+        prompt.set_selector_extra_candidates((0..200).map(|index| {
+            SelectorExtraCandidate::new(
+                SelectorSurface::AgentCommand,
+                "@",
+                SelectorCandidate::new(
+                    format!("@catalog-{index:03}-fixture"),
+                    SelectorCandidateKind::Value,
+                    true,
+                )
+                .with_detail("x".repeat(1024)),
+            )
+        }));
+        let expected = prompt.render_snapshot();
+        assert!(expected.text.contains("@catalog-042-fixture"));
+        let clone = prompt.clone();
+        let installed = prompt.selector_extra_candidates.as_ptr();
+        assert_eq!(clone.selector_extra_candidates.as_ptr(), installed);
+        for _ in 0..8 {
+            assert_eq!(clone.render_snapshot(), expected);
+        }
+        assert_eq!(prompt.render_snapshot_misses_for_tests(), 1);
+        let state = prompt.render_snapshot_cache.state.lock().unwrap();
+        let (key, _) = state.entry.as_ref().unwrap();
+        assert_eq!(key.selector_extra_candidates.as_ptr(), installed);
     }
 }

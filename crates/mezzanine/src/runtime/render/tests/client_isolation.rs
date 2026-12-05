@@ -150,6 +150,14 @@ fn client_isolation_hides_stale_selector_hints_before_input() {
     service
         .apply_attached_agent_prompt_input_for_pane(&first, "%1", b"$retained-fix")
         .unwrap();
+    let installed = &service.presentation.agent_prompt_inputs["%1"].prompt;
+    let projected = service.agent_prompt_for_render("%1");
+    assert!(!installed.selector_catalog_for_tests().is_empty());
+    assert_eq!(
+        installed.selector_catalog_for_tests().as_ptr(),
+        projected.selector_catalog_for_tests().as_ptr(),
+        "an unchanged render projection must not copy the catalog"
+    );
     assert!(
         service
             .agent_prompt_for_render("%1")
@@ -173,6 +181,72 @@ fn client_isolation_hides_stale_selector_hints_before_input() {
         service.primary_error_status_overlay(),
         Some("mez: second client")
     );
+}
+
+/// Active cycling carries a full matching plan. Rendering cannot copy it or
+/// allow a later Tab to mutate the already captured editor state.
+#[test]
+fn client_projection_shares_active_selector_until_input_changes_it() {
+    use crate::ui::selector::{SelectorExtraCandidate, SelectorSurface};
+    use mez_mux::selector::{SelectorCandidate, SelectorCandidateKind};
+
+    let mut service = crate::test_support::runtime::RuntimeServiceFixture::new().build();
+    let client = service
+        .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
+        .unwrap();
+    service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap();
+    service
+        .hold_agent_prompt_selector_refresh_for_tests("%1")
+        .send(
+            (0..200)
+                .map(|index| {
+                    SelectorExtraCandidate::new(
+                        SelectorSurface::AgentCommand,
+                        "$",
+                        SelectorCandidate::new(
+                            format!("$retained-{index:03}"),
+                            SelectorCandidateKind::Value,
+                            true,
+                        )
+                        .with_detail("x".repeat(1024)),
+                    )
+                })
+                .collect(),
+        )
+        .unwrap();
+    for input in [b"$retained-".as_slice(), b"\t"] {
+        service
+            .apply_attached_agent_prompt_input_for_pane(&client, "%1", input)
+            .unwrap();
+    }
+    let held = service.agent_prompt_for_render("%1");
+    let selected = held.selector.as_ref().unwrap();
+    assert_eq!(selected.plan.candidates.len(), 200);
+    let snapshot = held.render_snapshot();
+    for _ in 0..4 {
+        let projected = service.agent_prompt_for_render("%1");
+        assert_eq!(projected.render_snapshot(), snapshot);
+        assert_eq!(
+            projected
+                .selector
+                .as_ref()
+                .unwrap()
+                .plan
+                .candidates
+                .as_ptr(),
+            selected.plan.candidates.as_ptr()
+        );
+    }
+    service
+        .apply_attached_agent_prompt_input_for_pane(&client, "%1", b"\t")
+        .unwrap();
+    let next = service.agent_prompt_for_render("%1");
+    assert_eq!(selected.selected_index, 0);
+    assert_eq!(next.selector.as_ref().unwrap().selected_index, 1);
+    assert_ne!(held.buffer.line(), next.buffer.line());
 }
 
 /// Verifies capturing a client projection shares untouched pane prompt storage

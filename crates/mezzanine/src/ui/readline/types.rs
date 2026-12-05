@@ -8,8 +8,37 @@ use crate::ui::selector::{
 };
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use mez_mux::readline::ReadlinePromptState;
+
+/// Immutable runtime candidates shared by a prompt and its render snapshots.
+/// Independent prompt branches still compare by value if they installed
+/// different allocations, even if their local revisions are equal.
+#[derive(Debug, Clone, Default)]
+pub(super) struct SelectorCatalog(Arc<[SelectorExtraCandidate]>);
+
+impl From<Vec<SelectorExtraCandidate>> for SelectorCatalog {
+    fn from(candidates: Vec<SelectorExtraCandidate>) -> Self {
+        Self(candidates.into())
+    }
+}
+
+impl Deref for SelectorCatalog {
+    type Target = [SelectorExtraCandidate];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl PartialEq for SelectorCatalog {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
+}
+
+impl Eq for SelectorCatalog {}
 
 /// The interactive surface using a readline buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,13 +72,13 @@ pub struct ReadlinePrompt {
     ///
     /// The field is part of the structured state exchanged across this module
     /// boundary and should remain aligned with the owning type invariant.
-    pub selector: Option<mez_mux::selector::ActiveSelector<SelectorSurface>>,
+    pub selector: Option<Arc<mez_mux::selector::ActiveSelector<SelectorSurface>>>,
     /// Runtime-provided selector candidates scoped to this prompt instance.
     ///
     /// These values are refreshed by the owning runtime before user input is
     /// applied so completions can include dynamic objects such as saved agent
     /// conversation ids without making the selector depend on runtime state.
-    pub selector_extra_candidates: Vec<SelectorExtraCandidate>,
+    pub(super) selector_extra_candidates: SelectorCatalog,
     /// Prompt-local working directory used for relative path completion.
     ///
     /// Runtime-owned prompt surfaces refresh this value before applying input
