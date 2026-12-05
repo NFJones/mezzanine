@@ -19,12 +19,13 @@ async fn async_peer_bookkeeping_deferral_preserves_timer_supervisor_and_panes() 
 }
 
 /// A selected overlay can fail before the recipient has any history to read.
-/// Both bad syntax and bad encoding must preserve the original delivery.
+/// Bad syntax, bad encoding and ambiguous discovery must preserve the original delivery.
 #[tokio::test]
 async fn async_peer_overlay_refusal_preserves_timer_supervisor_and_mail() {
     for malformed in [b"[history\n".as_slice(), b"\xff".as_slice()] {
-        qualify_peer_delivery_deferral(Some(malformed)).await;
+        qualify_peer_delivery_deferral(Some(OverlayFault::Contents(malformed))).await;
     }
+    qualify_peer_delivery_deferral(Some(OverlayFault::Ambiguous)).await;
 }
 
 /// Repair may tighten the admission budget; the old policy cannot authorize
@@ -192,7 +193,13 @@ impl Drop for PeerFixtureRoot {
     }
 }
 
-async fn qualify_peer_delivery_deferral(malformed_overlay: Option<&[u8]>) {
+#[derive(Clone, Copy)]
+enum OverlayFault {
+    Contents(&'static [u8]),
+    Ambiguous,
+}
+
+async fn qualify_peer_delivery_deferral(malformed_overlay: Option<OverlayFault>) {
     let root = PeerFixtureRoot(std::env::temp_dir().join(format!(
         "mez-peer-bookkeeping-service-{}-{}",
         std::process::id(),
@@ -228,7 +235,7 @@ async fn qualify_peer_delivery_deferral(malformed_overlay: Option<&[u8]>) {
     service
         .split_pane_with_process(&primary, SplitDirection::Vertical, Some(command))
         .unwrap();
-    let overlay = malformed_overlay.map(|bytes| {
+    let overlay = malformed_overlay.map(|fault| {
         use crate::security::project::{ProjectTrustStore, TrustDecision};
         let project = root.0.join("project");
         std::fs::create_dir_all(project.join(".git")).unwrap();
@@ -240,7 +247,27 @@ async fn qualify_peer_delivery_deferral(malformed_overlay: Option<&[u8]>) {
             .unwrap();
         service.set_project_trust_store(trust, None);
         service.set_pane_current_working_directory("%1", project);
-        std::fs::write(&overlay, bytes).unwrap();
+        match fault {
+            OverlayFault::Contents(bytes) => std::fs::write(&overlay, bytes).unwrap(),
+            OverlayFault::Ambiguous => {
+                std::fs::write(
+                    &overlay,
+                    format!(
+                        "version = {}\n",
+                        crate::config::CURRENT_CONFIG_SCHEMA_VERSION
+                    ),
+                )
+                .unwrap();
+                std::fs::write(
+                    overlay.with_extension("yaml"),
+                    format!(
+                        "version: {}\n",
+                        crate::config::CURRENT_CONFIG_SCHEMA_VERSION
+                    ),
+                )
+                .unwrap();
+            }
+        }
         overlay
     });
     let now = crate::runtime::current_unix_millis();
@@ -349,14 +376,18 @@ async fn qualify_peer_delivery_deferral(malformed_overlay: Option<&[u8]>) {
             .unwrap();
         Some((stopped, duplicate))
     } else {
+        let overlay = overlay.as_ref().unwrap();
         std::fs::write(
-            overlay.as_ref().unwrap(),
+            overlay,
             format!(
                 "version = {}\n[agents]\nnative_shell_timeout_ms = 37003\n",
                 crate::config::CURRENT_CONFIG_SCHEMA_VERSION,
             ),
         )
         .unwrap();
+        if matches!(malformed_overlay, Some(OverlayFault::Ambiguous)) {
+            std::fs::remove_file(overlay.with_extension("yaml")).unwrap();
+        }
         None
     };
     // The same continuously supervised timer must adopt the retained source
