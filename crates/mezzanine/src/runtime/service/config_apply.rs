@@ -1,6 +1,7 @@
 //! Live configuration replacement, reload, application, memory, and trust prompts.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use super::mcp_helpers::{
     runtime_mcp_enabled_server_count, runtime_mcp_pending_discovery_server_ids,
@@ -136,7 +137,7 @@ pub(in crate::runtime) enum ProjectOverlayRefresh {
 pub(crate) struct RuntimePromptOverlayWork {
     generation: u64,
     cwd: Option<PathBuf>,
-    installed: Vec<ConfigLayer>,
+    installed: Arc<Vec<ConfigLayer>>,
     trust: Option<crate::security::project::ProjectTrustStore>,
 }
 
@@ -514,7 +515,7 @@ impl RuntimeSessionService {
         RuntimePromptOverlayWork {
             generation: self.session.config_generation,
             cwd: self.agent_effective_working_directory(pane),
-            installed: self.integration.config_layers().to_vec(),
+            installed: self.integration.config_layer_snapshot(),
             trust: self.project_trust_store().cloned(),
         }
     }
@@ -564,7 +565,9 @@ impl RuntimeSessionService {
         // Applying a new policy can change live state before returning an
         // error. Fence work captured under the old layers before publication.
         self.session.advance_config_generation();
-        let previous = std::mem::replace(self.integration.config_layers_mut(), prepared.layers);
+        let previous = self
+            .integration
+            .swap_config_layer_snapshot(Arc::new(prepared.layers));
         let report = match self.apply_prepared_runtime_config_unfrozen(
             prepared.effective,
             prepared.structured,
@@ -572,7 +575,7 @@ impl RuntimeSessionService {
         ) {
             Ok(report) => report,
             Err(error) => {
-                self.integration.replace_config_layers(previous);
+                self.integration.swap_config_layer_snapshot(previous);
                 let catalogs =
                     self.rollback_unbound_agent_session_action_catalog_freeze(&frozen_catalogs);
                 let runtime = self.restore_runtime_config_layers_without_catalog_freeze();
@@ -1345,5 +1348,33 @@ impl RuntimeSessionService {
             announced = announced.saturating_add(1);
         }
         Ok(announced)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_overlay_capture_shares_immutable_installed_layers() {
+        let mut service = crate::test_support::runtime::RuntimeServiceFixture::new().build();
+        let text = format!("# {}\n[history]\nlines = 7\n", "fixture".repeat(16_384));
+        service.integration.replace_config_layers(vec![ConfigLayer {
+            name: "prompt-capture-fixture".into(),
+            path: None,
+            format: ConfigFormat::Toml,
+            scope: ConfigScope::Primary,
+            trusted: true,
+            text: text.clone(),
+        }]);
+        let work = service.capture_prompt_overlay_work("%1");
+        assert!(std::ptr::eq(
+            work.installed.as_slice(),
+            service.config_layers()
+        ));
+
+        service.integration.config_layers_mut()[0].text = "[history]\nlines = 9\n".into();
+        assert_eq!(work.installed[0].text, text);
+        assert_eq!(service.config_layers()[0].text, "[history]\nlines = 9\n");
     }
 }

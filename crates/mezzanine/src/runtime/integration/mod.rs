@@ -8,7 +8,6 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-#[cfg(test)]
 use std::sync::Arc;
 
 use crate::config::ConfigLayer;
@@ -53,7 +52,7 @@ pub(crate) type RuntimeClientRenderCompositionGate =
 /// Owns concrete application integration bindings for one runtime session.
 #[derive(Debug)]
 pub(crate) struct RuntimeIntegrationComponent {
-    config_layers: Vec<ConfigLayer>,
+    config_layers: Arc<Vec<ConfigLayer>>,
     config_root: Option<PathBuf>,
     remote_endpoint_identity: Option<RemoteEndpointIdentity>,
     remote_trust_store: Option<RemoteTrustStore>,
@@ -104,7 +103,7 @@ impl RuntimeIntegrationComponent {
     ) -> Self {
         let (remote_endpoint_addr, _) = tokio::sync::watch::channel(None);
         Self {
-            config_layers: Vec::new(),
+            config_layers: Arc::default(),
             config_root: None,
             remote_endpoint_identity: None,
             remote_trust_store: None,
@@ -149,14 +148,27 @@ impl RuntimeIntegrationComponent {
         &self.config_layers
     }
 
-    /// Returns active configuration layers for transactional mutation.
+    /// Captures the immutable ordered image without copying layer contents.
+    pub(crate) fn config_layer_snapshot(&self) -> Arc<Vec<ConfigLayer>> {
+        Arc::clone(&self.config_layers)
+    }
+
+    /// Returns live layers for mutation, leaving any worker snapshots intact.
     pub(crate) fn config_layers_mut(&mut self) -> &mut Vec<ConfigLayer> {
-        &mut self.config_layers
+        Arc::make_mut(&mut self.config_layers)
     }
 
     /// Replaces every active configuration layer atomically.
     pub(crate) fn replace_config_layers(&mut self, layers: Vec<ConfigLayer>) {
-        self.config_layers = layers;
+        self.config_layers = Arc::new(layers);
+    }
+
+    /// Swaps whole images without copying the previous one for rollback.
+    pub(crate) fn swap_config_layer_snapshot(
+        &mut self,
+        layers: Arc<Vec<ConfigLayer>>,
+    ) -> Arc<Vec<ConfigLayer>> {
+        std::mem::replace(&mut self.config_layers, layers)
     }
 
     /// Arms one dedicated theme phase failure without global fixture state.
