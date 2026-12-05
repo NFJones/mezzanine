@@ -1288,7 +1288,7 @@ impl RuntimeSessionService {
                 replaced_budget_native.as_ref(),
             ) {
                 self.retire_runtime_budget_departure(&pane_id, conversation, native);
-                self.retire_refused_resident_peer_inbox(&pane_id, conversation, native)?;
+                self.retire_refused_resident_peer_inbox(&pane_id, conversation, native, false)?;
             }
             let agent_id = format!("agent-{pane_id}");
             self.retire_persistent_subagent_binding(&agent_id);

@@ -21,16 +21,56 @@ impl MessageService {
         recipient: &AgentId,
         committed: &[MessageSequence],
     ) -> Result<bool> {
+        let completed = self.commit_native_retirement_occurrences(recipient, committed)?;
+        let retired = self.retire_agent_identity(recipient);
+        if !committed.is_empty() {
+            self.release_completed_pending_sequences(completed);
+        }
+        Ok(retired)
+    }
+
+    /// Ends a resident registration and installs a fresh subscription in the
+    /// same operation. All fallible checks precede acknowledgement and rollover.
+    /// The fresh cursor is a scan starting point, not an ACK for the old owner.
+    pub fn roll_resident_identity_with_committed_occurrences(
+        &mut self,
+        recipient: &AgentId,
+        committed: &[MessageSequence],
+        now_ms: u64,
+        preserve_objective: bool,
+    ) -> Result<()> {
+        if self.storage_custody.is_some() {
+            return Err(MessageError::invalid_state(
+                "resident rollover requires memory custody",
+            ));
+        }
+        let mut identity = self.registered.get(recipient).cloned().ok_or_else(|| {
+            MessageError::invalid_state("resident rollover requires a current registration")
+        })?;
+        if !preserve_objective {
+            identity.objective = None;
+        }
+        self.retire_agent_identity_with_committed_occurrences(recipient, committed)?;
+        self.insert_registered_identity(identity, now_ms);
+        self.install_retained_start_subscription(recipient);
+        Ok(())
+    }
+
+    /// Validates and commits exact offered slots; returns only rows made
+    /// releasable by this batch. Unrelated pending rows are not mutated.
+    fn commit_native_retirement_occurrences(
+        &self,
+        recipient: &AgentId,
+        committed: &[MessageSequence],
+    ) -> Result<Vec<MessageSequence>> {
         if committed.len() > self.custody_limits().per_recipient {
             return Err(MessageError::invalid_args(
                 "native retirement commit batch exceeds recipient bound",
             ));
         }
-        if committed.is_empty() {
-            return Ok(self.retire_agent_identity(recipient));
-        }
         let mut seen = HashSet::new();
         let mut guards = Vec::new();
+        let mut completed = Vec::new();
         for sequence in committed {
             if !seen.insert(*sequence) {
                 return Err(MessageError::invalid_args(
@@ -69,14 +109,19 @@ impl MessageService {
                     "terminal mail cannot become a native commit",
                 ));
             }
+            if acknowledged.iter().zip(terminal.iter()).enumerate().all(
+                |(slot, (ack, terminal))| {
+                    slot == index || *ack || terminal.is_some_and(|terminal| terminal.released)
+                },
+            ) {
+                completed.push(*sequence);
+            }
             guards.push((acknowledged, index));
         }
         for (mut acknowledged, index) in guards {
             acknowledged[index] = true;
         }
-        let retired = self.retire_agent_identity(recipient);
-        self.release_completed_pending()?;
-        Ok(retired)
+        Ok(completed)
     }
 }
 

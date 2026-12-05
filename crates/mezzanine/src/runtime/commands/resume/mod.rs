@@ -912,10 +912,22 @@ impl RuntimeSessionService {
                     "injected resume post-authority restoration failure",
                 ));
             }
-            self.checkpoint_agent_session_metadata()?;
+            // A refused rotation leaves transport unchanged. In adapter mode
+            // it also leaves the prior checkpoint queue and generation intact.
+            self.checkpoint_agent_session_metadata_with_commit(|service| {
+                if conversation_replaced {
+                    service.retire_refused_resident_peer_inbox(
+                        pane_id,
+                        &previous_session.session_id,
+                        &previous_session.native_message_incarnation,
+                        true,
+                    )?;
+                }
+                Ok(())
+            })?;
             if conversation_replaced && !preserve_deferred_command {
                 self.agent.cancel_agent_command(pane_id);
-                // The replacement is durable at this point. A late terminal
+                // The replacement has committed in memory. A late terminal
                 // cleanup failure cannot undo it, so fences remain the
                 // fail-closed authority boundary and interruption is best
                 // effort rather than a post-commit error path.
@@ -1035,10 +1047,12 @@ impl RuntimeSessionService {
                     previous_objective.as_deref(),
                 );
                 self.restore_composer_titles(previous_composer_titles);
-                store.save_agent_session_metadata(
-                    self.session.id.as_str(),
-                    &previous_checkpoint_records,
-                )?;
+                if !self.persistence.transcript_uses_adapter() {
+                    store.save_agent_session_metadata(
+                        self.session.id.as_str(),
+                        &previous_checkpoint_records,
+                    )?;
+                }
                 return Err(error);
             }
         };

@@ -232,6 +232,54 @@ fn peer_overlay_repair_waits_for_idle_recipient_resume() {
 /// The old retry must not admit mail to a new conversation at the same pane.
 #[test]
 fn peer_overlay_repair_does_not_admit_into_new_conversation() {
+    qualify_peer_overlay_conversation_replacement(None);
+}
+
+/// Saved-session adoption replaces the owner just as a fresh reset does.
+#[test]
+fn peer_overlay_repair_does_not_admit_into_resumed_conversation() {
+    qualify_peer_overlay_conversation_replacement(Some(false));
+}
+
+/// A refused rollover must not supersede an earlier queued source checkpoint.
+#[test]
+fn peer_overlay_resumed_conversation_adapter_publishes_only_on_success() {
+    qualify_peer_overlay_conversation_replacement(Some(true));
+}
+
+fn apply_resume_fixture_checkpoint(
+    service: &mut RuntimeSessionService,
+    session: &str,
+    expected_generation: u64,
+    conversation: &str,
+) {
+    let mut checkpoints = service
+        .drain_transcript_persistence_transition()
+        .side_effects
+        .into_iter()
+        .filter_map(|effect| match effect {
+            RuntimeSideEffect::PersistAgentSessionMetadata {
+                store,
+                mezzanine_session_id,
+                generation,
+                records,
+                ..
+            } => Some((store, mezzanine_session_id, generation, records)),
+            _ => None,
+        });
+    let (store, session_id, generation, records) =
+        checkpoints.next().expect("missing fixture checkpoint");
+    assert!(checkpoints.next().is_none(), "duplicate fixture checkpoint");
+    assert_eq!(session_id, session);
+    assert_eq!(generation, expected_generation);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].conversation_id, conversation);
+    store
+        .save_agent_session_metadata_checkpoint(&session_id, &records)
+        .unwrap();
+}
+
+fn qualify_peer_overlay_conversation_replacement(resume_with_adapter: Option<bool>) {
     use crate::security::project::{ProjectTrustStore, TrustDecision};
 
     let root = PeerFixtureRoot(std::env::temp_dir().join(format!(
@@ -291,10 +339,99 @@ fn peer_overlay_repair_does_not_admit_into_new_conversation() {
         .ensure_runtime_message_identity("agent-%1", None, "agent", &["agent-harness"], now + 1_000)
         .unwrap();
     assert_eq!(enriched.capabilities, ["agent-harness"]);
-    let outcome = service
-        .execute_agent_shell_command(&primary, "/new")
-        .unwrap();
-    assert!(outcome.contains("new=true"), "{outcome}");
+    if let Some(adapter) = resume_with_adapter {
+        let store = AgentTranscriptStore::new(root.0.join("transcripts"));
+        store
+            .append(&mez_agent::transcript::TranscriptEntry {
+                conversation_id: "peer-resume-target".into(),
+                sequence: 1,
+                created_at_unix_seconds: 1,
+                role: mez_agent::transcript::TranscriptRole::User,
+                turn_id: "target-turn".into(),
+                agent_id: "agent-%1".into(),
+                pane_id: "%1".into(),
+                content: "saved target".into(),
+            })
+            .unwrap();
+        assert!(
+            store
+                .save_user_objective("peer-resume-target", Some("Resume the saved objective"))
+                .unwrap()
+        );
+        service.set_agent_transcript_store(store.clone());
+        service.checkpoint_agent_session_metadata().unwrap();
+        let session = service.session().id.to_string();
+        let checkpoint = store.load_agent_session_metadata(&session).unwrap();
+        if adapter {
+            service.use_transcript_effect_adapter();
+            service.checkpoint_agent_session_metadata().unwrap();
+        }
+        let recipient = AgentId::opaque("agent-%1").unwrap();
+        let cursor = service
+            .message_service()
+            .subscription(&recipient)
+            .unwrap()
+            .clone();
+        service.fail_next_resident_peer_inbox_rollover_for_tests();
+        let error = service
+            .execute_agent_shell_resume_command("%1", "/resume peer-resume-target")
+            .unwrap_err();
+        assert!(
+            error.message().contains("resident inbox rollover refusal"),
+            "{error}"
+        );
+        assert_eq!(
+            service.agent_shell_store().get("%1").unwrap().session_id,
+            previous
+        );
+        assert_eq!(
+            service.message_service().subscription(&recipient),
+            Some(&cursor)
+        );
+        if adapter {
+            apply_resume_fixture_checkpoint(&mut service, &session, 1, &previous);
+        }
+        assert!(
+            store.load_agent_session_metadata(&session).unwrap() == checkpoint,
+            "refused resume changed the source checkpoint"
+        );
+        let unread = service
+            .message_service()
+            .receive_subscribed(&recipient, now + 1_000, 2)
+            .unwrap();
+        assert_eq!(unread.messages.len(), 1);
+        assert_eq!(unread.messages[0].sequence, original.sequence);
+        assert_eq!(unread.messages[0].envelope.id, original.message_id);
+        let outcome = service
+            .execute_agent_shell_command(&primary, "/resume peer-resume-target")
+            .unwrap();
+        let outcome = service
+            .run_pending_deferred_agent_command_for_tests()
+            .unwrap()
+            .unwrap_or(outcome);
+        assert!(outcome.contains("resumed=true"), "{outcome}");
+        if adapter {
+            assert!(store.load_agent_session_metadata(&session).unwrap() == checkpoint);
+            apply_resume_fixture_checkpoint(&mut service, &session, 2, "peer-resume-target");
+        }
+        let committed = store.load_agent_session_metadata(&session).unwrap();
+        assert_eq!(committed.len(), 1);
+        assert_eq!(committed[0].conversation_id, "peer-resume-target");
+        assert_eq!(
+            service
+                .message_service()
+                .registered_identity(&recipient)
+                .unwrap()
+                .objective
+                .as_deref(),
+            Some("Resume the saved objective")
+        );
+    } else {
+        let outcome = service
+            .execute_agent_shell_command(&primary, "/new")
+            .unwrap();
+        assert!(outcome.contains("new=true"), "{outcome}");
+    }
     let replacement = service
         .agent_shell_store()
         .get("%1")

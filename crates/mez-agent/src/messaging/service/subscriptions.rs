@@ -102,6 +102,14 @@ impl MessageService {
         self.registered.get(recipient).ok_or_else(|| {
             MessageError::forbidden("delivery subscription requires registered agent")
         })?;
+        Ok(self.install_retained_start_subscription(recipient))
+    }
+
+    /// Installs the initial cursor for an already registered recipient.
+    pub(super) fn install_retained_start_subscription(
+        &mut self,
+        recipient: &AgentId,
+    ) -> DeliveryCursor {
         let cursor = DeliveryCursor {
             recipient: recipient.clone(),
             last_sequence: self
@@ -113,7 +121,7 @@ impl MessageService {
         self.subscription_order
             .insert(recipient.as_str().to_string(), recipient.clone());
         self.subscriptions.insert(recipient.clone(), cursor.clone());
-        Ok(cursor)
+        cursor
     }
 
     /// Returns the canonical acknowledgement cursor for a subscribed identity.

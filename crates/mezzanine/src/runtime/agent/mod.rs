@@ -879,6 +879,9 @@ pub(crate) struct RuntimeAgentComponent {
     /// Test-only one-shot failure injected after `/resume` changes authority.
     #[cfg(test)]
     fail_agent_resume_after_authority_restore: bool,
+    /// Test-only refusal before resident inbox rollover mutates custody.
+    #[cfg(test)]
+    fail_next_resident_peer_inbox_rollover: bool,
     /// Test-only one-shot failure injected before a routed loop continuation queues.
     #[cfg(test)]
     fail_routed_loop_continuation_queue: bool,

@@ -461,6 +461,12 @@ impl MessageService {
                 completed.push(*sequence);
             }
         }
+        self.release_completed_pending_sequences(completed);
+        Ok(())
+    }
+
+    /// Removes only rows already proven complete by the caller.
+    pub(super) fn release_completed_pending_sequences(&mut self, completed: Vec<MessageSequence>) {
         for sequence in completed {
             if let Some(queued) = self.pending.remove(&sequence)
                 && !self.queue.iter().any(|row| row.sequence == sequence)
@@ -470,7 +476,6 @@ impl MessageService {
         }
         self.prune_accepted_messages_to_retained_queue();
         self.prune_retired_delivery_floors();
-        Ok(())
     }
 }
 

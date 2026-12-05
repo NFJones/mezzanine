@@ -273,6 +273,7 @@ impl RuntimeSessionService {
         pane_id: &str,
         conversation_id: &str,
         incarnation: &mez_agent::messaging::MessageNativeIncarnation,
+        preserve_published_objective: bool,
     ) -> Result<()> {
         if self.message_service().payload_observer().is_some() {
             return Ok(());
@@ -302,11 +303,7 @@ impl RuntimeSessionService {
         }) {
             return Ok(());
         }
-        let Some(mut identity) = self
-            .message_service()
-            .registered_identity(&recipient)
-            .cloned()
-        else {
+        let Some(identity) = self.message_service().registered_identity(&recipient) else {
             return Ok(());
         };
         if identity.pane_id.as_ref().map(|id| id.as_str()) != Some(pane_id)
@@ -323,8 +320,20 @@ impl RuntimeSessionService {
             .message_service()
             .subscription(&recipient)
             .map(|cursor| cursor.last_sequence);
-        let (_, committed) =
-            self.retire_runtime_message_transport_after_native_commits(&recipient)?;
+        let committed = self.native_commits_for_transport_retirement(&recipient)?;
+        #[cfg(test)]
+        if std::mem::take(&mut self.agent.fail_next_resident_peer_inbox_rollover) {
+            return Err(MezError::invalid_state(
+                "injected resident inbox rollover refusal",
+            ));
+        }
+        self.message_service_mut()
+            .roll_resident_identity_with_committed_occurrences(
+                &recipient,
+                &committed,
+                now_ms,
+                preserve_published_objective,
+            )?;
         for receipt in self
             .agent
             .received_peer_message_presentations
@@ -341,13 +350,14 @@ impl RuntimeSessionService {
             );
         }
         self.agent.peer_message_overlay_refusals.remove(pane_id);
-        identity.objective = None;
-        self.message_service_mut()
-            .ensure_agent_identity(identity, now_ms)?;
-        self.message_service_mut()
-            .subscribe_from_retained_start(&recipient)?;
         self.prune_request_wait_owners();
         Ok(())
+    }
+
+    /// Refuses one qualified rollover before transport mutation.
+    #[cfg(test)]
+    pub(crate) fn fail_next_resident_peer_inbox_rollover_for_tests(&mut self) {
+        self.agent.fail_next_resident_peer_inbox_rollover = true;
     }
 
     /// Observes the retained application handoff and any frozen transport result.
@@ -388,6 +398,16 @@ impl RuntimeSessionService {
         &mut self,
         recipient: &AgentId,
     ) -> Result<(bool, Vec<u64>)> {
+        let committed = self.native_commits_for_transport_retirement(recipient)?;
+        let retired = self
+            .control
+            .message_service_mut()
+            .retire_agent_identity_with_committed_occurrences(recipient, &committed)?;
+        Ok((retired, committed))
+    }
+
+    /// Collects only exact offered occurrences that have canonical proof.
+    fn native_commits_for_transport_retirement(&self, recipient: &AgentId) -> Result<Vec<u64>> {
         let mut committed = Vec::new();
         if self
             .control
@@ -405,10 +425,6 @@ impl RuntimeSessionService {
                 }
             }
         }
-        let retired = self
-            .control
-            .message_service_mut()
-            .retire_agent_identity_with_committed_occurrences(recipient, &committed)?;
-        Ok((retired, committed))
+        Ok(committed)
     }
 }

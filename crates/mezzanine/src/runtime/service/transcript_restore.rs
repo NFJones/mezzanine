@@ -857,6 +857,16 @@ impl RuntimeSessionService {
         self.checkpoint_agent_session_metadata_for_restore(None, None, None)
     }
 
+    /// Runs the final fallible step of a binding change before queuing its
+    /// checkpoint. A synchronous checkpoint must instead be written before
+    /// that step, so the caller must restore the old checkpoint on refusal.
+    pub(crate) fn checkpoint_agent_session_metadata_with_commit(
+        &mut self,
+        commit: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<usize> {
+        self.checkpoint_agent_session_metadata_with_qualification(None, None, None, commit)
+    }
+
     /// Publishes qualified native epochs only if the original private checkpoint
     /// still agrees under the compound writer's actual session lock.
     pub(super) fn checkpoint_native_custody_metadata(
@@ -888,7 +898,23 @@ impl RuntimeSessionService {
         fresh: Option<(&crate::runtime::agent::RuntimePreparedCleanupParent, &str)>,
         native_origin: Option<&crate::storage::transcript::NativeMetadataOrigin>,
     ) -> Result<usize> {
+        self.checkpoint_agent_session_metadata_with_qualification(
+            restoring,
+            fresh,
+            native_origin,
+            |_| Ok(()),
+        )
+    }
+
+    fn checkpoint_agent_session_metadata_with_qualification(
+        &mut self,
+        restoring: Option<&std::collections::BTreeSet<(String, String)>>,
+        fresh: Option<(&crate::runtime::agent::RuntimePreparedCleanupParent, &str)>,
+        native_origin: Option<&crate::storage::transcript::NativeMetadataOrigin>,
+        commit: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<usize> {
         let Some(store) = self.persistence.cloned_transcript_store() else {
+            commit(self)?;
             return Ok(0);
         };
         let mezzanine_session_id = self.session.id.as_str().to_string();
@@ -1083,6 +1109,7 @@ impl RuntimeSessionService {
                     "native startup requires synchronous private publication",
                 ));
             }
+            commit(self)?;
             self.mark_steering_recovery_published();
             return Ok(self.persistence.queue_agent_session_metadata(
                 store,
@@ -1090,15 +1117,14 @@ impl RuntimeSessionService {
                 records,
             ));
         }
-        let result = store.save_agent_session_metadata_checkpoint_checked(
+        let count = store.save_agent_session_metadata_checkpoint_checked(
             &mezzanine_session_id,
             &records,
             native_origin,
-        );
-        if result.is_ok() {
-            self.mark_steering_recovery_published();
-        }
-        result.map_err(MezError::from)
+        )?;
+        commit(self)?;
+        self.mark_steering_recovery_published();
+        Ok(count)
     }
 
     /// Restores the durable agent-scoped model identity for one pane.

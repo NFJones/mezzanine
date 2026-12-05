@@ -147,7 +147,7 @@ impl MessageService {
     /// Inserts one identity into registered-agent and presence state. The
     /// allocation high-water fences unpublished older originals as well as
     /// accepted ones; a replacement cannot acquire an in-flight old binding.
-    fn insert_registered_identity(
+    pub(super) fn insert_registered_identity(
         &mut self,
         identity: SenderIdentity,
         updated_at_ms: u64,

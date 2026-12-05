@@ -570,6 +570,16 @@ fn terminal_native_retirement_commits_exact_offers_without_claiming_prefix() {
         );
         assert_eq!(before, service.snapshot_state().unwrap());
     }
+    // A valid first slot must not commit when a later slot fails validation.
+    let recipient = &recipients[0].agent_id;
+    let registration = service.capture_sender_registration(recipient).unwrap();
+    assert!(
+        service
+            .roll_resident_identity_with_committed_occurrences(recipient, &[2, 3], 11, true)
+            .is_err()
+    );
+    assert!(service.sender_registration_is_current(&registration));
+    assert_eq!(before, service.snapshot_state().unwrap());
     assert!(
         service
             .retire_agent_identity_with_committed_occurrences(&recipients[0].agent_id, &[2])
