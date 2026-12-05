@@ -21769,6 +21769,16 @@ repeat the send. Sender approval MUST be consumed once acceptance occurs;
 reusing its decision cannot change accepted tracking intent. Required sender
 presentation failures still propagate after the original accepted result has
 reached its execution owner.
+
+A recipient-local failure to discover, read or validate the selected project
+overlay MUST defer idle native admission without stopping the shared delivery
+timer or other eligible recipients. The refused candidate MUST NOT become
+effective. The recipient MUST NOT build receive context, spend a peer turn or
+advance its cursor on stale policy. A paced retry MUST recheck current ownership,
+trust and policy before admitting the same eligible, unexpired envelope;
+canonical context commit MUST precede cursor advancement. Shared trust-store
+or live policy installation failures are not recipient-local overlay refusals.
+
 If message execution settles terminal effects before preview finalization
 fails, synchronous and asynchronous result application MUST observe and retain
 those original results in canonical chronology before returning the error.

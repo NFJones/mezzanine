@@ -1185,6 +1185,69 @@ fn runtime_project_overlay_read_failure_preserves_installed_layers() {
     assert_eq!(service.config_layers(), expected);
 }
 
+#[test]
+fn runtime_project_overlay_audit_refusal_does_not_publish_and_is_not_shared_failure() {
+    use crate::runtime::service::ProjectOverlayRefresh;
+    use crate::security::project::{ProjectTrustStore, TrustDecision};
+
+    let mut service = test_runtime_service();
+    let root = temp_root("project-overlay-audit-refusal");
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::create_dir_all(root.join(".mezzanine")).unwrap();
+    let path = root.join(".mezzanine/config.toml");
+    let mut trust = ProjectTrustStore::default();
+    trust
+        .decide(root.clone(), TrustDecision::Trusted, None)
+        .unwrap();
+    service.set_project_trust_store(trust, None);
+    service.set_pane_current_working_directory("%1".to_string(), root.clone());
+    let overlay = |format: &str| {
+        format!(
+            "version = {}\n[audit]\nformat = \"{format}\"\n",
+            crate::config::CURRENT_CONFIG_SCHEMA_VERSION
+        )
+    };
+    fs::write(&path, overlay("unsupported")).unwrap();
+    let before = service.config_layers().to_vec();
+    let generation = service.session.config_generation;
+    let refusal = service.refresh_project_config_layers_for_admission("%1");
+    assert!(matches!(refusal, Ok(ProjectOverlayRefresh::Refused(error))
+        if error.message().contains("audit.format")));
+    assert_eq!(service.config_layers(), before);
+    assert_eq!(service.session.config_generation, generation);
+
+    // A valid project setting masks the shared error until the overlay is removed.
+    fs::write(&path, overlay("jsonl")).unwrap();
+    service
+        .replace_config_layers(vec![
+            ConfigLayer {
+                name: "primary".into(),
+                path: None,
+                format: ConfigFormat::Toml,
+                scope: ConfigScope::Primary,
+                trusted: true,
+                text: overlay("unsupported"),
+            },
+            ConfigLayer {
+                name: "project".into(),
+                path: Some(path.clone()),
+                format: ConfigFormat::Toml,
+                scope: ConfigScope::ProjectOverlay,
+                trusted: true,
+                text: overlay("jsonl"),
+            },
+        ])
+        .unwrap();
+    let before = service.config_layers().to_vec();
+    let generation = service.session.config_generation;
+    fs::remove_file(path).unwrap();
+    let shared = service.refresh_project_config_layers_for_admission("%1");
+    fs::remove_dir_all(root).unwrap();
+    assert!(matches!(shared, Err(error) if error.message().contains("audit.format")));
+    assert_eq!(service.config_layers(), before);
+    assert_eq!(service.session.config_generation, generation);
+}
+
 /// Repeated submissions must not mistake a previously rejected overlay for an
 /// already installed one. Fixing the file should allow a fresh submission.
 #[test]

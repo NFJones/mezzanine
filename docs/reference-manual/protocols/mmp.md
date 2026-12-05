@@ -1091,6 +1091,12 @@ duplicate/regressive ACKs are inert. Explicit sequenced receive and automatic
 fanout share this evidence; historical and unsequenced reads do not authorize
 ACKs. Native context commit still precedes acknowledgement.
 
+If an idle native recipient's selected project overlay cannot be read or
+validated, that recipient shows a local deferral diagnostic. Other eligible
+recipients continue. The timer retries under current trust and policy without
+resending the message or advancing the blocked recipient's cursor. The original
+expiry and recipient identity still apply; repairing a file does not grant trust.
+
 The current automatic fanout path, however, advances its server-side
 cursor after writing a delivery frame rather than after a recipient `ack`.
 This is a known implementation conformance gap against the normative

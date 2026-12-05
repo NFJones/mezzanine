@@ -37,7 +37,7 @@ use super::{
 use crate::runtime::config::{
     PaneSpawnPolicy, instruction_context_max_bytes_from_config,
     runtime_pane_spawn_directory_policy_from_config, runtime_pane_spawn_view_policy_from_config,
-    runtime_subagent_name_mode_from_config,
+    runtime_subagent_name_mode_from_config, runtime_validate_audit_options,
 };
 use crate::runtime::{RuntimeConfigAffectedSubsystems, RuntimePreparedConfigReload};
 use crate::security::project::{ProjectTrustProvenance, resolve_project_trust_provenance};
@@ -78,6 +78,9 @@ impl RuntimePromptOverlayWork {
             )?,
             None => None,
         };
+        if let Some(config) = &prepared {
+            runtime_validate_audit_options(&config.structured)?;
+        }
         Ok(RuntimePreparedPromptOverlay {
             generation: self.generation,
             cwd: self.cwd,
@@ -402,9 +405,23 @@ impl RuntimeSessionService {
             self.integration.config_layers(),
             self.project_trust_store(),
         ) {
-            Ok(Some(prepared)) => self
-                .install_prepared_project_overlay(prepared)
-                .map(ProjectOverlayRefresh::Ready),
+            Ok(Some(prepared)) => {
+                if let Err(error) = runtime_validate_audit_options(&prepared.structured) {
+                    // Removing an overlay may expose a bad shared setting. Check
+                    // that baseline only on failure, before assigning local blame.
+                    let shared_layers = prepared
+                        .layers
+                        .iter()
+                        .filter(|layer| layer.scope != ConfigScope::ProjectOverlay)
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    let shared = runtime_effective_config_value(&shared_layers)?;
+                    runtime_validate_audit_options(&shared)?;
+                    return Ok(ProjectOverlayRefresh::Refused(error));
+                }
+                self.install_prepared_project_overlay(prepared)
+                    .map(ProjectOverlayRefresh::Ready)
+            }
             Ok(None) => Ok(ProjectOverlayRefresh::Ready(0)),
             Err(error) => Ok(ProjectOverlayRefresh::Refused(error)),
         }

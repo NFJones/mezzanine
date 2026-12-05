@@ -14,15 +14,24 @@ use crate::security::audit::{AuditConfig, AuditLog, AuditRetentionPolicy};
 
 use super::{runtime_json_bool, runtime_json_object, runtime_json_string};
 
-/// Runs the runtime audit log from config operation for this subsystem.
-///
-/// The function keeps parsing, state changes, and error propagation in
-/// the owning module so callers receive typed results instead of relying
-/// on duplicated control-flow logic.
+/// Materializes a writer without opening the audit file.
 pub(crate) fn runtime_audit_log_from_config(
     root: &Value,
     config_root: Option<&Path>,
 ) -> Result<Option<AuditLog>> {
+    Ok(runtime_audit_options(root, config_root)?
+        .map(|(config, retention)| AuditLog::new(config).with_retention(retention)))
+}
+
+/// Checks the same effective options used by installation without creating a writer.
+pub(in crate::runtime) fn runtime_validate_audit_options(root: &Value) -> Result<()> {
+    runtime_audit_options(root, None).map(|_| ())
+}
+
+fn runtime_audit_options(
+    root: &Value,
+    config_root: Option<&Path>,
+) -> Result<Option<(AuditConfig, AuditRetentionPolicy)>> {
     let Some(audit) = runtime_json_object(root, "audit") else {
         return Ok(None);
     };
@@ -49,15 +58,15 @@ pub(crate) fn runtime_audit_log_from_config(
         path
     };
     let retention = runtime_audit_retention_policy(audit)?;
-    Ok(Some(
-        AuditLog::new(AuditConfig {
+    Ok(Some((
+        AuditConfig {
             enabled,
             path,
             hash_chain: runtime_json_bool(audit.get("hash_chain")).unwrap_or(false),
             required,
-        })
-        .with_retention(retention),
-    ))
+        },
+        retention,
+    )))
 }
 
 /// Runs the runtime audit config present operation for this subsystem.

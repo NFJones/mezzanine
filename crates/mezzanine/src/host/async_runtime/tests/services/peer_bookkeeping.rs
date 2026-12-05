@@ -19,13 +19,14 @@ async fn async_peer_bookkeeping_deferral_preserves_timer_supervisor_and_panes() 
 }
 
 /// A selected overlay can fail before the recipient has any history to read.
-/// Bad syntax, bad encoding and ambiguous discovery must preserve the original delivery.
+/// Discovery, decoding and runtime policy validation must preserve delivery.
 #[tokio::test]
 async fn async_peer_overlay_refusal_preserves_timer_supervisor_and_mail() {
     for malformed in [b"[history\n".as_slice(), b"\xff".as_slice()] {
         qualify_peer_delivery_deferral(Some(OverlayFault::Contents(malformed))).await;
     }
     qualify_peer_delivery_deferral(Some(OverlayFault::Ambiguous)).await;
+    qualify_peer_delivery_deferral(Some(OverlayFault::InvalidAudit)).await;
 }
 
 /// Repair may tighten the admission budget; the old policy cannot authorize
@@ -197,6 +198,7 @@ impl Drop for PeerFixtureRoot {
 enum OverlayFault {
     Contents(&'static [u8]),
     Ambiguous,
+    InvalidAudit,
 }
 
 async fn qualify_peer_delivery_deferral(malformed_overlay: Option<OverlayFault>) {
@@ -249,6 +251,14 @@ async fn qualify_peer_delivery_deferral(malformed_overlay: Option<OverlayFault>)
         service.set_pane_current_working_directory("%1", project);
         match fault {
             OverlayFault::Contents(bytes) => std::fs::write(&overlay, bytes).unwrap(),
+            OverlayFault::InvalidAudit => std::fs::write(
+                &overlay,
+                format!(
+                    "version = {}\n[audit]\nenabled = true\nformat = \"unsupported\"\n",
+                    crate::config::CURRENT_CONFIG_SCHEMA_VERSION
+                ),
+            )
+            .unwrap(),
             OverlayFault::Ambiguous => {
                 std::fs::write(
                     &overlay,
