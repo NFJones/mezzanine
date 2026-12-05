@@ -123,6 +123,58 @@ fn client_agent_drafts_are_isolated_and_removed_with_their_pane() {
     }
 }
 
+/// Projecting a retained client before its next input must not expose an old
+/// catalog, even though its exact editable draft still belongs to that client.
+#[test]
+fn client_isolation_hides_stale_selector_hints_before_input() {
+    use crate::ui::selector::{SelectorExtraCandidate, SelectorSurface};
+    use mez_mux::selector::{SelectorCandidate, SelectorCandidateKind};
+
+    let mut service = crate::test_support::runtime::RuntimeServiceFixture::new().build();
+    let first = service
+        .attach_primary("first", true, Size::new(80, 24).unwrap(), 120)
+        .unwrap();
+    let second = ClientId::new('c', 99);
+    service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap();
+    service
+        .hold_agent_prompt_selector_refresh_for_tests("%1")
+        .send(vec![SelectorExtraCandidate::new(
+            SelectorSurface::AgentCommand,
+            "$",
+            SelectorCandidate::new("$retained-fixture", SelectorCandidateKind::Value, true),
+        )])
+        .unwrap();
+    service
+        .apply_attached_agent_prompt_input_for_pane(&first, "%1", b"$retained-fix")
+        .unwrap();
+    assert!(
+        service
+            .agent_prompt_for_render("%1")
+            .render_with_shadow_hint()
+            .contains("$retained-fixture")
+    );
+
+    service.presentation.activate_client_state(&second);
+    service
+        .show_primary_notice_overlay(vec!["second client".into()])
+        .unwrap();
+    service.set_project_trust_store(Default::default(), None);
+    service.presentation.activate_client_state(&first);
+    let projected = service.agent_prompt_for_render("%1");
+    assert_eq!(projected.buffer.line(), "$retained-fix");
+    assert!(projected.rendered_shadow_hint_columns().is_none());
+    assert!(service.primary_error_status_overlay().is_none());
+    service.presentation.activate_client_state(&second);
+    assert!(service.presentation.agent_prompt_inputs.is_empty());
+    assert_eq!(
+        service.primary_error_status_overlay(),
+        Some("mez: second client")
+    );
+}
+
 /// Verifies capturing a client projection shares untouched pane prompt storage
 /// rather than duplicating its editable draft payload.
 #[test]

@@ -90,6 +90,8 @@ pub(crate) struct RuntimeAgentSelectorRefreshPool {
     started_workers: Arc<AtomicUsize>,
     /// Workers currently inside the worker loop.
     live_workers: Arc<AtomicUsize>,
+    /// Advances when a worker removes a request and frees a queue slot.
+    dequeue_generation: Arc<AtomicUsize>,
     /// Worker handles joined on shutdown.
     handles: Vec<JoinHandle<()>>,
     /// Nonblocking test observation after stop is set and before joins begin.
@@ -113,6 +115,7 @@ impl RuntimeAgentSelectorRefreshPool {
         let stop = Arc::new(AtomicBool::new(false));
         let started_workers = Arc::new(AtomicUsize::new(0));
         let live_workers = Arc::new(AtomicUsize::new(0));
+        let dequeue_generation = Arc::new(AtomicUsize::new(0));
         let mut handles = Vec::new();
         for index in 0..workers.max(1) {
             let receiver = Arc::clone(&receiver);
@@ -120,12 +123,13 @@ impl RuntimeAgentSelectorRefreshPool {
             let stop = Arc::clone(&stop);
             let started_workers = Arc::clone(&started_workers);
             let live_workers = Arc::clone(&live_workers);
+            let dequeue_generation = Arc::clone(&dequeue_generation);
             let spawned = std::thread::Builder::new()
                 .name(format!("mez-selector-refresh-{index}"))
                 .spawn(move || {
                     started_workers.fetch_add(1, Ordering::SeqCst);
                     live_workers.fetch_add(1, Ordering::SeqCst);
-                    run_selector_refresh_worker(&receiver, &latest, &stop);
+                    run_selector_refresh_worker(&receiver, &latest, &stop, &dequeue_generation);
                     live_workers.fetch_sub(1, Ordering::SeqCst);
                 });
             if let Ok(handle) = spawned {
@@ -138,12 +142,18 @@ impl RuntimeAgentSelectorRefreshPool {
             stop,
             started_workers,
             live_workers,
+            dequeue_generation,
             handles,
             #[cfg(test)]
             shutdown_started: None,
             #[cfg(test)]
             next_observation: Mutex::new(None),
         }
+    }
+
+    /// Samples queue progress without waiting for a worker or acquiring a lock.
+    pub(super) fn dequeue_generation(&self) -> usize {
+        self.dequeue_generation.load(Ordering::SeqCst)
     }
 
     /// Records the newest generation for one key without queueing work.
@@ -242,6 +252,7 @@ fn run_selector_refresh_worker(
     receiver: &Arc<Mutex<Receiver<RuntimeAgentSelectorRefreshRequest>>>,
     latest: &Arc<Mutex<HashMap<RuntimeAgentSelectorRefreshKey, u64>>>,
     stop: &Arc<AtomicBool>,
+    dequeue_generation: &AtomicUsize,
 ) {
     loop {
         if stop.load(Ordering::SeqCst) {
@@ -254,6 +265,7 @@ fn run_selector_refresh_worker(
             },
             Err(_) => return,
         };
+        dequeue_generation.fetch_add(1, Ordering::SeqCst);
         if stop.load(Ordering::SeqCst) {
             return;
         }

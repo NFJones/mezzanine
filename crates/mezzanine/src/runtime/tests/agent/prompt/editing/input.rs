@@ -196,6 +196,315 @@ fn runtime_agent_prompt_input_remains_editable_while_selector_refresh_is_pending
     );
 }
 
+/// Hold every worker and fill the real queue. A redundant submission would
+/// consume the next-request observation even though the queue is still full.
+#[test]
+fn runtime_attached_prompt_retries_saturated_selector_only_after_queue_progress() {
+    use crate::runtime::render::{
+        RuntimeAgentSelectorRefreshOutcome, RuntimeAgentSelectorRefreshSnapshot,
+    };
+    use std::{sync::mpsc, time::Duration};
+
+    let root = temp_root("saturated-agent-selector");
+    let skill_dir = root.join("skills/saturation-fixture");
+    fs::create_dir_all(&skill_dir).unwrap();
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: saturation-fixture\ndescription: Queue recovery fixture\ndiscovery: true\n---\nBody.\n",
+    )
+    .unwrap();
+    let mut service = test_runtime_service();
+    service.set_config_root(root.clone());
+    let primary = service
+        .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
+        .unwrap();
+    service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap();
+    let apply = |service: &mut RuntimeSessionService, input: &[u8]| {
+        service
+            .apply_attached_terminal_step_plan(
+                &primary,
+                &AttachedTerminalClientStepPlan {
+                    actions: vec![TerminalClientLoopAction::ForwardToPane(input.to_vec())],
+                    output_lines: Vec::new(),
+                    output_line_style_spans: Vec::new(),
+                    input_hangup: false,
+                    output_hangup: false,
+                    error_roles: Vec::new(),
+                },
+            )
+            .unwrap()
+    };
+    let timeout = Duration::from_secs(10);
+    let fill = |service: &mut RuntimeSessionService, index| {
+        let (release, gate) = mpsc::channel();
+        let (claimed, claim) = mpsc::sync_channel(1);
+        let (result, _) = mpsc::sync_channel(1);
+        let outcome = service.agent_prompt_selector_refresh_pool().submit(
+            (primary.clone(), format!("%filler-{index}")),
+            1,
+            RuntimeAgentSelectorRefreshSnapshot {
+                candidates: Vec::new(),
+                user_config_root: None,
+                project_root: None,
+                issue_database_path: None,
+                transcript_store: None,
+                session_title_policy: Default::default(),
+                test_gate: Some(gate),
+                test_claimed: Some(claimed),
+            },
+            result,
+        );
+        assert_eq!(outcome, RuntimeAgentSelectorRefreshOutcome::Queued);
+        (release, claim)
+    };
+    // Release senders are declared after the service so unwind unblocks joins.
+    let (release_first, first) = fill(&mut service, 0);
+    first.recv_timeout(timeout).unwrap();
+    let (release_second, second) = fill(&mut service, 1);
+    second.recv_timeout(timeout).unwrap();
+    let (release_third, third) = fill(&mut service, 2);
+    let (release_fourth, _) = fill(&mut service, 3);
+
+    assert_eq!(apply(&mut service, b"$sat").forwarded_bytes, 0);
+    let (claimed, claim) = mpsc::sync_channel(1);
+    let (release, gate) = mpsc::channel();
+    let (completed, completion) = mpsc::sync_channel(1);
+    service
+        .agent_prompt_selector_refresh_pool()
+        .observe_next_refresh_for_tests(claimed, gate, completed);
+    apply(&mut service, b"ura");
+    apply(&mut service, b"tion-fi");
+    assert_eq!(
+        service.agent_prompt_inputs_for_tests()["%1"]
+            .prompt
+            .buffer
+            .line(),
+        "$saturation-fi"
+    );
+    assert_eq!(claim.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+    release_first.send(()).unwrap();
+    third.recv_timeout(timeout).unwrap();
+    apply(&mut service, b"x");
+    drop((release_second, release_third, release_fourth));
+    assert_eq!(
+        claim.recv_timeout(timeout).unwrap().0,
+        (primary.clone(), "%1".into())
+    );
+    release.send(()).unwrap();
+    completion.recv_timeout(timeout).unwrap();
+    assert_eq!(apply(&mut service, b"\t").forwarded_bytes, 0);
+    let line = service.agent_prompt_inputs_for_tests()["%1"]
+        .prompt
+        .buffer
+        .line()
+        .to_owned();
+    service.clear_agent_prompt_inputs();
+    fs::remove_dir_all(root).unwrap();
+    assert_eq!(line.trim_end(), "$saturation-fixture");
+    assert!(service.pending_agent_provider_tasks().is_empty());
+}
+
+/// A claimed catalog walk may outlive the client and its trust decision.
+#[test]
+fn runtime_reattached_agent_prompt_discards_claimed_project_catalog_after_revocation() {
+    use std::{sync::mpsc, time::Duration};
+
+    let root = temp_root("reattached-revoked-selector");
+    let project = root.join("project");
+    let marker = project.join(".git");
+    fs::create_dir_all(&marker).unwrap();
+    for (dir, name) in [
+        (
+            project.join(".mezzanine/skills/project-fixture"),
+            "project-fixture",
+        ),
+        (
+            root.join("config/skills/replacement-fixture"),
+            "replacement-fixture",
+        ),
+    ] {
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("SKILL.md"),
+            format!(
+                "---\nname: {name}\ndescription: Generated fixture\ndiscovery: true\n---\nBody.\n"
+            ),
+        )
+        .unwrap();
+    }
+    let mut trust = ProjectTrustStore::default();
+    trust
+        .decide_at(
+            project.clone(),
+            TrustDecision::Trusted,
+            Some(marker.clone()),
+            1,
+        )
+        .unwrap();
+    let trust_path = root.join("trust.tsv");
+    trust.save_to_file(&trust_path).unwrap();
+
+    let mut service = test_runtime_service();
+    service.set_config_root(root.join("config"));
+    service.set_project_trust_store(trust.clone(), Some(trust_path.clone()));
+    let size = Size::new(80, 24).unwrap();
+    let first = service.attach_primary("first", true, size, 120).unwrap();
+    service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap();
+    service.set_pane_current_working_directory("%1", project.clone());
+    assert_eq!(
+        service.trusted_skill_project_root_for_pane("%1"),
+        Some(project.canonicalize().unwrap())
+    );
+    let input = |service: &mut RuntimeSessionService, client, bytes: &[u8]| {
+        let report = service
+            .apply_attached_terminal_step_plan(
+                client,
+                &AttachedTerminalClientStepPlan {
+                    actions: vec![TerminalClientLoopAction::ForwardToPane(bytes.to_vec())],
+                    output_lines: Vec::new(),
+                    output_line_style_spans: Vec::new(),
+                    input_hangup: false,
+                    output_hangup: false,
+                    error_roles: Vec::new(),
+                },
+            )
+            .unwrap();
+        assert_eq!(report.forwarded_bytes, 0);
+    };
+    let (claimed, claim) = mpsc::sync_channel(1);
+    let (release, gate) = mpsc::channel();
+    let (completed, completion) = mpsc::sync_channel(1);
+    service
+        .agent_prompt_selector_refresh_pool()
+        .observe_next_refresh_for_tests(claimed, gate, completed);
+    input(&mut service, &first, b"departing draft");
+    let timeout = Duration::from_secs(10);
+    assert_eq!(
+        claim.recv_timeout(timeout).unwrap().0,
+        (first.clone(), "%1".into())
+    );
+    service.detach_primary(&first, size).unwrap();
+    trust
+        .decide_at(project, TrustDecision::Revoked, Some(marker), 2)
+        .unwrap();
+    trust.save_to_file(&trust_path).unwrap();
+    assert!(
+        service
+            .refresh_project_trust_store_from_disk_if_changed()
+            .unwrap()
+    );
+    assert!(service.trusted_skill_project_root_for_pane("%1").is_none());
+    let second = service.attach_primary("second", true, size, 121).unwrap();
+    input(&mut service, &second, b"$project-fix");
+    release.send(()).unwrap();
+    completion.recv_timeout(timeout).unwrap();
+    if !service.agent_prompt_inputs_for_tests()["%1"].selector_extra_candidates_loaded {
+        service.complete_agent_prompt_selector_refresh_for_tests("%1");
+    }
+    input(&mut service, &second, b"\t");
+    assert_eq!(
+        service.agent_prompt_inputs_for_tests()["%1"]
+            .prompt
+            .buffer
+            .line(),
+        "$project-fix"
+    );
+    input(&mut service, &second, b"\x1b");
+    input(&mut service, &second, b"$replacement-fix\t");
+    assert_eq!(
+        service.agent_prompt_inputs_for_tests()["%1"]
+            .prompt
+            .buffer
+            .line()
+            .trim_end(),
+        "$replacement-fixture"
+    );
+    assert!(service.pending_agent_provider_tasks().is_empty());
+    service.clear_agent_prompt_inputs();
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// A result already in the receiver must still match the current policy when
+/// Tab next polls it. Exercise the same candidate as a positive control first.
+#[test]
+fn runtime_reattached_agent_prompt_rejects_stale_selector_result() {
+    use crate::ui::selector::{SelectorExtraCandidate, SelectorSurface};
+    use mez_mux::selector::{SelectorCandidate, SelectorCandidateKind};
+
+    let mut service = test_runtime_service();
+    let size = Size::new(80, 24).unwrap();
+    let primary = service.attach_primary("first", true, size, 120).unwrap();
+    service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap();
+    service.detach_primary(&primary, size).unwrap();
+    let replacement = service
+        .attach_primary("replacement", true, size, 121)
+        .unwrap();
+
+    let candidate = || {
+        SelectorExtraCandidate::new(
+            SelectorSurface::AgentCommand,
+            "$",
+            SelectorCandidate::new(
+                "$fixture-selector-result",
+                SelectorCandidateKind::Value,
+                true,
+            ),
+        )
+    };
+    let tab = AttachedTerminalClientStepPlan {
+        actions: vec![
+            TerminalClientLoopAction::ForwardToPane(b"\x1b".to_vec()),
+            TerminalClientLoopAction::ForwardToPane(b"$fixture-selector\t".to_vec()),
+        ],
+        output_lines: Vec::new(),
+        output_line_style_spans: Vec::new(),
+        input_hangup: false,
+        output_hangup: false,
+        error_roles: Vec::new(),
+    };
+    service
+        .hold_agent_prompt_selector_refresh_for_tests("%1")
+        .send(vec![candidate()])
+        .unwrap();
+    service
+        .apply_attached_terminal_step_plan(&replacement, &tab)
+        .unwrap();
+    assert_eq!(
+        service.agent_prompt_inputs_for_tests()["%1"]
+            .prompt
+            .buffer
+            .line()
+            .trim_end(),
+        "$fixture-selector-result"
+    );
+
+    service
+        .hold_agent_prompt_selector_refresh_for_tests("%1")
+        .send(vec![candidate()])
+        .unwrap();
+    service.session.advance_config_generation();
+    service
+        .apply_attached_terminal_step_plan(&replacement, &tab)
+        .unwrap();
+    assert_eq!(
+        service.agent_prompt_inputs_for_tests()["%1"]
+            .prompt
+            .buffer
+            .line(),
+        "$fixture-selector"
+    );
+}
+
 /// Verifies a below-threshold bracketed paste retains exact multiline text.
 ///
 /// Small pastes stay directly editable rather than becoming collapsed paste

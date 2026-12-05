@@ -1151,14 +1151,21 @@ impl RuntimeSessionService {
     /// Idle cwd observations must affect hints before another input byte arrives.
     /// The clone shares existing nonblocking discovery/cache owners but cannot
     /// mutate the retained draft or carry selection into another prompt owner.
-    fn agent_prompt_for_render(&self, pane_id: &str) -> ReadlinePrompt {
-        let mut prompt = self
-            .presentation
-            .agent_prompt_inputs
-            .get(pane_id)
+    pub(super) fn agent_prompt_for_render(&self, pane_id: &str) -> ReadlinePrompt {
+        let input = self.presentation.agent_prompt_inputs.get(pane_id);
+        let source = self.agent_prompt_selector_source(pane_id);
+        let mut prompt = input
             .map(|input| input.prompt.clone())
             .unwrap_or_else(|| ReadlinePrompt::new(ReadlinePromptKind::Agent));
-        prompt.set_selector_working_directory(self.agent_effective_working_directory(pane_id));
+        if input
+            .and_then(|input| input.selector_source.as_ref())
+            .is_some_and(|installed| installed != &source)
+        {
+            // Rendering may project an inactive client's editor before input
+            // has had a chance to replace a catalog from an old source.
+            prompt.set_selector_extra_candidates(Vec::new());
+        }
+        prompt.set_selector_working_directory(source.working_directory);
         prompt
     }
 

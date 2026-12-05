@@ -741,6 +741,8 @@ pub(crate) struct RuntimePresentationComponent {
         (mez_core::ids::ClientId, String),
         RuntimeAgentSelectorCandidateRefresh,
     >,
+    /// Fences retained catalogs when a backing store or discovery root changes.
+    agent_prompt_selector_source_epoch: u64,
     /// Bounded selector-refresh workers owned by this presentation state.
     agent_prompt_selector_refresh_pool: Option<selector_pool::RuntimeAgentSelectorRefreshPool>,
     /// Pane-local owner-aware transient shell-output projections.
@@ -3757,6 +3759,13 @@ impl RuntimeSessionService {
             .agent_prompt_inputs
             .insert(pane_id.to_string(), prompt_input.into());
         state.presentation_revision = state.presentation_revision.saturating_add(1);
+    }
+
+    /// Fences all projected and retained editors without changing live config authority.
+    pub(crate) fn advance_agent_prompt_selector_source_epoch(&mut self) {
+        let epoch = &mut self.presentation.agent_prompt_selector_source_epoch;
+        *epoch = epoch.saturating_add(1);
+        self.presentation.agent_prompt_selector_refreshes.clear();
     }
 
     /// Marks runtime-provided agent selector candidates stale for every prompt.

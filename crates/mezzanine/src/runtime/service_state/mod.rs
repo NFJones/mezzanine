@@ -37,10 +37,10 @@ pub use agent_state::{
     RuntimeShellTransactionTimerKind, RuntimeShellTransactionTimerRef, SubagentWaitPolicy,
 };
 pub(crate) use interaction::{
-    MouseResizeDragState, MouseSelectionDragState, RuntimeAgentCopyOutput,
-    RuntimeAgentModifiedFileSummary, RuntimeAgentPromptInput, RuntimeCommandBinding,
-    RuntimeConfigAffectedSubsystems, RuntimeMouseClickState, RuntimePrimaryPromptInput,
-    RuntimeSubagentPlacement,
+    AgentPromptSelectorSource, MouseResizeDragState, MouseSelectionDragState,
+    RuntimeAgentCopyOutput, RuntimeAgentModifiedFileSummary, RuntimeAgentPromptInput,
+    RuntimeCommandBinding, RuntimeConfigAffectedSubsystems, RuntimeMouseClickState,
+    RuntimePrimaryPromptInput, RuntimeSubagentPlacement,
 };
 pub use interaction::{
     RuntimeAgentPromptTurnStart, RuntimeAgentTurnStop, RuntimeConfigApplyReport,

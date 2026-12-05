@@ -6175,6 +6175,10 @@ MUST be loaded whenever an agent prompt is shown, including after `/resume`
 binds a saved conversation into the pane. Loading or browsing shared prompt
 history MUST NOT append pane output, transcript entries, model context, or
 presentation-log entries.
+When a new primary interacts with an already-visible agent pane, its editor
+MUST have shared history before handling recall and MUST initiate any needed
+dynamic candidate discovery without waiting for the catalog worker. Initialization
+MUST NOT reuse another client's draft or change the pane's conversation or mode.
 In the asynchronous host, framed agent-shell prompts and slash commands MUST
 queue their recall writes through the same ordered persistence path as attached
 agent input. A command reply is not an acknowledgment of durable recall.

@@ -15,7 +15,9 @@ use super::{
     default_runtime_agent_prompt_input, runtime_agent_shell_display_output,
     runtime_agent_shell_visibility,
 };
-use crate::runtime::service_state::{RuntimeLiveOverlaySource, RuntimeRecordBrowserOverlayState};
+use crate::runtime::service_state::{
+    AgentPromptSelectorSource, RuntimeLiveOverlaySource, RuntimeRecordBrowserOverlayState,
+};
 use mez_mux::readline::{ReadlineDecodedInput, ReadlineHistoryEntry, readline_input_is_ctrl_v};
 use std::sync::mpsc::TryRecvError;
 
@@ -336,6 +338,7 @@ impl RuntimeSessionService {
         if input != b"\x03" {
             self.clear_agent_prompt_pending_ctrl_c_exit(pane_id);
         }
+        self.initialize_interactive_agent_prompt(pane_id);
         self.poll_agent_prompt_selector_extra_candidates_refresh(pane_id);
         self.initialize_agent_prompt_in_memory_selector_candidates(pane_id);
         let selector_working_directory = self.agent_effective_working_directory(pane_id);
@@ -799,15 +802,30 @@ impl RuntimeSessionService {
             return;
         };
         let refresh_key = (client_id, pane_id.to_string());
+        let source = self.agent_prompt_selector_source(pane_id);
         let state = self
             .presentation
             .agent_prompt_inputs
             .entry(pane_id.to_string())
             .or_insert_with(|| default_runtime_agent_prompt_input().into());
+        if state.selector_source.as_ref() != Some(&source) {
+            // Discard both a stale result channel and the previous catalog;
+            // a changed workspace may no longer be trusted. Do not touch draft
+            // or decoder state when only the selector source changes.
+            state.selector_source = Some(source);
+            state.selector_extra_candidates_generation =
+                state.selector_extra_candidates_generation.saturating_add(1);
+            state.selector_extra_candidates_loaded = false;
+            state.selector_extra_candidates_initialized = false;
+            self.presentation
+                .agent_prompt_selector_refreshes
+                .remove(&refresh_key);
+        }
         if state.selector_extra_candidates_loaded {
             return;
         }
         let generation = state.selector_extra_candidates_generation;
+        let saturation = state.selector_saturation;
         if self
             .presentation
             .agent_prompt_selector_refreshes
@@ -817,6 +835,15 @@ impl RuntimeSessionService {
             return;
         }
 
+        // Sample before attempting submission so a concurrent dequeue after a
+        // full-queue result cannot be lost. Skip snapshot construction entirely
+        // when neither the editor source nor the worker queue has progressed.
+        let dequeue_generation = self
+            .agent_prompt_selector_refresh_pool()
+            .dequeue_generation();
+        if saturation == Some((generation, dequeue_generation)) {
+            return;
+        }
         let candidates = self.runtime_agent_in_memory_selector_extra_candidates();
         if !self
             .presentation
@@ -870,11 +897,11 @@ impl RuntimeSessionService {
                     },
                 );
             }
-            // The pool is busy: keep the prior candidates and leave the prompt
-            // unloaded for this generation, so the next selector invalidation
-            // or conversation start resubmits instead of queueing another walk.
-            // The poll path never resubmits on its own.
-            super::selector_pool::RuntimeAgentSelectorRefreshOutcome::Saturated => {}
+            super::selector_pool::RuntimeAgentSelectorRefreshOutcome::Saturated => {
+                if let Some(state) = self.presentation.agent_prompt_inputs.get_mut(pane_id) {
+                    state.selector_saturation = Some((generation, dequeue_generation));
+                }
+            }
             super::selector_pool::RuntimeAgentSelectorRefreshOutcome::Stopped => {
                 if let Some(state) = self.presentation.agent_prompt_inputs.get_mut(pane_id)
                     && state.selector_extra_candidates_generation == generation
@@ -912,13 +939,16 @@ impl RuntimeSessionService {
         let Some((generation, candidates)) = completion else {
             return false;
         };
+        let source = self.agent_prompt_selector_source(pane_id);
         self.presentation
             .agent_prompt_selector_refreshes
             .remove(&refresh_key);
         let Some(state) = self.presentation.agent_prompt_inputs.get_mut(pane_id) else {
             return false;
         };
-        if state.selector_extra_candidates_generation != generation {
+        if state.selector_extra_candidates_generation != generation
+            || state.selector_source.as_ref() != Some(&source)
+        {
             return false;
         }
         if let Some(candidates) = candidates {
@@ -927,6 +957,18 @@ impl RuntimeSessionService {
         }
         state.selector_extra_candidates_loaded = true;
         true
+    }
+
+    pub(super) fn agent_prompt_selector_source(&self, pane_id: &str) -> AgentPromptSelectorSource {
+        AgentPromptSelectorSource {
+            conversation_id: self
+                .agent_shell_store()
+                .get(pane_id)
+                .map(|s| s.session_id.clone()),
+            working_directory: self.agent_effective_working_directory(pane_id),
+            config_generation: self.session.config_generation,
+            backing_source_epoch: self.presentation.agent_prompt_selector_source_epoch,
+        }
     }
 
     /// Waits for one selector refresh in focused tests and applies its result.
@@ -952,11 +994,13 @@ impl RuntimeSessionService {
             .projected_client_id
             .clone()
             .expect("agent prompt selector refresh requires an active client");
+        let source = self.agent_prompt_selector_source(pane_id);
         let state = self
             .presentation
             .agent_prompt_inputs
             .entry(pane_id.to_string())
             .or_insert_with(|| default_runtime_agent_prompt_input().into());
+        state.selector_source = Some(source);
         state.selector_extra_candidates_loaded = false;
         let generation = state.selector_extra_candidates_generation;
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
@@ -1091,6 +1135,32 @@ pub(super) fn runtime_agent_selector_extra_candidates_from_snapshot(
 }
 
 impl RuntimeSessionService {
+    /// Initialize recall for this projected client's editor, without bringing
+    /// over another client's editor state or walking completion catalogs inline.
+    fn initialize_interactive_agent_prompt(&mut self, pane_id: &str) {
+        let Some(session) = self.agent_shell_store().get(pane_id) else {
+            return;
+        };
+        if !self
+            .presentation
+            .agent_prompt_inputs
+            .get(pane_id)
+            .is_some_and(|state| {
+                state.history_conversation_id.as_deref() == Some(session.session_id.as_str())
+            })
+            && let Err(error) = self.reload_agent_prompt_history_for_pane(pane_id)
+        {
+            // Keep editing available and report the failure once in the
+            // client's transient status, not in the pane or its replay log.
+            self.set_agent_prompt_history_for_pane(pane_id, Vec::new());
+            let _ = self.show_primary_notice_overlay(vec![format!(
+                "agent: prompt history unavailable: {}",
+                error.message()
+            )]);
+        }
+        self.request_agent_prompt_selector_extra_candidates_refresh(pane_id);
+    }
+
     /// Runs the reload agent prompt history for pane operation for this subsystem.
     ///
     /// The function keeps parsing, state changes, and error propagation in
@@ -1117,13 +1187,7 @@ impl RuntimeSessionService {
             },
             None => Vec::new(),
         };
-        self.presentation
-            .agent_prompt_inputs
-            .entry(pane_id.to_string())
-            .or_insert_with(|| default_runtime_agent_prompt_input().into())
-            .prompt
-            .buffer
-            .set_structured_history(history);
+        self.set_agent_prompt_history_for_pane(pane_id, history);
         Ok(())
     }
 
@@ -1133,13 +1197,17 @@ impl RuntimeSessionService {
         pane_id: &str,
         history: Vec<ReadlineHistoryEntry>,
     ) {
-        self.presentation
+        let conversation = self
+            .agent_shell_store()
+            .get(pane_id)
+            .map(|session| session.session_id.clone());
+        let state = self
+            .presentation
             .agent_prompt_inputs
             .entry(pane_id.to_string())
-            .or_insert_with(|| default_runtime_agent_prompt_input().into())
-            .prompt
-            .buffer
-            .set_structured_history(history);
+            .or_insert_with(|| default_runtime_agent_prompt_input().into());
+        state.prompt.buffer.set_structured_history(history);
+        state.history_conversation_id = conversation;
     }
 
     /// Runs the set agent prompt display lines operation for this subsystem.

@@ -366,6 +366,12 @@ pub(crate) struct RuntimeAgentPromptInput {
     /// exit therefore requires a second Ctrl+C within a short window while
     /// active turns still use Ctrl+C as an immediate interrupt.
     pub(crate) pending_ctrl_c_exit_at_unix_ms: Option<u64>,
+    /// Conversation for which durable recall has been initialized in this editor.
+    pub(crate) history_conversation_id: Option<String>,
+    /// Conversation, workspace, and configuration used for this catalog.
+    pub(crate) selector_source: Option<AgentPromptSelectorSource>,
+    /// Suppresses further attempts at this selector generation until a queue slot opens.
+    pub(crate) selector_saturation: Option<(u64, usize)>,
     /// Whether the prompt owns a current snapshot of runtime selector candidates.
     ///
     /// Candidate discovery runs outside the serialized runtime owner. Input may
@@ -381,6 +387,15 @@ pub(crate) struct RuntimeAgentPromptInput {
     /// Background completions carry the generation they discovered so a result
     /// produced before invalidation cannot replace a newer prompt snapshot.
     pub(crate) selector_extra_candidates_generation: u64,
+}
+
+/// Live inputs that qualify an editor's installed or outstanding catalog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AgentPromptSelectorSource {
+    pub(crate) conversation_id: Option<String>,
+    pub(crate) working_directory: Option<std::path::PathBuf>,
+    pub(crate) config_generation: u64,
+    pub(crate) backing_source_epoch: u64,
 }
 
 /// Runtime-local editable prompt state for the primary command surface.

@@ -679,6 +679,35 @@ fn runtime_restores_active_agent_session_metadata_for_same_session() {
         block.source == mez_agent::ContextSourceKind::TranscriptUser
             && block.content.contains("saved restart context")
     }));
+    let new_primary = restored
+        .attach_primary("first-after-restore", true, Size::new(80, 24).unwrap(), 121)
+        .unwrap();
+    let report = restored
+        .apply_attached_terminal_step_plan(
+            &new_primary,
+            &crate::runtime::AttachedTerminalClientStepPlan {
+                actions: vec![crate::runtime::TerminalClientLoopAction::ForwardToPane(
+                    b"remember\x12".to_vec(),
+                )],
+                output_lines: Vec::new(),
+                output_line_style_spans: Vec::new(),
+                input_hangup: false,
+                output_hangup: false,
+                error_roles: Vec::new(),
+            },
+        )
+        .unwrap();
+    assert_eq!(report.forwarded_bytes, 0);
+    assert_eq!(
+        restored.agent_prompt_inputs_for_tests()["%1"]
+            .prompt
+            .buffer
+            .line(),
+        "remember this"
+    );
+    let live = restored.agent_shell_store().get("%1").unwrap();
+    assert_eq!(live.session_id, "saved");
+    assert_eq!(live.visibility, AgentShellVisibility::Visible);
     let _ = fs::remove_dir_all(cwd);
     let _ = fs::remove_dir_all(later_cwd);
 }

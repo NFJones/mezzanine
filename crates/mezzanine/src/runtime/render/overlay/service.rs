@@ -2231,11 +2231,10 @@ impl RuntimeSessionService {
         Ok(())
     }
 
-    /// Shows or clears the primary-client transient success notice overlay.
+    /// Shows or clears a transient primary-client notice.
     ///
-    /// Notice overlays share the status-bar dismissal lifecycle with
-    /// recoverable errors while keeping successful command acknowledgements out
-    /// of pane transcripts.
+    /// Use for information or advisory failures that must stay out of pane
+    /// transcripts and must not consume the input that dismisses them.
     pub fn show_primary_notice_overlay(&mut self, lines: Vec<String>) -> Result<()> {
         self.require_live()?;
         self.presentation.primary_error_status_overlay = lines

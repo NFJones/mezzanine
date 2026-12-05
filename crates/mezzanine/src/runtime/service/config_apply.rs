@@ -209,6 +209,7 @@ impl RuntimeSessionService {
     pub fn set_config_root(&mut self, root: PathBuf) {
         let _ = crate::integrations::skills::sync_managed_builtin_skills(&root);
         self.integration.set_config_root(Some(root));
+        self.advance_agent_prompt_selector_source_epoch();
     }
 
     /// Sets the snapshot repository used by live terminal snapshot commands.

@@ -51,6 +51,10 @@ preserving multiline text. Completion supports slash commands, `$` skills,
 `#` macros, and `@` MCP server names where enabled; Tab cycles candidates.
 Use Up/Down to recall prompts and `Ctrl+R` to search them. Enter in reverse
 search accepts the match without submitting it.
+After reconnecting, the first input to an open agent pane loads shared prompt
+history and starts background discovery for dynamic completions. You do not
+need to leave agent mode, and drafts from the detached client are not copied
+into the new editor. Dynamic candidates become available when discovery finishes.
 
 Large bracketed pastes appear as compact `[Pasted …]` blocks, but submission
 sends the complete underlying text. History recall preserves these blocks.

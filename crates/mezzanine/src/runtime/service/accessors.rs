@@ -31,5 +31,6 @@ impl RuntimeSessionService {
         self.integration.set_project_trust_revision(revision);
         self.integration
             .set_project_trust_database_path(database_path);
+        self.advance_agent_prompt_selector_source_epoch();
     }
 }
