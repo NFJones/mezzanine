@@ -317,6 +317,87 @@ fn peer_overlay_refusal_preserves_expiry_and_reports_once() {
     assert_eq!(outcome.observed_at_ms, expiry);
 }
 
+/// The retry marker cannot revive mail after its exact recipient retires.
+#[test]
+fn peer_overlay_repair_does_not_revive_retired_delivery() {
+    use crate::security::project::{ProjectTrustStore, TrustDecision};
+
+    let root = PeerFixtureRoot(std::env::temp_dir().join(format!(
+        "mez-peer-overlay-retired-{:032x}",
+        rand::random::<u128>()
+    )));
+    std::fs::create_dir_all(root.0.join(".git")).unwrap();
+    std::fs::create_dir_all(root.0.join(".mezzanine")).unwrap();
+    let overlay = root.0.join(".mezzanine/config.toml");
+    std::fs::write(&overlay, "[agents\n").unwrap();
+    let mut trust = ProjectTrustStore::default();
+    trust
+        .decide(root.0.clone(), TrustDecision::Trusted, None)
+        .unwrap();
+    let mut service = test_service();
+    service.set_project_trust_store(trust, None);
+    service.set_pane_current_working_directory("%1", root.0.clone());
+    service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap();
+    let now = crate::runtime::current_unix_millis();
+    let original = accept_service_peer(&mut service, "%1", now);
+    let recipient = AgentId::opaque("agent-%1").unwrap();
+    assert!(original.accepted);
+    assert!(
+        !service
+            .apply_peer_message_delivery_timer(now, 1)
+            .unwrap()
+            .applied
+    );
+    assert_eq!(
+        service
+            .message_service_mut()
+            .subscription(&recipient)
+            .unwrap()
+            .last_sequence,
+        0
+    );
+
+    assert!(
+        service
+            .retire_runtime_message_identity_after_native_commits(&recipient)
+            .unwrap()
+    );
+    service.agent_shell_store_mut().remove_session("%1");
+    std::fs::write(
+        &overlay,
+        format!(
+            "version = {}\n",
+            crate::config::CURRENT_CONFIG_SCHEMA_VERSION
+        ),
+    )
+    .unwrap();
+    for offset in [1_000, 2_000] {
+        service
+            .apply_peer_message_delivery_timer(now + offset, 1)
+            .unwrap();
+    }
+
+    assert!(service.agent_turn_ledger().turns().is_empty());
+    assert!(service.pending_agent_provider_tasks().is_empty());
+    assert_eq!(service.agent_peer_message_turn_count("agent-%1"), 0);
+    let sender = AgentId::opaque("agent-service-sender").unwrap();
+    let messages = service.message_service_mut();
+    assert!(messages.subscription(&recipient).is_none());
+    let outcomes = messages.delivery_outcomes_for(&sender, 2).unwrap();
+    assert_eq!(outcomes.len(), 1);
+    let outcome = &outcomes[0];
+    assert_eq!(outcome.sequence, original.sequence);
+    assert_eq!(outcome.message_id, original.message_id);
+    assert_eq!(outcome.recipient.recipient, recipient.as_str());
+    assert_eq!(
+        outcome.reason,
+        mez_agent::messaging::DeliveryTerminalReason::RecipientRetired
+    );
+}
+
 struct PeerFixtureRoot(std::path::PathBuf);
 
 impl Drop for PeerFixtureRoot {
