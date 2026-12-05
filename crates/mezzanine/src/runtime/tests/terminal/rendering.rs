@@ -1563,7 +1563,13 @@ fn runtime_frame_context_uses_cached_catalog_context_window_for_named_compatible
 /// of scrollback or default agent context.
 #[test]
 fn runtime_mouse_drag_copies_visible_alternate_screen_content() {
+    let _guard = TEST_HOST_CLIPBOARD_TEST_LOCK.lock().unwrap();
+    TEST_HOST_CLIPBOARD_WRITES.lock().unwrap().clear();
     let mut service = test_runtime_service_with_size(Size::new(20, 4).unwrap());
+    service.set_host_clipboard_for_tests(HostClipboard::new(
+        record_host_clipboard_copy,
+        empty_host_clipboard_read,
+    ));
     service.set_frame_visibility_for_tests(false, false);
     let primary = service
         .attach_primary("primary", true, Size::new(20, 4).unwrap(), 120)
@@ -1604,6 +1610,10 @@ fn runtime_mouse_drag_copies_visible_alternate_screen_content() {
     assert_eq!(
         service.paste_buffers().get("mouse"),
         Some("alpha beta\nsecond")
+    );
+    assert_eq!(
+        std::mem::take(&mut *TEST_HOST_CLIPBOARD_WRITES.lock().unwrap()),
+        ["alpha beta\nsecond"]
     );
     assert_eq!(
         application
