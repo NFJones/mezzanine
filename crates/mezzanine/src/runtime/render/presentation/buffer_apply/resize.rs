@@ -167,8 +167,7 @@ impl RuntimeSessionService {
         if work.cached_entries.is_some() {
             let durable_latest_sequence = work
                 .transcript_store
-                .next_presentation_sequence(&work.conversation_id)?
-                .saturating_sub(1);
+                .latest_presentation_sequence(&work.conversation_id)?;
             if durable_latest_sequence != work.cached_latest_sequence {
                 work.cached_entries = None;
                 work.cached_snapshot = None;

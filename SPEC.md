@@ -22445,6 +22445,13 @@ active cleartext tail as one ordered presentation stream.
 An append MUST NOT extend an unterminated cleartext row or discard it to make
 room for new rows. A readable sequence index is not evidence that the tail ends
 at a row boundary.
+Sequence allocation MUST account for complete cleartext rows beyond the index
+under the same conversation lock as the append. Older decimal indexes describe
+the last row only; when compressed history exists, a writer MUST inspect that
+history before upgrading to a high-water index. Mezzanine publishes the new
+`mez-presentation-frontier/1` index atomically before retiring cleartext rows.
+The index is not a per-write acknowledgement. Older binaries that only support
+decimal indexes cannot read the upgraded index.
 
 Compressed presentation publication MUST be recoverable across interruption. A
 frame append and the retirement of the cleartext source it consumed are two

@@ -241,6 +241,53 @@ fn runtime_agent_resize_projection_reuses_bounded_canonical_cache() {
     assert!(text.contains("new durable source"), "{text}");
 }
 
+/// Reading a cached projection does not require another allocatable sequence.
+#[test]
+fn runtime_agent_resize_reuses_cache_at_presentation_sequence_exhaustion() {
+    let root = temp_root("agent-resize-exhausted-presentation");
+    let store = AgentTranscriptStore::new(root.clone());
+    let mut service = test_runtime_service();
+    service.set_agent_transcript_store(store.clone());
+    let conversation_id = service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap()
+        .session_id
+        .clone();
+    service
+        .append_agent_assistant_text_to_terminal_buffer("%1", "FRONTIER")
+        .unwrap();
+    let mut row = store
+        .inspect_presentation(&conversation_id)
+        .unwrap()
+        .remove(0);
+    row.sequence = u64::MAX;
+    store.append_presentation(&row).unwrap();
+    assert!(store.next_presentation_sequence(&conversation_id).is_err());
+
+    for width in [20, 24, 20] {
+        service
+            .apply_pane_resize_completion_event("%1", Size::new(width, 12).unwrap())
+            .unwrap();
+        let work = service
+            .take_agent_presentation_resize_work("%1")
+            .unwrap()
+            .unwrap();
+        let result = RuntimeSessionService::build_agent_presentation_resize(work)
+            .unwrap()
+            .unwrap();
+        assert!(
+            service
+                .apply_agent_presentation_resize_result(result)
+                .unwrap()
+        );
+    }
+    let metrics = service.runtime_metrics();
+    assert_eq!(metrics.agent_presentation_decoded_cache_hits, 2);
+    assert_eq!(metrics.agent_presentation_snapshot_cache_hits, 1);
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// Verifies adapter-owned presentation writes fence resize replay until the
 /// conversation-specific persistence settlement makes the durable prefix authoritative.
 #[test]

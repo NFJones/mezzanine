@@ -15,7 +15,7 @@ mod legacy_fixtures;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self as std_fs, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -494,9 +494,10 @@ struct LegacyTranscriptPromotion {
 const SESSION_PRESENTATION_FILE_NAME: &str = "presentation.tsv";
 /// Defines the presentation sequence index file name for this subsystem.
 ///
-/// The file stores the latest durable presentation sequence so new appends can
-/// allocate the next sequence without replaying compressed presentation history.
+/// A qualified index records a high-water mark, not a write acknowledgement.
+/// A legacy decimal index recorded the last row, not necessarily the highest.
 const SESSION_PRESENTATION_INDEX_FILE_NAME: &str = "presentation-index.tsv";
+const PRESENTATION_INDEX_VERSION: &str = "mez-presentation-frontier/1";
 /// Defines the compressed presentation history file name for this subsystem.
 ///
 /// The file is append-only and may contain any number of concatenated zstd
@@ -734,11 +735,6 @@ const MAX_AGENT_SESSION_NAME_CHARS: usize = mez_agent::transcript::MAX_SESSION_T
 /// Keeping this value documented makes the contract explicit at the module
 /// boundary and avoids relying on call-site inference.
 const DEFAULT_TRANSCRIPT_TAIL_READ_BYTES: u64 = 2 * 1024 * 1024;
-/// Defines the default presentation tail read used for bounded replay/index fallback.
-///
-/// This caps resume presentation replay and legacy index recovery to a recent
-/// cleartext tail rather than decoding compressed historical presentation rows.
-const DEFAULT_PRESENTATION_TAIL_READ_BYTES: u64 = 2 * 1024 * 1024;
 /// Defines the cleartext presentation tail size that triggers compression.
 ///
 /// Keeping recent rows cleartext makes ordinary appends simple, while moving
@@ -2349,15 +2345,21 @@ impl AgentTranscriptStore {
     /// Appends one validated presentation entry to its conversation file.
     ///
     /// Presentation rows are user-interface replay state. They intentionally
-    /// live beside, not inside, model-facing transcript history.
+    /// live beside, not inside, model-facing transcript history. A new explicit
+    /// sequence must advance the destination frontier; fork copies use the
+    /// already-locked writer to preserve historical row order and numbering.
     pub fn append_presentation(&self, entry: &AgentPresentationEntry) -> Result<()> {
         let _conversation_lock = self.acquire_conversation_lock(&entry.conversation_id)?;
-        self.append_presentation_locked(entry)
+        self.append_presentation_locked(entry, true)
     }
 
     /// Uses the ordinary presentation append path under existing ownership.
     /// Fork capture holds the target lock through epoch and metadata publication.
-    fn append_presentation_locked(&self, entry: &AgentPresentationEntry) -> Result<()> {
+    fn append_presentation_locked(
+        &self,
+        entry: &AgentPresentationEntry,
+        require_advance: bool,
+    ) -> Result<()> {
         let entry = entry.normalized_for_agent_log_wrap();
         entry.validate()?;
         if entry.source_content_type.as_deref() == Some(super::steering::CONTENT_TYPE) {
@@ -2367,6 +2369,13 @@ impl AgentTranscriptStore {
         // Finish or discard any inherited publication before new tail bytes are
         // accepted, so pending evidence never describes a mutated tail.
         self.recover_presentation_compaction(&entry.conversation_id)?;
+        let frontier = self.latest_presentation_sequence_locked(&entry.conversation_id)?;
+        if require_advance && entry.sequence <= frontier {
+            return Err(TranscriptStoreError::invalid_state(
+                "explicit presentation sequence does not advance the log",
+            ));
+        }
+        let latest_sequence = frontier.max(entry.sequence);
         let path = self.presentation_path_for(&entry.conversation_id)?;
         let encoded = entry.encode()?;
         let mut file = Self::open_presentation_tail_for_append(&path)?;
@@ -2374,7 +2383,7 @@ impl AgentTranscriptStore {
         file.write_all(b"\n")?;
         file.sync_all()?;
         set_private_file_permissions(&path)?;
-        self.write_presentation_index(&entry)?;
+        self.write_presentation_index(&entry.conversation_id, latest_sequence)?;
         self.compact_presentation_tail_if_needed(&entry.conversation_id)?;
         self.upsert_catalog_after_presentation(&entry)?;
         Ok(())
@@ -2474,12 +2483,16 @@ impl AgentTranscriptStore {
                 }
             }
         }
-        let mut sequence = self.next_presentation_sequence(&first.conversation_id)?;
+        let mut sequence = Some(Self::presentation_sequence_successor(
+            self.latest_presentation_sequence_locked(&first.conversation_id)?,
+        )?);
         let mut normalized = Vec::with_capacity(entries.len());
         let mut encoded = String::new();
         for entry in entries {
             let mut entry = entry.normalized_for_agent_log_wrap();
-            entry.sequence = sequence;
+            entry.sequence = sequence.ok_or_else(|| {
+                TranscriptStoreError::invalid_state("presentation sequence exhausted")
+            })?;
             entry.validate()?;
             if entry.source_content_type.as_deref() == Some(super::steering::CONTENT_TYPE) {
                 let source = super::steering::Source::decode(
@@ -2505,8 +2518,8 @@ impl AgentTranscriptStore {
             }
             encoded.push_str(&entry.encode()?);
             encoded.push('\n');
+            sequence = entry.sequence.checked_add(1);
             normalized.push(entry);
-            sequence = sequence.saturating_add(1);
         }
         if normalized.is_empty() {
             return Ok(0);
@@ -2534,7 +2547,7 @@ impl AgentTranscriptStore {
             let latest = normalized.last().ok_or_else(|| {
                 TranscriptStoreError::invalid_state("presentation batch disappeared")
             })?;
-            self.write_presentation_index(latest)?;
+            self.write_presentation_index(&latest.conversation_id, latest.sequence)?;
             self.compact_presentation_tail_if_needed(&first.conversation_id)?;
             self.upsert_catalog_after_presentation(latest)?;
             Ok(encoded.len())
@@ -2657,13 +2670,15 @@ impl AgentTranscriptStore {
         let entries = self.inspect_presentation_unlocked(conversation_id)?;
         let sequence = self
             .read_presentation_index(conversation_id)?
-            .unwrap_or_else(|| {
+            .map(|(sequence, _qualified)| sequence)
+            .unwrap_or_default()
+            .max(
                 entries
                     .iter()
                     .map(|entry| entry.sequence)
                     .max()
-                    .unwrap_or_default()
-            });
+                    .unwrap_or_default(),
+            );
         Ok((lock, entries, sequence))
     }
 
@@ -2764,20 +2779,80 @@ impl AgentTranscriptStore {
             .collect()
     }
 
-    /// Returns the next append sequence for one presentation log.
-    pub fn next_presentation_sequence(&self, conversation_id: &str) -> Result<u64> {
-        if let Some(sequence) = self.read_presentation_index(conversation_id)? {
-            return Ok(sequence.saturating_add(1));
+    /// Observes the sequence frontier, including complete rows that outlived
+    /// an index update. The observation is neither a reservation nor a durable
+    /// acknowledgement of any write.
+    pub fn latest_presentation_sequence(&self, conversation_id: &str) -> Result<u64> {
+        let _lock = self.acquire_conversation_lock_without_recovery(conversation_id)?;
+        self.latest_presentation_sequence_locked(conversation_id)
+    }
+
+    fn latest_presentation_sequence_locked(&self, conversation_id: &str) -> Result<u64> {
+        let index = self.read_presentation_index(conversation_id)?;
+        let frontier = self
+            .presentation_tail_sequence(conversation_id)?
+            .max(index.map_or(0, |(sequence, _qualified)| sequence));
+        // A legacy last-row value may be below an earlier compacted row.
+        // Only the new high-water value can stand in for that archived prefix.
+        if !index.is_some_and(|(_sequence, qualified)| qualified)
+            && self
+                .presentation_compressed_path_for(conversation_id)?
+                .try_exists()?
+        {
+            return Ok(self
+                .inspect_presentation_unlocked(conversation_id)?
+                .iter()
+                .map(|entry| entry.sequence)
+                .fold(frontier, u64::max));
         }
-        let entries = self.inspect_recent_presentation(
-            conversation_id,
-            1,
-            DEFAULT_PRESENTATION_TAIL_READ_BYTES,
-        )?;
-        Ok(entries
-            .last()
-            .map(|entry| entry.sequence.saturating_add(1))
-            .unwrap_or(1))
+        Ok(frontier)
+    }
+
+    /// Observes the next sequence without reserving it. Use the batch append
+    /// operation to allocate and write under the same conversation lock.
+    pub fn next_presentation_sequence(&self, conversation_id: &str) -> Result<u64> {
+        Self::presentation_sequence_successor(self.latest_presentation_sequence(conversation_id)?)
+    }
+
+    fn presentation_sequence_successor(frontier: u64) -> Result<u64> {
+        frontier
+            .checked_add(1)
+            .ok_or_else(|| TranscriptStoreError::invalid_state("presentation sequence exhausted"))
+    }
+
+    /// Streams one cleartext row at a time. Legacy explicit writes can be
+    /// out of order, so the final row alone is not a sequence frontier.
+    fn presentation_tail_sequence(&self, conversation_id: &str) -> Result<u64> {
+        let path = self.presentation_path_for(conversation_id)?;
+        let file = match std_fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error.into()),
+        };
+        let mut reader = BufReader::new(file);
+        let mut line = String::new();
+        let mut latest = 0;
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 {
+                return Ok(latest);
+            }
+            if !line.ends_with('\n') {
+                return Err(TranscriptStoreError::invalid_state(
+                    "presentation tail has an unterminated row",
+                ));
+            }
+            if line.trim().is_empty() {
+                continue;
+            }
+            let entry = AgentPresentationEntry::decode(line.trim_end_matches(['\r', '\n']))?;
+            if entry.conversation_id != conversation_id {
+                return Err(TranscriptStoreError::invalid_state(
+                    "presentation tail belongs to a different conversation",
+                ));
+            }
+            latest = latest.max(entry.sequence);
+        }
     }
 
     /// Appends one validated transcript entry while its conversation lock is held.
@@ -5258,23 +5333,26 @@ impl AgentTranscriptStore {
             // transcript-only source needs original bounded record evidence in
             // the existing presentation channel; later forks copy it unchanged.
             if let Some((source, fallback_pane)) = fallback_source {
-                self.append_presentation_locked(&AgentPresentationEntry {
-                    conversation_id: target_conversation_id.to_string(),
-                    sequence: 1,
-                    created_at_unix_seconds,
-                    presentation: None,
-                    pane_id: fallback_pane,
-                    turn_id: None,
-                    // This source-only record has no sampled terminal geometry.
-                    // The nonzero encoding placeholder is never replay authority.
-                    terminal_width: 1,
-                    style_names: vec!["assistant".to_string()],
-                    display_lines: vec!["Resumed Agent Session".to_string()],
-                    copy_lines: Vec::new(),
-                    ansi_text: None,
-                    source_text: Some(source),
-                    source_content_type: Some(super::fallback::CONTENT_TYPE.to_string()),
-                })?;
+                self.append_presentation_locked(
+                    &AgentPresentationEntry {
+                        conversation_id: target_conversation_id.to_string(),
+                        sequence: 1,
+                        created_at_unix_seconds,
+                        presentation: None,
+                        pane_id: fallback_pane,
+                        turn_id: None,
+                        // This source-only record has no sampled terminal geometry.
+                        // The nonzero encoding placeholder is never replay authority.
+                        terminal_width: 1,
+                        style_names: vec!["assistant".to_string()],
+                        display_lines: vec!["Resumed Agent Session".to_string()],
+                        copy_lines: Vec::new(),
+                        ansi_text: None,
+                        source_text: Some(source),
+                        source_content_type: Some(super::fallback::CONTENT_TYPE.to_string()),
+                    },
+                    false,
+                )?;
             }
             for presentation in presentations {
                 let mut forked = AgentPresentationEntry {
@@ -5298,7 +5376,7 @@ impl AgentTranscriptStore {
                     source.conversation_id = target_conversation_id.to_string();
                     forked.source_text = Some(source.encode()?);
                 }
-                self.append_presentation_locked(&forked)?;
+                self.append_presentation_locked(&forked, false)?;
             }
             if let Some(copy) = replay_copy {
                 self.publish_replay_copy_locked(copy, &copied_entries, cancelled)?;
@@ -5756,24 +5834,27 @@ impl AgentTranscriptStore {
             .collect()
     }
 
-    /// Writes the latest presentation sequence index.
-    fn write_presentation_index(&self, entry: &AgentPresentationEntry) -> Result<()> {
-        let session_dir = self.ensure_session_dir(&entry.conversation_id)?;
+    /// Writes the presentation sequence high-water mark.
+    fn write_presentation_index(&self, conversation_id: &str, sequence: u64) -> Result<()> {
+        let session_dir = self.ensure_session_dir(conversation_id)?;
         let path = session_dir.join(SESSION_PRESENTATION_INDEX_FILE_NAME);
+        let temporary = path.with_extension("tsv.pending");
         let mut file = OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
-            .open(&path)?;
-        file.write_all(entry.sequence.to_string().as_bytes())?;
-        file.write_all(b"\n")?;
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&temporary)?;
+        file.set_permissions(std_fs::Permissions::from_mode(0o600))?;
+        writeln!(file, "{PRESENTATION_INDEX_VERSION}\t{sequence}")?;
         file.sync_all()?;
-        set_private_file_permissions(&path)?;
-        Ok(())
+        std_fs::rename(&temporary, &path)?;
+        self.sync_presentation_session_dir(conversation_id)
     }
 
-    /// Reads the latest presentation sequence index when present.
-    fn read_presentation_index(&self, conversation_id: &str) -> Result<Option<u64>> {
+    /// Returns the numeric value and whether it is a qualified high-water mark.
+    fn read_presentation_index(&self, conversation_id: &str) -> Result<Option<(u64, bool)>> {
         validate_conversation_id(conversation_id)?;
         let path = self
             .session_dir_for(conversation_id)?
@@ -5787,9 +5868,18 @@ impl AgentTranscriptStore {
         if value.is_empty() {
             return Ok(None);
         }
-        value.parse::<u64>().map(Some).map_err(|error| {
-            TranscriptStoreError::invalid_args(format!("presentation index is invalid: {error}"))
-        })
+        let (sequence, qualified) = match value.split_once('\t') {
+            Some((PRESENTATION_INDEX_VERSION, sequence)) => (sequence, true),
+            _ => (value, false),
+        };
+        sequence
+            .parse::<u64>()
+            .map(|sequence| Some((sequence, qualified)))
+            .map_err(|error| {
+                TranscriptStoreError::invalid_args(format!(
+                    "presentation index is invalid: {error}"
+                ))
+            })
     }
 
     /// Streams presentation rows to recover only the first and latest entries.

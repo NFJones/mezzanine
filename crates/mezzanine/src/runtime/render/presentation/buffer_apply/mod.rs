@@ -1088,9 +1088,7 @@ impl RuntimeSessionService {
             self.persistence
                 .queue_presentation(store, path, None, entry)?;
         } else {
-            let mut entry = entry;
-            entry.sequence = store.next_presentation_sequence(conversation_id)?;
-            store.append_presentation(&entry)?;
+            store.append_presentation_many(std::slice::from_ref(&entry))?;
         }
         Ok(())
     }
@@ -1347,11 +1345,8 @@ impl RuntimeSessionService {
                 })
         } else {
             store
-                .next_presentation_sequence(&entry.conversation_id)
-                .and_then(|sequence| {
-                    entry.sequence = sequence;
-                    store.append_presentation(&entry)
-                })
+                .append_presentation_many(std::slice::from_ref(&entry))
+                .map(|_| ())
                 .map_err(crate::error::MezError::from)
         };
         if result.is_err()

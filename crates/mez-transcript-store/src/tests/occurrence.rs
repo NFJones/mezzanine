@@ -347,21 +347,18 @@ fn presentation_batch_classifies_failure_at_first_row_write() {
     let row = compacting_presentation("history", 1);
     let batch = std::slice::from_ref(&row);
     let path = store.presentation_path("history").unwrap();
-    fs::create_dir_all(&path).unwrap();
-    // Seed the index so sequence discovery does not try to read the directory
-    // as a tail file. The failure must come from opening it for append.
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    // Sequence discovery sees no tail, but opening it for append cannot
+    // create the symlink target because its parent does not exist.
+    std::os::unix::fs::symlink(root.join("missing/tail"), &path).unwrap();
     let index = path.with_file_name("presentation-index.tsv");
-    fs::write(&index, b"0\n").unwrap();
     assert_eq!(store.next_presentation_sequence("history").unwrap(), 1);
     let unissued = store.append_presentation_many_observed(batch);
-    assert!(path.is_dir());
-    fs::remove_dir(&path).unwrap();
-    fs::remove_file(&index).unwrap();
+    assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
+    fs::remove_file(&path).unwrap();
 
-    // Fail the index publication without making sequence discovery fail:
-    // a missing index is readable as absent, but its symlink target's parent
-    // does not exist when the writer tries to create it.
-    std::os::unix::fs::symlink(root.join("missing/index"), &index).unwrap();
+    // Obstruct the sibling staging path, not the index used for allocation.
+    fs::create_dir(index.with_extension("tsv.pending")).unwrap();
     let uncertain = store.append_presentation_many_observed(batch);
     let written = store.inspect_presentation("history").unwrap();
     fs::remove_dir_all(root).unwrap();
@@ -445,7 +442,7 @@ fn presentation_appends_preserve_a_torn_tail_with_an_index() {
     let tail_before = fs::read(&path).unwrap();
     let index_before = fs::read(&index).unwrap();
     assert!(!tail_before.ends_with(b"\n"));
-    assert_eq!(index_before, b"1\n");
+    assert_eq!(index_before, b"mez-presentation-frontier/1\t1\n");
 
     let later = presentation("history", 4);
     let batch_result = store.append_presentation_many_observed(std::slice::from_ref(&later));
@@ -463,4 +460,185 @@ fn presentation_appends_preserve_a_torn_tail_with_an_index() {
     assert_eq!(tail_after_batch, tail_before);
     assert_eq!(tail_after_single, tail_before);
     assert_eq!(index_after, index_before);
+}
+
+/// A post-sync index failure leaves complete rows, not an unused sequence.
+#[test]
+fn presentation_sequence_accounts_for_complete_rows_beyond_stale_index() {
+    use crate::store::PresentationAppendFailure;
+
+    let root = temp_root("presentation-stale-index");
+    let store = AgentTranscriptStore::new(root.clone());
+    let first = presentation("history", 1);
+    let second = presentation("history", 2);
+    let third = presentation("history", 3);
+    store.append_presentation(&first).unwrap();
+    let index = store
+        .presentation_path("history")
+        .unwrap()
+        .with_file_name("presentation-index.tsv");
+    let stale = fs::read(&index).unwrap();
+    let staging = index.with_extension("tsv.pending");
+    fs::create_dir(&staging).unwrap();
+    let failed = store.append_presentation_many_observed(std::slice::from_ref(&second));
+    assert!(matches!(
+        failed,
+        Err(PresentationAppendFailure::Uncertain(_))
+    ));
+    assert_eq!(
+        store.inspect_presentation("history").unwrap(),
+        vec![first.clone(), second.clone()]
+    );
+    assert_eq!(fs::read(&index).unwrap(), stale);
+    fs::remove_dir(staging).unwrap();
+    let next = store.next_presentation_sequence("history").unwrap();
+    let (guard, snapshot, sequence) = store.lock_presentation_snapshot("history").unwrap();
+    drop(guard);
+    store
+        .append_presentation_many(std::slice::from_ref(&third))
+        .unwrap();
+    let rows = store.inspect_presentation("history").unwrap();
+    fs::remove_dir_all(root).unwrap();
+
+    assert_eq!(next, 3);
+    assert_eq!(snapshot, vec![first.clone(), second.clone()]);
+    assert_eq!(sequence, 2);
+    assert_eq!(rows, vec![first, second, third]);
+}
+
+/// Old explicit writers could put a smaller sequence at the end of the tail.
+#[test]
+fn presentation_allocator_counts_earlier_high_sequence_in_legacy_tail() {
+    let root = temp_root("presentation-disordered-sequence");
+    let store = AgentTranscriptStore::new(root.clone());
+    let earlier = presentation("history", 3);
+    let last = presentation("history", 2);
+    store.append_presentation(&earlier).unwrap();
+    assert!(store.append_presentation(&last).is_err());
+    assert_eq!(
+        store.inspect_presentation("history").unwrap(),
+        std::slice::from_ref(&earlier)
+    );
+    // Reproduce the old writer's accepted layout, including its lower index.
+    let path = store.presentation_path("history").unwrap();
+    fs::write(
+        &path,
+        format!(
+            "{}\n{}\n",
+            earlier.encode().unwrap(),
+            last.encode().unwrap()
+        ),
+    )
+    .unwrap();
+    fs::write(path.with_file_name("presentation-index.tsv"), b"2\n").unwrap();
+    let next = store.next_presentation_sequence("history").unwrap();
+    let (guard, _, snapshot_sequence) = store.lock_presentation_snapshot("history").unwrap();
+    drop(guard);
+    let appended = presentation("history", 4);
+    store
+        .append_presentation_many(std::slice::from_ref(&appended))
+        .unwrap();
+    let rows = store.inspect_presentation("history").unwrap();
+    fs::remove_dir_all(root).unwrap();
+    assert_eq!(next, 4);
+    assert_eq!(snapshot_sequence, 3);
+    assert_eq!(rows, [earlier, last, appended]);
+}
+
+/// The old index described the final row, not the maximum across compacted rows.
+#[test]
+fn presentation_allocator_checks_compacted_legacy_index() {
+    let root = temp_root("presentation-compacted-legacy-index");
+    let store = AgentTranscriptStore::new(root.clone());
+    let earlier = presentation("history", 3);
+    let last = presentation("history", 2);
+    let appended = presentation("history", 4);
+    let path = store.presentation_path("history").unwrap();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let historical = format!(
+        "{}\n{}\n",
+        earlier.encode().unwrap(),
+        last.encode().unwrap()
+    );
+    let compressed = zstd::stream::encode_all(historical.as_bytes(), 0).unwrap();
+    let archive = store.presentation_compressed_path("history").unwrap();
+    fs::write(&archive, &compressed).unwrap();
+    fs::write(&path, b"").unwrap();
+    fs::write(path.with_file_name("presentation-index.tsv"), b"2\n").unwrap();
+
+    let next = store.next_presentation_sequence("history").unwrap();
+    store
+        .append_presentation_many(std::slice::from_ref(&appended))
+        .unwrap();
+    let rows = store.inspect_presentation("history").unwrap();
+    assert_eq!(fs::read(archive).unwrap(), compressed);
+    fs::remove_dir_all(root).unwrap();
+    assert_eq!(next, 4);
+    assert_eq!(rows, [earlier, last, appended]);
+}
+
+/// An oversized complete row outside the lookup window still occupies its
+/// sequence, even if the old index is readable.
+#[test]
+fn presentation_sequence_accounts_for_oversized_last_row() {
+    let root = temp_root("presentation-oversized-sequence");
+    let store = AgentTranscriptStore::new(root.clone())
+        .with_presentation_compaction_threshold(8 * 1024 * 1024)
+        .unwrap();
+    let first = presentation("history", 1);
+    let mut second = presentation("history", 2);
+    second.source_text = Some("x".repeat(2 * 1024 * 1024 + 1));
+    second.source_content_type = Some("text/plain; charset=utf-8".into());
+    store.append_presentation(&first).unwrap();
+    store.append_presentation(&second).unwrap();
+    let path = store.presentation_path("history").unwrap();
+    fs::write(
+        path.with_file_name("presentation-index.tsv"),
+        b"mez-presentation-frontier/1\t1\n",
+    )
+    .unwrap();
+    // With a qualified index, allocation must not decompress unrelated history
+    // just because the cleartext row is large.
+    let archive = store.presentation_compressed_path("history").unwrap();
+    fs::write(&archive, b"not zstd").unwrap();
+    assert_eq!(store.next_presentation_sequence("history").unwrap(), 3);
+    store
+        .append_presentation_many(&[presentation("history", 3)])
+        .unwrap();
+    fs::remove_file(archive).unwrap();
+    assert_eq!(
+        store.inspect_presentation("history").unwrap(),
+        [first, second, presentation("history", 3)]
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn presentation_sequence_exhaustion_refuses_entire_batch() {
+    use crate::store::PresentationAppendFailure;
+
+    let root = temp_root("presentation-exhausted-sequence");
+    let store = AgentTranscriptStore::new(root.clone());
+    let mut first = presentation("history", 1);
+    first.sequence = u64::MAX - 1;
+    let mut last = presentation("history", 2);
+    last.sequence = u64::MAX;
+    store.append_presentation(&first).unwrap();
+    let path = store.presentation_path("history").unwrap();
+    let before = fs::read(&path).unwrap();
+    let result = store.append_presentation_many_observed(&[last.clone(), last.clone()]);
+    assert!(matches!(
+        result,
+        Err(PresentationAppendFailure::NotIssued(_))
+    ));
+    assert_eq!(fs::read(&path).unwrap(), before);
+    store
+        .append_presentation_many(std::slice::from_ref(&last))
+        .unwrap();
+    assert!(store.next_presentation_sequence("history").is_err());
+    assert_eq!(
+        store.inspect_presentation("history").unwrap(),
+        [first, last]
+    );
+    fs::remove_dir_all(root).unwrap();
 }
