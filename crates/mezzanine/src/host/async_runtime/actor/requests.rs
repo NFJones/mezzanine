@@ -91,6 +91,18 @@ impl AsyncRuntimeSessionActor {
         Ok(())
     }
 
+    /// Seeds a raw lease whose registration now has an incompatible pane owner.
+    #[cfg(test)]
+    pub(in crate::host) fn seed_mismatched_raw_shutdown_owner_for_tests(&mut self) {
+        let identity = self.service.message_service_mut().register_agent(
+            Some(mez_core::ids::PaneId::new('%', 1)),
+            None,
+            "shutdown fixture",
+            Vec::new(),
+        );
+        self.message_state.raw_identities.insert(identity.agent_id);
+    }
+
     /// Attempts every remaining raw lease before actor exit. The first integrity
     /// error is returned without preventing healthy later leases from retiring.
     /// Failed entries remain owned; shutdown's reply reports them as critical.

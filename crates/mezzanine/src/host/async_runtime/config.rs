@@ -32,6 +32,8 @@ pub(super) struct AsyncRuntimeMessageState {
     pub(super) raw_identities: HashSet<AgentId>,
     /// Shared signal for all message-delivery waiters; never replaced on hello.
     pub(super) delivery_notify: Arc<Notify>,
+    /// Final cleanup evidence survives a dropped shutdown reply.
+    pub(super) shutdown_result: Option<crate::Result<RuntimeLifecycleState>>,
 }
 
 /// Actor-owned cancellation cleanup emitted synchronously by transport leases.
@@ -1058,6 +1060,8 @@ pub struct AsyncRuntimeActorExit {
     /// The field is part of the structured state exchanged across this module
     /// boundary and should remain aligned with the owning type invariant.
     pub service: RuntimeSessionService,
+    /// Final actor cleanup, if the shutdown boundary was reached.
+    pub(crate) shutdown_result: Option<crate::Result<RuntimeLifecycleState>>,
     /// Stores the commands processed value for this data structure.
     ///
     /// The field is part of structured state exchanged across this module

@@ -2723,9 +2723,15 @@ impl AsyncRuntimeSessionHandle {
     /// Returns the prior lifecycle state, or a critical cleanup/ingress error.
     /// Shutdown still exits the actor on cleanup failure; callers must finish
     /// owned pane termination and preserve any initiating supervision error.
+    #[cfg(test)]
     pub async fn shutdown(&self) -> Result<RuntimeLifecycleState> {
+        self.request_final_shutdown().await?
+    }
+
+    /// Separates transport failure from the actor's final cleanup reply.
+    pub(crate) async fn request_final_shutdown(&self) -> Result<Result<RuntimeLifecycleState>> {
         self.request(|reply| AsyncRuntimeRequest::Shutdown { reply })
-            .await?
+            .await
     }
 
     /// Runs the request operation for this subsystem.

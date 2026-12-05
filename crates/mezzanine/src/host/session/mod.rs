@@ -619,16 +619,16 @@ impl SessionRuntime {
             let close = iroh_shutdown.map(|endpoint| move || async move { endpoint.close().await });
             let (result, endpoint_close) =
                 teardown::supervise_and_close_endpoint(services, cancellation, close).await;
-            let shutdown = shutdown_handle.shutdown().await;
+            let shutdown = shutdown_handle.request_final_shutdown().await;
             (result, endpoint_close, shutdown)
         };
         let ((supervision, endpoint_close, shutdown), mut actor_exit) =
             tokio::join!(daemon, actor.run());
-        // Shutdown's reply is a plain lifecycle value: errors at this specific
-        // request boundary are send/reply transport errors, not reducer errors.
-        // Only the actual joined actor exit can classify redundant closure.
-        let shutdown = match shutdown {
-            Err(_)
+        // The joined actor retains cleanup evidence even if an earlier caller
+        // received (or dropped) its reply. Stopping alone proves no cleanup.
+        let shutdown = match (shutdown, actor_exit.shutdown_result.take()) {
+            (_, Some(Err(error))) | (Ok(Err(error)), _) => Err(error),
+            (Err(_), Some(Ok(_)))
                 if matches!(
                     actor_exit.service.lifecycle_state(),
                     RuntimeLifecycleState::Stopping | RuntimeLifecycleState::Killed
@@ -636,7 +636,8 @@ impl SessionRuntime {
             {
                 Ok(())
             }
-            result => result.map(|_| ()),
+            (Err(error), _) => Err(error),
+            (Ok(Ok(_)), _) => Ok(()),
         };
         // Preserve the initiating outcome and later actor/native failures.
         // Reporting an additional error never changes exact native custody.
@@ -1182,7 +1183,14 @@ mod tests {
     /// is captured before supervision; no fabricated process witness is used.
     #[tokio::test(flavor = "current_thread")]
     async fn session_runtime_reports_shutdown_error_after_native_pane_cleanup() {
-        for initiating_failure in [false, true] {
+        for (stopping, early, reported, initiating_failure) in [
+            (false, true, false, false),
+            (false, true, false, true),
+            (true, false, true, false),
+            (true, false, true, true),
+            (true, true, true, false),
+            (true, true, false, false),
+        ] {
             let root = test_root(if initiating_failure {
                 "shutdown-cause"
             } else {
@@ -1221,10 +1229,33 @@ mod tests {
                 "owned native pane must initially be live"
             );
             let handle = runtime.handle().actor().clone();
+            if reported {
+                runtime
+                    .actor
+                    .as_mut()
+                    .unwrap()
+                    .seed_mismatched_raw_shutdown_owner_for_tests();
+            }
             runtime.services = Some(vec![AsyncRuntimeService::new(
                 "early-actor-stop",
                 async move {
-                    handle.shutdown().await?;
+                    if stopping {
+                        handle
+                            .admit_owner_shutdown(ShutdownEvent {
+                                reason: "fixture stop".into(),
+                                force: false,
+                                failed: false,
+                            })
+                            .await?;
+                        assert_eq!(
+                            handle.lifecycle_state().await?,
+                            RuntimeLifecycleState::Stopping
+                        );
+                    }
+                    if early {
+                        let result = handle.shutdown().await;
+                        assert_eq!(result.is_err(), reported);
+                    }
                     if initiating_failure {
                         Err(MezError::invalid_state("initiating service control"))
                     } else {
@@ -1241,23 +1272,36 @@ mod tests {
             )
             .await
             .unwrap();
-            let Err(error) = result else {
-                panic!("shutdown failure must reach runtime completion");
-            };
-            if initiating_failure {
-                assert!(
-                    error.message().contains("initiating service control"),
-                    "{error}"
-                );
-                assert!(
-                    error.message().contains("actor shutdown"),
-                    "initiating failure discarded concurrent actor shutdown error: {error}"
-                );
+            if stopping && early && !reported {
+                assert!(result.is_ok(), "proved redundant closure: {result:?}");
             } else {
-                assert!(
-                    error.message().contains("unavailable") || error.message().contains("closed"),
-                    "{error}"
-                );
+                let Err(error) = result else {
+                    panic!("shutdown failure must reach runtime completion");
+                };
+                if initiating_failure {
+                    assert!(
+                        error.message().contains("initiating service control"),
+                        "{error}"
+                    );
+                    assert!(
+                        error.message().contains("actor shutdown"),
+                        "initiating failure discarded concurrent actor shutdown error: {error}"
+                    );
+                } else if !reported {
+                    assert!(
+                        error.message().contains("unavailable")
+                            || error.message().contains("closed"),
+                        "{error}"
+                    );
+                }
+                if reported {
+                    assert!(
+                        error
+                            .message()
+                            .contains("fresh MMP identity ownership changed"),
+                        "{error}"
+                    );
+                }
             }
             tokio::time::timeout(Duration::from_secs(2), async {
                 loop {

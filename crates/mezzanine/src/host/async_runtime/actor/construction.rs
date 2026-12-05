@@ -313,6 +313,7 @@ impl AsyncRuntimeSessionActor {
                 crate::host::async_runtime::config::AsyncRuntimeMessageState {
                     raw_identities: Default::default(),
                     delivery_notify: message_delivery_notify,
+                    shutdown_result: None,
                 },
             ),
             message_custody: None,
@@ -585,6 +586,7 @@ impl AsyncRuntimeSessionActor {
         self.sender.close();
 
         AsyncRuntimeActorExit {
+            shutdown_result: self.message_state.shutdown_result.take(),
             service: self.service,
             commands_processed: self.commands_processed,
             metrics: self.metrics,

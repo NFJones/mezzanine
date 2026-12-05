@@ -1582,6 +1582,8 @@ impl AsyncRuntimeSessionActor {
             .retire_all_raw_message_identities()
             .map(|()| self.service.lifecycle_state());
         let _ = self.service.clear_runtime_mcp_transports();
-        storage_error.map_or(result, Err)
+        let result = storage_error.map_or(result, Err);
+        self.message_state.shutdown_result = Some(result.clone());
+        result
     }
 }
