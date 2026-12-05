@@ -171,10 +171,27 @@ async fn actual_native_source_preserves_new_binding_against_stale_checkpoint_lab
 async fn actual_independent_resume_cannot_inherit_native_mail_but_exact_rollback_can() {
     let fixture = Fixture::new(true);
     let (root, mut service, sender, target) = native_runtime(&fixture).await;
+    use crate::security::project::{ProjectTrustStore, TrustDecision};
+
+    let project = fixture.path.join("project");
+    std::fs::create_dir_all(project.join(".git")).unwrap();
+    std::fs::create_dir_all(project.join(".mezzanine")).unwrap();
+    let overlay = project.join(".mezzanine/config.toml");
+    std::fs::write(&overlay, "[agents\n").unwrap();
+    let mut trust = ProjectTrustStore::default();
+    trust
+        .decide(project.clone(), TrustDecision::Trusted, None)
+        .unwrap();
+    service.set_project_trust_store(trust, None);
+    service.set_pane_current_working_directory("%1", project);
+    let transcript =
+        crate::storage::transcript::AgentTranscriptStore::new(fixture.path.join("transcripts"));
+    service.set_agent_transcript_store(transcript.clone());
     let original_shell = service.agent_shell_store().get("%1").unwrap().clone();
     let original_owner = native_owner(&service, &target);
     let mut original = envelope(&sender, &target, "original-native");
     original.ttl_ms = None;
+    original.payload = "durable original awaiting overlay repair".into();
     let ticket = service
         .message_service_mut()
         .prepare_acceptance(
@@ -193,12 +210,64 @@ async fn actual_independent_resume_cannot_inherit_native_mail_but_exact_rollback
         CustodyWorkerStatus::AwaitingAdoption
     );
     root.adopt(service.message_service_mut(), None).unwrap();
+    let source = service
+        .message_service()
+        .next_native_input_lookup(None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(source.sequence(), ticket.sequence());
+    assert!(source.resident_envelope().is_ok());
+    root.start_native_input(service.message_service(), source.clone(), transcript, None)
+        .unwrap();
+    assert_eq!(
+        root.observe().await.unwrap(),
+        CustodyWorkerStatus::NativeInputAwaitingAdoption
+    );
+    assert!(matches!(
+        root.adopt_native_input(service.message_service()).unwrap(),
+        mez_agent::messaging::MessageNativeInputObservation::Absent
+    ));
+    assert!(!service.activate_native_input_absence(&source, 101).unwrap());
+    assert!(
+        service
+            .pane_screen("%1")
+            .unwrap()
+            .normal_content_lines()
+            .join(" ")
+            .contains("project overlay unavailable")
+    );
+    assert!(service.agent_turn_ledger().turns().is_empty());
+    assert_eq!(
+        service
+            .message_service()
+            .subscription(&target.agent_id)
+            .unwrap()
+            .last_sequence,
+        0
+    );
+    let before = fixture.disk();
+
     service
         .agent_shell_store_mut()
         .bind_conversation("%1", &original_shell.session_id, 0)
         .unwrap();
     service.refresh_native_message_bindings().unwrap();
     assert_ne!(native_owner(&service, &target), original_owner);
+    std::fs::write(
+        &overlay,
+        format!(
+            "version = {}\n",
+            crate::config::CURRENT_CONFIG_SCHEMA_VERSION
+        ),
+    )
+    .unwrap();
+    assert!(
+        !service
+            .activate_native_input_absence(&source, 1101)
+            .unwrap()
+    );
+    assert!(service.agent_turn_ledger().turns().is_empty());
+    assert!(service.pending_agent_provider_tasks().is_empty());
     assert!(
         service
             .message_service()
@@ -228,6 +297,7 @@ async fn actual_independent_resume_cannot_inherit_native_mail_but_exact_rollback
         "original-native"
     );
     assert_eq!(disk_owner(&fixture, ticket.sequence()), original_owner);
+    assert_eq!(fixture.disk(), before);
 }
 
 /// Temporary ephemeral work suspends its actual parent's native delivery. It
