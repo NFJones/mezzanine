@@ -29,6 +29,13 @@ async fn async_peer_overlay_refusal_preserves_timer_supervisor_and_mail() {
     qualify_peer_delivery_deferral(Some(OverlayFault::InvalidAudit)).await;
 }
 
+/// Unlike invalid UTF-8, this file contains valid configuration and fails at
+/// the OS read boundary after metadata has selected it.
+#[tokio::test]
+async fn async_peer_overlay_permission_denial_preserves_original_mail() {
+    qualify_peer_delivery_deferral(Some(OverlayFault::Unreadable)).await;
+}
+
 /// Repair may tighten the admission budget; the old policy cannot authorize
 /// a turn or consume the original envelope after the new overlay is applied.
 #[test]
@@ -199,9 +206,12 @@ enum OverlayFault {
     Contents(&'static [u8]),
     Ambiguous,
     InvalidAudit,
+    Unreadable,
 }
 
 async fn qualify_peer_delivery_deferral(malformed_overlay: Option<OverlayFault>) {
+    use std::os::unix::fs::PermissionsExt;
+
     let root = PeerFixtureRoot(std::env::temp_dir().join(format!(
         "mez-peer-bookkeeping-service-{}-{}",
         std::process::id(),
@@ -259,6 +269,17 @@ async fn qualify_peer_delivery_deferral(malformed_overlay: Option<OverlayFault>)
                 ),
             )
             .unwrap(),
+            OverlayFault::Unreadable => {
+                std::fs::write(
+                    &overlay,
+                    format!(
+                        "version = {}\n",
+                        crate::config::CURRENT_CONFIG_SCHEMA_VERSION
+                    ),
+                )
+                .unwrap();
+                std::fs::set_permissions(&overlay, std::fs::Permissions::from_mode(0o000)).unwrap();
+            }
             OverlayFault::Ambiguous => {
                 std::fs::write(
                     &overlay,
@@ -280,6 +301,20 @@ async fn qualify_peer_delivery_deferral(malformed_overlay: Option<OverlayFault>)
         }
         overlay
     });
+    if matches!(malformed_overlay, Some(OverlayFault::Unreadable)) {
+        let path = overlay.as_ref().unwrap();
+        assert!(std::fs::metadata(path).unwrap().is_file());
+        match std::fs::read_to_string(path) {
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied),
+            // Privileged runners can read mode-000 files; do not describe
+            // a successful read as exercising the refusal path.
+            Ok(_) => {
+                eprintln!("skipping mode-000 overlay refusal: runner can read the file");
+                service.terminate_all_pane_processes().unwrap();
+                return;
+            }
+        }
+    }
     let now = crate::runtime::current_unix_millis();
     let original = accept_service_peer(&mut service, "%1", now);
     service
@@ -387,6 +422,9 @@ async fn qualify_peer_delivery_deferral(malformed_overlay: Option<OverlayFault>)
         Some((stopped, duplicate))
     } else {
         let overlay = overlay.as_ref().unwrap();
+        if matches!(malformed_overlay, Some(OverlayFault::Unreadable)) {
+            std::fs::set_permissions(overlay, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         std::fs::write(
             overlay,
             format!(
