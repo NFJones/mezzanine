@@ -287,6 +287,9 @@ pub struct AgentTranscriptStore {
     /// One-shot failure after a row is written but before its file sync.
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fail_transcript_append_before_sync: Arc<AtomicBool>,
+    /// One-shot short presentation batch write in an owned test store.
+    #[cfg(test)]
+    pub(super) tear_next_presentation_batch: Arc<AtomicBool>,
     /// One-shot failure after a row sync but before summary metadata.
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fail_transcript_append_before_summary: Arc<AtomicBool>,

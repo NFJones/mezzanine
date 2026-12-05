@@ -336,3 +336,84 @@ fn presentation_occurrence_compressed_growth_keeps_sequence_and_bytes() {
     assert_eq!(store.next_presentation_sequence("history").unwrap(), 206);
     fs::remove_dir_all(root).unwrap();
 }
+
+/// An open failure cannot write a row; an index failure after the append can.
+#[test]
+fn presentation_batch_classifies_failure_at_first_row_write() {
+    use crate::store::PresentationAppendFailure;
+
+    let root = temp_root("presentation-batch-write-stage");
+    let store = AgentTranscriptStore::new(root.clone());
+    let row = compacting_presentation("history", 1);
+    let batch = std::slice::from_ref(&row);
+    let path = store.presentation_path("history").unwrap();
+    fs::create_dir_all(&path).unwrap();
+    // Seed the index so sequence discovery does not try to read the directory
+    // as a tail file. The failure must come from opening it for append.
+    let index = path.with_file_name("presentation-index.tsv");
+    fs::write(&index, b"0\n").unwrap();
+    assert_eq!(store.next_presentation_sequence("history").unwrap(), 1);
+    let unissued = store.append_presentation_many_observed(batch);
+    assert!(path.is_dir());
+    fs::remove_dir(&path).unwrap();
+    fs::remove_file(&index).unwrap();
+
+    // Fail the index publication without making sequence discovery fail:
+    // a missing index is readable as absent, but its symlink target's parent
+    // does not exist when the writer tries to create it.
+    std::os::unix::fs::symlink(root.join("missing/index"), &index).unwrap();
+    let uncertain = store.append_presentation_many_observed(batch);
+    let written = store.inspect_presentation("history").unwrap();
+    fs::remove_dir_all(root).unwrap();
+
+    assert!(matches!(
+        unissued,
+        Err(PresentationAppendFailure::NotIssued(_))
+    ));
+    assert!(matches!(
+        uncertain,
+        Err(PresentationAppendFailure::Uncertain(_))
+    ));
+    assert_eq!(written, vec![row.normalized_for_agent_log_wrap()]);
+}
+
+/// A failed write can leave both a readable prefix and an undecodable row.
+#[test]
+fn presentation_torn_batch_is_uncertain_without_erasing_the_written_prefix() {
+    use crate::store::PresentationAppendFailure;
+    use std::sync::atomic::Ordering;
+
+    let root = temp_root("presentation-torn-batch");
+    let store = AgentTranscriptStore::new(root.clone());
+    let first = compacting_presentation("history", 1);
+    let second = compacting_presentation("history", 2);
+    let path = store.presentation_path("history").unwrap();
+    store
+        .tear_next_presentation_batch
+        .store(true, Ordering::SeqCst);
+    let outcome = store.append_presentation_many_observed(&[first.clone(), second.clone()]);
+    let actual = fs::read(&path).unwrap();
+    let replay = store.inspect_presentation("history");
+    assert!(!path.with_file_name("presentation-index.tsv").exists());
+    fs::remove_dir_all(root).unwrap();
+
+    assert!(matches!(
+        outcome,
+        Err(PresentationAppendFailure::Uncertain(_))
+    ));
+    let mut expected = first
+        .normalized_for_agent_log_wrap()
+        .encode()
+        .unwrap()
+        .into_bytes();
+    expected.push(b'\n');
+    expected.push(
+        second
+            .normalized_for_agent_log_wrap()
+            .encode()
+            .unwrap()
+            .as_bytes()[0],
+    );
+    assert_eq!(actual, expected);
+    assert!(replay.is_err(), "a torn row is not an acknowledged batch");
+}

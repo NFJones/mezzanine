@@ -30,6 +30,33 @@ use sha2::{Digest, Sha256};
 use crate::error::{Result, TranscriptStoreError, TranscriptStoreErrorKind};
 use mez_agent::transcript::{bound_session_title, is_display_format_character};
 
+/// Failure to append one presentation batch, relative to its first row write.
+#[derive(Debug, thiserror::Error)]
+pub enum PresentationAppendFailure {
+    /// This invocation never attempted to write the batch's rows. This does not
+    /// prove that a previous attempt was unissued or that retry is appropriate.
+    #[error("presentation batch not issued: {0}")]
+    NotIssued(#[source] TranscriptStoreError),
+    /// Some or all bytes may be present. Do not retry without exact evidence.
+    #[error("presentation batch outcome uncertain: {0}")]
+    Uncertain(#[source] TranscriptStoreError),
+}
+
+impl PresentationAppendFailure {
+    /// Preserves the original diagnostic for callers that do not recover writes.
+    pub fn into_error(self) -> TranscriptStoreError {
+        match self {
+            Self::NotIssued(error) | Self::Uncertain(error) => error,
+        }
+    }
+}
+
+impl From<TranscriptStoreError> for PresentationAppendFailure {
+    fn from(error: TranscriptStoreError) -> Self {
+        Self::NotIssued(error)
+    }
+}
+
 use super::CompareAndSwapTranscriptEntryResult;
 use super::archive::{
     ArchiveRecoveryOperation, archived_catalog_candidate, archived_catalog_candidates,
@@ -785,6 +812,8 @@ impl AgentTranscriptStore {
             fail_transcript_append_after_first: Arc::new(AtomicBool::new(false)),
             #[cfg(any(test, feature = "test-support"))]
             fail_transcript_append_before_sync: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            tear_next_presentation_batch: Arc::new(AtomicBool::new(false)),
             #[cfg(any(test, feature = "test-support"))]
             fail_transcript_append_before_summary: Arc::new(AtomicBool::new(false)),
             #[cfg(any(test, feature = "test-support"))]
@@ -833,6 +862,8 @@ impl AgentTranscriptStore {
             fail_transcript_append_attempts: Arc::new(AtomicU8::new(0)),
             fail_transcript_append_after_first: Arc::new(AtomicBool::new(false)),
             fail_transcript_append_before_sync: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            tear_next_presentation_batch: Arc::new(AtomicBool::new(false)),
             fail_transcript_append_before_summary: Arc::new(AtomicBool::new(false)),
             fail_transcript_append_before_catalog: Arc::new(AtomicBool::new(false)),
             fail_subagent_contract_catalog_upsert: Arc::new(AtomicBool::new(false)),
@@ -2357,19 +2388,37 @@ impl AgentTranscriptStore {
     /// transcript and archive effects while removing filesystem work from the
     /// serialized runtime owner.
     pub fn append_presentation_many(&self, entries: &[AgentPresentationEntry]) -> Result<usize> {
+        self.append_presentation_many_observed(entries)
+            .map_err(PresentationAppendFailure::into_error)
+    }
+
+    /// Appends a batch and classifies failures relative to its first row write.
+    /// Recovery of an earlier compaction may occur even if this batch is unissued.
+    pub fn append_presentation_many_observed(
+        &self,
+        entries: &[AgentPresentationEntry],
+    ) -> std::result::Result<usize, PresentationAppendFailure> {
         let Some(first) = entries.first() else {
             return Ok(0);
         };
         let _conversation_lock = self.acquire_conversation_lock(&first.conversation_id)?;
-        self.append_presentation_many_locked(entries)
+        self.append_presentation_many_locked_observed(entries)
     }
 
     /// Assigns and persists a batch while its conversation lock is already held.
     fn append_presentation_many_locked(&self, entries: &[AgentPresentationEntry]) -> Result<usize> {
+        self.append_presentation_many_locked_observed(entries)
+            .map_err(PresentationAppendFailure::into_error)
+    }
+
+    fn append_presentation_many_locked_observed(
+        &self,
+        entries: &[AgentPresentationEntry],
+    ) -> std::result::Result<usize, PresentationAppendFailure> {
         let Some(first) = entries.first() else {
             return Ok(0);
         };
-        validate_conversation_id(&first.conversation_id)?;
+        validate_conversation_id(&first.conversation_id).map_err(TranscriptStoreError::from)?;
         // Finish or discard any inherited publication before new tail bytes are
         // accepted, so pending evidence never describes a mutated tail.
         self.recover_presentation_compaction(&first.conversation_id)?;
@@ -2379,7 +2428,8 @@ impl AgentTranscriptStore {
         {
             return Err(TranscriptStoreError::invalid_args(
                 "presentation batch entries must share one conversation",
-            ));
+            )
+            .into());
         }
         let mut steering_sources = BTreeMap::new();
         if entries.iter().any(|entry| {
@@ -2397,7 +2447,8 @@ impl AgentTranscriptStore {
                     {
                         return Err(TranscriptStoreError::invalid_state(
                             "conflicting durable steering occurrence",
-                        ));
+                        )
+                        .into());
                     }
                 }
             }
@@ -2421,7 +2472,8 @@ impl AgentTranscriptStore {
                     {
                         return Err(TranscriptStoreError::invalid_state(
                             "conflicting steering occurrence retry",
-                        ));
+                        )
+                        .into());
                     }
                     continue;
                 }
@@ -2440,17 +2492,37 @@ impl AgentTranscriptStore {
         }
         self.ensure_session_dir(&first.conversation_id)?;
         let path = self.presentation_path_for(&first.conversation_id)?;
-        let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
-        file.write_all(encoded.as_bytes())?;
-        file.sync_all()?;
-        set_private_file_permissions(&path)?;
-        let latest = normalized
-            .last()
-            .ok_or_else(|| TranscriptStoreError::invalid_state("presentation batch disappeared"))?;
-        self.write_presentation_index(latest)?;
-        self.compact_presentation_tail_if_needed(&first.conversation_id)?;
-        self.upsert_catalog_after_presentation(latest)?;
-        Ok(encoded.len())
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(TranscriptStoreError::from)?;
+        (|| -> Result<usize> {
+            #[cfg(test)]
+            if self
+                .tear_next_presentation_batch
+                .swap(false, Ordering::SeqCst)
+            {
+                let bytes = encoded.as_bytes();
+                let prefix_len = bytes
+                    .iter()
+                    .position(|byte| *byte == b'\n')
+                    .map_or(1, |first_end| (first_end + 2).min(bytes.len() - 1));
+                file.write_all(&bytes[..prefix_len])?;
+                return Err(std::io::Error::other("injected torn presentation batch").into());
+            }
+            file.write_all(encoded.as_bytes())?;
+            file.sync_all()?;
+            set_private_file_permissions(&path)?;
+            let latest = normalized.last().ok_or_else(|| {
+                TranscriptStoreError::invalid_state("presentation batch disappeared")
+            })?;
+            self.write_presentation_index(latest)?;
+            self.compact_presentation_tail_if_needed(&first.conversation_id)?;
+            self.upsert_catalog_after_presentation(latest)?;
+            Ok(encoded.len())
+        })()
+        .map_err(PresentationAppendFailure::Uncertain)
     }
 
     /// Appends a presentation batch on Tokio's blocking pool.
