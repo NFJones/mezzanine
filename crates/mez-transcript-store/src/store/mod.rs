@@ -15,7 +15,7 @@ mod legacy_fixtures;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self as std_fs, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -2369,7 +2369,7 @@ impl AgentTranscriptStore {
         self.recover_presentation_compaction(&entry.conversation_id)?;
         let path = self.presentation_path_for(&entry.conversation_id)?;
         let encoded = entry.encode()?;
-        let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let mut file = Self::open_presentation_tail_for_append(&path)?;
         file.write_all(encoded.as_bytes())?;
         file.write_all(b"\n")?;
         file.sync_all()?;
@@ -2378,6 +2378,27 @@ impl AgentTranscriptStore {
         self.compact_presentation_tail_if_needed(&entry.conversation_id)?;
         self.upsert_catalog_after_presentation(&entry)?;
         Ok(())
+    }
+
+    /// Under the conversation lock, check the row boundary on the same file
+    /// descriptor that will receive the append. A sequence index cannot prove
+    /// framing, and a torn suffix cannot be completed without exact evidence.
+    fn open_presentation_tail_for_append(path: &Path) -> Result<std_fs::File> {
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(path)?;
+        if let Some(last_offset) = file.metadata()?.len().checked_sub(1) {
+            let mut last = [0];
+            file.read_exact_at(&mut last, last_offset)?;
+            if last[0] != b'\n' {
+                return Err(TranscriptStoreError::invalid_state(
+                    "presentation tail has an unterminated row; append refused",
+                ));
+            }
+        }
+        Ok(file)
     }
 
     /// Assigns contiguous sequences and appends one immutable presentation batch.
@@ -2492,11 +2513,7 @@ impl AgentTranscriptStore {
         }
         self.ensure_session_dir(&first.conversation_id)?;
         let path = self.presentation_path_for(&first.conversation_id)?;
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(TranscriptStoreError::from)?;
+        let mut file = Self::open_presentation_tail_for_append(&path)?;
         (|| -> Result<usize> {
             #[cfg(test)]
             if self

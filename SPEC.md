@@ -22442,6 +22442,9 @@ append latency, but once that tail exceeds a bounded threshold they SHOULD
 compress it into concatenated zstd frames in the same saved-session directory.
 Readers of presentation logs MUST treat the concatenated zstd history and the
 active cleartext tail as one ordered presentation stream.
+An append MUST NOT extend an unterminated cleartext row or discard it to make
+room for new rows. A readable sequence index is not evidence that the tail ends
+at a row boundary.
 
 Compressed presentation publication MUST be recoverable across interruption. A
 frame append and the retirement of the cleartext source it consumed are two

@@ -417,3 +417,50 @@ fn presentation_torn_batch_is_uncertain_without_erasing_the_written_prefix() {
     assert_eq!(actual, expected);
     assert!(replay.is_err(), "a torn row is not an acknowledged batch");
 }
+
+/// A readable but stale index cannot authorize extending a torn tail.
+#[test]
+fn presentation_appends_preserve_a_torn_tail_with_an_index() {
+    use crate::store::PresentationAppendFailure;
+    use std::sync::atomic::Ordering;
+
+    let root = temp_root("presentation-torn-indexed-tail");
+    let store = AgentTranscriptStore::new(root.clone());
+    store
+        .append_presentation(&presentation("history", 1))
+        .unwrap();
+    store
+        .tear_next_presentation_batch
+        .store(true, Ordering::SeqCst);
+    let failed = store.append_presentation_many_observed(&[
+        presentation("history", 2),
+        presentation("history", 3),
+    ]);
+    assert!(matches!(
+        failed,
+        Err(PresentationAppendFailure::Uncertain(_))
+    ));
+    let path = store.presentation_path("history").unwrap();
+    let index = path.with_file_name("presentation-index.tsv");
+    let tail_before = fs::read(&path).unwrap();
+    let index_before = fs::read(&index).unwrap();
+    assert!(!tail_before.ends_with(b"\n"));
+    assert_eq!(index_before, b"1\n");
+
+    let later = presentation("history", 4);
+    let batch_result = store.append_presentation_many_observed(std::slice::from_ref(&later));
+    let tail_after_batch = fs::read(&path).unwrap();
+    let single_result = store.append_presentation(&later);
+    let tail_after_single = fs::read(&path).unwrap();
+    let index_after = fs::read(&index).unwrap();
+    fs::remove_dir_all(root).unwrap();
+
+    assert!(
+        matches!(batch_result, Err(PresentationAppendFailure::NotIssued(_))),
+        "{batch_result:?}"
+    );
+    assert!(single_result.is_err(), "{single_result:?}");
+    assert_eq!(tail_after_batch, tail_before);
+    assert_eq!(tail_after_single, tail_before);
+    assert_eq!(index_after, index_before);
+}
