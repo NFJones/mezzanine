@@ -51,6 +51,15 @@ type InFlightTranscriptBatch = (
     crate::storage::transcript::TranscriptAppendBatch,
 );
 
+/// Actor-issued ownership of one append, before worker-side coalescing.
+#[derive(Debug)]
+struct InFlightPresentationWrite {
+    conversation_id: String,
+    path: std::path::PathBuf,
+    screen_owner: Option<u64>,
+    entries: usize,
+}
+
 /// Owns repository handles and deferred effects for one application runtime.
 #[derive(Debug, Default)]
 pub(crate) struct RuntimePersistenceComponent {
@@ -113,7 +122,10 @@ pub(crate) struct RuntimePersistenceComponent {
     queued_program_hook_effects: Vec<RuntimeSideEffect>,
     deferred_transcript_next_sequences:
         BTreeMap<(std::path::PathBuf, String), transcript_admission::TranscriptAdmission>,
-    pending_presentation_entries: BTreeMap<String, usize>,
+    /// Counts unsettled attempts (including queued ones), not physical rows.
+    pending_presentation_writes: BTreeMap<String, usize>,
+    in_flight_presentation_writes: BTreeMap<u64, InFlightPresentationWrite>,
+    next_presentation_write_attempt: u64,
     /// Immutable steering writes retained until exact acknowledgement or retry exhaustion.
     steering_presentation_writes: BTreeMap<(String, String), RuntimeSideEffect>,
     /// Monotonic persistence attempt identity for stale-result rejection.

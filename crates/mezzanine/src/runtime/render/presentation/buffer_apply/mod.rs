@@ -1085,14 +1085,8 @@ impl RuntimeSessionService {
         };
         if self.persistence.transcript_uses_adapter() {
             let path = store.presentation_path(conversation_id)?;
-            self.persistence.queue_presentation(
-                crate::runtime::RuntimeSideEffect::PersistPresentationEntries {
-                    store,
-                    path,
-                    screen_owner: None,
-                    entries: vec![entry],
-                },
-            );
+            self.persistence
+                .queue_presentation(store, path, None, entry)?;
         } else {
             let mut entry = entry;
             entry.sequence = store.next_presentation_sequence(conversation_id)?;
@@ -1342,34 +1336,32 @@ impl RuntimeSessionService {
         } else {
             None
         };
-        if self.persistence.transcript_uses_adapter() {
-            let Ok(path) = store.presentation_path(&entry.conversation_id) else {
-                return;
-            };
-            self.persistence.queue_presentation(
-                crate::runtime::RuntimeSideEffect::PersistPresentationEntries {
-                    store,
-                    path,
-                    screen_owner,
-                    entries: vec![entry],
-                },
-            );
+        let conversation_id = entry.conversation_id.clone();
+        let result = if self.persistence.transcript_uses_adapter() {
+            store
+                .presentation_path(&conversation_id)
+                .map_err(crate::error::MezError::from)
+                .and_then(|path| {
+                    self.persistence
+                        .queue_presentation(store, path, screen_owner, entry)
+                })
         } else {
-            let result = store
+            store
                 .next_presentation_sequence(&entry.conversation_id)
                 .and_then(|sequence| {
                     entry.sequence = sequence;
                     store.append_presentation(&entry)
-                });
-            if result.is_err()
-                && let Some(owner) = screen_owner
-            {
-                self.mark_ordinary_presentation_write_failed(&entry.conversation_id, &[owner]);
-                let _ = self.append_lifecycle_event(
-                    crate::runtime::EventKind::Diagnostic,
-                    r#"{"diagnostic":"ordinary presentation persistence unavailable; keeping live screen on resize"}"#.to_string(),
-                );
-            }
+                })
+                .map_err(crate::error::MezError::from)
+        };
+        if result.is_err()
+            && let Some(owner) = screen_owner
+        {
+            self.mark_ordinary_presentation_write_failed(&conversation_id, &[owner]);
+            let _ = self.append_lifecycle_event(
+                crate::runtime::EventKind::Diagnostic,
+                r#"{"diagnostic":"ordinary presentation persistence unavailable; keeping live screen on resize"}"#.to_string(),
+            );
         }
     }
 

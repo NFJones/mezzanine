@@ -281,17 +281,20 @@ fn runtime_agent_resize_projection_waits_for_presentation_persistence() {
 
     let mut presentation_path = None;
     let mut entries = Vec::new();
+    let mut attempts = Vec::new();
     for effect in service
         .drain_transcript_persistence_transition()
         .side_effects
     {
         if let RuntimeSideEffect::PersistPresentationEntries {
             path,
+            attempt,
             entries: queued,
             ..
         } = effect
         {
             presentation_path = Some(path);
+            attempts.push(attempt);
             entries.extend(queued);
         }
     }
@@ -302,6 +305,7 @@ fn runtime_agent_resize_projection_waits_for_presentation_persistence() {
         .apply_persistence_transition(crate::runtime::PersistenceEvent::PresentationCompleted {
             conversation_id,
             path: presentation_path.expect("presentation write should expose its durable path"),
+            attempts,
             entries: entry_count,
             bytes,
         })
@@ -336,6 +340,142 @@ fn runtime_agent_resize_projection_waits_for_presentation_persistence() {
         text.contains("canonicalreplaywaitsfordurablepresentationsource"),
         "{text}"
     );
+}
+
+/// An old acknowledgement cannot release reconstruction for a newer append.
+#[test]
+fn runtime_agent_resize_ignores_duplicate_presentation_completion() {
+    let root = temp_root("agent-resize-duplicate-presentation");
+    let mut service = test_runtime_service();
+    let store = AgentTranscriptStore::new(root.clone());
+    service.set_agent_transcript_store(store.clone());
+    service.persistence.enable_transcript_adapter();
+    let conversation_id = service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap()
+        .session_id
+        .clone();
+    service
+        .append_agent_assistant_text_to_terminal_buffer("%1", "FIRSTWRITE")
+        .unwrap();
+    let (path, rows, attempt) = service
+        .drain_transcript_persistence_transition()
+        .side_effects
+        .into_iter()
+        .find_map(|effect| match effect {
+            RuntimeSideEffect::PersistPresentationEntries {
+                path,
+                entries,
+                attempt,
+                ..
+            } => Some((path, entries, attempt)),
+            _ => None,
+        })
+        .expect("first append must reach the worker");
+    let bytes = store.append_presentation_many(&rows).unwrap();
+    let completed = || crate::runtime::PersistenceEvent::PresentationCompleted {
+        conversation_id: conversation_id.clone(),
+        path: path.clone(),
+        attempts: vec![attempt],
+        entries: rows.len(),
+        bytes,
+    };
+    service.apply_persistence_transition(completed()).unwrap();
+    service
+        .append_agent_assistant_text_to_terminal_buffer("%1", "SECONDWRITE")
+        .unwrap();
+    service
+        .append_agent_assistant_text_to_terminal_buffer("%1", "THIRDWRITE")
+        .unwrap();
+    service
+        .apply_pane_resize_completion_event("%1", Size::new(20, 12).unwrap())
+        .unwrap();
+    let mut later = service
+        .drain_transcript_persistence_transition()
+        .side_effects
+        .into_iter()
+        .filter_map(|effect| match effect {
+            RuntimeSideEffect::PersistPresentationEntries {
+                path: later_path,
+                attempt,
+                entries,
+                ..
+            } if later_path == path && entries.len() == rows.len() => Some((attempt, entries)),
+            _ => None,
+        });
+    let (later_attempt, later_rows) = later.next().expect("second append must be in flight");
+    let (last_attempt, last_rows) = later.next().expect("third append must be in flight");
+    assert!(later.next().is_none());
+    assert_ne!(attempt, later_attempt);
+    assert_ne!(later_attempt, last_attempt);
+    let failed = |path, attempts, entries| crate::runtime::PersistenceEvent::PresentationFailed {
+        conversation_id: conversation_id.clone(),
+        path,
+        attempts,
+        entries,
+        error: "fixture: unmatched write failure".into(),
+    };
+    for event in [
+        completed(),
+        failed(path.clone(), vec![attempt], rows.len()),
+        failed(
+            root.join("wrong-destination"),
+            vec![later_attempt],
+            later_rows.len(),
+        ),
+        failed(
+            path.clone(),
+            vec![later_attempt, attempt],
+            later_rows.len() + rows.len(),
+        ),
+    ] {
+        let ignored = service.apply_persistence_transition(event).unwrap();
+        assert!(!ignored.side_effects.iter().any(|effect| matches!(
+            effect,
+            RuntimeSideEffect::DispatchAgentPresentationResize { .. }
+        )));
+        assert!(
+            service
+                .persistence
+                .presentation_write_pending(&conversation_id)
+        );
+        assert!(!service.ordinary_presentation_write_failed("%1"));
+        assert!(
+            service
+                .take_agent_presentation_resize_work("%1")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    for (current_attempt, current_rows) in [(later_attempt, later_rows), (last_attempt, last_rows)]
+    {
+        let bytes = store.append_presentation_many(&current_rows).unwrap();
+        service
+            .apply_persistence_transition(crate::runtime::PersistenceEvent::PresentationCompleted {
+                conversation_id: conversation_id.clone(),
+                path: path.clone(),
+                attempts: vec![current_attempt],
+                entries: current_rows.len(),
+                bytes,
+            })
+            .unwrap();
+        assert_eq!(
+            service
+                .persistence
+                .presentation_write_pending(&conversation_id),
+            current_attempt != last_attempt,
+        );
+    }
+    assert!(
+        service
+            .take_agent_presentation_resize_work("%1")
+            .unwrap()
+            .is_some()
+    );
+    drop(service);
+    fs::remove_dir_all(root).unwrap();
 }
 
 /// A failed adapter write must not make an older durable prefix authoritative
@@ -384,15 +524,16 @@ fn assert_resize_after_presentation_write_failure(replace_screen: bool) {
     let writes = service
         .drain_transcript_persistence_transition()
         .side_effects;
-    let (entries, screen_owner) = writes
+    let (entries, attempt) = writes
         .iter()
         .find_map(|effect| match effect {
             RuntimeSideEffect::PersistPresentationEntries {
                 entries,
                 path: destination,
-                screen_owner,
+                attempt,
+                screen_owner: Some(_),
                 ..
-            } if destination == &path => Some((entries.len(), screen_owner.unwrap())),
+            } if destination == &path => Some((entries.len(), *attempt)),
             _ => None,
         })
         .expect("ordinary append should reach the persistence adapter");
@@ -411,8 +552,8 @@ fn assert_resize_after_presentation_write_failure(replace_screen: bool) {
         .apply_persistence_transition(crate::runtime::PersistenceEvent::PresentationFailed {
             conversation_id,
             path,
+            attempts: vec![attempt],
             entries,
-            screen_owners: vec![screen_owner],
             error: "fixture: append failed before publication".into(),
         })
         .unwrap();

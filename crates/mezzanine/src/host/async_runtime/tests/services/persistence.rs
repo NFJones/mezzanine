@@ -1,7 +1,6 @@
 //! Async-runtime tests owned by persistence behavior.
 
 use super::super::*;
-use crate::storage::transcript::AgentPresentationEntry;
 
 /// Settled steering uses the actual ordered persistence worker and exact actor
 /// acknowledgements. A failed first write retries after the destination recovers;
@@ -1179,48 +1178,30 @@ async fn async_persistence_side_effect_service_batches_adjacent_presentations() 
     ));
     let _ = std::fs::remove_dir_all(&root);
     let store = AgentTranscriptStore::new(root.clone());
-    let presentation = |turn_id: &str, created_at_unix_seconds| AgentPresentationEntry {
-        presentation: None,
-        conversation_id: "worker-presentation".to_string(),
-        sequence: 0,
-        created_at_unix_seconds,
-        pane_id: "%9".to_string(),
-        turn_id: Some(turn_id.to_string()),
-        terminal_width: 80,
-        style_names: vec!["assistant".to_string()],
-        display_lines: vec![format!("mez> {turn_id}")],
-        copy_lines: Vec::new(),
-        ansi_text: None,
-        source_text: None,
-        source_content_type: None,
-    };
-    let path = store.presentation_path("worker-presentation").unwrap();
-    let (handle, actor) = AsyncRuntimeActorFixture::from_service(test_service_with_event_log())
+    let mut service = test_service_with_event_log();
+    service.set_agent_transcript_store(store.clone());
+    service.use_transcript_effect_adapter();
+    let conversation = service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap()
+        .session_id
+        .clone();
+    for text in ["FIRSTWRITE", "SECONDWRITE"] {
+        service
+            .append_agent_assistant_text_to_terminal_buffer("%1", text)
+            .unwrap();
+    }
+    let effects = service
+        .drain_transcript_persistence_transition()
+        .side_effects;
+    let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
         .build()
         .unwrap();
 
     let client = async {
-        assert_eq!(
-            handle
-                .queue_runtime_side_effects(vec![
-                    RuntimeSideEffect::PersistPresentationEntries {
-                        store: store.clone(),
-                        path: path.clone(),
-                        screen_owner: None,
-                        entries: vec![presentation("turn-1", 10)],
-                    },
-                    RuntimeSideEffect::PersistPresentationEntries {
-                        store: store.clone(),
-                        path: path.clone(),
-                        screen_owner: None,
-                        entries: vec![presentation("turn-2", 11)],
-                    },
-                ])
-                .await
-                .unwrap(),
-            2
-        );
-        let report = run_async_persistence_side_effect_service(
+        assert_eq!(handle.queue_runtime_side_effects(effects).await.unwrap(), 2);
+        run_async_persistence_side_effect_service(
             &handle,
             AsyncRuntimeSideEffectServiceConfig {
                 max_polls: 2,
@@ -1232,20 +1213,46 @@ async fn async_persistence_side_effect_service_batches_adjacent_presentations() 
         .await
         .unwrap();
 
-        assert_eq!(report.drained, 2);
-        assert_eq!(report.completed, 1);
-        assert_eq!(report.failed, 0);
-        assert!(report.bytes_written > 0);
-        let entries = store.inspect_presentation("worker-presentation").unwrap();
+        // Startup retention shares this lane. Check this batch's rows and
+        // actor settlement instead of aggregate worker outcome counters.
+        let entries = store.inspect_presentation(&conversation).unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].sequence, 1);
-        assert_eq!(entries[0].turn_id.as_deref(), Some("turn-1"));
+        assert_eq!(entries[0].source_text.as_deref(), Some("FIRSTWRITE"));
         assert_eq!(entries[1].sequence, 2);
-        assert_eq!(entries[1].turn_id.as_deref(), Some("turn-2"));
+        assert_eq!(entries[1].source_text.as_deref(), Some("SECONDWRITE"));
         handle.shutdown().await.unwrap();
     };
 
-    let ((), exit) = tokio::join!(client, actor.run());
+    let ((), mut exit) = tokio::join!(client, actor.run());
+    let path = store.presentation_path(&conversation).unwrap();
+    let settlements = exit
+        .service
+        .event_log()
+        .unwrap()
+        .replay_for(&EventAudience::AllPrimaries)
+        .into_iter()
+        .filter_map(|event| serde_json::from_str::<serde_json::Value>(&event.payload).ok())
+        .filter(|payload| {
+            payload["worker"] == "async-persistence"
+                && payload["target"] == "transcript"
+                && payload["conversation_id"] == conversation.as_str()
+                && payload["path"] == path.to_string_lossy().as_ref()
+                && payload["state"] == "completed"
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(settlements.len(), 1, "one accepted coalesced settlement");
+    assert_eq!(settlements[0]["entries"], 2);
+    exit.service
+        .apply_pane_resize_completion_event("%1", Size::new(40, 24).unwrap())
+        .unwrap();
+    assert!(
+        exit.service
+            .take_agent_presentation_resize_work("%1")
+            .unwrap()
+            .is_some(),
+        "both actor admissions must settle before canonical resize can run"
+    );
     assert!(exit.commands_processed >= 4);
     let _ = std::fs::remove_dir_all(root);
 }
@@ -1318,6 +1325,10 @@ async fn async_failed_presentation_batch_fences_live_resize() {
     std::fs::remove_dir(&path).unwrap();
     std::fs::rename(&backup, &path).unwrap();
     let durable = store.inspect_presentation(&conversation).unwrap();
+    assert!(
+        exit.service.ordinary_presentation_write_failed("%1"),
+        "the actor must accept the coalesced failure, not just leave writes pending"
+    );
     exit.service
         .apply_pane_resize_completion_event("%1", Size::new(40, 24).unwrap())
         .unwrap();

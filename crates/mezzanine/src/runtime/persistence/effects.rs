@@ -539,24 +539,41 @@ impl RuntimePersistenceComponent {
     }
 
     /// Queues one presentation append in transcript/archive ordering.
-    pub(crate) fn queue_presentation(&mut self, effect: RuntimeSideEffect) {
-        if let RuntimeSideEffect::PersistPresentationEntries { entries, .. } = &effect
-            && let Some(conversation_id) = entries.first().map(|entry| &entry.conversation_id)
-        {
-            let pending = self
-                .pending_presentation_entries
-                .entry(conversation_id.clone())
-                .or_default();
-            *pending = pending.saturating_add(entries.len());
-        }
-        self.queued_transcript_effects.push(effect);
+    pub(crate) fn queue_presentation(
+        &mut self,
+        store: crate::storage::transcript::AgentTranscriptStore,
+        path: std::path::PathBuf,
+        screen_owner: Option<u64>,
+        entry: crate::storage::transcript::AgentPresentationEntry,
+    ) -> crate::error::Result<()> {
+        let attempt = self
+            .next_presentation_write_attempt
+            .checked_add(1)
+            .ok_or_else(|| {
+                crate::error::MezError::invalid_state(
+                    "presentation write attempt identity exhausted",
+                )
+            })?;
+        self.next_presentation_write_attempt = attempt;
+        *self
+            .pending_presentation_writes
+            .entry(entry.conversation_id.clone())
+            .or_default() += 1;
+        self.queued_transcript_effects
+            .push(RuntimeSideEffect::PersistPresentationEntries {
+                store,
+                path,
+                attempt,
+                screen_owner,
+                entries: vec![entry],
+            });
+        Ok(())
     }
 
     /// Reports whether one conversation has presentation entries awaiting settlement.
     pub(crate) fn presentation_write_pending(&self, conversation_id: &str) -> bool {
-        self.pending_presentation_entries
-            .get(conversation_id)
-            .is_some_and(|pending| *pending > 0)
+        self.pending_presentation_writes
+            .contains_key(conversation_id)
     }
 
     /// Blocks reconstruction while visible source lacks durable acknowledgement,
@@ -569,21 +586,45 @@ impl RuntimePersistenceComponent {
                 .any(|(owner, _)| owner == conversation_id)
     }
 
-    /// Settles persisted presentation entries and reports when the conversation is clear.
+    /// Retires only an exact, wholly in-flight set of actor admissions. The
+    /// caller uses the original screen owners to fence failed writes.
     pub(crate) fn finish_presentation_write(
         &mut self,
         conversation_id: &str,
+        path: &std::path::Path,
+        attempts: &[u64],
         entries: usize,
-    ) -> bool {
-        let Some(pending) = self.pending_presentation_entries.get_mut(conversation_id) else {
-            return false;
-        };
-        if *pending > entries {
-            *pending -= entries;
-            return false;
+    ) -> Option<(bool, Vec<u64>)> {
+        let pending = self.pending_presentation_writes.get_mut(conversation_id)?;
+        if attempts.is_empty() || attempts.len() > *pending {
+            return None;
         }
-        self.pending_presentation_entries.remove(conversation_id);
-        !self.presentation_write_pending(conversation_id)
+        let mut unique = std::collections::BTreeSet::new();
+        let mut screen_owners = std::collections::BTreeSet::new();
+        let mut expected_entries = 0usize;
+        for attempt in attempts {
+            let owner = self.in_flight_presentation_writes.get(attempt)?;
+            if !unique.insert(*attempt)
+                || owner.conversation_id != conversation_id
+                || owner.path != path
+            {
+                return None;
+            }
+            expected_entries = expected_entries.checked_add(owner.entries)?;
+            screen_owners.extend(owner.screen_owner);
+        }
+        if expected_entries != entries {
+            return None;
+        }
+        for attempt in attempts {
+            self.in_flight_presentation_writes.remove(attempt);
+        }
+        *pending -= attempts.len();
+        let clear = *pending == 0;
+        if clear {
+            self.pending_presentation_writes.remove(conversation_id);
+        }
+        Some((clear, screen_owners.into_iter().collect()))
     }
 
     /// Drains queued transcript and prompt-history effects.
@@ -591,6 +632,25 @@ impl RuntimePersistenceComponent {
         let effects = std::mem::take(&mut self.queued_transcript_effects);
         for effect in &effects {
             self.retain_initial_transcript_effect(effect);
+            if let RuntimeSideEffect::PersistPresentationEntries {
+                path,
+                attempt,
+                screen_owner,
+                entries,
+                ..
+            } = effect
+                && let Some(first) = entries.first()
+            {
+                self.in_flight_presentation_writes.insert(
+                    *attempt,
+                    super::InFlightPresentationWrite {
+                        conversation_id: first.conversation_id.clone(),
+                        path: path.clone(),
+                        screen_owner: *screen_owner,
+                        entries: entries.len(),
+                    },
+                );
+            }
             if let RuntimeSideEffect::PersistTranscriptEntries { batch, path, .. } = effect
                 && let Some(first) = batch.entries().first()
             {

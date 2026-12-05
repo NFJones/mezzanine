@@ -536,6 +536,7 @@ fn runtime_manual_compaction_candidate_retains_native_execution_ownership() {
                     store,
                     path,
                     entries,
+                    attempt,
                     ..
                 } => {
                     let bytes = store.append_presentation_many(&entries).unwrap();
@@ -545,6 +546,7 @@ fn runtime_manual_compaction_candidate_retains_native_execution_ownership() {
                             crate::runtime::PersistenceEvent::PresentationCompleted {
                                 conversation_id: fixture.conversation.clone(),
                                 path,
+                                attempts: vec![attempt],
                                 entries: entries.len(),
                                 bytes,
                             },

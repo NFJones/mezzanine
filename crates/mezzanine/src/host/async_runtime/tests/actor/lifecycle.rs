@@ -336,15 +336,18 @@ async fn async_actor_peer_presentation_retry_timer_waits_for_write_and_settles()
         .side_effects
         .into_iter()
         .filter_map(|effect| match effect {
-            RuntimeSideEffect::PersistPresentationEntries { path, entries, .. } => {
-                Some((path, entries))
-            }
+            RuntimeSideEffect::PersistPresentationEntries {
+                path,
+                entries,
+                attempt,
+                ..
+            } => Some((path, entries, attempt)),
             _ => None,
         })
         .collect::<Vec<_>>();
     let receipt_effect_index = pending_effects
         .iter()
-        .position(|(_, entries)| {
+        .position(|(_, entries, _)| {
             entries.iter().any(|entry| {
                 entry
                     .source_text
@@ -353,7 +356,7 @@ async fn async_actor_peer_presentation_retry_timer_waits_for_write_and_settles()
             })
         })
         .expect("receipt presentation must be in flight before actor startup");
-    for (index, (path, entries)) in pending_effects.iter().enumerate() {
+    for (index, (path, entries, attempt)) in pending_effects.iter().enumerate() {
         if index == receipt_effect_index {
             continue;
         }
@@ -362,12 +365,13 @@ async fn async_actor_peer_presentation_retry_timer_waits_for_write_and_settles()
             .apply_persistence_transition(PersistenceEvent::PresentationCompleted {
                 conversation_id: conversation_id.clone(),
                 path: path.clone(),
+                attempts: vec![*attempt],
                 entries: entries.len(),
                 bytes,
             })
             .unwrap();
     }
-    let (path, entries) = pending_effects[receipt_effect_index].clone();
+    let (path, entries, attempt) = pending_effects[receipt_effect_index].clone();
 
     let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
         .build()
@@ -391,8 +395,8 @@ async fn async_actor_peer_presentation_retry_timer_waits_for_write_and_settles()
             PersistenceEvent::PresentationFailed {
                 conversation_id: conversation_id.clone(),
                 path,
+                attempts: vec![attempt],
                 entries: entries.len(),
-                screen_owners: Vec::new(),
                 error: "injected write failure".to_string(),
             },
         ));
@@ -434,9 +438,12 @@ async fn async_actor_peer_presentation_retry_timer_waits_for_write_and_settles()
             .unwrap()
             .into_iter()
             .find_map(|effect| match effect {
-                RuntimeSideEffect::PersistPresentationEntries { path, entries, .. } => {
-                    Some((path, entries))
-                }
+                RuntimeSideEffect::PersistPresentationEntries {
+                    path,
+                    entries,
+                    attempt,
+                    ..
+                } => Some((path, entries, attempt)),
                 _ => None,
             })
             .expect("retry timer must queue one presentation write");
@@ -446,6 +453,7 @@ async fn async_actor_peer_presentation_retry_timer_waits_for_write_and_settles()
             PersistenceEvent::PresentationCompleted {
                 conversation_id: conversation_id.clone(),
                 path: retry_effect.0,
+                attempts: vec![retry_effect.2],
                 entries: retry_effect.1.len(),
                 bytes,
             },

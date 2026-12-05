@@ -1493,23 +1493,26 @@ where
                     store,
                     path,
                     mut entries,
-                    screen_owner,
+                    attempt,
+                    ..
                 } => {
-                    let mut screen_owners = screen_owner.into_iter().collect::<Vec<_>>();
+                    let mut attempts = vec![attempt];
                     while matches!(
                         effects.peek(),
                         Some((RuntimeSideEffect::PersistPresentationEntries {
                             store: next_store,
+                            path: next_path,
                             entries: next_entries,
                             ..
                         }, _)) if next_store == &store
+                            && next_path == &path
                             && next_entries.first().map(|entry| &entry.conversation_id)
                                 == entries.first().map(|entry| &entry.conversation_id)
                     ) {
                         let Some((
                             RuntimeSideEffect::PersistPresentationEntries {
                                 entries: next_entries,
-                                screen_owner: next_screen_owner,
+                                attempt: next_attempt,
                                 ..
                             },
                             _,
@@ -1518,11 +1521,7 @@ where
                             unreachable!("peeked presentation effect must remain compatible");
                         };
                         entries.extend(next_entries);
-                        if let Some(owner) = next_screen_owner
-                            && !screen_owners.contains(&owner)
-                        {
-                            screen_owners.push(owner);
-                        }
+                        attempts.push(next_attempt);
                     }
                     let conversation_id = entries
                         .first()
@@ -1537,6 +1536,7 @@ where
                                 PersistenceEvent::PresentationCompleted {
                                     conversation_id,
                                     path,
+                                    attempts,
                                     entries: entry_count,
                                     bytes,
                                 },
@@ -1548,8 +1548,8 @@ where
                                 PersistenceEvent::PresentationFailed {
                                     conversation_id,
                                     path,
+                                    attempts,
                                     entries: entry_count,
-                                    screen_owners,
                                     error: error.message().to_string(),
                                 },
                             ));

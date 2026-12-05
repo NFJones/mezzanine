@@ -363,12 +363,18 @@ impl RuntimeSessionService {
             crate::runtime::PersistenceEvent::PresentationCompleted {
                 conversation_id,
                 path,
+                attempts,
                 entries,
                 bytes,
             } => {
-                let conversation_clear = self
-                    .persistence
-                    .finish_presentation_write(&conversation_id, entries);
+                let Some((conversation_clear, _)) = self.persistence.finish_presentation_write(
+                    &conversation_id,
+                    &path,
+                    &attempts,
+                    entries,
+                ) else {
+                    return Ok(crate::runtime::RuntimeTransition::default());
+                };
                 if conversation_clear {
                     self.settle_received_peer_message_presentations(&conversation_id)?;
                     self.presentation
@@ -401,16 +407,19 @@ impl RuntimeSessionService {
             crate::runtime::PersistenceEvent::PresentationFailed {
                 conversation_id,
                 path,
+                attempts,
                 entries,
-                screen_owners,
                 error,
             } => {
+                let Some((conversation_clear, screen_owners)) = self
+                    .persistence
+                    .finish_presentation_write(&conversation_id, &path, &attempts, entries)
+                else {
+                    return Ok(crate::runtime::RuntimeTransition::default());
+                };
                 if !screen_owners.is_empty() {
                     self.mark_ordinary_presentation_write_failed(&conversation_id, &screen_owners);
                 }
-                let conversation_clear = self
-                    .persistence
-                    .finish_presentation_write(&conversation_id, entries);
                 if conversation_clear {
                     self.presentation
                         .invalidate_agent_presentation_replay_cache(&conversation_id);

@@ -423,18 +423,22 @@ fn runtime_received_peer_receipt_waits_for_queued_presentation_persistence() {
     let effects = service
         .drain_transcript_persistence_transition()
         .side_effects;
-    let (path, entries) = effects
+    let (path, entries, attempt) = effects
         .into_iter()
         .find_map(|effect| match effect {
-            RuntimeSideEffect::PersistPresentationEntries { path, entries, .. }
-                if entries.iter().any(|entry| {
-                    entry
-                        .source_text
-                        .as_deref()
-                        .is_some_and(|source| source.contains(identity.as_str()))
-                }) =>
+            RuntimeSideEffect::PersistPresentationEntries {
+                path,
+                entries,
+                attempt,
+                ..
+            } if entries.iter().any(|entry| {
+                entry
+                    .source_text
+                    .as_deref()
+                    .is_some_and(|source| source.contains(identity.as_str()))
+            }) =>
             {
-                Some((path, entries))
+                Some((path, entries, attempt))
             }
             _ => None,
         })
@@ -444,6 +448,7 @@ fn runtime_received_peer_receipt_waits_for_queued_presentation_persistence() {
         .apply_persistence_transition(crate::runtime::PersistenceEvent::PresentationCompleted {
             conversation_id: conversation_id.clone(),
             path,
+            attempts: vec![attempt],
             entries: entries.len(),
             bytes,
         })
@@ -655,20 +660,26 @@ fn qualify_peer_presentation_restart_timing(
     let mut failed_effect = None;
     let mut completed_effects = Vec::new();
     for effect in effects {
-        if let RuntimeSideEffect::PersistPresentationEntries { path, entries, .. } = effect {
+        if let RuntimeSideEffect::PersistPresentationEntries {
+            path,
+            entries,
+            attempt,
+            ..
+        } = effect
+        {
             if entries.iter().any(|entry| {
                 entry
                     .source_text
                     .as_deref()
                     .is_some_and(|source| source.contains(identity.as_str()))
             }) {
-                failed_effect = Some((path, entries));
+                failed_effect = Some((path, entries, attempt));
             } else {
-                completed_effects.push((path, entries));
+                completed_effects.push((path, entries, attempt));
             }
         }
     }
-    let (path, entries) = failed_effect.expect("queued peer presentation effect");
+    let (path, entries, attempt) = failed_effect.expect("queued peer presentation effect");
     let conversation_id = service
         .agent_shell_store()
         .get("%1")
@@ -679,17 +690,18 @@ fn qualify_peer_presentation_restart_timing(
         .apply_persistence_transition(crate::runtime::PersistenceEvent::PresentationFailed {
             conversation_id: conversation_id.clone(),
             path,
+            attempts: vec![attempt],
             entries: entries.len(),
-            screen_owners: Vec::new(),
             error: "injected presentation write failure".to_string(),
         })
         .unwrap();
-    for (path, entries) in completed_effects {
+    for (path, entries, attempt) in completed_effects {
         let bytes = store.append_presentation_many(&entries).unwrap();
         service
             .apply_persistence_transition(crate::runtime::PersistenceEvent::PresentationCompleted {
                 conversation_id: conversation_id.clone(),
                 path,
+                attempts: vec![attempt],
                 entries: entries.len(),
                 bytes,
             })
@@ -756,18 +768,22 @@ fn qualify_peer_presentation_restart_timing(
     let retry_effects = service
         .drain_transcript_persistence_transition()
         .side_effects;
-    let (retry_path, retry_entries) = retry_effects
+    let (retry_path, retry_entries, retry_attempt) = retry_effects
         .into_iter()
         .find_map(|effect| match effect {
-            RuntimeSideEffect::PersistPresentationEntries { path, entries, .. }
-                if entries.iter().any(|entry| {
-                    entry
-                        .source_text
-                        .as_deref()
-                        .is_some_and(|source| source.contains(identity.as_str()))
-                }) =>
+            RuntimeSideEffect::PersistPresentationEntries {
+                path,
+                entries,
+                attempt,
+                ..
+            } if entries.iter().any(|entry| {
+                entry
+                    .source_text
+                    .as_deref()
+                    .is_some_and(|source| source.contains(identity.as_str()))
+            }) =>
             {
-                Some((path, entries))
+                Some((path, entries, attempt))
             }
             _ => None,
         })
@@ -793,6 +809,7 @@ fn qualify_peer_presentation_restart_timing(
                     .session_id
                     .clone(),
                 path: retry_path,
+                attempts: vec![retry_attempt],
                 entries: retry_entries.len(),
                 bytes: retry_bytes,
             })
@@ -927,7 +944,12 @@ fn qualify_peer_presentation_restart_timing(
                 .drain_transcript_persistence_transition()
                 .side_effects;
             for effect in effects {
-                if let RuntimeSideEffect::PersistPresentationEntries { path, entries, .. } = effect
+                if let RuntimeSideEffect::PersistPresentationEntries {
+                    path,
+                    entries,
+                    attempt,
+                    ..
+                } = effect
                 {
                     let owns_peer = entries.iter().any(|entry| {
                         crate::runtime::render::peer_message_presentation_receive_identity(
@@ -944,8 +966,8 @@ fn qualify_peer_presentation_restart_timing(
                                 crate::runtime::PersistenceEvent::PresentationFailed {
                                     conversation_id: conversation_id.clone(),
                                     path,
+                                    attempts: vec![attempt],
                                     entries: entries.len(),
-                                    screen_owners: Vec::new(),
                                     error: "injected restarted presentation failure".to_string(),
                                 },
                             )
@@ -957,6 +979,7 @@ fn qualify_peer_presentation_restart_timing(
                                 crate::runtime::PersistenceEvent::PresentationCompleted {
                                     conversation_id: conversation_id.clone(),
                                     path,
+                                    attempts: vec![attempt],
                                     entries: entries.len(),
                                     bytes,
                                 },
@@ -1359,23 +1382,31 @@ fn runtime_partial_presentation_drain_defers_and_deduplicates_receipt_retry() {
     let mut first_effect = None;
     let mut second_effect = None;
     for effect in effects {
-        if let RuntimeSideEffect::PersistPresentationEntries { path, entries, .. } = effect {
+        if let RuntimeSideEffect::PersistPresentationEntries {
+            path,
+            entries,
+            attempt,
+            ..
+        } = effect
+        {
             let source = entries[0].source_text.as_deref().unwrap_or_default();
             if source.contains(first_identity.as_str()) {
-                first_effect = Some((path, entries));
+                first_effect = Some((path, entries, attempt));
             } else if source.contains(second_identity.as_str()) {
-                second_effect = Some((path, entries));
+                second_effect = Some((path, entries, attempt));
             }
         }
     }
-    let (first_path, first_entries) = first_effect.expect("first queued presentation effect");
-    let (second_path, second_entries) = second_effect.expect("second queued presentation effect");
+    let (first_path, first_entries, first_attempt) =
+        first_effect.expect("first queued presentation effect");
+    let (second_path, second_entries, second_attempt) =
+        second_effect.expect("second queued presentation effect");
     let failed = service
         .apply_persistence_transition(crate::runtime::PersistenceEvent::PresentationFailed {
             conversation_id: conversation_id.clone(),
             path: first_path,
+            attempts: vec![first_attempt],
             entries: first_entries.len(),
-            screen_owners: Vec::new(),
             error: "injected first presentation failure".to_string(),
         })
         .unwrap();
@@ -1389,6 +1420,7 @@ fn runtime_partial_presentation_drain_defers_and_deduplicates_receipt_retry() {
         .apply_persistence_transition(crate::runtime::PersistenceEvent::PresentationCompleted {
             conversation_id: conversation_id.clone(),
             path: second_path,
+            attempts: vec![second_attempt],
             entries: second_entries.len(),
             bytes,
         })
@@ -1436,18 +1468,22 @@ fn runtime_partial_presentation_drain_defers_and_deduplicates_receipt_retry() {
     1,
     "one later delivery sweep queues the retained receipt once"
 );
-    let (retry_path, retry_entries) = retry_effects
+    let (retry_path, retry_entries, retry_attempt) = retry_effects
         .into_iter()
         .find_map(|effect| match effect {
-            RuntimeSideEffect::PersistPresentationEntries { path, entries, .. }
-                if entries.iter().any(|entry| {
-                    entry
-                        .source_text
-                        .as_deref()
-                        .is_some_and(|source| source.contains(first_identity.as_str()))
-                }) =>
+            RuntimeSideEffect::PersistPresentationEntries {
+                path,
+                entries,
+                attempt,
+                ..
+            } if entries.iter().any(|entry| {
+                entry
+                    .source_text
+                    .as_deref()
+                    .is_some_and(|source| source.contains(first_identity.as_str()))
+            }) =>
             {
-                Some((path, entries))
+                Some((path, entries, attempt))
             }
             _ => None,
         })
@@ -1456,8 +1492,8 @@ fn runtime_partial_presentation_drain_defers_and_deduplicates_receipt_retry() {
         .apply_persistence_transition(crate::runtime::PersistenceEvent::PresentationFailed {
             conversation_id: conversation_id.clone(),
             path: retry_path,
+            attempts: vec![retry_attempt],
             entries: retry_entries.len(),
-            screen_owners: Vec::new(),
             error: "injected repeated presentation failure".to_string(),
         })
         .unwrap();
@@ -1484,18 +1520,22 @@ fn runtime_partial_presentation_drain_defers_and_deduplicates_receipt_retry() {
     let recovery_effects = service
         .drain_transcript_persistence_transition()
         .side_effects;
-    let (recovery_path, recovery_entries) = recovery_effects
+    let (recovery_path, recovery_entries, recovery_attempt) = recovery_effects
         .into_iter()
         .find_map(|effect| match effect {
-            RuntimeSideEffect::PersistPresentationEntries { path, entries, .. }
-                if entries.iter().any(|entry| {
-                    entry
-                        .source_text
-                        .as_deref()
-                        .is_some_and(|source| source.contains(first_identity.as_str()))
-                }) =>
+            RuntimeSideEffect::PersistPresentationEntries {
+                path,
+                entries,
+                attempt,
+                ..
+            } if entries.iter().any(|entry| {
+                entry
+                    .source_text
+                    .as_deref()
+                    .is_some_and(|source| source.contains(first_identity.as_str()))
+            }) =>
             {
-                Some((path, entries))
+                Some((path, entries, attempt))
             }
             _ => None,
         })
@@ -1505,6 +1545,7 @@ fn runtime_partial_presentation_drain_defers_and_deduplicates_receipt_retry() {
         .apply_persistence_transition(crate::runtime::PersistenceEvent::PresentationCompleted {
             conversation_id,
             path: recovery_path,
+            attempts: vec![recovery_attempt],
             entries: recovery_entries.len(),
             bytes: recovery_bytes,
         })
