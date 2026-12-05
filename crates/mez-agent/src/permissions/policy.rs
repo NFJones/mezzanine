@@ -74,6 +74,15 @@ impl BlockedApprovalQueue {
         Ok(id)
     }
 
+    /// Retires an exact pending proposal without creating a decision or grant.
+    pub fn cancel_pending(&mut self, request_id: &str) {
+        if let Some(request) = self.requests.get_mut(request_id)
+            && request.state == BlockedApprovalState::Pending
+        {
+            request.state = BlockedApprovalState::Cancelled;
+        }
+    }
+
     /// Runs the decide operation for this subsystem.
     ///
     /// The function keeps parsing, state changes, and error propagation in
@@ -112,6 +121,9 @@ impl BlockedApprovalQueue {
             .requests
             .get_mut(request_id)
             .ok_or_else(|| MezError::not_found("approval request not found"))?;
+        if request.state == BlockedApprovalState::Cancelled {
+            return Err(MezError::conflict("blocked approval request was cancelled"));
+        }
         if request.state != BlockedApprovalState::Pending {
             return Err(MezError::conflict(
                 "blocked approval request has already been decided",

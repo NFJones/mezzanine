@@ -101,7 +101,10 @@ pub(super) fn approval_state_filter_from_params(
         "redirected" => Ok(Some(ApprovalListStateFilter::Matches(
             BlockedApprovalState::Redirected,
         ))),
-        "cancelled" | "invalidated" => Ok(Some(ApprovalListStateFilter::AlwaysEmpty)),
+        "cancelled" => Ok(Some(ApprovalListStateFilter::Matches(
+            BlockedApprovalState::Cancelled,
+        ))),
+        "invalidated" => Ok(Some(ApprovalListStateFilter::AlwaysEmpty)),
         _ => Err(MezError::invalid_args(
             "approval/list state must be pending, approved, disapproved, redirected, cancelled, invalidated, or null",
         )),
@@ -435,6 +438,7 @@ pub(in crate::control) fn blocked_approval_state_name(state: BlockedApprovalStat
         BlockedApprovalState::Approved => "approved",
         BlockedApprovalState::Disapproved => "disapproved",
         BlockedApprovalState::Redirected => "redirected",
+        BlockedApprovalState::Cancelled => "cancelled",
     }
 }
 

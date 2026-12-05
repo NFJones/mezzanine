@@ -1252,6 +1252,25 @@ async fn joined_dialogue_actor_human_resume_reconsiders_cancelled_answer() {
             .service
             .agent_turn_has_blocked_approval(&parent.turn_id)
     );
+    actor.service.set_frame_visibility_for_tests(true, true);
+    let has_parent_approval_attention = |actor: &DialogueActor| {
+        actor
+            .service
+            .terminal_frame_context()
+            .approval_attention_panes
+            .contains("%1")
+    };
+    assert!(has_parent_approval_attention(&actor));
+    let old_approval_id = actor.service.blocked_agent_approval_ids_by_turn()[&parent.turn_id]
+        .first()
+        .unwrap()
+        .clone();
+    let old_request = actor
+        .service
+        .blocked_approvals()
+        .get(&old_approval_id)
+        .unwrap()
+        .clone();
     let target = actor
         .service
         .capture_agent_lifecycle_target(&primary, "%1")
@@ -1270,6 +1289,20 @@ async fn joined_dialogue_actor_human_resume_reconsiders_cancelled_answer() {
             .resume_agent_lifecycle_target(&primary, &target, generation + 1)
             .is_err()
     );
+    assert!(has_parent_approval_attention(&actor));
+    assert_eq!(
+        actor.service.blocked_approvals().get(&old_approval_id),
+        Some(&old_request)
+    );
+    let unrelated_id = actor
+        .service
+        .queue_blocked_approval(mez_agent::permissions::BlockedApprovalRequest {
+            pane_id: child.pane_id.clone(),
+            requesting_agent_id: child.agent_id.clone(),
+            action_summary: "independent pending request".into(),
+            ..old_request.clone()
+        })
+        .unwrap();
     assert!(
         !actor
             .service
@@ -1285,6 +1318,56 @@ async fn joined_dialogue_actor_human_resume_reconsiders_cancelled_answer() {
         !actor
             .service
             .agent_turn_has_blocked_approval(&parent.turn_id)
+    );
+    assert!(
+        !has_parent_approval_attention(&actor),
+        "a superseded approval must no longer draw attention"
+    );
+    let approvals = actor.service.blocked_approvals();
+    let mut expected_history = old_request;
+    expected_history.state = mez_agent::permissions::BlockedApprovalState::Cancelled;
+    assert_eq!(approvals.get(&old_approval_id), Some(&expected_history));
+    let pending = approvals.pending();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, unrelated_id);
+    let mut connection =
+        crate::control::ControlConnectionState::trusted_existing_client(primary.clone());
+    let mut control = |method: &str, params: serde_json::Value| {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0", "id": "resume-approval", "method": method, "params": params,
+        })
+        .to_string();
+        let input = crate::control::encode_control_body(&body);
+        let (output, _) = actor
+            .service
+            .handle_control_input_for_connection(&input, 4096, &mut connection)
+            .unwrap();
+        let (body, _) = crate::control::decode_control_frame(&output, 4096).unwrap();
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()
+    };
+    let pending = control("approval/list", serde_json::json!({"state": "pending"}));
+    let pending = pending["result"]["approvals"].as_array().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0]["id"], unrelated_id);
+    let history = control("approval/list", serde_json::json!({"state": "cancelled"}));
+    let history = history["result"]["approvals"].as_array().unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0]["id"], old_approval_id);
+    assert_eq!(history[0]["state"], "cancelled");
+    assert_eq!(history[0]["decision"], serde_json::Value::Null);
+    let late = control(
+        "approval/decide",
+        serde_json::json!({
+            "approval_id": old_approval_id, "decision": "approve", "idempotency_key": "late-resume-approval",
+        }),
+    );
+    assert_eq!(
+        late["error"]["data"]["mezzanine_code"], "conflict",
+        "{late}"
+    );
+    assert_eq!(
+        actor.service.blocked_approvals().get(&old_approval_id),
+        Some(&expected_history)
     );
     assert!(
         actor

@@ -226,7 +226,14 @@ impl RuntimeSessionService {
     pub(super) fn live_snapshot_approval_requests(&self) -> Vec<SnapshotApprovalRequestMetadata> {
         self.blocked_approvals()
             .requests()
-            .filter(|request| request.state != BlockedApprovalState::Pending)
+            .filter(|request| {
+                matches!(
+                    request.state,
+                    BlockedApprovalState::Approved
+                        | BlockedApprovalState::Disapproved
+                        | BlockedApprovalState::Redirected
+                )
+            })
             .map(runtime_snapshot_approval_request)
             .collect()
     }

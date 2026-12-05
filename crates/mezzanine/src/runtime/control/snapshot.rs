@@ -195,6 +195,7 @@ fn runtime_snapshot_blocked_approval_state_name(state: BlockedApprovalState) -> 
         BlockedApprovalState::Approved => "approved",
         BlockedApprovalState::Disapproved => "disapproved",
         BlockedApprovalState::Redirected => "redirected",
+        BlockedApprovalState::Cancelled => "cancelled",
     }
 }
 

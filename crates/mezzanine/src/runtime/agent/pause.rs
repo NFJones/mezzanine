@@ -249,6 +249,14 @@ impl RuntimeSessionService {
             self.agent
                 .pending_apply_patch_phases
                 .retain(|key, _| !key.starts_with(&format!("{turn_id}/")));
+            for (id, _) in self
+                .agent
+                .blocked_agent_approval_refs
+                .iter()
+                .filter(|(_, approval)| approval.turn_id == turn_id)
+            {
+                self.integration.blocked_approvals_mut().cancel_pending(id);
+            }
             self.clear_blocked_agent_approvals_for_turn(turn_id);
             self.agent_turn_contexts_mut().get_mut(turn_id)
                 .ok_or_else(|| MezError::invalid_state("retained task context unavailable"))?

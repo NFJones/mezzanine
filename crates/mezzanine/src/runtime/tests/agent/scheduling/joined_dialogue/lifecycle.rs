@@ -488,7 +488,7 @@ fn runtime_joined_dialogue_resume_queues_unissued_answer_without_losing_question
         "explicit resume lost the question after superseding the unissued answer"
     );
     assert!(!service.agent_turn_has_blocked_approval(&parent.turn_id));
-    service
+    let error = service
         .integration
         .blocked_approvals_mut()
         .decide_with_client_at(
@@ -498,17 +498,13 @@ fn runtime_joined_dialogue_resume_queues_unissued_answer_without_losing_question
             Some(primary.as_str().to_string()),
             crate::runtime::current_unix_seconds(),
         )
-        .unwrap();
-    let decided = service
-        .blocked_approvals()
-        .get(&approval.id)
-        .unwrap()
-        .clone();
+        .unwrap_err();
+    assert_eq!(error.message(), "blocked approval request was cancelled");
+    let mut cancelled = approval;
+    cancelled.state = mez_agent::permissions::BlockedApprovalState::Cancelled;
     assert_eq!(
-        service
-            .resume_approved_blocked_agent_action(&approval.id, &decided, &primary)
-            .unwrap(),
-        None
+        service.blocked_approvals().get(&cancelled.id),
+        Some(&cancelled)
     );
     let recipient = AgentId::opaque(child.agent_id.clone()).unwrap();
     assert!(

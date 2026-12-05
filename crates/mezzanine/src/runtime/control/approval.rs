@@ -67,6 +67,20 @@ impl RuntimeSessionService {
                     return runtime_json_rpc_error(&request.id, error.kind(), error.message());
                 }
             };
+            if self.session.is_attached_primary(caller_client_id)
+                && self
+                    .blocked_approvals()
+                    .get(&approval_id)
+                    .is_some_and(|request| {
+                        request.state == mez_agent::permissions::BlockedApprovalState::Cancelled
+                    })
+            {
+                return runtime_json_rpc_error(
+                    &request.id,
+                    crate::error::MezErrorKind::Conflict,
+                    "blocked approval request was cancelled",
+                );
+            }
             if runtime_approval_decision_name_to_kind(&decision) == Some(ApprovalDecision::Approve)
                 && self.session.is_attached_primary(caller_client_id)
                 && self

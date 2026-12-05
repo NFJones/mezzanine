@@ -719,6 +719,8 @@ pub enum BlockedApprovalState {
     /// Callers use this variant to describe one explicit state or command path
     /// without relying on stringly typed status values.
     Redirected,
+    /// The unissued proposal was superseded without a user decision.
+    Cancelled,
 }
 
 /// Carries Blocked Approval Request state for this subsystem.

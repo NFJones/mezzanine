@@ -552,6 +552,13 @@ v2 removes those methods and adds `client/set_layout_owner`.
 | MCP | `mcp/list`, `mcp/retry` | Inspect configured server/tool availability (RO) or retry a server. |
 | Events | `event/list` | Replay retained, authorized events after `after_event_id`; RO. |
 
+When an explicit human Resume supersedes an unissued proposal, its pending
+approval no longer draws attention or appears in `approval/list` with
+`state: "pending"`. Use `state: "cancelled"` to inspect the retired request
+in the live session. A cancelled request has no decision or deciding client,
+and `approval/decide` cannot grant it. Decision-only snapshots do not include
+cancelled requests.
+
 ### Queued agent prompts
 
 When the runtime queues an ordinary idle-pane prompt for preparation,

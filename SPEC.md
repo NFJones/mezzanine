@@ -5092,8 +5092,12 @@ settled boundary, release provider capacity while retaining task exclusivity,
 and accept each issued result once. Explicit attached-primary resume MUST
 revalidate the target and pause generation and append one trusted retained-task
 continuation without replaying completed actions. Unissued candidates superseded
-by resume MUST lose their old approval authority. Queue-full admission MUST leave
-the pause and continuation chronology unchanged. Mail, approval and child results
+by resume MUST lose their old approval authority. Their pending approval requests
+MUST become `cancelled` in live approval history, without a user decision or
+grant. Cancelled requests MUST NOT produce approval attention or appear in the
+pending list, and late decisions MUST NOT act on them. Decision-only snapshots
+do not include these requests. Queue-full admission MUST leave the pause and
+continuation chronology unchanged. Mail, approval and child results
 MUST NOT remove human inhibition; existing children MAY continue. Idle pause MUST
 gate later task admission without manufacturing a task. This runtime-only state
 MUST NOT promise transparent durable suspension after restart. The administrative
