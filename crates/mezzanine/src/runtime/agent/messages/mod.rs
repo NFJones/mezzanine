@@ -654,7 +654,10 @@ impl RuntimeSessionService {
         // conversation, not the pane's earlier or future binding. Defer before
         // speculative history/context, loop accounting, or cursor mutation;
         // accepted envelopes and owned-child receipts remain with their owners.
-        if self.persistence.bookkeeping_pending(&session.session_id) {
+        // Idle pauses have no turn ID for the scheduler to inhibit.
+        if self.agent_is_human_paused(pane_id)
+            || self.persistence.bookkeeping_pending(&session.session_id)
+        {
             return Ok(0);
         }
         if self.subagent_descendant_is_fenced(&agent_id) {

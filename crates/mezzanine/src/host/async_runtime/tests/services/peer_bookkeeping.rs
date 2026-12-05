@@ -103,6 +103,132 @@ fn peer_overlay_repair_rechecks_current_loop_limit() {
     assert_eq!(unread.messages[0].envelope.id, original.message_id);
 }
 
+/// Repair must not admit an idle recipient until the primary resumes that
+/// exact owner. In contrast to a parked wait, there is no turn to inhibit.
+#[test]
+fn peer_overlay_repair_waits_for_idle_recipient_resume() {
+    use crate::security::project::{ProjectTrustStore, TrustDecision};
+
+    let root = PeerFixtureRoot(std::env::temp_dir().join(format!(
+        "mez-peer-overlay-pause-{:032x}",
+        rand::random::<u128>()
+    )));
+    std::fs::create_dir_all(root.0.join(".git")).unwrap();
+    std::fs::create_dir_all(root.0.join(".mezzanine")).unwrap();
+    let overlay = root.0.join(".mezzanine/config.toml");
+    std::fs::write(&overlay, "[agents\n").unwrap();
+    let mut trust = ProjectTrustStore::default();
+    trust
+        .decide(root.0.clone(), TrustDecision::Trusted, None)
+        .unwrap();
+    let mut service = test_service();
+    let primary = service
+        .attach_primary("primary", true, Size::new(80, 24).unwrap(), 1)
+        .unwrap();
+    service
+        .start_initial_pane_process(Some("exec cat"))
+        .unwrap();
+    service.set_project_trust_store(trust, None);
+    service.set_pane_current_working_directory("%1", root.0.clone());
+    service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap();
+    let now = crate::runtime::current_unix_millis();
+    let original = accept_service_peer(&mut service, "%1", now);
+    assert!(original.accepted);
+    assert!(
+        !service
+            .apply_peer_message_delivery_timer(now, 1)
+            .unwrap()
+            .applied
+    );
+    let target = service
+        .capture_agent_lifecycle_target(&primary, "%1")
+        .unwrap();
+    assert!(target.turn_id.is_none());
+    let generation = service
+        .pause_agent_lifecycle_target(&primary, &target)
+        .unwrap();
+    assert_eq!(service.agent_human_pause_status("%1"), Some("paused"));
+
+    std::fs::write(
+        &overlay,
+        format!(
+            "version = {}\n[agents]\nnative_shell_timeout_ms = 37003\n",
+            crate::config::CURRENT_CONFIG_SCHEMA_VERSION,
+        ),
+    )
+    .unwrap();
+    let retry = now + 1_000;
+    assert!(
+        !service
+            .apply_peer_message_delivery_timer(retry, 2)
+            .unwrap()
+            .applied
+    );
+    assert!(service.agent_turn_ledger().turns().is_empty());
+    assert!(service.pending_agent_provider_tasks().is_empty());
+    assert_eq!(service.agent_peer_message_turn_count("agent-%1"), 0);
+    let recipient = AgentId::opaque("agent-%1").unwrap();
+    let messages = service.message_service_mut();
+    assert_eq!(messages.subscription(&recipient).unwrap().last_sequence, 0);
+    let unread = messages.receive_subscribed(&recipient, retry, 1).unwrap();
+    assert_eq!(unread.messages.len(), 1);
+    assert_eq!(unread.messages[0].sequence, original.sequence);
+    assert_eq!(unread.messages[0].envelope.id, original.message_id);
+
+    assert!(
+        service
+            .resume_agent_lifecycle_target(&primary, &target, generation)
+            .unwrap()
+    );
+    assert!(
+        service
+            .apply_peer_message_delivery_timer(now + 2_000, 3)
+            .unwrap()
+            .applied
+    );
+    let [turn] = service.agent_turn_ledger().turns() else {
+        panic!("expected exactly one turn after Resume");
+    };
+    assert_eq!(turn.conversation_id, target.conversation_id);
+    assert_eq!(
+        service.agent_native_shell_timeout_ms_for_turn(&turn.turn_id),
+        37003
+    );
+    let label = format!(
+        "peer message sequence {} id {}",
+        original.sequence, original.message_id
+    );
+    assert_eq!(
+        service.agent_turn_contexts()[&turn.turn_id]
+            .blocks()
+            .iter()
+            .filter(|block| block.label == label
+                && block.content.contains("retained ordinary peer evidence"))
+            .count(),
+        1
+    );
+    assert_eq!(service.pending_agent_provider_tasks().len(), 1);
+    assert_eq!(service.agent_peer_message_turn_count("agent-%1"), 1);
+    assert_eq!(
+        service
+            .message_service_mut()
+            .subscription(&recipient)
+            .unwrap()
+            .last_sequence,
+        original.sequence
+    );
+    assert!(
+        !service
+            .apply_peer_message_delivery_timer(now + 3_000, 4)
+            .unwrap()
+            .applied
+    );
+    service.terminate_all_pane_processes().unwrap();
+}
+
 /// Repair alone must not reactivate a revoked overlay. The shared loop budget
 /// holds the original mail until the persisted trust decision changes again.
 #[test]
