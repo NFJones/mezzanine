@@ -4,27 +4,6 @@
 
 set -eu
 
-cargo_command="${CARGO_COMMAND:-cargo}"
-
-case "$(uname -s)" in
-    Darwin)
-        timeout_command="${TIMEOUT_COMMAND:-gtimeout}"
-        ;;
-    *)
-        timeout_command="${TIMEOUT_COMMAND:-timeout}"
-        ;;
-esac
-
-command -v "$timeout_command" >/dev/null 2>&1 || {
-    echo "managed-shell reliability requires $timeout_command" >&2
-    exit 1
-}
-
-command -v "$cargo_command" >/dev/null 2>&1 || {
-    echo "managed-shell reliability requires $cargo_command" >&2
-    exit 1
-}
-
 require_shell() {
     shell_name="$1"
     shift
@@ -38,9 +17,33 @@ require_shell() {
     exit 1
 }
 
+case "$#:${1-}" in
+    0:|1:--check-shells) ;;
+    *) echo "usage: $0 [--check-shells]" >&2; exit 2 ;;
+esac
+
 require_shell Bash /bin/bash /usr/bin/bash
 require_shell Fish /usr/bin/fish /usr/local/bin/fish /opt/homebrew/bin/fish
 require_shell Zsh /bin/zsh /usr/bin/zsh /usr/local/bin/zsh
+
+if [ "${1-}" = --check-shells ]; then
+    exit 0
+fi
+
+cargo_command="${CARGO_COMMAND:-cargo}"
+case "$(uname -s)" in
+    Darwin) timeout_command="${TIMEOUT_COMMAND:-gtimeout}" ;;
+    *) timeout_command="${TIMEOUT_COMMAND:-timeout}" ;;
+esac
+
+command -v "$timeout_command" >/dev/null 2>&1 || {
+    echo "managed-shell reliability requires $timeout_command" >&2
+    exit 1
+}
+command -v "$cargo_command" >/dev/null 2>&1 || {
+    echo "managed-shell reliability requires $cargo_command" >&2
+    exit 1
+}
 
 build_timeout="${MANAGED_SHELL_BUILD_TIMEOUT:-900s}"
 suite_timeout="${MANAGED_SHELL_SUITE_TIMEOUT:-300s}"

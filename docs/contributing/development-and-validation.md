@@ -140,7 +140,10 @@ On Linux, the runner splits the product library into disjoint batches with up
 to four six-thread harnesses and one four-thread lane, scaled down to available
 CPUs. Two timing-sensitive fixtures run once, serially after the parallel phase,
 with their original assertions. macOS runs the same suite serially through the
-same runner. Doctests, managed shells, Xvfb, and release-load jobs stay separate.
+same runner. Before the macOS run, `test-managed-shell-reliability.sh --check-shells`
+requires the real shell binaries without rebuilding or rerunning tests. Linux
+keeps a separate serial managed-shell run alongside the parallel workspace run.
+Doctests, Xvfb, and release-load jobs stay separate.
 
 The runner requires a named outcome matching discovery for every discovered
 case, including ignores. Failed jobs, malformed events, timeouts, and incomplete
@@ -346,8 +349,8 @@ and budgets so compilation timeouts cannot be mistaken for hung tests. Override
 these limits with `MANAGED_SHELL_BUILD_TIMEOUT`, `MANAGED_SHELL_SUITE_TIMEOUT`,
 and `MANAGED_SHELL_LONG_SUITE_TIMEOUT`. Run `timeout 120s sh
 scripts/test-managed-shell-reliability-test.sh` for wrapper regression coverage;
-the real supported shells must be installed for this check too. CI additionally
-bounds macOS workspace tests to 15 minutes, the managed-shell step to 45 minutes,
+the real supported shells must be installed for this check too. CI bounds the
+workspace test step to 25 minutes, the Linux managed-shell step to 45 minutes,
 and release-load compilation plus execution to 30 minutes.
 
 ## Change discipline

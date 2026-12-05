@@ -144,16 +144,24 @@ mod tests {
     /// Large bodies and later buffered frames must not count toward the first header.
     #[test]
     fn header_budget_preserves_boundaries_fragmentation_and_frame_independence() {
-        let limit = MAX_PROTOCOL_HEADER_BYTES;
-        for header_bytes in [limit - 1, limit, limit + 1] {
-            let prefix = "Content-Length: 9000\r\nX-Padding: ";
+        fn frame(header_bytes: usize, body: &str) -> String {
+            let prefix = format!("Content-Length: {}\r\nX-Padding: ", body.len());
             let header = format!(
                 "{prefix}{}\r\n\r\n",
                 "x".repeat(header_bytes - prefix.len() - 4)
             );
             assert_eq!(header.len(), header_bytes);
-            let body = "b".repeat(9000);
-            let first = format!("{header}{body}");
+            format!("{header}{body}")
+        }
+
+        let limit = MAX_PROTOCOL_HEADER_BYTES;
+        let short_body = "bb";
+        for header_bytes in [limit - 1, limit, limit + 1] {
+            let first = if header_bytes == limit {
+                frame(header_bytes, &"b".repeat(9000))
+            } else {
+                frame(header_bytes, short_body)
+            };
             let next = encode_frame(&ProtocolFrame::new("application/json", "{}"));
             let mut complete = first.as_bytes().to_vec();
             complete.extend_from_slice(&next);
@@ -183,11 +191,18 @@ mod tests {
                 Some(ProtocolFrame::new("application/json", "{}"))
             );
             assert!(input.is_empty());
+            // Fragmentation only needs two bytes to distinguish the partial-
+            // header, header-only, and partial-body splits.
+            let first = if header_bytes == limit {
+                frame(header_bytes, short_body)
+            } else {
+                first
+            };
             for split in [
-                header.len() - 3,
-                header.len() - 2,
-                header.len() - 1,
-                header.len(),
+                header_bytes - 3,
+                header_bytes - 2,
+                header_bytes - 1,
+                header_bytes,
                 first.len() - 1,
             ] {
                 let mut codec = ProtocolFrameCodec::new(16384).unwrap();
@@ -195,7 +210,10 @@ mod tests {
                 assert_eq!(codec.decode(&mut partial).unwrap(), None);
                 assert_eq!(partial.len(), split);
                 partial.extend_from_slice(&first.as_bytes()[split..]);
-                assert_eq!(codec.decode(&mut partial).unwrap().unwrap().body, body);
+                assert_eq!(
+                    codec.decode(&mut partial).unwrap().unwrap().body,
+                    short_body
+                );
                 assert!(partial.is_empty());
             }
         }
@@ -223,11 +241,13 @@ mod tests {
     #[test]
     fn codec_rejects_duplicate_content_length_headers() {
         let mut codec = ProtocolFrameCodec::new(1024).unwrap();
-        let mut input = BytesMut::from(&b"Content-Length: 2\r\nContent-Length: 3\r\n\r\n{}!"[..]);
+        let frame = &b"Content-Length: 2\r\nContent-Length: 3\r\n\r\n{}!"[..];
+        let mut input = BytesMut::from(frame);
 
         let error = codec.decode(&mut input).unwrap_err();
 
         assert_eq!(error.kind(), crate::error::MezWireErrorKind::InvalidArgs);
+        assert_eq!(&input[..], frame, "rejection must not consume peer input");
     }
 
     /// Verifies that streaming encode writes valid frames and rejects bodies over

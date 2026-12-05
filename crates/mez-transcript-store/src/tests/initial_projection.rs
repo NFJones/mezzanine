@@ -277,43 +277,36 @@ fn initial_projection_legacy_preflight_preserves_unimported_authority() {
     }
 }
 
-/// A failure after raw rows or sidecar rename is not an admission ACK. The
-/// journal remains the complete recovery source; restart repairs its own exact
-/// prefix, sidecar and required-state marker without duplicating a raw row.
+/// The initial receipt format without row accounting must also survive restart.
+/// Exercise it after sidecar publication; the accounted receipt test owns the
+/// full matrix of shared publication failure boundaries.
 #[test]
-fn initial_projection_restart_recovers_each_partial_publication_boundary() {
-    for boundary in ["row-summary", "sidecar-rename", "required-marker"] {
-        let root = temp_root(boundary);
-        let store = AgentTranscriptStore::new(root.clone());
-        let batch = prefix_batch();
-        match boundary {
-            "row-summary" => store.fail_transcript_append_before_summary(),
-            "sidecar-rename" => store.fail_next_compaction_epoch_before_rename(),
-            "required-marker" => store.fail_next_compaction_epoch_before_marker(),
-            _ => unreachable!(),
-        }
-        assert!(store.accept_transcript_append_receipt(&batch, 8).is_err());
-        assert_eq!(
-            store.pending_append_receipts().unwrap(),
-            vec![batch.entries().to_vec()]
-        );
-        assert!(store.settle_transcript_append_receipt(&batch, 8).is_err());
-        let reopened = AgentTranscriptStore::new(root.clone());
-        reopened.recover_append_receipts().unwrap();
-        assert!(reopened.pending_append_receipts().unwrap().is_empty());
-        assert_eq!(
-            reopened.inspect(batch.conversation_id()).unwrap(),
-            batch.entries()
-        );
-        assert_eq!(
-            reopened
-                .compaction_epoch(batch.conversation_id())
-                .unwrap()
-                .as_ref(),
-            batch.initial_compaction_epoch()
-        );
-        fs::remove_dir_all(root).unwrap();
-    }
+fn initial_projection_restart_recovers_receipt_without_row_accounting() {
+    let root = temp_root("initial-projection-recovery");
+    let store = AgentTranscriptStore::new(&root);
+    let batch = prefix_batch();
+    store.fail_next_compaction_epoch_before_marker();
+    assert!(store.accept_transcript_append_receipt(&batch, 8).is_err());
+    assert_eq!(
+        store.pending_append_receipts().unwrap(),
+        [batch.entries().to_vec()]
+    );
+    assert!(store.settle_transcript_append_receipt(&batch, 8).is_err());
+    let reopened = AgentTranscriptStore::new(&root);
+    reopened.recover_append_receipts().unwrap();
+    assert!(reopened.pending_append_receipts().unwrap().is_empty());
+    assert_eq!(
+        reopened.inspect(batch.conversation_id()).unwrap(),
+        batch.entries()
+    );
+    assert_eq!(
+        reopened
+            .compaction_epoch(batch.conversation_id())
+            .unwrap()
+            .as_ref(),
+        batch.initial_compaction_epoch()
+    );
+    fs::remove_dir_all(root).unwrap();
 }
 
 /// Metadata-only receipt identity remains recoverable and reserves its exact

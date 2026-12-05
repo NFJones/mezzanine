@@ -221,6 +221,27 @@ impl AsyncProviderHttpTransport for PartialUsageTransport {
 #[tokio::test]
 async fn shared_chat_stream_failures_preserve_decoded_expense() {
     for family in ["openai-compatible", "deepseek", "anthropic"] {
+        let request = assemble_model_request(
+            &ModelProfile {
+                provider: family.into(),
+                model: "fixture".into(),
+                model_capabilities: Default::default(),
+                reasoning_profile: None,
+                latency_preference: None,
+                multimodal_required: false,
+                provider_options: Default::default(),
+                safety_tier: None,
+            },
+            &turn(),
+            &AgentContext::new(vec![ContextBlock {
+                source: ContextSourceKind::UserInstruction,
+                placement: mez_agent::ContextPlacement::ConversationAppend,
+                label: "fixture".into(),
+                content: "inspect failure".into(),
+            }])
+            .unwrap(),
+        )
+        .unwrap();
         for fault in [
             Fault::Transport,
             Fault::Status,
@@ -246,27 +267,6 @@ async fn shared_chat_stream_failures_preserve_decoded_expense() {
                 fault,
                 sends: sends.clone(),
             };
-            let request = assemble_model_request(
-                &ModelProfile {
-                    provider: family.into(),
-                    model: "fixture".into(),
-                    model_capabilities: Default::default(),
-                    reasoning_profile: None,
-                    latency_preference: None,
-                    multimodal_required: false,
-                    provider_options: Default::default(),
-                    safety_tier: None,
-                },
-                &turn(),
-                &AgentContext::new(vec![ContextBlock {
-                    source: ContextSourceKind::UserInstruction,
-                    placement: mez_agent::ContextPlacement::ConversationAppend,
-                    label: "fixture".into(),
-                    content: "inspect failure".into(),
-                }])
-                .unwrap(),
-            )
-            .unwrap();
             match family {
                 "openai-compatible" => {
                     // The factory reads missing auth metadata but creates no

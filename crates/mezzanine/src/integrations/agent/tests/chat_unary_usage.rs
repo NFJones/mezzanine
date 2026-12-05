@@ -156,6 +156,27 @@ impl AsyncProviderHttpTransport for UnaryUsageTransport {
 #[tokio::test]
 async fn shared_chat_unary_failures_preserve_response_expense() {
     for family in ["openai-compatible", "deepseek", "anthropic"] {
+        let request = assemble_model_request(
+            &ModelProfile {
+                provider: family.into(),
+                model: "fixture".into(),
+                model_capabilities: Default::default(),
+                reasoning_profile: None,
+                latency_preference: None,
+                multimodal_required: false,
+                provider_options: Default::default(),
+                safety_tier: None,
+            },
+            &turn(),
+            &AgentContext::new(vec![ContextBlock {
+                source: ContextSourceKind::UserInstruction,
+                placement: mez_agent::ContextPlacement::ConversationAppend,
+                label: "fixture".into(),
+                content: "inspect unary failure".into(),
+            }])
+            .unwrap(),
+        )
+        .unwrap();
         for outcome in [
             Outcome::MissingContent,
             Outcome::MalformedMaap,
@@ -180,27 +201,6 @@ async fn shared_chat_unary_failures_preserve_response_expense() {
                 outcome,
                 sends: sends.clone(),
             };
-            let request = assemble_model_request(
-                &ModelProfile {
-                    provider: family.into(),
-                    model: "fixture".into(),
-                    model_capabilities: Default::default(),
-                    reasoning_profile: None,
-                    latency_preference: None,
-                    multimodal_required: false,
-                    provider_options: Default::default(),
-                    safety_tier: None,
-                },
-                &turn(),
-                &AgentContext::new(vec![ContextBlock {
-                    source: ContextSourceKind::UserInstruction,
-                    placement: mez_agent::ContextPlacement::ConversationAppend,
-                    label: "fixture".into(),
-                    content: "inspect unary failure".into(),
-                }])
-                .unwrap(),
-            )
-            .unwrap();
             match family {
                 "openai-compatible" => {
                     let root = std::env::temp_dir().join(format!(
