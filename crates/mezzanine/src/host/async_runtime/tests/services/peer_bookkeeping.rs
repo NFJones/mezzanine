@@ -41,6 +41,13 @@ async fn async_peer_overlay_permission_denial_preserves_original_mail() {
     qualify_peer_delivery_deferral(Some(OverlayFault::Unreadable)).await;
 }
 
+/// Closing the recipient through authenticated control retires its deferred
+/// delivery even when the same supervised timer subsequently sees a repair.
+#[tokio::test]
+async fn async_peer_overlay_repair_does_not_revive_closed_recipient() {
+    qualify_peer_delivery_lifecycle(Some(OverlayFault::Contents(b"[history\n")), true).await;
+}
+
 /// Repair may tighten the admission budget; the old policy cannot authorize
 /// a turn or consume the original envelope after the new overlay is applied.
 #[test]
@@ -1061,6 +1068,10 @@ enum OverlayFault {
 }
 
 async fn qualify_peer_delivery_deferral(malformed_overlay: Option<OverlayFault>) {
+    qualify_peer_delivery_lifecycle(malformed_overlay, false).await;
+}
+
+async fn qualify_peer_delivery_lifecycle(malformed_overlay: Option<OverlayFault>, close: bool) {
     use std::os::unix::fs::PermissionsExt;
 
     let root = PeerFixtureRoot(std::env::temp_dir().join(format!(
@@ -1134,6 +1145,11 @@ async fn qualify_peer_delivery_deferral(malformed_overlay: Option<OverlayFault>)
     service
         .split_pane_with_process(&primary, SplitDirection::Vertical, Some(command))
         .unwrap();
+    if close {
+        service
+            .split_pane_with_process(&primary, SplitDirection::Vertical, Some(command))
+            .unwrap();
+    }
     let overlay = malformed_overlay.map(|fault| {
         use crate::security::project::{ProjectTrustStore, TrustDecision};
         let project = root.0.join("project");
@@ -1145,6 +1161,9 @@ async fn qualify_peer_delivery_deferral(malformed_overlay: Option<OverlayFault>)
             .decide(project.clone(), TrustDecision::Trusted, None)
             .unwrap();
         service.set_project_trust_store(trust, None);
+        if close {
+            service.set_pane_current_working_directory("%3", project.clone());
+        }
         service.set_pane_current_working_directory("%1", project);
         match fault {
             OverlayFault::Contents(bytes) => std::fs::write(&overlay, bytes).unwrap(),
@@ -1249,6 +1268,15 @@ async fn qualify_peer_delivery_deferral(malformed_overlay: Option<OverlayFault>)
         .enter_or_resume("%2")
         .unwrap();
     accept_service_peer(&mut service, "%2", now);
+    let repair_witness = close.then(|| {
+        service
+            .agent_shell_store_mut()
+            .enter_or_resume("%3")
+            .unwrap();
+        let delivery = accept_service_peer(&mut service, "%3", now);
+        assert!(delivery.accepted);
+        delivery
+    });
     let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
         .build()
         .unwrap();
@@ -1348,6 +1376,66 @@ async fn qualify_peer_delivery_deferral(malformed_overlay: Option<OverlayFault>)
     ).await.unwrap();
     let (body, _) = crate::control::decode_control_frame(&shown.output, 1024 * 1024).unwrap();
     assert!(body.contains(r#""visible":true"#), "{body}");
+    if let Some(repair_witness) = repair_witness {
+        assert!(tasks.iter().all(|task| task.agent_id != "agent-%3"));
+        let result = handle.handle_control_input_for_connection(
+            crate::control::encode_control_body(r#"{"jsonrpc":"2.0","id":"close","method":"pane/close","params":{"target":{"pane_id":"%1"},"force":true,"idempotency_key":"peer-overlay-close"}}"#),
+            1024 * 1024, shown.connection,
+        ).await.unwrap();
+        let (body, _) = crate::control::decode_control_frame(&result.output, 1024 * 1024).unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(reply["result"]["closed"], true, "{reply}");
+        std::fs::write(
+            overlay.as_ref().unwrap(),
+            format!(
+                "version = {}\n",
+                crate::config::CURRENT_CONFIG_SCHEMA_VERSION
+            ),
+        )
+        .unwrap();
+        // The other affected pane stays bound and keeps the timer armed.
+        // Its admission witnesses a real post-repair sweep without a new send.
+        wait_for_peer_task(&handle, "agent-%3").await;
+        assert_eq!(
+            handle.lifecycle_state().await.unwrap(),
+            RuntimeLifecycleState::Running
+        );
+        assert!(!supervision.is_finished());
+        stop_tx.send(()).unwrap();
+        assert!(!supervision.await.unwrap().unwrap().shutdown_requested);
+        let mut exit = actor_task.await.unwrap();
+        assert!(!exit.service.session().contains_pane("%1"));
+        assert!(exit.service.session().contains_pane("%2"));
+        assert!(
+            exit.service
+                .agent_turn_ledger()
+                .turns()
+                .iter()
+                .all(|turn| turn.agent_id != "agent-%1")
+        );
+        let recipient = AgentId::opaque("agent-%1").unwrap();
+        let sender = AgentId::opaque("agent-service-sender").unwrap();
+        let messages = exit.service.message_service_mut();
+        assert!(messages.subscription(&recipient).is_none());
+        assert_eq!(
+            messages
+                .subscription(&AgentId::opaque("agent-%3").unwrap())
+                .unwrap()
+                .last_sequence,
+            repair_witness.sequence
+        );
+        let outcomes = messages.delivery_outcomes_for(&sender, 2).unwrap();
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].sequence, original.sequence);
+        assert_eq!(outcomes[0].message_id, original.message_id);
+        assert_eq!(outcomes[0].recipient.recipient, recipient.as_str());
+        assert_eq!(
+            outcomes[0].reason,
+            mez_agent::messaging::DeliveryTerminalReason::RecipientRetired
+        );
+        exit.service.terminate_all_pane_processes().unwrap();
+        return;
+    }
     let completed_sibling = if let Some(listener) = sibling_provider {
         let sibling = &tasks
             .iter()
