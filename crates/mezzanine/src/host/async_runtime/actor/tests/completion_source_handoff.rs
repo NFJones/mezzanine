@@ -24,6 +24,23 @@ impl Drop for FixtureRoot {
 /// must still refuse the worker result before the prompt reaches history.
 #[tokio::test(flavor = "current_thread")]
 async fn prompt_overlay_completion_refuses_unobserved_edit() {
+    assert_prompt_overlay_refuses_disk_change(Some(7), Some(9)).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn prompt_overlay_completion_refuses_unobserved_creation() {
+    assert_prompt_overlay_refuses_disk_change(None, Some(9)).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn prompt_overlay_completion_refuses_unobserved_removal() {
+    assert_prompt_overlay_refuses_disk_change(Some(7), None).await;
+}
+
+async fn assert_prompt_overlay_refuses_disk_change(
+    before_lines: Option<u32>,
+    after_lines: Option<u32>,
+) {
     let root = FixtureRoot(std::env::temp_dir().join(format!(
         "mez-prompt-overlay-handoff-{:032x}",
         rand::random::<u128>()
@@ -37,7 +54,9 @@ async fn prompt_overlay_completion_refuses_unobserved_edit() {
             crate::config::CURRENT_CONFIG_SCHEMA_VERSION,
         )
     };
-    std::fs::write(&path, config(7)).unwrap();
+    if let Some(lines) = before_lines {
+        std::fs::write(&path, config(lines)).unwrap();
+    }
     let mut service = crate::test_support::runtime::RuntimeServiceFixture::new().build();
     let primary = service
         .attach_primary("overlay-primary", true, Size::new(160, 24).unwrap(), 10)
@@ -73,7 +92,11 @@ async fn prompt_overlay_completion_refuses_unobserved_edit() {
     let prepared = tokio::task::spawn_blocking(move || work.execute()).await;
     let outcome = prepared.unwrap();
     assert!(outcome.is_ok());
-    std::fs::write(&path, config(9)).unwrap();
+    if let Some(lines) = after_lines {
+        std::fs::write(&path, config(lines)).unwrap();
+    } else {
+        std::fs::remove_file(&path).unwrap();
+    }
     let workers = actor.retain_history_workers_for_tests();
     Box::pin(
         actor.handle_request(AsyncRuntimeRequest::CompleteAgentPromptOverlayPreparation {

@@ -1,5 +1,7 @@
 //! Live configuration replacement, reload, application, memory, and trust prompts.
 
+use std::borrow::Cow;
+
 use super::mcp_helpers::{
     runtime_mcp_enabled_server_count, runtime_mcp_pending_discovery_server_ids,
     runtime_mcp_server_has_live_auth_recovery,
@@ -540,7 +542,7 @@ impl RuntimeSessionService {
                 .prepared
                 .as_ref()
                 .map_or(installed, |config| config.layers.as_slice());
-            if current != expected {
+            if !current.iter().map(Cow::as_ref).eq(expected) {
                 return Err(MezError::conflict(
                     "project overlays changed during prompt preparation",
                 ));
@@ -593,16 +595,24 @@ impl RuntimeSessionService {
     ) -> Result<Option<PreparedProjectOverlay>> {
         let (layers, removal_count) =
             Self::read_project_overlay_layers(current_dir, installed, trust_store)?;
-        Self::validate_project_overlay_layers(installed, layers, removal_count)
+        if layers.iter().map(Cow::as_ref).eq(installed) {
+            return Ok(None);
+        }
+        Self::validate_project_overlay_layers(
+            installed,
+            layers.into_iter().map(Cow::into_owned).collect(),
+            removal_count,
+        )
     }
 
     /// Collects the ordered layer image and current trust decisions. This can
-    /// be repeated at adoption without parsing the candidate a second time.
-    fn read_project_overlay_layers(
+    /// be repeated at adoption without parsing the candidate a second time or
+    /// copying the installed layers that are not replaced by a disk read.
+    fn read_project_overlay_layers<'a>(
         current_dir: &Path,
-        installed: &[ConfigLayer],
+        installed: &'a [ConfigLayer],
         trust_store: Option<&crate::security::project::ProjectTrustStore>,
-    ) -> Result<(Vec<ConfigLayer>, Option<usize>)> {
+    ) -> Result<(Vec<Cow<'a, ConfigLayer>>, Option<usize>)> {
         let project_root = discover_project_root(current_dir);
         let overlay_files = discover_existing_overlays(&project_root, current_dir)?;
 
@@ -624,14 +634,17 @@ impl RuntimeSessionService {
         let selected = overlay_files.iter().cloned().collect::<BTreeSet<_>>();
         // Build the replacement in isolation: a later read failure must not
         // leave the layer list out of sync with the applied configuration.
-        let mut layers = installed.to_vec();
-        layers.retain(|layer| {
-            layer.scope != ConfigScope::ProjectOverlay
-                || layer
-                    .path
-                    .as_ref()
-                    .is_some_and(|path| selected.contains(path))
-        });
+        let mut layers = installed
+            .iter()
+            .filter(|layer| {
+                layer.scope != ConfigScope::ProjectOverlay
+                    || layer
+                        .path
+                        .as_ref()
+                        .is_some_and(|path| selected.contains(path))
+            })
+            .map(Cow::Borrowed)
+            .collect::<Vec<_>>();
 
         let overlay_count = overlay_files.len();
         for (index, overlay_path) in overlay_files.into_iter().enumerate() {
@@ -652,9 +665,9 @@ impl RuntimeSessionService {
                 layer.scope == ConfigScope::ProjectOverlay
                     && layer.path.as_ref() == Some(&overlay_path)
             }) {
-                *existing = refreshed;
+                *existing = Cow::Owned(refreshed);
             } else {
-                layers.push(refreshed);
+                layers.push(Cow::Owned(refreshed));
             }
         }
 
