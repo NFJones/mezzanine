@@ -205,6 +205,24 @@ def reap_adopted_children():
     raise RunError('owned Linux descendants did not retire within the cleanup deadline')
 
 
+def reap_exited_harness_adoptees(leader_pid):
+    """Collect exited Linux adoptees in this harness's session during its run."""
+    if sys.platform != 'linux':
+        return
+    # Linux reparents orphans to the living subreaper's main thread, even
+    # when another thread launched the harness. Group waits alone miss
+    # descendants in a private hook process group within the same session.
+    for pid in map(int, Path('/proc/self/task', str(os.getpid()), 'children').read_text().split()):
+        if pid == leader_pid:
+            continue  # Popen alone owns this exit status.
+        try:
+            if os.getsid(pid) == leader_pid:
+                os.waitpid(pid, os.WNOHANG)
+        except (ProcessLookupError, ChildProcessError):
+            # A different session's cleanup can retire a listed process.
+            continue
+
+
 def reap_group_children(pid):
     # Call only after Popen has collected the group leader's exit status.
     try:
@@ -250,6 +268,7 @@ def run_harness(launch, flags, path, deadline):
                         f'{path.name}: test output exceeded limit')
                 require(running(deadline),
                         f'{path.name}: test run cancelled or timed out')
+                reap_exited_harness_adoptees(child.pid)
                 rc = child.poll()
                 if rc is not None:
                     reap_group_children(child.pid)

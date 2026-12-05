@@ -133,6 +133,22 @@ if sys.argv[3] == 'exited_child':
         os._exit(0)
     # Leave an already-exited child for the subreaper, not a live group leak.
     os.waitid(os.P_PID, child_pid, os.WEXITED | os.WNOWAIT)
+elif sys.argv[3] == 'exited_descendant':
+    intermediate = os.fork()
+    if intermediate == 0:
+        os.setpgid(0, 0)
+        child_pid = os.fork()
+        if child_pid == 0:
+            os._exit(0)
+        os.waitid(os.P_PID, child_pid, os.WEXITED | os.WNOWAIT)
+        marker.write_text(f'{os.getppid()} {child_pid}')
+        os._exit(0)
+    assert os.waitpid(intermediate, 0)[1] == 0
+    child_pid = int(marker.read_text().split()[1])
+    deadline = time.monotonic() + 2
+    while pathlib.Path(f'/proc/{child_pid}').exists():
+        assert time.monotonic() < deadline, 'exited descendant still has a PID'
+        time.sleep(0.01)
 else:
     child_pid = subprocess.Popen([sys.executable, '-c', child_code, str(child_ready)],
                          stdin=subprocess.DEVNULL,
@@ -191,15 +207,15 @@ sys.exit(main())
                         wrapper.terminate()
                         wrapper.wait(timeout=8)
                 self.assertEqual(wrapper.returncode,
-                                 {'success': 0, 'exited_child': 0, 'failure': 1, 'cancel': 143}[mode],
-                                 stderr)
+                                 {'success': 0, 'exited_child': 0, 'exited_descendant': 0,
+                                  'failure': 1, 'cancel': 143}[mode], stderr)
             pids = list(map(int, marker.read_text().split()))
             if sys.platform == 'linux':
                 for pid in pids:
                     self.assertFalse(Path(f'/proc/{pid}').exists(), f'owned PID {pid} was not reaped\n{stderr}')
             self.assertIn('build: building the locked workspace', stderr)
             self.assertIn('cleanup: checking for remaining owned processes', stderr)
-            if mode in ('success', 'exited_child'):
+            if mode in ('success', 'exited_child', 'exited_descendant'):
                 self.assertIn('complete: 1 harnesses: 0 passed, 0 ignored', stderr)
                 self.assertEqual(list((root / 'target').iterdir()), [])
             else:
@@ -216,6 +232,10 @@ sys.exit(main())
     @unittest.skipUnless(sys.platform == 'linux', 'Linux subreaper custody')
     def test_exited_group_child_is_reaped_without_failing_the_run(self):
         self.run_wrapper_with_child('exited_child', detached=False)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux subreaper custody')
+    def test_exited_descendant_is_reaped_while_harness_waits_for_it(self):
+        self.run_wrapper_with_child('exited_descendant', detached=False)
 
     @unittest.skipUnless(sys.platform == 'linux', 'Linux subreaper custody')
     def test_detached_writer_cannot_hold_cargo_cleanup_open(self):
