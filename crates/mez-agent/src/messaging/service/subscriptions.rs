@@ -175,6 +175,7 @@ impl MessageService {
                 through_sequence: Some(sequence),
                 include_committed: true,
                 native_commits: None,
+                hold_expired_offers: false,
             },
         );
         if let Some(error) = selection.unavailable {

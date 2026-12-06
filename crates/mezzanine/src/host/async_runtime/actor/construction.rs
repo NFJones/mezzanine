@@ -551,14 +551,20 @@ impl AsyncRuntimeSessionActor {
             }
             // Keep the large request dispatcher future off the enclosing actor
             // run-loop stack as new independently owned request families grow.
-            let should_shutdown = if matches!(
+            let message_request = matches!(
                 envelope.request,
                 AsyncRuntimeRequest::HandleMessageInput { .. }
                     | AsyncRuntimeRequest::RetireMessageConnection { .. }
                     | AsyncRuntimeRequest::MessageFanoutReadyFor { .. }
-                    | AsyncRuntimeRequest::AcknowledgeMessageFanout { .. }
                     | AsyncRuntimeRequest::Shutdown { .. }
-            ) {
+            );
+            #[cfg(test)]
+            let message_request = message_request
+                || matches!(
+                    envelope.request,
+                    AsyncRuntimeRequest::AcknowledgeMessageFanout { .. }
+                );
+            let should_shutdown = if message_request {
                 self.dispatch_message_request(envelope.request)
             } else {
                 Box::pin(self.handle_request(envelope.request)).await

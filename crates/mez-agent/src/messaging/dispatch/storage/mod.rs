@@ -140,11 +140,7 @@ pub fn parse_mmp_storage_request(
         }
         "ack" => {
             let recipient = require_registered_connection(connection)?.clone();
-            let sequence = json_number_field(body, "sequence")
-                .or_else(|| json_number_field(body, "last_sequence"))
-                .ok_or_else(|| MessageError::invalid_args("ack requires sequence"))?
-                .parse::<MessageSequence>()
-                .map_err(|_| MessageError::invalid_args("ack sequence is invalid"))?;
+            let sequence = acknowledgement_sequence(body)?;
             RequestKind::Acknowledgement {
                 recipient,
                 sequence,

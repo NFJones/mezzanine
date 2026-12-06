@@ -1169,6 +1169,8 @@ impl AsyncControlInputResult {
 /// structured runtime state without parsing display text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AsyncMessageInputResult {
+    /// Last delivery selected for this response; not evidence of a socket write.
+    pub(crate) last_delivery_sequence: Option<mez_agent::messaging::MessageSequence>,
     /// Stores the output value for this data structure.
     ///
     /// The field is part of the structured state exchanged across this module
@@ -1616,18 +1618,19 @@ impl Default for AsyncRuntimeDaemonConfig {
     /// the owning module so callers receive typed results instead of relying
     /// on duplicated control-flow logic.
     fn default() -> Self {
+        let now_ms = crate::runtime::current_unix_millis();
         Self {
             control: AsyncRuntimeControlConnectionConfig::default(),
             snapshots: None,
             event: AsyncRuntimeEventConnectionConfig::default(),
             message_max_content_length: DEFAULT_ASYNC_CONTROL_MAX_CONTENT_LENGTH,
             message_fanout_limit: 100,
-            message_base_now_ms: 0,
+            message_base_now_ms: now_ms,
             max_control_connections: u64::MAX,
             max_message_connections: u64::MAX,
             max_event_connections: u64::MAX,
             max_event_batches_per_connection: u64::MAX,
-            timer_base_now_ms: crate::runtime::current_unix_millis(),
+            timer_base_now_ms: now_ms,
         }
     }
 }

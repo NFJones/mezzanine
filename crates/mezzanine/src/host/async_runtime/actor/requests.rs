@@ -175,7 +175,11 @@ impl AsyncRuntimeSessionActor {
     pub(super) fn finish_raw_message_input(
         &mut self,
         continuation: super::message_custody::RawMessageContinuation,
-        result: crate::Result<(Vec<u8>, usize)>,
+        result: crate::Result<(
+            Vec<u8>,
+            usize,
+            Option<mez_agent::messaging::MessageSequence>,
+        )>,
     ) {
         let now_ms = continuation.observation_now_ms();
         let super::message_custody::RawMessageContinuation {
@@ -186,12 +190,13 @@ impl AsyncRuntimeSessionActor {
             previous_lifecycle_state,
             ..
         } = continuation;
-        let mut result = result.and_then(|(output, consumed)| {
+        let mut result = result.and_then(|(output, consumed, last_delivery_sequence)| {
             self.queue_deferred_pane_io_side_effects_from_service()?;
             self.queue_peer_message_delivery_timer_if_needed(now_ms)?;
             Ok(AsyncMessageInputResult {
                 output,
                 consumed,
+                last_delivery_sequence,
                 connection: connection.clone(),
             })
         });
@@ -1171,13 +1176,32 @@ impl AsyncRuntimeSessionActor {
             }
             AsyncRuntimeRequest::MessageFanoutReadyFor {
                 recipient,
+                written_through,
                 now_ms,
                 limit,
                 reply,
             } => {
+                if let Some(sequence) = written_through {
+                    match self
+                        .service
+                        .message_service()
+                        .recipient_has_unsettled_written_prefix(&recipient, sequence)
+                    {
+                        Ok(true) => {
+                            let _ = reply.send(Ok(None));
+                            return false;
+                        }
+                        Err(error) => {
+                            let _ = reply.send(Err(error.into()));
+                            return false;
+                        }
+                        Ok(false) => {}
+                    }
+                }
                 self.message_fanout_request(recipient, now_ms, limit, reply);
                 false
             }
+            #[cfg(test)]
             AsyncRuntimeRequest::AcknowledgeMessageFanout { batch, reply } => {
                 self.acknowledge_message_fanout(batch, reply);
                 false
@@ -2545,8 +2569,11 @@ impl AsyncRuntimeSessionActor {
             }
             AsyncRuntimeRequest::HandleMessageInput { .. }
             | AsyncRuntimeRequest::RetireMessageConnection { .. }
-            | AsyncRuntimeRequest::MessageFanoutReadyFor { .. }
-            | AsyncRuntimeRequest::AcknowledgeMessageFanout { .. } => {
+            | AsyncRuntimeRequest::MessageFanoutReadyFor { .. } => {
+                unreachable!("MMP is handled before async request dispatch")
+            }
+            #[cfg(test)]
+            AsyncRuntimeRequest::AcknowledgeMessageFanout { .. } => {
                 unreachable!("MMP is handled before async request dispatch")
             }
             #[cfg(test)]

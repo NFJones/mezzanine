@@ -7,7 +7,8 @@ use crate::error::{MezError, Result};
 use crate::protocol::framing::{ProtocolFrame, decode_frame, encode_frame};
 
 use mez_agent::messaging::{
-    MMP_CONTENT_TYPE, MessageConnection, MessageService, dispatch_mmp_body,
+    MMP_CONTENT_TYPE, MessageConnection, MessageSequence, MessageService,
+    dispatch_mmp_body_with_delivery,
 };
 
 /// Runs the encode mmp body operation for this subsystem.
@@ -37,6 +38,7 @@ pub fn decode_mmp_frame(input: &[u8], max_content_length: usize) -> Result<(Stri
 /// The function keeps parsing, state changes, and error propagation in
 /// the owning module so callers receive typed results instead of relying
 /// on duplicated control-flow logic.
+#[cfg(test)]
 pub fn handle_mmp_frame(
     input: &[u8],
     max_content_length: usize,
@@ -44,7 +46,24 @@ pub fn handle_mmp_frame(
     connection: &mut MessageConnection,
     now_ms: u64,
 ) -> Result<(Vec<u8>, usize)> {
+    let (output, consumed, _) =
+        handle_mmp_frame_with_delivery(input, max_content_length, service, connection, now_ms)?;
+    Ok((output, consumed))
+}
+
+/// Dispatches one frame and returns the last selected delivery sequence, if any.
+pub(crate) fn handle_mmp_frame_with_delivery(
+    input: &[u8],
+    max_content_length: usize,
+    service: &mut MessageService,
+    connection: &mut MessageConnection,
+    now_ms: u64,
+) -> Result<(Vec<u8>, usize, Option<MessageSequence>)> {
     let (body, consumed) = decode_mmp_frame(input, max_content_length)?;
-    let response = dispatch_mmp_body(&body, service, connection, now_ms);
-    Ok((encode_mmp_body(&response), consumed))
+    let response = dispatch_mmp_body_with_delivery(&body, service, connection, now_ms);
+    Ok((
+        encode_mmp_body(&response.body),
+        consumed,
+        response.last_delivery_sequence,
+    ))
 }

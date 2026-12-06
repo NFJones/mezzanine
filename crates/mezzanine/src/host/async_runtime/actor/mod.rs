@@ -14,17 +14,17 @@ use super::{
     AttachedClientStepApplication, AttachedTerminalClientStepPlan, AttachedTerminalOutputModes,
     ClientClipboardRouteCleanup, ClientClipboardRouteLease, ClientEvent, ClientId, ClientState,
     ClientStatusLine, ClientViewRole, ControlConnectionState, DEFAULT_ASYNC_IDLE_CLEANUP_INTERVAL,
-    DeliveryCursor, FanoutBatch, MessageConnection, MezError, Notify, PaneEvent, PersistenceEvent,
-    RenderInvalidationReason, Result, RuntimeAgentProviderDispatch,
-    RuntimeApprovedExternalActionDispatch, RuntimeApprovedExternalActionOutcome, RuntimeEvent,
-    RuntimeEventBatch, RuntimeEventIngressReport, RuntimeEventWakeup, RuntimeLifecycleState,
-    RuntimeSessionService, RuntimeSideEffect, RuntimeSnapshotControlAsyncOutcome,
-    RuntimeSnapshotControlAsyncWork, RuntimeSnapshotControlAsyncWorkKind, RuntimeTimerKey,
-    RuntimeTimerKind, RuntimeTransition, ShutdownEvent, Size, TerminalClientLoopConfig, TimerEvent,
-    VecDeque, compose_client_presentation_with_styles, mpsc, oneshot, watch,
+    MessageConnection, MezError, Notify, PaneEvent, PersistenceEvent, RenderInvalidationReason,
+    Result, RuntimeAgentProviderDispatch, RuntimeApprovedExternalActionDispatch,
+    RuntimeApprovedExternalActionOutcome, RuntimeEvent, RuntimeEventBatch,
+    RuntimeEventIngressReport, RuntimeEventWakeup, RuntimeLifecycleState, RuntimeSessionService,
+    RuntimeSideEffect, RuntimeSnapshotControlAsyncOutcome, RuntimeSnapshotControlAsyncWork,
+    RuntimeSnapshotControlAsyncWorkKind, RuntimeTimerKey, RuntimeTimerKind, RuntimeTransition,
+    ShutdownEvent, Size, TerminalClientLoopConfig, TimerEvent, VecDeque,
+    compose_client_presentation_with_styles, mpsc, oneshot, watch,
 };
 #[cfg(test)]
-use super::{RenderedClientView, RuntimeAgentProviderTask};
+use super::{DeliveryCursor, FanoutBatch, RenderedClientView, RuntimeAgentProviderTask};
 use crate::control::{decode_control_frame, encode_control_body};
 use crate::integrations::agent::provider::{
     provider_error_retry_class_from_parts, provider_event_error_from_parts,

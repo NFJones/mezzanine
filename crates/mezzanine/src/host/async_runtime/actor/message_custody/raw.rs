@@ -156,7 +156,7 @@ impl AsyncRuntimeSessionActor {
         let RawPreparation::Request(request) = prepared else {
             if let RawPreparation::Reply(body) = prepared {
                 let consumed = raw.consumed;
-                self.finish_raw_message_input(raw, Ok((encode_mmp_body(&body), consumed)));
+                self.finish_raw_message_input(raw, Ok((encode_mmp_body(&body), consumed, None)));
             }
             return;
         };
@@ -267,6 +267,6 @@ impl AsyncRuntimeSessionActor {
             RawCompletion::Rejected(error) => mmp_storage_error_response(&error),
         };
         let consumed = raw.consumed;
-        self.finish_raw_message_input(raw, Ok((encode_mmp_body(&body), consumed)));
+        self.finish_raw_message_input(raw, Ok((encode_mmp_body(&body), consumed, None)));
     }
 }

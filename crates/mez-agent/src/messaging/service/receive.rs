@@ -28,6 +28,9 @@ pub(super) struct ReceiveSelectionFilter<'a> {
     pub(super) include_committed: bool,
     /// Live native fanout skips canonically committed input awaiting its cursor.
     pub(super) native_commits: Option<&'a HashSet<(AgentId, MessageSequence)>>,
+    /// A socket receive must not extend the cumulative ACK range past an
+    /// earlier offer that has expired but has not reached a terminal state.
+    pub(super) hold_expired_offers: bool,
 }
 
 impl MessageService {
@@ -37,6 +40,39 @@ impl MessageService {
         cursor: &DeliveryCursor,
         now_ms: u64,
         limit: usize,
+    ) -> Result<DeliveryBatch> {
+        self.receive_after_with_filter(cursor, now_ms, limit, ReceiveSelectionFilter::default())
+    }
+
+    /// Selects the explicit transport response without extending ACK authority
+    /// across a previously offered occurrence awaiting expiry settlement.
+    pub(in crate::messaging) fn receive_transport_subscribed(
+        &self,
+        recipient: &AgentId,
+        now_ms: u64,
+        limit: usize,
+    ) -> Result<DeliveryBatch> {
+        let cursor = self
+            .subscriptions
+            .get(recipient)
+            .ok_or_else(|| MessageError::forbidden("agent has no delivery subscription"))?;
+        self.receive_after_with_filter(
+            cursor,
+            now_ms,
+            limit,
+            ReceiveSelectionFilter {
+                hold_expired_offers: true,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn receive_after_with_filter(
+        &self,
+        cursor: &DeliveryCursor,
+        now_ms: u64,
+        limit: usize,
+        filter: ReceiveSelectionFilter<'_>,
     ) -> Result<DeliveryBatch> {
         let now_ms = self.custody_now(now_ms)?;
         let identity = self.registered.get(&cursor.recipient).ok_or_else(|| {
@@ -48,14 +84,8 @@ impl MessageService {
                 messages: Vec::new(),
             });
         }
-        let selection = self.receive_after_indexed(
-            cursor,
-            identity,
-            now_ms,
-            limit,
-            usize::MAX,
-            ReceiveSelectionFilter::default(),
-        );
+        let selection =
+            self.receive_after_indexed(cursor, identity, now_ms, limit, usize::MAX, filter);
         if selection.batch.messages.is_empty()
             && let Some(error) = selection.unavailable
         {
@@ -183,6 +213,21 @@ impl MessageService {
             let Some(queued) = self.queued_by_sequence.get(&sequence) else {
                 continue;
             };
+            if filter.hold_expired_offers
+                && expired(queued, now_ms)
+                && self.accepted_recipient(queued, &identity.agent_id)
+                && !self.recipient_is_terminal(queued, &identity.agent_id)
+                && !self.recipient_has_committed(queued, &identity.agent_id)
+            {
+                match super::offers::offered_at(queued, &identity.agent_id) {
+                    Ok(Some(_)) => break,
+                    Ok(None) => {}
+                    Err(error) => {
+                        unavailable = Some(error);
+                        break;
+                    }
+                }
+            }
             let message_bytes = queued.envelope.payload_bytes;
             if !expired(queued, now_ms)
                 && !self.acknowledgement_excludes(queued.sequence)

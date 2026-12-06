@@ -16,7 +16,9 @@
 use std::future::{Future, pending};
 
 use futures_util::FutureExt;
-use mez_agent::messaging::{DeliveryCursor, FanoutBatch, MessageError};
+use mez_agent::messaging::MessageError;
+#[cfg(test)]
+use mez_agent::messaging::{DeliveryCursor, FanoutBatch};
 
 mod actions;
 mod bridge;
@@ -130,7 +132,8 @@ enum AcknowledgementReply {
         receipt: Option<String>,
         _proof: mez_agent::messaging::MessageNativeInputCommit,
     },
-    /// Successful raw peer batch write awaiting canonical transport cursor.
+    /// Synthetic ACK observer used by storage fixtures.
+    #[cfg(test)]
     Fanout(oneshot::Sender<Result<DeliveryCursor>>),
     /// Explicit raw ACK frame awaiting its original connection cursor result.
     Raw(RawMessageContinuation),
@@ -1087,6 +1090,7 @@ impl AsyncRuntimeSessionActor {
                         .adopt_acknowledgement(self.service.message_service_mut())
                         .map(|cursor| {
                             match owner.parked_ack.take() {
+                                #[cfg(test)]
                                 Some(AcknowledgementReply::Fanout(reply)) => {
                                     let _ = reply.send(Ok(cursor));
                                 }
@@ -1110,6 +1114,7 @@ impl AsyncRuntimeSessionActor {
                         .adopt_acknowledgement(self.service.message_service_mut())
                         .map(|cursor| {
                             match owner.pending.take() {
+                                #[cfg(test)]
                                 Some(Pending::Acknowledgement(AcknowledgementReply::Fanout(
                                     reply,
                                 ))) => {
@@ -1469,10 +1474,10 @@ impl AsyncRuntimeSessionActor {
         self.dispatch_pending_agent_prompt_history();
     }
 
-    /// After the transport confirms its batch write, reserve the original cursor
-    /// and defer success until the physical ACK and canonical adoption complete.
+    /// Exercise the storage worker with an explicit fixture acknowledgement.
     /// Busy/opening errors issue nothing; duplicate ACKs stay inert. No batch
     /// payload is retained by the pending reply or copied into an actor queue.
+    #[cfg(test)]
     pub(super) fn acknowledge_message_fanout(
         &mut self,
         batch: FanoutBatch,

@@ -919,9 +919,15 @@ impl AsyncRuntimeSessionActor {
                     return Ok(RuntimeTransition::default());
                 }
                 self.timers.peer_message_delivery = None;
-                self.reset_native_message_input_scan();
-                self.service
-                    .apply_peer_message_delivery_timer(timer.now_ms, timer.key.generation)
+                let transition = self
+                    .service
+                    .apply_peer_message_delivery_timer(timer.now_ms, timer.key.generation)?;
+                if transition.applied {
+                    self.notify_message_delivery();
+                } else {
+                    self.reset_native_message_input_scan();
+                }
+                Ok(transition)
             }
             RuntimeTimerKind::ProviderRetry => {
                 if self.timers.provider_retry.get(timer.key.owner_id.as_str()) != Some(&timer.key) {

@@ -62,6 +62,44 @@ impl MessageService {
         })
     }
 
+    /// Checks the full written prefix without offering mail or committing a cursor.
+    /// Only a recorded terminal outcome or application commit clears a slot.
+    /// Elapsed TTL alone does not exclude it from a later cumulative ACK.
+    pub fn recipient_has_unsettled_written_prefix(
+        &self,
+        recipient: &AgentId,
+        through: MessageSequence,
+    ) -> Result<bool> {
+        let cursor = self
+            .subscriptions
+            .get(recipient)
+            .ok_or_else(|| MessageError::forbidden("agent has no delivery subscription"))?;
+        if cursor.last_sequence >= through {
+            return Ok(false);
+        }
+        for (_, row) in self.pending.range((
+            std::ops::Bound::Excluded(cursor.last_sequence),
+            std::ops::Bound::Included(through),
+        )) {
+            if !self.accepted_recipient(row, recipient) {
+                continue;
+            }
+            let index = row
+                .recipient_bindings
+                .iter()
+                .position(|(id, _)| id == recipient)
+                .ok_or_else(unavailable)?;
+            let acknowledged = row.acknowledged.lock().map_err(|_| unavailable())?;
+            let terminal = row.terminal.lock().map_err(|_| unavailable())?;
+            if !*acknowledged.get(index).ok_or_else(unavailable)?
+                && terminal.get(index).ok_or_else(unavailable)?.is_none()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Reports whether finite actor maintenance remains necessary. Future TTL
     /// boundaries, exact recipient retirement and unconsumed terminal horizons
     /// keep maintenance eligible; ordinary offline mail without TTL does not.

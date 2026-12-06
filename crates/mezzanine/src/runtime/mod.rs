@@ -91,9 +91,9 @@ use crate::protocol::event::encode_event_notification;
 use crate::protocol::event::{
     EventAudience, EventKind, EventLog, EventVisibility, VisibleEvent, event_type_name,
 };
+use crate::protocol::message::decode_mmp_frame;
 #[cfg(test)]
 use crate::protocol::message::encode_mmp_body;
-use crate::protocol::message::{decode_mmp_frame, handle_mmp_frame};
 use crate::security::audit::{AuditActor, AuditDeferredWrite, AuditLog, AuditRecord};
 use crate::security::auth::AuthStore;
 use crate::security::project::{

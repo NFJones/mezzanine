@@ -1038,7 +1038,6 @@ copied data, charging 128 bytes plus message-ID and recipient-ID lengths per
 record. Each individual record must fit at acceptance. A query stops before
 cloning the next over-budget result; exact consumption permits later batches to
 progress without payload disclosure or changed ownership.
-The socket write-versus-application-commit limitation below remains unchanged.
 
 `recipient` is an object with exactly one supported selector: `agent_id`,
 `pane_id`, `window_id`, `role`, `capability`, `group`, or `session: true`.
@@ -1097,13 +1096,17 @@ recipients continue. The timer retries under current trust and policy without
 resending the message or advancing the blocked recipient's cursor. The original
 expiry and recipient identity still apply; repairing a file does not grant trust.
 
-The current automatic fanout path, however, advances its server-side
-cursor after writing a delivery frame rather than after a recipient `ack`.
-This is a known implementation conformance gap against the normative
-at-least-once requirement in `SPEC.md`: automatic fanout is currently
-connection-oriented best effort. A disconnect after the server write but
-before application consumption can lose that unconsumed delivery. Integrators
-must not treat the current automatic fanout path as an end-to-end receipt.
+Writing a socket frame does not advance the subscription cursor. The recipient
+sends `ack` after committing the received input in its application. Automatic
+fanout waits for the written prefix to settle through acknowledgement or a
+recorded terminal outcome. Explicit receive can offer the same pending input
+again, so clients must deduplicate by message ID. A write that stalls for five
+seconds closes that connection rather than retrying a possibly partial frame.
+
+Raw socket disconnect still retires the registration; a fresh `hello` cannot
+resume it or inherit its unacknowledged mail. These application acknowledgements
+do not provide reconnect or restart delivery, or prove that the recipient
+completed the requested work.
 
 The sender receives an `ack` with `message_id`, `queued_recipients`, and
 `status` when a message is accepted for delivery. A recipient's cursor-advance
@@ -1267,14 +1270,13 @@ returning the original allocation can recover without another record or write.
 This does not grant authority from a matching owner label or implement actor
 registry/supervisor, ingress, full control headroom or restart folding.
 
-An internal actor ACK adapter now retains the registered root and original reply,
-polling actual joins both under busy ingress and while idle. After the raw
-transport confirms its batch write, this path reserves the original cursor and
-replies only after the ACK record commits and the actor adopts it. A cancelled
-reply observer cannot discard the job; a busy lane issues nothing and a settled
-duplicate writes no extra record. A completed socket write does not prove peer
-reading/action execution or native context commit. Native delivery still needs
-its separate canonical input/dedup boundary.
+An internal actor ACK adapter retains the registered root and original reply,
+polling actual joins both under busy ingress and while idle. A qualified ACK
+reserves the original cursor and replies only after the ACK record commits and
+the actor adopts it. A cancelled reply observer cannot discard the job; a busy
+lane issues nothing and a settled duplicate writes no extra record. A completed
+socket write alone does not request an ACK. Native delivery still needs its
+separate canonical input/dedup boundary.
 
 Graceful shutdown closes actor admission and retains the service/root through
 issued ACK settlement, including storage retries and cancelled shutdown observers.

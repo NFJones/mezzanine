@@ -39,6 +39,43 @@ pub fn dispatch_mmp_body(
     connection: &mut MessageConnection,
     now_ms: u64,
 ) -> String {
+    dispatch_mmp_body_with_delivery(body, service, connection, now_ms).body
+}
+
+/// Encoded response and its delivery selection, before any transport write.
+pub struct MmpDispatchReply {
+    pub body: String,
+    pub last_delivery_sequence: Option<MessageSequence>,
+}
+
+/// Dispatches a request and carries the last selected delivery out of band.
+pub fn dispatch_mmp_body_with_delivery(
+    body: &str,
+    service: &mut MessageService,
+    connection: &mut MessageConnection,
+    now_ms: u64,
+) -> MmpDispatchReply {
+    let mut last_delivery_sequence = None;
+    let body = dispatch_mmp_reply_body(
+        body,
+        service,
+        connection,
+        now_ms,
+        &mut last_delivery_sequence,
+    );
+    MmpDispatchReply {
+        body,
+        last_delivery_sequence,
+    }
+}
+
+fn dispatch_mmp_reply_body(
+    body: &str,
+    service: &mut MessageService,
+    connection: &mut MessageConnection,
+    now_ms: u64,
+    last_delivery_sequence: &mut Option<MessageSequence>,
+) -> String {
     if let Some(protocol) = top_level_json_string_field(body, "protocol")
         && protocol != MMP_PROTOCOL
     {
@@ -49,7 +86,7 @@ pub fn dispatch_mmp_body(
             "rejected",
         );
     }
-    match dispatch_mmp_body_result(body, service, connection, now_ms) {
+    match dispatch_mmp_body_result(body, service, connection, now_ms, last_delivery_sequence) {
         Ok(response) => response,
         Err(error) => mmp_storage_error_response(&error),
     }
@@ -65,6 +102,7 @@ fn dispatch_mmp_body_result(
     service: &mut MessageService,
     connection: &mut MessageConnection,
     now_ms: u64,
+    last_delivery_sequence: &mut Option<MessageSequence>,
 ) -> Result<String> {
     let message_type = request_message_type(body)?;
 
@@ -170,16 +208,13 @@ fn dispatch_mmp_body_result(
                 connection.delivery_cursor = Some(service.subscribe(&agent_id)?);
             }
             let limit = optional_message_usize_field(body, "limit")?.unwrap_or(100);
-            let batch = service.receive_subscribed(&agent_id, now_ms, limit)?;
+            let batch = service.receive_transport_subscribed(&agent_id, now_ms, limit)?;
+            *last_delivery_sequence = batch.messages.last().map(|message| message.sequence);
             Ok(delivery_batch_json(&batch))
         }
         "ack" => {
             let agent_id = require_registered_connection(connection)?.clone();
-            let sequence = json_number_field(body, "sequence")
-                .or_else(|| json_number_field(body, "last_sequence"))
-                .ok_or_else(|| MessageError::invalid_args("ack requires sequence"))?
-                .parse::<MessageSequence>()
-                .map_err(|_| MessageError::invalid_args("ack sequence is invalid"))?;
+            let sequence = acknowledgement_sequence(body)?;
             let cursor = service.advance_subscription(&agent_id, sequence)?;
             connection.delivery_cursor = Some(cursor.clone());
             Ok(mmp_acknowledgement_response(&cursor))
@@ -200,6 +235,23 @@ fn request_message_type(body: &str) -> Result<String> {
         .ok_or_else(|| MessageError::invalid_args("MMP envelope requires type"))?;
     validate_message_type(&message_type)?;
     Ok(message_type)
+}
+
+fn acknowledgement_sequence(body: &str) -> Result<MessageSequence> {
+    json_number_field(body, "sequence")
+        .or_else(|| json_number_field(body, "last_sequence"))
+        .ok_or_else(|| MessageError::invalid_args("ack requires sequence"))?
+        .parse::<MessageSequence>()
+        .map_err(|_| MessageError::invalid_args("ack sequence is invalid"))
+}
+
+/// Identifies explicit ACK requests using the same parser as both dispatchers.
+/// The result is only a sequence; the caller must still qualify the recipient.
+pub fn mmp_acknowledgement_request_sequence(body: &str) -> Result<Option<MessageSequence>> {
+    match request_message_type(body)?.as_str() {
+        "ack" => acknowledgement_sequence(body).map(Some),
+        _ => Ok(None),
+    }
 }
 
 /// Runs the parse transport envelope operation for this subsystem.

@@ -161,6 +161,62 @@ fn terminal_retirement_is_exact_reserved_and_consumable_after_restore() {
     }
 }
 
+/// Expiry of the last written occurrence does not settle an earlier live one.
+#[test]
+fn written_prefix_waits_for_earlier_live_occurrence_after_endpoint_expiry() {
+    let mut expanded = MessageService::with_limits(8, 4096);
+    let source = expanded.register_agent(None, None, "sender", vec![]);
+    let recipient = expanded
+        .register_agent(None, None, "target", vec![])
+        .agent_id;
+    expanded.subscribe(&recipient).unwrap();
+    let first = Envelope {
+        protocol: MMP_PROTOCOL,
+        id: "first".into(),
+        message_type: "send".into(),
+        time: "fixture".into(),
+        sender: source.clone(),
+        recipient: Recipient::Agent(recipient.clone()),
+        correlation_id: None,
+        ttl_ms: None,
+        content_type: "text/plain".into(),
+        payload: "original payload".into(),
+        extension_fields: vec![],
+    };
+    let mut last = first.clone();
+    last.id = "short-lived-endpoint".into();
+    last.ttl_ms = Some(5);
+    for mail in [first, last] {
+        expanded
+            .accept_at_with_scope(&source.agent_id, mail, MessageScope::Session, 10)
+            .unwrap();
+    }
+    let written = expanded.receive_subscribed(&recipient, 11, 2).unwrap();
+    assert_eq!(written.messages.len(), 2);
+    let first = written.messages[0].sequence;
+    let last = written.messages[1].sequence;
+    assert_eq!(expanded.settle_delivery_outcomes_at(16).unwrap(), 1);
+    assert!(
+        expanded
+            .recipient_has_unsettled_written_prefix(&recipient, last)
+            .unwrap()
+    );
+    assert_eq!(
+        expanded.subscription(&recipient).unwrap().last_sequence,
+        written.cursor.last_sequence
+    );
+    expanded.advance_subscription(&recipient, first).unwrap();
+    assert!(
+        !expanded
+            .recipient_has_unsettled_written_prefix(&recipient, last)
+            .unwrap()
+    );
+    let outcomes = expanded.delivery_outcomes_for(&source.agent_id, 2).unwrap();
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].sequence, last);
+    assert_eq!(outcomes[0].reason, DeliveryTerminalReason::Expired);
+}
+
 /// Expiry uses the established strict TTL boundary, pre-reserved slots and a
 /// ten-minute first-observation horizon. Presence changes are not retirement;
 /// rollback cannot revive mail or renew the horizon. Fully offered but not

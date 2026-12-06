@@ -17,6 +17,7 @@ fn async_runtime_daemon_default_timer_clock_matches_runtime_deadlines() {
         "default timer base must be a current Unix-millisecond timestamp: before={before} base={} after={after}",
         config.timer_base_now_ms
     );
+    assert_eq!(config.message_base_now_ms, config.timer_base_now_ms);
 }
 
 /// Verifies that timer side effects are consumed by the timer worker rather

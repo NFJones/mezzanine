@@ -613,6 +613,177 @@ async fn read_replacement_welcome(stream: &mut UnixStream) -> String {
     body
 }
 
+/// An offer does not pause the original TTL. An explicit receive on the same
+/// socket must stop including it after elapsed time, even without an ACK.
+#[tokio::test(flavor = "current_thread")]
+async fn async_message_listener_receive_expires_original_offer_during_idle() {
+    use crate::protocol::message::encode_mmp_body;
+    use tokio::io::AsyncWriteExt;
+
+    let path =
+        std::env::temp_dir().join(format!("mez-mmp-ttl-{:016x}.sock", rand::random::<u64>(),));
+    let listener = UnixListener::bind(&path).unwrap();
+    let mut service = test_service();
+    let sender = service
+        .message_service_mut()
+        .register_agent(None, None, "sender", Vec::new());
+    let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
+        .build()
+        .unwrap();
+    let client = async {
+        let mut peer = UnixStream::connect(&path).await.unwrap();
+        peer.write_all(&encode_mmp_body(
+            r#"{"protocol":"mmp/1","type":"hello","role":"ttl-recipient"}"#,
+        ))
+        .await
+        .unwrap();
+        let welcome: serde_json::Value =
+            serde_json::from_str(&read_replacement_welcome(&mut peer).await).unwrap();
+        let recipient = welcome["identity"]["agent_id"].as_str().unwrap();
+        let send = format!(
+            r#"{{"protocol":"mmp/1","type":"send","id":"ttl-original","time":"message:test","sender":{{"agent_id":"{}","role":"sender"}},"recipient":{{"agent_id":"{recipient}"}},"scope":"session","correlation_id":null,"ttl_ms":500,"content_type":"text/plain; charset=utf-8","payload":"original"}}"#,
+            sender.agent_id,
+        );
+        let accepted = handle
+            .handle_message_input(
+                encode_mmp_body(&send),
+                4096,
+                MessageConnection {
+                    agent_id: Some(sender.agent_id.clone()),
+                    delivery_cursor: None,
+                },
+                10,
+            )
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8(accepted.output)
+                .unwrap()
+                .contains(r#""status":"accepted""#)
+        );
+        let offer: serde_json::Value =
+            serde_json::from_str(&read_listener_response(&mut peer).await).unwrap();
+        assert_eq!(offer["messages"][0]["envelope"]["id"], "ttl-original");
+        let original_sequence = offer["messages"][0]["sequence"].as_u64().unwrap();
+
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::resume();
+        peer.write_all(&encode_mmp_body(
+            r#"{"protocol":"mmp/1","type":"transport/receive","limit":1}"#,
+        ))
+        .await
+        .unwrap();
+        let response: serde_json::Value =
+            serde_json::from_str(&read_listener_response(&mut peer).await).unwrap();
+        assert_eq!(response["type"], "deliver");
+        assert!(response["messages"].as_array().unwrap().is_empty());
+
+        let later = send
+            .replace("ttl-original", "ttl-successor")
+            .replace("\"ttl_ms\":500", "\"ttl_ms\":null");
+        let accepted = handle
+            .handle_message_input(
+                encode_mmp_body(&later),
+                4096,
+                MessageConnection {
+                    agent_id: Some(sender.agent_id.clone()),
+                    delivery_cursor: None,
+                },
+                1_010,
+            )
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8(accepted.output)
+                .unwrap()
+                .contains(r#""status":"accepted""#)
+        );
+
+        // Until the original timer records a terminal outcome, passing time
+        // must not expose a successor whose cumulative ACK would cover it.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), peer.readable())
+                .await
+                .is_err()
+        );
+        peer.write_all(&encode_mmp_body(
+            r#"{"protocol":"mmp/1","type":"transport/receive","limit":1}"#,
+        ))
+        .await
+        .unwrap();
+        let response: serde_json::Value =
+            serde_json::from_str(&read_listener_response(&mut peer).await).unwrap();
+        assert_eq!(response["type"], "deliver");
+        assert!(response["messages"].as_array().unwrap().is_empty());
+        let key = handle
+            .drain_timer_side_effects(64)
+            .await
+            .unwrap()
+            .into_iter()
+            .find_map(|effect| match effect {
+                RuntimeSideEffect::ScheduleTimer { key, .. }
+                    if key.kind == crate::runtime::RuntimeTimerKind::PeerMessageDelivery =>
+                {
+                    Some(key)
+                }
+                _ => None,
+            })
+            .expect("original acceptance must schedule expiry maintenance");
+        let mut batch = RuntimeEventBatch::new();
+        batch.push(RuntimeEvent::Timer(crate::runtime::TimerEvent {
+            key,
+            now_ms: 1_010,
+        }));
+        assert_eq!(
+            handle.submit_runtime_events(batch).await.unwrap().applied,
+            1
+        );
+        let offer: serde_json::Value =
+            serde_json::from_str(&read_listener_response(&mut peer).await).unwrap();
+        assert_eq!(offer["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(offer["messages"][0]["envelope"]["id"], "ttl-successor");
+        let sequence = offer["messages"][0]["sequence"].as_u64().unwrap();
+        let ack = serde_json::json!({"protocol":"mmp/1","type":"ack","sequence":sequence});
+        peer.write_all(&encode_mmp_body(&ack.to_string()))
+            .await
+            .unwrap();
+        let committed: serde_json::Value =
+            serde_json::from_str(&read_listener_response(&mut peer).await).unwrap();
+        assert_eq!(committed["last_sequence"], sequence);
+        (original_sequence, recipient.to_owned())
+    };
+    let server = async {
+        let result = serve_async_runtime_message_listener_concurrent(
+            &listener,
+            &handle,
+            AsyncRuntimeMessageConnectionConfig::new(4096, 1).unwrap(),
+            10,
+            1,
+            |accepted, _| accepted >= 1,
+        )
+        .await;
+        handle.shutdown().await.unwrap();
+        result
+    };
+    let ((sequence, recipient), served, exit) = tokio::join!(client, server, actor.run());
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(served.unwrap(), 1);
+    let outcomes = exit
+        .service
+        .message_service()
+        .delivery_outcomes_for(&sender.agent_id, 10)
+        .unwrap();
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].message_id, "ttl-original");
+    assert_eq!(outcomes[0].sequence, sequence);
+    assert_eq!(outcomes[0].recipient.recipient, recipient);
+    assert_eq!(
+        outcomes[0].reason,
+        mez_agent::messaging::DeliveryTerminalReason::Expired
+    );
+}
+
 /// Valid raw objective updates must not turn disconnect or repeated hello into
 /// critical actor/listener failure. Two sent versions and a third unsent current
 /// objective retain exact canonical mail/receipts through production cleanup;
@@ -902,10 +1073,21 @@ async fn async_message_listener_final_drain_actor_loss_is_critical() {
 /// cursor and retained acceptance record survive while a replacement says hello.
 #[tokio::test(flavor = "current_thread")]
 async fn async_message_listener_fanout_failure_reuses_exact_capacity() {
+    qualify_listener_fanout_failure(false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn async_message_listener_fanout_deadline_reuses_exact_capacity() {
+    qualify_listener_fanout_failure(true).await;
+}
+
+async fn qualify_listener_fanout_failure(stall: bool) {
     use crate::protocol::message::encode_mmp_body;
-    use tokio::io::AsyncWriteExt;
-    let path =
-        std::env::temp_dir().join(format!("mez-mmp-fanout-reuse-{}.sock", std::process::id()));
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let path = std::env::temp_dir().join(format!(
+        "mez-mmp-fanout-{:016x}.sock",
+        rand::random::<u64>(),
+    ));
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).unwrap();
     let mut service = test_service();
@@ -929,17 +1111,27 @@ async fn async_message_listener_fanout_failure_reuses_exact_capacity() {
         ))
         .await
         .unwrap();
-        read_replacement_welcome(&mut peer).await;
-        let peer = peer.into_std().unwrap();
-        peer.shutdown(std::net::Shutdown::Read).unwrap();
+        let original_welcome: serde_json::Value =
+            serde_json::from_str(&read_replacement_welcome(&mut peer).await).unwrap();
+        let original_id = original_welcome["identity"]["agent_id"].as_str().unwrap();
+        if !stall {
+            let duplicate = peer.into_std().unwrap();
+            duplicate.shutdown(std::net::Shutdown::Read).unwrap();
+            peer = UnixStream::from_std(duplicate).unwrap();
+        }
+        let payload = if stall {
+            "x".repeat(768 * 1024)
+        } else {
+            "keep sibling mail".to_owned()
+        };
         let body = format!(
-            r#"{{"protocol":"mmp/1","type":"send","id":"listener-fanout","time":"message:test","sender":{{"agent_id":"{}","role":"sender"}},"recipient":{{"session":true}},"scope":"session","correlation_id":null,"ttl_ms":null,"content_type":"text/plain; charset=utf-8","payload":"keep sibling mail"}}"#,
+            r#"{{"protocol":"mmp/1","type":"send","id":"listener-fanout","time":"message:test","sender":{{"agent_id":"{}","role":"sender"}},"recipient":{{"session":true}},"scope":"session","correlation_id":null,"ttl_ms":null,"content_type":"text/plain; charset=utf-8","payload":"{payload}"}}"#,
             sender.agent_id
         );
         let result = handle
             .handle_message_input(
                 encode_mmp_body(&body),
-                4096,
+                1024 * 1024,
                 MessageConnection {
                     agent_id: Some(sender.agent_id.clone()),
                     delivery_cursor: None,
@@ -953,6 +1145,14 @@ async fn async_message_listener_fanout_failure_reuses_exact_capacity() {
                 .unwrap()
                 .contains(r#""status":"accepted""#)
         );
+        if stall {
+            // Establish actual frame progress, then leave the peer open
+            // without reading. It cannot free the only slot by disconnecting.
+            tokio::time::timeout(Duration::from_secs(2), peer.read_u8())
+                .await
+                .unwrap()
+                .unwrap();
+        }
         let mut replacement = UnixStream::connect(&path).await.unwrap();
         replacement
             .write_all(&encode_mmp_body(
@@ -960,9 +1160,40 @@ async fn async_message_listener_fanout_failure_reuses_exact_capacity() {
             ))
             .await
             .unwrap();
-        read_replacement_welcome(&mut replacement).await;
+        // The ordinary helper has a shorter budget than the write deadline.
+        tokio::time::timeout(Duration::from_secs(8), replacement.readable())
+            .await
+            .unwrap()
+            .unwrap();
+        let replacement_welcome: serde_json::Value =
+            serde_json::from_str(&read_replacement_welcome(&mut replacement).await).unwrap();
+        let replacement_id = replacement_welcome["identity"]["agent_id"]
+            .as_str()
+            .unwrap();
+        assert_ne!(replacement_id, original_id);
+        replacement
+            .write_all(&encode_mmp_body(
+                r#"{"protocol":"mmp/1","type":"transport/receive","limit":1}"#,
+            ))
+            .await
+            .unwrap();
+        let delivery: serde_json::Value =
+            serde_json::from_str(&read_listener_response(&mut replacement).await).unwrap();
+        assert_eq!(delivery["type"], "deliver");
+        assert!(delivery["messages"].as_array().unwrap().is_empty());
         assert!(handle.metrics().await.is_ok());
         replacement.shutdown().await.unwrap();
+        if stall {
+            let mut suffix = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), peer.read_to_end(&mut suffix))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                suffix.len() < payload.len(),
+                "the full delivery was written"
+            );
+        }
         drop(peer);
     };
     let server = async {
@@ -1460,7 +1691,244 @@ async fn async_message_connection_flushes_fanout_after_response_write() {
         .receive_subscribed(&target.agent_id, 12, usize::MAX)
         .unwrap();
 
-    assert!(remaining.messages.is_empty());
+    assert_eq!(
+        remaining.messages.len(),
+        1,
+        "a socket write is not an application ACK"
+    );
+    assert_eq!(remaining.messages[0].envelope.id, "m1");
+}
+
+/// Only the peer's cumulative ACK releases the next automatic offer.
+#[tokio::test(flavor = "current_thread")]
+async fn async_message_connection_application_ack_releases_next_offer() {
+    use crate::protocol::message::{decode_mmp_frame, encode_mmp_body};
+    use mez_agent::messaging::{Envelope, MessageScope, Recipient};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn read_body(stream: &mut UnixStream) -> serde_json::Value {
+        let mut bytes = Vec::new();
+        while bytes.len() < 4096 {
+            bytes.push(stream.read_u8().await.unwrap());
+            if let Ok((body, _)) = decode_mmp_frame(&bytes, 4096) {
+                return serde_json::from_str(&body).unwrap();
+            }
+        }
+        panic!("no complete bounded MMP frame");
+    }
+
+    let mut service = test_service();
+    let sender = service
+        .message_service_mut()
+        .register_agent(None, None, "sender", Vec::new());
+    let target = service
+        .message_service_mut()
+        .register_agent(None, None, "target", Vec::new());
+    let cursor = service
+        .message_service_mut()
+        .subscribe(&target.agent_id)
+        .unwrap();
+    let mut sequences = Vec::new();
+    for id in ["ack-first", "ack-second", "receive-third", "pending-fourth"] {
+        let accepted = service
+            .message_service_mut()
+            .accept_at_with_scope(
+                &sender.agent_id,
+                Envelope {
+                    protocol: "mmp/1",
+                    id: id.into(),
+                    message_type: "send".into(),
+                    time: "message:test".into(),
+                    sender: sender.clone(),
+                    recipient: Recipient::Agent(target.agent_id.clone()),
+                    correlation_id: None,
+                    ttl_ms: None,
+                    content_type: "text/plain; charset=utf-8".into(),
+                    payload: "original input".into(),
+                    extension_fields: Vec::new(),
+                },
+                MessageScope::Session,
+                10,
+            )
+            .unwrap();
+        sequences.push(accepted.sequence);
+    }
+    let mut connection = MessageConnection {
+        agent_id: Some(target.agent_id.clone()),
+        delivery_cursor: Some(cursor),
+    };
+    let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
+        .build()
+        .unwrap();
+    let (mut peer, mut socket) = UnixStream::pair().unwrap();
+    let client = async move {
+        let first = read_body(&mut peer).await;
+        assert_eq!(first["messages"][0]["sequence"], sequences[0]);
+        assert_eq!(first["messages"][0]["envelope"]["id"], "ack-first");
+        peer.write_all(&encode_mmp_body(
+            r#"{"protocol":"mmp/1","type":"heartbeat","id":"before-ack"}"#,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(read_body(&mut peer).await["message_id"], "before-ack");
+
+        let premature =
+            serde_json::json!({"protocol":"mmp/1","type":"ack","sequence":sequences[1]});
+        peer.write_all(&encode_mmp_body(&premature.to_string()))
+            .await
+            .unwrap();
+        let rejected = read_body(&mut peer).await;
+        assert_eq!(rejected["error"]["code"], "invalid_envelope", "{rejected}");
+
+        let ack = serde_json::json!({"protocol":"mmp/1","type":"ack","sequence":sequences[0]});
+        peer.write_all(&encode_mmp_body(&ack.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(read_body(&mut peer).await["last_sequence"], sequences[0]);
+        let second = read_body(&mut peer).await;
+        assert_eq!(second["messages"][0]["sequence"], sequences[1]);
+        assert_eq!(second["messages"][0]["envelope"]["id"], "ack-second");
+        peer.write_all(&encode_mmp_body(&ack.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(read_body(&mut peer).await["last_sequence"], sequences[0]);
+
+        // Explicit receive starts at the same committed cursor. Its written
+        // response can extend the offered prefix past the automatic batch.
+        peer.write_all(&encode_mmp_body(
+            r#"{"protocol":"mmp/1","type":"transport/receive","limit":2}"#,
+        ))
+        .await
+        .unwrap();
+        let receive = read_body(&mut peer).await;
+        let messages = receive["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["envelope"]["id"], "ack-second");
+        assert_eq!(messages[1]["sequence"], sequences[2]);
+        assert_eq!(messages[1]["envelope"]["id"], "receive-third");
+        let ack = serde_json::json!({"protocol":"mmp/1","type":"ack","sequence":sequences[2]});
+        peer.write_all(&encode_mmp_body(&ack.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(read_body(&mut peer).await["last_sequence"], sequences[2]);
+        let fourth = read_body(&mut peer).await;
+        assert_eq!(fourth["messages"][0]["sequence"], sequences[3]);
+        assert_eq!(fourth["messages"][0]["envelope"]["id"], "pending-fourth");
+    };
+    let server = async {
+        let result = serve_async_runtime_message_connection_loop(
+            &mut socket,
+            &handle,
+            &mut connection,
+            AsyncRuntimeMessageConnectionConfig::new(4096, 1).unwrap(),
+            |served| 11 + served,
+            |_, _| false,
+        )
+        .await;
+        handle.shutdown().await.unwrap();
+        assert_eq!(result.unwrap(), 6);
+    };
+    let ((), (), exit) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(client, server, actor.run())
+    })
+    .await
+    .unwrap();
+    let pending = exit
+        .service
+        .message_service()
+        .receive_subscribed(&target.agent_id, 20, 2)
+        .unwrap();
+    assert_eq!(pending.messages.len(), 1);
+    assert_eq!(pending.messages[0].envelope.id, "pending-fourth");
+}
+
+/// A successful ACK reply can cross a deadline before the next offer is chosen.
+#[tokio::test(flavor = "current_thread")]
+async fn async_message_connection_samples_expiry_after_ack_reply() {
+    use crate::protocol::message::{decode_mmp_frame, encode_mmp_body};
+    use mez_agent::messaging::{Envelope, MessageScope, Recipient};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut service = test_service();
+    let messages = service.message_service_mut();
+    let sender = messages.register_agent(None, None, "sender", Vec::new());
+    let target = messages.register_agent(None, None, "target", Vec::new());
+    let cursor = messages.subscribe(&target.agent_id).unwrap();
+    let mut sequences = Vec::new();
+    for (id, ttl_ms) in [("first", None), ("expires", Some(500)), ("live", None)] {
+        let accepted = messages
+            .accept_at_with_scope(
+                &sender.agent_id,
+                Envelope {
+                    protocol: "mmp/1",
+                    id: id.into(),
+                    message_type: "send".into(),
+                    time: "message:test".into(),
+                    sender: sender.clone(),
+                    recipient: Recipient::Agent(target.agent_id.clone()),
+                    correlation_id: None,
+                    ttl_ms,
+                    content_type: "text/plain".into(),
+                    payload: "fixture".into(),
+                    extension_fields: Vec::new(),
+                },
+                MessageScope::Session,
+                10,
+            )
+            .unwrap();
+        sequences.push(accepted.sequence);
+    }
+    let mut connection = MessageConnection {
+        agent_id: Some(target.agent_id),
+        delivery_cursor: Some(cursor),
+    };
+    let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
+        .build()
+        .unwrap();
+    let (mut peer, mut socket) = UnixStream::pair().unwrap();
+    let client = async {
+        let initial = read_listener_response(&mut peer).await;
+        let initial: serde_json::Value = serde_json::from_str(&initial).unwrap();
+        assert_eq!(initial["messages"][0]["sequence"], sequences[0]);
+        let ack = serde_json::json!({"protocol":"mmp/1","type":"ack","sequence":sequences[0]});
+        peer.write_all(&encode_mmp_body(&ack.to_string()))
+            .await
+            .unwrap();
+        let mut output = Vec::new();
+        peer.read_to_end(&mut output).await.unwrap();
+        let (reply, consumed) = decode_mmp_frame(&output, 4096).unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["last_sequence"], sequences[0]);
+        let (delivery, length) = decode_mmp_frame(&output[consumed..], 4096).unwrap();
+        let delivery: serde_json::Value = serde_json::from_str(&delivery).unwrap();
+        assert_eq!(delivery["messages"][0]["sequence"], sequences[2]);
+        assert_eq!(consumed + length, output.len());
+    };
+    let server = async {
+        let mut samples = 0;
+        let served = serve_async_runtime_message_connection_loop(
+            &mut socket,
+            &handle,
+            &mut connection,
+            AsyncRuntimeMessageConnectionConfig::new(4096, 1).unwrap(),
+            |_| {
+                // Initial offer and ACK handling are before expiry. Selection
+                // after writing the ACK reply must observe the later time.
+                samples += 1;
+                if samples <= 2 { 11 } else { 1_010 }
+            },
+            |served, _| served == 1,
+        )
+        .await;
+        drop(socket);
+        handle.shutdown().await.unwrap();
+        assert_eq!(served.unwrap(), 1);
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(client, server, actor.run());
+    })
+    .await
+    .unwrap();
 }
 
 /// Verifies async message connection notification flushes later fanout.
@@ -1471,8 +1939,6 @@ async fn async_message_connection_flushes_fanout_after_response_write() {
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn async_message_connection_notification_flushes_later_fanout() {
     use crate::protocol::message::{decode_mmp_frame, encode_mmp_body};
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     use tokio::io::AsyncReadExt;
@@ -1502,11 +1968,8 @@ async fn async_message_connection_notification_flushes_later_fanout() {
     let target_id = target.agent_id.clone();
     let sender_id = sender.agent_id.clone();
     let (mut client_stream, mut server_stream) = UnixStream::pair().unwrap();
-    let delivered = Arc::new(AtomicBool::new(false));
-    let client_delivered = delivered.clone();
-    let server_delivered = delivered.clone();
 
-    let client = async {
+    let client = async move {
         let mut output = Vec::new();
         timeout(Duration::from_secs(1), async {
             loop {
@@ -1525,7 +1988,6 @@ async fn async_message_connection_notification_flushes_later_fanout() {
         assert_eq!(consumed, output.len());
         assert!(deliver.contains(r#""type":"deliver""#));
         assert!(deliver.contains(r#""payload":"idle hello""#));
-        client_delivered.store(true, Ordering::SeqCst);
     };
     let producer = async move {
         advance(Duration::from_millis(10)).await;
@@ -1555,7 +2017,7 @@ async fn async_message_connection_notification_flushes_later_fanout() {
             &mut target_connection,
             AsyncRuntimeMessageConnectionConfig::new(4096, 100).unwrap(),
             |served| 20 + served,
-            |_served, _state| server_delivered.load(Ordering::SeqCst),
+            |_, _| false,
         )
         .await
         .unwrap();
@@ -1573,7 +2035,8 @@ async fn async_message_connection_notification_flushes_later_fanout() {
         .receive_subscribed(&target.agent_id, 21, usize::MAX)
         .unwrap();
 
-    assert!(remaining.messages.is_empty());
+    assert_eq!(remaining.messages.len(), 1);
+    assert_eq!(remaining.messages[0].envelope.id, "m-idle");
 }
 
 /// Verifies that an idle subscribed message connection wakes from the actor

@@ -11,7 +11,10 @@ mod framing;
 
 #[cfg(test)]
 pub use fanout::{MessageFanoutSink, flush_message_fanout, flush_message_fanout_for};
-pub use framing::{decode_mmp_frame, encode_mmp_body, handle_mmp_frame};
+#[cfg(test)]
+pub use framing::handle_mmp_frame;
+pub(crate) use framing::handle_mmp_frame_with_delivery;
+pub use framing::{decode_mmp_frame, encode_mmp_body};
 
 #[cfg(test)]
 mod tests;

@@ -16,7 +16,8 @@ mod types;
 mod validation;
 
 pub use dispatch::{
-    MmpStoragePreparation, MmpStorageRequest, dispatch_mmp_body, mmp_acceptance_response,
+    MmpDispatchReply, MmpStoragePreparation, MmpStorageRequest, dispatch_mmp_body,
+    dispatch_mmp_body_with_delivery, mmp_acceptance_response, mmp_acknowledgement_request_sequence,
     mmp_acknowledgement_response, mmp_storage_error_response, parse_mmp_storage_request,
 };
 pub use error::{MessageError, MessageErrorKind, Result};

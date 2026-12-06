@@ -5,14 +5,13 @@ use super::{
     AsyncMessageInputResult, AsyncRenderedClientFlush, AsyncRenderedClientFrame,
     AsyncRuntimeActorMetrics, AsyncTerminalClientConfigInput, AsyncTerminalClientConfigSnapshot,
     AttachedClientStepApplication, AttachedTerminalClientStepPlan, ClientId, ClientStatusLine,
-    ClientViewRole, ControlConnectionState, DeliveryCursor, FanoutBatch, MessageConnection,
-    PaneProcess, PaneResizeUpdate, RenderedClientView, Result, RuntimeAgentCompactionDispatch,
-    RuntimeAgentProviderDispatch, RuntimeAgentProviderTask, RuntimeAgentRememberDispatch,
-    RuntimeAgentSessionTitleDispatch, RuntimeApprovedExternalActionDispatch,
-    RuntimeApprovedExternalActionOutcome, RuntimeEventBatch, RuntimeEventIngressReport,
-    RuntimeEventWakeup, RuntimeLifecycleState, RuntimeProviderInfoRefreshOutcome,
-    RuntimeSideEffect, RuntimeSnapshotControlAsyncOutcome, RuntimeSnapshotControlAsyncWork, Size,
-    SnapshotRepository, TerminalClientLoopConfig, oneshot,
+    ClientViewRole, ControlConnectionState, MessageConnection, PaneProcess, PaneResizeUpdate,
+    RenderedClientView, Result, RuntimeAgentCompactionDispatch, RuntimeAgentProviderDispatch,
+    RuntimeAgentProviderTask, RuntimeAgentRememberDispatch, RuntimeAgentSessionTitleDispatch,
+    RuntimeApprovedExternalActionDispatch, RuntimeApprovedExternalActionOutcome, RuntimeEventBatch,
+    RuntimeEventIngressReport, RuntimeEventWakeup, RuntimeLifecycleState,
+    RuntimeProviderInfoRefreshOutcome, RuntimeSideEffect, RuntimeSnapshotControlAsyncOutcome,
+    RuntimeSnapshotControlAsyncWork, Size, SnapshotRepository, TerminalClientLoopConfig, oneshot,
 };
 use crate::runtime::PaneProcessInstance;
 use crate::runtime::RuntimeAgentPromptProviderInfoRefresh;
@@ -675,6 +674,9 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
         /// The field is part of structured state exchanged across this module
         /// boundary and should remain aligned with the owning type invariant.
         recipient: AgentId,
+        /// Last sequence written on this socket, if any. Unsettled offers
+        /// through this sequence hold automatic fanout.
+        written_through: Option<u64>,
         /// Stores the now ms value for this data structure.
         ///
         /// The field is part of structured state exchanged across this module
@@ -695,17 +697,18 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
     ///
     /// Callers use this variant to describe one explicit state or command path
     /// without relying on stringly typed status values.
+    #[cfg(test)]
     AcknowledgeMessageFanout {
         /// Stores the batch value for this data structure.
         ///
         /// The field is part of structured state exchanged across this module
         /// boundary and should remain aligned with the owning type invariant.
-        batch: FanoutBatch,
+        batch: mez_agent::messaging::FanoutBatch,
         /// Stores the reply value for this data structure.
         ///
         /// The field is part of structured state exchanged across this module
         /// boundary and should remain aligned with the owning type invariant.
-        reply: oneshot::Sender<Result<DeliveryCursor>>,
+        reply: oneshot::Sender<Result<mez_agent::messaging::DeliveryCursor>>,
     },
     /// Represents the Event Wakeups case for this enumeration.
     ///
@@ -2005,11 +2008,10 @@ impl AsyncRuntimeRequest {
             | Self::CompleteSnapshotControlInput { .. }
             | Self::CreateHostCheckpoint { .. } => Family::Control,
             #[cfg(test)]
-            Self::EventWakeups { .. } => Family::Message,
+            Self::EventWakeups { .. } | Self::AcknowledgeMessageFanout { .. } => Family::Message,
             Self::HandleMessageInput { .. }
             | Self::RetireMessageConnection { .. }
             | Self::MessageFanoutReadyFor { .. }
-            | Self::AcknowledgeMessageFanout { .. }
             | Self::EventWakeupsForClient { .. }
             | Self::RegisterClientClipboardRoute { .. }
             | Self::UnregisterClientClipboardRoute { .. }

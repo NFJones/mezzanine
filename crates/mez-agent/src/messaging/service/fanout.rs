@@ -88,6 +88,7 @@ impl MessageService {
                     through_sequence: None,
                     include_committed: false,
                     native_commits: Some(excluded_native_commits),
+                    hold_expired_offers: false,
                 },
             );
             self.fanout_diagnostics.sequence_lookups = self

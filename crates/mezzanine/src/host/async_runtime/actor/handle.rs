@@ -6,16 +6,16 @@ use super::{
     AsyncRuntimeRequestEnvelope, AsyncRuntimeSessionHandle, AsyncTerminalClientConfigInput,
     AsyncTerminalClientConfigSnapshot, AttachedClientStepApplication,
     AttachedTerminalClientStepPlan, ClientClipboardRouteCleanup, ClientClipboardRouteLease,
-    ClientId, ClientViewRole, ControlConnectionState, DeliveryCursor, FanoutBatch,
-    MessageConnection, MezError, PaneResizeUpdate, Result, RuntimeAgentProviderDispatch,
-    RuntimeApprovedExternalActionDispatch, RuntimeApprovedExternalActionOutcome, RuntimeEventBatch,
-    RuntimeEventIngressReport, RuntimeEventWakeup, RuntimeLifecycleState, RuntimeSideEffect, Size,
-    TerminalClientLoopConfig, oneshot, watch,
+    ClientId, ClientViewRole, ControlConnectionState, MessageConnection, MezError,
+    PaneResizeUpdate, Result, RuntimeAgentProviderDispatch, RuntimeApprovedExternalActionDispatch,
+    RuntimeApprovedExternalActionOutcome, RuntimeEventBatch, RuntimeEventIngressReport,
+    RuntimeEventWakeup, RuntimeLifecycleState, RuntimeSideEffect, Size, TerminalClientLoopConfig,
+    oneshot, watch,
 };
 #[cfg(test)]
 use super::{
-    AsyncRenderedClientFlush, ClientStatusLine, RenderedClientView, RuntimeAgentProviderTask,
-    RuntimeEventConnectionTable,
+    AsyncRenderedClientFlush, ClientStatusLine, DeliveryCursor, FanoutBatch, RenderedClientView,
+    RuntimeAgentProviderTask, RuntimeEventConnectionTable,
 };
 use crate::host::async_runtime::actor_types::AsyncClientRenderToken;
 use crate::runtime::MAX_RUNTIME_EVENT_BATCH_EVENTS;
@@ -652,14 +652,30 @@ impl AsyncRuntimeSessionHandle {
     /// The function keeps parsing, state changes, and error propagation in
     /// the owning module so callers receive typed results instead of relying
     /// on duplicated control-flow logic.
+    #[cfg(test)]
     pub async fn message_fanout_ready_for(
         &self,
         recipient: AgentId,
         now_ms: u64,
         limit: usize,
     ) -> Result<Option<AsyncMessageFanout>> {
+        self.message_fanout_after_written_prefix(recipient, None, now_ms, limit)
+            .await
+    }
+
+    /// Selects automatic socket fanout only after the previous written prefix
+    /// has settled by acknowledgement or recorded terminal outcome. This
+    /// request does not acknowledge mail.
+    pub(in crate::host::async_runtime) async fn message_fanout_after_written_prefix(
+        &self,
+        recipient: AgentId,
+        written_through: Option<u64>,
+        now_ms: u64,
+        limit: usize,
+    ) -> Result<Option<AsyncMessageFanout>> {
         self.request(|reply| AsyncRuntimeRequest::MessageFanoutReadyFor {
             recipient,
+            written_through,
             now_ms,
             limit,
             reply,
@@ -667,23 +683,18 @@ impl AsyncRuntimeSessionHandle {
         .await?
     }
 
-    /// Runs the acknowledge message fanout operation for this subsystem.
-    ///
-    /// The function keeps parsing, state changes, and error propagation in
-    /// the owning module so callers receive typed results instead of relying
-    /// on duplicated control-flow logic.
+    /// Exercises the internal storage ACK worker without a socket client.
+    #[cfg(test)]
     pub async fn acknowledge_message_fanout(&self, batch: FanoutBatch) -> Result<DeliveryCursor> {
         self.request(|reply| AsyncRuntimeRequest::AcknowledgeMessageFanout { batch, reply })
             .await?
     }
 
-    /// Runs the wait for message delivery operation for this subsystem.
-    ///
-    /// The function keeps parsing, state changes, and error propagation in
-    /// the owning module so callers receive typed results instead of relying
-    /// on duplicated control-flow logic.
-    pub async fn wait_for_message_delivery(&self) {
-        self.message_delivery_notify.notified().await;
+    /// Captures a delivery notification at creation, before the caller polls.
+    /// Socket loops create this future before asking the actor for ready mail,
+    /// so a broadcast during that request still triggers a fresh check.
+    pub fn wait_for_message_delivery(&self) -> impl Future<Output = ()> + '_ {
+        self.message_delivery_notify.notified()
     }
 
     /// Runs the wait for event delivery operation for this subsystem.

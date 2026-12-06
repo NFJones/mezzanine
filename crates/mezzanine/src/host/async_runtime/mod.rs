@@ -50,7 +50,9 @@ use crate::runtime::{
     RuntimeSnapshotControlAsyncWorkKind, authenticated_unix_peer_uid, current_effective_uid,
 };
 use mez_agent::AgentTurnLedger;
-use mez_agent::messaging::{DeliveryCursor, FanoutBatch, MessageConnection};
+#[cfg(test)]
+use mez_agent::messaging::DeliveryCursor;
+use mez_agent::messaging::{FanoutBatch, MessageConnection};
 use mez_core::ids::{AgentId, ClientId};
 use mez_mux::layout::Size;
 use mez_mux::presentation::compose_client_presentation_with_styles;

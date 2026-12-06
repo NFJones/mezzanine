@@ -17925,6 +17925,13 @@ requiring the recipient to send another request frame first. Implementations
 MAY use bounded polling, event notifications, or another local scheduling
 mechanism to wake writable recipient connections.
 
+Writing a delivery frame MUST NOT advance the recipient's acknowledgement
+cursor. The recipient MUST acknowledge only after application commit, and the
+transport MUST reject acknowledgement beyond the prefix written for that
+connection's recipient registration. Expiry or retirement is not application
+commit. A fresh registration MUST NOT inherit another registration's pending
+deliveries.
+
 Recipients MUST treat message `id` values as idempotency keys.
 
 Runtime-authored subagent `task_status` and `task_result` messages MUST include

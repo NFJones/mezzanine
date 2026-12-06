@@ -7,9 +7,11 @@
 
 use super::super::{
     AgentId, AuditActor, AuditRecord, MessageConnection, Result, RuntimeSessionService,
-    decode_mmp_frame, handle_mmp_frame, runtime_json_string_field,
+    decode_mmp_frame, runtime_json_string_field,
 };
 use super::protocol::{runtime_mmp_message_type, runtime_mmp_response_succeeded};
+use crate::protocol::message::handle_mmp_frame_with_delivery;
+use mez_agent::messaging::MessageSequence;
 
 impl RuntimeSessionService {
     /// Handles one message-protocol frame for a runtime-owned MMP connection.
@@ -19,13 +21,13 @@ impl RuntimeSessionService {
         max_content_length: usize,
         connection: &mut MessageConnection,
         now_ms: u64,
-    ) -> Result<(Vec<u8>, usize)> {
+    ) -> Result<(Vec<u8>, usize, Option<MessageSequence>)> {
         self.require_live()?;
         let decoded_body = decode_mmp_frame(input, max_content_length)
             .ok()
             .map(|(body, _)| body);
         let previous_agent_id = connection.agent_id.clone();
-        let (output, consumed) = handle_mmp_frame(
+        let (output, consumed, last_delivery_sequence) = handle_mmp_frame_with_delivery(
             input,
             max_content_length,
             self.control.message_service_mut(),
@@ -42,7 +44,7 @@ impl RuntimeSessionService {
             )?;
             self.deliver_pending_runtime_agent_messages(now_ms)?;
         }
-        Ok((output, consumed))
+        Ok((output, consumed, last_delivery_sequence))
     }
 
     /// Appends an audit record for message-protocol bridge identity changes.

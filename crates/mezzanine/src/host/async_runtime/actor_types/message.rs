@@ -12,6 +12,10 @@ use super::{
     MessageConnection, MezError, ProtocolFrameCodec, Result, RuntimeLifecycleState, StreamExt,
     UnixListener, UnixStream, encode_frame,
 };
+use crate::protocol::message::{decode_mmp_frame, encode_mmp_body};
+use mez_agent::messaging::{
+    MessageError, mmp_acknowledgement_request_sequence, mmp_storage_error_response,
+};
 
 /// Socket-local raw hello ownership published before the actor reply.
 struct RawMessageConnectionLease {
@@ -112,6 +116,27 @@ fn reap_message_connection(
     }
 }
 
+/// Bounds a single socket write. After timeout a partial frame may be visible
+/// to the peer, so the caller must close the stream rather than retry it.
+async fn write_message_frame(
+    stream: &mut UnixStream,
+    frame: &[u8],
+) -> std::result::Result<(), MessageConnectionFailure> {
+    const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+    tokio::time::timeout(WRITE_TIMEOUT, async {
+        stream.write_all(frame).await?;
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| {
+        MessageConnectionFailure::peer(
+            "write timeout",
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "MMP frame write timed out").into(),
+        )
+    })?
+    .map_err(|error| MessageConnectionFailure::peer("write", error.into()))
+}
+
 /// Serves one frame for direct fixture tests, preserving detailed errors and
 /// fixture-owned identities. The production listener uses the stateful loop.
 #[cfg(test)]
@@ -137,27 +162,31 @@ pub async fn serve_async_runtime_message_connection(
         .handle_message_input(input, max_content_length, connection.clone(), now_ms)
         .await?;
     *connection = result.connection;
-    framed.get_mut().write_all(&result.output).await?;
+    write_message_frame(framed.get_mut(), &result.output)
+        .await
+        .map_err(MessageConnectionFailure::into_error)?;
+    let mut offered_through = None;
     flush_async_message_fanout_for_connection(
         &mut framed,
         handle,
         connection,
+        &mut offered_through,
         now_ms,
         fanout_limit,
     )
     .await
     .map_err(MessageConnectionFailure::into_error)?;
-    framed.get_mut().flush().await?;
     Ok(result.consumed)
 }
 
-/// Writes a ready delivery once and acknowledges only after a successful write.
-/// Actor selection/ack failures remain critical; a failed peer write never
-/// advances the cursor and is never replayed here.
+/// Writes one offered batch without committing application consumption.
+/// Until the recipient acknowledges that prefix, ordinary delivery wakes
+/// must not resend it or select work behind it.
 async fn flush_async_message_fanout_for_connection(
     framed: &mut Framed<&mut UnixStream, ProtocolFrameCodec>,
     handle: &AsyncRuntimeSessionHandle,
     connection: &MessageConnection,
+    offered_through: &mut Option<u64>,
     now_ms: u64,
     fanout_limit: usize,
 ) -> std::result::Result<usize, MessageConnectionFailure> {
@@ -165,17 +194,16 @@ async fn flush_async_message_fanout_for_connection(
         return Ok(0);
     };
     let Some(fanout) = handle
-        .message_fanout_ready_for(agent_id, now_ms, fanout_limit)
+        .message_fanout_after_written_prefix(agent_id, *offered_through, now_ms, fanout_limit)
         .await?
     else {
         return Ok(0);
     };
-    framed
-        .get_mut()
-        .write_all(&fanout.frame)
-        .await
-        .map_err(|error| MessageConnectionFailure::peer("write", error.into()))?;
-    handle.acknowledge_message_fanout(fanout.batch).await?;
+    let last = fanout.batch.batch.messages.last().ok_or_else(|| {
+        MezError::invalid_state("nonempty message fanout lost its delivery sequence")
+    })?;
+    write_message_frame(framed.get_mut(), &fanout.frame).await?;
+    *offered_through = Some(last.sequence);
     Ok(fanout.messages)
 }
 
@@ -184,11 +212,11 @@ async fn flush_async_message_fanout_for_connection(
 fn validated_message_frame(
     frame: crate::protocol::framing::ProtocolFrame,
     max_content_length: usize,
-) -> std::result::Result<Vec<u8>, MessageConnectionFailure> {
+) -> std::result::Result<(Vec<u8>, String), MessageConnectionFailure> {
     let input = encode_frame(&frame);
-    crate::protocol::message::decode_mmp_frame(&input, max_content_length)
+    let (body, _) = decode_mmp_frame(&input, max_content_length)
         .map_err(|error| MessageConnectionFailure::peer("framing", error))?;
-    Ok(input)
+    Ok((input, body))
 }
 
 /// Serves stateful input and idle delivery until EOF or lifecycle stop. Peer
@@ -209,6 +237,7 @@ where
 {
     let (connection, owner) = connection_owner;
     let mut served = 0u64;
+    let mut offered_through = None;
     let mut framed = Framed::new(stream, ProtocolFrameCodec::new(config.max_content_length)?);
     let mut lifecycle = handle.lifecycle_state_watcher();
     loop {
@@ -216,22 +245,17 @@ where
         if should_stop(served, state) {
             return Ok(served);
         }
-        if connection.agent_id.is_some()
-            && flush_async_message_fanout_for_connection(
+        let delivery_wake = handle.wait_for_message_delivery();
+        if connection.agent_id.is_some() {
+            flush_async_message_fanout_for_connection(
                 &mut framed,
                 handle,
                 connection,
+                &mut offered_through,
                 now_ms(served),
                 config.fanout_limit,
             )
-            .await?
-                > 0
-        {
-            framed
-                .get_mut()
-                .flush()
-                .await
-                .map_err(|error| MessageConnectionFailure::peer("flush", error.into()))?;
+            .await?;
         }
         tokio::select! {
             frame = framed.next() => {
@@ -239,29 +263,37 @@ where
                     return Ok(served);
                 };
                 let frame = frame.map_err(|error| MessageConnectionFailure::peer("framing/read", error))?;
-                let input = validated_message_frame(frame, config.max_content_length)?;
+                let (input, body) = validated_message_frame(frame, config.max_content_length)?;
+                let acknowledged = connection.delivery_cursor.as_ref().map_or(0, |cursor| cursor.last_sequence);
+                if let Ok(Some(sequence)) = mmp_acknowledgement_request_sequence(&body)
+                    && connection.agent_id.is_some()
+                    && sequence > offered_through.unwrap_or(0).max(acknowledged)
+                {
+                    let reply = encode_mmp_body(&mmp_storage_error_response(&MessageError::invalid_args(
+                        "delivery ACK exceeds this connection's written prefix",
+                    )));
+                    write_message_frame(framed.get_mut(), &reply).await?;
+                    served = served.saturating_add(1);
+                    continue;
+                }
                 let now = now_ms(served);
                 let result = handle
                     .handle_message_input_with_owner(input, config.max_content_length, connection.clone(), now, owner.cloned())
                     .await?;
+                if connection.agent_id != result.connection.agent_id {
+                    offered_through = None;
+                }
                 *connection = result.connection;
-                framed.get_mut().write_all(&result.output).await
-                    .map_err(|error| MessageConnectionFailure::peer("write", error.into()))?;
+                write_message_frame(framed.get_mut(), &result.output).await?;
+                if let Some(sequence) = result.last_delivery_sequence {
+                    offered_through = Some(offered_through.unwrap_or(0).max(sequence));
+                }
                 flush_async_message_fanout_for_connection(
-                    &mut framed, handle, connection, now, config.fanout_limit,
+                    &mut framed, handle, connection, &mut offered_through, now_ms(served), config.fanout_limit,
                 ).await?;
-                framed.get_mut().flush().await
-                    .map_err(|error| MessageConnectionFailure::peer("flush", error.into()))?;
                 served = served.saturating_add(1);
             }
-            _ = handle.wait_for_message_delivery(), if connection.agent_id.is_some() => {
-                if flush_async_message_fanout_for_connection(
-                    &mut framed, handle, connection, now_ms(served), config.fanout_limit,
-                ).await? > 0 {
-                    framed.get_mut().flush().await
-                        .map_err(|error| MessageConnectionFailure::peer("flush", error.into()))?;
-                }
-            }
+            _ = delivery_wake, if connection.agent_id.is_some() => {}
             changed = lifecycle.changed() => {
                 if changed.is_err() {
                     return Err(MezError::invalid_state("async message actor lifecycle unavailable").into());
@@ -366,6 +398,9 @@ where
     let mut peer_failures = 0u64;
     let mut tasks = JoinSet::new();
     let mut lifecycle = handle.lifecycle_state_watcher();
+    // All sockets share the listener's elapsed-time origin. Neither idle time
+    // nor a replacement socket may reset the age of an accepted envelope.
+    let started_at = tokio::time::Instant::now();
     loop {
         let state = *lifecycle.borrow();
         if should_stop(accepted, state) {
@@ -388,7 +423,6 @@ where
             }
         };
         let connection_handle = handle.clone();
-        let connection_now_base = base_now_ms.saturating_add(accepted);
         tasks.spawn(async move {
             let mut connection = MessageConnection::default();
             let (owner, identity) = tokio::sync::watch::channel(None);
@@ -402,7 +436,11 @@ where
                 &connection_handle,
                 (&mut connection, Some(&owner)),
                 config,
-                |request_index| connection_now_base.saturating_add(request_index),
+                |_| {
+                    base_now_ms.saturating_add(
+                        u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    )
+                },
                 |_, state| {
                     matches!(
                         state,
@@ -429,6 +467,34 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn nonreading_socket_does_not_block_an_independent_write() {
+        use tokio::io::AsyncReadExt;
+
+        let (mut slow_peer, mut slow_socket) = UnixStream::pair().unwrap();
+        let (mut healthy_peer, mut healthy_socket) = UnixStream::pair().unwrap();
+        let oversized_fixture = vec![b'x'; 4 * 1024 * 1024];
+        let mut slow = std::pin::pin!(write_message_frame(&mut slow_socket, &oversized_fixture));
+        // Observe real write progress, then stop reading before the frame is
+        // complete. Initial readiness alone is not evidence of a partial write.
+        tokio::select! {
+            result = &mut slow => panic!("write finished before the peer stalled: {}", result.is_ok()),
+            byte = slow_peer.read_u8() => assert_eq!(byte.unwrap(), b'x'),
+        }
+
+        let (write, read) = tokio::join!(write_message_frame(&mut healthy_socket, b"ok"), async {
+            let mut received = [0; 2];
+            healthy_peer.read_exact(&mut received).await.unwrap();
+            received
+        });
+        assert!(write.is_ok());
+        assert_eq!(&read, b"ok");
+        assert!(matches!(
+            slow.await,
+            Err(MessageConnectionFailure::Peer("write timeout", _))
+        ));
+    }
 
     /// The same Io/InvalidState/InvalidArgs errors can arise at different
     /// boundaries. Only the typed peer origin is contained, including in final
