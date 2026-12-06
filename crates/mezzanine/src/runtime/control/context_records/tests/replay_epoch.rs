@@ -97,6 +97,7 @@ fn check_interruption_followup(legacy: bool, slot: FollowupSlot) {
             || (!legacy && matches!(slot, FollowupSlot::Frontier));
         if !conflicting {
             let history = history.unwrap();
+            let snapshot = history.records.replay_snapshot().unwrap();
             let context = history.records.import_context(history.blocks).unwrap();
             let tail = &context.chronology()[fixture.source.context().chronology().len()..];
             let retain_marker = !legacy || matches!(slot, FollowupSlot::Later);
@@ -108,6 +109,16 @@ fn check_interruption_followup(legacy: bool, slot: FollowupSlot) {
             let followup = tail.last().unwrap();
             assert_eq!(followup.record(), prompt_record);
             assert_eq!(followup.sequence().get(), followup_sequence);
+            if legacy {
+                assert_legacy_interruption_publication(
+                    &fixture,
+                    &snapshot,
+                    context,
+                    &rows,
+                    prompt_record,
+                    followup_sequence,
+                );
+            }
         } else {
             assert!(
                 history.is_err(),
@@ -115,6 +126,64 @@ fn check_interruption_followup(legacy: bool, slot: FollowupSlot) {
             );
         }
     }
+}
+
+fn assert_legacy_interruption_publication(
+    fixture: &Fixture,
+    snapshot: &crate::storage::transcript::replay_epoch::ReplayEpochSnapshot,
+    context: AgentContext,
+    rows: &[TranscriptEntry],
+    prompt_record: ContextBlockRecord,
+    followup_sequence: u64,
+) {
+    use crate::storage::transcript::AgentTranscriptStore;
+    use crate::test_support::replay_epoch::source_origin;
+    use mez_agent::{
+        ReplayCompactionPreparation, ReplayConversationId, ReplayEpochContext,
+        ReplayHeadPublication, ReplayTailPolicy,
+    };
+
+    let mut owner = ReplayEpochContext::from_owned_context(
+        ReplayConversationId::new(CONVERSATION).unwrap(),
+        context,
+    )
+    .unwrap();
+    owner
+        .append_fact("fixture", "later compactable evidence")
+        .unwrap();
+    let plan = match owner
+        .prepare_compaction(ReplayTailPolicy::new(1000, 0).unwrap())
+        .unwrap()
+    {
+        ReplayCompactionPreparation::Ready(plan) => plan,
+        other => panic!("expected compactable source, got {other:?}"),
+    };
+    let proposal = fixture
+        .store
+        .prepare_replay_epoch(
+            source_origin().capture(Some(snapshot)),
+            CONVERSATION,
+            Some(fixture.identity.clone()),
+            &owner,
+            plan,
+            ReplayHeadPublication::Summary("legacy interruption checkpoint".into()),
+        )
+        .unwrap();
+    let published = fixture.store.publish_replay_epoch(&proposal).unwrap();
+
+    let mut fresh = work(fixture, "other-pane");
+    fresh.store = AgentTranscriptStore::new(&fixture.root);
+    assert_eq!(fresh.store.inspect(CONVERSATION).unwrap(), rows);
+    let reopened = execute_runtime_agent_history_epoch_work(fresh).unwrap();
+    let reopened_snapshot = reopened.records.replay_snapshot().unwrap();
+    assert_eq!(reopened_snapshot.identity(), published.identity());
+    let reopened = reopened.records.import_context(reopened.blocks).unwrap();
+    let followup = reopened
+        .chronology()
+        .iter()
+        .find(|event| event.record() == prompt_record)
+        .unwrap();
+    assert_eq!(followup.sequence().get(), followup_sequence);
 }
 
 fn work(fixture: &Fixture, pane: &str) -> RuntimeAgentHistoryEpochWork {
