@@ -2,6 +2,117 @@
 
 use super::super::*;
 
+/// Hold an admitted hook across a live reload of required audit policy.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "known audit-reload containment defect 4cbc3834; enable with worker result custody"]
+async fn async_hook_worker_survives_required_audit_reload() {
+    use crate::control::{decode_control_frame, encode_control_body};
+    use crate::protocol::event::EventKind;
+
+    let root = std::env::temp_dir().join(format!(
+        "mez-hook-audit-{}",
+        String::from(mez_agent::ContextBlockOccurrenceId::allocate())
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("config.toml");
+    let started = root.join("started");
+    let release = root.join("release");
+    let audit = root.join("audit.jsonl");
+    let initial = format!(
+        "[audit]\nenabled=true\nrequired=true\npath={}\n\
+         [hooks.held]\nevent='client_attach'\nprogram='/bin/sh'\n\
+         timeout_ms=10000\nargs=['-c', 'printf x >> \"$1\"; while [ ! -e \"$2\" ]; do sleep 0.01; done; printf y >> \"$1\"; exit 7', 'hook', {}, {}]\n",
+        serde_json::to_string(&audit).unwrap(),
+        serde_json::to_string(&started).unwrap(),
+        serde_json::to_string(&release).unwrap(),
+    );
+    std::fs::write(&path, &initial).unwrap();
+    let mut service = test_service_with_event_log();
+    service.use_hook_effect_adapter();
+    service
+        .replace_config_layers(vec![ConfigLayer {
+            name: "primary".into(),
+            path: Some(path.clone()),
+            format: ConfigFormat::Toml,
+            scope: ConfigScope::Primary,
+            trusted: true,
+            text: initial.clone(),
+        }])
+        .unwrap();
+    let primary = service
+        .attach_primary("audit-reload", true, Size::new(80, 24).unwrap(), 120)
+        .unwrap();
+    // The attachment happened before actor ownership. Transfer its original
+    // offer through the actor's normal side-effect admission before polling.
+    let offers = service.drain_program_hook_transition().side_effects;
+    assert!(
+        matches!(&offers[..], [RuntimeSideEffect::RunProgramHook { plan, .. }] if plan.hook_id == "held")
+    );
+    let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
+        .build()
+        .unwrap();
+    let client = async {
+        assert_eq!(handle.queue_runtime_side_effects(offers).await.unwrap(), 1);
+        let worker_handle = handle.clone();
+        let worker = tokio::spawn(async move {
+            run_async_hook_side_effect_service(
+                &worker_handle,
+                AsyncRuntimeSideEffectServiceConfig {
+                    max_polls: 2,
+                    drain_limit: 1,
+                    idle_interval: Duration::from_millis(1),
+                },
+                |_, _| false,
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !started.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let revoked = initial.replace("enabled=true", "enabled=false");
+        std::fs::write(&path, &revoked).unwrap();
+        let reload = handle.handle_control_input_for_connection_with_snapshots(
+            encode_control_body(r#"{"jsonrpc":"2.0","id":"reload","method":"config/reload","params":{"idempotency_key":"hook-audit-reload"}}"#),
+            4096,
+            ControlConnectionState::trusted_existing_client(primary),
+            crate::storage::snapshot::SnapshotRepository::new(root.join("snapshots")),
+        ).await.unwrap();
+        let (body, _) = decode_control_frame(&reload.output, 4096).unwrap();
+        // The reload can commit its candidate before its final required audit
+        // refuses. ConfigChanged and the installed layers prove adoption below.
+        assert!(
+            body.contains("audit logging is required but disabled")
+                || body.contains(r#""operation":"reload""#),
+            "{body}"
+        );
+        std::fs::write(&release, b"go").unwrap();
+        let report = worker.await.unwrap();
+        assert_eq!(
+            handle.lifecycle_state().await.unwrap(),
+            RuntimeLifecycleState::Running
+        );
+        handle.shutdown().await.unwrap();
+        (report, revoked)
+    };
+    let ((report, revoked), exit) = tokio::join!(client, actor.run());
+    assert_eq!(exit.service.config_layers()[0].text, revoked);
+    assert!(
+        exit.service
+            .event_log()
+            .unwrap()
+            .replay_for(&EventAudience::SessionView)
+            .iter()
+            .any(|event| event.kind == EventKind::ConfigChanged)
+    );
+    assert_eq!(std::fs::read(&started).unwrap(), b"xy");
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(report.unwrap().completed, 1);
+}
+
 /// Adopt a failed legacy plan under the production event cap, then process
 /// another hook through the same worker and actor.
 #[tokio::test(flavor = "current_thread")]
