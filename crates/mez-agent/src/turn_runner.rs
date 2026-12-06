@@ -306,6 +306,9 @@ async fn run_agent_turn_inner<E: AgentTurnEnvironment>(
     );
     let mut negotiation =
         AgentTurnNegotiation::new(request.clone(), limits.maap_repair_attempt_limit);
+    // Actor redispatch starts from canonical context; derive guidance only
+    // after action gates, and keep it out of the durable request baseline.
+    crate::action_recovery::append_missing_action_type_correction(&mut request);
     let mut provider_interactions = 0usize;
     let mut incomplete_retry_attempts = 0u64;
     let mut incomplete_sequence = limits.incomplete_sequence_active;
@@ -860,6 +863,10 @@ pub fn select_model_interaction_kind(
     request.messages.retain(|message| {
         !(message.source == crate::ContextSourceKind::System
             && message.content.starts_with("[Mezzanine interaction mode:"))
+            && !(message.source == crate::ContextSourceKind::RuntimeHint
+                && message
+                    .content
+                    .starts_with(crate::action_recovery::MAAP_REPAIR_GUIDANCE_PREFIX))
     });
     request.interaction_kind = interaction_kind;
     let Some(instruction) = interaction_kind.system_instruction() else {

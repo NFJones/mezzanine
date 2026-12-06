@@ -1026,6 +1026,266 @@ fn openai_compatible_chat_completions_provider_supports_structured_maap_output()
 }
 
 #[test]
+fn compatible_chat_turn_repairs_repeated_missing_action_type() {
+    // No credentials are required by the local compatible provider.
+    let root = std::env::temp_dir().join(format!(
+        "mez-missing-type-repair-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let auth_store = AuthStore::new(crate::security::auth::AuthPaths::under_config_root(&root));
+    let reply = |status, text| {
+        serde_json::json!({
+            "type": "say",
+            "status": status,
+            "content_type": "text/plain; charset=utf-8",
+            "text": text,
+        })
+    };
+    let response = |actions| ProviderHttpResponse {
+        status_code: 200,
+        headers: Default::default(),
+        body: serde_json::json!({
+            "model": "local-chat-model",
+            "choices": [{"message": {"role": "assistant", "content": serde_json::json!({
+                "rationale": "Reply to the user",
+                "objective": null,
+                "actions": actions,
+            }).to_string()}}],
+        })
+        .to_string(),
+    };
+    let shell = serde_json::json!({
+        "type": "shell_command",
+        "summary": "Record the observation once",
+        "command": "printf 'observed\\n'",
+    });
+    let malformed = |index| {
+        let mut missing_type = reply("final", "Rejected incomplete reply");
+        missing_type.as_object_mut().unwrap().remove("type");
+        if index == 0 {
+            response(vec![missing_type, shell.clone()])
+        } else {
+            response(vec![shell.clone(), missing_type])
+        }
+    };
+    let options = std::collections::BTreeMap::from([
+        ("maap_output".to_string(), "structured_json".to_string()),
+        ("structured_output".to_string(), "json_schema".to_string()),
+    ]);
+    let provider = openai_compatible_provider_from_auth_store_with_provider_options(
+        &auth_store,
+        "local-openai-chat",
+        Some("http://localhost:1234/v1"),
+        &options,
+        120_000,
+        SequencedFakeProviderHttpTransport::new(vec![
+            response(vec![shell.clone()]),
+            malformed(1),
+            malformed(1),
+            malformed(0),
+            response(vec![reply("final", "Accepted replacement")]),
+            response(vec![reply("final", "Accepted actor replacement")]),
+        ]),
+    )
+    .unwrap();
+    let policy =
+        PermissionPolicy::default().with_approval_policy(mez_agent::ApprovalPolicy::FullAccess);
+    let approvals = SessionApprovalStore::default();
+    let runner = AgentTurnRunner {
+        provider: &provider,
+        model_profile: ModelProfile {
+            provider: "local-openai-chat".to_string(),
+            model: "local-chat-model".to_string(),
+            model_capabilities: Default::default(),
+            reasoning_profile: None,
+            latency_preference: None,
+            multimodal_required: false,
+            provider_options: options,
+            safety_tier: None,
+        },
+        permissions: &crate::security::permissions::ProductPermissionPlanning::new(
+            &policy, &approvals, None,
+        ),
+        subagent_scope: None,
+        subagent_scope_enforcement: &mez_agent::DEFAULT_SUBAGENT_SCOPE_ENFORCEMENT,
+        available_mcp_servers: Vec::new(),
+        available_mcp_tools: &[],
+        memory_actions_enabled: false,
+        issue_actions_enabled: true,
+    };
+    let mut executor = FakePaneShellExecutor {
+        output: Some(ShellExecutionOutput {
+            exit_code: Some(0),
+            signal: None,
+            stdout: framed_shell_output("observed\n"),
+            stderr: String::new(),
+            timed_out: false,
+            interrupted: false,
+            transport_diagnostics: Default::default(),
+        }),
+        ..Default::default()
+    };
+    let user = ContextBlock {
+        source: ContextSourceKind::UserInstruction,
+        placement: mez_agent::ContextPlacement::ConversationAppend,
+        label: "user".to_string(),
+        content: "Record the observation, then reply".to_string(),
+    };
+    let settled = runner
+        .run_turn_with_shell_executor(
+            &mut AgentTurnLedger::new(false),
+            turn(),
+            AgentContext::new(vec![user.clone()]).unwrap(),
+            Path::new("/bin/sh"),
+            &mut executor,
+            |_| Ok(marker()),
+        )
+        .unwrap();
+    assert_eq!(executor.requests.len(), 1);
+    assert_eq!(settled.action_results.len(), 1);
+    assert_eq!(settled.action_results[0].status, ActionStatus::Succeeded);
+    let settled_evidence = action_result_context_content(&settled.action_results[0]);
+    assert!(settled_evidence.contains("observed"));
+
+    let execution = runner
+        .run_turn_with_shell_executor(
+            &mut AgentTurnLedger::new(false),
+            turn(),
+            AgentContext::new(vec![
+                user,
+                ContextBlock {
+                    source: ContextSourceKind::ActionResult,
+                    placement: mez_agent::ContextPlacement::ConversationAppend,
+                    label: "settled observation".to_string(),
+                    content: settled_evidence.clone(),
+                },
+            ])
+            .unwrap(),
+            Path::new("/bin/sh"),
+            &mut executor,
+            |_| Ok(marker()),
+        )
+        .unwrap();
+
+    assert_eq!(execution.terminal_state, AgentTurnState::Completed);
+    assert_eq!(
+        executor.requests.len(),
+        1,
+        "the settled command must not replay"
+    );
+    assert_eq!(execution.action_results.len(), 1);
+    assert_eq!(execution.action_results[0].status, ActionStatus::Succeeded);
+    let actions = execution.response.action_batch.unwrap().actions;
+    assert!(matches!(&actions[..], [action] if matches!(
+        &action.payload, AgentActionPayload::Say { text, .. } if text == "Accepted replacement"
+    )));
+
+    // Project the controller reference events used by actor redispatch through
+    // normal context assembly. The actor can withhold the rejected payload.
+    let mut actor_context = AgentContext::new(vec![ContextBlock {
+        source: ContextSourceKind::UserInstruction,
+        placement: mez_agent::ContextPlacement::ConversationAppend,
+        label: "user".into(),
+        content: "Reply to the user".into(),
+    }])
+    .unwrap();
+    for attempt in 1..=2 {
+        actor_context
+            .append_reference_event(
+                ContextSourceKind::RuntimeHint,
+                "MAAP repair scheduled",
+                format!(
+                    "[MAAP repair state]\nattempt={attempt}\nvalidation_error=provider MAAP output is malformed: actions[0].type is required\nprevious_response_excerpt:\n"
+                ),
+            )
+            .unwrap();
+    }
+    let actor_execution = runner
+        .run_turn_ref_with_allowed_actions(
+            &mut AgentTurnLedger::new(false),
+            turn(),
+            &actor_context,
+            Some(mez_agent::AllowedActionSet::say_only()),
+            Some(mez_agent::ModelInteractionKind::MaapRepair),
+            Default::default(),
+        )
+        .unwrap();
+    assert_eq!(actor_execution.terminal_state, AgentTurnState::Completed);
+    assert!(
+        actor_execution.request.messages.iter().all(|message| {
+            !message
+                .content
+                .starts_with("[MAAP missing-type correction]\n")
+        }),
+        "derived correction must not be retained in the execution request"
+    );
+
+    let requests = provider.transport.requests.borrow();
+    assert_eq!(requests.len(), 6);
+    for ((index, has_example), request) in [(1, false), (1, true), (0, false)]
+        .into_iter()
+        .zip(&requests[2..5])
+    {
+        let wire: serde_json::Value = serde_json::from_str(&request.body).unwrap();
+        assert!(
+            wire["messages"].as_array().unwrap().iter().any(|message| {
+                message["content"]
+                    .as_str()
+                    .is_some_and(|content| content.contains(&settled_evidence))
+            }),
+            "repair must retain the settled action result"
+        );
+        let mut corrections = wire["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|message| message["content"].as_str())
+            .filter_map(|content| content.strip_prefix("[Mezzanine context; not user-authored]\n"))
+            .filter(|content| content.starts_with("[MAAP missing-type correction]\n"));
+        let correction = corrections
+            .next()
+            .expect("the concrete correction must reach the provider");
+        assert!(
+            corrections.next().is_none(),
+            "only the current correction may be sent"
+        );
+        assert!(correction.contains(&format!("Set `actions[{index}].type`")));
+        assert_eq!(
+            request.body.matches("example_batch=").count(),
+            usize::from(has_example)
+        );
+        let example = correction
+            .lines()
+            .find_map(|line| line.strip_prefix("example_batch="));
+        assert_eq!(example.is_some(), has_example, "{correction}");
+        if let Some(example) = example {
+            let example: serde_json::Value = serde_json::from_str(example).unwrap();
+            let schema = &wire["response_format"]["json_schema"]["schema"];
+            let say = schema["properties"]["actions"]["items"]["anyOf"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|branch| branch["properties"]["type"]["enum"][0] == "say")
+                .unwrap();
+            assert_eq!(example["actions"][0]["type"], "say");
+            for (value, branch) in [(&example, schema), (&example["actions"][0], say)] {
+                for name in branch["required"].as_array().unwrap() {
+                    assert!(value.get(name.as_str().unwrap()).is_some(), "{name}");
+                }
+            }
+        }
+    }
+    let actor_wire = &requests[5].body;
+    assert!(actor_wire.contains("Set `actions[0].type`"));
+    assert_eq!(actor_wire.matches("example_batch=").count(), 1);
+    assert!(!actor_wire.contains("shell_command: summary, command"));
+}
+
+#[test]
 /// Verifies generic OpenAI-compatible Chat Completions providers do not inherit
 /// DeepSeek-only request fields or shim tool names.
 ///

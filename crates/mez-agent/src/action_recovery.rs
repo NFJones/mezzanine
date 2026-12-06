@@ -20,6 +20,12 @@ const MAAP_REPAIR_RAW_TEXT_LIMIT_BYTES: usize = 12 * 1024;
 /// Prefix for bounded MAAP repair facts retained in durable chronology.
 pub const MAAP_REPAIR_EVIDENCE_PREFIX: &str = "[MAAP repair evidence]\n";
 
+/// Prefix for the ephemeral controller repair prompt, not the durable fact.
+const MAAP_REPAIR_STATE_PREFIX: &str = "[MAAP repair state]\n";
+
+/// Prefix for request-local guidance derived from the current repair state.
+pub(crate) const MAAP_REPAIR_GUIDANCE_PREFIX: &str = "[MAAP missing-type correction]\n";
+
 /// Result returned by provider-independent action recovery policy.
 pub type ActionRecoveryResult<T> = Result<T, ActionRecoveryError>;
 
@@ -358,7 +364,7 @@ pub fn maap_repair_request(
         source: ContextSourceKind::RuntimeHint,
         placement: crate::ContextPlacement::ConversationAppend,
         content: format!(
-            "[MAAP repair state]\n\
+            "{MAAP_REPAIR_STATE_PREFIX}\
              attempt={attempt}\nvalidation_error={}\n\
              allowed_actions={}\nrequest_capability_available={}\n\
              previous_response_excerpt:\n{}",
@@ -373,7 +379,118 @@ pub fn maap_repair_request(
             maap_repair_raw_text_excerpt(raw_text)
         ),
     });
+    append_missing_action_type_correction(&mut request);
     request
+}
+
+/// Projects guidance from the current repair header and its immediate predecessor.
+/// Actor redispatches carry the same header in a controller-owned reference block.
+pub(crate) fn append_missing_action_type_correction(request: &mut ModelRequest) {
+    if request.interaction_kind != ModelInteractionKind::MaapRepair {
+        return;
+    }
+    let mut states = request.messages.iter().rev().filter_map(|message| {
+        if message.role != ModelMessageRole::Context
+            || message.source != ContextSourceKind::RuntimeHint
+            || message.placement != crate::ContextPlacement::ConversationAppend
+        {
+            return None;
+        }
+        let content = message
+            .content
+            .strip_prefix("[MAAP repair scheduled]\n")
+            .unwrap_or(&message.content);
+        content.strip_prefix(MAAP_REPAIR_STATE_PREFIX)
+    });
+    let parse_header = |state: &str| {
+        let mut header = state.lines();
+        let attempt = header
+            .next()?
+            .strip_prefix("attempt=")?
+            .parse::<usize>()
+            .ok()?;
+        let index = missing_action_type_index(header.next()?.strip_prefix("validation_error=")?);
+        Some((attempt, index))
+    };
+    let Some((attempt, Some(index))) = states.next().and_then(parse_header) else {
+        return;
+    };
+    let repeated =
+        attempt > 1 && states.next().and_then(parse_header) == Some((attempt - 1, Some(index)));
+    drop(states);
+    let correction = missing_action_type_correction(request, index, repeated);
+    request.messages.push(ModelMessage {
+        role: ModelMessageRole::Context,
+        source: ContextSourceKind::RuntimeHint,
+        placement: crate::ContextPlacement::ConversationAppend,
+        content: format!("{MAAP_REPAIR_GUIDANCE_PREFIX}{correction}"),
+    });
+}
+
+/// Recognizes the parser's stable indexed omission, not null or invalid types.
+fn missing_action_type_index(message: &str) -> Option<usize> {
+    let message = message
+        .strip_prefix("provider MAAP output is malformed: ")
+        .unwrap_or(message);
+    // The provider may append its existing hint after the parser diagnosis.
+    let diagnostic = message.split_once("; ").map_or(message, |(first, _)| first);
+    let index = diagnostic
+        .strip_prefix("actions[")?
+        .strip_suffix("].type is required")?;
+    if index.is_empty() || !index.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    index.parse().ok()
+}
+
+/// Derives action fields from the active schema, not from rejected output.
+fn missing_action_type_correction(request: &ModelRequest, index: usize, repeated: bool) -> String {
+    let mut correction = format!(
+        "Set `actions[{index}].type` to the exact allowed action name for the intended action. \
+         Include a string `type` inside every object in `actions`, plus its required \
+         action-specific fields. Return one complete replacement batch (not a fragment) \
+         using the current response format.\n"
+    );
+    let schema = crate::schema::maap_action_batch_schema(
+        &request.allowed_actions,
+        &request.available_mcp_tools,
+    );
+    let allowed = request.allowed_actions.action_type_names();
+    if let Some(branches) = schema
+        .pointer("/properties/actions/items/anyOf")
+        .and_then(serde_json::Value::as_array)
+    {
+        for branch in branches {
+            let Some(name) = branch
+                .pointer("/properties/type/enum/0")
+                .and_then(serde_json::Value::as_str)
+            else {
+                continue;
+            };
+            if !allowed.contains(&name) {
+                continue;
+            }
+            let Some(required) = branch["required"].as_array() else {
+                continue;
+            };
+            let fields = required
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .filter(|field| *field != "type")
+                .collect::<Vec<_>>();
+            if !fields.is_empty() {
+                use std::fmt::Write;
+                let _ = writeln!(correction, "{name}: {}", fields.join(", "));
+            }
+        }
+    }
+    if repeated && request.allowed_actions.contains(AllowedAction::Say) {
+        correction.push_str(concat!(
+            "Example of a complete batch body for a text-only final reply; do not copy its content or change the task. Use the current response format to carry it.\n",
+            "example_batch={\"rationale\":\"Report the completed check\",\"objective\":null,\"actions\":[{\"type\":\"say\",\"status\":\"final\",\"content_type\":\"text/plain; charset=utf-8\",\"text\":\"The check passed.\"}]}\n"
+        ));
+    }
+    correction
 }
 
 /// Appends one bounded repair fact without retaining model-produced raw text.
@@ -853,6 +970,87 @@ mod tests {
             repair.model_capabilities, original.model_capabilities,
             "MAAP repairs must retain the selected model contract"
         );
+    }
+
+    #[test]
+    fn missing_action_type_repair_guides_replacement_without_an_excerpt() {
+        let mut original = request();
+        original.allowed_actions = AllowedActionSet::supported();
+        let diagnostic = "provider MAAP output is malformed: actions[1].type is required";
+        let first = maap_repair_request(&original, diagnostic, "", 1);
+        let guidance = &first.messages.last().unwrap().content;
+        assert!(guidance.contains("Set `actions[1].type`"));
+        assert!(guidance.contains("every object in `actions`"));
+        assert!(guidance.contains("say: status, content_type, text"));
+        assert!(!guidance.contains("example_batch="));
+
+        let repeated = maap_repair_request(&first, diagnostic, "", 2);
+        let guidance = &repeated.messages.last().unwrap().content;
+        let example = guidance
+            .lines()
+            .find_map(|line| line.strip_prefix("example_batch="))
+            .expect("a repeated omission should include a complete example");
+        let batch =
+            crate::maap::parse_maap_action_batch_json_for_turn(example, "turn-1", "agent-1")
+                .unwrap();
+        assert_eq!(batch.actions.len(), 1);
+        assert!(matches!(
+            batch.actions[0].payload,
+            AgentActionPayload::Say { .. }
+        ));
+
+        let unrelated = maap_repair_request(&first, "actions[1].type must be a string", "", 2);
+        assert!(
+            !unrelated
+                .messages
+                .last()
+                .unwrap()
+                .content
+                .contains("Set `actions[1].type`")
+        );
+        for prior_diagnostic in [
+            "actions[0].type is required",
+            "actions[1].type must be a string",
+        ] {
+            let prior = maap_repair_request(&original, prior_diagnostic, "", 1);
+            let next = maap_repair_request(&prior, diagnostic, "", 2);
+            let guidance = &next.messages.last().unwrap().content;
+            assert!(guidance.contains("Set `actions[1].type`"));
+            assert!(!guidance.contains("example_batch="));
+        }
+        let continuation = capability_continuation_request(&first, &[]);
+        let restarted = maap_repair_request(&continuation, diagnostic, "", 1);
+        assert!(
+            !restarted
+                .messages
+                .last()
+                .unwrap()
+                .content
+                .contains("example_batch=")
+        );
+        let after_unrelated = maap_repair_request(&unrelated, diagnostic, "", 3);
+        assert!(
+            !after_unrelated
+                .messages
+                .last()
+                .unwrap()
+                .content
+                .contains("example_batch=")
+        );
+        let mut narrow = request();
+        narrow.allowed_actions = AllowedActionSet::from_actions([AllowedAction::ListAgents]);
+        assert!(!narrow.allowed_actions.contains(AllowedAction::Say));
+        let narrow = maap_repair_request(&narrow, diagnostic, "", 1);
+        let narrow = maap_repair_request(&narrow, diagnostic, "", 2);
+        assert!(
+            !narrow
+                .messages
+                .last()
+                .unwrap()
+                .content
+                .contains("example_batch=")
+        );
+        assert!(!narrow.messages.last().unwrap().content.contains("say:"));
     }
 
     /// Verifies MAAP repair completes only orphaned DeepSeek native tool calls.
