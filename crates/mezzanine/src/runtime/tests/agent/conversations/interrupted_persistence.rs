@@ -53,6 +53,127 @@ fn settle_appends(service: &mut RuntimeSessionService) {
     }
 }
 
+/// A reused conversation with a real replay head must reopen after Stop and
+/// a follow-up without changing either stored interruption reservation.
+#[test]
+fn runtime_stopped_reuse_loop_and_followup_reopen_from_stored_head() {
+    use crate::test_support::replay_epoch::{CONVERSATION, Fixture};
+    use mez_agent::TranscriptContextEvent;
+
+    for deferred in [false, true] {
+        let fixture = Fixture::new();
+        let original_instruction = fixture
+            .source
+            .context()
+            .chronology()
+            .iter()
+            .find(|event| event.sequence() == fixture.instruction)
+            .unwrap()
+            .record();
+        let mut service = test_runtime_service();
+        service.set_agent_transcript_store(fixture.store.clone());
+        if deferred {
+            service.persistence.enable_transcript_adapter();
+        }
+        let primary = service
+            .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
+            .unwrap();
+        service.session.set_pane_live_state("%1", false).unwrap();
+        service
+            .agent_shell_store_mut()
+            .enter_or_resume("%1")
+            .unwrap();
+        service
+            .agent_shell_store_mut()
+            .bind_conversation("%1", CONVERSATION, 0)
+            .unwrap();
+
+        let reply = service
+            .execute_agent_shell_command(&primary, "/loop --limit 3 inspect first")
+            .unwrap();
+        assert!(service.agent_loop_is_active("%1"), "{reply}");
+        let first = service.agent_turn_ledger().turns().last().unwrap().clone();
+        assert_eq!(first.conversation_id, CONVERSATION);
+        assert!(
+            service.agent_turn_contexts()[&first.turn_id]
+                .chronology()
+                .iter()
+                .any(|event| event.record() == original_instruction
+                    && event.sequence() == fixture.instruction)
+        );
+        service.stop_agent_turn_for_pane("%1").unwrap();
+        assert!(!service.agent_loop_is_active("%1"));
+        admit_bookkeeping(&mut service);
+        settle_appends(&mut service);
+
+        let followup = service
+            .start_agent_prompt_turn("%1", "explicit follow-up")
+            .unwrap();
+        let live = service.agent_turn_contexts()[&followup.turn_id].chronology();
+        let prompt = live.last().unwrap();
+        assert_eq!(prompt.block().content, "explicit follow-up");
+        let expected_prompt = (prompt.record(), prompt.sequence().get());
+        service.stop_agent_turn_for_pane("%1").unwrap();
+        admit_bookkeeping(&mut service);
+        settle_appends(&mut service);
+
+        let rows = fixture.store.inspect(CONVERSATION).unwrap();
+        let markers = rows
+            .iter()
+            .filter_map(|row| {
+                let record =
+                    TranscriptContextRecord::from_transcript_content(&row.content).unwrap()?;
+                match record.event() {
+                    TranscriptContextEvent::InterruptedTurn {
+                        event_sequence: Some(sequence),
+                        ..
+                    } => Some((row.turn_id.as_str(), record.record(), *sequence)),
+                    _ => None,
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(markers.len(), 2);
+        assert_eq!(markers[0].0, first.turn_id);
+        assert_eq!(markers[1].0, followup.turn_id);
+        assert!(markers[0].2 < expected_prompt.1 && expected_prompt.1 < markers[1].2);
+        service.terminate_all_pane_processes().unwrap();
+
+        let mut reopened = test_runtime_service();
+        reopened.set_agent_transcript_store(AgentTranscriptStore::new(fixture.store.root()));
+        reopened
+            .agent_shell_store_mut()
+            .enter_or_resume("%1")
+            .unwrap();
+        reopened
+            .agent_shell_store_mut()
+            .bind_conversation("%1", CONVERSATION, rows.last().unwrap().sequence)
+            .unwrap();
+        let context = reopened
+            .agent_context_for_pane_prompt("%1", "another prompt", 0)
+            .unwrap();
+        context.validate_durable().unwrap();
+        for (record, sequence) in [
+            (original_instruction, fixture.instruction.get()),
+            (markers[0].1, markers[0].2),
+            expected_prompt,
+            (markers[1].1, markers[1].2),
+        ] {
+            assert_eq!(
+                context
+                    .chronology()
+                    .iter()
+                    .filter(|event| event.record() == record && event.sequence().get() == sequence)
+                    .count(),
+                1
+            );
+        }
+        assert_eq!(
+            context.chronology().last().unwrap().block().content,
+            "another prompt"
+        );
+    }
+}
+
 /// Exercises actual stop, next-prompt admission, archive append and cold restore.
 /// Both a stop before a response and a stop with grouped execution must persist
 /// the new prompt, without reattributing old task roots or execution descriptors.
