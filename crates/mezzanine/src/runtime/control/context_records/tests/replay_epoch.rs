@@ -13,21 +13,33 @@ use crate::test_support::replay_epoch::{CONVERSATION, Fixture, OLD_PROMPT, SAVED
 /// A follow-up that actually claims the same authored slot must still fail.
 #[test]
 fn replay_epoch_preserves_authored_interruption_and_followup() {
-    for conflicting in [false, true] {
+    check_interruption_followup(false, false);
+    check_interruption_followup(false, true);
+}
+
+/// The old writer saved the note but did not allocate a live chronology slot.
+#[test]
+#[ignore = "legacy interruption consumes the follow-up's reserved slot; bd7eded0"]
+fn replay_epoch_legacy_interruption_preserves_followup_reservation() {
+    check_interruption_followup(true, false);
+}
+
+fn check_interruption_followup(legacy: bool, conflicting: bool) {
+    {
         let fixture = Fixture::new();
         let frontier = fixture.source.checkpoint().unwrap().next_event_sequence();
         let marker =
             mez_agent::transcript::interrupted_turn_context_block(OLD_PROMPT, "stopped", &[]);
         let marker_record = ContextBlockRecord::allocate(&marker).unwrap();
         let marker_event = TranscriptContextEvent::InterruptedTurn {
-            event_sequence: Some(frontier),
+            event_sequence: (!legacy).then_some(frontier),
             prompt: OLD_PROMPT.into(),
             reason: "stopped".into(),
             evidence: Vec::new(),
         };
         let prompt = ContextBlock::user_event("user prompt", "explicit follow-up");
         let prompt_record = ContextBlockRecord::allocate(&prompt).unwrap();
-        let followup_sequence = if conflicting {
+        let followup_sequence = if legacy || conflicting {
             frontier
         } else {
             frontier + 2048
@@ -63,22 +75,25 @@ fn replay_epoch_preserves_authored_interruption_and_followup() {
             fixture.store.append(row).unwrap();
         }
         let history = execute_runtime_agent_history_epoch_work(work(&fixture, "other-pane"));
+        assert_eq!(fixture.store.inspect(CONVERSATION).unwrap(), rows);
         if !conflicting {
             let history = history.unwrap();
             let context = history.records.import_context(history.blocks).unwrap();
             let tail = &context.chronology()[fixture.source.context().chronology().len()..];
-            assert_eq!(tail.len(), 2);
-            assert_eq!(tail[0].record(), marker_record);
-            assert_eq!(tail[0].sequence().get(), frontier);
-            assert_eq!(tail[1].record(), prompt_record);
-            assert_eq!(tail[1].sequence().get(), followup_sequence);
+            assert_eq!(tail.len(), if legacy { 1 } else { 2 });
+            if !legacy {
+                assert_eq!(tail[0].record(), marker_record);
+                assert_eq!(tail[0].sequence().get(), frontier);
+            }
+            let followup = tail.last().unwrap();
+            assert_eq!(followup.record(), prompt_record);
+            assert_eq!(followup.sequence().get(), followup_sequence);
         } else {
             assert!(
                 history.is_err(),
                 "authored reservations must never be dropped"
             );
         }
-        assert_eq!(fixture.store.inspect(CONVERSATION).unwrap(), rows);
     }
 }
 
