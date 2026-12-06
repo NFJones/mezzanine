@@ -1854,38 +1854,76 @@ impl RuntimeSessionService {
         {
             return Ok(0);
         }
-        let Some(prompt) = self
+        let imported = self.agent_turn_imported_history_sequence_high_water(&turn.turn_id);
+        let prompt = self
             .agent_turn_contexts()
             .get(&turn.turn_id)
             .and_then(|context| {
-                context.blocks().iter().rev().find_map(|block| {
-                    (block.source == ContextSourceKind::UserInstruction
+                context.chronology().iter().rev().find_map(|event| {
+                    let block = event.block();
+                    (event.sequence().get() > imported
+                        && block.source == ContextSourceKind::UserInstruction
                         && block.label == "user prompt"
                         && !block.content.trim().is_empty())
-                    .then(|| block.content.trim().to_string())
+                    .then(|| (block.content.trim().to_string(), event.sequence()))
                 })
-            })
-        else {
-            return Ok(0);
+            });
+        // Receive turns can own execution evidence without a new user prompt.
+        // An inherited prompt is not a source for a fresh interruption marker.
+        let interruption = if let Some((prompt, prompt_sequence)) = prompt {
+            let evidence: Vec<String> = self
+                .agent_turn_executions()
+                .get(&turn.turn_id)
+                .map(|execution| {
+                    execution
+                        .action_results
+                        .iter()
+                        .map(|result| {
+                            format!(
+                                "action_id={} type={} status={}",
+                                result.action_id,
+                                result.action_type,
+                                runtime_action_status_name(result.status),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let interrupted_block =
+                mez_agent::transcript::interrupted_turn_context_block(&prompt, reason, &evidence);
+            let context = self
+                .agent_turn_contexts_mut()
+                .get_mut(&turn.turn_id)
+                .ok_or_else(|| MezError::invalid_state("interrupted turn context unavailable"))?;
+            // A failed transcript publication may leave this exact context live.
+            // Reuse its trailing marker instead of allocating a second occurrence.
+            if !context.chronology().last().is_some_and(|event| {
+                event.sequence() > prompt_sequence
+                    && event.block() == &interrupted_block
+                    && event.semantic_kind() == mez_agent::ContextSemanticKind::ReferenceEvent
+            }) {
+                context.append_reference_event(
+                    interrupted_block.source,
+                    interrupted_block.label,
+                    interrupted_block.content,
+                )?;
+            }
+            let marker = context
+                .chronology()
+                .last()
+                .ok_or_else(|| MezError::invalid_state("interrupted turn marker unavailable"))?;
+            Some((
+                TranscriptContextEvent::InterruptedTurn {
+                    event_sequence: Some(marker.sequence().get()),
+                    prompt,
+                    reason: reason.to_string(),
+                    evidence,
+                },
+                marker.record(),
+            ))
+        } else {
+            None
         };
-        let evidence: Vec<String> = self
-            .agent_turn_executions()
-            .get(&turn.turn_id)
-            .map(|execution| {
-                execution
-                    .action_results
-                    .iter()
-                    .map(|result| {
-                        format!(
-                            "action_id={} type={} status={}",
-                            result.action_id,
-                            result.action_type,
-                            runtime_action_status_name(result.status),
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
         let created_at_unix_seconds = current_unix_seconds().max(1);
         let first_sequence = if self.persistence.transcript_uses_adapter() {
             // Candidate sequences are placeholders until checked actor acceptance.
@@ -1916,39 +1954,36 @@ impl RuntimeSessionService {
             created_at_unix_seconds,
             turn,
         )?;
-        let interrupted_block =
-            mez_agent::transcript::interrupted_turn_context_block(&prompt, reason, &evidence);
         projection.append_execution_state_controls(
             &mut entries,
             &turn.conversation_id,
             created_at_unix_seconds,
             turn,
         )?;
-        let interrupted_record = mez_agent::ContextBlockRecord::allocate(&interrupted_block)?;
-        let interrupted_event = TranscriptContextEvent::InterruptedTurn {
-            prompt,
-            reason: reason.to_string(),
-            evidence,
-        };
-        let interrupted_entry = TranscriptEntry {
-            conversation_id: turn.conversation_id.clone(),
-            sequence: first_sequence.saturating_add(entries.len() as u64),
-            created_at_unix_seconds,
-            role: TranscriptRole::System,
-            turn_id: turn.turn_id.clone(),
-            agent_id: turn.agent_id.clone(),
-            pane_id: turn.pane_id.clone(),
-            content: mez_agent::transcript::TranscriptContextRecord::new(
-                interrupted_event,
-                interrupted_record,
-                projection
-                    .context
-                    .map(mez_agent::AgentContext::stable_block_records),
-            )?
-            .to_transcript_content()?,
-        };
-        interrupted_entry.validate()?;
-        entries.push(interrupted_entry);
+        if let Some((interrupted_event, interrupted_record)) = interruption {
+            let interrupted_entry = TranscriptEntry {
+                conversation_id: turn.conversation_id.clone(),
+                sequence: first_sequence.saturating_add(entries.len() as u64),
+                created_at_unix_seconds,
+                role: TranscriptRole::System,
+                turn_id: turn.turn_id.clone(),
+                agent_id: turn.agent_id.clone(),
+                pane_id: turn.pane_id.clone(),
+                content: mez_agent::transcript::TranscriptContextRecord::new(
+                    interrupted_event,
+                    interrupted_record,
+                    projection
+                        .context
+                        .map(mez_agent::AgentContext::stable_block_records),
+                )?
+                .to_transcript_content()?,
+            };
+            interrupted_entry.validate()?;
+            entries.push(interrupted_entry);
+        }
+        if entries.is_empty() {
+            return Ok(0);
+        }
         if self.persistence.transcript_uses_adapter() {
             self.persistence
                 .queue_bookkeeping_candidate(RuntimeBookkeepingCandidate {

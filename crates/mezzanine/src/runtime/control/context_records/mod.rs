@@ -475,6 +475,10 @@ impl RuntimeContextRecords {
                     | TranscriptContextEvent::PromptBoundary {
                         event_sequence: Some(event_sequence),
                         ..
+                    }
+                    | TranscriptContextEvent::InterruptedTurn {
+                        event_sequence: Some(event_sequence),
+                        ..
                     } => Some(*event_sequence),
                     TranscriptContextEvent::NativePeerMessage { event } => {
                         Some(event.event_sequence)

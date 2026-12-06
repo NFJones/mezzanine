@@ -990,6 +990,7 @@ impl EscrowOccurrence {
                     && actual == content
             }
             TranscriptContextEvent::InterruptedTurn {
+                event_sequence,
                 prompt,
                 reason,
                 evidence,
@@ -997,6 +998,7 @@ impl EscrowOccurrence {
                 let block =
                     mez_agent::transcript::interrupted_turn_context_block(prompt, reason, evidence);
                 self.source == block.source
+                    && event_sequence.is_none_or(|sequence| sequence == self.sequence)
                     && self.label == block.label
                     && content == block.content
                     && self.group.is_none()

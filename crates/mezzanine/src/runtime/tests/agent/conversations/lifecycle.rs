@@ -1588,14 +1588,31 @@ fn runtime_interrupted_turn_prompt_is_persisted_for_continuation_context() {
         .agent_turn_contexts()
         .get(&continuation.turn_id)
         .unwrap();
-    assert!(
-        context
-            .blocks()
-            .iter()
-            .all(|block| block.label != "interrupted turn context"),
-        "{:#?}",
-        context.blocks()
+    let marker = mez_agent::transcript::TranscriptContextRecord::from_transcript_content(
+        &entries[5].content,
+    )
+    .unwrap()
+    .unwrap();
+    let (marker, marker_record, _) = marker.into_parts();
+    let mez_agent::TranscriptContextEvent::InterruptedTurn {
+        event_sequence: Some(marker_sequence),
+        ..
+    } = marker
+    else {
+        panic!("expected an interruption marker with its original sequence");
+    };
+    let matching_markers = context
+        .chronology()
+        .iter()
+        .filter(|event| event.record().occurrence_id() == marker_record.occurrence_id())
+        .collect::<Vec<_>>();
+    assert_eq!(matching_markers.len(), 1, "{:#?}", context.blocks());
+    assert_eq!(
+        matching_markers[0].block().label,
+        "interrupted turn context"
     );
+    assert_eq!(matching_markers[0].sequence().get(), marker_sequence);
+    assert!(context.chronology().last().unwrap().sequence().get() > marker_sequence);
     let retained = context
         .blocks()
         .iter()

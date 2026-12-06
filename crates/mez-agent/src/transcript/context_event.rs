@@ -143,6 +143,8 @@ pub enum TranscriptContextEvent {
     },
     /// Original intent and settled observations retained when a turn stops.
     InterruptedTurn {
+        /// Original neutral reference sequence; absent in legacy records.
+        event_sequence: Option<u64>,
         /// Original user prompt for the stopped turn.
         prompt: String,
         /// Runtime reason for the interruption.
@@ -478,16 +480,23 @@ impl TranscriptContextEvent {
                 "content": content,
             }),
             Self::InterruptedTurn {
+                event_sequence,
                 prompt,
                 reason,
                 evidence,
-            } => serde_json::json!({
-                "version": TRANSCRIPT_CONTEXT_EVENT_VERSION,
-                "kind": INTERRUPTED_TURN_KIND,
-                "prompt": prompt,
-                "reason": reason,
-                "evidence": evidence,
-            }),
+            } => {
+                let mut value = serde_json::json!({
+                    "version": TRANSCRIPT_CONTEXT_EVENT_VERSION,
+                    "kind": INTERRUPTED_TURN_KIND,
+                    "prompt": prompt,
+                    "reason": reason,
+                    "evidence": evidence,
+                });
+                if let Some(sequence) = event_sequence {
+                    value["event_sequence"] = serde_json::json!(sequence);
+                }
+                value
+            }
         }
     }
 
@@ -698,6 +707,10 @@ impl TranscriptContextEvent {
                     .map(|entry| entry.as_str().map(str::to_string))
                     .collect::<Option<Vec<_>>>()?;
                 Some(Self::InterruptedTurn {
+                    event_sequence: match value.get("event_sequence") {
+                        Some(sequence) => Some(sequence.as_u64().filter(|value| *value != 0)?),
+                        None => None,
+                    },
                     prompt: prompt.to_string(),
                     reason: reason.to_string(),
                     evidence,
@@ -1436,6 +1449,7 @@ mod tests {
     #[test]
     fn interrupted_turn_transcript_context_event_round_trips() {
         let event = TranscriptContextEvent::InterruptedTurn {
+            event_sequence: Some(2048),
             prompt: "repair the interrupted task".to_string(),
             reason: "agent turn stopped".to_string(),
             evidence: vec!["action_id=read-1 type=shell_command status=running".to_string()],

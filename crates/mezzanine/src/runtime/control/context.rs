@@ -1301,6 +1301,7 @@ fn runtime_agent_transcript_context_with_ranges_and_mcp_epoch(
                 prompt,
                 reason,
                 evidence,
+                ..
             }) => Some(mez_agent::transcript::interrupted_turn_context_block(
                 prompt, reason, evidence,
             )),

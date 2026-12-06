@@ -4850,6 +4850,8 @@ MUST be appended to that retained chronology as the new active user event so it
 can continue or redirect the interrupted work. Mezzanine MUST also durably
 retain the original user prompt, interruption reason, and safely serializable
 action observations as fallback conversation context across runtime recovery.
+An interruption reference written from live chronology MUST preserve its original
+occurrence and sequence. It grants no completion or retry authority.
 Archive checks for execution and interruption bookkeeping MUST run outside the
 serialized runtime actor. Unchecked chronology candidates MUST NOT be exposed as
 accepted transcript rows or used to authorize durable history publication. Later

@@ -156,11 +156,13 @@ pub(super) fn revise(
                         prompt,
                         reason,
                         evidence,
+                        ..
                     },
                     Event::InterruptedTurn {
                         prompt: p,
                         reason: r,
                         evidence: e,
+                        ..
                     },
                 ) => {
                     *prompt = p.clone();
@@ -359,6 +361,7 @@ fn project(event: &Event) -> Result<ContextBlock> {
             prompt,
             reason,
             evidence,
+            ..
         } => {
             return Ok(mez_agent::transcript::interrupted_turn_context_block(
                 prompt, reason, evidence,

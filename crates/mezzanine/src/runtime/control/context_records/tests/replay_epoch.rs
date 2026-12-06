@@ -9,6 +9,79 @@ use crate::runtime::control::context::{
 };
 use crate::test_support::replay_epoch::{CONVERSATION, Fixture, OLD_PROMPT, SAVED_POLICY};
 
+/// A new stop marker stays in checkpoint replay with its original reservation.
+/// A follow-up that actually claims the same authored slot must still fail.
+#[test]
+fn replay_epoch_preserves_authored_interruption_and_followup() {
+    for conflicting in [false, true] {
+        let fixture = Fixture::new();
+        let frontier = fixture.source.checkpoint().unwrap().next_event_sequence();
+        let marker =
+            mez_agent::transcript::interrupted_turn_context_block(OLD_PROMPT, "stopped", &[]);
+        let marker_record = ContextBlockRecord::allocate(&marker).unwrap();
+        let marker_event = TranscriptContextEvent::InterruptedTurn {
+            event_sequence: Some(frontier),
+            prompt: OLD_PROMPT.into(),
+            reason: "stopped".into(),
+            evidence: Vec::new(),
+        };
+        let prompt = ContextBlock::user_event("user prompt", "explicit follow-up");
+        let prompt_record = ContextBlockRecord::allocate(&prompt).unwrap();
+        let followup_sequence = if conflicting {
+            frontier
+        } else {
+            frontier + 2048
+        };
+        let prompt_event = TranscriptContextEvent::task_admission(
+            followup_sequence,
+            prompt_record.occurrence_id(),
+            prompt.label.clone(),
+            prompt.content.clone(),
+        )
+        .unwrap();
+        let rows = [
+            ("original-turn", marker_event, marker_record),
+            ("followup-turn", prompt_event, prompt_record),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (turn_id, event, record))| TranscriptEntry {
+            conversation_id: CONVERSATION.into(),
+            sequence: index as u64 + 1,
+            created_at_unix_seconds: 123,
+            role: TranscriptRole::System,
+            turn_id: turn_id.into(),
+            agent_id: "original-agent".into(),
+            pane_id: "original-pane".into(),
+            content: TranscriptContextRecord::new(event, record, None)
+                .unwrap()
+                .to_transcript_content()
+                .unwrap(),
+        })
+        .collect::<Vec<_>>();
+        for row in &rows {
+            fixture.store.append(row).unwrap();
+        }
+        let history = execute_runtime_agent_history_epoch_work(work(&fixture, "other-pane"));
+        if !conflicting {
+            let history = history.unwrap();
+            let context = history.records.import_context(history.blocks).unwrap();
+            let tail = &context.chronology()[fixture.source.context().chronology().len()..];
+            assert_eq!(tail.len(), 2);
+            assert_eq!(tail[0].record(), marker_record);
+            assert_eq!(tail[0].sequence().get(), frontier);
+            assert_eq!(tail[1].record(), prompt_record);
+            assert_eq!(tail[1].sequence().get(), followup_sequence);
+        } else {
+            assert!(
+                history.is_err(),
+                "authored reservations must never be dropped"
+            );
+        }
+        assert_eq!(fixture.store.inspect(CONVERSATION).unwrap(), rows);
+    }
+}
+
 fn work(fixture: &Fixture, pane: &str) -> RuntimeAgentHistoryEpochWork {
     RuntimeAgentHistoryEpochWork {
         pending_capture_error: None,

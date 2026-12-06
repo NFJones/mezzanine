@@ -20,6 +20,7 @@ fn interrupted_reference_requires_original_producer_and_semantics() {
     .unwrap();
     let record = owner.context().chronology()[0].record();
     let event = TranscriptContextEvent::InterruptedTurn {
+        event_sequence: None,
         prompt: "prompt 雪".into(),
         reason: "cancelled".into(),
         evidence: vec!["settled result".into()],
@@ -54,6 +55,7 @@ fn interrupted_reference_requires_original_producer_and_semantics() {
     }
     for field in ["prompt", "reason", "evidence"] {
         let event = TranscriptContextEvent::InterruptedTurn {
+            event_sequence: None,
             prompt: if field == "prompt" {
                 "changed"
             } else {

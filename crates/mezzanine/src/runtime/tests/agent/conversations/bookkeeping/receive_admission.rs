@@ -7,6 +7,82 @@
 use super::*;
 use mez_agent::messaging::{Envelope, MessageScope, Recipient};
 
+/// Stopping a receive turn must preserve its own evidence, even though its
+/// only user prompt belongs to an earlier turn.
+#[test]
+fn runtime_interrupted_receive_archives_own_evidence_without_borrowing_prompt() {
+    let (mut service, store, conversation) = stopped_candidate_fixture("receive-interrupted");
+    let work = service.claim_bookkeeping_candidates().pop().unwrap();
+    let history = work.execute();
+    assert!(
+        service
+            .complete_bookkeeping_candidate(work, history)
+            .unwrap()
+    );
+    let now = crate::runtime::current_unix_millis();
+    accept_peer(&mut service, "%1", now, None);
+    assert_eq!(
+        service.deliver_pending_runtime_agent_messages(now).unwrap(),
+        1
+    );
+    let turn_id = service
+        .agent_turn_ledger()
+        .turns()
+        .last()
+        .unwrap()
+        .turn_id
+        .clone();
+    let context = service.agent_turn_contexts_mut().get_mut(&turn_id).unwrap();
+    assert!(context.chronology().iter().any(|event| {
+        event.block().source == ContextSourceKind::UserInstruction
+            && event.block().label == "user prompt"
+    }));
+    context
+        .append_assistant_event(
+            "receive observation",
+            "original receive evidence",
+            mez_agent::ContextExecutionGroupId::new("interrupted-receive-group").unwrap(),
+        )
+        .unwrap();
+    let expected = context.chronology().last().unwrap().record();
+    service.stop_agent_turn_for_pane("%1").unwrap();
+    let work = service
+        .claim_bookkeeping_candidates()
+        .pop()
+        .expect("receive evidence must have a candidate");
+    let history = work.execute();
+    assert!(
+        service
+            .complete_bookkeeping_candidate(work, history)
+            .unwrap()
+    );
+    let records = service
+        .persistence
+        .pending_transcript_entries(&conversation)
+        .into_iter()
+        .filter(|row| row.turn_id == turn_id)
+        .filter_map(|row| {
+            mez_agent::transcript::TranscriptContextRecord::from_transcript_content(&row.content)
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        records
+            .iter()
+            .filter(|record| record.record() == expected)
+            .count(),
+        1
+    );
+    assert!(!records.iter().any(|record| matches!(
+        record.event(),
+        mez_agent::TranscriptContextEvent::InterruptedTurn { .. }
+            | mez_agent::TranscriptContextEvent::TaskAdmission { .. }
+            | mez_agent::TranscriptContextEvent::UserEvent { .. }
+    )));
+    service.terminate_all_pane_processes().unwrap();
+    std::fs::remove_dir_all(store.root()).unwrap();
+}
+
 /// A stopped turn, ordinary terminal failure, and terminal failure after real
 /// MAAP repair each leave a genuine candidate. Queued and worker-claimed forms
 /// must quietly defer before receive context construction, then commit exactly
