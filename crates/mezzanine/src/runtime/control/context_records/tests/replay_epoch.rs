@@ -13,18 +13,35 @@ use crate::test_support::replay_epoch::{CONVERSATION, Fixture, OLD_PROMPT, SAVED
 /// A follow-up that actually claims the same authored slot must still fail.
 #[test]
 fn replay_epoch_preserves_authored_interruption_and_followup() {
-    check_interruption_followup(false, false);
-    check_interruption_followup(false, true);
+    check_interruption_followup(false, FollowupSlot::Later);
+    check_interruption_followup(false, FollowupSlot::Frontier);
 }
 
 /// The old writer saved the note but did not allocate a live chronology slot.
 #[test]
 #[ignore = "legacy interruption consumes the follow-up's reserved slot; bd7eded0"]
 fn replay_epoch_legacy_interruption_preserves_followup_reservation() {
-    check_interruption_followup(true, false);
+    check_interruption_followup(true, FollowupSlot::Frontier);
 }
 
-fn check_interruption_followup(legacy: bool, conflicting: bool) {
+#[test]
+fn replay_epoch_legacy_interruption_with_room_remains_in_history() {
+    check_interruption_followup(true, FollowupSlot::Later);
+}
+
+#[test]
+fn replay_epoch_legacy_interruption_cannot_excuse_an_earlier_reservation() {
+    check_interruption_followup(true, FollowupSlot::BeforeFrontier);
+}
+
+#[derive(Clone, Copy)]
+enum FollowupSlot {
+    BeforeFrontier,
+    Frontier,
+    Later,
+}
+
+fn check_interruption_followup(legacy: bool, slot: FollowupSlot) {
     {
         let fixture = Fixture::new();
         let frontier = fixture.source.checkpoint().unwrap().next_event_sequence();
@@ -39,10 +56,10 @@ fn check_interruption_followup(legacy: bool, conflicting: bool) {
         };
         let prompt = ContextBlock::user_event("user prompt", "explicit follow-up");
         let prompt_record = ContextBlockRecord::allocate(&prompt).unwrap();
-        let followup_sequence = if legacy || conflicting {
-            frontier
-        } else {
-            frontier + 2048
+        let followup_sequence = match slot {
+            FollowupSlot::BeforeFrontier => frontier - 1024,
+            FollowupSlot::Frontier => frontier,
+            FollowupSlot::Later => frontier + 2048,
         };
         let prompt_event = TranscriptContextEvent::task_admission(
             followup_sequence,
@@ -76,12 +93,15 @@ fn check_interruption_followup(legacy: bool, conflicting: bool) {
         }
         let history = execute_runtime_agent_history_epoch_work(work(&fixture, "other-pane"));
         assert_eq!(fixture.store.inspect(CONVERSATION).unwrap(), rows);
+        let conflicting = matches!(slot, FollowupSlot::BeforeFrontier)
+            || (!legacy && matches!(slot, FollowupSlot::Frontier));
         if !conflicting {
             let history = history.unwrap();
             let context = history.records.import_context(history.blocks).unwrap();
             let tail = &context.chronology()[fixture.source.context().chronology().len()..];
-            assert_eq!(tail.len(), if legacy { 1 } else { 2 });
-            if !legacy {
+            let retain_marker = !legacy || matches!(slot, FollowupSlot::Later);
+            assert_eq!(tail.len(), if retain_marker { 2 } else { 1 });
+            if retain_marker {
                 assert_eq!(tail[0].record(), marker_record);
                 assert_eq!(tail[0].sequence().get(), frontier);
             }
