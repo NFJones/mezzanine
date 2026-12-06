@@ -15,6 +15,7 @@ impl AsyncRuntimeSessionActor {
         &mut self,
         event: PersistenceEvent,
         claim_id: Option<u64>,
+        attempt: Option<&std::sync::Arc<()>>,
     ) -> Result<RuntimeTransition> {
         let Some(claim_id) = claim_id.filter(|id| *id != 0) else {
             // Initial publication has no untagged compatibility outcome.
@@ -35,12 +36,16 @@ impl AsyncRuntimeSessionActor {
         if !self
             .side_effect_routes
             .owns_claimed_initial_transcript(claim_id, &batch, &path)
+            || !self
+                .side_effect_routes
+                .observe_transcript_attempt(claim_id, attempt)
         {
             return Ok(RuntimeTransition::default());
         }
         if !completed {
             if retryable {
-                self.side_effect_routes.recover_claimed_transcripts();
+                self.side_effect_routes
+                    .retry_claimed_transcript_id(claim_id);
             } else {
                 self.side_effect_routes
                     .block_claimed_initial_transcript(claim_id, &batch, &path);

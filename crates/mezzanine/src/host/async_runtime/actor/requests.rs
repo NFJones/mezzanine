@@ -4768,7 +4768,7 @@ impl AsyncRuntimeSessionActor {
                 match reply {
                     TranscriptReceiptReply::Startup => {}
                     TranscriptReceiptReply::Recovery(sender, already_recovered) => {
-                        let _ = sender.send(already_recovered.saturating_add(admitted));
+                        let _ = sender.send(Ok(already_recovered.saturating_add(admitted)));
                     }
                     TranscriptReceiptReply::ControlContinuation(continuation) => {
                         if let Some(error) = failure {
@@ -4910,8 +4910,13 @@ impl AsyncRuntimeSessionActor {
                 let _ = reply.send(self.drain_persistence_side_effects(limit));
                 false
             }
+            #[cfg(test)]
             AsyncRuntimeRequest::DrainPersistenceClaims { limit, reply } => {
                 let _ = reply.send(self.drain_persistence_claims(limit));
+                false
+            }
+            AsyncRuntimeRequest::DrainPersistenceAttempts { limit, reply } => {
+                let _ = reply.send(self.drain_persistence_attempts(limit));
                 false
             }
             AsyncRuntimeRequest::PollObjectiveMirror { allow_claim, reply } => {
@@ -4919,6 +4924,12 @@ impl AsyncRuntimeSessionActor {
                 false
             }
             AsyncRuntimeRequest::RecoverClaimedTranscripts { reply } => {
+                if self.side_effect_routes.has_live_transcript_write() {
+                    let _ = reply.send(Err(MezError::conflict(
+                        "original transcript write reservation is still active",
+                    )));
+                    return false;
+                }
                 let recovered = self.side_effect_routes.recover_claimed_transcripts();
                 self.side_effect_routes.retry_failed_transcript_receipts();
                 if let Some(TranscriptReceiptReply::Recovery(reply, recovered)) = self
@@ -4927,7 +4938,7 @@ impl AsyncRuntimeSessionActor {
                         TranscriptReceiptReply::Recovery(reply, recovered),
                     )
                 {
-                    let _ = reply.send(recovered);
+                    let _ = reply.send(Ok(recovered));
                 }
                 false
             }

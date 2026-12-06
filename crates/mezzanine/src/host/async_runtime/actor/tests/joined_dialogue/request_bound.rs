@@ -1144,7 +1144,7 @@ async fn qualify_exhausted_parent(enroll_before_spawn: bool, failed: bool) {
                     report = &mut writer => panic!("writer finished without the original child ACK: {report:?}"),
                 };
                 if let AsyncRuntimeRequest::SubmitRuntimeEvents { batch, .. } = &request
-                    && let [RuntimeEvent::Persistence(PersistenceEvent::TranscriptClaim { claim_id, outcome })] = batch.events.as_slice()
+                    && let [RuntimeEvent::Persistence(PersistenceEvent::TranscriptClaim { claim_id, outcome, .. })] = batch.events.as_slice()
                     && let PersistenceEvent::TranscriptCompleted { path, batch, .. } = outcome.as_ref()
                     && batch.conversation_id() == child.conversation_id
                     && batch.entries().iter().any(&result_row)

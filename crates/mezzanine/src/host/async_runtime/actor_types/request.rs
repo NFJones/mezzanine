@@ -27,7 +27,7 @@ pub(in crate::host::async_runtime) enum TranscriptReceiptReply {
     /// Startup transfer has no caller, but still gates the worker lane.
     Startup,
     /// Worker recovery waits for retry admission before draining persistence.
-    Recovery(oneshot::Sender<usize>, usize),
+    Recovery(oneshot::Sender<Result<usize>>, usize),
     /// Resume a later control frame only after the preceding frame's receipt settles.
     ControlContinuation(Box<AsyncRuntimeRequest>),
     /// A control response whose applied transcript rows must be recoverable.
@@ -1813,11 +1813,17 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
         reply: oneshot::Sender<Result<Vec<RuntimeSideEffect>>>,
     },
     /// Drains ordered persistence work with its exact transcript claim identity.
+    #[cfg(test)]
     DrainPersistenceClaims {
         /// Maximum number of effects to claim.
         limit: usize,
         /// Claim IDs are present only for transcript appends.
         reply: oneshot::Sender<Result<Vec<super::super::actor::routes::PersistenceClaim>>>,
+    },
+    /// Production drain carrying one fresh physical witness per transcript attempt.
+    DrainPersistenceAttempts {
+        limit: usize,
+        reply: oneshot::Sender<Result<Vec<super::super::actor::routes::PersistenceAttempt>>>,
     },
     /// Collects an exact optional cache receipt and reserves at most one
     /// physical mirror job, independently of essential persistence effects.
@@ -1830,7 +1836,7 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
     /// Restores unacknowledged transcript work when the sole persistence worker starts.
     RecoverClaimedTranscripts {
         /// Number of exact append effects returned to the ordered worker queue.
-        reply: oneshot::Sender<usize>,
+        reply: oneshot::Sender<Result<usize>>,
     },
     /// Represents the Drain Hook Side Effects case for this enumeration.
     ///
@@ -2112,6 +2118,7 @@ impl AsyncRuntimeRequest {
             Self::PanicForTests { .. } => Family::Control,
             #[cfg(test)]
             Self::OwnsTranscriptClaimForTests { .. }
+            | Self::DrainPersistenceClaims { .. }
             | Self::HasReadyTranscriptAppendForTests { .. } => Family::SideEffect,
             #[cfg(test)]
             Self::RecordClaimedAgentProviderTaskForTests { .. } => Family::Provider,
@@ -2142,7 +2149,7 @@ impl AsyncRuntimeRequest {
             | Self::DrainClientOutputFlushSideEffects { .. }
             | Self::DrainTimerSideEffects { .. }
             | Self::DrainPersistenceSideEffects { .. }
-            | Self::DrainPersistenceClaims { .. }
+            | Self::DrainPersistenceAttempts { .. }
             | Self::PollObjectiveMirror { .. }
             | Self::RecoverClaimedTranscripts { .. }
             | Self::DrainHookSideEffects { .. }

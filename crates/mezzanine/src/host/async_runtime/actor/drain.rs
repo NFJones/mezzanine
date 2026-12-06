@@ -311,6 +311,7 @@ impl AsyncRuntimeSessionActor {
     }
 
     /// Drains the same ordered lane with exact transcript claim identities for the worker.
+    #[cfg(test)]
     pub(super) fn drain_persistence_claims(
         &mut self,
         limit: usize,
@@ -321,6 +322,21 @@ impl AsyncRuntimeSessionActor {
             ));
         }
         let drained = self.side_effect_routes.drain_persistence_claims(limit);
+        self.record_side_effect_drain(drained.len())?;
+        Ok(drained)
+    }
+
+    /// Drains ordered production work and binds each transcript to one attempt.
+    pub(super) fn drain_persistence_attempts(
+        &mut self,
+        limit: usize,
+    ) -> Result<Vec<super::routes::PersistenceAttempt>> {
+        if limit == 0 {
+            return Err(MezError::invalid_args(
+                "async runtime persistence side-effect drain limit must be greater than zero",
+            ));
+        }
+        let drained = self.side_effect_routes.drain_persistence_attempts(limit);
         self.record_side_effect_drain(drained.len())?;
         Ok(drained)
     }

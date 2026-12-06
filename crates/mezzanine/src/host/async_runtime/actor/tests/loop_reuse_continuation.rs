@@ -474,6 +474,7 @@ async fn qualify_budget_terminal_append(enroll_before_archive: bool) {
         }
         let event = PersistenceEvent::TranscriptClaim {
             claim_id,
+            attempt: None,
             outcome: Box::new(PersistenceEvent::TranscriptCompleted {
                 conversation_id: batch.conversation_id().into(),
                 first_sequence: batch.first_sequence(),
@@ -487,6 +488,7 @@ async fn qualify_budget_terminal_append(enroll_before_archive: bool) {
         };
         let foreign = PersistenceEvent::TranscriptClaim {
             claim_id: claim_id.checked_add(1).unwrap(),
+            attempt: None,
             outcome: outcome.clone(),
         };
         let rejected = Box::pin(actor.apply_runtime_event(RuntimeEvent::Persistence(foreign)))
@@ -631,6 +633,7 @@ async fn loop_reuse_resumes_once_after_exact_terminal_append() {
         .apply_runtime_event(RuntimeEvent::Persistence(
             PersistenceEvent::TranscriptClaim {
                 claim_id,
+                attempt: None,
                 outcome: Box::new(PersistenceEvent::TranscriptFailed {
                     conversation_id: batch.conversation_id().into(),
                     first_sequence: batch.first_sequence(),
@@ -660,6 +663,7 @@ async fn loop_reuse_resumes_once_after_exact_terminal_append() {
     .unwrap();
     let event = PersistenceEvent::TranscriptClaim {
         claim_id,
+        attempt: None,
         outcome: Box::new(PersistenceEvent::TranscriptCompleted {
             conversation_id: batch.conversation_id().into(),
             first_sequence: batch.first_sequence(),
@@ -861,6 +865,7 @@ async fn loop_reuse_wait_reports_exhausted_append_without_replay() {
             .apply_runtime_event(RuntimeEvent::Persistence(
                 PersistenceEvent::TranscriptClaim {
                     claim_id,
+                    attempt: None,
                     outcome: Box::new(PersistenceEvent::TranscriptFailed {
                         conversation_id: batch.conversation_id().into(),
                         first_sequence: batch.first_sequence(),

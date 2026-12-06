@@ -1092,7 +1092,9 @@ where
             drop(tokio::task::spawn_blocking(move || work.execute()));
         }
 
-        let effects = handle.drain_persistence_claims(config.drain_limit).await?;
+        let effects = handle
+            .drain_persistence_attempts(config.drain_limit)
+            .await?;
         if effects.is_empty() {
             if stopping && can_finish() {
                 return Ok(report);
@@ -1122,7 +1124,8 @@ where
         let mut transcript_failed = false;
         let mut effects = effects.into_iter().peekable();
         let persistence_batch_started = std::time::Instant::now();
-        while let Some((effect, claim_id)) = effects.next() {
+        while let Some((effect, attempt)) = effects.next() {
+            let claim_id = attempt.as_ref().map(|attempt| attempt.claim_id);
             let persistence_operation_started = std::time::Instant::now();
             match effect {
                 RuntimeSideEffect::PersistConfig { receipt } if receipt.claim() => {
@@ -1299,7 +1302,9 @@ where
                     let result = if let Some(id) = claim_id.filter(|id| *id != 0) {
                         let batch = initial_batch.clone();
                         let worker_path = path.clone();
+                        let reservation = attempt.as_ref().unwrap().physical.clone();
                         tokio::task::spawn_blocking(move || {
+                            let _reservation = reservation;
                             if !batch.has_initial_authority() {
                                 return Err(MezError::invalid_args(
                                     "initial transcript effect has no projection",
@@ -1358,6 +1363,7 @@ where
                     batch.push(RuntimeEvent::Persistence(
                         PersistenceEvent::TranscriptClaim {
                             claim_id: claim_id.unwrap_or(0),
+                            attempt: attempt.map(|attempt| attempt.occurrence),
                             outcome: Box::new(outcome),
                         },
                     ));
@@ -1389,10 +1395,15 @@ where
                 } => {
                     let conversation_id = append.conversation_id().to_string();
                     let first_sequence = append.first_sequence();
-                    let result = match claim_id {
-                        Some(id) => {
-                            persist_transcript_batch_with_generation(store, append.clone(), id)
-                                .await
+                    let result = match &attempt {
+                        Some(attempt) => {
+                            persist_transcript_batch_with_generation(
+                                store,
+                                append.clone(),
+                                attempt.claim_id,
+                                attempt.physical.clone(),
+                            )
+                            .await
                         }
                         None => Err(MezError::invalid_state(
                             "transcript worker received an unclaimed append",
@@ -1404,6 +1415,7 @@ where
                             report.bytes_written = report.bytes_written.saturating_add(bytes);
                             let event = PersistenceEvent::TranscriptClaim {
                                 claim_id: claim_id.unwrap_or(0),
+                                attempt: attempt.map(|attempt| attempt.occurrence),
                                 outcome: Box::new(PersistenceEvent::TranscriptCompleted {
                                     conversation_id,
                                     first_sequence,
@@ -1428,6 +1440,7 @@ where
                             batch.push(RuntimeEvent::Persistence(
                                 PersistenceEvent::TranscriptClaim {
                                     claim_id: claim_id.unwrap_or(0),
+                                    attempt: attempt.map(|attempt| attempt.occurrence),
                                     outcome: Box::new(PersistenceEvent::TranscriptFailed {
                                         conversation_id,
                                         first_sequence,
@@ -2564,8 +2577,10 @@ async fn persist_transcript_batch_with_generation(
     store: AgentTranscriptStore,
     batch: crate::storage::transcript::TranscriptAppendBatch,
     generation: u64,
+    reservation: std::sync::Arc<()>,
 ) -> Result<usize> {
     tokio::task::spawn_blocking(move || {
+        let _reservation = reservation;
         let result = match store.commit_accounted_transcript_batch(&batch, generation) {
             Err(error)
                 if matches!(

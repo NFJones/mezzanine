@@ -625,6 +625,7 @@ async fn first_saved_head_uses_actual_raw_producer(pending_append: bool) {
             .apply_runtime_event(RuntimeEvent::Persistence(
                 PersistenceEvent::TranscriptClaim {
                     claim_id,
+                    attempt: None,
                     outcome: Box::new(PersistenceEvent::TranscriptCompleted {
                         conversation_id: conversation.clone(),
                         first_sequence: original.first_sequence(),

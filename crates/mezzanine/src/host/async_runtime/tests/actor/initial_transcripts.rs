@@ -242,6 +242,7 @@ async fn async_actor_initial_transcript_admission_publishes_empty_owner_before_w
         late.push(RuntimeEvent::Persistence(
             PersistenceEvent::TranscriptClaim {
                 claim_id,
+                attempt: None,
                 outcome: Box::new(PersistenceEvent::InitialTranscriptCompleted {
                     batch: batch.clone(),
                     path: path.clone(),

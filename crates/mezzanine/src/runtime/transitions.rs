@@ -652,6 +652,8 @@ pub enum PersistenceEvent {
     TranscriptClaim {
         /// Nonzero identity assigned when the append entered the actor queue.
         claim_id: u64,
+        /// Opaque in-memory dispatch witness; compatibility drains do not mint one.
+        attempt: Option<std::sync::Arc<()>>,
         /// Completed or failed transcript append outcome for that claim.
         outcome: Box<PersistenceEvent>,
     },

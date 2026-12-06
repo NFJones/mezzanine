@@ -1843,9 +1843,13 @@ impl AsyncRuntimeSessionActor {
         &mut self,
         persistence_event: PersistenceEvent,
     ) -> Result<RuntimeTransition> {
-        let (persistence_event, claim_id) = match persistence_event {
-            PersistenceEvent::TranscriptClaim { claim_id, outcome } => (*outcome, Some(claim_id)),
-            event => (event, None),
+        let (persistence_event, claim_id, attempt) = match persistence_event {
+            PersistenceEvent::TranscriptClaim {
+                claim_id,
+                attempt,
+                outcome,
+            } => (*outcome, Some(claim_id), attempt),
+            event => (event, None, None),
         };
         let persistence_event = match persistence_event {
             PersistenceEvent::ReplayEpochCompleted { completion } => {
@@ -1881,7 +1885,11 @@ impl AsyncRuntimeSessionActor {
             PersistenceEvent::InitialTranscriptCompleted { .. }
                 | PersistenceEvent::InitialTranscriptFailed { .. }
         ) {
-            return self.apply_initial_transcript_persistence_event(persistence_event, claim_id);
+            return self.apply_initial_transcript_persistence_event(
+                persistence_event,
+                claim_id,
+                attempt.as_ref(),
+            );
         }
         if let Some(claim_id) = claim_id {
             let (entries, path) = match &persistence_event {
@@ -1947,19 +1955,35 @@ impl AsyncRuntimeSessionActor {
                 .side_effect_routes
                 .owns_claimed_transcript(entries, path)
                 || (claim_id.is_none()
-                    && self
-                        .service
-                        .joined_archive_requires_transcript_claim(path, entries)))
+                    && (self
+                        .side_effect_routes
+                        .requires_transcript_attempt(entries, path)
+                        || self
+                            .service
+                            .joined_archive_requires_transcript_claim(path, entries))))
+        {
+            return Ok(RuntimeTransition::default());
+        }
+        if let Some(id) = claim_id
+            && !self
+                .side_effect_routes
+                .observe_transcript_attempt(id, attempt.as_ref())
         {
             return Ok(RuntimeTransition::default());
         }
         match &persistence_event {
             PersistenceEvent::TranscriptFailed {
-                retryable: true, ..
+                batch: entries,
+                path,
+                retryable: true,
+                ..
             } => {
-                // Reconcile through the sole worker on its next poll, before
-                // later reserved sequences. Stale failures cannot enqueue work.
-                self.side_effect_routes.recover_claimed_transcripts();
+                if let Some(id) = claim_id {
+                    self.side_effect_routes.retry_claimed_transcript_id(id);
+                } else {
+                    self.side_effect_routes
+                        .retry_claimed_transcript(entries, path);
+                }
             }
             PersistenceEvent::TranscriptFailed {
                 batch: entries,

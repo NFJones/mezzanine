@@ -2573,6 +2573,7 @@ impl AsyncRuntimeSessionHandle {
     }
 
     /// Drains the ordered persistence lane with transcript claim identities.
+    #[cfg(test)]
     pub(crate) async fn drain_persistence_claims(
         &self,
         limit: usize,
@@ -2581,10 +2582,19 @@ impl AsyncRuntimeSessionHandle {
             .await?
     }
 
+    /// Claims production writer effects with an exact in-memory dispatch witness.
+    pub(in crate::host::async_runtime) async fn drain_persistence_attempts(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<super::routes::PersistenceAttempt>> {
+        self.request(|reply| AsyncRuntimeRequest::DrainPersistenceAttempts { limit, reply })
+            .await?
+    }
+
     /// Restores transcript writes claimed by a previous stopped persistence worker.
     pub(crate) async fn recover_claimed_transcripts(&self) -> Result<usize> {
         self.request(|reply| AsyncRuntimeRequest::RecoverClaimedTranscripts { reply })
-            .await
+            .await?
     }
 
     /// Polls the optional mirror lane without draining essential effects.

@@ -22,10 +22,32 @@ struct ClaimedTranscript {
     id: u64,
     effect: RuntimeSideEffect,
     blocked: bool,
+    attempt: Option<TranscriptWriteAttemptState>,
+}
+
+#[derive(Debug)]
+struct TranscriptWriteAttemptState {
+    occurrence: std::sync::Arc<()>,
+    physical: std::sync::Weak<()>,
+    observed: bool,
+}
+
+/// An in-memory witness for one physical dispatch, not a receipt generation.
+#[derive(Debug)]
+pub(in crate::host::async_runtime) struct TranscriptWriteAttempt {
+    pub(in crate::host::async_runtime) claim_id: u64,
+    pub(in crate::host::async_runtime) occurrence: std::sync::Arc<()>,
+    /// Transferred into the blocking closure; the actor has only a weak handle.
+    pub(in crate::host::async_runtime) physical: std::sync::Arc<()>,
 }
 
 /// One ordered persistence effect and its optional transcript claim identity.
+#[cfg(test)]
 pub(in crate::host::async_runtime) type PersistenceClaim = (RuntimeSideEffect, Option<u64>);
+
+/// One production writer effect and its optional transcript dispatch witness.
+pub(in crate::host::async_runtime) type PersistenceAttempt =
+    (RuntimeSideEffect, Option<TranscriptWriteAttempt>);
 
 /// Dedicated worker-owned work that can be drained without inspecting the
 /// compatibility queue used by unrelated runtime services.
@@ -669,7 +691,31 @@ impl RuntimeSideEffectRouter {
         &mut self,
         limit: usize,
     ) -> Vec<(RuntimeSideEffect, Option<u64>)> {
-        let ready = self.ready_persistence_count(limit);
+        self.drain_persistence_claims_inner(limit, false)
+    }
+
+    fn drain_persistence_claims_inner(
+        &mut self,
+        limit: usize,
+        witnessed: bool,
+    ) -> Vec<(RuntimeSideEffect, Option<u64>)> {
+        let mut ready = self.ready_persistence_count(limit);
+        if !witnessed {
+            // Keep the ordered prefix intact. A retry that already used the
+            // witnessed path cannot be handed out without a new witness.
+            ready = self
+                .persistence
+                .iter()
+                .take(ready)
+                .take_while(|queued| {
+                    !queued.recovered_claim.is_some_and(|id| {
+                        self.claimed_transcripts
+                            .iter()
+                            .any(|claim| claim.id == id && claim.attempt.is_some())
+                    })
+                })
+                .count();
+        }
         let effects = self.persistence.drain(..ready).collect::<Vec<_>>();
         for queued in &effects {
             if let Some(id) = queued.claim_id
@@ -679,6 +725,7 @@ impl RuntimeSideEffectRouter {
                     id,
                     effect: queued.effect.clone(),
                     blocked: false,
+                    attempt: None,
                 });
             }
         }
@@ -688,8 +735,62 @@ impl RuntimeSideEffectRouter {
             .collect()
     }
 
+    /// Drains ordered persistence work with a fresh in-memory writer witness.
+    pub(super) fn drain_persistence_attempts(&mut self, limit: usize) -> Vec<PersistenceAttempt> {
+        self.drain_persistence_claims_inner(limit, true)
+            .into_iter()
+            .map(|(effect, id)| {
+                let attempt = id.map(|claim_id| {
+                    let token = TranscriptWriteAttempt {
+                        claim_id,
+                        occurrence: std::sync::Arc::new(()),
+                        physical: std::sync::Arc::new(()),
+                    };
+                    self.claimed_transcripts
+                        .iter_mut()
+                        .find(|claim| claim.id == claim_id)
+                        .expect("drained transcript claim has an original owner")
+                        .attempt = Some(TranscriptWriteAttemptState {
+                        occurrence: token.occurrence.clone(),
+                        physical: std::sync::Arc::downgrade(&token.physical),
+                        observed: false,
+                    });
+                    token
+                });
+                (effect, attempt)
+            })
+            .collect()
+    }
+
+    /// Accepts only the current physical writer, or an exact compatibility claim.
+    pub(super) fn observe_transcript_attempt(
+        &mut self,
+        id: u64,
+        occurrence: Option<&std::sync::Arc<()>>,
+    ) -> bool {
+        let Some(claim) = self
+            .claimed_transcripts
+            .iter_mut()
+            .find(|claim| claim.id == id && !claim.blocked)
+        else {
+            return false;
+        };
+        let Some(attempt) = claim.attempt.as_mut() else {
+            return occurrence.is_none();
+        };
+        if attempt.observed
+            || attempt.physical.strong_count() != 0
+            || !occurrence
+                .is_some_and(|occurrence| std::sync::Arc::ptr_eq(&attempt.occurrence, occurrence))
+        {
+            return false;
+        }
+        attempt.observed = true;
+        true
+    }
+
     /// Drains ordered persistence effects for compatibility callers that do
-    /// not consume claim identities; production workers use the tagged drain.
+    /// not consume claim identities.
     pub(super) fn drain_persistence(&mut self, limit: usize) -> Vec<RuntimeSideEffect> {
         self.drain_persistence_claims(limit)
             .into_iter()
@@ -697,29 +798,74 @@ impl RuntimeSideEffectRouter {
             .collect()
     }
 
+    /// Whether any production dispatch still owns its blocking write reservation.
+    pub(super) fn has_live_transcript_write(&self) -> bool {
+        self.claimed_transcripts.iter().any(|claim| {
+            claim
+                .attempt
+                .as_ref()
+                .is_some_and(|attempt| attempt.physical.strong_count() != 0)
+        })
+    }
+
     /// Restores claimed transcript writes ahead of later queued work after a
     /// persistence worker is known to have stopped. The store checks any
     /// committed prefix under its conversation lock before writing again.
     pub(super) fn recover_claimed_transcripts(&mut self) -> usize {
+        self.requeue_claimed_transcripts(None)
+    }
+
+    /// Retries one completed attempt without disturbing other physical workers.
+    pub(super) fn retry_claimed_transcript_id(&mut self, id: u64) {
+        self.requeue_claimed_transcripts(Some(id));
+    }
+
+    /// Resolves a legacy untagged failure to the same first owner as settlement.
+    pub(super) fn retry_claimed_transcript(
+        &mut self,
+        entries: &crate::storage::transcript::TranscriptAppendBatch,
+        path: &std::path::Path,
+    ) {
+        if let Some(id) = self.claimed_transcripts.iter().find_map(|claim| {
+            (!claim.blocked && matches!(&claim.effect, RuntimeSideEffect::PersistTranscriptEntries { batch, path: claimed_path, .. } if batch == entries && claimed_path == path)).then_some(claim.id)
+        }) {
+            self.retry_claimed_transcript_id(id);
+        }
+    }
+
+    fn requeue_claimed_transcripts(&mut self, only_id: Option<u64>) -> usize {
         let mut count = 0;
-        for claim in self.claimed_transcripts.iter().rev() {
-            if claim.blocked {
+        for claim in self.claimed_transcripts.iter_mut().rev() {
+            if claim.blocked || only_id.is_some_and(|id| claim.id != id) {
                 continue;
+            }
+            if let Some(attempt) = &mut claim.attempt {
+                attempt.observed = true;
             }
             if !self
                 .persistence
                 .iter()
                 .any(|queued| queued.recovered_claim == Some(claim.id))
             {
-                self.persistence.push_front(QueuedPersistence {
-                    effect: claim.effect.clone(),
-                    recovered_claim: Some(claim.id),
-                    claim_id: Some(claim.id),
-                    receipt_held: false,
-                    receipt_scheduled: true,
-                    receipt_failed: false,
-                    direct_submission: false,
-                });
+                // Recovered claims precede fresh work, but must not overtake
+                // earlier claims already queued for retry.
+                let position = self
+                    .persistence
+                    .iter()
+                    .position(|queued| queued.recovered_claim.is_none_or(|id| id > claim.id))
+                    .unwrap_or(self.persistence.len());
+                self.persistence.insert(
+                    position,
+                    QueuedPersistence {
+                        effect: claim.effect.clone(),
+                        recovered_claim: Some(claim.id),
+                        claim_id: Some(claim.id),
+                        receipt_held: false,
+                        receipt_scheduled: true,
+                        receipt_failed: false,
+                        direct_submission: false,
+                    },
+                );
                 count += 1;
             }
         }
@@ -824,6 +970,17 @@ impl RuntimeSideEffectRouter {
     ) -> bool {
         self.claimed_transcripts.iter().any(|claim| {
             !claim.blocked && matches!(&claim.effect, RuntimeSideEffect::PersistTranscriptEntries { batch: claimed, path: claimed_path, .. } if claimed == entries && claimed_path == path)
+        })
+    }
+
+    /// Untagged compatibility outcomes cannot settle a production writer claim.
+    pub(super) fn requires_transcript_attempt(
+        &self,
+        entries: &crate::storage::transcript::TranscriptAppendBatch,
+        path: &std::path::Path,
+    ) -> bool {
+        self.claimed_transcripts.iter().any(|claim| {
+            !claim.blocked && claim.attempt.is_some() && matches!(&claim.effect, RuntimeSideEffect::PersistTranscriptEntries { batch: claimed, path: claimed_path, .. } if claimed == entries && claimed_path == path)
         })
     }
 
@@ -1094,6 +1251,28 @@ mod transcript_claim_tests {
         let replacement_dispatch = route.drain_persistence_claims(2);
         assert_eq!(
             replacement_dispatch
+                .iter()
+                .map(|(_, id)| *id)
+                .collect::<Vec<_>>(),
+            ids
+        );
+        let failed_id = ids[1].unwrap();
+        route.retry_claimed_transcript_id(failed_id);
+        route.retry_claimed_transcript_id(failed_id);
+        let retry = route.drain_persistence_claims(2);
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].1, Some(failed_id));
+        // The other claim is still owned, but only a replacement writer
+        // recovering both claims may receive it again.
+        assert!(route.drain_persistence_claims(2).is_empty());
+        assert_eq!(route.recover_claimed_transcripts(), 2);
+        assert_eq!(route.drain_persistence_claims(2).len(), 2);
+        for id in ids.iter().flatten() {
+            route.retry_claimed_transcript_id(*id);
+        }
+        assert_eq!(
+            route
+                .drain_persistence_claims(2)
                 .iter()
                 .map(|(_, id)| *id)
                 .collect::<Vec<_>>(),

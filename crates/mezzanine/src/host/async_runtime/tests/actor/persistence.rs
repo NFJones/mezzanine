@@ -680,6 +680,230 @@ async fn async_actor_journals_consecutive_transcript_admissions_in_order() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// A held receipt for one conversation must not prevent a second conversation
+/// in the same store from durably appending through the real writer.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "f4fca154: receipt admission still serializes unrelated conversations"]
+async fn async_actor_independent_transcript_appends_during_held_receipt_admission() {
+    independent_transcript_append_while_held(false, false).await;
+}
+
+/// Once every receipt is durable, a blocked writer for A must not stall B.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "f4fca154: the persistence writer still serializes unrelated conversations"]
+async fn async_actor_independent_transcript_appends_during_held_write() {
+    independent_transcript_append_while_held(true, false).await;
+}
+
+/// Dropping the writer's future must not drop ownership of its blocking write.
+#[tokio::test(flavor = "current_thread")]
+async fn async_actor_cancelled_transcript_writer_retains_physical_claim() {
+    independent_transcript_append_while_held(true, true).await;
+}
+
+async fn independent_transcript_append_while_held(hold_write: bool, cancel_writer: bool) {
+    use crate::storage::transcript::TranscriptAppendBatch;
+    use mez_agent::transcript::{TranscriptEntry, TranscriptRole};
+
+    struct TestRoot(std::path::PathBuf);
+    impl Drop for TestRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let path = std::env::temp_dir().join(format!("mez-held-receipt-{}", rand::random::<u64>()));
+    std::fs::create_dir(&path).unwrap();
+    let root = TestRoot(path);
+    let store = AgentTranscriptStore::new(&root.0);
+    std::fs::create_dir(root.0.join(".append-receipts")).unwrap();
+    let row = |conversation_id: &str, sequence| TranscriptEntry {
+        conversation_id: conversation_id.into(),
+        sequence,
+        created_at_unix_seconds: sequence,
+        role: TranscriptRole::User,
+        turn_id: format!("turn-{sequence}"),
+        agent_id: "agent-%1".into(),
+        pane_id: "%1".into(),
+        content: format!("{conversation_id} row {sequence}"),
+    };
+    let a = row("receipt-held", 1);
+    let follower = row("receipt-held", 2);
+    let b = row("receipt-independent", 1);
+    let effect = |row: &TranscriptEntry| RuntimeSideEffect::PersistTranscriptEntries {
+        store: store.clone(),
+        path: store.transcript_path(&row.conversation_id).unwrap(),
+        batch: TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap(),
+    };
+    let (observed, entered) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    let mut barrier = Some((observed, held));
+    let mut service = test_service_with_event_log();
+    if !hold_write {
+        let (observed, held) = barrier.take().unwrap();
+        store.gate_next_receipt_enumeration_for_tests(observed, held);
+        service.queue_transcript_for_tests(effect(&a));
+    }
+    let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
+        .build()
+        .unwrap();
+    let client = async {
+        if hold_write {
+            for row in [&a, &follower, &b] {
+                assert_eq!(
+                    handle
+                        .queue_runtime_side_effects(vec![effect(row)])
+                        .await
+                        .unwrap(),
+                    1
+                );
+            }
+            assert_eq!(store.pending_append_receipts().unwrap().len(), 3);
+            let (observed, held) = barrier.take().unwrap();
+            store.gate_next_receipt_enumeration_for_tests(observed, held);
+            if cancel_writer {
+                let config = AsyncRuntimeSideEffectServiceConfig {
+                    max_polls: 10_000,
+                    drain_limit: 8,
+                    idle_interval: Duration::from_millis(1),
+                };
+                let mut writer = Box::pin(run_async_persistence_side_effect_service(
+                    &handle,
+                    config,
+                    |_, _| false,
+                ));
+                tokio::select! {
+                    observed = tokio::task::spawn_blocking(move || entered.recv_timeout(Duration::from_secs(5))) => {
+                        observed.unwrap().unwrap();
+                    }
+                    report = &mut writer => panic!("writer retired before reaching the storage gate: {report:?}"),
+                }
+                drop(writer);
+                let refused = handle.recover_claimed_transcripts().await;
+                let held_path = store.transcript_path(&a.conversation_id).unwrap();
+                let appeared_while_held = held_path.exists();
+                release.send(()).unwrap();
+                assert_eq!(
+                    refused.unwrap_err().kind(),
+                    crate::error::MezErrorKind::Conflict
+                );
+                assert!(!appeared_while_held);
+                let recovered = tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        match handle.recover_claimed_transcripts().await {
+                            Ok(count) => break count,
+                            Err(error) if error.kind() == crate::error::MezErrorKind::Conflict => {
+                                tokio::time::sleep(Duration::from_millis(1)).await;
+                            }
+                            Err(error) => panic!("unexpected writer recovery error: {error}"),
+                        }
+                    }
+                })
+                .await
+                .expect("original blocking append did not release its reservation");
+                assert!(recovered > 0);
+                let report = run_async_persistence_side_effect_service(&handle, config, |_, _| {
+                    store.pending_append_receipts().unwrap().is_empty()
+                })
+                .await
+                .unwrap();
+                assert_eq!(report.completed, 3);
+                assert_eq!(report.failed, 0);
+                assert_eq!(
+                    store.inspect(&a.conversation_id).unwrap(),
+                    vec![a.clone(), follower.clone()]
+                );
+                assert_eq!(store.inspect(&b.conversation_id).unwrap(), vec![b.clone()]);
+                handle.shutdown().await.unwrap();
+                return;
+            }
+            let stop = std::cell::Cell::new(false);
+            let writer = run_async_persistence_side_effect_service(
+                &handle,
+                AsyncRuntimeSideEffectServiceConfig {
+                    max_polls: 10_000,
+                    drain_limit: 8,
+                    idle_interval: Duration::from_millis(1),
+                },
+                |_, _| stop.get(),
+            );
+            let observer = async {
+                tokio::task::spawn_blocking(move || entered.recv_timeout(Duration::from_secs(5)))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let b_path = store.transcript_path(&b.conversation_id).unwrap();
+                let progress = tokio::time::timeout(Duration::from_secs(3), async {
+                    while !b_path.exists()
+                        || store
+                            .has_unsettled_append_receipts(&b.conversation_id)
+                            .unwrap()
+                    {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    assert_eq!(store.inspect(&b.conversation_id).unwrap(), vec![b.clone()]);
+                })
+                .await;
+                let a_appeared = store.transcript_path(&a.conversation_id).unwrap().exists();
+                release.send(()).unwrap();
+                stop.set(true);
+                (progress, a_appeared)
+            };
+            let (report, (progress, a_appeared)) = tokio::join!(writer, observer);
+            handle.shutdown().await.unwrap();
+            assert!(!a_appeared, "held conversation reached disk before release");
+            progress.expect("independent append stalled behind the active writer");
+            assert_eq!(report.unwrap().completed, 3);
+            assert_eq!(
+                store.inspect(&a.conversation_id).unwrap(),
+                vec![a.clone(), follower.clone()]
+            );
+            assert_eq!(store.inspect(&b.conversation_id).unwrap(), vec![b.clone()]);
+            return;
+        }
+        tokio::task::spawn_blocking(move || entered.recv_timeout(Duration::from_secs(5)))
+            .await
+            .unwrap()
+            .unwrap();
+        let dependent = handle.queue_runtime_side_effects(vec![effect(&follower)]);
+        let independent = async {
+            assert_eq!(
+                handle
+                    .queue_runtime_side_effects(vec![effect(&b)])
+                    .await
+                    .unwrap(),
+                1
+            );
+            run_async_persistence_side_effect_service(
+                &handle,
+                AsyncRuntimeSideEffectServiceConfig {
+                    max_polls: 10_000,
+                    drain_limit: 8,
+                    idle_interval: Duration::from_millis(1),
+                },
+                |_, _| store.transcript_path(&b.conversation_id).unwrap().exists(),
+            )
+            .await
+        };
+        let observe = async {
+            let result = tokio::time::timeout(Duration::from_secs(3), independent).await;
+            let a_appeared = store.transcript_path(&a.conversation_id).unwrap().exists();
+            release.send(()).unwrap();
+            (result, a_appeared)
+        };
+        let (dependent, (independent, a_appeared)) = tokio::join!(dependent, observe);
+        assert_eq!(dependent.unwrap(), 1);
+        handle.shutdown().await.unwrap();
+        assert!(!a_appeared, "held conversation reached disk before release");
+        let report = independent
+            .expect("independent append stalled behind a held receipt")
+            .unwrap();
+        assert_eq!(report.completed, 1);
+        assert_eq!(report.failed, 0);
+        assert_eq!(store.inspect(&b.conversation_id).unwrap(), vec![b.clone()]);
+    };
+    let ((), _) = tokio::join!(client, actor.run());
+}
+
 /// A replacement worker must recover the exact claimed batch ahead of later
 /// queued writes, then retire it only after its matching completion.
 /// A rejected receipt directory must fail the producer reply and leave no
@@ -1217,6 +1441,7 @@ async fn async_actor_recovers_two_fresh_identical_transcript_claims() {
         events.push(RuntimeEvent::Persistence(
             crate::runtime::PersistenceEvent::TranscriptClaim {
                 claim_id: first_id,
+                attempt: None,
                 outcome: Box::new(crate::runtime::PersistenceEvent::TranscriptCompleted {
                     conversation_id: row.conversation_id.clone(),
                     first_sequence: row.sequence,
@@ -1456,16 +1681,94 @@ async fn async_actor_permanent_failure_preserves_other_identical_claim() {
         .unwrap();
     let client = async {
         wait_for_startup_transcript_receipts(&handle, &store, 2).await;
-        let claims = handle.drain_persistence_claims(2).await.unwrap();
+        let claims = handle.drain_persistence_attempts(2).await.unwrap();
         assert_eq!(claims.len(), 2);
-        let first_id = claims[0].1.unwrap();
-        let second_id = claims[1].1.unwrap();
+        let first = claims[0].1.as_ref().unwrap();
+        let second = claims[1].1.as_ref().unwrap();
+        let (first_id, second_id) = (first.claim_id, second.claim_id);
+        let first_occurrence = first.occurrence.clone();
+        let second_occurrence = second.occurrence.clone();
+        let first_reservation = first.physical.clone();
         assert_ne!(first_id, second_id);
-        assert_eq!(handle.recover_claimed_transcripts().await.unwrap(), 2);
+        assert_eq!(
+            handle
+                .recover_claimed_transcripts()
+                .await
+                .unwrap_err()
+                .kind(),
+            crate::error::MezErrorKind::Conflict
+        );
+        drop(claims);
+        let mut retry = RuntimeEventBatch::new();
+        retry.push(RuntimeEvent::Persistence(
+            crate::runtime::PersistenceEvent::TranscriptClaim {
+                claim_id: second_id,
+                attempt: Some(second_occurrence.clone()),
+                outcome: Box::new(crate::runtime::PersistenceEvent::TranscriptFailed {
+                    conversation_id: row.conversation_id.clone(),
+                    first_sequence: row.sequence,
+                    batch: row_append.clone(),
+                    path: path.clone(),
+                    error: "retryable write failure".to_string(),
+                    retryable: true,
+                }),
+            },
+        ));
+        let mut malformed = retry.clone();
+        let RuntimeEvent::Persistence(crate::runtime::PersistenceEvent::TranscriptClaim {
+            outcome,
+            ..
+        }) = &mut malformed.events[0]
+        else {
+            unreachable!("expected the original tagged failure");
+        };
+        let crate::runtime::PersistenceEvent::TranscriptFailed { first_sequence, .. } =
+            outcome.as_mut()
+        else {
+            unreachable!("expected a failed transcript append");
+        };
+        *first_sequence += 1;
+        assert_eq!(
+            handle
+                .submit_runtime_events(malformed)
+                .await
+                .unwrap()
+                .applied,
+            0
+        );
+        handle.submit_runtime_events(retry.clone()).await.unwrap();
+        assert!(
+            handle
+                .drain_persistence_side_effects(2)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(handle.drain_persistence_claims(2).await.unwrap().is_empty());
+        let retried = handle.drain_persistence_attempts(2).await.unwrap();
+        assert_eq!(retried.len(), 1, "live retry reissued a sibling claim");
+        let replacement = retried[0].1.as_ref().unwrap();
+        assert_eq!(replacement.claim_id, second_id);
+        assert!(!std::sync::Arc::ptr_eq(
+            &second_occurrence,
+            &replacement.occurrence
+        ));
+        assert_eq!(
+            handle.submit_runtime_events(retry).await.unwrap().applied,
+            0
+        );
+        assert!(
+            handle
+                .drain_persistence_attempts(2)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         let mut events = RuntimeEventBatch::new();
         events.push(RuntimeEvent::Persistence(
             crate::runtime::PersistenceEvent::TranscriptClaim {
                 claim_id: first_id,
+                attempt: Some(first_occurrence),
                 outcome: Box::new(crate::runtime::PersistenceEvent::TranscriptFailed {
                     conversation_id: row.conversation_id.clone(),
                     first_sequence: row.sequence,
@@ -1493,6 +1796,7 @@ async fn async_actor_permanent_failure_preserves_other_identical_claim() {
                 .applied,
             0
         );
+        drop(first_reservation);
         handle.submit_runtime_events(events).await.unwrap();
         assert_eq!(
             handle
@@ -1502,10 +1806,26 @@ async fn async_actor_permanent_failure_preserves_other_identical_claim() {
                 .applied,
             0
         );
-        assert_eq!(handle.recover_claimed_transcripts().await.unwrap(), 0);
-        let replay = handle.drain_persistence_claims(2).await.unwrap();
+        assert_eq!(
+            handle
+                .recover_claimed_transcripts()
+                .await
+                .unwrap_err()
+                .kind(),
+            crate::error::MezErrorKind::Conflict
+        );
+        drop(retried);
+        assert_eq!(handle.recover_claimed_transcripts().await.unwrap(), 1);
         assert!(
-            matches!(replay.as_slice(), [(RuntimeSideEffect::PersistTranscriptEntries { batch: entries, .. }, Some(id))] if entries.entries() == std::slice::from_ref(&row) && *id == second_id)
+            handle
+                .drain_persistence_side_effects(2)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let replay = handle.drain_persistence_attempts(2).await.unwrap();
+        assert!(
+            matches!(replay.as_slice(), [(RuntimeSideEffect::PersistTranscriptEntries { batch: entries, .. }, Some(attempt))] if entries.entries() == std::slice::from_ref(&row) && attempt.claim_id == second_id)
         );
         handle.shutdown().await.unwrap();
     };

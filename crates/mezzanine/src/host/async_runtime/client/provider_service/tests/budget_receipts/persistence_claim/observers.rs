@@ -294,7 +294,12 @@ async fn qualify(
                     .await
                     .expect("saved SQLite diagnostic must reach the original writer")
                     .unwrap();
-                let PersistenceEvent::TranscriptClaim { claim_id, outcome } = &event else {
+                let PersistenceEvent::TranscriptClaim {
+                    claim_id,
+                    attempt,
+                    outcome,
+                } = &event
+                else {
                     panic!("expected the writer's exact transcript claim");
                 };
                 let PersistenceEvent::TranscriptCompleted { batch, path, .. } = outcome.as_ref()
@@ -334,6 +339,7 @@ async fn qualify(
                 foreign.push(RuntimeEvent::Persistence(
                     PersistenceEvent::TranscriptClaim {
                         claim_id: claim_id.checked_add(1).unwrap(),
+                        attempt: attempt.clone(),
                         outcome: outcome.clone(),
                     },
                 ));
