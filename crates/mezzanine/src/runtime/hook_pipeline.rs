@@ -23,6 +23,8 @@ use super::{
 enum HookAdmissionDomain {
     /// Resolve existing pane and semantic action ownership at admission.
     CurrentPane,
+    /// Retained prompt admission has no executable hook continuation.
+    RetainedPrompt,
     /// An actual filesystem attempt cannot admit executable integrations.
     NativeFilesystem,
     /// This autonomous phase has no separate executable hook claim.
@@ -279,6 +281,18 @@ impl RuntimeSessionService {
         )
     }
 
+    /// Evaluates a retained prompt without claiming an unavailable continuation.
+    pub(super) fn admit_retained_prompt_hooks(
+        &mut self,
+        event_payload_json: &str,
+    ) -> Result<Option<RuntimeHookPipelineBlock>> {
+        self.admit_nondeferring_pre_action_hooks(
+            HookEvent::UserPromptSubmit,
+            event_payload_json,
+            HookAdmissionDomain::RetainedPrompt,
+        )
+    }
+
     /// A blocked autonomous action can request approval, but in staged mode
     /// its hooks need their own writer admission. Human decisions use a
     /// separate ingress and are not subject to this unsupported-phase fence.
@@ -480,6 +494,21 @@ impl RuntimeSessionService {
                     .focused_shell_hook_queue_mut()
                     .enqueue(plan)?;
                 continue;
+            }
+            if matches!(domain, HookAdmissionDomain::RetainedPrompt)
+                && self.persistence.hook_uses_adapter()
+                && plan.on_failure == HookOnFailure::Block
+            {
+                return Ok(RuntimeHookPipelineDecision::Block(
+                    RuntimeHookPipelineBlock {
+                        hook_id: plan.hook_id,
+                        event,
+                        failure_kind: HookFailureKind::PolicyDenied,
+                        message:
+                            "blocking program hook has no async prompt continuation; no handler ran"
+                                .to_string(),
+                    },
+                ));
             }
             self.append_program_hook_start_audit(&plan)?;
             if self.persistence.hook_uses_adapter() {

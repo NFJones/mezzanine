@@ -172,6 +172,235 @@ fn runtime_compaction_failure_diagnostics_cover_manual_and_unknown_worker_errors
     }
 }
 
+/// A failed manual compaction must settle even if prompt admission is blocked.
+#[test]
+fn runtime_failed_compaction_keeps_blocked_steering_local() {
+    let (mut service, store, _) = queued_source(true);
+    let primary = service.session.layout_owner_client_id().unwrap().clone();
+    let accepted = service
+        .execute_agent_shell_command(&primary, "retain this steering prompt")
+        .unwrap();
+    assert!(
+        accepted.contains("\"command\":\"compacting\""),
+        "{accepted}"
+    );
+    let original = service.take_agent_compaction_steering("%1");
+    assert_eq!(original.len(), 1);
+    let receipt = original[0].receipt.clone();
+    service.restore_agent_compaction_steering("%1", original);
+    let generation = service
+        .pending_agent_compaction_task_generation("%1")
+        .unwrap();
+    let dispatch = service
+        .claim_agent_compaction_task("%1", generation)
+        .unwrap()
+        .unwrap();
+    let conversation = dispatch.task.conversation_id.clone();
+    let usage_key = mez_agent::ModelTokenUsageKey::new("runtime-batch", "test");
+    let before = service
+        .agent_token_usage_for_conversation(&conversation)
+        .get(&usage_key)
+        .copied()
+        .unwrap_or_default();
+    let (result, requests) = crate::test_support::compaction_source::execute_wave(
+        &service,
+        &dispatch.task,
+        Err(
+            MezError::new(crate::MezErrorKind::Forbidden, "offline compactor refused")
+                .with_provider_incurred_usage(mez_agent::ModelTokenUsage {
+                    input_tokens: 17,
+                    output_tokens: 3,
+                    ..Default::default()
+                }),
+        ),
+    );
+    assert_eq!(requests.len(), 1);
+    assert!(result.is_err());
+    let event =
+        crate::test_support::compaction_source::model_result_event("%1", generation, result);
+    drop(dispatch);
+    let mut layers = service.config_layers().to_vec();
+    layers[0].text.push_str("\n[hooks.first_observer]\nevent = 'user_prompt_submit'\nprogram = '/bin/true'\non_failure = 'warn'\n[hooks.steering_guard]\nevent = 'user_prompt_submit'\nprogram = '/bin/false'\non_failure = 'block'\n");
+    service.replace_config_layers(layers).unwrap();
+    service.use_hook_effect_adapter();
+
+    let mut service_and_result = Box::pin(qualify_failed_compaction_ingress(service, event));
+    let (mut service, applied, duplicate, hook_dispatches) =
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(service_and_result.as_mut());
+    assert!(!service.agent_is_compacting("%1"));
+    assert!(service.pending_agent_provider_tasks().is_empty());
+    assert!(store.compaction_epoch(&conversation).unwrap().is_none());
+    assert!(!service.resume_agent_compaction_steering("%1").unwrap());
+    assert!(service.take_agent_compaction_steering("%1").is_empty());
+    let retained = service.steering_presentation_receipts("%1").unwrap();
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0].id, receipt.id);
+    assert_eq!(retained[0].acceptance_order, receipt.acceptance_order);
+    assert_eq!(retained[0].occurrence, receipt.occurrence);
+    assert_eq!(retained[0].display, receipt.display);
+    assert_eq!(
+        retained[0].status,
+        mez_agent::transcript::SteeringRecoveryStatus::NotSent
+    );
+    let charged = service.agent_token_usage_for_conversation(&conversation)[&usage_key];
+    assert_eq!(charged.input_tokens, before.input_tokens + 17);
+    assert_eq!(charged.output_tokens, before.output_tokens + 3);
+    assert!(visible(&service).contains("steeringretained,notsubmitted:"));
+    assert_eq!(
+        hook_dispatches, 1,
+        "only the nonblocking observer may dispatch, once"
+    );
+    assert_eq!(
+        applied.expect("steering refusal escaped compaction settlement"),
+        1
+    );
+    assert_eq!(duplicate.unwrap(), 0);
+}
+
+#[test]
+fn retained_steering_keeps_its_owner_while_project_trust_is_pending() {
+    let (mut service, store, _) = queued_source(true);
+    let primary = service.session.layout_owner_client_id().unwrap().clone();
+    let accepted = service
+        .execute_agent_shell_command(&primary, "wait for this trust decision")
+        .unwrap();
+    assert!(
+        accepted.contains("\"command\":\"compacting\""),
+        "{accepted}"
+    );
+    let original = service.steering_presentation_receipts("%1").unwrap();
+    assert_eq!(original.len(), 1);
+
+    service.cancel_current_agent_compaction_task("%1");
+    let project = store.root().join("trust-pending-project");
+    let overlay = project.join(".mezzanine");
+    std::fs::create_dir_all(&overlay).unwrap();
+    std::fs::write(
+        overlay.join("config.toml"),
+        format!(
+            "version = {}\n[history]\nlines = 700\n",
+            crate::config::CURRENT_CONFIG_SCHEMA_VERSION
+        ),
+    )
+    .unwrap();
+    service.set_project_trust_store(Default::default(), None);
+    service.set_pane_current_working_directory("%1", project.clone());
+
+    assert!(!service.resume_agent_compaction_steering("%1").unwrap());
+    assert!(visible(&service).contains("projecttrustdecisionpending"));
+    let held = service.take_agent_compaction_steering("%1");
+    assert_eq!(held.len(), 1, "pending trust must retain the live owner");
+    assert_eq!(held[0].receipt.id, original[0].id);
+    assert_eq!(held[0].receipt.input, "wait for this trust decision");
+    assert!(
+        service
+            .take_pending_agent_prompt_history_for_tests()
+            .is_empty()
+    );
+    let receipt = held[0].receipt.clone();
+    let conversation = held[0].conversation.clone();
+    let epoch = held[0].epoch;
+    service.restore_agent_compaction_steering("%1", held);
+
+    let root = crate::security::project::discover_project_root(&overlay);
+    let request = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": "trust",
+        "method": "project/trust/decide",
+        "params": {
+            "project_root": root,
+            "decision": "trust",
+            "idempotency_key": "trust-retained-steering",
+        },
+    });
+    let trust = service.dispatch_runtime_control_body(&request.to_string(), &primary);
+    assert!(trust.contains(r#""state":"trusted""#), "{trust}");
+    assert!(service.resume_agent_compaction_steering("%1").unwrap());
+    assert!(!service.resume_agent_compaction_steering("%1").unwrap());
+    let dispatches = service.take_pending_agent_prompt_history_for_tests();
+    let [dispatch] = dispatches.as_slice() else {
+        panic!("expected one history dispatch, got {}", dispatches.len());
+    };
+    assert_eq!(dispatch.primary_client_id, primary);
+    assert_eq!(dispatch.pane_id, "%1");
+    assert_eq!(dispatch.conversation_id, conversation);
+    assert_eq!(dispatch.compaction_epoch, epoch);
+    assert_eq!(dispatch.prompt, receipt.input);
+    assert_eq!(dispatch.steering_receipts, vec![receipt]);
+}
+
+#[test]
+fn retained_steering_keeps_its_owner_when_project_overlay_is_refused() {
+    let (mut service, store, _) = queued_source(true);
+    let primary = service.session.layout_owner_client_id().unwrap().clone();
+    let accepted = service
+        .execute_agent_shell_command(&primary, "hold for overlay repair")
+        .unwrap();
+    assert!(
+        accepted.contains("\"command\":\"compacting\""),
+        "{accepted}"
+    );
+    let original = service.steering_presentation_receipts("%1").unwrap();
+    assert_eq!(original.len(), 1);
+    service.cancel_current_agent_compaction_task("%1");
+
+    let project = store.root().join("refused-overlay-project");
+    let overlay = project.join(".mezzanine");
+    std::fs::create_dir_all(&overlay).unwrap();
+    std::fs::write(overlay.join("config.toml"), "[unterminated\n").unwrap();
+    service.set_pane_current_working_directory("%1", project);
+
+    assert!(!service.resume_agent_compaction_steering("%1").unwrap());
+    assert_eq!(
+        service.steering_presentation_receipts("%1").unwrap(),
+        original
+    );
+    assert!(visible(&service).contains("steeringretained,notsubmitted:"));
+    assert!(
+        service
+            .take_pending_agent_prompt_history_for_tests()
+            .is_empty()
+    );
+}
+
+async fn qualify_failed_compaction_ingress(
+    service: RuntimeSessionService,
+    event: crate::runtime::AgentCompactionEvent,
+) -> (
+    RuntimeSessionService,
+    crate::Result<usize>,
+    crate::Result<usize>,
+    usize,
+) {
+    use crate::host::async_runtime::AsyncRuntimeSessionActor;
+    use crate::runtime::{RuntimeEvent, RuntimeEventBatch};
+
+    let (handle, actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+    let client = async {
+        let mut first = RuntimeEventBatch::new();
+        first.push(RuntimeEvent::AgentCompaction(event.clone()));
+        let applied = handle
+            .submit_runtime_events(first)
+            .await
+            .map(|report| report.applied);
+        let mut repeated = RuntimeEventBatch::new();
+        repeated.push(RuntimeEvent::AgentCompaction(event));
+        let duplicate = handle
+            .submit_runtime_events(repeated)
+            .await
+            .map(|report| report.applied);
+        let hook_dispatches = handle.drain_hook_side_effects(8).await.unwrap().len();
+        handle.shutdown().await.unwrap();
+        (applied, duplicate, hook_dispatches)
+    };
+    let ((applied, duplicate, hook_dispatches), exit) = tokio::join!(client, actor.run());
+    (exit.service, applied, duplicate, hook_dispatches)
+}
+
 /// A failed concrete invocation retains its count across supervised backoff;
 /// refusing the retry's timer cannot erase the original operation diagnostics.
 #[test]

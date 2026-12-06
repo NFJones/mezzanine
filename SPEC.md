@@ -16218,6 +16218,13 @@ The baseline command capabilities are:
   epoch allocation; refusal MUST preserve that original input and its callback,
   including steering history resumed after Stop. Compaction MUST NOT silently
   invalidate an accepted prompt merely because no ordinary turn exists yet.
+  A failed compactor MUST settle independently of retained steering admission.
+  Pending project trust or a pane-local overlay refusal before submit hooks
+  run MUST preserve the original steering owner without scheduling a retry.
+  A terminal submit-hook refusal MUST preserve bounded NotSent evidence and
+  MUST NOT requeue the input or replay earlier hooks. An adapter-backed blocking
+  hook without a prompt continuation fails closed. None of these dispositions
+  grants authority to retry the compactor or bypass trust, hooks, or audit.
   Captured source/history reads MUST run outside the actor under finite preparation capacity;
   logical cancellation MUST NOT free capacity still owned by actual blocking I/O.
   Source adoption MUST validate the exact operation generation, conversation,

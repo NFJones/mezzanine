@@ -705,9 +705,8 @@ impl RuntimeSessionService {
                 )
             }
         };
-        if applied && !self.agent_is_compacting(&pane_id) {
-            self.resume_agent_compaction_steering(&pane_id)?;
-        }
+        // Terminal failure reporting and replay-epoch adoption each own their
+        // steering admission. Do not retry a refused batch from event ingress.
         let mut transition = self.runtime_pane_transition_with_render(
             &pane_id,
             applied,

@@ -60,6 +60,14 @@ use mez_agent::{
     normalize_model_catalog_values, resolve_provider_api,
 };
 
+/// Admission of an original prompt, independent of compactor settlement.
+enum DeferredPromptAdmission {
+    Queued,
+    Stale,
+    HeldBeforeHooks(MezError),
+    Blocked(MezError),
+}
+
 mod activity;
 mod approval;
 mod artifacts;
@@ -1960,7 +1968,11 @@ impl RuntimeSessionService {
             prompt,
             Vec::new(),
         )
-        .map(|_| ())
+        .and_then(|admission| match admission {
+            DeferredPromptAdmission::Queued | DeferredPromptAdmission::Stale => Ok(()),
+            DeferredPromptAdmission::HeldBeforeHooks(error)
+            | DeferredPromptAdmission::Blocked(error) => Err(error),
+        })
     }
 
     /// Carries accepted compaction occurrences through the exact history claim.
@@ -1970,11 +1982,29 @@ impl RuntimeSessionService {
         pane_id: &str,
         prompt: &str,
         steering_receipts: Vec<crate::runtime::agent::RuntimeSteeringReceipt>,
-    ) -> Result<bool> {
+    ) -> Result<DeferredPromptAdmission> {
         self.check_deferred_prompt_preconditions(pane_id)?;
-        self.refresh_project_config_layers_for_pane(pane_id)?;
-        self.check_deferred_prompt_hooks(pane_id, prompt)?;
+        if let crate::runtime::service::ProjectOverlayRefresh::Refused(error) =
+            self.refresh_project_config_layers_for_admission(pane_id)?
+        {
+            return Ok(DeferredPromptAdmission::HeldBeforeHooks(error));
+        }
+        if let Some(error) = self.deferred_prompt_trust_pending() {
+            return Ok(DeferredPromptAdmission::HeldBeforeHooks(error));
+        }
+        if let Some(error) =
+            self.deferred_prompt_block(pane_id, prompt, !steering_receipts.is_empty())?
+        {
+            return Ok(DeferredPromptAdmission::Blocked(error));
+        }
         self.queue_agent_prompt_history(primary_client_id, pane_id, prompt, steering_receipts)
+            .map(|queued| {
+                if queued {
+                    DeferredPromptAdmission::Queued
+                } else {
+                    DeferredPromptAdmission::Stale
+                }
+            })
     }
 
     fn check_deferred_prompt_preconditions(&self, pane_id: &str) -> Result<()> {
@@ -1994,26 +2024,45 @@ impl RuntimeSessionService {
     }
 
     fn check_deferred_prompt_hooks(&mut self, pane_id: &str, prompt: &str) -> Result<()> {
-        if let Some(project_trust_request) = self
-            .pending_project_trust_requests_for_agent_work()
+        if let Some(error) = self.deferred_prompt_trust_pending() {
+            return Err(error);
+        }
+        self.deferred_prompt_block(pane_id, prompt, false)?
+            .map_or(Ok(()), Err)
+    }
+
+    /// Holds admission before any submit hook can enter.
+    fn deferred_prompt_trust_pending(&self) -> Option<MezError> {
+        self.pending_project_trust_requests_for_agent_work()
             .into_iter()
             .next()
-        {
-            return Err(MezError::conflict(format!(
-                "project trust decision pending for {}",
-                project_trust_request.project_root.display()
-            )));
-        }
-        if let Some(block) = self.run_configured_pre_action_hooks(
-            HookEvent::UserPromptSubmit,
-            &runtime_user_prompt_hook_payload(pane_id, prompt),
-        )? {
-            return Err(MezError::forbidden(format!(
+            .map(|request| {
+                MezError::conflict(format!(
+                    "project trust decision pending for {}",
+                    request.project_root.display()
+                ))
+            })
+    }
+
+    /// Planning, auditing, and runtime failures still use the outer error channel.
+    fn deferred_prompt_block(
+        &mut self,
+        pane_id: &str,
+        prompt: &str,
+        retained: bool,
+    ) -> Result<Option<MezError>> {
+        let payload = runtime_user_prompt_hook_payload(pane_id, prompt);
+        let block = if retained {
+            self.admit_retained_prompt_hooks(&payload)?
+        } else {
+            self.run_configured_pre_action_hooks(HookEvent::UserPromptSubmit, &payload)?
+        };
+        Ok(block.map(|block| {
+            MezError::forbidden(format!(
                 "user prompt blocked by hook `{}`: {}",
                 block.hook_id, block.message
-            )));
-        }
-        Ok(())
+            ))
+        }))
     }
 
     fn queue_agent_prompt_history(
@@ -2123,10 +2172,25 @@ impl RuntimeSessionService {
             &prompt,
             steering.iter().map(|entry| entry.receipt.clone()).collect(),
         ) {
-            Ok(true) => Ok(true),
-            Ok(false) => {
+            Ok(DeferredPromptAdmission::Queued) => Ok(true),
+            Ok(DeferredPromptAdmission::Stale) => {
                 self.agent
                     .settle_compaction_steering_entries(pane_id, steering);
+                Ok(false)
+            }
+            Ok(DeferredPromptAdmission::HeldBeforeHooks(error)) => {
+                // No hook entered. Keep the exact owner without scheduling a retry.
+                self.restore_agent_compaction_steering(pane_id, steering);
+                self.report_retained_steering_refusal(pane_id, &error);
+                Ok(false)
+            }
+            Ok(DeferredPromptAdmission::Blocked(error)) => {
+                // A refusal is terminal for this admission attempt. Retain
+                // the original occurrences as evidence, not executable work:
+                // earlier matching hooks may already have entered.
+                self.agent
+                    .settle_compaction_steering_entries(pane_id, steering);
+                self.report_retained_steering_refusal(pane_id, &error);
                 Ok(false)
             }
             Err(error) => {
@@ -2134,6 +2198,14 @@ impl RuntimeSessionService {
                 Err(error)
             }
         }
+    }
+
+    fn report_retained_steering_refusal(&mut self, pane_id: &str, error: &MezError) {
+        let reason: String = error.message().chars().take(256).collect();
+        let _ = self.append_agent_error_text_to_terminal_buffer(
+            pane_id,
+            &format!("agent: steering retained, not submitted: {reason}"),
+        );
     }
 
     /// Claims a queued prompt-history preparation while its actor snapshot remains current.

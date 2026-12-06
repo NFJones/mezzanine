@@ -247,3 +247,315 @@ async fn local_request_failure_keeps_control_socket_and_sibling_alive() {
         mez_agent::AgentTurnState::Completed
     );
 }
+
+struct RefusingCompactor;
+
+impl AsyncModelProvider for RefusingCompactor {
+    fn provider_id(&self) -> &str {
+        "local-chat"
+    }
+
+    fn api_compatibility(&self) -> mez_agent::ProviderApiCompatibility {
+        mez_agent::ProviderApiCompatibility::OpenAiChatCompletions
+    }
+
+    fn send_request_async<'a>(
+        &'a self,
+        _request: &'a ModelRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<ModelResponse>> + Send + 'a>> {
+        Box::pin(async {
+            Err(
+                MezError::new(crate::MezErrorKind::Forbidden, "offline compactor refused")
+                    .with_provider_incurred_usage(mez_agent::ModelTokenUsage {
+                        input_tokens: 17,
+                        output_tokens: 3,
+                        ..Default::default()
+                    }),
+            )
+        })
+    }
+}
+
+/// A retained prompt's refusal is not failure of the supervised provider lane.
+#[tokio::test]
+async fn failed_manual_compaction_keeps_control_and_sibling_alive() {
+    use super::auxiliary_actor_faults::{Family, queued_fixture};
+    use crate::host::async_runtime::{
+        AsyncRuntimeService, AsyncRuntimeServiceExit, supervise_async_runtime_services,
+    };
+
+    let (root, mut service, primary, conversation) = queued_fixture(Family::Compaction);
+    std::fs::create_dir_all(root.path().join("macros")).unwrap();
+    let usage = crate::storage::token_usage::TokenUsageStore::new(root.path().join("usage.sqlite"));
+    usage.initialize(1).unwrap();
+    service.set_token_usage_store(usage);
+    let turn = service
+        .agent_shell_store()
+        .get("%1")
+        .unwrap()
+        .running_turn_id
+        .clone()
+        .unwrap();
+    service.cancel_current_agent_compaction_task("%1");
+    crate::test_support::compaction_source::complete_task(
+        &mut service,
+        &turn,
+        "foreground task completed",
+        mez_agent::ProviderApiCompatibility::OpenAiChatCompletions,
+    );
+    let mut layers = service.config_layers().to_vec();
+    layers[0].text.push_str("\n[hooks.steering_guard]\nevent = 'user_prompt_submit'\nprogram = '/bin/false'\non_failure = 'block'\n[hooks.steering_guard.match]\npath = 'pane_id'\nequals = '%1'\n");
+    service.replace_config_layers(layers).unwrap();
+    service.use_hook_effect_adapter();
+    let command = service
+        .execute_agent_shell_command(&primary, "/compact")
+        .unwrap();
+    assert!(command.contains("state=queued"), "{command}");
+    let command = service
+        .execute_agent_shell_command(&primary, "retain original steering")
+        .unwrap();
+    assert!(command.contains("\"command\":\"compacting\""), "{command}");
+    let original = service.steering_presentation_receipts("%1").unwrap();
+    assert_eq!(original.len(), 1);
+    let generation = service
+        .pending_agent_compaction_task_generation("%1")
+        .unwrap();
+    let usage_key = mez_agent::ModelTokenUsageKey::new("local-chat", "test");
+    let before = service
+        .agent_token_usage_for_conversation(&conversation)
+        .get(&usage_key)
+        .copied()
+        .unwrap_or_default();
+
+    let other = service
+        .split_pane_with_process(
+            &primary,
+            mez_mux::layout::SplitDirection::Vertical,
+            Some("cat >/dev/null"),
+        )
+        .unwrap()
+        .pane_id
+        .to_string();
+    service.set_agent_native_shell_mode_for_tests(&other);
+    service
+        .agent_shell_store_mut()
+        .enter_or_resume(&other)
+        .unwrap();
+    service
+        .execute_agent_shell_command(&primary, "complete unaffected sibling")
+        .unwrap();
+    let sibling = service
+        .pending_agent_provider_tasks()
+        .into_iter()
+        .find(|task| task.pane_id == other)
+        .unwrap();
+
+    for work in service.claim_bookkeeping_candidates() {
+        let history = work.execute();
+        assert!(
+            service
+                .complete_bookkeeping_candidate(work, history)
+                .unwrap()
+        );
+    }
+    let (handle, actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+    let actor = tokio::spawn(actor.run());
+    let dispatch = handle
+        .claim_agent_compaction_task("%1".into(), generation)
+        .await
+        .unwrap()
+        .unwrap();
+    let sibling_dispatch = handle
+        .claim_configured_agent_provider_task(
+            AgentId::opaque(sibling.agent_id).unwrap(),
+            sibling.turn_id.clone(),
+        )
+        .await;
+    let sibling_dispatch = match sibling_dispatch {
+        Ok(Some(dispatch)) => dispatch,
+        other_result => {
+            handle.shutdown().await.unwrap();
+            let mut exit = actor.await.unwrap();
+            exit.service.terminate_all_pane_processes().unwrap();
+            let turn = exit.service.agent_turn_ledger().turn(&sibling.turn_id);
+            let lines = exit
+                .service
+                .pane_screen(&other)
+                .unwrap()
+                .normal_content_lines();
+            panic!(
+                "sibling claim unavailable: {:?}; turn={turn:?}; screen={lines:?}",
+                other_result.err()
+            );
+        }
+    };
+    let provider = crate::host::async_runtime::provider::build_async_agent_provider_service(
+        "compaction-refusal-provider",
+        handle.clone(),
+        AsyncAgentProviderServiceConfig::new(1).unwrap(),
+    )
+    .unwrap();
+    let (release_compactor, compactor_release) = tokio::sync::oneshot::channel();
+    let retirement = provider.agent_provider_retirement.as_ref().unwrap();
+    {
+        let mut state = retirement.work.state.lock().await;
+        let ProviderServiceState {
+            workers,
+            owners,
+            drains,
+            ..
+        } = &mut *state;
+        let owner = ProviderWorkerOwner::compaction(&dispatch);
+        spawn_owned_agent_provider_worker(
+            workers,
+            owners,
+            Some(owner),
+            monitor_runtime_agent_compaction_dispatch(
+                handle.clone(),
+                "%1".into(),
+                dispatch,
+                drains.clone(),
+                move |dispatch, observer| async move {
+                    compactor_release.await.map_err(|_| {
+                        MezError::invalid_state("fixture stopped before releasing compactor")
+                    })?;
+                    let observed = ObservedAsyncModelProvider::new(
+                        &RefusingCompactor,
+                        &observer,
+                        ProviderRequestPurpose::Compaction,
+                    );
+                    let shape = dispatch.task.compaction_request_shape.clone().unwrap();
+                    dispatch
+                        .task
+                        .replay_source
+                        .as_ref()
+                        .unwrap()
+                        .execute_model_wave(&observed, &dispatch.task, shape)
+                        .await
+                },
+            ),
+        );
+    }
+
+    let (mut client, mut server) = UnixStream::pair().unwrap();
+    let control_handle = handle.clone();
+    let control = AsyncRuntimeService::new("compaction-refusal-control", async move {
+        let served = serve_async_runtime_control_connection_loop(
+            &mut server,
+            &control_handle,
+            &mut ControlConnectionState::new(true, true),
+            AsyncRuntimeControlConnectionConfig::new(
+                65536,
+                crate::runtime::current_effective_uid(),
+            )
+            .unwrap(),
+            |_, _| false,
+        )
+        .await?;
+        Ok(AsyncRuntimeServiceExit::completed(served))
+    });
+    let (cancel, cancelled) = tokio::sync::oneshot::channel();
+    let supervision = tokio::spawn(supervise_async_runtime_services(
+        vec![provider, control],
+        async {
+            let _ = cancelled.await;
+        },
+    ));
+    let initialized = round_trip(&mut client, r#"{"jsonrpc":"2.0","id":"init","method":"control/initialize","params":{"client_name":"compaction-refusal-control","requested_version":2,"requested_role":"primary","client":{"name":"compaction-refusal-control","interactive":true,"terminal":{"columns":80,"rows":24,"term":"xterm"}},"authentication":{"mechanism":"peer_credentials"}}}"#).await;
+    assert!(initialized.get("error").is_none(), "{initialized}");
+    assert!(
+        handle
+            .agent_compaction_claim_is_current("%1", generation)
+            .await
+            .unwrap()
+    );
+    release_compactor.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while handle
+            .agent_compaction_claim_is_current("%1", generation)
+            .await
+            .unwrap()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let (sender, _observations) = tokio::sync::mpsc::channel(8);
+    let observer = ProviderWireRequestObserver::new(
+        sibling_dispatch.turn.conversation_id.clone(),
+        &other,
+        sender,
+    );
+    let execution = super::incomplete::run_incomplete_fixture(
+        &FinalProvider,
+        &observer,
+        &sibling_dispatch,
+        0,
+        None,
+    )
+    .await
+    .unwrap();
+    let (event, completed) = provider_worker_event(
+        AgentId::opaque(sibling_dispatch.turn.agent_id.clone()).unwrap(),
+        sibling.turn_id.clone(),
+        sibling_dispatch.claim_generation,
+        Ok(Ok(RuntimeAgentProviderWorkerOutcome::Execution(Box::new(
+            execution,
+        )))),
+    );
+    assert!(completed);
+    submit_authoritative_runtime_event(&handle, event)
+        .await
+        .unwrap();
+    let persistence = crate::host::async_runtime::run_async_persistence_side_effect_service(
+        &handle,
+        crate::host::async_runtime::AsyncRuntimeSideEffectServiceConfig {
+            max_polls: 32,
+            drain_limit: 64,
+            idle_interval: Duration::from_millis(1),
+        },
+        |polls, _| polls >= 32,
+    )
+    .await
+    .unwrap();
+    assert_eq!(persistence.failed, 0);
+    let after = round_trip(
+        &mut client,
+        r#"{"jsonrpc":"2.0","id":"after","method":"session/get","params":{}}"#,
+    )
+    .await;
+    assert_eq!(after["id"], "after");
+    assert!(after.get("error").is_none(), "{after}");
+    let ended_early = supervision.is_finished();
+    let _ = cancel.send(());
+    let report = supervision.await.unwrap();
+    handle.shutdown().await.unwrap();
+    let mut exit = actor.await.unwrap();
+    exit.service.terminate_all_pane_processes().unwrap();
+    assert!(report.unwrap().shutdown_requested);
+    assert!(!ended_early, "provider supervision ended on local refusal");
+    assert_eq!(
+        exit.service
+            .agent_turn_ledger()
+            .turn(&sibling.turn_id)
+            .unwrap()
+            .state,
+        mez_agent::AgentTurnState::Completed
+    );
+    let retained = exit.service.steering_presentation_receipts("%1").unwrap();
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0].id, original[0].id);
+    assert_eq!(
+        retained[0].status,
+        mez_agent::transcript::SteeringRecoveryStatus::NotSent
+    );
+    let usage = exit
+        .service
+        .agent_token_usage_for_conversation(&conversation)[&usage_key];
+    assert_eq!(
+        (usage.input_tokens, usage.output_tokens),
+        (before.input_tokens + 17, before.output_tokens + 3)
+    );
+}

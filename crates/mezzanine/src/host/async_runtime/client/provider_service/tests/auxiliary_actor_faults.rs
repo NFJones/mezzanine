@@ -560,6 +560,13 @@ enum Owner {
 
 /// Keeps generated config/auth/transcript storage alive through actor teardown.
 pub(super) struct FixtureRoot(std::path::PathBuf);
+
+impl FixtureRoot {
+    pub(super) fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
 impl Drop for FixtureRoot {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
