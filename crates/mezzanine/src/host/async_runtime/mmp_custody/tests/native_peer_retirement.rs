@@ -304,31 +304,52 @@ async fn assert_interrupted_peer_bookkeeping(retain_origin: bool) {
             .service
             .set_agent_turn_imported_history_sequence_high_water(&turn.turn_id, peer.get());
     }
+    // Both cases have independent execution evidence to save. An inherited
+    // prompt is not authority to write a new prompt-derived stop marker.
+    let context = actor
+        .service
+        .agent_turn_contexts_mut()
+        .get_mut(&turn.turn_id)
+        .unwrap();
+    context
+        .append_assistant_event(
+            "retirement observation",
+            "original stopped-turn evidence",
+            mez_agent::ContextExecutionGroupId::new("peer-retirement-observation").unwrap(),
+        )
+        .unwrap();
+    let evidence = context.chronology().last().unwrap().record();
     actor
         .service
         .execute_agent_shell_command(&primary, "/stop")
         .unwrap();
     let runner = tokio::spawn(actor.run());
     let (stop, persistence) = native_receive::writer(&handle);
-    let rows =
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                handle.lifecycle_state().await.unwrap();
-                if let Ok(rows) = store.inspect(&turn.conversation_id) && rows.iter().any(|row| {
-                    matches!(
-                        mez_agent::transcript::TranscriptContextEvent::from_transcript_content(
-                            &row.content
-                        ),
-                        Some(mez_agent::transcript::TranscriptContextEvent::InterruptedTurn { .. })
-                    )
-                }) {
-                    break rows;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            handle.lifecycle_state().await.unwrap();
+            if let Ok(rows) = store.inspect(&turn.conversation_id)
+                && rows.iter().any(|row| {
+                    row.turn_id == turn.turn_id
+                        && mez_agent::transcript::TranscriptContextRecord::from_transcript_content(
+                            &row.content,
+                        )
+                        .unwrap()
+                        .is_some_and(|record| record.record() == evidence)
+                })
+            {
+                break;
             }
-        })
-        .await
-        .unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // The evidence row can become visible before later rows in this append.
+    // Assert against a fresh snapshot once the writer has finished the batch.
+    stop.store(true, Ordering::Release);
+    persistence.await.unwrap();
+    let rows = store.inspect(&turn.conversation_id).unwrap();
     let states = crate::storage::transcript::replay_epoch::qualify_peer_controls(
         None,
         &turn.conversation_id,
@@ -342,6 +363,15 @@ async fn assert_interrupted_peer_bookkeeping(retain_origin: bool) {
         retain_origin,
         "only a release backed by the original source may qualify on replay"
     );
+    if !retain_origin {
+        assert!(!rows.iter().any(|row| row.turn_id == turn.turn_id
+            && matches!(
+                mez_agent::transcript::TranscriptContextEvent::from_transcript_content(
+                    &row.content
+                ),
+                Some(mez_agent::transcript::TranscriptContextEvent::InterruptedTurn { .. })
+            )));
+    }
     assert_eq!(
         rows.iter()
             .filter(|row| {
@@ -355,8 +385,6 @@ async fn assert_interrupted_peer_bookkeeping(retain_origin: bool) {
         1,
         "the release must refer to the committed native row, not a second copy"
     );
-    stop.store(true, Ordering::Release);
-    persistence.await.unwrap();
     handle.shutdown().await.unwrap();
     runner.await.unwrap();
 }
