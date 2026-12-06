@@ -216,6 +216,11 @@ impl Publisher {
         self.state.is_some() || self.unbound_home.is_some()
     }
 
+    /// Whether private inspection could not bind an absent vendor root yet.
+    pub(super) fn private_state_is_unbound(&self) -> bool {
+        self.unbound_home.is_some()
+    }
+
     /// Holds a no-follow root for read-only inspection. No lock, journal,
     /// artifact parent or other filesystem state is created or acquired.
     pub fn inspect(root: &Path) -> Result<Self> {

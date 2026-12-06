@@ -2,6 +2,59 @@
 
 use super::*;
 
+/// Inject the same receipt visibility change that can occur at a late private
+/// namespace bind, without relying on a filesystem allocator to reuse an inode.
+#[test]
+fn bootstrap_private_receipt_appearing_after_root_creation_is_not_adopted() {
+    let current = crate::integrations::bootstrap::compiled_manifest("pi", None).unwrap();
+    let mut foreign = current.clone();
+    foreign.harness = "opencode".into();
+    let mut unknown = current.clone();
+    unknown.revision = u32::MAX;
+    for (schema, manifest) in [(1, &current), (1, &foreign), (2, &current), (1, &unknown)] {
+        let fixture = Fixture::new();
+        // Establish the protected HOME ancestors before inspecting absence.
+        // The injected write must change only newly bound receipt visibility.
+        let mut original =
+            StateDirectory::inspect(&fixture.home, &File::open(&fixture.root).unwrap()).unwrap();
+        original.acquire().unwrap();
+        drop(original);
+        let missing = fixture.root.join("deleted-pi");
+        let installer =
+            plan_private(&missing, &fixture.home, &current, Operation::Install).unwrap();
+        assert!(!missing.exists());
+        let bytes =
+            serde_json::to_vec(&serde_json::json!({"schema": schema, "manifest": manifest}))
+                .unwrap();
+        let home = fixture.home.clone();
+        let root = missing.clone();
+        let injected = bytes.clone();
+        *installer.publisher().before_private_binding.borrow_mut() = Some(Box::new(move || {
+            let mut state = StateDirectory::inspect(&home, &File::open(&root).unwrap()).unwrap();
+            state.acquire().unwrap();
+            state
+                .publish("ownership-pi.json", None, Some(&injected), 1024 * 1024)
+                .unwrap();
+        }));
+
+        let error = installer.apply().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("private ownership receipt appeared after root creation"),
+            "{error}"
+        );
+        let state = StateDirectory::inspect(&fixture.home, &File::open(&missing).unwrap()).unwrap();
+        assert_eq!(
+            state.read("ownership-pi.json", 1024 * 1024).unwrap(),
+            Some(bytes)
+        );
+        assert!(!state.fixture_path().join("journal.json").exists());
+        assert!(!missing.join("extensions").exists());
+        assert!(!missing.join("mez-bootstrap-ownership-pi.json").exists());
+    }
+}
+
 /// Fifteen artifact changes plus private receipt publication and legacy removal
 /// are the supported 17-effect boundary. Both receipt edges can interrupt safely
 /// and recover through the same caller-owned compiled history. An 18th forged

@@ -980,7 +980,11 @@ the private-base witness only with exact held-descriptor creation receipts, not
 fresh path-based adoption. Replaced or externally appeared ancestors still reject.
 Changed/appeared roots, HOME/config ancestors, and failed binding reject
 without switching to legacy publication; created directories may remain after a
-later binding failure. It retains both legacy and private cooperating lock domains;
+later binding failure. An ownership receipt first seen after root creation
+also rejects the inspected install without writing artifacts or a journal.
+Preserve the receipt and inspect the current installation with `--check`
+before retrying; the old plan cannot adopt it. The installer retains both
+legacy and private cooperating lock domains;
 new transactions journal privately, and compiled-authorized legacy recovery copies
 exact original bytes durably before removing the old journal. Identical dual copies
 after a copy-boundary interruption can resume; conflicting copies and changed

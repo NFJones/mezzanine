@@ -731,6 +731,11 @@ impl Plan {
 
     /// Publishes the accepted plan once; no-op plans do not write any journal.
     pub fn apply(mut self) -> Result<()> {
+        let unbound_receipt = self
+            .publisher
+            .private_state_is_unbound()
+            .then(|| private_receipt_path(&self.intent.manifest.harness))
+            .transpose()?;
         if !self.changes.is_empty() || self.pending.is_some() {
             self.publisher.acquire_lock()?;
         }
@@ -780,7 +785,13 @@ impl Plan {
         }
         self.publisher.require_no_pending_journal()?;
         for (path, before) in &self.observed {
-            if self.publisher.read(path)? != *before {
+            let current = self.publisher.read(path)?;
+            if current != *before {
+                if before.is_none() && unbound_receipt.as_ref() == Some(path) {
+                    return Err(HarnessInstallError::conflict(
+                        "bootstrap private ownership receipt appeared after root creation; no publication; preserve the receipt and inspect the current installation before retrying",
+                    ));
+                }
                 return Err(HarnessInstallError::conflict(
                     "bootstrap inspected preimage changed; no publication",
                 ));
