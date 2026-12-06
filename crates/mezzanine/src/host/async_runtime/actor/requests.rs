@@ -630,9 +630,7 @@ impl AsyncRuntimeSessionActor {
                     .into_iter()
                     .map(|(id, effect)| {
                         let result = match effect {
-                            RuntimeSideEffect::PersistTranscriptEntries {
-                                store, batch, ..
-                            } => {
+                            RuntimeSideEffect::PersistTranscriptEntries { store, path, batch } => {
                                 if batch.row_accounting().is_none() || batch.has_initial_authority()
                                 {
                                     Err(MezError::invalid_args(
@@ -640,8 +638,18 @@ impl AsyncRuntimeSessionActor {
                                     ))
                                 } else {
                                     store
-                                        .accept_transcript_append_receipt(&batch, id)
+                                        .transcript_path(batch.conversation_id())
                                         .map_err(MezError::from)
+                                        .and_then(|expected| {
+                                            if expected != path {
+                                                return Err(MezError::invalid_args(
+                                                    "ordinary transcript receipt target changed",
+                                                ));
+                                            }
+                                            store
+                                                .accept_transcript_append_receipt(&batch, id)
+                                                .map_err(MezError::from)
+                                        })
                                 }
                             }
                             RuntimeSideEffect::PersistInitialTranscript { store, path, batch } => {

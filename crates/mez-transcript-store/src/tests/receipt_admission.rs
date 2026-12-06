@@ -8,6 +8,54 @@ use super::*;
 use std::sync::mpsc;
 use std::time::Duration;
 
+/// The ordinary accounted path must retire B's own receipt even while A's
+/// writer holds its conversation mutation lease inside the same store.
+#[test]
+fn accounted_transcript_commit_progresses_during_other_conversation_write() {
+    let root = temp_root("accounted-independent-write");
+    let store = AgentTranscriptStore::new(root.clone());
+    let a = entry("conversation-a", 1, TranscriptRole::User);
+    let b = entry("conversation-b", 1, TranscriptRole::User);
+    let a_batch = crate::TranscriptAppendBatch::owned_rows(vec![a.clone()]).unwrap();
+    let b_batch = crate::TranscriptAppendBatch::owned_rows(vec![b.clone()]).unwrap();
+    store.accept_transcript_append_receipt(&a_batch, 1).unwrap();
+    let (observed_tx, observed_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    store.gate_next_receipt_enumeration_for_tests(observed_tx, release_rx);
+    let writer = thread::spawn({
+        let store = store.clone();
+        move || store.commit_accounted_transcript_batch(&a_batch, 1)
+    });
+    observed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (done_tx, done_rx) = mpsc::channel();
+    let sibling = thread::spawn({
+        let store = store.clone();
+        let b = b.clone();
+        move || {
+            let progress = (|| -> crate::Result<bool> {
+                store.accept_transcript_append_receipt(&b_batch, 2)?;
+                store.commit_accounted_transcript_batch(&b_batch, 2)?;
+                Ok(!store.has_unsettled_append_receipts(&b.conversation_id)?
+                    && store.inspect(&b.conversation_id)? == [b])
+            })();
+            let _ = done_tx.send(progress);
+        }
+    });
+    let before_release = done_rx.recv_timeout(Duration::from_secs(5));
+    let a_appeared = store.transcript_path(&a.conversation_id).unwrap().exists();
+    release_tx.send(()).unwrap();
+    let written = writer.join().unwrap();
+    sibling.join().unwrap();
+    let final_a = store.inspect(&a.conversation_id);
+    let receipts = store.pending_append_receipts();
+    fs::remove_dir_all(root).unwrap();
+    assert!(!a_appeared, "A wrote past its physical gate");
+    assert!(before_release.expect("B stalled behind A").unwrap());
+    assert!(written.unwrap() > 0);
+    assert_eq!(final_a.unwrap(), vec![a]);
+    assert!(receipts.unwrap().is_empty());
+}
+
 /// A's lock cannot protect B's receipt pathname. Retire B after A enumerates
 /// it, then require A's unrelated valid admission to succeed without a retry.
 /// This forces the historical stat/open NotFound rather than hoping for a race.

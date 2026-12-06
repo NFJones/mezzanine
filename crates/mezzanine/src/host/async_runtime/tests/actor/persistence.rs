@@ -965,6 +965,56 @@ async fn async_actor_rejects_unjournaled_transcript_admission() {
     let _ = std::fs::remove_dir_all(outside);
 }
 
+/// A mismatched destination cannot create a receipt or reach the writer.
+#[tokio::test(flavor = "current_thread")]
+async fn async_actor_rejects_mismatched_ordinary_transcript_destination() {
+    use crate::storage::transcript::TranscriptAppendBatch;
+    use mez_agent::transcript::{TranscriptEntry, TranscriptRole};
+
+    let root = std::env::temp_dir().join(format!("mez-append-target-{}", rand::random::<u64>()));
+    let store = AgentTranscriptStore::new(root.clone());
+    let row = TranscriptEntry {
+        conversation_id: "original".into(),
+        sequence: 1,
+        created_at_unix_seconds: 1,
+        role: TranscriptRole::User,
+        turn_id: "turn-1".into(),
+        agent_id: "agent-%1".into(),
+        pane_id: "%1".into(),
+        content: "must stay at the original destination".into(),
+    };
+    let batch = TranscriptAppendBatch::owned_rows(vec![row]).unwrap();
+    let (handle, actor) = AsyncRuntimeActorFixture::from_service(test_service_with_event_log())
+        .build()
+        .unwrap();
+    let client = async {
+        let result = handle
+            .queue_runtime_side_effects(vec![RuntimeSideEffect::PersistTranscriptEntries {
+                path: store.transcript_path("other").unwrap(),
+                store: store.clone(),
+                batch,
+            }])
+            .await;
+        let claims = handle.drain_persistence_attempts(1).await.unwrap();
+        handle.shutdown().await.unwrap();
+        (result, claims)
+    };
+    let ((result, claims), _) = tokio::join!(client, actor.run());
+    let receipts = store.pending_append_receipts().unwrap();
+    let original_exists = store.transcript_path("original").unwrap().exists();
+    let other_exists = store.transcript_path("other").unwrap().exists();
+    if root.exists() {
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    assert_eq!(
+        result.unwrap_err().kind(),
+        crate::error::MezErrorKind::InvalidArgs
+    );
+    assert!(claims.is_empty());
+    assert!(receipts.is_empty());
+    assert!(!original_exists && !other_exists);
+}
+
 /// A later receipt with a sequence gap rejects submission without losing
 /// the earlier durable receipt or preventing its exact worker claim.
 #[tokio::test(flavor = "current_thread")]

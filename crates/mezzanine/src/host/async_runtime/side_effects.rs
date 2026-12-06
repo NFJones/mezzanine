@@ -1395,8 +1395,8 @@ where
                 } => {
                     let conversation_id = append.conversation_id().to_string();
                     let first_sequence = append.first_sequence();
-                    let result = match &attempt {
-                        Some(attempt) => {
+                    let result = match (&attempt, store.transcript_path(&conversation_id)) {
+                        (Some(attempt), Ok(expected)) if expected == path => {
                             persist_transcript_batch_with_generation(
                                 store,
                                 append.clone(),
@@ -1405,7 +1405,11 @@ where
                             )
                             .await
                         }
-                        None => Err(MezError::invalid_state(
+                        (Some(_), Ok(_)) => Err(MezError::invalid_args(
+                            "ordinary transcript write target changed",
+                        )),
+                        (Some(_), Err(error)) => Err(MezError::from(error)),
+                        (None, _) => Err(MezError::invalid_state(
                             "transcript worker received an unclaimed append",
                         )),
                     };
