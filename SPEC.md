@@ -23189,6 +23189,10 @@ read credentials MUST be subject to permission policy.
 
 Hook failures MUST be recorded in the audit log when audit logging is enabled.
 
+Hook identifiers MUST be nonempty and contain at most 256 UTF-8 bytes.
+Async hook failure diagnostics MUST respect the event payload limit without
+changing the exact internal hook identifier, failure policy, or required audit.
+
 Each hook handler configuration MUST include or inherit an `on_failure` policy.
 The valid `on_failure` policies are:
 

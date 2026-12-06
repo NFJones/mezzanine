@@ -3,6 +3,54 @@
 use super::*;
 use crate::runtime::run_external_shell_hook_command;
 
+#[test]
+fn oversized_hook_identifier_keeps_the_previously_activated_definitions() {
+    let mut service = test_runtime_service();
+    let layer = |key: &str| ConfigLayer {
+        name: "primary".into(),
+        path: None,
+        format: ConfigFormat::Toml,
+        scope: ConfigScope::Primary,
+        trusted: true,
+        text: format!("[hooks.\"{key}\"]\nevent='client_attach'\nprogram='/bin/true'\n"),
+    };
+    let limit = mez_config::document::MAX_HOOK_ID_BYTES;
+    let exact = "é".repeat(limit / 2);
+    service.replace_config_layers(vec![layer(&exact)]).unwrap();
+    let mut direct = service.integration.hook_definitions()[0].clone();
+    direct.validate().unwrap();
+    direct.id.push('x');
+    assert!(direct.validate().is_err());
+    assert!(
+        service
+            .replace_config_layers(vec![layer(&direct.id)])
+            .is_err()
+    );
+    assert_eq!(service.integration.hook_definitions()[0].id, exact);
+    assert!(
+        service
+            .drain_program_hook_transition()
+            .side_effects
+            .is_empty()
+    );
+}
+
+#[test]
+fn async_hook_failure_diagnostic_accepts_budget_too_small_for_omission_record() {
+    let mut service = test_runtime_service();
+    service
+        .control
+        .replace_event_log(Some(crate::protocol::event::EventLog::new(16, 1).unwrap()));
+    let transition = service
+        .apply_hook_transition(crate::runtime::AsyncHookEvent::Failed {
+            hook_id: "oversized".into(),
+            error: "\n\"\\é".repeat(4096),
+        })
+        .unwrap();
+    assert!(transition.applied);
+    assert_eq!(service.event_log().unwrap().latest_event_id(), 0);
+}
+
 /// Verifies the external-shell compatibility runner drains large stdout and
 /// stderr streams concurrently, retains bounded prefixes, and reports the
 /// complete observed byte counts instead of blocking on full child pipes.
@@ -196,6 +244,7 @@ fn runtime_async_program_hook_completion_resumes_pre_shell_pipeline() {
 
     service
         .apply_hook_transition(crate::runtime::AsyncHookEvent::ProgramCompleted {
+            receipt: Default::default(),
             plan,
             result: Box::new(result),
             triggering_event_completed: false,

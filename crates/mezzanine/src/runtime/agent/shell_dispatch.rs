@@ -2073,17 +2073,33 @@ impl RuntimeSessionService {
                 execution.terminal_state,
                 "pre_shell_hook_blocked",
             )?;
-            self.append_lifecycle_event(
-                EventKind::AgentStatus,
-                format!(
-                    r#"{{"pane_id":"{}","agent_prompt_turn":"{}","state":"{}","hook_blocked":true,"hook_id":"{}","transcript_entries":{}}}"#,
-                    json_escape(&turn.pane_id),
-                    json_escape(&turn.turn_id),
-                    runtime_agent_turn_state_name(execution.terminal_state),
-                    json_escape(&block.hook_id),
-                    transcript_entries
-                ),
-            )?;
+            // Keep the original lifecycle payload for observer matching and
+            // execution. Only the independent event-log projection may omit
+            // the exact (possibly legacy) hook identity.
+            let mut status = serde_json::json!({
+                "pane_id": turn.pane_id,
+                "agent_prompt_turn": turn.turn_id,
+                "state": runtime_agent_turn_state_name(execution.terminal_state),
+                "hook_blocked": true,
+                "transcript_entries": transcript_entries,
+            });
+            status["hook_id"] = serde_json::Value::String(block.hook_id.clone());
+            let payload = status.to_string();
+            if let Some(limit) = self.event_log().map(|log| log.payload_limit()) {
+                if payload.len() <= limit {
+                    self.append_session_lifecycle_record(EventKind::AgentStatus, &payload)?;
+                } else {
+                    if let Some(fields) = status.as_object_mut() {
+                        fields.remove("hook_id");
+                    }
+                    status["hook_details_omitted"] = true.into();
+                    let projected = status.to_string();
+                    if projected.len() <= limit {
+                        self.append_session_lifecycle_record(EventKind::AgentStatus, &projected)?;
+                    }
+                }
+            }
+            self.run_configured_completed_hooks(HookEvent::AgentTurnStop, &payload)?;
         }
         Ok(1)
     }

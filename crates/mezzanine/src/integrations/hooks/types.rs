@@ -269,8 +269,8 @@ impl HookDefinition {
     /// the owning module so callers receive typed results instead of relying
     /// on duplicated control-flow logic.
     pub fn validate(&self) -> Result<()> {
-        if self.id.is_empty() {
-            return Err(MezError::invalid_args("hook id must not be empty"));
+        if let Some(message) = mez_config::document::hook_id_error(&self.id) {
+            return Err(MezError::invalid_args(message));
         }
         match &self.invocation {
             HookInvocation::Program { command, .. } if command.trim().is_empty() => Err(

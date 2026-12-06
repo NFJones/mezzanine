@@ -1813,7 +1813,12 @@ impl RuntimeSessionService {
         Ok(())
     }
 
-    fn append_session_lifecycle_record(&mut self, kind: EventKind, payload: &str) -> Result<()> {
+    /// Publishes the event-log record without dispatching lifecycle hooks.
+    pub(super) fn append_session_lifecycle_record(
+        &mut self,
+        kind: EventKind,
+        payload: &str,
+    ) -> Result<()> {
         if let Some(event_log) = self.control.event_log_mut() {
             event_log.append(
                 kind,

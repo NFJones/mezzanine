@@ -37,6 +37,22 @@ use crate::{
     ConfigValidation, MezConfigError as MezError, Result, parse_config_schema_version,
 };
 
+/// Maximum UTF-8 byte length of a decoded hook identifier.
+pub const MAX_HOOK_ID_BYTES: usize = 256;
+
+/// Validates the exact identifier, without truncating or normalizing it.
+pub fn hook_id_error(id: &str) -> Option<String> {
+    if id.is_empty() {
+        Some("hook id must not be empty".to_string())
+    } else if id.len() > MAX_HOOK_ID_BYTES {
+        Some(format!(
+            "hook id exceeds {MAX_HOOK_ID_BYTES} UTF-8 bytes; shorten the hook table key"
+        ))
+    } else {
+        None
+    }
+}
+
 /// Formats diagnostics as one `path: message; ...` line for embedded errors.
 pub fn format_diagnostics(diagnostics: &[ConfigDiagnostic]) -> String {
     diagnostics
@@ -263,6 +279,14 @@ pub fn validate_config_text_with_document(
     // validators; raw text remains available for format-native path diagnostics.
     let document = parse_config_json_value(format, text);
     if let Ok(root) = document.as_ref() {
+        if let Some(hooks) = root.get("hooks").and_then(serde_json::Value::as_object) {
+            diagnostics.extend(hooks.keys().filter_map(|id| {
+                hook_id_error(id).map(|message| ConfigDiagnostic {
+                    path: "hooks".to_string(),
+                    message,
+                })
+            }));
+        }
         diagnostics.extend(validate_agent_timeout_config(root));
         diagnostics.extend(validate_provider_retry_config(root));
         diagnostics.extend(validate_host_config(root));

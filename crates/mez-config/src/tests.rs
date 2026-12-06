@@ -11,6 +11,50 @@ use crate::validators::{
     validate_provider_retry_config, validate_terminal_value,
 };
 
+#[test]
+fn hook_identifier_limit_counts_decoded_utf8_bytes_in_all_formats() {
+    use crate::document::validate_config_text;
+    use crate::{ConfigFormat, ConfigScope};
+
+    for id in [
+        "a".repeat(255),
+        "é".repeat(128),
+        format!("{}x", "é".repeat(128)),
+    ] {
+        let key = serde_json::to_string(&id).unwrap();
+        for (format, text) in [
+            (
+                ConfigFormat::Toml,
+                format!("[hooks.{key}]\nevent = 'client_attach'\nprogram = 'true'\n"),
+            ),
+            (
+                ConfigFormat::Yaml,
+                format!("hooks:\n  {key}:\n    event: client_attach\n    program: 'true'\n"),
+            ),
+            (
+                ConfigFormat::Json,
+                format!(r#"{{"hooks":{{{key}:{{"event":"client_attach","program":"true"}}}}}}"#),
+            ),
+        ] {
+            let validation = validate_config_text(format, &text, ConfigScope::Primary, |_| true);
+            assert_eq!(
+                validation.valid,
+                id.len() <= 256,
+                "{:?}",
+                validation.diagnostics
+            );
+            if !validation.valid {
+                assert!(
+                    validation
+                        .diagnostics
+                        .iter()
+                        .any(|diagnostic| diagnostic.message.contains("256 UTF-8 bytes"))
+                );
+            }
+        }
+    }
+}
+
 /// A v104 document migrates to the current schema inside the leaf, and a
 /// second run is a no-op that reports no change.
 #[test]

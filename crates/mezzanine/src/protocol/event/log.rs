@@ -111,6 +111,11 @@ impl EventLog {
         self.max_events
     }
 
+    /// Returns the maximum serialized payload size in bytes.
+    pub(crate) fn payload_limit(&self) -> usize {
+        self.max_payload_bytes
+    }
+
     /// Returns the number of retained events.
     #[cfg(test)]
     pub fn len(&self) -> usize {

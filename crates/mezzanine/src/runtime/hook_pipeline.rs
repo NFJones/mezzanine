@@ -14,7 +14,7 @@ use super::{
     RuntimeFocusedShellPaneExecutor, RuntimeHookPipelineBlock, RuntimeHookPipelineDecision,
     RuntimeSessionService, decide_hook_failure, execute_focused_shell_hook, execute_program_hook,
     focused_shell_pre_action_failed_result, focused_shell_pre_action_timeout_result,
-    hook_execution_audit_record, json_escape, plan_event, runtime_hook_event_for_lifecycle,
+    hook_execution_audit_record, plan_event, runtime_hook_event_for_lifecycle,
     runtime_hook_event_name, runtime_hook_target_pane_id,
 };
 
@@ -808,22 +808,44 @@ impl RuntimeSessionService {
         let Some(failure) = result.failure.as_ref() else {
             return Ok(HookFailureDecision::Ignore);
         };
-        self.append_lifecycle_event(
-            EventKind::HookFailed,
-            format!(
-                r#"{{"hook_id":"{}","hook_event":"{}","failure_kind":"{:?}","retryable":{},"on_failure":"{:?}","message":"{}"}}"#,
-                json_escape(&failure.hook_id),
-                runtime_hook_event_name(failure.event),
-                failure.kind,
-                failure.retryable,
-                plan.on_failure,
-                json_escape(&failure.message)
-            ),
-        )?;
+        self.append_lifecycle_event(EventKind::HookFailed, hook_failure_payload(plan, failure))?;
         Ok(decide_hook_failure(
             plan,
             failure,
             triggering_event_completed,
         ))
     }
+
+    /// Reports a worker result without letting diagnostic capacity change the
+    /// decision for the original continuation. Required audit is separate.
+    pub(super) fn record_async_program_hook_diagnostic(
+        &mut self,
+        plan: &HookExecutionPlan,
+        result: &HookExecutionResult,
+        triggering_event_completed: bool,
+    ) -> Result<HookFailureDecision> {
+        let Some(failure) = result.failure.as_ref() else {
+            return Ok(HookFailureDecision::Ignore);
+        };
+        let decision = decide_hook_failure(plan, failure, triggering_event_completed);
+        self.append_optional_hook_diagnostic(
+            EventKind::HookFailed,
+            failure.hook_id.len().saturating_add(failure.message.len()),
+            r#"{"details_omitted":true}"#,
+            || hook_failure_payload(plan, failure),
+        )?;
+        Ok(decision)
+    }
+}
+
+fn hook_failure_payload(plan: &HookExecutionPlan, failure: &HookFailure) -> String {
+    serde_json::json!({
+        "hook_id": failure.hook_id,
+        "hook_event": runtime_hook_event_name(failure.event),
+        "failure_kind": format!("{:?}", failure.kind),
+        "retryable": failure.retryable,
+        "on_failure": format!("{:?}", plan.on_failure),
+        "message": failure.message,
+    })
+    .to_string()
 }

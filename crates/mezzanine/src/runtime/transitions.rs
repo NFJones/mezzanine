@@ -594,11 +594,36 @@ pub enum AgentSessionTitleEvent {
     },
 }
 
+/// In-process receipt shared by deliveries of one actual hook result. Only the
+/// serialized actor settles it, after recording the result in the audit owner.
+#[derive(Debug, Clone, Default)]
+pub struct HookCompletionReceipt(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl PartialEq for HookCompletionReceipt {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for HookCompletionReceipt {}
+
+impl HookCompletionReceipt {
+    pub(super) fn is_adopted(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(super) fn mark_adopted(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Event emitted by an async hook worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AsyncHookEvent {
     /// Program hook execution completed on an async hook worker.
     ProgramCompleted {
+        /// Original delivery receipt, shared by retries of this result only.
+        receipt: HookCompletionReceipt,
         /// Original hook plan used for audit and failure policy.
         plan: Box<HookExecutionPlan>,
         /// Execution result produced by the worker.

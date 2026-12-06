@@ -527,6 +527,7 @@ where
                 Ok(Some((plan, result))) => {
                     report.completed = report.completed.saturating_add(1);
                     batch.push(RuntimeEvent::Hook(AsyncHookEvent::ProgramCompleted {
+                        receipt: Default::default(),
                         plan: Box::new(plan),
                         result: Box::new(result),
                         triggering_event_completed,

@@ -33,16 +33,26 @@ impl RuntimeSessionService {
     ) -> Result<RuntimeTransition> {
         let applied = match event {
             AsyncHookEvent::ProgramCompleted {
+                receipt,
                 plan,
                 result,
                 triggering_event_completed,
                 continuation,
-            } => self.apply_async_program_hook_result(
-                *plan,
-                *result,
-                triggering_event_completed,
-                continuation,
-            )?,
+            } => {
+                if receipt.is_adopted() {
+                    return Ok(RuntimeTransition::default());
+                }
+                // An original outcome can arrive after Stop removed its live
+                // continuation. Audit it once without reviving action authority.
+                self.append_program_hook_audit(&plan, &result)?;
+                receipt.mark_adopted();
+                self.apply_async_program_hook_result(
+                    *plan,
+                    *result,
+                    triggering_event_completed,
+                    continuation,
+                )?
+            }
             AsyncHookEvent::Completed {
                 hook_id,
                 exit_code,
@@ -246,26 +256,53 @@ impl RuntimeSessionService {
         hook_id: impl AsRef<str>,
         error: impl AsRef<str>,
     ) -> Result<bool> {
-        self.append_lifecycle_event(
+        let hook_id = hook_id.as_ref();
+        let error = error.as_ref();
+        self.append_optional_hook_diagnostic(
             EventKind::Diagnostic,
-            format!(
-                r#"{{"async_hook":"failed","hook_id":"{}","error":"{}"}}"#,
-                json_escape(hook_id.as_ref()),
-                json_escape(error.as_ref())
-            ),
+            hook_id.len().saturating_add(error.len()),
+            r#"{"async_hook":"failed","details_omitted":true}"#,
+            || {
+                serde_json::json!({"async_hook": "failed", "hook_id": hook_id, "error": error})
+                    .to_string()
+            },
         )?;
         Ok(true)
     }
 
-    /// Applies a completed async program-hook result to actor-owned runtime state.
-    pub fn apply_async_program_hook_result(
+    /// Publishes an optional diagnostic, never a truncated identity. Bound
+    /// formatting work up front and check the actual escaped payload too.
+    /// If even the omission notice cannot fit, leave settlement to the caller.
+    pub(super) fn append_optional_hook_diagnostic(
+        &mut self,
+        kind: EventKind,
+        detail_bytes: usize,
+        omitted: &'static str,
+        full: impl FnOnce() -> String,
+    ) -> Result<()> {
+        let Some(limit) = self.event_log().map(|log| log.payload_limit()) else {
+            return Ok(());
+        };
+        if detail_bytes <= limit {
+            let payload = full();
+            if payload.len() <= limit {
+                return self.append_lifecycle_event(kind, payload);
+            }
+        }
+        if omitted.len() <= limit {
+            self.append_lifecycle_event(kind, omitted.to_owned())?;
+        }
+        Ok(())
+    }
+
+    /// Settles the original action, after audit adoption has succeeded.
+    fn apply_async_program_hook_result(
         &mut self,
         plan: HookExecutionPlan,
         result: HookExecutionResult,
         triggering_event_completed: bool,
         continuation: Option<PendingProgramHookContinuation>,
     ) -> Result<bool> {
-        self.append_program_hook_audit(&plan, &result)?;
         if let Some(continuation) = continuation {
             let pending = self
                 .integration
@@ -274,7 +311,11 @@ impl RuntimeSessionService {
             if !pending {
                 return Ok(false);
             }
-            let decision = self.record_hook_result(&plan, &result, triggering_event_completed)?;
+            let decision = self.record_async_program_hook_diagnostic(
+                &plan,
+                &result,
+                triggering_event_completed,
+            )?;
             let shell_continuation = continuation.shell_continuation();
             if decision == HookFailureDecision::Block {
                 let block = RuntimeHookPipelineBlock::from_result(&result);
@@ -285,7 +326,11 @@ impl RuntimeSessionService {
                 let _ = self.dispatch_stored_running_shell_actions(&continuation.turn_id)?;
             }
         } else {
-            let _ = self.record_hook_result(&plan, &result, triggering_event_completed)?;
+            let _ = self.record_async_program_hook_diagnostic(
+                &plan,
+                &result,
+                triggering_event_completed,
+            )?;
         }
         Ok(true)
     }

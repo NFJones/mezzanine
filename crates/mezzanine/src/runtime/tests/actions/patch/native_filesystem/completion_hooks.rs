@@ -24,7 +24,9 @@ fn install_completed_hooks(fixture: &mut Fixture, oversized_second: bool, certai
         .into_iter()
         .map(|focused| HookDefinition {
             id: if focused && oversized_second {
-                "long".repeat(300)
+                // A valid identifier whose JSON escaping exceeds the small
+                // event budget, without failing hook definition validation.
+                "\\".repeat(mez_config::document::MAX_HOOK_ID_BYTES)
             } else if focused {
                 "focused-post".into()
             } else {

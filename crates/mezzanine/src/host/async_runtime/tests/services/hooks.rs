@@ -2,6 +2,84 @@
 
 use super::super::*;
 
+/// Adopt a failed legacy plan under the production event cap, then process
+/// another hook through the same worker and actor.
+#[tokio::test(flavor = "current_thread")]
+async fn async_hook_worker_survives_oversized_failure_diagnostic() {
+    let (handle, actor) = AsyncRuntimeActorFixture::from_service(test_service_with_event_log())
+        .build()
+        .unwrap();
+    let exact_id = "ordinary\u{0008}hook";
+    let client = async {
+        for (hook_id, command, on_failure) in [
+            ("x".repeat(4096), "exit 7", HookOnFailure::Ignore),
+            ("\u{0001}".repeat(1000), "exit 7", HookOnFailure::Warn),
+            (exact_id.into(), "exit 7", HookOnFailure::Warn),
+            ("sibling".into(), "exit 0", HookOnFailure::Ignore),
+        ] {
+            handle
+                .queue_runtime_side_effects(vec![RuntimeSideEffect::RunProgramHook {
+                    plan: Box::new(HookExecutionPlan {
+                        hook_id,
+                        event: HookEvent::ClientDetach,
+                        run_in_focused_shell: false,
+                        target_pane_id: None,
+                        blocks_on_shell_availability: false,
+                        program: Some("/bin/sh".into()),
+                        args: vec!["-c".into(), command.into()],
+                        shell_command: None,
+                        event_payload_json: "{}".into(),
+                        timeout_ms: 1_000,
+                        on_failure,
+                    }),
+                    triggering_event_completed: true,
+                    continuation: None,
+                }])
+                .await
+                .unwrap();
+        }
+        let report = run_async_hook_side_effect_service(
+            &handle,
+            AsyncRuntimeSideEffectServiceConfig {
+                max_polls: 5,
+                drain_limit: 1,
+                idle_interval: Duration::from_millis(1),
+            },
+            |polls, _| polls >= 5,
+        )
+        .await;
+        assert_eq!(
+            handle.lifecycle_state().await.unwrap(),
+            RuntimeLifecycleState::Running
+        );
+        handle.shutdown().await.unwrap();
+        report
+    };
+    let (report, exit) = tokio::join!(client, actor.run());
+    let report = report.unwrap();
+    assert_eq!(report.completed, 4);
+    assert_eq!(report.applied_events, 4);
+    let events = exit
+        .service
+        .event_log()
+        .unwrap()
+        .replay_for(&EventAudience::SessionView);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.payload == r#"{"details_omitted":true}"#)
+            .count(),
+        2
+    );
+    let failure = events
+        .iter()
+        .filter_map(|event| serde_json::from_str::<serde_json::Value>(&event.payload).ok())
+        .find(|payload| payload["hook_id"] == exact_id)
+        .expect("ordinary failure retains its details");
+    assert_eq!(failure["failure_kind"], "ExitNonZero");
+    assert_eq!(failure["on_failure"], "Warn");
+}
+
 /// Verifies that program hook side effects are executed by the async hook
 /// worker and reported back through typed actor events. This keeps lifecycle
 /// hook process latency out of the actor while preserving ordered runtime

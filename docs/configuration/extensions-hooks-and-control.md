@@ -25,6 +25,12 @@ snapshot storage are runtime-owned rather than configuration tables; use their
 CLI and reference documentation to inspect those facilities. `audit` controls
 structured security records.
 
+Hook table keys must be nonempty and at most 256 UTF-8 bytes. Shorten any
+oversized key before loading the configuration; keys are never silently renamed.
+Async failure diagnostics omit details when the serialized event would exceed
+the event log's payload limit. This does not change hook failure policy or audit
+requirements.
+
 Native filesystem attempt admission checks `pre_shell_command` hooks using
 semantic action metadata, without generating a shell command. Required handlers
 and handlers with a blocking failure policy reject admission before dispatch;

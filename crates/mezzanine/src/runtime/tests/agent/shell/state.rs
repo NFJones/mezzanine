@@ -4433,6 +4433,7 @@ fn runtime_dispatch_time_apply_patch_terminal_reports_hook_blocked_boundary() {
 
     service
         .apply_hook_transition(crate::runtime::AsyncHookEvent::ProgramCompleted {
+            receipt: Default::default(),
             plan,
             result: Box::new(result),
             triggering_event_completed: false,
@@ -4467,6 +4468,134 @@ fn runtime_dispatch_time_apply_patch_terminal_reports_hook_blocked_boundary() {
     );
 
     service.terminate_all_pane_processes().unwrap();
+}
+
+/// A legacy hook identity can exceed the event budget at both failure
+/// publication and terminal settlement. Neither may undo the denial or
+/// truncate the identity supplied to the original turn-stop observer.
+#[test]
+fn runtime_oversized_hook_diagnostic_preserves_terminal_denial() {
+    use crate::integrations::hooks::{HookExecutionPlan, HookOnFailure, execute_program_hook};
+    use crate::protocol::event::{EventAudience, EventKind, EventLog};
+    use crate::runtime::{
+        AsyncHookEvent, PendingFocusedShellHookContinuation, PendingProgramHookContinuation,
+    };
+
+    let (mut service, turn_id, action_id) = sandbox_fallback_execution_service();
+    register_dispatch_fixture_chronology(&mut service, &turn_id);
+    service.use_hook_effect_adapter();
+    service
+        .replace_config_layers(vec![ConfigLayer {
+            name: "primary".into(),
+            path: None,
+            format: ConfigFormat::Toml,
+            scope: ConfigScope::Primary,
+            trusted: true,
+            text: "[agents]\nshell_mode='pane'\n[hooks.observer]\nevent='agent_turn_stop'\nprogram='/bin/true'\n".into(),
+        }])
+        .unwrap();
+    let root = temp_root("legacy-hook-completion-audit");
+    let audit_path = root.join("audit.jsonl");
+    service.set_audit_log(AuditLog::new(crate::security::audit::AuditConfig {
+        enabled: true,
+        path: audit_path.clone(),
+        hash_chain: false,
+        required: true,
+    }));
+    service
+        .control
+        .replace_event_log(Some(EventLog::new(32, 4096).unwrap()));
+    let hook_id = "é\\".repeat(1400);
+    let pending = PendingProgramHookContinuation::new(
+        &PendingFocusedShellHookContinuation {
+            turn_id: turn_id.clone(),
+            action_id,
+            phase_command_sha256: "legacy-phase".into(),
+        },
+        hook_id.clone(),
+    );
+    assert!(
+        service
+            .integration
+            .pending_program_hook_continuations_mut()
+            .insert(pending.clone())
+    );
+    let plan = HookExecutionPlan {
+        hook_id: hook_id.clone(),
+        event: HookEvent::PreShellCommand,
+        run_in_focused_shell: false,
+        target_pane_id: None,
+        blocks_on_shell_availability: false,
+        program: Some("/bin/sh".into()),
+        args: vec!["-c".into(), "exit 7".into()],
+        shell_command: None,
+        event_payload_json: "{}".into(),
+        timeout_ms: 1_000,
+        on_failure: HookOnFailure::Block,
+    };
+    let result = execute_program_hook(&plan).unwrap();
+    assert_eq!(result.exit_code, Some(7));
+    let completion = AsyncHookEvent::ProgramCompleted {
+        receipt: Default::default(),
+        plan: Box::new(plan),
+        result: Box::new(result),
+        triggering_event_completed: false,
+        continuation: Some(pending),
+    };
+    assert!(
+        service
+            .apply_hook_transition(completion.clone())
+            .unwrap()
+            .applied
+    );
+    assert!(!service.apply_hook_transition(completion).unwrap().applied);
+    assert_eq!(
+        service.agent_turn_ledger().turn(&turn_id).unwrap().state,
+        AgentTurnState::Failed
+    );
+    let events = service
+        .event_log()
+        .unwrap()
+        .replay_for(&EventAudience::SessionView);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == EventKind::HookFailed
+                && event.payload == r#"{"details_omitted":true}"#)
+            .count(),
+        1
+    );
+    let status = events
+        .iter()
+        .filter_map(|event| serde_json::from_str::<serde_json::Value>(&event.payload).ok())
+        .find(|payload| payload["hook_blocked"] == true)
+        .unwrap();
+    assert_eq!(status["hook_details_omitted"], true);
+    assert!(status.get("hook_id").is_none());
+    let effects = service.drain_program_hook_transition().side_effects;
+    let observers = effects
+        .iter()
+        .filter_map(|effect| match effect {
+            RuntimeSideEffect::RunProgramHook { plan, .. } => {
+                let payload =
+                    serde_json::from_str::<serde_json::Value>(&plan.event_payload_json).ok()?;
+                (payload["hook_blocked"] == true).then_some(payload)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(observers.len(), 1);
+    assert_eq!(observers[0]["hook_id"], hook_id);
+    let records = fs::read_to_string(&audit_path).unwrap();
+    let completions: Vec<_> = records
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|record| record["action"] == "runtime_lifecycle_program_hook")
+        .collect();
+    assert_eq!(completions.len(), 1);
+    assert_eq!(completions[0]["metadata"]["hook_id"], hook_id);
+    service.terminate_all_pane_processes().unwrap();
+    fs::remove_dir_all(root).unwrap();
 }
 
 /// Adds one blocked sibling action to a running dispatch fixture turn.
