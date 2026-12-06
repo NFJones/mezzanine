@@ -760,8 +760,34 @@ impl AgentTranscriptStore {
     ) -> Result<()> {
         initial_projection::require_supported_initial_projection(batch.initial_compaction_epoch())?;
         let receipt = AppendReceipt::from_batch(batch, generation)?;
-        let _lock = self.acquire_conversation_lock(&receipt.conversation_id)?;
+        let _lock = if batch.row_accounting().is_some() {
+            self.acquire_ordinary_transcript_lock(&receipt.conversation_id)?
+        } else {
+            self.acquire_conversation_lock(&receipt.conversation_id)?
+        };
         self.accept_prepared_transcript_receipt_locked(batch, &receipt, &_lock)
+    }
+
+    /// Checks the payload name before recovery opens any conversation sidecars.
+    fn acquire_ordinary_transcript_lock(&self, conversation_id: &str) -> Result<fs::File> {
+        let lease = self.acquire_conversation_lock_without_recovery(conversation_id)?;
+        self.check_ordinary_transcript_directory(conversation_id)?;
+        self.recover_replay_raw_revision_locked(conversation_id)?;
+        self.recover_row_origins_rewrite_locked(conversation_id)?;
+        Ok(lease)
+    }
+
+    /// Rejects a pre-existing alias; a first append may have no payload directory.
+    /// This pathname check does not fence an external replacement race.
+    fn check_ordinary_transcript_directory(&self, conversation_id: &str) -> Result<()> {
+        match fs::symlink_metadata(self.root.join(conversation_id)) {
+            Ok(metadata) if metadata.is_dir() => Ok(()),
+            Ok(_) => Err(TranscriptStoreError::conflict(
+                "ordinary transcript destination is not a real directory",
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Admits the receipt prepared from this same immutable batch while its
@@ -785,6 +811,9 @@ impl AgentTranscriptStore {
         receipt: &AppendReceipt,
         _lease: &fs::File,
     ) -> Result<()> {
+        if batch.row_accounting().is_some() {
+            self.check_ordinary_transcript_directory(&receipt.conversation_id)?;
+        }
         let entries = batch.entries();
         self.ensure_custody_receipts_settled_locked(&receipt.conversation_id)?;
         // Admission must not leave a replayable receipt for a sequence that

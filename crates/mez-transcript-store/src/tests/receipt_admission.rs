@@ -8,6 +8,74 @@ use super::*;
 use std::sync::mpsc;
 use std::time::Duration;
 
+/// A different lock name is not proof that two payload destinations are disjoint.
+#[cfg(unix)]
+#[test]
+fn accounted_receipt_refuses_aliased_conversation_directory() {
+    let root = temp_root("accounted-alias-admission");
+    let store = AgentTranscriptStore::new(root.clone());
+    let original = root.join("conversation-a");
+    let alias = root.join("conversation-b");
+    fs::create_dir_all(&original).unwrap();
+    std::os::unix::fs::symlink(&original, &alias).unwrap();
+    let batch = crate::TranscriptAppendBatch::owned_rows(vec![entry(
+        "conversation-b",
+        1,
+        TranscriptRole::User,
+    )])
+    .unwrap();
+
+    let admission = store.accept_transcript_append_receipt(&batch, 1);
+    let receipts = store.pending_append_receipts().unwrap();
+    let original_empty = fs::read_dir(&original).unwrap().next().is_none();
+    fs::remove_dir_all(root).unwrap();
+
+    assert!(
+        admission.is_err(),
+        "an aliased payload directory was admitted"
+    );
+    assert!(
+        receipts.is_empty(),
+        "refusal must not leave a replayable receipt"
+    );
+    assert!(original_empty, "admission mutated the aliased destination");
+}
+
+/// Refusing a new alias during commit must preserve the already accepted rows.
+#[cfg(unix)]
+#[test]
+fn accounted_commit_preserves_receipt_when_destination_becomes_an_alias() {
+    let root = temp_root("accounted-alias-commit");
+    let store = AgentTranscriptStore::new(root.clone());
+    let row = entry("conversation-b", 1, TranscriptRole::User);
+    let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+    store.accept_transcript_append_receipt(&batch, 1).unwrap();
+    let other = root.join("conversation-a");
+    let destination = root.join("conversation-b");
+    fs::create_dir_all(&other).unwrap();
+    std::os::unix::fs::symlink(&other, &destination).unwrap();
+
+    let commit = store.commit_accounted_transcript_batch(&batch, 1);
+    let other_empty = fs::read_dir(&other).unwrap().next().is_none();
+    assert!(fs::symlink_metadata(&destination).unwrap().is_symlink());
+    fs::remove_file(&destination).unwrap();
+    let receipts = store.pending_append_receipts().unwrap();
+    let recovered = store.commit_accounted_transcript_batch(&batch, 1);
+    let rows = store.inspect(&row.conversation_id).unwrap();
+    let remaining = store.pending_append_receipts().unwrap();
+    fs::remove_dir_all(root).unwrap();
+
+    assert_eq!(
+        commit.unwrap_err().kind(),
+        crate::TranscriptStoreErrorKind::Conflict
+    );
+    assert!(other_empty, "commit mutated the aliased destination");
+    assert_eq!(receipts, vec![vec![row.clone()]]);
+    assert!(recovered.unwrap() > 0);
+    assert_eq!(rows, vec![row]);
+    assert!(remaining.is_empty());
+}
+
 /// The ordinary accounted path must retire B's own receipt even while A's
 /// writer holds its conversation mutation lease inside the same store.
 #[test]

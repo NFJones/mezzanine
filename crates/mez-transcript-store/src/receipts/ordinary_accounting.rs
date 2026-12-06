@@ -335,7 +335,7 @@ impl AgentTranscriptStore {
             ));
         }
         let receipt = AppendReceipt::from_batch(batch, generation)?;
-        let _lease = self.acquire_conversation_lock(batch.conversation_id())?;
+        let _lease = self.acquire_ordinary_transcript_lock(batch.conversation_id())?;
         let path = self.transcript_path(batch.conversation_id())?;
         let before = match std::fs::symlink_metadata(&path) {
             Ok(metadata) if metadata.is_file() => metadata.len(),
