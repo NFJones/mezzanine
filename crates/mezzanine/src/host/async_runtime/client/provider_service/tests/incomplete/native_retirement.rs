@@ -259,6 +259,151 @@ async fn native_result_after_provider_failure_refusal_keeps_original_effect_once
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A completed shell effect must survive a refusal to audit its post-hook
+/// start. Hold the genuine joined result before the normal reaper adopts it.
+#[tokio::test]
+async fn native_shell_reaper_contains_post_hook_audit_reload_refusal() {
+    use crate::config::{ConfigFormat, ConfigLayer, ConfigScope};
+    use crate::control::{ControlConnectionState, decode_control_frame, encode_control_body};
+
+    let root =
+        std::env::temp_dir().join(format!("mez-native-audit-{:032x}", rand::random::<u128>()));
+    std::fs::create_dir(&root).unwrap();
+    let config = root.join("audit.toml");
+    let counter = root.join("shell-count");
+    let hook_counter = root.join("hook-count");
+    let initial = format!(
+        "[audit]\nenabled=true\nrequired=true\npath={}\n\
+         [hooks.held]\nevent='post_shell_command'\nprogram='/bin/sh'\n\
+         args=['-c', 'printf h >> \"$1\"', 'hook', {}]\n",
+        serde_json::to_string(&root.join("audit.jsonl")).unwrap(),
+        serde_json::to_string(&hook_counter).unwrap(),
+    );
+    std::fs::write(&config, &initial).unwrap();
+    let (mut service, turn_id, action_id) = native_action_fixture(format!(
+        "printf x >> '{}'; printf original-shell-result",
+        counter.display()
+    ))
+    .await;
+    let mut layers = service.config_layers().to_vec();
+    layers.push(ConfigLayer {
+        name: "native-audit-fixture".into(),
+        path: Some(config.clone()),
+        format: ConfigFormat::Toml,
+        scope: ConfigScope::Primary,
+        trusted: true,
+        text: initial.clone(),
+    });
+    service.replace_config_layers(layers).unwrap();
+    let primary = service
+        .session()
+        .clients()
+        .iter()
+        .find(|client| service.session().is_attached_primary(&client.id))
+        .unwrap()
+        .id
+        .clone();
+    let (handle, actor) =
+        crate::host::async_runtime::AsyncRuntimeSessionActor::new(service, Default::default())
+            .unwrap();
+    let actor = tokio::spawn(actor.run());
+    let dispatch = handle
+        .claim_native_shell_action(turn_id.clone(), action_id.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut workers = JoinSet::new();
+    let mut owners = AgentProviderWorkerOwners::default();
+    let drains: ProviderObservationDrains = Default::default();
+    spawn_native_shell_action_worker(
+        &mut workers,
+        &mut owners,
+        handle.clone(),
+        dispatch,
+        crate::runtime::execute_native_shell_dispatch_with_progress,
+    );
+    let joined = workers.join_next_with_id().await.unwrap();
+    let original = match &joined {
+        Ok((_, Ok(Some((RuntimeEvent::NativeShell(outcome), false))))) => outcome.clone(),
+        other => panic!("expected original native outcome, got {other:?}"),
+    };
+    let revoked = initial.replace("enabled=true", "enabled=false");
+    std::fs::write(&config, &revoked).unwrap();
+    let reload = handle.handle_control_input_for_connection_with_snapshots(
+        encode_control_body(r#"{"jsonrpc":"2.0","id":"reload","method":"config/reload","params":{"idempotency_key":"native-hook-audit-reload"}}"#),
+        4096,
+        ControlConnectionState::trusted_existing_client(primary),
+        crate::storage::snapshot::SnapshotRepository::new(root.join("snapshots")),
+    ).await;
+    let mut report = AsyncAgentProviderPollReport {
+        polls: 0,
+        executions: 0,
+        idle_polls: 0,
+        terminal_state: RuntimeLifecycleState::Running,
+    };
+    let recorded =
+        record_owned_agent_provider_worker(joined, &handle, &mut report, &mut owners, &drains)
+            .await;
+    let ingress = handle.lifecycle_state().await;
+    let (exit, cleanup) = close_native_fixture(&handle, actor).await;
+    let effects = std::fs::read(&counter);
+    let hook_launched = hook_counter.exists();
+    std::fs::remove_dir_all(root).unwrap();
+
+    cleanup.unwrap();
+    let reload = reload.unwrap();
+    let (body, _) = decode_control_frame(&reload.output, 4096).unwrap();
+    assert!(
+        body.contains("audit logging is required but disabled"),
+        "{body}"
+    );
+    assert!(
+        exit.service
+            .config_layers()
+            .iter()
+            .any(|layer| layer.text == revoked)
+    );
+    assert_eq!(effects.unwrap(), b"x");
+    assert!(!hook_launched, "refused start must not launch the hook");
+    assert_eq!(
+        original.result.as_ref().unwrap().stdout,
+        "original-shell-result"
+    );
+    // The raw outcome transfers to canonical custody before the post-hook.
+    let (_, original_group) = exit
+        .service
+        .completion_source_group_for_tests(&turn_id)
+        .expect("issued native work must retain its completion group");
+    let (execution, context, failure) = exit
+        .service
+        .original_completion_source_for_tests(&turn_id, &original_group)
+        .expect("original canonical completion must survive cleanup");
+    assert_eq!(execution.action_results.len(), 1);
+    assert_eq!(execution.action_results[0].action_id, action_id);
+    assert_eq!(
+        execution.action_results[0].status,
+        mez_agent::ActionStatus::Succeeded
+    );
+    assert_eq!(
+        context
+            .blocks()
+            .iter()
+            .filter(|block| {
+                block.source == ContextSourceKind::ActionResult
+                    && block.content.contains("original-shell-result")
+            })
+            .count(),
+        1,
+    );
+    assert_eq!(
+        failure.as_ref().map(MezError::kind),
+        Some(crate::error::MezErrorKind::Forbidden)
+    );
+    assert_eq!(ingress.unwrap(), RuntimeLifecycleState::Running);
+    assert!(owners.is_empty());
+    recorded.unwrap();
+}
+
 /// Cancellation of an outer monitor must await the real blocking producer and
 /// adopt its original result, not strand the genuine native claim or reserved
 /// completion slot. A result gate distinguishes producer retirement from async

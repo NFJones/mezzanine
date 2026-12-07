@@ -13373,6 +13373,12 @@ Required failure audit MUST retain exact group/failure-qualified entered and
 accepted ownership; ambiguous append failure MUST remain unproven without replay.
 Missing configured audit/profile MUST remain explicit not-required policy, not a
 claimed append or durability receipt.
+A required-disabled audit policy can refuse a native shell post-hook before its
+start append. The hook MUST NOT launch. The original shell outcome, canonical
+result, and refused plan remain owned by the original completion; neither a
+duplicate result nor a later writer change authorizes replay or continuation.
+This retained refusal MUST NOT itself fail the shared service. An error after
+entering an append or losing the original completion owner is not this refusal.
 Readiness probes MUST NOT retire completion backing before an actual provider
 claim. An existing purpose-qualified preterminal internal assessment MUST retain
 its original completion group and backing; dedicated request presence alone

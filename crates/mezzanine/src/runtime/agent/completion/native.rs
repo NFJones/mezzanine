@@ -30,6 +30,7 @@ pub(in crate::runtime::agent) enum NativeCompletionPhase {
     ContextCommitted,
     NextPhaseOwned,
     HooksEntered,
+    HookStartPolicyRefused,
     HooksAccepted,
     PublicationHeld,
     PublicationAccepted,
@@ -48,6 +49,7 @@ impl NativeCompletionPhase {
             Self::ContextCommitted => "native_context_committed",
             Self::NextPhaseOwned => "native_next_phase_owned",
             Self::HooksEntered => "native_hooks_entered",
+            Self::HookStartPolicyRefused => "native_hook_start_policy_refused",
             Self::HooksAccepted => "native_hooks_accepted",
             Self::PublicationHeld => "native_publication_held",
             Self::PublicationAccepted => "native_publication_accepted",
@@ -78,6 +80,8 @@ pub(super) struct NativeCompletionReceipt {
     pub(super) phase: NativeCompletionPhase,
     pub(super) raw: Option<Box<RuntimeNativeShellOutcome>>,
     pub(super) failure: Option<Box<MezError>>,
+    /// The original unlaunched plan; this receipt grants no execution or retry.
+    hook_start_refused: Option<Box<crate::runtime::HookExecutionPlan>>,
     /// Optional diagnostics/installation never become required-gate failures.
     pub(super) publication_failure: Option<Box<MezError>>,
 }
@@ -296,6 +300,7 @@ impl RuntimeSessionService {
                 phase: NativeCompletionPhase::Issued,
                 raw: None,
                 failure: None,
+                hook_start_refused: None,
                 publication_failure: None,
             }),
         );
@@ -469,7 +474,8 @@ impl RuntimeSessionService {
     }
 
     /// Exact retained duplicates do not repeat projection, native phases or
-    /// gates. An original required error stays typed and fatal, never success.
+    /// gates. An unlaunched hook's retained policy refusal stays local; other
+    /// required errors still propagate from this receipt.
     pub(in crate::runtime::agent) fn native_completion_duplicate(
         &self,
         key: &NativeCompletionKey,
@@ -479,6 +485,12 @@ impl RuntimeSessionService {
         };
         if receipt.phase == NativeCompletionPhase::Issued {
             return Ok(None);
+        }
+        if receipt.phase == NativeCompletionPhase::HookStartPolicyRefused
+            && receipt.hook_start_refused.is_some()
+            && receipt.failure.is_some()
+        {
+            return Ok(Some(false));
         }
         if let Some(error) = &receipt.failure {
             return Err((**error).clone());
@@ -553,8 +565,8 @@ impl RuntimeSessionService {
             .ok_or_else(|| MezError::invalid_state("native completion owner is unavailable"))
     }
 
-    /// Records one native phase transfer; only actual canonical/context or
-    /// nonterminal next-owner establishment permits releasing the raw payload.
+    /// Records one native phase transfer. Keep raw evidence through the
+    /// completed-hook decision; a refused hook cannot transfer it away.
     pub(in crate::runtime::agent) fn native_completion_phase(
         &mut self,
         key: &NativeCompletionKey,
@@ -572,7 +584,10 @@ impl RuntimeSessionService {
         receipt.phase = phase;
         if matches!(
             phase,
-            NativeCompletionPhase::CanonicalRetained | NativeCompletionPhase::NextPhaseOwned
+            NativeCompletionPhase::NextPhaseOwned
+                | NativeCompletionPhase::HooksAccepted
+                | NativeCompletionPhase::PublicationHeld
+                | NativeCompletionPhase::PublicationAccepted
         ) {
             receipt.raw = None;
         }
@@ -637,6 +652,31 @@ impl RuntimeSessionService {
         {
             receipt.publication_failure = Some(Box::new(error));
         }
+    }
+
+    /// Retains an exact, pre-append policy refusal without acknowledging hook
+    /// execution or releasing the original native outcome.
+    pub(in crate::runtime::agent) fn retain_native_hook_start_refusal(
+        &mut self,
+        key: &NativeCompletionKey,
+        plan: crate::runtime::HookExecutionPlan,
+        error: &MezError,
+    ) -> Result<()> {
+        let receipt = self
+            .agent
+            .completion_settlements
+            .native
+            .get_mut(key)
+            .filter(|receipt| {
+                receipt.phase == NativeCompletionPhase::HooksEntered
+                    && receipt.raw.is_some()
+                    && receipt.failure.is_none()
+            })
+            .ok_or_else(|| MezError::invalid_state("native hook refusal has no exact owner"))?;
+        receipt.phase = NativeCompletionPhase::HookStartPolicyRefused;
+        receipt.hook_start_refused = Some(Box::new(plan));
+        self.fail_native_completion(key, error);
+        Ok(())
     }
 
     /// Retains original typed failure and finite stage provenance without retry.
@@ -827,6 +867,7 @@ mod tests {
                 phase: NativeCompletionPhase::Issued,
                 raw: None,
                 failure: None,
+                hook_start_refused: None,
                 publication_failure: None,
             }),
         );
@@ -906,6 +947,7 @@ mod tests {
                     phase: NativeCompletionPhase::Issued,
                     raw: None,
                     failure: None,
+                    hook_start_refused: None,
                     publication_failure: None,
                 }),
             );
@@ -979,6 +1021,7 @@ mod tests {
                 phase: NativeCompletionPhase::Issued,
                 raw: None,
                 failure: None,
+                hook_start_refused: None,
                 publication_failure: None,
             };
             let mut outcome = RuntimeNativeShellOutcome {

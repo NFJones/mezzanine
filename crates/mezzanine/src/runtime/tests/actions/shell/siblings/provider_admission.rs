@@ -82,7 +82,13 @@ async fn runtime_native_provider_admission_fence_keeps_persistence_ack_service_l
             path: root.join("audit.jsonl"),
         },
     ));
-    assert!(service.complete_native_shell_action(outcome).is_err());
+    assert!(
+        !service
+            .complete_native_shell_action(outcome.clone())
+            .unwrap()
+    );
+    assert!(service.agent_provider_failure_is_refused("turn-1"));
+    assert!(!service.complete_native_shell_action(outcome).unwrap());
     assert!(service.ensure_completion_admission_open().is_err());
     // Only the fixture's sink is made usable for teardown. The retained gate
     // must remain failed; this is not permission to rerun the entered hook.

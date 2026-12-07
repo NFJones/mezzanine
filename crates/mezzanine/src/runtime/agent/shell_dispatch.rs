@@ -735,7 +735,29 @@ impl RuntimeSessionService {
             self.note_native_publication_error(key, diagnostic);
         } else {
             self.native_completion_phase(key, NativeCompletionPhase::HooksEntered)?;
-            self.run_configured_completed_hooks(HookEvent::PostShellCommand, &hook_payload)?;
+            if let Some((plan, error)) = self
+                .run_configured_completed_hooks_with_audit_disposition(
+                    HookEvent::PostShellCommand,
+                    &hook_payload,
+                )?
+            {
+                let source = self
+                    .capture_provider_failure_source(&turn.turn_id)
+                    .ok_or_else(|| {
+                        MezError::invalid_state("native hook refusal lost its original turn")
+                    })?;
+                self.retain_native_hook_start_refusal(key, plan, &error)?;
+                self.retain_provider_failure_refusal(
+                    source,
+                    &error,
+                    MezError::forbidden(
+                        "native shell post-hook start not audited; hook not launched",
+                    ),
+                );
+                // No continuation offer or success transition. The original
+                // receipt still owns the required failure and shell result.
+                return Ok(false);
+            }
             self.native_completion_phase(key, NativeCompletionPhase::HooksAccepted)?;
         }
         let shell_view = self.agent_shell_view_enabled(&turn.pane_id);

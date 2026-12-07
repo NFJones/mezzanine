@@ -186,8 +186,23 @@ impl RuntimeSessionService {
         event: HookEvent,
         event_payload_json: &str,
     ) -> Result<()> {
+        match self
+            .run_configured_completed_hooks_with_audit_disposition(event, event_payload_json)?
+        {
+            Some((_, error)) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// Returns the exact unlaunched program plan only on the current writer's
+    /// required-disabled pre-append refusal. Entered append errors remain errors.
+    pub(super) fn run_configured_completed_hooks_with_audit_disposition(
+        &mut self,
+        event: HookEvent,
+        event_payload_json: &str,
+    ) -> Result<Option<(HookExecutionPlan, MezError)>> {
         if self.integration.hook_definitions().is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let event_plan = plan_event(
             self.integration.hook_definitions(),
@@ -206,6 +221,13 @@ impl RuntimeSessionService {
                     .focused_shell_hook_queue_mut()
                     .enqueue(plan)?;
                 continue;
+            }
+            if let Some(error) = self
+                .persistence
+                .audit_log()
+                .and_then(crate::security::audit::AuditLog::required_disabled_refusal)
+            {
+                return Ok(Some((plan, error)));
             }
             self.append_program_hook_start_audit(&plan)?;
             if self.persistence.hook_uses_adapter() {
@@ -237,7 +259,7 @@ impl RuntimeSessionService {
             self.append_program_hook_audit(&plan, &result)?;
             let _ = self.record_hook_result(&plan, &result, true)?;
         }
-        Ok(())
+        Ok(None)
     }
 
     /// A staged action receipt can settle, but it carries no grant for new
