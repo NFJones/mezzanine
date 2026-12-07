@@ -45,6 +45,7 @@ impl AsyncRuntimeSessionActor {
     /// The function keeps parsing, state changes, and error propagation in
     /// the owning module so callers receive typed results instead of relying
     /// on duplicated control-flow logic.
+    #[cfg(test)]
     pub(super) fn drain_runtime_side_effects(
         &mut self,
         limit: usize,
@@ -341,11 +342,8 @@ impl AsyncRuntimeSessionActor {
         Ok(drained)
     }
 
-    /// Runs the drain hook side effects operation for this subsystem.
-    ///
-    /// The function keeps parsing, state changes, and error propagation in
-    /// the owning module so callers receive typed results instead of relying
-    /// on duplicated control-flow logic.
+    /// Test-only observation of queued hooks, not a production execution offer.
+    #[cfg(test)]
     pub(super) fn drain_hook_side_effects(
         &mut self,
         limit: usize,
@@ -358,6 +356,18 @@ impl AsyncRuntimeSessionActor {
         let drained = self.side_effect_routes.drain_hooks(limit);
         self.record_side_effect_drain(drained.len())?;
         Ok(drained)
+    }
+
+    /// Offers one original hook only when its settlement slot is available.
+    pub(super) fn offer_program_hook(&mut self) -> Result<Option<super::routes::ProgramHookOffer>> {
+        if !self.service.program_hook_worker_can_drain()? {
+            return Ok(None);
+        }
+        let (offer, newly_drained) = self.side_effect_routes.offer_program_hook();
+        if newly_drained {
+            self.record_side_effect_drain(1)?;
+        }
+        Ok(offer)
     }
 
     /// Drains bounded host-clipboard read work for the external worker.

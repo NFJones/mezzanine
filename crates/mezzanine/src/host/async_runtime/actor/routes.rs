@@ -1,8 +1,46 @@
 //! Typed ownership for runtime side-effect delivery.
 
 use crate::host::async_runtime::VecDeque;
-use crate::runtime::{PaneProcessInstance, RenderInvalidationReason, RuntimeSideEffect};
+use crate::runtime::{
+    AsyncHookEvent, HookCompletionReceipt, PaneProcessInstance, RenderInvalidationReason,
+    RuntimeSideEffect,
+};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+/// One unstarted worker offer. Dropping it before `begin` proves no child
+/// was issued. After `begin` only a matching completion/reap can retire it.
+#[derive(Debug)]
+pub(in crate::host::async_runtime) struct ProgramHookOffer {
+    work: Option<(HookCompletionReceipt, RuntimeSideEffect)>,
+    unstarted_drop: Arc<AtomicBool>,
+}
+
+impl ProgramHookOffer {
+    pub(in crate::host::async_runtime) fn begin(
+        mut self,
+    ) -> Option<(HookCompletionReceipt, RuntimeSideEffect)> {
+        self.work.take()
+    }
+}
+
+impl Drop for ProgramHookOffer {
+    fn drop(&mut self) {
+        if self.work.is_some() {
+            self.unstarted_drop.store(true, Ordering::Release);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ClaimedProgramHook {
+    receipt: HookCompletionReceipt,
+    effect: RuntimeSideEffect,
+    unstarted_drop: Arc<AtomicBool>,
+}
 
 /// One ordered persistence effect; recovered claims keep their original owner.
 #[derive(Debug)]
@@ -55,6 +93,7 @@ pub(in crate::host::async_runtime) type PersistenceAttempt =
 pub(crate) struct RuntimeSideEffectRouter {
     clipboard: VecDeque<RuntimeSideEffect>,
     hooks: VecDeque<RuntimeSideEffect>,
+    claimed_hook: Option<ClaimedProgramHook>,
     render_order: VecDeque<crate::host::async_runtime::ClientId>,
     renders: HashMap<crate::host::async_runtime::ClientId, RenderInvalidationReason>,
     flush_order: VecDeque<crate::host::async_runtime::ClientId>,
@@ -655,8 +694,88 @@ impl RuntimeSideEffectRouter {
 
     /// Drains bounded program hooks in enqueue order without inspecting other
     /// worker-owned or compatibility-queue effects.
+    #[cfg(test)]
     pub(super) fn drain_hooks(&mut self, limit: usize) -> Vec<RuntimeSideEffect> {
         self.hooks.drain(..limit.min(self.hooks.len())).collect()
+    }
+
+    /// Retains the original effect outside the evictable queue. An unstarted
+    /// drop gets a fresh receipt; an issued child is never offered again.
+    pub(super) fn offer_program_hook(&mut self) -> (Option<ProgramHookOffer>, bool) {
+        let newly_drained = self.claimed_hook.is_none();
+        if let Some(claim) = &self.claimed_hook
+            && !claim.unstarted_drop.load(Ordering::Acquire)
+        {
+            return (None, false);
+        }
+        let effect = if let Some(claim) = self.claimed_hook.take() {
+            claim.effect
+        } else if let Some(effect) = self.hooks.pop_front() {
+            effect
+        } else {
+            return (None, false);
+        };
+        let receipt = HookCompletionReceipt::default();
+        let unstarted_drop = Arc::new(AtomicBool::new(false));
+        let offer = ProgramHookOffer {
+            work: Some((receipt.clone(), effect.clone())),
+            unstarted_drop: Arc::clone(&unstarted_drop),
+        };
+        self.claimed_hook = Some(ClaimedProgramHook {
+            receipt,
+            effect,
+            unstarted_drop,
+        });
+        (Some(offer), newly_drained)
+    }
+
+    /// A receipt alone does not substitute a new plan or continuation for the
+    /// one originally issued. Non-program diagnostics use their own path.
+    pub(super) fn matches_program_hook_claim(&self, event: &AsyncHookEvent) -> bool {
+        let Some(claim) = &self.claimed_hook else {
+            return false;
+        };
+        match (event, &claim.effect) {
+            (
+                AsyncHookEvent::ProgramCompleted {
+                    receipt,
+                    plan,
+                    result,
+                    triggering_event_completed,
+                    continuation,
+                },
+                RuntimeSideEffect::RunProgramHook {
+                    plan: original_plan,
+                    triggering_event_completed: original_completed,
+                    continuation: original_continuation,
+                },
+            ) => {
+                *receipt == claim.receipt
+                    && plan == original_plan
+                    && result.hook_id == plan.hook_id
+                    && result.event == plan.event
+                    && triggering_event_completed == original_completed
+                    && continuation == original_continuation
+            }
+            (
+                AsyncHookEvent::ProgramCancelled { receipt }
+                | AsyncHookEvent::ProgramRetirementUnproven { receipt, .. },
+                _,
+            ) => *receipt == claim.receipt,
+            _ => false,
+        }
+    }
+
+    /// Release the slot only after append acceptance or a proven process reap.
+    pub(super) fn retire_program_hook_claim(&mut self, cancelled: bool) {
+        if cancelled
+            || self
+                .claimed_hook
+                .as_ref()
+                .is_some_and(|claim| claim.receipt.is_adopted())
+        {
+            self.claimed_hook = None;
+        }
     }
 
     fn ready_persistence_count(&self, limit: usize) -> usize {
@@ -1148,6 +1267,7 @@ impl RuntimeSideEffectRouter {
     /// it has consumed compatibility-queue work. Production workers always
     /// claim their exact lane directly; this bounded helper keeps existing
     /// generic test probes able to observe queued effects.
+    #[cfg(test)]
     pub(super) fn drain_compat(&mut self, limit: usize) -> Vec<RuntimeSideEffect> {
         let mut drained = Vec::new();
         drained.extend(self.drain_renders(limit));

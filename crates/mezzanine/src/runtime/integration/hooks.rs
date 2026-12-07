@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::integrations::hooks::{FocusedShellHookQueue, HookDefinition, HookExecutionResult};
+use crate::runtime::AsyncHookEvent;
 use crate::runtime::service_state::{
     PendingFocusedShellHookTransaction, PendingProgramHookContinuation,
 };
@@ -15,6 +16,7 @@ pub(super) struct RuntimeHookState {
     next_focused_shell_marker: u64,
     focused_shell_transactions: BTreeMap<String, PendingFocusedShellHookTransaction>,
     pending_program_continuations: BTreeSet<PendingProgramHookContinuation>,
+    audit_refused_program_result: Option<(AsyncHookEvent, Option<crate::MezError>)>,
     focused_shell_results: Vec<HookExecutionResult>,
 }
 
@@ -26,6 +28,7 @@ impl Default for RuntimeHookState {
             next_focused_shell_marker: 1,
             focused_shell_transactions: BTreeMap::new(),
             pending_program_continuations: BTreeSet::new(),
+            audit_refused_program_result: None,
             focused_shell_results: Vec::new(),
         }
     }
@@ -86,6 +89,12 @@ impl RuntimeHookState {
         &mut self,
     ) -> &mut BTreeSet<PendingProgramHookContinuation> {
         &mut self.pending_program_continuations
+    }
+
+    pub(super) fn audit_refused_program_result(
+        &mut self,
+    ) -> &mut Option<(AsyncHookEvent, Option<crate::MezError>)> {
+        &mut self.audit_refused_program_result
     }
 
     pub(super) fn focused_shell_results(&self) -> &[HookExecutionResult] {

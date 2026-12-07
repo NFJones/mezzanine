@@ -1837,7 +1837,27 @@ impl AsyncRuntimeSessionActor {
         &mut self,
         hook_event: AsyncHookEvent,
     ) -> Result<RuntimeTransition> {
-        self.service.apply_hook_transition(hook_event)
+        let cancelled = matches!(hook_event, AsyncHookEvent::ProgramCancelled { .. });
+        if (cancelled
+            || matches!(
+                hook_event,
+                AsyncHookEvent::ProgramCompleted { .. }
+                    | AsyncHookEvent::ProgramRetirementUnproven { .. }
+            ))
+            && !self
+                .side_effect_routes
+                .matches_program_hook_claim(&hook_event)
+        {
+            return Ok(RuntimeTransition::default());
+        }
+        if cancelled && self.service.has_retained_program_hook_result() {
+            return Ok(RuntimeTransition::default());
+        }
+        let result = self.service.apply_hook_transition(hook_event);
+        if result.is_ok() && !self.service.has_retained_program_hook_result() {
+            self.side_effect_routes.retire_program_hook_claim(cancelled);
+        }
+        result
     }
 
     /// Runs the apply runtime persistence event operation for this subsystem.

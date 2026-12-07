@@ -210,9 +210,9 @@ pub async fn execute_program_hook_async(plan: &HookExecutionPlan) -> Result<Hook
 
 /// Executes a program hook until it completes, times out, or is cancelled.
 ///
-/// Cancellation terminates and reaps the private process group before this
-/// function returns. `None` distinguishes cancellation from a hook timeout,
-/// which remains an ordinary [`HookExecutionResult`] governed by hook policy.
+/// Cancellation signals the private process group and confirms the direct child
+/// was reaped before returning `None`. A failed spawn or confirmed timeout is
+/// a policy-visible result; a failed wait is not evidence of retirement.
 pub async fn execute_program_hook_async_with_cancellation<C>(
     plan: &HookExecutionPlan,
     cancellation: C,
@@ -241,12 +241,10 @@ where
         use std::os::unix::process::CommandExt;
         command.as_std_mut().process_group(0);
     }
-    let mut child = command.spawn().map_err(|error| {
-        MezError::new(
-            crate::error::MezErrorKind::Io,
-            format!("failed to spawn hook `{}`: {error}", plan.hook_id),
-        )
-    })?;
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => return Ok(Some(program_hook_spawn_failure(plan, error))),
+    };
     let mut process_group = ProgramHookProcessGroupGuard::new(child.id());
 
     let stdout = child.stdout.take();
@@ -263,30 +261,48 @@ where
     let deadline = tokio::time::Instant::now() + Duration::from_millis(plan.timeout_ms);
     tokio::pin!(cancellation);
     let status = tokio::select! {
-        status = child.wait() => status?,
+        status = child.wait() => status.map_err(|error| {
+            MezError::from(error).with_context("waiting for the program hook child")
+        })?,
         _ = tokio::time::sleep_until(deadline) => {
-            terminate_program_hook_process(&mut child, &process_group, &mut io_tasks).await;
+            terminate_program_hook_process(&mut child, &process_group, &mut io_tasks).await?;
             process_group.disarm();
             return Ok(Some(program_hook_timeout_result(plan)));
         }
         _ = &mut cancellation => {
-            terminate_program_hook_process(&mut child, &process_group, &mut io_tasks).await;
+            terminate_program_hook_process(&mut child, &process_group, &mut io_tasks).await?;
             process_group.disarm();
             return Ok(None);
         }
     };
 
-    let (stdout, stderr) = tokio::select! {
-        output = collect_program_hook_io(&mut io_tasks) => output?,
+    let output = tokio::select! {
+        output = collect_program_hook_io(&mut io_tasks) => output,
         _ = tokio::time::sleep_until(deadline) => {
-            terminate_program_hook_process(&mut child, &process_group, &mut io_tasks).await;
+            terminate_program_hook_process(&mut child, &process_group, &mut io_tasks).await?;
             process_group.disarm();
             return Ok(Some(program_hook_timeout_result(plan)));
         }
         _ = &mut cancellation => {
-            terminate_program_hook_process(&mut child, &process_group, &mut io_tasks).await;
+            terminate_program_hook_process(&mut child, &process_group, &mut io_tasks).await?;
             process_group.disarm();
             return Ok(None);
+        }
+    };
+    let (stdout, stderr) = match output {
+        Ok(output) => output,
+        Err(error) => {
+            // wait() already reaped the direct child. Stop remaining pipe
+            // work, but do not rewrite the outcome as an unstarted hook.
+            process_group.terminate();
+            process_group.disarm();
+            io_tasks.shutdown().await;
+            return Ok(Some(program_hook_failed_result(
+                plan,
+                status.code(),
+                HookFailureKind::OutputCapture,
+                format!("could not collect program hook I/O: {error}"),
+            )));
         }
     };
     process_group.disarm();
@@ -370,11 +386,54 @@ async fn terminate_program_hook_process(
     child: &mut tokio::process::Child,
     process_group: &ProgramHookProcessGroupGuard,
     io_tasks: &mut JoinSet<ProgramHookIoOutput>,
-) {
+) -> Result<()> {
     process_group.terminate();
     let _ = child.start_kill();
-    let _ = child.wait().await;
+    let reaped = child.wait().await;
     io_tasks.shutdown().await;
+    reaped.map(|_| ()).map_err(|error| {
+        MezError::from(error).with_context("reaping the terminated program hook child")
+    })
+}
+
+/// Only command spawn itself can report this ordinary policy failure.
+fn program_hook_spawn_failure(
+    plan: &HookExecutionPlan,
+    error: std::io::Error,
+) -> HookExecutionResult {
+    program_hook_failed_result(
+        plan,
+        None,
+        HookFailureKind::Spawn,
+        format!("failed to spawn hook `{}`: {error}", plan.hook_id),
+    )
+}
+
+fn program_hook_failed_result(
+    plan: &HookExecutionPlan,
+    exit_code: Option<i32>,
+    kind: HookFailureKind,
+    message: String,
+) -> HookExecutionResult {
+    HookExecutionResult {
+        hook_id: plan.hook_id.clone(),
+        event: plan.event,
+        status: HookExecutionStatus::Failed,
+        exit_code,
+        stdout: String::new(),
+        stderr: String::new(),
+        stdout_bytes: 0,
+        stderr_bytes: 0,
+        stdout_truncated: false,
+        stderr_truncated: false,
+        failure: Some(HookFailure {
+            hook_id: plan.hook_id.clone(),
+            event: plan.event,
+            kind,
+            message,
+            retryable: false,
+        }),
+    }
 }
 
 /// Builds the ordinary policy-visible result for a total hook timeout.

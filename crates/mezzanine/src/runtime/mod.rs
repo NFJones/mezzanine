@@ -600,6 +600,7 @@ pub use status_pills::{
     RuntimePaneStatusProviderEvent, RuntimePaneStatusProviderRefreshPlan, RuntimeStatusPillEvent,
     RuntimeStatusPillRefreshPlan, execute_runtime_status_pill_refresh_plan_with_cancellation,
 };
+pub(crate) use transitions::HookCompletionReceipt;
 #[cfg(test)]
 pub(crate) use transitions::MAX_CLIENT_CLIPBOARD_BYTES;
 pub(crate) use transitions::MAX_RUNTIME_EVENT_BATCH_EVENTS;

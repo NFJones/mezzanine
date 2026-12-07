@@ -175,6 +175,7 @@ fn hook_failure_kind_name(kind: HookFailureKind) -> &'static str {
     match kind {
         HookFailureKind::Planning => "planning",
         HookFailureKind::Spawn => "spawn",
+        HookFailureKind::OutputCapture => "output_capture",
         HookFailureKind::ExitNonZero => "exit_nonzero",
         HookFailureKind::Timeout => "timeout",
         HookFailureKind::PolicyDenied => "policy_denied",

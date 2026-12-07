@@ -4,7 +4,6 @@ use super::super::*;
 
 /// Hold an admitted hook across a live reload of required audit policy.
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "known audit-reload containment defect 4cbc3834; enable with worker result custody"]
 async fn async_hook_worker_survives_required_audit_reload() {
     use crate::control::{decode_control_frame, encode_control_body};
     use crate::protocol::event::EventKind;
@@ -48,6 +47,10 @@ async fn async_hook_worker_survives_required_audit_reload() {
     assert!(
         matches!(&offers[..], [RuntimeSideEffect::RunProgramHook { plan, .. }] if plan.hook_id == "held")
     );
+    let mut later_hook = offers[0].clone();
+    if let RuntimeSideEffect::RunProgramHook { plan, .. } = &mut later_hook {
+        plan.hook_id = "later-hook".into();
+    }
     let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
         .build()
         .unwrap();
@@ -74,11 +77,12 @@ async fn async_hook_worker_survives_required_audit_reload() {
         .await
         .unwrap();
         let revoked = initial.replace("enabled=true", "enabled=false");
+        assert!(handle.offer_program_hook().await.unwrap().is_none());
         std::fs::write(&path, &revoked).unwrap();
         let reload = handle.handle_control_input_for_connection_with_snapshots(
             encode_control_body(r#"{"jsonrpc":"2.0","id":"reload","method":"config/reload","params":{"idempotency_key":"hook-audit-reload"}}"#),
             4096,
-            ControlConnectionState::trusted_existing_client(primary),
+            ControlConnectionState::trusted_existing_client(primary.clone()),
             crate::storage::snapshot::SnapshotRepository::new(root.join("snapshots")),
         ).await.unwrap();
         let (body, _) = decode_control_frame(&reload.output, 4096).unwrap();
@@ -92,14 +96,65 @@ async fn async_hook_worker_survives_required_audit_reload() {
         std::fs::write(&release, b"go").unwrap();
         let report = worker.await.unwrap();
         assert_eq!(
+            handle
+                .queue_runtime_side_effects(vec![later_hook])
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(handle.offer_program_hook().await.unwrap().is_none());
+        assert_eq!(
             handle.lifecycle_state().await.unwrap(),
             RuntimeLifecycleState::Running
         );
+        let agents = handle
+            .handle_control_input_for_connection_with_snapshots(
+                encode_control_body(
+                    r#"{"jsonrpc":"2.0","id":"agents","method":"agent/list","params":{}}"#,
+                ),
+                4096,
+                ControlConnectionState::trusted_existing_client(primary.clone()),
+                crate::storage::snapshot::SnapshotRepository::new(root.join("snapshots")),
+            )
+            .await
+            .unwrap();
+        let (body, _) = decode_control_frame(&agents.output, 4096).unwrap();
+        let response: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(response["id"], "agents");
+        assert!(response.get("result").is_some(), "{body}");
+        // Re-enabling through control is itself audited. The disabled
+        // required writer refuses the request before the replacement applies.
+        std::fs::write(&path, &initial).unwrap();
+        let reenable = handle.handle_control_input_for_connection_with_snapshots(
+            encode_control_body(r#"{"jsonrpc":"2.0","id":"reenable","method":"config/reload","params":{"idempotency_key":"hook-audit-reenable"}}"#),
+            4096,
+            ControlConnectionState::trusted_existing_client(primary),
+            crate::storage::snapshot::SnapshotRepository::new(root.join("snapshots")),
+        ).await.unwrap();
+        let (body, _) = decode_control_frame(&reenable.output, 4096).unwrap();
+        assert!(
+            body.contains("audit logging is required but disabled"),
+            "{body}"
+        );
+        assert!(handle.offer_program_hook().await.unwrap().is_none());
+        run_async_persistence_side_effect_service(
+            &handle,
+            AsyncRuntimeSideEffectServiceConfig::default(),
+            |_, _| true,
+        )
+        .await
+        .unwrap();
         handle.shutdown().await.unwrap();
         (report, revoked)
     };
-    let ((report, revoked), exit) = tokio::join!(client, actor.run());
+    let ((report, revoked), mut exit) = tokio::join!(client, actor.run());
     assert_eq!(exit.service.config_layers()[0].text, revoked);
+    assert!(matches!(
+        exit.service.refused_program_hook_for_test(),
+        Some(AsyncHookEvent::ProgramCompleted { receipt, plan, result, .. })
+            if !receipt.is_adopted() && plan.hook_id == "held"
+                && result.hook_id == "held" && result.exit_code == Some(7)
+    ));
     assert!(
         exit.service
             .event_log()
@@ -108,9 +163,40 @@ async fn async_hook_worker_survives_required_audit_reload() {
             .iter()
             .any(|event| event.kind == EventKind::ConfigChanged)
     );
+    assert!(
+        exit.service
+            .event_log()
+            .unwrap()
+            .replay_for(&EventAudience::SessionView)
+            .iter()
+            .any(|event| event.payload == r#"{"hook_audit_refused":true}"#)
+    );
     assert_eq!(std::fs::read(&started).unwrap(), b"xy");
+    let records: Vec<_> = std::fs::read_to_string(&audit)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect();
+    assert_eq!(
+        records
+            .iter()
+            .filter(
+                |entry| entry["action"] == "runtime_lifecycle_program_hook_start"
+                    && entry["metadata"]["hook_id"] == "held"
+            )
+            .count(),
+        1,
+    );
+    assert!(
+        !records
+            .iter()
+            .any(|entry| entry["action"] == "runtime_lifecycle_program_hook")
+    );
     std::fs::remove_dir_all(root).unwrap();
-    assert_eq!(report.unwrap().completed, 1);
+    let report = report.unwrap();
+    assert_eq!(report.completed, 1);
+    assert_eq!(report.submitted_events, 1);
+    assert_eq!(report.applied_events, 0);
 }
 
 /// Adopt a failed legacy plan under the production event cap, then process
@@ -301,7 +387,67 @@ async fn async_hook_drain_preserves_unrelated_provider_dispatch() {
             .await
             .unwrap();
 
-        assert_eq!(handle.drain_hook_side_effects(1).await.unwrap().len(), 1);
+        let offer = handle.offer_program_hook().await.unwrap().unwrap();
+        assert!(handle.offer_program_hook().await.unwrap().is_none());
+        // A dropped reply leaves an unstarted offer, not permission to replay
+        // a child. The next poll gets the exact original queued plan.
+        drop(offer);
+        let offer = handle.offer_program_hook().await.unwrap().unwrap();
+        let (receipt, effect) = offer.begin().unwrap();
+        assert!(
+            matches!(&effect, RuntimeSideEffect::RunProgramHook { plan, .. } if plan.hook_id == "hook-route")
+        );
+        // The second poll is not empty simply because no other work exists.
+        handle
+            .queue_runtime_side_effects(vec![effect.clone()])
+            .await
+            .unwrap();
+        assert!(handle.offer_program_hook().await.unwrap().is_none());
+        let mut stale = RuntimeEventBatch::new();
+        stale.push(RuntimeEvent::Hook(AsyncHookEvent::ProgramCancelled {
+            receipt: Default::default(),
+        }));
+        let ingress = handle.submit_runtime_events(stale).await.unwrap();
+        assert_eq!(ingress.applied, 0);
+        assert!(!receipt.is_adopted());
+        assert!(handle.offer_program_hook().await.unwrap().is_none());
+        // A failed wait is not a cancellation acknowledgement. Retain the
+        // first diagnostic and let unrelated work continue through the actor.
+        for error in ["original wait error", "duplicate wait error"] {
+            let mut unproven = RuntimeEventBatch::new();
+            unproven.push(RuntimeEvent::Hook(
+                AsyncHookEvent::ProgramRetirementUnproven {
+                    receipt: receipt.clone(),
+                    error: error.into(),
+                },
+            ));
+            assert_eq!(
+                handle
+                    .submit_runtime_events(unproven)
+                    .await
+                    .unwrap()
+                    .applied,
+                0
+            );
+        }
+        let mut cancellation = RuntimeEventBatch::new();
+        cancellation.push(RuntimeEvent::Hook(AsyncHookEvent::ProgramCancelled {
+            receipt: receipt.clone(),
+        }));
+        assert_eq!(
+            handle
+                .submit_runtime_events(cancellation)
+                .await
+                .unwrap()
+                .applied,
+            0
+        );
+        assert!(!receipt.is_adopted());
+        assert!(handle.offer_program_hook().await.unwrap().is_none());
+        assert_eq!(
+            handle.drain_hook_side_effects(1).await.unwrap(),
+            vec![effect]
+        );
         assert_eq!(
             handle
                 .drain_agent_provider_dispatch_side_effects(1)
@@ -312,10 +458,19 @@ async fn async_hook_drain_preserves_unrelated_provider_dispatch() {
                 turn_id: "turn-hook-route".to_string(),
             }]
         );
+        assert_eq!(
+            handle.lifecycle_state().await.unwrap(),
+            RuntimeLifecycleState::Running
+        );
         handle.shutdown().await.unwrap();
     };
 
-    let ((), _) = tokio::join!(client, actor.run());
+    let ((), mut exit) = tokio::join!(client, actor.run());
+    assert!(matches!(
+        exit.service.refused_program_hook_for_test(),
+        Some(AsyncHookEvent::ProgramRetirementUnproven { error, .. })
+            if error == "original wait error"
+    ));
 }
 
 /// Verifies a slow program hook executes outside serialized actor ownership.

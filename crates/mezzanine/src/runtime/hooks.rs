@@ -26,6 +26,31 @@ use crate::runtime::{AsyncHookEvent, RuntimeSideEffect, RuntimeTransition};
 const MAX_FOCUSED_SHELL_HOOK_RESULTS_RETAINED: usize = 256;
 
 impl RuntimeSessionService {
+    /// Checks the exact writer policy before entering the append (no I/O or
+    /// allocation of an audit event has occurred at this boundary).
+    fn hook_audit_required_but_disabled(&self) -> bool {
+        self.persistence.audit_log().is_some_and(|writer| {
+            let policy = writer.configuration();
+            policy.required && !policy.enabled
+        })
+    }
+
+    /// A worker may start another child only when its settlement slot is clear.
+    /// A writer configuration change does not settle an already required audit
+    /// record. Polling never adopts or retries a retained result.
+    pub(crate) fn program_hook_worker_can_drain(&mut self) -> Result<bool> {
+        match self.integration.audit_refused_program_result() {
+            Some((_, Some(error))) => Err(error.clone()),
+            Some((_, None)) => Ok(false),
+            None => Ok(!self.hook_audit_required_but_disabled()),
+        }
+    }
+
+    /// A reported outcome owns the slot even if a stale cancellation arrives.
+    pub(crate) fn has_retained_program_hook_result(&mut self) -> bool {
+        self.integration.audit_refused_program_result().is_some()
+    }
+
     /// Applies one hook-worker completion through the transport-neutral transition contract.
     pub(crate) fn apply_hook_transition(
         &mut self,
@@ -42,22 +67,89 @@ impl RuntimeSessionService {
                 if receipt.is_adopted() {
                     return Ok(RuntimeTransition::default());
                 }
+                if self.integration.audit_refused_program_result().is_some() {
+                    // Only the recovery owner may retry a parked result.
+                    return Ok(RuntimeTransition::default());
+                }
+                if self.hook_audit_required_but_disabled() {
+                    let slot = self.integration.audit_refused_program_result();
+                    *slot = Some((
+                        AsyncHookEvent::ProgramCompleted {
+                            receipt,
+                            plan,
+                            result,
+                            triggering_event_completed,
+                            continuation,
+                        },
+                        None,
+                    ));
+                    let _ = self.append_optional_hook_diagnostic(
+                        EventKind::Diagnostic,
+                        0,
+                        r#"{"hook_audit_refused":true}"#,
+                        || r#"{"hook_audit_refused":true}"#.into(),
+                    );
+                    return Ok(RuntimeTransition::default());
+                }
                 // An original outcome can arrive after Stop removed its live
                 // continuation. Audit it once without reviving action authority.
-                self.append_program_hook_audit(&plan, &result)?;
+                if let Err(error) = self.append_program_hook_audit(&plan, &result) {
+                    // Unlike the policy refusal above, an append error can
+                    // leave uncertainty about physical effects. Never retry.
+                    *self.integration.audit_refused_program_result() = Some((
+                        AsyncHookEvent::ProgramCompleted {
+                            receipt,
+                            plan,
+                            result,
+                            triggering_event_completed,
+                            continuation,
+                        },
+                        Some(error.clone()),
+                    ));
+                    return Err(error);
+                }
                 receipt.mark_adopted();
-                self.apply_async_program_hook_result(
-                    *plan,
-                    *result,
+                match self.apply_async_program_hook_result(
+                    (*plan).clone(),
+                    (*result).clone(),
                     triggering_event_completed,
-                    continuation,
-                )?
+                    continuation.clone(),
+                ) {
+                    Ok(applied) => applied,
+                    Err(error) => {
+                        *self.integration.audit_refused_program_result() = Some((
+                            AsyncHookEvent::ProgramCompleted {
+                                receipt,
+                                plan,
+                                result,
+                                triggering_event_completed,
+                                continuation,
+                            },
+                            Some(error.clone()),
+                        ));
+                        return Err(error);
+                    }
+                }
+            }
+            AsyncHookEvent::ProgramCancelled { .. } => false,
+            uncertain @ AsyncHookEvent::ProgramRetirementUnproven { .. } => {
+                let slot = self.integration.audit_refused_program_result();
+                if slot.is_none() {
+                    // Keep the exact claim fenced, with no completion or audit
+                    // acknowledgement and no authority to start a replacement.
+                    *slot = Some((uncertain, None));
+                    let _ = self.append_runtime_diagnostic_event(
+                        r#"{"hook_retirement_unproven":true}"#.into(),
+                    );
+                }
+                false
             }
             AsyncHookEvent::Completed {
                 hook_id,
                 exit_code,
                 output_preview,
             } => self.apply_async_hook_completed_event(hook_id, exit_code, output_preview)?,
+            #[cfg(test)]
             AsyncHookEvent::Failed { hook_id, error } => {
                 self.apply_async_hook_failed_event(hook_id, error)?
             }
@@ -75,6 +167,15 @@ impl RuntimeSessionService {
             applied: false,
             side_effects: self.persistence.take_program_hook_effects(),
         }
+    }
+
+    /// Inspects exact refused result custody after the actor has stopped.
+    #[cfg(test)]
+    pub(crate) fn refused_program_hook_for_test(&mut self) -> Option<&AsyncHookEvent> {
+        self.integration
+            .audit_refused_program_result()
+            .as_ref()
+            .map(|(event, _)| event)
     }
 
     /// Runs the focused shell hook queue len operation for this subsystem.
@@ -251,6 +352,7 @@ impl RuntimeSessionService {
     /// Failures are recorded as diagnostics so users and tests can distinguish
     /// worker failure from hook-program non-zero completion while later phases
     /// move hook scheduling and blocking decisions out of compatibility paths.
+    #[cfg(test)]
     pub fn apply_async_hook_failed_event(
         &mut self,
         hook_id: impl AsRef<str>,

@@ -4813,6 +4813,7 @@ impl AsyncRuntimeSessionActor {
                 }
                 false
             }
+            #[cfg(test)]
             AsyncRuntimeRequest::DrainRuntimeSideEffects { limit, reply } => {
                 let _ = reply.send(self.drain_runtime_side_effects(limit));
                 false
@@ -5046,8 +5047,15 @@ impl AsyncRuntimeSessionActor {
                 }
                 false
             }
+            #[cfg(test)]
             AsyncRuntimeRequest::DrainHookSideEffects { limit, reply } => {
                 let _ = reply.send(self.drain_hook_side_effects(limit));
+                false
+            }
+            AsyncRuntimeRequest::OfferProgramHook { reply } => {
+                if !reply.is_closed() {
+                    let _ = reply.send(self.offer_program_hook());
+                }
                 false
             }
             AsyncRuntimeRequest::DrainHostClipboardSideEffects { limit, reply } => {

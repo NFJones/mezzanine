@@ -26,8 +26,7 @@ use tokio::time::Instant;
 use crate::host::terminal::attached_terminal_output_disconnected;
 use crate::host::terminal::read_host_clipboard_plan_async;
 use crate::integrations::hooks::{
-    HookExecutionPlan, HookExecutionResult, HookExecutionStatus, HookFailure, HookFailureKind,
-    execute_program_hook_async_with_cancellation,
+    HookExecutionPlan, HookExecutionResult, execute_program_hook_async_with_cancellation,
 };
 use crate::runtime::{
     MAX_CONCURRENT_PANE_STATUS_PROVIDERS, SessionArchiveOperation, apply_registry_update_async,
@@ -488,8 +487,7 @@ where
         }
 
         report.polls = report.polls.saturating_add(1);
-        let effects = handle.drain_hook_side_effects(config.drain_limit).await?;
-        if effects.is_empty() {
+        let Some(offer) = handle.offer_program_hook().await? else {
             if report.polls >= config.max_polls {
                 return Ok(report);
             }
@@ -503,52 +501,49 @@ where
             )
             .await;
             continue;
-        }
+        };
 
-        report.drained = report
-            .drained
-            .saturating_add(u64::try_from(effects.len()).unwrap_or(u64::MAX));
-        let mut batch = RuntimeEventBatch::new();
-        for effect in effects {
-            let RuntimeSideEffect::RunProgramHook {
+        let Some((
+            receipt,
+            RuntimeSideEffect::RunProgramHook {
                 plan,
                 triggering_event_completed,
                 continuation,
-            } = effect
-            else {
-                continue;
-            };
-            let plan = *plan;
-            let hook_id = plan.hook_id.clone();
-            let cancellation_turn_id = continuation
-                .as_ref()
-                .map(|continuation| continuation.turn_id.as_str());
-            match execute_program_hook_on_async_worker(handle, plan, cancellation_turn_id).await {
-                Ok(Some((plan, result))) => {
+            },
+        )) = offer.begin()
+        else {
+            return Err(MezError::invalid_state("invalid program hook offer"));
+        };
+        report.drained = report.drained.saturating_add(1);
+        let cancellation_turn_id = continuation
+            .as_ref()
+            .map(|continuation| continuation.turn_id.as_str());
+        let event =
+            match execute_program_hook_on_async_worker(handle, &plan, cancellation_turn_id).await {
+                Ok(Some(result)) => {
                     report.completed = report.completed.saturating_add(1);
-                    batch.push(RuntimeEvent::Hook(AsyncHookEvent::ProgramCompleted {
-                        receipt: Default::default(),
-                        plan: Box::new(plan),
+                    AsyncHookEvent::ProgramCompleted {
+                        receipt,
+                        plan,
                         result: Box::new(result),
                         triggering_event_completed,
                         continuation,
-                    }));
+                    }
                 }
-                Ok(None) => {}
+                Ok(None) => AsyncHookEvent::ProgramCancelled { receipt },
                 Err(error) => {
                     report.failed = report.failed.saturating_add(1);
-                    batch.push(RuntimeEvent::Hook(AsyncHookEvent::Failed {
-                        hook_id,
-                        error,
-                    }));
+                    AsyncHookEvent::ProgramRetirementUnproven {
+                        receipt,
+                        error: error.to_string(),
+                    }
                 }
-            }
-        }
-        if !batch.events.is_empty() {
-            let ingress = super::pane_io::submit_pane_runtime_events_bounded(handle, batch).await?;
-            report.submitted_events = report.submitted_events.saturating_add(ingress.accepted);
-            report.applied_events = report.applied_events.saturating_add(ingress.applied);
-        }
+            };
+        let mut batch = RuntimeEventBatch::new();
+        batch.push(RuntimeEvent::Hook(event));
+        let ingress = super::pane_io::submit_pane_runtime_events_bounded(handle, batch).await?;
+        report.submitted_events = report.submitted_events.saturating_add(ingress.accepted);
+        report.applied_events = report.applied_events.saturating_add(ingress.applied);
     }
 
     report.terminal_state = *lifecycle_watcher.borrow();
@@ -2882,9 +2877,9 @@ async fn set_private_persistence_file_permissions(path: &Path) -> Result<()> {
 /// on duplicated control-flow logic.
 async fn execute_program_hook_on_async_worker(
     handle: &AsyncRuntimeSessionHandle,
-    plan: HookExecutionPlan,
+    plan: &HookExecutionPlan,
     cancellation_turn_id: Option<&str>,
-) -> std::result::Result<Option<(HookExecutionPlan, HookExecutionResult)>, String> {
+) -> Result<Option<HookExecutionResult>> {
     let cancellation = async {
         let Some(turn_id) = cancellation_turn_id else {
             std::future::pending::<()>().await;
@@ -2898,39 +2893,7 @@ async fn execute_program_hook_on_async_worker(
             }
         }
     };
-    let result = match execute_program_hook_async_with_cancellation(&plan, cancellation).await {
-        Ok(Some(result)) => result,
-        Ok(None) => return Ok(None),
-        Err(error) => hook_spawn_failure_result(&plan, error.to_string()),
-    };
-    Ok(Some((plan, result)))
-}
-
-/// Runs the hook spawn failure result operation for this subsystem.
-///
-/// The function keeps parsing, state changes, and error propagation in
-/// the owning module so callers receive typed results instead of relying
-/// on duplicated control-flow logic.
-fn hook_spawn_failure_result(plan: &HookExecutionPlan, message: String) -> HookExecutionResult {
-    HookExecutionResult {
-        hook_id: plan.hook_id.clone(),
-        event: plan.event,
-        status: HookExecutionStatus::Failed,
-        exit_code: None,
-        stdout: String::new(),
-        stderr: String::new(),
-        stdout_bytes: 0,
-        stderr_bytes: 0,
-        stdout_truncated: false,
-        stderr_truncated: false,
-        failure: Some(HookFailure {
-            hook_id: plan.hook_id.clone(),
-            event: plan.event,
-            kind: HookFailureKind::Spawn,
-            message,
-            retryable: false,
-        }),
-    }
+    execute_program_hook_async_with_cancellation(plan, cancellation).await
 }
 
 /// Runs the drain due timers operation for this subsystem.

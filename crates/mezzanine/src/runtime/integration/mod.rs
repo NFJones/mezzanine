@@ -838,6 +838,13 @@ impl RuntimeIntegrationComponent {
         self.hooks.pending_program_continuations_mut()
     }
 
+    /// One refused result from the serial worker, retained independently of the turn.
+    pub(super) fn audit_refused_program_result(
+        &mut self,
+    ) -> &mut Option<(super::AsyncHookEvent, Option<crate::MezError>)> {
+        self.hooks.audit_refused_program_result()
+    }
+
     /// Returns retained focused-shell hook results.
     pub(crate) fn focused_shell_hook_results(&self) -> &[HookExecutionResult] {
         self.hooks.focused_shell_results()

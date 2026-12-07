@@ -210,6 +210,123 @@ async fn async_program_hook_execution_receives_payload_on_stdin() {
     assert!(result.failure.is_none());
 }
 
+/// Owns only a freshly created fixture directory, including on unwind.
+struct ProgramHookTestDir(std::path::PathBuf);
+
+impl ProgramHookTestDir {
+    fn new() -> Self {
+        let path =
+            std::env::temp_dir().join(format!("mez-hook-test-{:032x}", rand::random::<u128>()));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for ProgramHookTestDir {
+    fn drop(&mut self) {
+        if let Err(error) = fs::remove_dir_all(&self.0) {
+            eprintln!(
+                "could not remove hook fixture {}: {error}",
+                self.0.display()
+            );
+        }
+    }
+}
+
+/// A real pre-spawn error is an ordinary hook-policy result, not a worker
+/// retirement error. Use an owned directory as the non-executable program.
+#[tokio::test(flavor = "current_thread")]
+async fn async_program_hook_reports_actual_spawn_failure() {
+    let root = ProgramHookTestDir::new();
+    let hook = HookDefinition {
+        id: "spawn-error".into(),
+        event: HookEvent::SessionDetach,
+        invocation: HookInvocation::Program {
+            command: root.path().to_str().unwrap().into(),
+            args: Vec::new(),
+        },
+        enabled: true,
+        required: false,
+        agent_hook: false,
+        matcher_groups: Vec::new(),
+        timeout_ms: Some(1000),
+        on_failure: None,
+    };
+    let plan = plan_hook(&hook).unwrap().unwrap();
+
+    let result = execute_program_hook_async(&plan).await.unwrap();
+
+    assert_eq!(result.status, HookExecutionStatus::Failed);
+    assert_eq!(result.exit_code, None);
+    assert_eq!(result.failure.unwrap().kind, HookFailureKind::Spawn);
+}
+
+/// Wait for the launched shell to identify itself, then cancel. The executor
+/// must have reaped that direct child by the time it returns `None`.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn async_program_hook_cancellation_reaps_direct_child_before_returning() {
+    let root = ProgramHookTestDir::new();
+    let pid_path = root.path().join("pid");
+    let hook = HookDefinition {
+        id: "cancel-direct-child".into(),
+        event: HookEvent::SessionDetach,
+        invocation: HookInvocation::Program {
+            command: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "printf '%s\\n' \"$$\" > \"$1\"; exec sleep 30".into(),
+                "hook".into(),
+                pid_path.to_str().unwrap().into(),
+            ],
+        },
+        enabled: true,
+        required: false,
+        agent_hook: false,
+        matcher_groups: Vec::new(),
+        timeout_ms: Some(5000),
+        on_failure: None,
+    };
+    let plan = plan_hook(&hook).unwrap().unwrap();
+    let mut pid = None;
+    let cancellation = async {
+        loop {
+            if let Ok(text) = tokio::fs::read_to_string(&pid_path).await
+                && let Some(complete) = text.strip_suffix('\n')
+            {
+                pid = Some(complete.parse::<i32>().unwrap());
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+
+    let result = execute_program_hook_async_with_cancellation(&plan, cancellation)
+        .await
+        .unwrap();
+
+    assert!(result.is_none());
+    let pid = pid.expect("the launched hook requested cancellation");
+    assert!(pid > 0);
+    // SAFETY: signal zero checks existence without delivering a signal, using
+    // the PID just published by our own direct child.
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+}
+
 /// Verifies that the Tokio hook executor applies hook timeouts through Tokio
 /// time rather than a blocking polling loop. This keeps the async hook
 /// side-effect worker responsive when a child process stalls.

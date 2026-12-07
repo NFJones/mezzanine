@@ -1676,10 +1676,7 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
     ///
     /// Callers use this variant to describe one explicit state or command path
     /// without relying on stringly typed status values.
-    #[allow(
-        dead_code,
-        reason = "typed actor request retained for complete host service API"
-    )]
+    #[cfg(test)]
     DrainRuntimeSideEffects {
         /// Stores the limit value for this data structure.
         ///
@@ -1866,6 +1863,7 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
     ///
     /// Callers use this variant to describe one explicit state or command path
     /// without relying on stringly typed status values.
+    #[cfg(test)]
     DrainHookSideEffects {
         /// Stores the limit value for this data structure.
         ///
@@ -1877,6 +1875,13 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
         /// The field is part of structured state exchanged across this module
         /// boundary and should remain aligned with the owning type invariant.
         reply: oneshot::Sender<Result<Vec<RuntimeSideEffect>>>,
+    },
+    /// Transfer one reserved program-hook offer to the dedicated worker.
+    OfferProgramHook {
+        /// A dropped unstarted offer cannot execute the hook.
+        reply: oneshot::Sender<
+            Result<Option<crate::host::async_runtime::actor::routes::ProgramHookOffer>>,
+        >,
     },
     /// Drains bounded host-clipboard read requests for the external worker.
     DrainHostClipboardSideEffects {
@@ -2163,8 +2168,11 @@ impl AsyncRuntimeRequest {
             #[cfg(test)]
             Self::BudgetCompactionClaimIsQuiescent { .. } => Family::Provider,
             Self::SubmitRuntimeEvents { .. } => Family::Event,
-            Self::DrainRuntimeSideEffects { .. }
-            | Self::QueueRuntimeSideEffects { .. }
+            #[cfg(test)]
+            Self::DrainRuntimeSideEffects { .. } | Self::DrainHookSideEffects { .. } => {
+                Family::SideEffect
+            }
+            Self::QueueRuntimeSideEffects { .. }
             | Self::CompleteTranscriptReceipts { .. }
             | Self::DrainAgentProviderDispatchSideEffects { .. }
             | Self::DrainAgentCommandDispatchSideEffects { .. }
@@ -2176,7 +2184,7 @@ impl AsyncRuntimeRequest {
             | Self::DrainPersistenceAttempts { .. }
             | Self::PollObjectiveMirror { .. }
             | Self::RecoverClaimedTranscripts { .. }
-            | Self::DrainHookSideEffects { .. }
+            | Self::OfferProgramHook { .. }
             | Self::DrainHostClipboardSideEffects { .. }
             | Self::DrainStatusPillSideEffects { .. }
             | Self::DrainPaneIoSideEffects { .. }

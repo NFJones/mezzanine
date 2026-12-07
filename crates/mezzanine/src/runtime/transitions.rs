@@ -608,7 +608,7 @@ impl PartialEq for HookCompletionReceipt {
 impl Eq for HookCompletionReceipt {}
 
 impl HookCompletionReceipt {
-    pub(super) fn is_adopted(&self) -> bool {
+    pub(crate) fn is_adopted(&self) -> bool {
         self.0.load(std::sync::atomic::Ordering::Relaxed)
     }
 
@@ -633,6 +633,18 @@ pub enum AsyncHookEvent {
         /// Stored shell action to resume or deny after a blocking hook.
         continuation: Option<crate::runtime::service_state::PendingProgramHookContinuation>,
     },
+    /// Cancellation signalled the process group and reaped the direct child.
+    ProgramCancelled {
+        /// Original actor-issued hook receipt.
+        receipt: HookCompletionReceipt,
+    },
+    /// The worker cannot prove retirement; this is not a completion or ACK.
+    ProgramRetirementUnproven {
+        /// Original actor-issued hook receipt.
+        receipt: HookCompletionReceipt,
+        /// Causal diagnostic, retained with the original claim.
+        error: String,
+    },
     /// Hook execution completed.
     #[allow(
         dead_code,
@@ -646,7 +658,8 @@ pub enum AsyncHookEvent {
         /// Bounded stdout/stderr preview.
         output_preview: String,
     },
-    /// Hook execution failed before normal completion.
+    /// Test diagnostic independent of an issued program-hook claim.
+    #[cfg(test)]
     Failed {
         /// Hook run identity.
         hook_id: String,

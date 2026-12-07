@@ -2684,8 +2684,17 @@ impl AsyncRuntimeSessionHandle {
     /// The function keeps parsing, state changes, and error propagation in
     /// the owning module so callers receive typed results instead of relying
     /// on duplicated control-flow logic.
+    #[cfg(test)]
     pub async fn drain_hook_side_effects(&self, limit: usize) -> Result<Vec<RuntimeSideEffect>> {
         self.request(|reply| AsyncRuntimeRequest::DrainHookSideEffects { limit, reply })
+            .await?
+    }
+
+    /// Takes the single reserved hook offer, if one is available.
+    pub(in crate::host::async_runtime) async fn offer_program_hook(
+        &self,
+    ) -> Result<Option<super::routes::ProgramHookOffer>> {
+        self.request(|reply| AsyncRuntimeRequest::OfferProgramHook { reply })
             .await?
     }
 
