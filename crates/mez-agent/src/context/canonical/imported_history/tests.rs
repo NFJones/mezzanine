@@ -190,6 +190,36 @@ fn imported_arrival_reservations_preserve_gaps_and_reject_atomically() {
     );
 }
 
+/// A same-slot rewind carries the exact preceding unnumbered arrival, not the
+/// last event of the frozen base. Reporting it does not commit either arrival.
+#[test]
+fn imported_arrival_rewind_identifies_the_conflicting_occurrences() {
+    let conversation = ReplayConversationId::new("rewind-source").unwrap();
+    let original = ReplayEpochContext::new(conversation, AgentContext::empty()).unwrap();
+    let frontier = original.checkpoint().unwrap().next_event_sequence();
+    let reserved = ContextEventSequence::new(frontier).unwrap();
+    let marker = ContextBlock::reference_event(ContextSourceKind::RuntimeHint, "note", "stopped");
+    let prompt = ContextBlock::user_event("user prompt", "explicit follow-up");
+    let marker_record = ContextBlockRecord::allocate(&marker).unwrap();
+    let prompt_record = ContextBlockRecord::allocate(&prompt).unwrap();
+    let mut candidate = original.context().clone();
+    let failure = candidate
+        .append_imported_replay_arrivals(
+            vec![marker, prompt],
+            &[(0, marker_record), (1, prompt_record)],
+            &[],
+            &[(1, reserved)],
+        )
+        .unwrap_err();
+    let rewind = failure.rewind().unwrap();
+    assert_eq!(rewind.arrival, prompt_record.occurrence_id());
+    assert_eq!(rewind.previous, Some(marker_record.occurrence_id()));
+    assert_eq!(rewind.previous_sequence, Some(reserved));
+    assert_eq!(rewind.reserved, reserved);
+    assert!(rewind.next > frontier);
+    assert_eq!(&candidate, original.context());
+}
+
 /// All native families can continue a real pending group without restarting
 /// its ordinal, changing frozen source or replaying its call. Only successful
 /// admission advances the append fence; the old captured frontier cannot close

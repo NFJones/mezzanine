@@ -42,7 +42,8 @@ mod request;
 mod validation;
 pub use errors::{
     AgentContextError, AgentContextResult, AgentRequestAssemblyError,
-    AgentRequestAssemblyErrorKind, AgentRequestAssemblyResult, validate_context_required,
+    AgentRequestAssemblyErrorKind, AgentRequestAssemblyResult, ImportedArrivalRewind,
+    validate_context_required,
 };
 use history::{
     compatibility_event_contract, compatibility_execution_group_ids,

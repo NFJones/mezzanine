@@ -6,6 +6,7 @@
 //! over the combined source before publishing protection or frontier changes.
 //! This boundary imports descriptive source, never execution/ACK authority.
 
+use super::errors::ImportedArrivalRewind;
 use super::{
     AgentContext, AgentContextError, AgentContextResult, ContextBlock, ContextBlockRecord,
     ContextEventSequence, ContextExecutionGroupId, ContextPlacement, ContextRetention,
@@ -156,11 +157,17 @@ impl AgentContext {
             }
             if let Some(sequence) = hints.get(&index) {
                 if sequence.get() < candidate.next_event_sequence {
-                    return Err(AgentContextError::new(format!(
-                        "imported arrival reservation rewinds source (arrival_index={index}, reserved={}, next={})",
-                        sequence.get(),
-                        candidate.next_event_sequence
-                    )));
+                    let previous = candidate.chronology.last();
+                    return Err(AgentContextError::imported_arrival_rewind(
+                        index,
+                        ImportedArrivalRewind {
+                            arrival: event.record().occurrence_id(),
+                            previous: previous.map(|event| event.record().occurrence_id()),
+                            previous_sequence: previous.map(|event| event.sequence()),
+                            reserved: *sequence,
+                            next: candidate.next_event_sequence,
+                        },
+                    ));
                 }
                 candidate.next_event_sequence = sequence.get();
             }

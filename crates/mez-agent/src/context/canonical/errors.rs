@@ -72,6 +72,18 @@ impl std::error::Error for AgentRequestAssemblyError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentContextError {
     message: String,
+    rewind: Option<Box<ImportedArrivalRewind>>,
+}
+
+/// Exact source rejected by the canonical imported-arrival reservation guard.
+/// This describes a refusal; it supplies no authority to modify replay input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImportedArrivalRewind {
+    pub arrival: super::ContextBlockOccurrenceId,
+    pub previous: Option<super::ContextBlockOccurrenceId>,
+    pub previous_sequence: Option<super::ContextEventSequence>,
+    pub reserved: super::ContextEventSequence,
+    pub next: u64,
 }
 
 impl AgentContextError {
@@ -79,8 +91,26 @@ impl AgentContextError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            rewind: None,
         }
     }
+
+    pub(super) fn imported_arrival_rewind(index: usize, rewind: ImportedArrivalRewind) -> Self {
+        Self {
+            message: format!(
+                "imported arrival reservation rewinds source (arrival_index={index}, reserved={}, next={})",
+                rewind.reserved.get(),
+                rewind.next,
+            ),
+            rewind: Some(Box::new(rewind)),
+        }
+    }
+
+    /// Returns structural evidence for this particular refusal, if available.
+    pub fn rewind(&self) -> Option<ImportedArrivalRewind> {
+        self.rewind.as_deref().copied()
+    }
+
     /// Returns the diagnostic message without formatting the error.
     pub fn message(&self) -> &str {
         &self.message
