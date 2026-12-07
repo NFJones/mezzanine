@@ -6,7 +6,10 @@ use super::super::*;
 #[tokio::test(flavor = "current_thread")]
 async fn async_hook_worker_survives_required_audit_reload() {
     use crate::control::{decode_control_frame, encode_control_body};
+    use crate::host::async_runtime::build_async_persistence_side_effect_service;
     use crate::protocol::event::EventKind;
+    use crate::storage::transcript::TranscriptAppendBatch;
+    use mez_agent::transcript::{TranscriptEntry, TranscriptRole};
 
     let root = std::env::temp_dir().join(format!(
         "mez-hook-audit-{}",
@@ -54,11 +57,24 @@ async fn async_hook_worker_survives_required_audit_reload() {
     let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
         .build()
         .unwrap();
+    let store = AgentTranscriptStore::new(root.join("transcripts"));
+    let row = TranscriptEntry {
+        conversation_id: "independent-hook-reload".into(),
+        sequence: 1,
+        created_at_unix_seconds: 1,
+        role: TranscriptRole::User,
+        turn_id: "independent-turn".into(),
+        agent_id: "agent-independent".into(),
+        pane_id: "%independent".into(),
+        content: "independent row after hook refusal".into(),
+    };
     let client = async {
         assert_eq!(handle.queue_runtime_side_effects(offers).await.unwrap(), 1);
         let worker_handle = handle.clone();
-        let worker = tokio::spawn(async move {
-            run_async_hook_side_effect_service(
+        let (hook_report, observed) = tokio::sync::oneshot::channel();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let hook = AsyncRuntimeService::new_auxiliary("hook-reload", async move {
+            let report = run_async_hook_side_effect_service(
                 &worker_handle,
                 AsyncRuntimeSideEffectServiceConfig {
                     max_polls: 2,
@@ -67,7 +83,30 @@ async fn async_hook_worker_survives_required_audit_reload() {
                 },
                 |_, _| false,
             )
-            .await
+            .await?;
+            let units = report.completed;
+            let _ = hook_report.send(report);
+            Ok(AsyncRuntimeServiceExit::completed(units))
+        });
+        let writer = build_async_persistence_side_effect_service(
+            "hook-reload-writer",
+            handle.clone(),
+            AsyncRuntimeSideEffectServiceConfig::default(),
+        )
+        .unwrap();
+        let primary_service = AsyncRuntimeService::new("hook-reload-primary", async move {
+            let _ = stopped.await;
+            Ok(AsyncRuntimeServiceExit::completed(0))
+        });
+        let supervisor_handle = handle.clone();
+        let mut supervision = tokio::spawn(async move {
+            let result = supervise_async_runtime_services(
+                vec![hook, writer, primary_service],
+                std::future::pending(),
+            )
+            .await;
+            let _ = supervisor_handle.shutdown().await;
+            result
         });
         tokio::time::timeout(Duration::from_secs(5), async {
             while !started.exists() {
@@ -94,7 +133,42 @@ async fn async_hook_worker_survives_required_audit_reload() {
             "{body}"
         );
         std::fs::write(&release, b"go").unwrap();
-        let report = worker.await.unwrap();
+        let report = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = &mut supervision => panic!("supervision ended during hook refusal: {result:?}"),
+                report = observed => report.expect("hook worker did not return a report"),
+            }
+        }).await.unwrap();
+        // Submit a separate conversation's storage work only after the hook
+        // result was delivered. No new audit obligation is delegated here.
+        handle
+            .queue_runtime_side_effects(vec![RuntimeSideEffect::PersistTranscriptEntries {
+                path: store.transcript_path(&row.conversation_id).unwrap(),
+                store: store.clone(),
+                batch: TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap(),
+            }])
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let written = match store.inspect(&row.conversation_id) {
+                    Ok(rows) => rows == [row.clone()],
+                    Err(error)
+                        if error.kind()
+                            == mez_transcript_store::TranscriptStoreErrorKind::NotFound =>
+                    {
+                        false
+                    }
+                    Err(error) => panic!("could not inspect independent transcript: {error}"),
+                };
+                if written && store.pending_append_receipts().unwrap().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
         assert_eq!(
             handle
                 .queue_runtime_side_effects(vec![later_hook])
@@ -137,14 +211,13 @@ async fn async_hook_worker_survives_required_audit_reload() {
             "{body}"
         );
         assert!(handle.offer_program_hook().await.unwrap().is_none());
-        run_async_persistence_side_effect_service(
-            &handle,
-            AsyncRuntimeSideEffectServiceConfig::default(),
-            |_, _| true,
-        )
-        .await
-        .unwrap();
-        handle.shutdown().await.unwrap();
+        assert!(!supervision.is_finished());
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), supervision)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
         (report, revoked)
     };
     let ((report, revoked), mut exit) = tokio::join!(client, actor.run());
@@ -193,7 +266,7 @@ async fn async_hook_worker_survives_required_audit_reload() {
             .any(|entry| entry["action"] == "runtime_lifecycle_program_hook")
     );
     std::fs::remove_dir_all(root).unwrap();
-    let report = report.unwrap();
+    assert_eq!(report.polls, 2);
     assert_eq!(report.completed, 1);
     assert_eq!(report.submitted_events, 1);
     assert_eq!(report.applied_events, 0);
