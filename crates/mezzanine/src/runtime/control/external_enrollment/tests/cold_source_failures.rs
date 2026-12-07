@@ -383,7 +383,11 @@ async fn external_cold_source_required_publication_failures_do_not_grant_or_reti
             assert!(result.is_err());
         }
         if ["registry", "store", "clock-after"].contains(&fault) {
-            assert!(result.is_ok());
+            let kind = result.as_ref().err().map(crate::MezError::kind);
+            assert!(
+                kind.is_none(),
+                "cold publication worker failed before the intended actor refusal: fault={fault} kind={kind:?}"
+            );
         }
         if fault == "clock-after" {
             let preparation = publication.source_preparation.get().unwrap();

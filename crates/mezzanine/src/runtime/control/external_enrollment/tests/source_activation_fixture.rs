@@ -55,20 +55,39 @@ pub(super) async fn accepted_source_for_harness(
     let observed = tokio::task::spawn_blocking(move || native.execute_enrollment())
         .await
         .unwrap();
-    assert!(observed.is_ok(), "{observed:?}");
+    let native_kind = observed.as_ref().err().map(crate::MezError::kind);
+    assert!(
+        native_kind.is_none(),
+        "external source native observation failed ({harness}): kind={native_kind:?}"
+    );
     let body =
         fixture
             .service
             .complete_external_enrollment(work.clone(), observed, &fixture.connection);
+    let preparation = work.source_preparation.get();
+    let source_present = preparation.is_some();
+    let prepared = preparation.is_some_and(|source| source.outcome_is_prepared());
+    let granted = preparation.is_some_and(|source| source.admission.get().is_some());
+    let actor_rpc_code = serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|reply| reply["error"]["code"].as_i64());
     let publication = fixture
         .service
         .begin_external_source_publication(work, body)
-        .unwrap_or_else(|_| panic!("actual admission did not grant publication"));
+        .unwrap_or_else(|_| {
+            panic!(
+                "external source publication scheduling refused ({harness}): source_present={source_present} prepared={prepared} granted={granted} actor_rpc_code={actor_rpc_code:?}"
+            )
+        });
     let native = publication.clone();
     let accepted = tokio::task::spawn_blocking(move || native.execute_enrollment())
         .await
         .unwrap();
-    assert!(accepted.is_ok(), "{accepted:?}");
+    let publication_kind = accepted.as_ref().err().map(crate::MezError::kind);
+    assert!(
+        publication_kind.is_none(),
+        "external source publication worker failed ({harness}): kind={publication_kind:?}"
+    );
     let ready: serde_json::Value =
         serde_json::from_str(&fixture.service.complete_external_source_publication(
             publication.clone(),
