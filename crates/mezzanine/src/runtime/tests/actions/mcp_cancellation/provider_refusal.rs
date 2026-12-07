@@ -81,21 +81,43 @@ async fn completion_audit_refusal_case(case: CompletionAuditCase) {
         let (handle, actor) =
             AsyncRuntimeSessionActor::new(service, AsyncRuntimeActorConfig::default()).unwrap();
         let client = async {
-            let result = tokio::time::timeout(
-                std::time::Duration::from_secs(8),
-                execute_approved_external_action(handle.clone(), dispatch),
-            )
-            .await;
-            handle.shutdown().await.unwrap();
-            result.map(|result| {
-                result.and_then(|event| {
-                    if event.is_some() {
-                        Err(MezError::invalid_state("unexpected external worker event"))
-                    } else {
-                        Ok(())
-                    }
+            let result = if matches!(case, CompletionAuditCase::WorkerSurvival) {
+                let reaped = crate::host::async_runtime::reap_ordinary_external_worker_for_tests(
+                    &handle, dispatch,
+                )
+                .await;
+                let state = tokio::time::timeout(
+                    std::time::Duration::from_secs(8),
+                    handle.lifecycle_state(),
+                )
+                .await;
+                state.map(|state| {
+                    reaped.and_then(|()| {
+                        if state? == RuntimeLifecycleState::Running {
+                            Ok(())
+                        } else {
+                            Err(MezError::invalid_state("actor stopped after external reap"))
+                        }
+                    })
                 })
-            })
+            } else {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(8),
+                    execute_approved_external_action(handle.clone(), dispatch),
+                )
+                .await
+                .map(|result| {
+                    result.and_then(|event| {
+                        if event.is_some() {
+                            Err(MezError::invalid_state("unexpected external worker event"))
+                        } else {
+                            Ok(())
+                        }
+                    })
+                })
+            };
+            handle.shutdown().await.unwrap();
+            result
         };
         let (worker, exit) = tokio::join!(client, actor.run());
         (worker, exit.service)

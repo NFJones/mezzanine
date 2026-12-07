@@ -3313,6 +3313,57 @@ pub(in crate::host::async_runtime) use tests::budget_receipts::{
     queue_independent_title, settle_independent_title_in_fixture,
 };
 
+/// Runs one ordinary external dispatch through the real worker registration
+/// and driver join handler without starting another provider request.
+#[cfg(test)]
+pub(crate) async fn reap_ordinary_external_worker_for_tests(
+    handle: &AsyncRuntimeSessionHandle,
+    dispatch: RuntimeApprovedExternalActionDispatch,
+) -> Result<()> {
+    assert!(dispatch.budget_custody.is_none());
+    let mut workers = JoinSet::new();
+    let mut owners = AgentProviderWorkerOwners::default();
+    let drains = ProviderObservationDrains::default();
+    worker_ownership::spawn_owned_external_agent_worker(
+        &mut workers,
+        &mut owners,
+        handle.clone(),
+        dispatch,
+    );
+    let joined =
+        match tokio::time::timeout(Duration::from_secs(8), workers.join_next_with_id()).await {
+            Ok(Some(joined)) => joined,
+            _ => {
+                workers.shutdown().await;
+                return Err(MezError::invalid_state(
+                    "ordinary external worker did not join",
+                ));
+            }
+        };
+    let mut report = AsyncAgentProviderPollReport {
+        polls: 0,
+        executions: 0,
+        idle_polls: 0,
+        terminal_state: *handle.lifecycle_state_watcher().borrow(),
+    };
+    worker_ownership::record_agent_provider_driver_join(
+        joined,
+        handle,
+        &mut report,
+        &mut owners,
+        &drains,
+        &mut workers,
+    )
+    .await?;
+    if !workers.is_empty() || !owners.is_empty() || report.executions != 0 {
+        workers.shutdown().await;
+        return Err(MezError::invalid_state(
+            "ordinary external worker did not retire cleanly",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

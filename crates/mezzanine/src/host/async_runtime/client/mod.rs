@@ -59,6 +59,8 @@ pub(in crate::host::async_runtime) use provider_service::classify_provider_monit
 #[cfg(test)]
 pub(crate) use provider_service::execute_approved_external_action;
 #[cfg(test)]
+pub(crate) use provider_service::reap_ordinary_external_worker_for_tests;
+#[cfg(test)]
 pub use provider_service::run_async_agent_command_service;
 #[cfg(test)]
 pub use provider_service::run_async_agent_provider_service;

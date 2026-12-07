@@ -210,6 +210,8 @@ pub use client::build_async_attached_terminal_client_service;
 #[cfg(test)]
 pub(crate) use client::execute_approved_external_action;
 #[cfg(test)]
+pub(crate) use client::reap_ordinary_external_worker_for_tests;
+#[cfg(test)]
 pub use client::run_async_agent_command_service;
 #[cfg(test)]
 pub use client::run_async_agent_provider_service;
