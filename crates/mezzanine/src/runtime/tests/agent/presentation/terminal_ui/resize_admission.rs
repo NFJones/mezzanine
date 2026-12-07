@@ -543,14 +543,37 @@ fn runtime_agent_resize_ignores_failed_write_from_replaced_screen() {
 /// prefix as authoritative, either before or after a failed worker settlement.
 #[test]
 fn runtime_same_conversation_resume_refuses_incomplete_ordinary_presentation() {
+    assert_resume_refuses_incomplete_ordinary_presentation(false);
+}
+
+/// A different pane must not install the incomplete prefix either.
+#[test]
+fn runtime_other_pane_resume_refuses_incomplete_ordinary_presentation() {
+    assert_resume_refuses_incomplete_ordinary_presentation(true);
+}
+
+fn assert_resume_refuses_incomplete_ordinary_presentation(other_pane: bool) {
     for failed in [false, true] {
         let root = temp_root("same-conversation-resume-presentation");
         let store = AgentTranscriptStore::new(root.clone());
         let mut service = test_runtime_service();
         service.set_agent_transcript_store(store.clone());
-        service
+        let primary = service
             .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
             .unwrap();
+        let destination = if other_pane {
+            let pane = service
+                .session
+                .split_active_pane(&primary, mez_mux::layout::SplitDirection::Vertical)
+                .unwrap();
+            service
+                .agent_shell_store_mut()
+                .enter_or_resume(pane.as_str())
+                .unwrap();
+            pane.to_string()
+        } else {
+            "%1".to_owned()
+        };
         let conversation_id = service
             .agent_shell_store_mut()
             .enter_or_resume("%1")
@@ -606,8 +629,22 @@ fn runtime_same_conversation_resume_refuses_incomplete_ordinary_presentation() {
                 .unwrap();
         }
         let lineage = service.agent_pane_screen_lineage("%1", &conversation_id);
-        let result =
-            service.execute_agent_shell_resume_command("%1", &format!("/resume {conversation_id}"));
+        let destination_before = service
+            .agent_shell_store()
+            .get(&destination)
+            .unwrap()
+            .session_id
+            .clone();
+        let result = service.execute_agent_shell_resume_command(
+            &destination,
+            &format!("/resume {conversation_id}"),
+        );
+        let destination_after = service
+            .agent_shell_store()
+            .get(&destination)
+            .unwrap()
+            .session_id
+            .clone();
         let restored_lineage = service.agent_pane_screen_lineage("%1", &conversation_id);
         let text = service
             .agent_pane_screen("%1")
@@ -622,6 +659,7 @@ fn runtime_same_conversation_resume_refuses_incomplete_ordinary_presentation() {
             error.message().contains("incomplete presentation"),
             "{error}"
         );
+        assert_eq!(destination_after, destination_before);
         assert_eq!(restored_lineage, lineage);
         assert_eq!(text.matches("VISIBLETAIL").count(), 1, "{text}");
         assert_eq!(durable_count, 1);
@@ -651,6 +689,25 @@ fn assert_resume_rollback_preserves_presentation_failure(fail_before_resume: boo
             agent_id: "agent-%9".to_string(),
             pane_id: "%9".to_string(),
             content: "resume target".to_string(),
+        })
+        .unwrap();
+    // The target already has presentation history. This isolates rollback
+    // from the fallback append that a transcript-only resume would queue.
+    store
+        .append_presentation(&crate::storage::transcript::AgentPresentationEntry {
+            conversation_id: "resume-target".into(),
+            sequence: 1,
+            created_at_unix_seconds: 10,
+            presentation: None,
+            pane_id: "%9".into(),
+            turn_id: Some("turn-resume-target".into()),
+            terminal_width: 80,
+            style_names: vec!["assistant".into()],
+            display_lines: vec!["resume target".into()],
+            copy_lines: vec!["resume target".into()],
+            ansi_text: None,
+            source_text: None,
+            source_content_type: None,
         })
         .unwrap();
     service.set_agent_transcript_store(store.clone());

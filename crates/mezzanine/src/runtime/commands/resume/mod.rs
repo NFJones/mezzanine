@@ -582,18 +582,14 @@ impl RuntimeSessionService {
         pane_id: &str,
         read: &RuntimeDirectResumeRead,
     ) -> Result<()> {
-        // Reloading the same screen must not make an incomplete durable
-        // prefix authoritative. A different conversation is a new binding.
+        // A new pane binding does not make the target's durable prefix complete.
         if self
-            .agent_pane_screen_state(pane_id)
-            .is_some_and(|screen| screen.conversation_id() == read.conversation_id)
-            && (self.ordinary_presentation_write_failed(pane_id)
-                || self
-                    .persistence
-                    .presentation_write_pending(&read.conversation_id))
+            .persistence
+            .presentation_write_pending(&read.conversation_id)
+            || self.conversation_has_failed_presentation_write(&read.conversation_id)
         {
             return Err(MezError::invalid_state(
-                "cannot reload current conversation with incomplete presentation history",
+                "cannot resume conversation with incomplete presentation history",
             ));
         }
         if let Some(projection) = read.projection.as_ref() {
