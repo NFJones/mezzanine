@@ -710,7 +710,7 @@ async fn runtime_native_siblings_patch_then_shell_and_discovery_advance() {
     let patch = format!(
         "*** Begin Patch\n*** Add File: {relative}/patched.txt\n+patched-once\n*** End Patch"
     );
-    let (mut service, _) = admit_batch(
+    let (service, _) = admit_batch(
         Discovery::Trailing,
         AgentLogLevel::Verbose,
         Some(&marker),
@@ -718,46 +718,92 @@ async fn runtime_native_siblings_patch_then_shell_and_discovery_advance() {
     );
     let offers = service.pending_native_filesystem_actions();
     assert_eq!(offers.len(), 1);
+    let producer = offers[0].attempt().root_producer().unwrap();
+    let actor = super::filesystem_fixture::FilesystemActor::new(service);
     assert!(
-        service
-            .claim_native_shell_action("turn-1", "shell-b")
+        actor
+            .handle
+            .claim_native_shell_action("turn-1".into(), "shell-b".into())
+            .await
             .unwrap()
             .is_none(),
         "patch must settle before B"
     );
-    let producer = offers[0].attempt().root_producer().unwrap();
-    let actor = super::filesystem_fixture::FilesystemActor::new(service);
     actor.start(&producer).await;
     actor.settle(&producer).await;
     actor.settle(&producer).await;
+    assert!(
+        actor
+            .handle
+            .claim_native_shell_action("turn-1".into(), "patch-a".into())
+            .await
+            .unwrap()
+            .is_none(),
+        "the settled patch cannot be claimed as a shell action"
+    );
+    // Observe the live handoff rather than asking a shut-down runtime to issue
+    // new work. The writer also stays alive through the native result ingress.
+    let second = actor
+        .handle
+        .claim_native_shell_action("turn-1".into(), "shell-b".into())
+        .await
+        .unwrap();
+    let applied = if let Some(second) = second {
+        let outcome = tokio::task::spawn_blocking(move || {
+            crate::runtime::execute_native_shell_dispatch(second)
+        })
+        .await
+        .unwrap();
+        let mut batch = crate::runtime::RuntimeEventBatch::new();
+        batch.push(crate::runtime::RuntimeEvent::NativeShell(outcome));
+        Some(actor.handle.submit_runtime_events(batch).await)
+    } else {
+        None
+    };
+    let pending = actor.handle.pending_agent_provider_tasks().await;
     let mut service = actor.finish().await;
-    assert_eq!(
-        fs::read_to_string(root.join("patched.txt")).unwrap(),
-        "patched-once\n"
+    let ledger_state = service
+        .agent_turn_ledger()
+        .turn("turn-1")
+        .map(|turn| turn.state);
+    let results = service
+        .agent_turn_executions()
+        .get("turn-1")
+        .map(|execution| {
+            execution
+                .action_results
+                .iter()
+                .map(|result| (result.action_id.as_str(), result.status))
+                .collect::<Vec<_>>()
+        });
+    let diagnostic = format!(
+        "ledger={ledger_state:?}, results={results:?}, native_offers={:?}, required_gates={:?}, pane={:?}",
+        service.pending_native_shell_actions(),
+        service.ensure_completion_required_gates_ready("turn-1"),
+        service
+            .agent_pane_screen("%1")
+            .unwrap()
+            .normal_content_lines()
     );
+    service.terminate_all_pane_processes().unwrap();
+    let patched = fs::read_to_string(root.join("patched.txt"));
+    let effects = fs::read_to_string(marker);
+    fs::remove_dir_all(root).unwrap();
+    assert_eq!(patched.unwrap(), "patched-once\n");
     assert!(service.pending_native_filesystem_actions().is_empty());
-    assert!(
-        service
-            .claim_native_shell_action("turn-1", "patch-a")
+    assert_eq!(
+        applied
+            .unwrap_or_else(|| panic!(
+                "final patch completion must automatically dispatch B: {diagnostic}"
+            ))
             .unwrap()
-            .is_none()
+            .applied,
+        1
     );
-    let second = service
-        .claim_native_shell_action("turn-1", "shell-b")
-        .unwrap()
-        .expect("final patch completion must automatically dispatch B");
-    assert!(
-        service
-            .complete_native_shell_action(crate::runtime::execute_native_shell_dispatch(second))
-            .unwrap()
-    );
-    for _ in 0..4 {
-        service.retry_completion_publications();
-    }
-    assert_eq!(fs::read_to_string(marker).unwrap(), "b\n");
-    assert!(service.agent_provider_task_is_pending("turn-1"));
+    assert_eq!(effects.unwrap(), "b\n");
+    let pending = pending.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].turn_id, "turn-1");
     assert!(service.native_shell_progress_turn_ids().is_empty());
     assert!(!service.completion_publication_retry_needed_for_turn("turn-1"));
-    service.terminate_all_pane_processes().unwrap();
-    fs::remove_dir_all(root).unwrap();
 }
