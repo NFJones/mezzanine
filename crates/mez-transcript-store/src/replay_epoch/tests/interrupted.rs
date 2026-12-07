@@ -170,13 +170,15 @@ fn legacy_interruption_qualification_requires_exact_committed_arrival() {
 #[test]
 fn legacy_frontier_pair_requires_both_original_committed_rows() {
     const CID: &str = "conversation-a";
-    for (accounted, offset, prelude, wrong_start) in [
-        (false, 0, false, false),
-        (true, 0, false, false),
-        (false, 2048, false, false),
-        (false, 0, true, false),
-        (true, 0, true, false),
-        (true, 0, true, true),
+    for (accounted, offset, prelude, wrong_start, stopped_prompt) in [
+        (false, 0, false, false, false),
+        (true, 0, false, false, false),
+        (false, 2048, false, false, false),
+        (false, 0, true, false, false),
+        (true, 0, true, false, false),
+        (true, 0, true, true, false),
+        (false, 0, false, false, true),
+        (true, 0, true, false, true),
     ] {
         let fixture = Fixture::new();
         fixture
@@ -209,8 +211,26 @@ fn legacy_frontier_pair_requires_both_original_committed_rows() {
                 .to_transcript_content()
                 .unwrap(),
         };
+        let stop_row = stopped_prompt.then(|| {
+            let block = ContextBlock::user_event("user prompt", "first prompt");
+            let record = mez_agent::ContextBlockRecord::allocate(&block).unwrap();
+            make_row(
+                1,
+                "first-turn",
+                TranscriptContextEvent::task_admission(
+                    frontier,
+                    record.occurrence_id(),
+                    block.label,
+                    block.content,
+                )
+                .unwrap(),
+                record,
+            )
+        });
+        let shift = u64::from(stopped_prompt);
+        let reserved = frontier + offset + shift * 1024;
         let marker = make_row(
-            1,
+            1 + shift,
             "first-turn",
             TranscriptContextEvent::InterruptedTurn {
                 event_sequence: None,
@@ -229,11 +249,11 @@ fn legacy_frontier_pair_requires_both_original_committed_rows() {
             let record = mez_agent::ContextBlockRecord::allocate(&block).unwrap();
             (
                 make_row(
-                    2,
+                    2 + shift,
                     "follow-up-turn",
                     TranscriptContextEvent::prompt_boundary_with_event_sequence(
                         block.source,
-                        frontier + offset,
+                        reserved,
                         block.label,
                         block.content,
                     )
@@ -248,10 +268,10 @@ fn legacy_frontier_pair_requires_both_original_committed_rows() {
             .filter(|_| !wrong_start)
             .map_or(prompt_record.occurrence_id(), |(_, id)| *id);
         let followup = make_row(
-            if prelude { 3 } else { 2 },
+            2 + shift + u64::from(prelude),
             "follow-up-turn",
             TranscriptContextEvent::task_admission(
-                frontier + offset + if prelude { 1024 } else { 0 },
+                reserved + if prelude { 1024 } else { 0 },
                 task_start,
                 prompt.label,
                 prompt.content,
@@ -260,7 +280,8 @@ fn legacy_frontier_pair_requires_both_original_committed_rows() {
             prompt_record,
         );
         let first = prelude_row.as_ref().map_or(&followup, |(row, _)| row);
-        let mut rows = vec![marker.clone()];
+        let mut rows = stop_row.iter().cloned().collect::<Vec<_>>();
+        rows.push(marker.clone());
         rows.extend(prelude_row.as_ref().map(|(row, _)| row.clone()));
         rows.push(followup.clone());
         let append = |row: &TranscriptEntry| {
@@ -277,20 +298,38 @@ fn legacy_frontier_pair_requires_both_original_committed_rows() {
                     .unwrap();
             }
         };
-        assert!(read(&rows).legacy_interruption_frontier_pair().is_none());
+        assert!(
+            read(&rows)
+                .legacy_interruption_followup_pairs()
+                .next()
+                .is_none()
+        );
+        if let Some(row) = &stop_row {
+            append(row);
+        }
         append(&marker);
         if let Some((row, _)) = &prelude_row {
             append(row);
-            assert!(read(&[]).legacy_interruption_frontier_pair().is_none());
+            assert!(
+                read(&[])
+                    .legacy_interruption_followup_pairs()
+                    .next()
+                    .is_none()
+            );
         }
         let mixed = read(std::slice::from_ref(&followup));
         assert!(mixed.is_committed_legacy_interruption(&marker));
         assert!(mixed.row_is_authored_arrival(followup.sequence));
-        assert!(mixed.legacy_interruption_frontier_pair().is_none());
+        assert!(mixed.legacy_interruption_followup_pairs().next().is_none());
         append(&followup);
         assert_eq!(
-            read(&[]).legacy_interruption_frontier_pair(),
-            (offset == 0 && !wrong_start).then_some((&marker, first)),
+            read(&[])
+                .legacy_interruption_followup_pairs()
+                .collect::<Vec<_>>(),
+            (offset == 0 && !wrong_start)
+                .then_some((&marker, first))
+                .into_iter()
+                .collect::<Vec<_>>(),
         );
     }
 }

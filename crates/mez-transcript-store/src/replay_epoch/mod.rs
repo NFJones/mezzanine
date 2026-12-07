@@ -122,9 +122,9 @@ pub struct ReplayEpochSnapshot {
     arrivals: Vec<mez_agent::TranscriptEntry>,
     /// Slots in `arrivals` with a matching physical legacy interruption row.
     committed_legacy_interruptions: BTreeSet<u64>,
-    /// Whether the first two authored arrivals are an exact committed pair at
-    /// the checkpoint frontier. The renderer must still check the chronology.
-    legacy_frontier_pair: bool,
+    /// Positions of provenance-checked pairs in `arrivals`. Earlier arrivals
+    /// can advance the frontier; only canonical import can check that slot.
+    legacy_followup_pairs: Vec<usize>,
     archive_cut: Option<cursor::ArchiveCut>,
     /// Bounded original execution descriptors checked under this snapshot's
     /// mutation lease and archive cut. They cannot select covered model source.
@@ -172,19 +172,15 @@ impl ReplayEpochSnapshot {
                 .is_ok_and(|index| &self.arrivals[index] == row)
     }
 
-    /// Returns the original committed marker and follow-up images when they
-    /// form a candidate collision at the checkpoint frontier. This only
-    /// qualifies the pair's storage provenance; it does not authorize omission.
-    pub fn legacy_interruption_frontier_pair(
+    /// Returns exact committed marker and follow-up reservation images. This
+    /// qualifies storage provenance only; the caller must prove an actual
+    /// collision at the marker's position, not merely somewhere in the suffix.
+    pub fn legacy_interruption_followup_pairs(
         &self,
-    ) -> Option<(&mez_agent::TranscriptEntry, &mez_agent::TranscriptEntry)> {
-        if !self.legacy_frontier_pair {
-            return None;
-        }
-        let [marker, followup, ..] = self.arrivals.as_slice() else {
-            return None;
-        };
-        Some((marker, followup))
+    ) -> impl Iterator<Item = (&mez_agent::TranscriptEntry, &mez_agent::TranscriptEntry)> {
+        self.legacy_followup_pairs
+            .iter()
+            .map(|&index| (&self.arrivals[index], &self.arrivals[index + 1]))
     }
 
     /// Borrows the exact committed identity captured with this checked source.
@@ -212,10 +208,11 @@ impl ReplayEpochSnapshot {
 fn legacy_frontier_pair(
     snapshot: &ReplayEpochSnapshot,
     committed: &[mez_agent::TranscriptEntry],
+    index: usize,
 ) -> Result<bool> {
     use mez_agent::transcript::{TranscriptContextEvent, TranscriptContextRecord};
 
-    let [marker, followup, remaining @ ..] = snapshot.arrivals.as_slice() else {
+    let [marker, followup, remaining @ ..] = &snapshot.arrivals[index..] else {
         return Ok(false);
     };
     let is_committed = |row: &mez_agent::TranscriptEntry| {
@@ -303,7 +300,9 @@ fn legacy_frontier_pair(
         }
         _ => return Ok(false),
     };
-    Ok(reserved == snapshot.checkpoint.next_event_sequence()
+    let initial = snapshot.checkpoint.next_event_sequence();
+    Ok(reserved >= initial
+        && (index != 0 || reserved == initial)
         && !snapshot
             .checkpoint
             .contains_occurrence(marker.record().occurrence_id())
@@ -532,7 +531,7 @@ impl ReplayEpochCommit {
             qualified_rows: BTreeSet::new(),
             arrivals: Vec::new(),
             committed_legacy_interruptions: BTreeSet::new(),
-            legacy_frontier_pair: false,
+            legacy_followup_pairs: Vec::new(),
             archive_cut: proposal.envelope.manifest.archive_cut.clone(),
             execution_sources: BTreeMap::new(),
         })
@@ -1096,7 +1095,7 @@ impl AgentTranscriptStore {
             qualified_rows: BTreeSet::new(),
             arrivals: Vec::new(),
             committed_legacy_interruptions: BTreeSet::new(),
-            legacy_frontier_pair: false,
+            legacy_followup_pairs: Vec::new(),
             archive_cut: envelope.manifest.archive_cut.clone(),
             execution_sources: BTreeMap::new(),
         }))
@@ -1150,7 +1149,15 @@ impl AgentTranscriptStore {
         snapshot.qualified_rows = qualified.copies;
         snapshot.arrivals = qualified.arrivals;
         snapshot.execution_sources = execution_sources;
-        snapshot.legacy_frontier_pair = legacy_frontier_pair(snapshot, &view.committed)?;
+        for (index, row) in snapshot.arrivals.iter().enumerate() {
+            if snapshot
+                .committed_legacy_interruptions
+                .contains(&row.sequence)
+                && legacy_frontier_pair(snapshot, &view.committed, index)?
+            {
+                snapshot.legacy_followup_pairs.push(index);
+            }
+        }
         Ok(())
     }
 
