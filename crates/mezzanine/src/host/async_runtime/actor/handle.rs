@@ -1236,8 +1236,18 @@ impl AsyncRuntimeSessionHandle {
             .await
     }
 
-    /// Observes only exact actor-side claim ownership; disk append completion
-    /// alone cannot prove that its separately delivered ACK has retired it.
+    /// Seeds an ordinary append without bypassing the service's sequence ledger.
+    #[cfg(test)]
+    pub(crate) async fn queue_service_transcript_for_tests(
+        &self,
+        effect: RuntimeSideEffect,
+    ) -> Result<usize> {
+        self.request(|reply| AsyncRuntimeRequest::QueueServiceTranscriptForTests { effect, reply })
+            .await?
+    }
+
+    /// Observes exact actor-side claim retention, including blocked claims.
+    /// Disk append completion alone cannot prove that the ACK retired the claim.
     #[cfg(test)]
     pub(crate) async fn owns_transcript_claim_for_tests(
         &self,

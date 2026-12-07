@@ -1223,10 +1223,35 @@ impl AsyncRuntimeSessionActor {
                 panic!("PRIVATE_RUNTIME_PANIC_TEST_PAYLOAD");
             }
             #[cfg(test)]
+            AsyncRuntimeRequest::QueueServiceTranscriptForTests { effect, reply } => {
+                assert!(matches!(
+                    &effect,
+                    RuntimeSideEffect::PersistTranscriptEntries { .. }
+                ));
+                let previous_id = self.side_effect_routes.next_transcript_claim_id();
+                self.service.queue_transcript_for_tests(effect);
+                match self.queue_fitting_deferred_service_side_effects() {
+                    Ok(queued) => {
+                        if let Some(TranscriptReceiptReply::SideEffects(reply, queued)) = self
+                            .start_transcript_receipt_admission(
+                                previous_id,
+                                TranscriptReceiptReply::SideEffects(reply, queued),
+                            )
+                        {
+                            let _ = reply.send(Ok(queued));
+                        }
+                    }
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                    }
+                }
+                false
+            }
+            #[cfg(test)]
             AsyncRuntimeRequest::OwnsTranscriptClaimForTests { batch, path, reply } => {
                 let _ = reply.send(
                     self.side_effect_routes
-                        .owns_claimed_transcript(&batch, &path),
+                        .retains_transcript_claim_for_tests(&batch, &path),
                 );
                 false
             }

@@ -141,14 +141,19 @@ async fn async_hook_worker_survives_required_audit_reload() {
         }).await.unwrap();
         // Submit a separate conversation's storage work only after the hook
         // result was delivered. No new audit obligation is delegated here.
-        handle
-            .queue_runtime_side_effects(vec![RuntimeSideEffect::PersistTranscriptEntries {
-                path: store.transcript_path(&row.conversation_id).unwrap(),
-                store: store.clone(),
-                batch: TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap(),
-            }])
-            .await
-            .unwrap();
+        let transcript_path = store.transcript_path(&row.conversation_id).unwrap();
+        let append = TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+        assert_eq!(
+            handle
+                .queue_service_transcript_for_tests(RuntimeSideEffect::PersistTranscriptEntries {
+                    path: transcript_path.clone(),
+                    store: store.clone(),
+                    batch: append.clone(),
+                })
+                .await
+                .unwrap(),
+            1
+        );
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let written = match store.inspect(&row.conversation_id) {
@@ -162,7 +167,37 @@ async fn async_hook_worker_survives_required_audit_reload() {
                     Err(error) => panic!("could not inspect independent transcript: {error}"),
                 };
                 if written && store.pending_append_receipts().unwrap().is_empty() {
-                    break;
+                    // Reading the event through the running actor cannot race
+                    // ahead of the reducer that handled the writer's callback.
+                    let reply = handle.handle_control_input_for_connection_with_snapshots(
+                        encode_control_body(r#"{"jsonrpc":"2.0","id":"append-events","method":"event/list","params":{}}"#),
+                        16384,
+                        ControlConnectionState::trusted_existing_client(primary.clone()),
+                        crate::storage::snapshot::SnapshotRepository::new(root.join("snapshots")),
+                    ).await.unwrap();
+                    let (body, _) = decode_control_frame(&reply.output, 16384).unwrap();
+                    let response: serde_json::Value = serde_json::from_str(&body).unwrap();
+                    let events = response["result"]["events"]
+                        .as_array()
+                        .unwrap_or_else(|| panic!("event/list did not return events: {body}"));
+                    let completions = events.iter().filter(|event| {
+                        let record = &event["object"];
+                        event["kind"] == "diagnostic"
+                            && record["worker"] == "async-persistence"
+                            && record["target"] == "transcript"
+                            && record["conversation_id"] == row.conversation_id.as_str()
+                            && record["path"] == transcript_path.to_str().unwrap()
+                            && record["state"] == "completed"
+                            && record["bytes"].as_u64().is_some_and(|bytes| bytes > 0)
+                    }).count();
+                    if completions > 0 {
+                        assert_eq!(completions, 1);
+                        assert!(!handle
+                            .owns_transcript_claim_for_tests(append.clone(), transcript_path.clone())
+                            .await
+                            .unwrap());
+                        break;
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }

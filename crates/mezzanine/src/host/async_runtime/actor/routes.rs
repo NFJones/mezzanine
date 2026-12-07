@@ -1092,6 +1092,18 @@ impl RuntimeSideEffectRouter {
         })
     }
 
+    /// Observes retention of an exact append, including blocked claims.
+    #[cfg(test)]
+    pub(super) fn retains_transcript_claim_for_tests(
+        &self,
+        entries: &crate::storage::transcript::TranscriptAppendBatch,
+        path: &std::path::Path,
+    ) -> bool {
+        self.claimed_transcripts.iter().any(|claim| {
+            matches!(&claim.effect, RuntimeSideEffect::PersistTranscriptEntries { batch: claimed, path: claimed_path, .. } if claimed == entries && claimed_path == path)
+        })
+    }
+
     /// Untagged compatibility outcomes cannot settle a production writer claim.
     pub(super) fn requires_transcript_attempt(
         &self,

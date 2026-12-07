@@ -137,6 +137,12 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
         /// Remains unanswered so the actual caller observes actor transport loss.
         reply: oneshot::Sender<()>,
     },
+    /// Seeds an ordinary append through the service-owned fixture producer.
+    #[cfg(test)]
+    QueueServiceTranscriptForTests {
+        effect: RuntimeSideEffect,
+        reply: oneshot::Sender<Result<usize>>,
+    },
     /// Read-only exact actor claim observation, never persistence acceptance.
     #[cfg(test)]
     OwnsTranscriptClaimForTests {
@@ -2147,6 +2153,7 @@ impl AsyncRuntimeRequest {
             Self::PanicForTests { .. } => Family::Control,
             #[cfg(test)]
             Self::OwnsTranscriptClaimForTests { .. }
+            | Self::QueueServiceTranscriptForTests { .. }
             | Self::DrainPersistenceClaims { .. }
             | Self::HasReadyTranscriptAppendForTests { .. } => Family::SideEffect,
             #[cfg(test)]
