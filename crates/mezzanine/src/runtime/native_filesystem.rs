@@ -33,10 +33,10 @@ pub(crate) use super::agent::NativeFilesystemTransfer;
 pub(crate) use super::agent::NativeFilesystemRefusalTransfer;
 pub(crate) use super::processes::native_filesystem_producer::NativeFilesystemRefusal;
 
-/// Actor projection outcome, not an archive or producer transfer receipt.
-pub(crate) enum NativeFilesystemProjection {
-    /// Whether the original canonical projection advanced.
-    Advanced(bool),
+/// Actor projection or archive admission outcome, never a transfer receipt.
+pub(crate) enum NativeFilesystemProjection<T = bool> {
+    /// The normal result of the requested projection or archive check.
+    Advanced(T),
     /// The original joined producer and required audit failure remain owned.
     /// This neither accepts audit nor permits replay or continued dispatch.
     RetainedAuditFailure(crate::MezError),

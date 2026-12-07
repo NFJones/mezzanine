@@ -8,6 +8,8 @@
 //! ownership require positive canonical/storage acceptance, never fabricated joins.
 //! Writer failure is accepted only from its observed actual join: native work
 //! still joins, and pending original source remains recoverable without replay.
+//! A separately proven post-commit physical audit failure parks the joined source
+//! in its original root. This stops observation, not custody or admission fences.
 
 use super::*;
 use crate::runtime::RuntimeNativeFilesystemOffer;
@@ -81,6 +83,8 @@ pub(super) struct FilesystemRootOwner(std::sync::Arc<FilesystemRootInner>);
 struct FilesystemRootInner {
     /// Original allocation retained through every recovery observer.
     producer: NativeFilesystemProducer,
+    /// Original joined audit failure; the root remains charged, without polling.
+    retained_audit_failure: std::sync::OnceLock<MezError>,
     /// Actual recovery join/result retained even when an observer is dropped.
     recovery: tokio::sync::Mutex<FilesystemRecovery>,
     /// Actual writer health shared independently of the driver state mutex.
@@ -91,9 +95,15 @@ enum FilesystemRecovery {
     /// No recovery observer task exists yet.
     Unstarted,
     /// Actual observer task remains owned by this state.
-    Running(tokio::task::JoinHandle<Result<()>>),
+    Running(tokio::task::JoinHandle<Result<FilesystemRetirement>>),
     /// Cached actual join result, never a task-status success bit.
-    Joined(Result<()>),
+    Joined(Result<FilesystemRetirement>),
+}
+/// An observer may finish without settling or releasing its original source.
+#[derive(Clone, Debug)]
+pub(super) enum FilesystemRetirement {
+    Transferred,
+    RetainedAuditFailure(MezError),
 }
 impl Drop for FilesystemRootInner {
     /// Last-owner loss only requests stop and aborts an observer; it cannot
@@ -113,6 +123,7 @@ impl FilesystemRootOwner {
     ) -> Self {
         Self(std::sync::Arc::new(FilesystemRootInner {
             producer,
+            retained_audit_failure: std::sync::OnceLock::new(),
             recovery: tokio::sync::Mutex::new(FilesystemRecovery::Unstarted),
             persistence,
         }))
@@ -120,6 +131,10 @@ impl FilesystemRootOwner {
     /// Returns the actual registered allocation, never a same-label replacement.
     pub(super) fn producer(&self) -> &NativeFilesystemProducer {
         &self.0.producer
+    }
+    /// The joined monitor retained the actor-qualified negative disposition.
+    pub(super) fn audit_failure_is_retained(&self) -> bool {
+        self.0.retained_audit_failure.get().is_some()
     }
     /// Requires the exact opaque original transfer, not a finished monitor bit.
     pub(super) fn acknowledged(&self) -> Result<bool> {
@@ -138,7 +153,7 @@ impl FilesystemRootOwner {
     /// recoveries can project original facts needed by ordered publication.
     pub(super) async fn start_recovery(&self, handle: &AsyncRuntimeSessionHandle) {
         let mut state = self.0.recovery.lock().await;
-        if matches!(*state, FilesystemRecovery::Unstarted) {
+        if matches!(*state, FilesystemRecovery::Unstarted) && !self.audit_failure_is_retained() {
             let producer = self.0.producer.clone();
             let handle = handle.clone();
             let persistence = self.0.persistence.clone();
@@ -160,6 +175,7 @@ impl FilesystemRootOwner {
     /// Polls readiness without borrowing any actual handle out of root custody.
     pub(super) fn recovery_ready(&self) -> bool {
         self.0.recovery.try_lock().is_ok_and(|state| match &*state {
+            FilesystemRecovery::Joined(Ok(FilesystemRetirement::RetainedAuditFailure(_))) => false,
             FilesystemRecovery::Joined(_) => true,
             FilesystemRecovery::Running(handle) => handle.is_finished(),
             _ => false,
@@ -167,7 +183,10 @@ impl FilesystemRootOwner {
     }
     /// Borrows the actual recovery join across await and caches its bounded
     /// result. Cancelled observers leave this handle available for supervision.
-    pub(super) async fn observe_recovery(&self, handle: &AsyncRuntimeSessionHandle) -> Result<()> {
+    pub(super) async fn observe_recovery(
+        &self,
+        handle: &AsyncRuntimeSessionHandle,
+    ) -> Result<FilesystemRetirement> {
         self.start_recovery(handle).await;
         let mut state = self.0.recovery.lock().await;
         if let FilesystemRecovery::Running(worker) = &mut *state {
@@ -183,7 +202,16 @@ impl FilesystemRootOwner {
         }
         match &*state {
             FilesystemRecovery::Joined(result) => result.clone(),
-            _ => Err(MezError::invalid_state("filesystem recovery join missing")),
+            FilesystemRecovery::Unstarted => self
+                .0
+                .retained_audit_failure
+                .get()
+                .cloned()
+                .map(FilesystemRetirement::RetainedAuditFailure)
+                .ok_or_else(|| MezError::invalid_state("filesystem recovery join missing")),
+            FilesystemRecovery::Running(_) => {
+                Err(MezError::invalid_state("filesystem recovery join missing"))
+            }
         }
     }
 }
@@ -210,12 +238,9 @@ pub(super) async fn recover_filesystem_workers(
             continue;
         }
         if let Some(producer) = recovered {
-            worker_ownership::spawn_owned_filesystem_agent_worker(
-                workers,
-                owners,
-                producer.clone(),
-                monitor(handle.clone(), producer),
-            )?;
+            worker_ownership::spawn_filesystem_monitor(workers, owners, producer, |root| {
+                monitor(handle.clone(), root)
+            })?;
         } else {
             Box::pin(super::dispatch_agent_provider_side_effects(
                 handle,
@@ -238,23 +263,22 @@ pub(super) fn spawn_filesystem_action_worker(
     offer: RuntimeNativeFilesystemOffer,
 ) -> Result<tokio::task::AbortHandle> {
     let producer = offer.attempt().root_producer()?;
-    worker_ownership::spawn_owned_filesystem_agent_worker(
-        workers,
-        owners,
-        producer.clone(),
-        monitor(handle, producer),
-    )
+    worker_ownership::spawn_filesystem_monitor(workers, owners, producer, |root| {
+        monitor(handle, root)
+    })
 }
 
 /// Waits only for original claim and transfer dependencies. The admitted action
 /// deadline is never renewed, and observer loss cannot remove actual handle custody.
 async fn monitor(
     handle: AsyncRuntimeSessionHandle,
-    producer: NativeFilesystemProducer,
+    root: FilesystemRootOwner,
 ) -> Result<AsyncAgentProviderWorkerResult> {
     use crate::host::async_runtime::native_filesystem::{
-        claim_and_start_native_filesystem_producer, transfer_joined_native_filesystem_producer,
+        JoinedFilesystemSettlement, claim_and_start_native_filesystem_producer,
+        observe_joined_filesystem_settlement,
     };
+    let producer = root.producer();
     loop {
         if producer.is_claimed()? {
             if producer.is_closed()? {
@@ -262,13 +286,13 @@ async fn monitor(
             } else {
                 crate::host::async_runtime::native_filesystem::start_native_filesystem_producer(
                     handle.clone(),
-                    &producer,
+                    producer,
                 )
                 .await?;
             }
             break;
         }
-        match claim_and_start_native_filesystem_producer(handle.clone(), &producer).await {
+        match claim_and_start_native_filesystem_producer(handle.clone(), producer).await {
             Ok(true) => break,
             Ok(false) => {}
             Err(error) => {
@@ -291,13 +315,20 @@ async fn monitor(
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     loop {
-        if transfer_joined_native_filesystem_producer(&handle, &producer)
-            .await?
-            .is_some()
-        {
-            // Root adoption separately checks the cached opaque acknowledgement;
-            // None carries no fabricated shell event or caller completion bit.
-            return Ok(None);
+        match observe_joined_filesystem_settlement(&handle, producer).await? {
+            JoinedFilesystemSettlement::Pending => {}
+            JoinedFilesystemSettlement::Transferred(transfer) => {
+                if !transfer.acknowledges(producer) {
+                    return Err(MezError::conflict("filesystem monitor transfer changed"));
+                }
+                return Ok(None);
+            }
+            JoinedFilesystemSettlement::RetainedAuditFailure(error) => {
+                root.0.retained_audit_failure.set(error).map_err(|_| {
+                    MezError::invalid_state("filesystem monitor audit failure already retained")
+                })?;
+                return Ok(None);
+            }
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -311,7 +342,10 @@ pub(super) async fn retire_filesystem_owner(
     handle: &AsyncRuntimeSessionHandle,
     producer: &NativeFilesystemProducer,
 ) -> Result<()> {
-    retire_filesystem_owner_with_dependencies(handle, producer, None).await
+    match retire_filesystem_owner_with_dependencies(handle, producer, None).await? {
+        FilesystemRetirement::Transferred => Ok(()),
+        FilesystemRetirement::RetainedAuditFailure(error) => Err(error),
+    }
 }
 
 /// Observes real native joins even after writer failure, then retains explicit
@@ -320,18 +354,26 @@ async fn retire_filesystem_owner_with_dependencies(
     handle: &AsyncRuntimeSessionHandle,
     producer: &NativeFilesystemProducer,
     persistence: Option<&worker_ownership::PersistenceDependencies>,
-) -> Result<()> {
+) -> Result<FilesystemRetirement> {
     let unissued = producer.retire().await?.is_none();
     loop {
+        use crate::host::async_runtime::native_filesystem::{
+            JoinedFilesystemSettlement, observe_joined_filesystem_settlement,
+        };
         let acknowledged = if unissued {
             crate::host::async_runtime::native_filesystem::transfer_refused_native_filesystem_producer(handle, producer).await?
                 .is_some_and(|ack| ack.acknowledges(producer))
         } else {
-            crate::host::async_runtime::native_filesystem::transfer_joined_native_filesystem_producer(handle, producer).await?
-                .is_some_and(|ack| ack.acknowledges(producer))
+            match observe_joined_filesystem_settlement(handle, producer).await? {
+                JoinedFilesystemSettlement::Pending => false,
+                JoinedFilesystemSettlement::Transferred(ack) => ack.acknowledges(producer),
+                JoinedFilesystemSettlement::RetainedAuditFailure(error) => {
+                    return Ok(FilesystemRetirement::RetainedAuditFailure(error));
+                }
+            }
         };
         if acknowledged {
-            break;
+            return Ok(FilesystemRetirement::Transferred);
         }
         if let Some(persistence) = persistence {
             let dependencies = persistence.lock().map_err(|_| {
@@ -354,5 +396,4 @@ async fn retire_filesystem_owner_with_dependencies(
         // source. Waiting is not a new failure or permission to erase custody.
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    Ok(())
 }

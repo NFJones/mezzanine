@@ -221,6 +221,102 @@ async fn native_filesystem_audit_actual_worker_failure_cannot_replay_after_repai
     );
 }
 
+/// A returned physical error is not yet joined. After the original join and
+/// callback, even a caller that last saw Pending must get typed retention, not
+/// the sticky error from an attempt-only archive request.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn native_filesystem_audit_return_before_join_stays_pending() {
+    use crate::host::async_runtime::native_filesystem::{
+        JoinedFilesystemSettlement, claim_and_start_native_filesystem_producer,
+        observe_joined_filesystem_settlement,
+    };
+    use crate::runtime::native_filesystem::NativeFilesystemProducer;
+    use crate::runtime::{RuntimeEvent, RuntimeEventBatch};
+
+    let mut fixture = Fixture::new();
+    let path = attach(&mut fixture);
+    fs::write(path.parent().unwrap(), b"not a directory").unwrap();
+    let attempt = fixture.queue();
+    let producer = NativeFilesystemProducer::new(attempt.clone());
+    producer.register_root().unwrap();
+    let actor = ActorFixture::new(fixture);
+    assert!(
+        claim_and_start_native_filesystem_producer(actor.handle.clone(), &producer)
+            .await
+            .unwrap()
+    );
+    assert!(producer.observe().await.unwrap().is_some());
+    let handle = &actor.handle;
+    assert!(matches!(
+        observe_joined_filesystem_settlement(handle, &producer)
+            .await
+            .unwrap(),
+        JoinedFilesystemSettlement::Pending
+    ));
+    // A nonempty stale timer batch flushes deferred effects without applying
+    // a timer or executing the tracked append. This fixture owns that write.
+    let mut flush = RuntimeEventBatch::new();
+    flush.push(RuntimeEvent::Timer(crate::runtime::TimerEvent {
+        key: crate::runtime::RuntimeTimerKey::new(
+            crate::runtime::RuntimeTimerKind::ProviderPoll,
+            "stale-audit-join-fixture",
+            0,
+        ),
+        now_ms: 0,
+    }));
+    assert_eq!(
+        handle.submit_runtime_events(flush).await.unwrap().applied,
+        0
+    );
+    let work = handle
+        .drain_persistence_side_effects(64)
+        .await
+        .unwrap()
+        .into_iter()
+        .find_map(|effect| match effect {
+            RuntimeSideEffect::PersistTrackedAuditLog { work } => Some(work),
+            _ => None,
+        })
+        .expect("original tracked audit work");
+    let receipt = work.receipt().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), work.run_before_join_for_tests())
+        .await
+        .unwrap();
+    let check_before_join = observe_joined_filesystem_settlement(handle, &producer).await;
+    let unjoined = !receipt.worker_joined();
+    assert!(matches!(
+        work.execute_owned().await.unwrap(),
+        (AuditAppendStatus::ReturnedFailure(_), true)
+    ));
+    assert!(unjoined);
+    assert!(matches!(
+        check_before_join.unwrap(),
+        JoinedFilesystemSettlement::Pending
+    ));
+    let mut batch = RuntimeEventBatch::new();
+    batch.push(RuntimeEvent::Persistence(
+        PersistenceEvent::AuditAppendObserved { receipt },
+    ));
+    handle.submit_runtime_events(batch).await.unwrap();
+    assert!(matches!(
+        observe_joined_filesystem_settlement(handle, &producer).await.unwrap(),
+        JoinedFilesystemSettlement::RetainedAuditFailure(error) if error.kind() == crate::error::MezErrorKind::Io
+    ));
+    assert!(producer.transfer_acknowledgement().unwrap().is_none());
+    let fixture = actor.finish().await;
+    assert!(
+        fixture
+            .service
+            .has_joined_filesystem_audit_failure(&producer)
+    );
+    assert_eq!(
+        fs::read(fixture.root.join("file")).unwrap(),
+        b"native data\n"
+    );
+    assert!(!path.exists());
+}
+
 /// Path/byte success notifications and observations of a still-queued receipt
 /// cannot acknowledge physical work. A genuinely completed/joined write can be
 /// reconciled after its notification is lost, without reexecuting either effect.

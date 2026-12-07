@@ -1967,8 +1967,39 @@ impl AsyncRuntimeSessionHandle {
         &self,
         attempt: crate::runtime::native_filesystem::NativeFilesystemAttempt,
     ) -> Result<Option<crate::runtime::native_filesystem::NativeFilesystemArchiveAcceptance>> {
-        self.request(|reply| AsyncRuntimeRequest::PrepareNativeFilesystemArchive { attempt, reply })
-            .await?
+        use crate::runtime::native_filesystem::NativeFilesystemProjection;
+        match self
+            .request(
+                |reply| AsyncRuntimeRequest::PrepareNativeFilesystemArchive {
+                    attempt,
+                    producer: None,
+                    reply,
+                },
+            )
+            .await??
+        {
+            NativeFilesystemProjection::Advanced(source) => Ok(source),
+            NativeFilesystemProjection::RetainedAuditFailure(error) => Err(error),
+        }
+    }
+
+    /// Projects joined facts and checks archive admission in one actor request.
+    pub(crate) async fn prepare_joined_filesystem_archive(
+        &self,
+        producer: &crate::runtime::native_filesystem::NativeFilesystemProducer,
+    ) -> Result<
+        crate::runtime::native_filesystem::NativeFilesystemProjection<
+            Option<crate::runtime::native_filesystem::NativeFilesystemArchiveAcceptance>,
+        >,
+    > {
+        self.request(
+            |reply| AsyncRuntimeRequest::PrepareNativeFilesystemArchive {
+                attempt: producer.attempt().clone(),
+                producer: Some(producer.clone()),
+                reply,
+            },
+        )
+        .await?
     }
 
     /// Offers cumulative display data without blocking an effect worker. The
@@ -2017,6 +2048,7 @@ impl AsyncRuntimeSessionHandle {
     }
 
     /// Acknowledges raw actor custody only; canonical/durable settlement remains.
+    #[cfg(test)]
     pub(crate) async fn retain_native_filesystem_outcome(
         &self,
         attempt: crate::runtime::native_filesystem::NativeFilesystemAttempt,
@@ -2054,6 +2086,7 @@ impl AsyncRuntimeSessionHandle {
 
     /// Observes original joined projection. Channel and unqualified reducer
     /// failures are errors; retained audit failure is separately classified.
+    #[cfg(test)]
     pub(crate) async fn project_joined_filesystem_completion(
         &self,
         producer: &crate::runtime::native_filesystem::NativeFilesystemProducer,

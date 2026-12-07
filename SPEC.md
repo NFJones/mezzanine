@@ -14303,6 +14303,15 @@ root custody MAY be removed only on that exact acknowledgement. Missing unissued
 canonical refusal handoff MUST retain custody explicitly, never claim a worker
 join or fabricate a completion acknowledgement.
 
+If the original producer has actually joined and the actor binds its retained
+raw outcome and committed context to the first required failure of its own
+joined physical audit append, the provider service MUST retain that root without
+polling it again. This does not accept audit or storage, acknowledge transfer,
+release bounded custody, authorize continuation, or retry an effect. Existing
+admission fences remain in force. Shutdown MUST report the original failure
+and unarchived source while retiring other eligible owners. Uncertain append
+outcomes, actor or channel loss and shared failures are not this disposition.
+
 Supervised persistence MUST retain its actual ordered-writer task and observed
 join result outside abortable service wrappers. Before wrappers can first poll,
 the supervisor MUST bind dependencies by actual actor admission identity and

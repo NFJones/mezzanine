@@ -50,7 +50,7 @@ impl AsyncModelProvider for FinalProvider {
 }
 
 /// Read exactly one complete frame; a partial response or EOF is never success.
-async fn round_trip(stream: &mut UnixStream, request: &str) -> serde_json::Value {
+pub(super) async fn round_trip(stream: &mut UnixStream, request: &str) -> serde_json::Value {
     stream
         .write_all(&encode_control_body(request))
         .await

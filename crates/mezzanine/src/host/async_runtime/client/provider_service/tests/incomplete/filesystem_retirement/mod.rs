@@ -269,39 +269,46 @@ async fn filesystem_root_registers_before_claim_and_removes_only_exact_ack() {
 /// A committed patch with a failed physical audit append must not fail the
 /// provider reaper or be mistaken for a completed archive transfer.
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "known failure bfc25bef: joined post-commit failure lacks bounded local settlement custody"]
 async fn filesystem_root_contains_post_commit_audit_failure() {
-    Box::pin(qualify_joined_filesystem_audit_failure(true)).await;
+    Box::pin(qualify_joined_filesystem_audit_failure(true, false)).await;
+}
+
+/// Cancel the original monitor before audit I/O and park its exact root only
+/// after the retained recovery task sees the real joined audit failure.
+#[tokio::test(flavor = "current_thread")]
+async fn filesystem_root_recovery_contains_post_commit_audit_failure() {
+    Box::pin(qualify_joined_filesystem_audit_failure(true, true)).await;
 }
 
 /// The real patch and audit workers leave enough evidence to distinguish an
 /// exact joined producer from another allocation naming the same attempt.
 #[tokio::test(flavor = "current_thread")]
 async fn filesystem_root_identifies_original_joined_audit_failure() {
-    Box::pin(qualify_joined_filesystem_audit_failure(false)).await;
+    Box::pin(qualify_joined_filesystem_audit_failure(false, false)).await;
 }
 
-async fn qualify_joined_filesystem_audit_failure(expect_containment: bool) {
+fn fail_audit_append(service: &mut RuntimeSessionService) {
     use crate::security::audit::{AuditConfig, AuditLog};
 
-    let (root, service, offers) = Box::pin(fixture_with_config(1, |service| {
-        let audit_parent = service
-            .agent_transcript_store()
-            .unwrap()
-            .root()
-            .parent()
-            .unwrap()
-            .join("blocked-audit");
-        std::fs::write(&audit_parent, b"not a directory").unwrap();
-        service.use_audit_effect_adapter();
-        service.set_audit_log(AuditLog::new(AuditConfig {
-            enabled: true,
-            required: true,
-            path: audit_parent.join("events.jsonl"),
-            hash_chain: true,
-        }));
-    }))
-    .await;
+    let audit_parent = service
+        .agent_transcript_store()
+        .unwrap()
+        .root()
+        .parent()
+        .unwrap()
+        .join("blocked-audit");
+    std::fs::write(&audit_parent, b"not a directory").unwrap();
+    service.use_audit_effect_adapter();
+    service.set_audit_log(AuditLog::new(AuditConfig {
+        enabled: true,
+        required: true,
+        path: audit_parent.join("events.jsonl"),
+        hash_chain: true,
+    }));
+}
+
+async fn qualify_joined_filesystem_audit_failure(expect_containment: bool, cancel_monitor: bool) {
+    let (root, service, offers) = Box::pin(fixture_with_config(1, fail_audit_append)).await;
     let (handle, actor) = actor(service);
     let mut workers = JoinSet::new();
     let mut owners = AgentProviderWorkerOwners::default();
@@ -316,13 +323,48 @@ async fn qualify_joined_filesystem_audit_failure(expect_containment: bool) {
     .unwrap();
     let id = *owners.keys().next().unwrap();
     let producer = worker_ownership::filesystem_owner_for_tests(&owners, id).unwrap();
+    let recovery = worker_ownership::filesystem_recovery_for_tests(&owners, id).unwrap();
+    if cancel_monitor {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while producer.joined_outcome().is_none() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("native producer must actually join before monitor cancellation");
+        workers.abort_all();
+    }
     let stop = AtomicBool::new(false);
-    let (joined, persistence, pump) = tokio::join!(
+    let (adopted, persistence, pump) = tokio::join!(
         async {
-            let joined =
-                tokio::time::timeout(Duration::from_secs(10), workers.join_next_with_id()).await;
+            let adopted = tokio::time::timeout(Duration::from_secs(10), async {
+                let joined = workers.join_next_with_id().await.unwrap();
+                if cancel_monitor {
+                    assert!(matches!(&joined, Err(error) if error.is_cancelled()));
+                }
+                record_owned_agent_provider_worker(
+                    joined,
+                    &handle,
+                    &mut report(&handle),
+                    &mut owners,
+                    &drains,
+                )
+                .await?;
+                if cancel_monitor {
+                    while !recovery.recovery_ready() {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    worker_ownership::drain_filesystem_recoveries(&handle, &mut owners).await?;
+                    assert!(
+                        !recovery.recovery_ready(),
+                        "parked recovery must not be polled again"
+                    );
+                }
+                Ok::<(), crate::error::MezError>(())
+            })
+            .await;
             stop.store(true, Ordering::Release);
-            joined
+            adopted
         },
         crate::host::async_runtime::run_async_persistence_side_effect_service(
             &handle,
@@ -351,19 +393,6 @@ async fn qualify_joined_filesystem_audit_failure(expect_containment: bool) {
             Ok::<(), crate::error::MezError>(())
         },
     );
-    let adopted = match joined {
-        Ok(Some(joined)) => Some(
-            record_owned_agent_provider_worker(
-                joined,
-                &handle,
-                &mut report(&handle),
-                &mut owners,
-                &drains,
-            )
-            .await,
-        ),
-        _ => None,
-    };
     use crate::runtime::native_filesystem::NativeFilesystemProjection;
     // A concurrent observer can hold this lock even after the actual join.
     // The actor must neither wait for it nor report a false conflict.
@@ -389,12 +418,47 @@ async fn qualify_joined_filesystem_audit_failure(expect_containment: bool) {
         handle.project_joined_filesystem_completion(&replacement).await,
         Err(error) if error.kind() == crate::error::MezErrorKind::Conflict
     ));
+    let adopted = adopted.expect("the original filesystem monitor or recovery did not join");
+    if expect_containment {
+        adopted.expect("a failed post-commit audit must not stop the provider reaper");
+        for _ in 0..3 {
+            worker_ownership::drain_filesystem_recoveries(&handle, &mut owners)
+                .await
+                .unwrap();
+            assert_eq!(owners.len(), 1);
+            assert!(
+                producer.same(&worker_ownership::filesystem_owner_for_tests(&owners, id).unwrap())
+            );
+            assert!(producer.transfer_acknowledgement().unwrap().is_none());
+        }
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            retire_agent_provider_workers(
+                &mut workers,
+                &handle,
+                &drains,
+                &mut owners,
+                &mut ProviderCleanupFailures::default(),
+            ),
+        )
+        .await
+        .expect("shutdown must not wait for a failed audit to settle")
+        .unwrap_err();
+        assert_eq!(error.kind(), crate::error::MezErrorKind::Io);
+        assert!(error.message().contains("retains unarchived source"));
+        assert!(
+            error
+                .message()
+                .contains("native filesystem physical audit settlement")
+        );
+        assert_eq!(owners.len(), 1);
+    }
     let service = finish(&handle, actor).await;
     pump.unwrap();
     assert_eq!(
         persistence.unwrap().failed,
         1,
-        "reaper outcome: {adopted:?}; patch exists: {}",
+        "patch exists: {}",
         root.0.join("native-files/f0").exists()
     );
     assert_eq!(
@@ -409,10 +473,186 @@ async fn qualify_joined_filesystem_audit_failure(expect_containment: bool) {
     assert!(producer.transfer_acknowledgement().unwrap().is_none());
     assert!(service.has_joined_filesystem_audit_failure(&producer));
     assert!(!service.has_joined_filesystem_audit_failure(&replacement));
-    let adopted = adopted.expect("the original filesystem monitor did not join");
-    if expect_containment {
-        adopted.expect("a failed post-commit audit must not stop the provider reaper");
-    }
+}
+
+/// Exercises repeated iterations of the actual provider loop after its reaper
+/// sees the failure, with an already initialized control connection and writer.
+#[tokio::test(flavor = "current_thread")]
+async fn filesystem_retirement_audit_failure_keeps_driver_and_control_live() {
+    use super::super::request_validation::round_trip;
+    use crate::control::ControlConnectionState;
+    use crate::host::async_runtime::{
+        AsyncRuntimeControlConnectionConfig, AsyncRuntimeSideEffectServiceConfig,
+        run_async_persistence_side_effect_service, run_async_runtime_timer_side_effect_service,
+        serve_async_runtime_control_connection_loop,
+    };
+    use tokio::net::UnixStream;
+
+    let (root, service, mut offers) = Box::pin(fixture_with_config(1, fail_audit_append)).await;
+    let offer = offers.pop().unwrap();
+    let attempt = offer.attempt().clone();
+    let (handle, actor) = actor(service);
+    let (mut client, mut server) = UnixStream::pair().unwrap();
+    let control_handle = handle.clone();
+    let control = tokio::spawn(async move {
+        serve_async_runtime_control_connection_loop(
+            &mut server,
+            &control_handle,
+            &mut ControlConnectionState::new(true, true),
+            AsyncRuntimeControlConnectionConfig::new(
+                65536,
+                crate::runtime::current_effective_uid(),
+            )
+            .unwrap(),
+            |served, _| served >= 2,
+        )
+        .await
+    });
+    let before = round_trip(&mut client, r#"{"jsonrpc":"2.0","id":"init","method":"control/initialize","params":{"client_name":"audit-fault","requested_version":2,"requested_role":"primary","client":{"name":"audit-fault","interactive":true,"terminal":{"columns":80,"rows":24,"term":"xterm"}},"authentication":{"mechanism":"peer_credentials"}}}"#).await;
+    assert_eq!(before["id"], "init");
+    assert!(before.get("error").is_none(), "{before}");
+
+    let work = AgentProviderWorkRetirement::new(handle.clone());
+    let (id, retained) = {
+        let mut state = work.state.lock().await;
+        let ProviderServiceState {
+            workers, owners, ..
+        } = &mut *state;
+        let task = filesystem_ownership::spawn_filesystem_action_worker(
+            workers,
+            owners,
+            handle.clone(),
+            offer,
+        )
+        .unwrap();
+        let retained = worker_ownership::filesystem_recovery_for_tests(owners, task.id()).unwrap();
+        (task.id(), retained)
+    };
+    let (parked, observed) = tokio::sync::oneshot::channel();
+    let mut parked = Some(parked);
+    let mut first = None;
+    let probe = retained.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut driver = tokio::spawn(Box::pin({
+        let (handle, stop, work) = (handle.clone(), stop.clone(), work.clone());
+        async move {
+            run_async_agent_provider_service_owned(
+                &handle,
+                AsyncAgentProviderServiceConfig::new(1).unwrap(),
+                move |polls, _| {
+                    if probe.audit_failure_is_retained() {
+                        let first = *first.get_or_insert(polls);
+                        if polls >= first.saturating_add(2)
+                            && let Some(parked) = parked.take()
+                        {
+                            let _ = parked.send(());
+                        }
+                    }
+                    stop.load(Ordering::Acquire)
+                },
+                work,
+            )
+            .await
+        }
+    }));
+    let persistence = tokio::spawn(Box::pin({
+        let (handle, stop) = (handle.clone(), stop.clone());
+        async move {
+            run_async_persistence_side_effect_service(
+                &handle,
+                AsyncRuntimeSideEffectServiceConfig {
+                    max_polls: 10_000,
+                    drain_limit: 64,
+                    idle_interval: Duration::from_millis(1),
+                },
+                |_, _| stop.load(Ordering::Acquire),
+            )
+            .await
+        }
+    }));
+    let timer = tokio::spawn(Box::pin({
+        let (handle, stop) = (handle.clone(), stop.clone());
+        async move {
+            run_async_runtime_timer_side_effect_service(
+                &handle,
+                AsyncRuntimeSideEffectServiceConfig {
+                    max_polls: 10_000,
+                    drain_limit: 64,
+                    idle_interval: Duration::from_millis(1),
+                },
+                0,
+                |_, _| stop.load(Ordering::Acquire),
+            )
+            .await
+        }
+    }));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            result = &mut driver => panic!("provider exited before explicit stop: {result:?}"),
+            result = observed => result.expect("provider did not complete post-reap polls"),
+        }
+    })
+    .await
+    .unwrap();
+    let after = round_trip(
+        &mut client,
+        r#"{"jsonrpc":"2.0","id":"after","method":"session/get","params":{}}"#,
+    )
+    .await;
+    assert_eq!(after["id"], "after");
+    assert!(after.get("error").is_none(), "{after}");
+    assert_eq!(control.await.unwrap().unwrap(), 2);
+    assert_eq!(
+        handle.lifecycle_state().await.unwrap(),
+        RuntimeLifecycleState::Running
+    );
+    assert!(!driver.is_finished());
+    assert!(
+        retained
+            .producer()
+            .transfer_acknowledgement()
+            .unwrap()
+            .is_none()
+    );
+
+    stop.store(true, Ordering::Release);
+    let error = tokio::time::timeout(Duration::from_secs(10), &mut driver)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.kind(), crate::error::MezErrorKind::Io);
+    assert!(error.message().contains("retains unarchived source"));
+    let state = work.state.lock().await;
+    assert_eq!(state.owners.len(), 1);
+    assert!(
+        retained
+            .producer()
+            .same(&worker_ownership::filesystem_owner_for_tests(&state.owners, id).unwrap())
+    );
+    drop(state);
+    timer.await.unwrap().unwrap();
+    let persistence = persistence.await.unwrap().unwrap();
+    let service = finish(&handle, actor).await;
+    // Control traffic can also write to this sink. The reaper-only fixture
+    // checks the exact count; here verify the original patch's own receipt.
+    assert!(persistence.failed >= 1);
+    let (append, deferred) = service
+        .filesystem_audit_append_for_tests(&attempt)
+        .unwrap()
+        .unwrap();
+    let receipt = append.receipt.unwrap();
+    assert!(deferred && receipt.worker_joined());
+    assert!(service.has_joined_filesystem_audit_failure(retained.producer()));
+    assert_eq!(
+        std::fs::read(root.0.join("native-files/f0")).unwrap(),
+        b"root-0\n"
+    );
+    assert!(
+        service
+            .retained_native_filesystem_outcome(&attempt)
+            .is_some()
+    );
 }
 
 /// Physical patch completion and a joined producer are not archive transfer.

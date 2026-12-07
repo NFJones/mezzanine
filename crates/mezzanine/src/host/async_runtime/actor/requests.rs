@@ -4319,8 +4319,26 @@ impl AsyncRuntimeSessionActor {
                 let _ = reply.send(Ok(current));
                 false
             }
-            AsyncRuntimeRequest::PrepareNativeFilesystemArchive { attempt, reply } => {
-                let result = self.service.prepare_native_filesystem_archive(&attempt);
+            AsyncRuntimeRequest::PrepareNativeFilesystemArchive {
+                attempt,
+                producer,
+                reply,
+            } => {
+                use crate::runtime::native_filesystem::NativeFilesystemProjection;
+                let result = (|| {
+                    if let Some(producer) = producer
+                        && let NativeFilesystemProjection::RetainedAuditFailure(error) = self
+                            .service
+                            .project_joined_filesystem_completion(&attempt, &producer)?
+                    {
+                        return Ok(NativeFilesystemProjection::RetainedAuditFailure(error));
+                    }
+                    // No audit callback can install a new failure between
+                    // joined projection and this source admission check.
+                    self.service
+                        .prepare_native_filesystem_archive(&attempt)
+                        .map(NativeFilesystemProjection::Advanced)
+                })();
                 // Preparation can retain a new original archive candidate even
                 // when there is no unrelated runtime event to wake bookkeeping.
                 self.dispatch_bookkeeping_candidates();
@@ -4373,6 +4391,7 @@ impl AsyncRuntimeSessionActor {
                 let _ = reply.send(result);
                 false
             }
+            #[cfg(test)]
             AsyncRuntimeRequest::RetainNativeFilesystemOutcome {
                 attempt,
                 outcome,

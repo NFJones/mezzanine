@@ -45,6 +45,7 @@ pub(crate) async fn claim_and_start_native_filesystem_producer(
 /// Observes the actual join and retains the original raw Arc in actor custody.
 /// The caller must keep its producer until canonical/durable transfer succeeds;
 /// this raw acknowledgement never frees either original settlement owner.
+#[cfg(test)]
 pub(crate) async fn retain_joined_native_filesystem_outcome(
     handle: &AsyncRuntimeSessionHandle,
     producer: &NativeFilesystemProducer,
@@ -61,6 +62,7 @@ pub(crate) async fn retain_joined_native_filesystem_outcome(
 /// Observes original joined facts and projects their canonical/context result.
 /// Root custody must remain retained: audit, publication and archive ownership
 /// are separate required gates and this helper issues no settlement receipt.
+#[cfg(test)]
 pub(crate) async fn project_joined_native_filesystem_facts(
     handle: &AsyncRuntimeSessionHandle,
     producer: &NativeFilesystemProducer,
@@ -81,6 +83,7 @@ pub(crate) async fn project_joined_native_filesystem_facts(
 /// Joins and projects original facts, then observes actual checked archive
 /// admission. Pending returns None while both original owners remain retained;
 /// acceptance alone never permits root-service producer removal or replay.
+#[cfg(test)]
 pub(crate) async fn prepare_joined_native_filesystem_archive(
     handle: &AsyncRuntimeSessionHandle,
     producer: &NativeFilesystemProducer,
@@ -91,6 +94,14 @@ pub(crate) async fn prepare_joined_native_filesystem_archive(
     {
         return Ok(None);
     }
+    checked_projected_filesystem_archive(handle, producer).await
+}
+
+#[cfg(test)]
+async fn checked_projected_filesystem_archive(
+    handle: &AsyncRuntimeSessionHandle,
+    producer: &NativeFilesystemProducer,
+) -> Result<Option<crate::runtime::native_filesystem::NativeFilesystemArchiveAcceptance>> {
     let Some(acceptance) = handle
         .prepare_native_filesystem_archive(producer.attempt().clone())
         .await?
@@ -109,33 +120,95 @@ pub(crate) async fn prepare_joined_native_filesystem_archive(
 /// Completes exact source/actual-producer handoff without replay. The root
 /// removes only this acknowledged allocation, using acknowledges before removal.
 /// Cached committed evidence survives reply loss and later group changes.
+#[cfg(test)]
 pub(crate) async fn transfer_joined_native_filesystem_producer(
     handle: &AsyncRuntimeSessionHandle,
     producer: &NativeFilesystemProducer,
 ) -> Result<Option<crate::runtime::native_filesystem::NativeFilesystemTransfer>> {
-    if let Some(accepted) = producer.transfer_acknowledgement()? {
-        return Ok(accepted.acknowledges(producer).then_some(accepted));
+    match observe_joined_filesystem_settlement(handle, producer).await? {
+        JoinedFilesystemSettlement::Pending => Ok(None),
+        JoinedFilesystemSettlement::Transferred(transfer) => Ok(Some(transfer)),
+        JoinedFilesystemSettlement::RetainedAuditFailure(error) => Err(error),
     }
-    let Some(storage) = seal_joined_native_filesystem_archive(handle, producer).await? else {
-        return Ok(None);
+}
+
+/// A negative result keeps the original producer and every archive obligation
+/// owned. It cannot be used as an acknowledgment.
+pub(crate) enum JoinedFilesystemSettlement {
+    Pending,
+    Transferred(crate::runtime::native_filesystem::NativeFilesystemTransfer),
+    RetainedAuditFailure(MezError),
+}
+
+/// Observes the exact joined producer and advances only its original gates.
+/// Transport and unqualified settlement errors remain outside the disposition.
+pub(crate) async fn observe_joined_filesystem_settlement(
+    handle: &AsyncRuntimeSessionHandle,
+    producer: &NativeFilesystemProducer,
+) -> Result<JoinedFilesystemSettlement> {
+    use crate::runtime::native_filesystem::NativeFilesystemProjection;
+    use JoinedFilesystemSettlement::{Pending, RetainedAuditFailure, Transferred};
+    if let Some(accepted) = producer.transfer_acknowledgement()? {
+        return Ok(if accepted.acknowledges(producer) {
+            Transferred(accepted)
+        } else {
+            Pending
+        });
+    }
+    observe_original_archive_error(handle, producer).await?;
+    if producer.observe().await?.is_none() {
+        return Ok(Pending);
+    }
+    let source = match handle.prepare_joined_filesystem_archive(producer).await? {
+        NativeFilesystemProjection::Advanced(Some(source)) => source,
+        NativeFilesystemProjection::Advanced(None) => return Ok(Pending),
+        NativeFilesystemProjection::RetainedAuditFailure(error) => {
+            return Ok(RetainedAuditFailure(error));
+        }
+    };
+    if !handle
+        .validate_native_filesystem_archive(source.clone())
+        .await?
+    {
+        return Ok(Pending);
+    }
+    let Some(storage) = seal_prepared_native_filesystem_archive(handle, producer, source).await?
+    else {
+        return Ok(Pending);
     };
     let Some(accepted) = handle
         .transfer_native_filesystem_producer(producer.clone(), storage)
         .await?
     else {
-        return Ok(None);
+        return Ok(Pending);
     };
-    Ok(accepted.acknowledges(producer).then_some(accepted))
+    Ok(if accepted.acknowledges(producer) {
+        Transferred(accepted)
+    } else {
+        Pending
+    })
 }
 
 /// Observes original archive workers before any source replacement, registers
 /// new work in root custody before its first poll, and asks the actor to accept
 /// only genuine joined storage evidence. A Waiting read may be explicitly
 /// rechecked; this never appends or recovers a mutation or releases a producer.
+#[cfg(test)]
 pub(crate) async fn seal_joined_native_filesystem_archive(
     handle: &AsyncRuntimeSessionHandle,
     producer: &NativeFilesystemProducer,
 ) -> Result<Option<crate::runtime::native_filesystem::NativeFilesystemArchiveSettlement>> {
+    observe_original_archive_error(handle, producer).await?;
+    let Some(source) = prepare_joined_native_filesystem_archive(handle, producer).await? else {
+        return Ok(None);
+    };
+    seal_prepared_native_filesystem_archive(handle, producer, source).await
+}
+
+async fn observe_original_archive_error(
+    handle: &AsyncRuntimeSessionHandle,
+    producer: &NativeFilesystemProducer,
+) -> Result<()> {
     if let Some((source, receipt)) = producer.archive_worker()?
         && let Err(error) = receipt.observe().await
     {
@@ -147,10 +220,7 @@ pub(crate) async fn seal_joined_native_filesystem_archive(
             _ => Err(error),
         };
     }
-    let Some(source) = prepare_joined_native_filesystem_archive(handle, producer).await? else {
-        return Ok(None);
-    };
-    seal_prepared_native_filesystem_archive(handle, producer, source).await
+    Ok(())
 }
 
 /// Uses the same actual storage-worker owner for joined and refused sources.

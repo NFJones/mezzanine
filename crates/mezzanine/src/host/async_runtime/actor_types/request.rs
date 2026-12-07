@@ -1442,9 +1442,15 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
     PrepareNativeFilesystemArchive {
         /// Original actor attempt, not turn/action labels reconstructed by caller.
         attempt: crate::runtime::native_filesystem::NativeFilesystemAttempt,
-        /// Pending is None; opaque accepted source is distinct from physical I/O.
+        /// If joined, project the exact producer before preparing in this turn.
+        producer: Option<crate::runtime::native_filesystem::NativeFilesystemProducer>,
+        /// Pending is None; a retained audit failure cannot admit a source.
         reply: oneshot::Sender<
-            Result<Option<crate::runtime::native_filesystem::NativeFilesystemArchiveAcceptance>>,
+            Result<
+                crate::runtime::native_filesystem::NativeFilesystemProjection<
+                    Option<crate::runtime::native_filesystem::NativeFilesystemArchiveAcceptance>,
+                >,
+            >,
         >,
     },
     /// Best-effort cumulative post-commit display data; custody stays in producer.
@@ -1477,6 +1483,7 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
         reply: oneshot::Sender<Result<crate::runtime::native_filesystem::NativePatchCommitLease>>,
     },
     /// Retains original raw filesystem evidence, without canonical acknowledgement.
+    #[cfg(test)]
     RetainNativeFilesystemOutcome {
         /// Original opaque attempt whose evidence must survive presentation.
         attempt: crate::runtime::native_filesystem::NativeFilesystemAttempt,
@@ -2103,7 +2110,6 @@ impl AsyncRuntimeRequest {
             | Self::NativeFilesystemProgress { .. }
             | Self::NativeFilesystemScopes { .. }
             | Self::NativeFilesystemCommit { .. }
-            | Self::RetainNativeFilesystemOutcome { .. }
             | Self::ProjectNativeFilesystemCompletion { .. }
             | Self::CompleteApprovedExternalAction { .. }
             | Self::CompleteJoinedBudgetExternalAction { .. }
@@ -2119,6 +2125,8 @@ impl AsyncRuntimeRequest {
             | Self::TakeAgentPresentationResizeWork { .. }
             | Self::ApplyStreamingSayProjection { .. }
             | Self::ApplyAgentPresentationResize { .. } => Family::Provider,
+            #[cfg(test)]
+            Self::RetainNativeFilesystemOutcome { .. } => Family::Provider,
             #[cfg(test)]
             Self::PanicForTests { .. } => Family::Control,
             #[cfg(test)]

@@ -413,11 +413,26 @@ pub(super) fn spawn_owned_external_agent_worker(
 
 /// Registers the exact producer in its original source and host root before
 /// releasing the monitor gate. An enrollment error spawns/polls no monitor.
+#[cfg(test)]
 pub(super) fn spawn_owned_filesystem_agent_worker<F>(
     workers: &mut JoinSet<Result<AsyncAgentProviderWorkerResult>>,
     owners: &mut AgentProviderWorkerOwners,
     producer: crate::runtime::native_filesystem::NativeFilesystemProducer,
     future: F,
+) -> Result<tokio::task::AbortHandle>
+where
+    F: Future<Output = Result<AsyncAgentProviderWorkerResult>> + Send + 'static,
+{
+    spawn_filesystem_monitor(workers, owners, producer, |_| future)
+}
+
+/// Gives the monitor its exact registered root, including the failure slot it
+/// must install before returning a nonfatal retained disposition.
+pub(super) fn spawn_filesystem_monitor<F>(
+    workers: &mut JoinSet<Result<AsyncAgentProviderWorkerResult>>,
+    owners: &mut AgentProviderWorkerOwners,
+    producer: crate::runtime::native_filesystem::NativeFilesystemProducer,
+    monitor: impl FnOnce(super::filesystem_ownership::FilesystemRootOwner) -> F,
 ) -> Result<tokio::task::AbortHandle>
 where
     F: Future<Output = Result<AsyncAgentProviderWorkerResult>> + Send + 'static,
@@ -429,6 +444,7 @@ where
         producer,
         owners.persistence_dependencies(),
     );
+    let future = monitor(root.clone());
     let task = spawn_owned_worker(
         workers,
         owners,
@@ -797,6 +813,9 @@ pub(super) async fn record_owned_agent_provider_worker(
             Ok((_, Ok(Some(_)))) => Err(MezError::invalid_state(
                 "filesystem monitor returned an unrelated runtime event",
             )),
+            Ok((_, Ok(None))) if owner.audit_failure_is_retained() => {
+                return ensure_filesystem_failure_has_no_transfer(&owner);
+            }
             _ => {
                 if !owner.acknowledged()? {
                     owner.start_recovery(handle).await;
@@ -879,11 +898,31 @@ pub(super) async fn drain_filesystem_recoveries(
         .collect();
     for (id, owner) in completed {
         let retired = owner.observe_recovery(handle).await;
+        if matches!(
+            &retired,
+            Ok(super::filesystem_ownership::FilesystemRetirement::RetainedAuditFailure(_))
+        ) {
+            ensure_filesystem_failure_has_no_transfer(&owner)?;
+            continue;
+        }
         // A failed observer cannot invalidate a later genuine transfer. Observe
         // its actual join first, release qualified custody, then report the
         // original failure rather than keeping an already transferred owner.
         let released = release_filesystem_custody(owners, id, &owner);
         finish_provider_service_result(retired, released)?;
+    }
+    Ok(())
+}
+
+/// A parked root still owns its source. Contradictory receipt state is not a
+/// local audit failure and must not be silently classified as one.
+fn ensure_filesystem_failure_has_no_transfer(
+    owner: &super::filesystem_ownership::FilesystemRootOwner,
+) -> Result<()> {
+    if owner.acknowledged()? {
+        return Err(MezError::invalid_state(
+            "retained filesystem audit failure has a transfer acknowledgement",
+        ));
     }
     Ok(())
 }
@@ -978,9 +1017,23 @@ pub(super) async fn retire_agent_provider_workers(
     let retained_ids: Vec<_> = owners.keys().copied().collect();
     for id in retained_ids {
         if let Some(owner) = owners.get(&id).and_then(filesystem_owner) {
-            let retired = owner.observe_recovery(handle).await;
+            let retired = match owner.observe_recovery(handle).await {
+                Ok(super::filesystem_ownership::FilesystemRetirement::RetainedAuditFailure(
+                    error,
+                )) => {
+                    keep_cleanup_error(failures, Err(error.with_context(
+                        "filesystem root retains unarchived source after required audit failure",
+                    )));
+                    keep_cleanup_error(failures, ensure_filesystem_failure_has_no_transfer(&owner));
+                    continue;
+                }
+                other => other,
+            };
             let released = release_filesystem_custody(owners, id, &owner);
-            keep_cleanup_error(failures, finish_provider_service_result(retired, released));
+            keep_cleanup_error(
+                failures,
+                finish_provider_service_result(retired.map(|_| ()), released),
+            );
             continue;
         }
         if let Some(OwnedAgentWork::External(owner) | OwnedAgentWork::ExternalDelivery(owner)) =

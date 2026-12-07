@@ -313,8 +313,13 @@ impl RuntimeSessionService {
                 Ok(true)
             }
             AuditAppendStatus::ReturnedFailure(error) => {
-                // Assign provenance at the failing gate, while the original
-                // receipt has no previous error. This does not prove join.
+                // The publication/transfer gates stay closed while the
+                // original writer still owns an unobserved handle. Do not
+                // let the physical status escape as a fatal projection error
+                // before the exact same receipt can qualify it as local.
+                if !physical.worker_joined() {
+                    return Ok(false);
+                }
                 self.filesystem_completion_phase(
                     key,
                     FilesystemCompletionPhase::AuditPhysicalFailed,

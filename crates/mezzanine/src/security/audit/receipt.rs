@@ -261,6 +261,15 @@ impl AuditAppendWork {
         self.0.bytes.len()
     }
 
+    /// Installs the original worker before any observer can await its join.
+    fn start_worker(&self, state: &mut WorkerState) {
+        if matches!(*state, WorkerState::Unstarted) {
+            let owned = self.clone();
+            let handle = tokio::task::spawn_blocking(move || owned.execute());
+            *state = WorkerState::Running(handle);
+        }
+    }
+
     /// Starts once and observes the actual blocking worker through retained
     /// handle custody. Cancellation drops only an observer's borrow. Another
     /// observer joins the same worker; a cached joined result cannot replay I/O.
@@ -272,11 +281,7 @@ impl AuditAppendWork {
         if let WorkerState::Joined(result) = &*state {
             return result.clone().map(|status| (status, false));
         }
-        if matches!(*state, WorkerState::Unstarted) {
-            let owned = self.clone();
-            let handle = tokio::task::spawn_blocking(move || owned.execute());
-            *state = WorkerState::Running(handle);
-        }
+        self.start_worker(&mut state);
         let result = match &mut *state {
             WorkerState::Running(handle) => match handle.await {
                 Ok(result) => result,
@@ -303,6 +308,22 @@ impl AuditAppendWork {
         receipt.0.worker_joined.store(true, Ordering::Release);
         *state = WorkerState::Joined(result.clone().map(|(status, _)| status));
         result
+    }
+
+    /// Runs the original physical worker but leaves its actual join in custody
+    /// to reproduce a lost observer before the writer publishes join evidence.
+    #[cfg(test)]
+    pub(crate) async fn run_before_join_for_tests(&self) {
+        let receipt = self.receipt().unwrap();
+        let mut state = receipt.0.worker.lock().await;
+        assert!(matches!(*state, WorkerState::Unstarted));
+        self.start_worker(&mut state);
+        let WorkerState::Running(worker) = &*state else {
+            panic!("expected the original audit worker");
+        };
+        while !worker.is_finished() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
     }
 
     /// Reports whether a performed write includes an enabled retention scan.
