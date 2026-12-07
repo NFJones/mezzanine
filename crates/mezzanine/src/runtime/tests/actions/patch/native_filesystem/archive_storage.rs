@@ -5,8 +5,8 @@
 use super::async_producer::ActorFixture;
 use super::*;
 use crate::host::async_runtime::native_filesystem::{
-    claim_and_start_native_filesystem_producer, prepare_joined_native_filesystem_archive,
-    seal_joined_native_filesystem_archive,
+    claim_and_start_native_filesystem_producer, observe_joined_filesystem_settlement,
+    prepare_joined_native_filesystem_archive, seal_joined_native_filesystem_archive,
 };
 use crate::host::async_runtime::{
     AsyncRuntimeSideEffectServiceConfig, run_async_persistence_side_effect_service,
@@ -163,6 +163,17 @@ async fn native_filesystem_physical_archive_no_save_has_no_worker() {
 /// raw effect instead of minting storage acceptance or replaying the mutation.
 #[tokio::test(flavor = "current_thread")]
 async fn native_filesystem_physical_archive_corruption_preserves_first_error() {
+    qualify_unclassified_archive_failure(false).await;
+}
+
+/// A real verifier panic must remain a bridge error, not a qualified local
+/// refusal or an acknowledgement for a patch whose effects already committed.
+#[tokio::test(flavor = "current_thread")]
+async fn native_filesystem_physical_archive_worker_panic_remains_unqualified() {
+    qualify_unclassified_archive_failure(true).await;
+}
+
+async fn qualify_unclassified_archive_failure(panic_worker: bool) {
     let mut fixture = Fixture::with_transcript_store("archive");
     let store = fixture.service.agent_transcript_store().unwrap().clone();
     let path = store
@@ -180,22 +191,44 @@ async fn native_filesystem_physical_archive_corruption_preserves_first_error() {
     let source = checked(&actor, &producer).await;
     let receipt = producer.register_archive_worker(&source).unwrap().unwrap();
     persist(&actor).await;
-    fs::write(path, b"corrupt original prefix\n").unwrap();
-    let first = seal_joined_native_filesystem_archive(&actor.handle, &producer)
-        .await
-        .unwrap_err();
-    assert!(receipt.observed().unwrap().is_err());
-    let second = seal_joined_native_filesystem_archive(&actor.handle, &producer)
-        .await
-        .unwrap_err();
-    assert_eq!(first.message(), second.message());
+    if panic_worker {
+        receipt.panic_for_tests("archive-test-panic-payload".into());
+    } else {
+        fs::write(path, b"corrupt original prefix\n").unwrap();
+    }
+    let first = observe_joined_filesystem_settlement(&actor.handle, &producer).await;
+    let second = observe_joined_filesystem_settlement(&actor.handle, &producer).await;
     let fixture = actor.finish().await;
-    assert!(
-        fixture
+    let (Err(first), Err(second)) = (first, second) else {
+        panic!("an unqualified archive failure must remain a settlement bridge error");
+    };
+    let original = receipt.observed().unwrap().unwrap_err();
+    for error in [&first, &second] {
+        assert_eq!(error.kind(), original.kind());
+        assert_eq!(error.message(), original.message());
+    }
+    if panic_worker {
+        assert!(
+            first
+                .message()
+                .contains("physical source verification worker failed")
+        );
+        assert!(!first.message().contains("archive-test-panic-payload"));
+    } else {
+        assert!(
+            first
+                .message()
+                .contains("verify original archive RAW prefix")
+        );
+    }
+    assert!(producer.transfer_acknowledgement().unwrap().is_none());
+    assert!(Arc::ptr_eq(
+        &producer.joined_outcome().unwrap(),
+        &fixture
             .service
             .retained_native_filesystem_outcome(&attempt)
-            .is_some()
-    );
+            .unwrap(),
+    ));
     assert!(
         !fixture
             .service
