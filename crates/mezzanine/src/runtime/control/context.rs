@@ -364,6 +364,37 @@ fn runtime_agent_history_read(
     Some((read, required))
 }
 
+/// Renders every checked suffix observation before canonical import. Controls
+/// and original execution metadata must qualify even if import later refuses.
+pub(super) fn project_typed_replay_arrivals(
+    inputs: &RuntimeAgentHistoryEpochInputs,
+    entries: &[TranscriptEntry],
+    accounting: &crate::storage::transcript::ConversationReplaySnapshot,
+    snapshot: &crate::storage::transcript::replay_epoch::ReplayEpochSnapshot,
+) -> Result<RuntimeAgentTranscriptContext> {
+    let mut rendered = runtime_agent_transcript_context_with_ranges_and_mcp_epoch(
+        &inputs.pane_id,
+        entries,
+        &[],
+        None,
+        TranscriptMcpProjection::Replay,
+        Some(accounting),
+        Some(&inputs.pending_entries),
+    );
+    rendered.records.qualify_execution_controls(
+        Some(snapshot),
+        &inputs.conversation_id,
+        entries,
+    )?;
+    rendered.records.ensure_valid()?;
+    if rendered.provider_history_repair_identity.is_some() {
+        return Err(crate::MezError::conflict(
+            "replay arrival execution source requires repair",
+        ));
+    }
+    Ok(rendered)
+}
+
 /// Builds canonical prefix/selective history from one already checked snapshot.
 /// This pure renderer performs no additional archive or epoch reads.
 pub(in crate::runtime) fn runtime_agent_history_epoch_from_snapshot(
@@ -372,28 +403,11 @@ pub(in crate::runtime) fn runtime_agent_history_epoch_from_snapshot(
     mut entries: Vec<TranscriptEntry>,
     accounting: Option<&crate::storage::transcript::ConversationReplaySnapshot>,
 ) -> RuntimeAgentTranscriptContext {
-    if let Some(snapshot) = accounting.and_then(|snapshot| snapshot.replay.as_ref()) {
+    if let Some(accounting) = accounting
+        && let Some(snapshot) = accounting.replay.as_ref()
+    {
         let projection = (|| -> Result<(RuntimeContextRecords, Vec<ContextBlock>)> {
-            let mut rendered = runtime_agent_transcript_context_with_ranges_and_mcp_epoch(
-                &inputs.pane_id,
-                &entries,
-                &[],
-                None,
-                TranscriptMcpProjection::Replay,
-                accounting,
-                Some(&inputs.pending_entries),
-            );
-            rendered.records.qualify_execution_controls(
-                Some(snapshot),
-                &inputs.conversation_id,
-                &entries,
-            )?;
-            rendered.records.ensure_valid()?;
-            if rendered.provider_history_repair_identity.is_some() {
-                return Err(crate::MezError::conflict(
-                    "replay arrival execution source requires repair",
-                ));
-            }
+            let rendered = project_typed_replay_arrivals(&inputs, &entries, accounting, snapshot)?;
             let (mut records, _) = RuntimeContextRecords::from_replay_snapshot(
                 &inputs.conversation_id,
                 snapshot.clone(),

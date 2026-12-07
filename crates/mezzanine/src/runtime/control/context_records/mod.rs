@@ -183,6 +183,16 @@ impl RuntimeContextRecords {
         arrivals: &Self,
         execution: &[mez_agent::ImportedExecutionEvent],
     ) -> Result<Vec<ContextBlock>> {
+        self.try_append_replay_arrivals(blocks, arrivals, execution)
+            .map_err(MezError::from)
+    }
+
+    fn try_append_replay_arrivals(
+        &mut self,
+        blocks: Vec<ContextBlock>,
+        arrivals: &Self,
+        execution: &[mez_agent::ImportedExecutionEvent],
+    ) -> std::result::Result<Vec<ContextBlock>, replay_arrivals::AppendError> {
         arrivals.ensure_valid()?;
         let replay = self.replay.as_ref().ok_or_else(invalid)?;
         let owner = mez_agent::ReplayEpochContext::from_owned_context(

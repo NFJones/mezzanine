@@ -62,11 +62,19 @@ fn replay_epoch_pending_legacy_interruption_cannot_excuse_collision() {
     check_interruption_followup(true, FollowupSlot::Frontier, InterruptionSource::Pending);
 }
 
+#[test]
+fn replay_epoch_exact_legacy_marker_is_sufficient_to_explain_rewind() {
+    for source in [InterruptionSource::Direct, InterruptionSource::Accounted] {
+        check_interruption_followup(true, FollowupSlot::ProbeAfterStoppedPrompt, source);
+    }
+}
+
 #[derive(Clone, Copy)]
 enum FollowupSlot {
     BeforeFrontier,
     Frontier,
     AfterStoppedPrompt,
+    ProbeAfterStoppedPrompt,
     Later,
 }
 
@@ -81,7 +89,11 @@ fn check_interruption_followup(legacy: bool, slot: FollowupSlot, source: Interru
     {
         let fixture = Fixture::new();
         let frontier = fixture.source.checkpoint().unwrap().next_event_sequence();
-        let stopped = matches!(slot, FollowupSlot::AfterStoppedPrompt).then(|| {
+        let stopped = matches!(
+            slot,
+            FollowupSlot::AfterStoppedPrompt | FollowupSlot::ProbeAfterStoppedPrompt
+        )
+        .then(|| {
             let block = ContextBlock::user_event("user prompt", OLD_PROMPT);
             let record = ContextBlockRecord::allocate(&block).unwrap();
             let event = TranscriptContextEvent::task_admission(
@@ -108,7 +120,9 @@ fn check_interruption_followup(legacy: bool, slot: FollowupSlot, source: Interru
         let followup_sequence = match slot {
             FollowupSlot::BeforeFrontier => frontier - 1024,
             FollowupSlot::Frontier => frontier,
-            FollowupSlot::AfterStoppedPrompt => frontier + 1024,
+            FollowupSlot::AfterStoppedPrompt | FollowupSlot::ProbeAfterStoppedPrompt => {
+                frontier + 1024
+            }
             FollowupSlot::Later => frontier + 2048,
         };
         let prompt_event = TranscriptContextEvent::task_admission(
@@ -162,6 +176,57 @@ fn check_interruption_followup(legacy: bool, slot: FollowupSlot, source: Interru
                         .unwrap();
                 }
             }
+        }
+        if matches!(slot, FollowupSlot::ProbeAfterStoppedPrompt) {
+            use crate::runtime::control::context::project_typed_replay_arrivals;
+
+            let captured = fixture
+                .store
+                .conversation_replay_snapshot(CONVERSATION, &[], |_| None)
+                .unwrap();
+            let snapshot = captured.replay.as_ref().unwrap();
+            let import = |entries| {
+                let rendered =
+                    project_typed_replay_arrivals(&read.inputs, entries, &captured, snapshot)
+                        .unwrap();
+                let (mut records, _) =
+                    RuntimeContextRecords::from_replay_snapshot(CONVERSATION, snapshot.clone())
+                        .unwrap();
+                let blocks = records.try_append_replay_arrivals(
+                    rendered.blocks,
+                    &rendered.records,
+                    &rendered.execution_events,
+                )?;
+                Ok::<_, super::super::replay_arrivals::AppendError>((records, blocks))
+            };
+            let Err(super::super::replay_arrivals::AppendError::Import(error)) =
+                import(&captured.view.logical)
+            else {
+                panic!("expected a canonical import refusal")
+            };
+            let rewind = error.rewind().unwrap();
+            let witnessed = snapshot
+                .legacy_interruption_for_rewind(rewind)
+                .unwrap()
+                .unwrap();
+            assert_eq!(witnessed, &rows[1]);
+            let remaining = captured
+                .view
+                .logical
+                .iter()
+                .filter(|row| *row != witnessed)
+                .cloned()
+                .collect::<Vec<_>>();
+            let (records, blocks) = import(&remaining).unwrap();
+            let context = records.import_context(blocks).unwrap();
+            let tail = &context.chronology()[fixture.source.context().chronology().len()..];
+            assert_eq!(tail.len(), 2);
+            assert_eq!(tail[0].record(), stopped_record.unwrap());
+            assert_eq!(tail[0].sequence().get(), frontier);
+            assert_eq!(tail[1].record(), prompt_record);
+            assert_eq!(tail[1].sequence().get(), followup_sequence);
+            assert_eq!(fixture.store.inspect(CONVERSATION).unwrap(), rows);
+            return;
         }
         let history = execute_runtime_agent_history_epoch_work(read);
         let committed = fixture.store.inspect(CONVERSATION).unwrap();

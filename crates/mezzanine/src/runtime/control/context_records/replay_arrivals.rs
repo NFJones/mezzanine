@@ -67,20 +67,50 @@ pub(super) fn bootstrap(
     Ok(owner)
 }
 
+/// Keeps canonical import failures typed until the caller has ruled out an
+/// exact legacy collision. Other projection and control failures cannot be
+/// used as rewind evidence.
+#[derive(Debug)]
+pub(super) enum AppendError {
+    Projection(MezError),
+    Import(mez_agent::AgentContextError),
+}
+
+impl From<MezError> for AppendError {
+    fn from(error: MezError) -> Self {
+        Self::Projection(error)
+    }
+}
+
+impl From<mez_agent::AgentContextError> for AppendError {
+    fn from(error: mez_agent::AgentContextError) -> Self {
+        Self::Import(error)
+    }
+}
+
+impl From<AppendError> for MezError {
+    fn from(error: AppendError) -> Self {
+        match error {
+            AppendError::Projection(error) => error,
+            AppendError::Import(error) => error.into(),
+        }
+    }
+}
+
 pub(super) fn append(
     mut owner: mez_agent::ReplayEpochContext,
     conversation: mez_agent::ReplayConversationId,
     blocks: Vec<ContextBlock>,
     arrivals: &RuntimeContextRecords,
     execution: &[mez_agent::ImportedExecutionEvent],
-) -> Result<mez_agent::ReplayEpochContext> {
+) -> std::result::Result<mez_agent::ReplayEpochContext, AppendError> {
     let by_id = arrivals
         .records
         .iter()
         .map(|(index, record)| (record.occurrence_id(), *index))
         .collect::<BTreeMap<_, _>>();
     if by_id.len() != blocks.len() || arrivals.records.len() != blocks.len() {
-        return Err(invalid());
+        return Err(invalid().into());
     }
     let mut tasks = arrivals
         .task_admissions
@@ -96,7 +126,7 @@ pub(super) fn append(
         .collect::<Result<Vec<_>>>()?;
     tasks.sort_unstable();
     if tasks.windows(2).any(|pair| pair[0].1 >= pair[1].0) {
-        return Err(invalid());
+        return Err(invalid().into());
     }
     let metadata = execution
         .iter()
