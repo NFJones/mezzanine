@@ -113,6 +113,10 @@ fn runtime_stopped_reuse_loop_and_followup_reopen_from_stored_head() {
         let prompt = live.last().unwrap();
         assert_eq!(prompt.block().content, "explicit follow-up");
         let expected_prompt = (prompt.record(), prompt.sequence().get());
+        let mut expected_history = live
+            .iter()
+            .map(|event| (event.record(), event.sequence().get()))
+            .collect::<Vec<_>>();
         service.stop_agent_turn_for_pane("%1").unwrap();
         admit_bookkeeping(&mut service);
         settle_appends(&mut service);
@@ -136,6 +140,20 @@ fn runtime_stopped_reuse_loop_and_followup_reopen_from_stored_head() {
         assert_eq!(markers[0].0, first.turn_id);
         assert_eq!(markers[1].0, followup.turn_id);
         assert!(markers[0].2 < expected_prompt.1 && expected_prompt.1 < markers[1].2);
+        for expected in [
+            (original_instruction, fixture.instruction.get()),
+            (markers[0].1, markers[0].2),
+        ] {
+            assert_eq!(
+                expected_history
+                    .iter()
+                    .filter(|event| **event == expected)
+                    .count(),
+                1,
+                "the live follow-up must retain each independently known event once"
+            );
+        }
+        expected_history.push((markers[1].1, markers[1].2));
         service.terminate_all_pane_processes().unwrap();
 
         let mut reopened = test_runtime_service();
@@ -148,29 +166,30 @@ fn runtime_stopped_reuse_loop_and_followup_reopen_from_stored_head() {
             .agent_shell_store_mut()
             .bind_conversation("%1", CONVERSATION, rows.last().unwrap().sequence)
             .unwrap();
-        let context = reopened
-            .agent_context_for_pane_prompt("%1", "another prompt", 0)
+        let next = reopened
+            .start_agent_prompt_turn("%1", "another prompt")
             .unwrap();
-        context.validate_durable().unwrap();
-        for (record, sequence) in [
-            (original_instruction, fixture.instruction.get()),
-            (markers[0].1, markers[0].2),
-            expected_prompt,
-            (markers[1].1, markers[1].2),
-        ] {
-            assert_eq!(
-                context
-                    .chronology()
-                    .iter()
-                    .filter(|event| event.record() == record && event.sequence().get() == sequence)
-                    .count(),
-                1
-            );
-        }
         assert_eq!(
-            context.chronology().last().unwrap().block().content,
-            "another prompt"
+            reopened
+                .agent_turn_ledger()
+                .turn(&next.turn_id)
+                .unwrap()
+                .conversation_id,
+            CONVERSATION
         );
+        let context = &reopened.agent_turn_contexts()[&next.turn_id];
+        context.validate_durable().unwrap();
+        let (next_prompt, history) = context.chronology().split_last().unwrap();
+        assert_eq!(
+            history
+                .iter()
+                .map(|event| (event.record(), event.sequence().get()))
+                .collect::<Vec<_>>(),
+            expected_history,
+        );
+        assert_eq!(next_prompt.block().content, "another prompt");
+        assert!(next_prompt.sequence().get() > markers[1].2);
+        reopened.terminate_all_pane_processes().unwrap();
     }
 }
 
