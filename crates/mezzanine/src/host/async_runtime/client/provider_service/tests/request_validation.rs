@@ -51,29 +51,42 @@ impl AsyncModelProvider for FinalProvider {
 
 /// Read exactly one complete frame; a partial response or EOF is never success.
 pub(super) async fn round_trip(stream: &mut UnixStream, request: &str) -> serde_json::Value {
-    stream
-        .write_all(&encode_control_body(request))
-        .await
-        .unwrap();
+    try_round_trip(stream, request).await.unwrap()
+}
+
+/// Returns probe failures so callers with live workers can tear down first.
+pub(in crate::host::async_runtime::client::provider_service) async fn try_round_trip(
+    stream: &mut UnixStream,
+    request: &str,
+) -> Result<serde_json::Value> {
     tokio::time::timeout(Duration::from_secs(10), async {
+        stream.write_all(&encode_control_body(request)).await?;
         let mut bytes = Vec::new();
         loop {
             let mut chunk = [0; 1024];
-            let read = stream.read(&mut chunk).await.unwrap();
-            assert!(
-                read > 0,
-                "control connection closed before complete response"
-            );
+            let read = stream.read(&mut chunk).await?;
+            if read == 0 {
+                return Err(MezError::invalid_state(
+                    "control connection closed before complete response",
+                ));
+            }
             bytes.extend_from_slice(&chunk[..read]);
-            assert!(bytes.len() <= 65536, "bounded control response");
+            if bytes.len() > 65536 {
+                return Err(MezError::invalid_state(
+                    "control response exceeds probe limit",
+                ));
+            }
             if let Ok((body, consumed)) = decode_control_frame(&bytes, 65536) {
-                assert_eq!(consumed, bytes.len());
-                return serde_json::from_str(&body).unwrap();
+                if consumed != bytes.len() {
+                    return Err(MezError::invalid_state("unexpected trailing control bytes"));
+                }
+                return serde_json::from_str(&body)
+                    .map_err(|_| MezError::invalid_state("invalid control response JSON"));
             }
         }
     })
     .await
-    .unwrap()
+    .map_err(|_| MezError::invalid_state("control probe timed out"))?
 }
 
 #[tokio::test]

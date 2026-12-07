@@ -3313,10 +3313,62 @@ pub(in crate::host::async_runtime) use tests::budget_receipts::{
     queue_independent_title, settle_independent_title_in_fixture,
 };
 
-/// Runs one ordinary external dispatch through the real worker registration
-/// and driver join handler without starting another provider request.
+/// Runs the ordinary external worker and reaper between two requests on the
+/// same framed control connection, without starting another provider request.
 #[cfg(test)]
 pub(crate) async fn reap_ordinary_external_worker_for_tests(
+    handle: &AsyncRuntimeSessionHandle,
+    dispatch: RuntimeApprovedExternalActionDispatch,
+) -> Result<()> {
+    use crate::control::ControlConnectionState;
+    use crate::host::async_runtime::{
+        AsyncRuntimeControlConnectionConfig, serve_async_runtime_control_connection_loop,
+    };
+    use tests::request_validation::try_round_trip;
+
+    let (mut client, mut server) = tokio::net::UnixStream::pair()?;
+    let config =
+        AsyncRuntimeControlConnectionConfig::new(65536, crate::runtime::current_effective_uid())?;
+    let mut connection = ControlConnectionState::new(true, true);
+    let serve = serve_async_runtime_control_connection_loop(
+        &mut server,
+        handle,
+        &mut connection,
+        config,
+        |served, _| served >= 2,
+    );
+    let exercise = async move {
+        let before = try_round_trip(&mut client, r#"{"jsonrpc":"2.0","id":"init","method":"control/initialize","params":{"client_name":"mcp-refusal","requested_version":2,"requested_role":"primary","client":{"name":"mcp-refusal","interactive":true,"terminal":{"columns":80,"rows":24,"term":"xterm"}},"authentication":{"mechanism":"peer_credentials"}}}"#).await?;
+        if before["id"] != "init" || before.get("error").is_some() {
+            return Err(MezError::invalid_state(
+                "MCP refusal control initialization failed",
+            ));
+        }
+        reap_ordinary_external_worker(handle, dispatch).await?;
+        let after = try_round_trip(
+            &mut client,
+            r#"{"jsonrpc":"2.0","id":"after","method":"session/get","params":{}}"#,
+        )
+        .await?;
+        if after["id"] != "after" || after.get("error").is_some() {
+            return Err(MezError::invalid_state(
+                "MCP refusal control request failed after reap",
+            ));
+        }
+        Ok(())
+    };
+    let (result, served) = tokio::join!(exercise, serve);
+    result?;
+    if served? != 2 {
+        return Err(MezError::invalid_state(
+            "MCP refusal control requests were not both served",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+async fn reap_ordinary_external_worker(
     handle: &AsyncRuntimeSessionHandle,
     dispatch: RuntimeApprovedExternalActionDispatch,
 ) -> Result<()> {
@@ -3340,6 +3392,7 @@ pub(crate) async fn reap_ordinary_external_worker_for_tests(
                 ));
             }
         };
+    let finished_without_event = matches!(&joined, Ok((_, Ok(None))));
     let mut report = AsyncAgentProviderPollReport {
         polls: 0,
         executions: 0,
@@ -3355,7 +3408,11 @@ pub(crate) async fn reap_ordinary_external_worker_for_tests(
         &mut workers,
     )
     .await?;
-    if !workers.is_empty() || !owners.is_empty() || report.executions != 0 {
+    if !finished_without_event
+        || !workers.is_empty()
+        || !owners.is_empty()
+        || report.executions != 0
+    {
         workers.shutdown().await;
         return Err(MezError::invalid_state(
             "ordinary external worker did not retire cleanly",
@@ -3375,7 +3432,7 @@ mod tests {
     mod compaction_waves;
     pub(super) mod incomplete;
     mod network_progress;
-    mod request_validation;
+    pub(super) mod request_validation;
 
     /// The observed title worker preserves normalized incurred usage even when
     /// sanitization rejects the response. Neither branch exposes rejected text,
