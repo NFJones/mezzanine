@@ -12,19 +12,19 @@ use crate::host::async_runtime::{
 /// receipt ownership; that mixed-source seam has separate coverage requirements.
 #[tokio::test]
 async fn budget_config_transport_mixed_prefix_keeps_atomic_theme_group() {
-    qualify_mixed_prefix(false, false).await;
+    Box::pin(qualify_mixed_prefix(false, false)).await;
 }
 
 #[tokio::test]
 async fn budget_config_transport_metadata_survives_fork_read() {
-    qualify_mixed_prefix(true, false).await;
+    Box::pin(qualify_mixed_prefix(true, false)).await;
 }
 
 /// A returned publication fault must preserve the real spawn result and stop
 /// the unissued config suffix, including when the fork descriptor is redelivered.
 #[tokio::test]
 async fn budget_config_transport_retains_spawn_result_after_publication_fault() {
-    qualify_mixed_prefix(true, true).await;
+    Box::pin(qualify_mixed_prefix(true, true)).await;
 }
 
 #[tokio::test]
