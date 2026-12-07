@@ -136,6 +136,53 @@ fn runtime_applies_configured_lifecycle_hooks() {
     let _ = fs::remove_dir_all(root);
 }
 
+#[test]
+fn required_disabled_audit_refuses_program_hook_admission() {
+    for use_worker in [false, true] {
+        let root = temp_root("required-disabled-hook-audit");
+        let marker = root.join("hook-output");
+        let audit_path = root.join("audit.jsonl");
+        let mut service = test_runtime_service();
+        if use_worker {
+            service.use_hook_effect_adapter();
+        }
+        service
+            .replace_config_layers(vec![ConfigLayer {
+                name: "primary".into(),
+                path: None,
+                format: ConfigFormat::Toml,
+                scope: ConfigScope::Primary,
+                trusted: true,
+                text: format!(
+                    "[audit]\nenabled=false\nrequired=true\npath={}\n\n[hooks.attach]\nevent='client_attach'\nprogram='/bin/sh'\nargs=['-c', 'printf ran > \"$1\"', 'hook', {}]\n",
+                    serde_json::to_string(&audit_path).unwrap(),
+                    serde_json::to_string(&marker).unwrap(),
+                ),
+            }])
+            .unwrap();
+
+        let (plan, error) = service
+            .run_configured_completed_hooks_with_audit_disposition(HookEvent::ClientAttach, "{}")
+            .unwrap()
+            .expect("the configured hook must be refused before execution");
+        assert_eq!(plan.hook_id, "attach");
+        assert_eq!(error.kind(), crate::error::MezErrorKind::Forbidden);
+        assert!(
+            service
+                .drain_program_hook_transition()
+                .side_effects
+                .is_empty(),
+            "refused start audit must not delegate work to the hook worker"
+        );
+        assert!(!marker.exists(), "the refused hook must not run inline");
+        assert!(
+            !audit_path.exists(),
+            "refusal must not write a start record"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
 /// Verifies runtime config parses hook matcher groups.
 ///
 /// This regression scenario documents the behavior being protected so a
