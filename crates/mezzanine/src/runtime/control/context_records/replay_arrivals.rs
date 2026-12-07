@@ -71,7 +71,7 @@ pub(super) fn bootstrap(
 /// exact legacy collision. Other projection and control failures cannot be
 /// used as rewind evidence.
 #[derive(Debug)]
-pub(super) enum AppendError {
+pub(in crate::runtime::control) enum AppendError {
     Projection(MezError),
     Import(mez_agent::AgentContextError),
 }

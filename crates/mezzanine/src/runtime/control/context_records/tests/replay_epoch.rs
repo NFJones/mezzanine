@@ -19,7 +19,6 @@ fn replay_epoch_preserves_authored_interruption_and_followup() {
 
 /// The old writer saved the note but did not allocate a live chronology slot.
 #[test]
-#[ignore = "legacy interruption consumes the follow-up's reserved slot; bd7eded0"]
 fn replay_epoch_legacy_interruption_preserves_followup_reservation() {
     check_interruption_followup(
         true,
@@ -29,7 +28,6 @@ fn replay_epoch_legacy_interruption_preserves_followup_reservation() {
 }
 
 #[test]
-#[ignore = "accounted legacy interruption also consumes the reserved slot; bd7eded0"]
 fn replay_epoch_accounted_legacy_interruption_preserves_followup_reservation() {
     check_interruption_followup(
         true,
@@ -247,9 +245,21 @@ fn check_interruption_followup(legacy: bool, slot: FollowupSlot, source: Interru
                 tail
             };
             assert_eq!(tail.len(), if retain_marker { 2 } else { 1 });
+            let notes = snapshot.legacy_interruption_notes().collect::<Vec<_>>();
             if retain_marker {
+                assert!(notes.is_empty());
                 assert_eq!(tail[0].record(), marker_record);
                 assert_eq!(tail[0].sequence().get(), frontier);
+            } else {
+                let marker = rows
+                    .iter()
+                    .find(|row| {
+                        TranscriptContextRecord::from_transcript_content(&row.content)
+                            .unwrap()
+                            .is_some_and(|record| record.record() == marker_record)
+                    })
+                    .unwrap();
+                assert_eq!(notes, vec![marker]);
             }
             let followup = tail.last().unwrap();
             assert_eq!(followup.record(), prompt_record);
@@ -322,6 +332,94 @@ fn assert_legacy_interruption_publication(
     let reopened = execute_runtime_agent_history_epoch_work(fresh).unwrap();
     let reopened_snapshot = reopened.records.replay_snapshot().unwrap();
     assert_eq!(reopened_snapshot.identity(), published.identity());
+    let original_notes = snapshot.legacy_interruption_notes().collect::<Vec<_>>();
+    assert_eq!(
+        reopened_snapshot
+            .legacy_interruption_notes()
+            .collect::<Vec<_>>(),
+        original_notes
+    );
+    if let [marker] = original_notes.as_slice() {
+        let selected = "legacy-interruption-selected-copy";
+        let source = snapshot.fork_source(&owner, rows).unwrap();
+        let batch = source.initial_batch(selected, 124).unwrap();
+        fixture
+            .store
+            .accept_transcript_append_receipt(&batch, 124)
+            .unwrap();
+        fixture
+            .store
+            .settle_transcript_append_receipt(&batch, 124)
+            .unwrap();
+        let mut fresh = work(fixture, "other-pane");
+        fresh.store = AgentTranscriptStore::new(&fixture.root);
+        fresh.inputs.conversation_id = selected.into();
+        let selection = execute_runtime_agent_history_epoch_work(fresh).unwrap();
+        let snapshot = selection.records.replay_snapshot().unwrap();
+        assert_eq!(
+            snapshot.legacy_interruption_notes().collect::<Vec<_>>(),
+            vec![*marker]
+        );
+        let selection = selection.records.import_context(selection.blocks).unwrap();
+        assert!(
+            selection
+                .chronology()
+                .iter()
+                .any(|event| event.record() == prompt_record
+                    && event.sequence().get() == followup_sequence)
+        );
+        assert!(
+            !selection
+                .chronology()
+                .iter()
+                .any(|event| event.block().label == "interrupted turn context")
+        );
+
+        // A model-only copy carries this occurrence as audit evidence, not as
+        // a physical row. A later copy of that ID cannot become a new arrival.
+        let mut repeated = (*marker).clone();
+        repeated.conversation_id = selected.into();
+        repeated.sequence = fixture.store.inspect(selected).unwrap().len() as u64 + 1;
+        fixture.store.append_many(&[repeated]).unwrap();
+        let mut fresh = work(fixture, "other-pane");
+        fresh.inputs.conversation_id = selected.into();
+        let error = execute_runtime_agent_history_epoch_work(fresh).unwrap_err();
+        assert!(
+            error.message().contains("audit-only legacy interruption"),
+            "{error}"
+        );
+
+        let target = "legacy-interruption-fork";
+        fixture.store.fork(CONVERSATION, target, 124).unwrap();
+        let mut fresh = work(fixture, "other-pane");
+        fresh.store = AgentTranscriptStore::new(&fixture.root);
+        fresh.inputs.conversation_id = target.into();
+        let fork = execute_runtime_agent_history_epoch_work(fresh).unwrap();
+        let mut expected = (*marker).clone();
+        expected.conversation_id = target.into();
+        expected.created_at_unix_seconds = 124;
+        let fork_snapshot = fork.records.replay_snapshot().unwrap();
+        assert_eq!(
+            fork_snapshot
+                .legacy_interruption_notes()
+                .collect::<Vec<_>>(),
+            vec![&expected]
+        );
+        let fork = fork.records.import_context(fork.blocks).unwrap();
+        assert!(
+            fork.chronology()
+                .iter()
+                .any(|event| event.record() == prompt_record
+                    && event.sequence().get() == followup_sequence)
+        );
+        assert!(
+            !fork
+                .chronology()
+                .iter()
+                .any(|event| event.block().label == "interrupted turn context")
+        );
+        assert_eq!(fixture.store.inspect(CONVERSATION).unwrap(), rows);
+    }
     let reopened = reopened.records.import_context(reopened.blocks).unwrap();
     let followup = reopened
         .chronology()

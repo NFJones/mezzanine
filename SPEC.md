@@ -4852,6 +4852,13 @@ retain the original user prompt, interruption reason, and safely serializable
 action observations as fallback conversation context across runtime recovery.
 An interruption reference written from live chronology MUST preserve its original
 occurrence and sequence. It grants no completion or retry authority.
+When an unsequenced legacy interruption reference alone occupies a committed
+follow-up's original reserved slot, checkpoint replay MAY preserve the reference
+as audit evidence instead of adding it to model chronology. This requires the
+exact committed pair and successful validation of the entire remaining replay.
+Publication and saved copies MUST retain the note without renumbering authored
+events or granting execution authority. A pending or changed row MUST NOT
+qualify for this exception.
 Archive checks for execution and interruption bookkeeping MUST run outside the
 serialized runtime actor. Unchecked chronology candidates MUST NOT be exposed as
 accepted transcript rows or used to authorize durable history publication. Later

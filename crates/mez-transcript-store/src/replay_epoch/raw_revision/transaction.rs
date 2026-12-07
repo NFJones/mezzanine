@@ -97,6 +97,17 @@ impl AgentTranscriptStore {
         let Some(index) = rows.iter().position(|row| row.sequence == sequence) else {
             return Ok(Cas::Deleted);
         };
+        for note in &envelope.manifest.legacy_interruptions {
+            note.verify_archive_tail(cid, &rows, 0)?;
+            let marker = note.marker();
+            if marker.conversation_id == cid
+                && (marker.sequence == sequence || marker.sequence.checked_add(1) == Some(sequence))
+            {
+                return Err(TranscriptStoreError::conflict(
+                    "content edit would change a retained legacy interruption pair",
+                ));
+            }
+        }
         let original = rows[index].clone();
         let authored = content::semantic(&original)?;
         let image = self.indexed_row_reference_locked(cid, sequence)?;
@@ -276,7 +287,11 @@ impl AgentTranscriptStore {
         envelope.manifest.archive_cut = Some(cursor::ArchiveCut::for_revised_rows(
             cid, &rows, through, last,
         )?);
-        envelope.manifest.version = MODE_MANIFEST_VERSION;
+        envelope.manifest.version = if envelope.manifest.legacy_interruptions.is_empty() {
+            MODE_MANIFEST_VERSION
+        } else {
+            LEGACY_INTERRUPTION_MANIFEST_VERSION
+        };
         envelope.manifest.head_policy = Some(revised_owner.head_policy());
         envelope.manifest.revision = parent
             .revision
@@ -420,8 +435,10 @@ impl AgentTranscriptStore {
             payload::read(&directory, &reference)
         })?;
         replacement.verify_escrow_payloads(&directory)?;
-        if !matches!(replacement.manifest.version, 11 | MODE_MANIFEST_VERSION)
-            || replacement.manifest.expected_parent.as_ref() != Some(&intent.parent)
+        if !matches!(
+            replacement.manifest.version,
+            11 | MODE_MANIFEST_VERSION | LEGACY_INTERRUPTION_MANIFEST_VERSION
+        ) || replacement.manifest.expected_parent.as_ref() != Some(&intent.parent)
         {
             return Err(invalid("content edit replacement parent changed"));
         }

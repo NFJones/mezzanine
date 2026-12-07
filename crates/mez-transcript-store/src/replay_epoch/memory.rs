@@ -19,6 +19,7 @@ pub struct ReplayMemorySource {
     /// Original or locally witnessed controls before checkpoint restoration
     /// deliberately strips controller-minted closure witnesses.
     controls: Vec<(ContextBlockOccurrenceId, TranscriptEntry)>,
+    legacy_interruptions: Vec<super::legacy_interruption::LegacyInterruption>,
 }
 
 impl std::fmt::Debug for ReplayMemorySource {
@@ -195,6 +196,7 @@ impl ReplayMemorySource {
             rows: captured,
             payloads: qualified.payloads,
             controls: Vec::new(),
+            legacy_interruptions: Vec::new(),
         })
     }
 
@@ -313,11 +315,22 @@ impl ReplayMemorySource {
             reference.validate(content.as_bytes())?;
             payloads.insert(reference.sha256.clone(), content);
         }
+        let notes = durable.map(|source| &source.legacy_interruptions);
+        let previous_notes = previous.map(|source| &source.legacy_interruptions);
+        let legacy_interruptions = match (notes, previous_notes) {
+            (Some(current), Some(previous)) if !current.starts_with(previous) => {
+                return Err(invalid("memory copy lost original interruption evidence"));
+            }
+            (Some(current), _) => current.clone(),
+            (None, Some(previous)) => previous.clone(),
+            (None, None) => Vec::new(),
+        };
         let mut capture = Self {
             escrow: items,
             rows: captured,
             payloads,
             controls: Vec::new(),
+            legacy_interruptions,
         };
         if owner.revision().get() == 0 && !needed.is_empty() {
             capture.capture_raw_controls(owner, previous, durable, rows)?;
@@ -343,6 +356,7 @@ impl ReplayMemorySource {
             &self.rows,
             self.payloads.clone(),
         )?;
+        source.legacy_interruptions = self.legacy_interruptions.clone();
         if owner.revision().get() == 0 {
             source.append_raw_controls(&self.controls)?;
         }

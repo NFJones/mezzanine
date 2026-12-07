@@ -412,11 +412,41 @@ pub(in crate::runtime) fn runtime_agent_history_epoch_from_snapshot(
                 &inputs.conversation_id,
                 snapshot.clone(),
             )?;
-            let blocks = records.append_replay_arrivals(
+            let blocks = match records.try_append_replay_arrivals(
                 rendered.blocks,
                 &rendered.records,
                 &rendered.execution_events,
-            )?;
+            ) {
+                Ok(blocks) => blocks,
+                Err(super::context_records::AppendError::Import(error)) => {
+                    let Some(rewind) = error.rewind() else {
+                        return Err(error.into());
+                    };
+                    let Some(marker) = snapshot.legacy_interruption_for_rewind(rewind)? else {
+                        return Err(error.into());
+                    };
+                    // The failed import left the frozen owner unchanged. Retry
+                    // once, validating every remaining row and lifecycle control.
+                    let remaining = entries
+                        .iter()
+                        .filter(|row| *row != marker)
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    if remaining.len().checked_add(1) != Some(entries.len()) {
+                        return Err(error.into());
+                    }
+                    let rendered =
+                        project_typed_replay_arrivals(&inputs, &remaining, accounting, snapshot)?;
+                    let blocks = records.try_append_replay_arrivals(
+                        rendered.blocks,
+                        &rendered.records,
+                        &rendered.execution_events,
+                    )?;
+                    records.retain_legacy_interruption(rewind)?;
+                    blocks
+                }
+                Err(error) => return Err(error.into()),
+            };
             Ok((records, blocks))
         })();
         return match projection {

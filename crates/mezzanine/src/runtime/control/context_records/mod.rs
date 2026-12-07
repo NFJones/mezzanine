@@ -29,6 +29,7 @@ mod execution_controls;
 mod prefix_import;
 mod raw_history;
 mod replay_arrivals;
+pub(super) use replay_arrivals::AppendError;
 
 /// Non-model-visible records for the exact projected history prefix.
 #[derive(Debug, Clone, Default)]
@@ -177,6 +178,7 @@ impl RuntimeContextRecords {
     /// identities against that unchanged base and preserves explicit sequences.
     /// Only explicit accounted task admissions replay instruction supersession;
     /// ordinary source grants no completion or transport/append receipt.
+    #[cfg(test)]
     pub(super) fn append_replay_arrivals(
         &mut self,
         blocks: Vec<ContextBlock>,
@@ -187,12 +189,12 @@ impl RuntimeContextRecords {
             .map_err(MezError::from)
     }
 
-    fn try_append_replay_arrivals(
+    pub(super) fn try_append_replay_arrivals(
         &mut self,
         blocks: Vec<ContextBlock>,
         arrivals: &Self,
         execution: &[mez_agent::ImportedExecutionEvent],
-    ) -> std::result::Result<Vec<ContextBlock>, replay_arrivals::AppendError> {
+    ) -> std::result::Result<Vec<ContextBlock>, AppendError> {
         arrivals.ensure_valid()?;
         let replay = self.replay.as_ref().ok_or_else(invalid)?;
         let owner = mez_agent::ReplayEpochContext::from_owned_context(
@@ -224,6 +226,21 @@ impl RuntimeContextRecords {
         replay.body = owner.into_owned_context();
         replay.blocks = blocks.len();
         Ok(blocks)
+    }
+
+    /// Binds the exact archive-only note to the successfully replayed body.
+    pub(super) fn retain_legacy_interruption(
+        &mut self,
+        rewind: mez_agent::ImportedArrivalRewind,
+    ) -> Result<()> {
+        let replay = self.replay.as_mut().ok_or_else(invalid)?;
+        let owner = mez_agent::ReplayEpochContext::from_owned_context(
+            replay.conversation.clone(),
+            replay.body.clone(),
+        )?;
+        let snapshot = replay.snapshot.as_mut().ok_or_else(invalid)?;
+        std::sync::Arc::make_mut(snapshot).retain_legacy_interruption(rewind, &owner)?;
+        Ok(())
     }
 
     /// Shares the original coherent identity/source with frozen history owners.

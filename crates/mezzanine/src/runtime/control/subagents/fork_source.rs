@@ -190,7 +190,7 @@ impl RuntimeSubagentForkReadWork {
         RuntimeSubagentForkSnapshot,
         Vec<(u64, mez_agent::ContextBlockRecord)>,
     )> {
-        if let Some(replay) = &source.replay {
+        if source.replay.is_some() {
             let history = super::super::context::runtime_agent_history_epoch_from_snapshot(
                 super::super::context::RuntimeAgentHistoryEpochInputs {
                     pane_id: self.parent_pane_id.clone(),
@@ -207,7 +207,10 @@ impl RuntimeSubagentForkReadWork {
                 MezError::invalid_state("fork source lost its original typed checkpoint")
             })?;
             let stable = history.records.stable_records_for_copy()?;
-            let replay = replay
+            let replay = history
+                .records
+                .replay_snapshot()
+                .ok_or_else(|| MezError::invalid_state("fork source lost its replay evidence"))?
                 .fork_source(&owner, original_rows)?
                 .with_stable_records(stable.clone())?;
             return Ok((

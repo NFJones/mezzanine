@@ -7,6 +7,7 @@ use crate::encoding::{decode_transcript_entry, encode_transcript_entry};
 use mez_agent::transcript::{TranscriptContextEvent, TranscriptContextRecord};
 use mez_agent::{ContextBlockOccurrenceId, TranscriptEntry, TranscriptRole};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Limits the metadata carried forward in each immutable publication.
 const LIMIT: usize = 256 * 1024;
@@ -77,6 +78,36 @@ impl LegacyInterruption {
 
     pub(super) fn marker(&self) -> &TranscriptEntry {
         &self.marker
+    }
+
+    /// Rebinds the physical image only after the ordinary copy has produced
+    /// the same contents and occurrence IDs with its new owner and timestamp.
+    pub(super) fn retarget_archive_copy(
+        &mut self,
+        followup: &TranscriptEntry,
+        target: &str,
+        rows: &[TranscriptEntry],
+    ) -> Result<()> {
+        self.verify_followup(followup)?;
+        let checked_copy = |original: &TranscriptEntry| -> Result<TranscriptEntry> {
+            let candidate = rows
+                .binary_search_by_key(&original.sequence, |row| row.sequence)
+                .ok()
+                .map(|index| &rows[index])
+                .ok_or_else(|| invalid("saved copy lost legacy interruption evidence"))?;
+            let mut expected = original.clone();
+            expected.conversation_id = target.into();
+            expected.created_at_unix_seconds = candidate.created_at_unix_seconds;
+            if &expected != candidate {
+                return Err(invalid("saved copy changed legacy interruption evidence"));
+            }
+            Ok(expected)
+        };
+        let marker = checked_copy(&self.marker)?;
+        let followup = checked_copy(followup)?;
+        self.marker = marker;
+        self.followup = Payload::new(encode_transcript_entry(&followup)?.as_bytes());
+        self.verify_followup(&followup)
     }
 
     /// Checks physical custody of the exact original pair. Rows inside an
@@ -199,4 +230,53 @@ pub(super) fn validate(evidence: &[LegacyInterruption]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// A local marker can occupy only its original archive slot. All note IDs,
+/// including inherited ones without a local row, remain reserved for audit.
+#[derive(Default)]
+pub(super) struct AuditRows<'a> {
+    markers: BTreeMap<u64, &'a TranscriptEntry>,
+    occurrences: BTreeSet<ContextBlockOccurrenceId>,
+}
+
+impl AuditRows<'_> {
+    pub(super) fn is_original(
+        &self,
+        row: &TranscriptEntry,
+        occurrence: ContextBlockOccurrenceId,
+    ) -> Result<bool> {
+        if let Some(original) = self.markers.get(&row.sequence) {
+            if *original != row {
+                return Err(invalid("legacy interruption conflicts with replay source"));
+            }
+            return Ok(true);
+        }
+        if self.occurrences.contains(&occurrence) {
+            return Err(invalid(
+                "audit-only legacy interruption repeats canonical source",
+            ));
+        }
+        Ok(false)
+    }
+}
+
+/// The caller supplies the positive committed view and its independently
+/// verified cut. A receipt inherited by a model-only copy has no local row.
+pub(super) fn qualify_archive_tail<'a>(
+    notes: &'a [LegacyInterruption],
+    conversation: &str,
+    committed: &[TranscriptEntry],
+    sealed_through: u64,
+) -> Result<AuditRows<'a>> {
+    let mut audit = AuditRows::default();
+    for note in notes {
+        note.verify_archive_tail(conversation, committed, sealed_through)?;
+        audit.occurrences.insert(note.marker_id()?);
+        let marker = note.marker();
+        if marker.conversation_id == conversation && marker.sequence > sealed_through {
+            audit.markers.insert(marker.sequence, marker);
+        }
+    }
+    Ok(audit)
 }

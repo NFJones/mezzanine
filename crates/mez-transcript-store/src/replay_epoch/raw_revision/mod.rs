@@ -26,7 +26,10 @@ impl RawRevisionOrigin {
     pub(super) fn validate(&self, manifest: &Manifest) -> Result<()> {
         self.base.validate_format()?;
         if self.base.bytes as u64 > MANIFEST_LIMIT
-            || !matches!(manifest.version, 11 | MODE_MANIFEST_VERSION)
+            || !matches!(
+                manifest.version,
+                11 | MODE_MANIFEST_VERSION | LEGACY_INTERRUPTION_MANIFEST_VERSION
+            )
             || manifest.is_source_preserving_root()
             || manifest.expected_parent.is_none()
             || manifest.parent_head != manifest.head
@@ -51,7 +54,7 @@ impl RawRevisionOrigin {
             .map_err(|_| invalid("invalid original raw revision receipt"))?;
         base.validate(&manifest.conversation_id)?;
         if base.manifest.raw_revision_origin.is_some()
-            || base.manifest.version > ISLAND_MANIFEST_VERSION
+            || base.manifest.version > LEGACY_INTERRUPTION_MANIFEST_VERSION
             || manifest.version == 11 && base.manifest.version > 10
             || base.manifest.epoch_revision != manifest.epoch_revision
             || base.manifest.head != manifest.head
@@ -99,7 +102,7 @@ impl RawRevisionOrigin {
         let mut expected = base.manifest;
         expected.version = manifest.version;
         expected.head_policy =
-            (manifest.version == MODE_MANIFEST_VERSION).then_some(current.head_policy());
+            (manifest.version >= MODE_MANIFEST_VERSION).then_some(current.head_policy());
         expected.revision = manifest.revision;
         expected.publication = manifest.publication;
         expected.expected_parent = manifest.expected_parent.clone();

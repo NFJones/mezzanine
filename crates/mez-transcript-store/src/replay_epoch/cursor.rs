@@ -301,6 +301,7 @@ pub(super) struct ArchiveCapture {
     pub(super) cut: ArchiveCut,
     pub(super) rows: Vec<TranscriptEntry>,
     pub(super) archived: BTreeSet<ContextBlockOccurrenceId>,
+    pub(super) legacy_interruptions: Vec<super::legacy_interruption::LegacyInterruption>,
 }
 
 impl ArchiveCapture {
@@ -358,7 +359,10 @@ impl ArchiveCapture {
     pub(super) fn prepare(
         store: &AgentTranscriptStore,
         cid: &str,
-        previous: Option<&ArchiveCut>,
+        original: (
+            Option<&ArchiveCut>,
+            Vec<super::legacy_interruption::LegacyInterruption>,
+        ),
         backing: impl FnOnce(
             &[TranscriptEntry],
             &TranscriptRowOrigins,
@@ -368,8 +372,15 @@ impl ArchiveCapture {
         allow_absent: bool,
     ) -> Result<(Self, Vec<TranscriptEntry>)> {
         store.ensure_row_digest_lookup_index_locked(cid)?;
+        let (previous, legacy_interruptions) = original;
         let base = previous.cloned().unwrap_or_else(ArchiveCut::empty);
         let window = read_window(store, cid, &base, allow_absent)?;
+        let audit_rows = super::legacy_interruption::qualify_archive_tail(
+            &legacy_interruptions,
+            cid,
+            &window.rows,
+            base.through_sequence,
+        )?;
         let indexed = store.available_indexed_row_origins_locked(cid, &window.rows)?;
         let (items, captured) = backing(&window.rows, &indexed)?;
         let current = source
@@ -395,6 +406,7 @@ impl ArchiveCapture {
                 covered,
                 captured: &captured,
             },
+            &audit_rows,
             |reference| {
                 if let Some(content) = current.get(&reference.sha256) {
                     reference.validate(content.as_bytes())?;
@@ -450,6 +462,7 @@ impl ArchiveCapture {
                 cut,
                 rows: window.rows,
                 archived,
+                legacy_interruptions,
             },
             captured,
         ))
@@ -475,12 +488,21 @@ impl ArchiveCapture {
         }
         let execution_sources =
             store.indexed_execution_sources_locked(cid, &self.rows, self.cut.through_sequence)?;
+        let audit_rows = super::legacy_interruption::qualify_archive_tail(
+            &self.legacy_interruptions,
+            cid,
+            &self.rows,
+            self.previous
+                .as_ref()
+                .map_or(0, ArchiveCut::through_sequence),
+        )?;
         let qualified = escrow::qualify_rows(
             items,
             cid,
             &self.rows,
             &execution_sources,
             admission,
+            &audit_rows,
             resolve,
         )?;
         let prefix = self

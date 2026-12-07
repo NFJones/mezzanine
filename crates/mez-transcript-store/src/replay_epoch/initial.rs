@@ -20,6 +20,7 @@ pub struct ReplayForkSource {
     rows: Vec<TranscriptEntry>,
     control_origins: BTreeMap<u64, ContextBlockOccurrenceId>,
     backing_payloads: BTreeMap<String, String>,
+    pub(super) legacy_interruptions: Vec<legacy_interruption::LegacyInterruption>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -102,6 +103,17 @@ impl ReplayEpochSnapshot {
             .skip(usize::from(owner.head().is_some()))
             .map(|event| event.record().occurrence_id())
             .collect::<BTreeSet<_>>();
+        let arrivals = self
+            .arrivals
+            .iter()
+            .filter(|row| {
+                !self
+                    .legacy_interruptions
+                    .iter()
+                    .any(|note| note.marker() == *row)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
         let items = if needed.is_empty() {
             Vec::new()
         } else {
@@ -109,7 +121,7 @@ impl ReplayEpochSnapshot {
                 inherited,
                 owner,
                 &producer.ok_or_else(|| invalid("fork source original producer is missing"))?,
-                &self.arrivals,
+                &arrivals,
             )?
         };
         let items = escrow::copy_selection(&items, &needed)?
@@ -118,7 +130,7 @@ impl ReplayEpochSnapshot {
             .collect::<Vec<_>>();
         escrow::validate(&items)?;
         escrow::validate_current(&items, owner, &[])?;
-        ReplayForkSource::from_parts(
+        let mut fork = ReplayForkSource::from_parts(
             Some(ForkOrigin::Durable(copy::CopyOrigin {
                 conversation: self.conversation_id.clone(),
                 identity: self.identity.clone(),
@@ -128,7 +140,9 @@ impl ReplayEpochSnapshot {
             items,
             original_rows,
             self.copy_backing.clone(),
-        )
+        )?;
+        fork.legacy_interruptions = self.legacy_interruptions.clone();
+        Ok(fork)
     }
 }
 
@@ -213,6 +227,7 @@ impl ReplayForkSource {
             rows,
             control_origins: BTreeMap::new(),
             backing_payloads,
+            legacy_interruptions: Vec::new(),
         })
     }
 }
@@ -341,7 +356,11 @@ impl ReplayForkSource {
             ForkOrigin::Memory(origin) => (None, Some(origin.clone())),
         };
         let manifest = Manifest {
-            version: MODE_MANIFEST_VERSION,
+            version: if self.legacy_interruptions.is_empty() {
+                MODE_MANIFEST_VERSION
+            } else {
+                LEGACY_INTERRUPTION_MANIFEST_VERSION
+            },
             conversation_id: target.into(),
             epoch_revision: origin.epoch_revision(),
             revision: 1,
@@ -359,6 +378,7 @@ impl ReplayForkSource {
             prefix_origin: None,
             raw_revision_origin: None,
             source_escrow: Some(self.escrow.clone()),
+            legacy_interruptions: self.legacy_interruptions.clone(),
             archive_cut: Some(cursor::ArchiveCut::empty()),
         };
         let envelope = Envelope {
@@ -427,6 +447,12 @@ impl InitialReplayEpoch {
                 "initial typed rows do not cover exact raw membership",
             ));
         }
+        let audit_rows = super::legacy_interruption::qualify_archive_tail(
+            &self.envelope.manifest.legacy_interruptions,
+            self.conversation_id(),
+            rows,
+            0,
+        )?;
         let result = escrow::qualify_rows(
             self.envelope
                 .manifest
@@ -437,6 +463,7 @@ impl InitialReplayEpoch {
             rows,
             &BTreeMap::new(),
             escrow::RowAdmission::AuthoredArrivals,
+            &audit_rows,
             |reference| {
                 self.payloads
                     .get(&reference.sha256)
@@ -489,6 +516,7 @@ impl InitialReplayEpoch {
             arrivals: Vec::new(),
             committed_legacy_interruptions: BTreeSet::new(),
             legacy_followup_pairs: Vec::new(),
+            legacy_interruptions: self.envelope.manifest.legacy_interruptions.clone(),
             archive_cut: self.envelope.manifest.archive_cut.clone(),
             execution_sources: BTreeMap::new(),
         })

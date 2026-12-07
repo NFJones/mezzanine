@@ -1246,6 +1246,7 @@ pub(super) struct QualifiedRows {
     pub(super) copies: BTreeSet<u64>,
     pub(super) arrivals: Vec<TranscriptEntry>,
     pub(super) legacy_interruptions: BTreeSet<u64>,
+    pub(super) audit_slots: BTreeSet<u64>,
 }
 
 /// Qualifies zero-model lifecycle controls against original escrow and actual
@@ -1512,6 +1513,7 @@ pub(super) fn qualify_rows(
     rows: &[TranscriptEntry],
     indexed: &BTreeMap<ContextBlockOccurrenceId, super::super::row_origins::IndexedExecutionSource>,
     admission: RowAdmission<'_>,
+    audit_rows: &super::legacy_interruption::AuditRows<'_>,
     mut resolve: impl FnMut(&Payload) -> Result<String>,
 ) -> Result<QualifiedRows> {
     let index = items
@@ -1520,6 +1522,7 @@ pub(super) fn qualify_rows(
         .collect::<BTreeMap<_, _>>();
     let mut seen = BTreeSet::new();
     let mut qualified = BTreeSet::new();
+    let mut audit_slots = BTreeSet::new();
     let mut events = Vec::with_capacity(rows.len());
     let mut groups = BTreeSet::new();
     let mut arrivals = Vec::new();
@@ -1574,6 +1577,14 @@ pub(super) fn qualify_rows(
         };
         if !seen.insert(authored.record().occurrence_id()) {
             return Err(invalid("replay row repeats an original source occurrence"));
+        }
+        if audit_rows.is_original(row, authored.record().occurrence_id())? {
+            if index.contains_key(&authored.record().occurrence_id()) {
+                return Err(invalid("legacy interruption conflicts with replay source"));
+            }
+            audit_slots.insert(row.sequence);
+            events.push(Some(authored.into_event()));
+            continue;
         }
         if let Some(original) = index.get(&authored.record().occurrence_id()) {
             let content = resolve(original.payload())?;
@@ -1636,6 +1647,7 @@ pub(super) fn qualify_rows(
     let zero = mez_agent::transcript::transcript_zero_projection_indices(rows, &events, &groups);
     if rows.iter().enumerate().any(|(index, row)| {
         !qualified.contains(&row.sequence)
+            && !audit_slots.contains(&row.sequence)
             && !arrival_sequences.contains(&row.sequence)
             && !control_sequences.contains(&row.sequence)
             && !zero.contains(&index)
@@ -1730,6 +1742,7 @@ pub(super) fn qualify_rows(
         copies: qualified,
         arrivals,
         legacy_interruptions,
+        audit_slots,
     })
 }
 

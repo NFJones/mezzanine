@@ -284,6 +284,7 @@ impl AgentTranscriptStore {
             prefix_origin: Some(origin),
             raw_revision_origin: None,
             source_escrow: Some(items),
+            legacy_interruptions: Vec::new(),
             archive_cut: Some(cut),
         };
         let envelope = Envelope {

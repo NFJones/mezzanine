@@ -50,7 +50,6 @@ mod memory;
 pub use memory::ReplayMemorySource;
 mod cursor;
 mod escrow;
-#[cfg(test)]
 mod legacy_interruption;
 mod peer_controls;
 pub use peer_controls::{origin as peer_control_origin, qualify as qualify_peer_controls};
@@ -93,6 +92,8 @@ const MODE_MANIFEST_VERSION: u32 = 12;
 /// Summary receipts may cover completed units around exact retained islands.
 /// Older versions keep their original contiguous-prefix validation and digests.
 const ISLAND_MANIFEST_VERSION: u32 = 13;
+/// Carries original interruption evidence separately from canonical members.
+const LEGACY_INTERRUPTION_MANIFEST_VERSION: u32 = 14;
 
 /// Exact committed parent, distinct from attempt generations and cache lineage.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +128,7 @@ pub struct ReplayEpochSnapshot {
     /// Positions of provenance-checked pairs in `arrivals`. Earlier arrivals
     /// can advance the frontier; only canonical import can check that slot.
     legacy_followup_pairs: Vec<usize>,
+    legacy_interruptions: Vec<legacy_interruption::LegacyInterruption>,
     archive_cut: Option<cursor::ArchiveCut>,
     /// Bounded original execution descriptors checked under this snapshot's
     /// mutation lease and archive cut. They cannot select covered model source.
@@ -192,6 +194,15 @@ impl ReplayEpochSnapshot {
         &self,
         rewind: mez_agent::ImportedArrivalRewind,
     ) -> Result<Option<&mez_agent::TranscriptEntry>> {
+        Ok(self
+            .legacy_pair_for_rewind(rewind)?
+            .map(|(marker, _)| marker))
+    }
+
+    fn legacy_pair_for_rewind(
+        &self,
+        rewind: mez_agent::ImportedArrivalRewind,
+    ) -> Result<Option<(&mez_agent::TranscriptEntry, &mez_agent::TranscriptEntry)>> {
         use mez_agent::transcript::{TranscriptContextEvent, TranscriptContextRecord};
 
         if rewind.previous_sequence != Some(rewind.reserved) || rewind.next <= rewind.reserved.get()
@@ -221,10 +232,50 @@ impl ReplayEpochSnapshot {
                 _ => return Err(invalid("qualified legacy follow-up has no reservation")),
             };
             if reserved == rewind.reserved.get() {
-                return Ok(Some(marker));
+                return Ok(Some((marker, followup)));
             }
         }
         Ok(None)
+    }
+
+    /// Retains the original audit row after the caller has replayed the complete
+    /// suffix without it. Neither this receipt nor the omission acknowledges
+    /// any pending append or authorizes a new execution.
+    pub fn retain_legacy_interruption(
+        &mut self,
+        rewind: mez_agent::ImportedArrivalRewind,
+        owner: &ReplayEpochContext,
+    ) -> Result<()> {
+        let (marker, followup) = self
+            .legacy_pair_for_rewind(rewind)?
+            .ok_or_else(|| invalid("legacy interruption has no exact committed pair"))?;
+        let note = legacy_interruption::LegacyInterruption::capture(marker, followup, rewind)?;
+        let marker_id = note.marker_id()?;
+        if owner.conversation_id().as_str() != self.conversation_id
+            || owner
+                .context()
+                .chronology()
+                .iter()
+                .any(|event| event.record().occurrence_id() == marker_id)
+            || !owner.context().chronology().iter().any(|event| {
+                event.record().occurrence_id() == rewind.arrival
+                    && event.sequence() == rewind.reserved
+            })
+        {
+            return Err(invalid(
+                "legacy interruption does not match the replayed owner",
+            ));
+        }
+        let mut notes = self.legacy_interruptions.clone();
+        notes.push(note);
+        legacy_interruption::validate(&notes)?;
+        self.legacy_interruptions = notes;
+        Ok(())
+    }
+
+    /// Original audit-only interruption rows, never current model membership.
+    pub fn legacy_interruption_notes(&self) -> impl Iterator<Item = &mez_agent::TranscriptEntry> {
+        self.legacy_interruptions.iter().map(|note| note.marker())
     }
 
     /// Borrows the exact committed identity captured with this checked source.
@@ -391,6 +442,8 @@ struct Manifest {
     /// Absent only in the old v4 prototype, which has no inherited escrow proof.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_escrow: Option<Vec<escrow::EscrowOccurrence>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    legacy_interruptions: Vec<legacy_interruption::LegacyInterruption>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     archive_cut: Option<cursor::ArchiveCut>,
 }
@@ -576,6 +629,7 @@ impl ReplayEpochCommit {
             arrivals: Vec::new(),
             committed_legacy_interruptions: BTreeSet::new(),
             legacy_followup_pairs: Vec::new(),
+            legacy_interruptions: proposal.envelope.manifest.legacy_interruptions.clone(),
             archive_cut: proposal.envelope.manifest.archive_cut.clone(),
             execution_sources: BTreeMap::new(),
         })
@@ -677,7 +731,9 @@ impl ReplayEpochPublication {
             &mut payloads,
         )?;
         let manifest = Manifest {
-            version: if island_summary {
+            version: if !backing.archive.legacy_interruptions.is_empty() {
+                LEGACY_INTERRUPTION_MANIFEST_VERSION
+            } else if island_summary {
                 ISLAND_MANIFEST_VERSION
             } else {
                 MODE_MANIFEST_VERSION
@@ -709,6 +765,7 @@ impl ReplayEpochPublication {
                 &backing.arrivals,
                 &backing.archive.archived,
             )?),
+            legacy_interruptions: backing.archive.legacy_interruptions.clone(),
             archive_cut: Some(backing.archive.cut.clone()),
         };
         let envelope = Envelope {
@@ -794,7 +851,7 @@ impl ReplayEpochPublication {
         let expected_anchor = source.context().chronology().first().and_then(|event| {
             if source.head().is_some() || covered_ids.contains(&event.record().occurrence_id()) {
                 Some(event.sequence().get())
-            } else if envelope.manifest.version == ISLAND_MANIFEST_VERSION {
+            } else if envelope.manifest.version >= ISLAND_MANIFEST_VERSION {
                 event
                     .sequence()
                     .get()
@@ -978,13 +1035,28 @@ impl AgentTranscriptStore {
             }
             arrivals = by_slot.into_values().collect();
         }
+        let inherited_notes = current.as_ref().map_or(&[][..], |current| {
+            current.manifest.legacy_interruptions.as_slice()
+        });
+        let notes = capture.history.map_or(inherited_notes, |history| {
+            history.legacy_interruptions.as_slice()
+        });
+        if !notes.starts_with(inherited_notes) {
+            return Err(invalid(
+                "replay preparation lost original interruption evidence",
+            ));
+        }
+        arrivals.retain(|row| !notes.iter().any(|note| note.marker() == row));
         let (mut archive, arrivals) = cursor::ArchiveCapture::prepare(
             self,
             conversation_id,
-            current
-                .as_ref()
-                .and_then(|current| current.manifest.archive_cut.as_ref())
-                .or_else(|| legacy.as_ref().map(|(_, cut)| cut)),
+            (
+                current
+                    .as_ref()
+                    .and_then(|current| current.manifest.archive_cut.as_ref())
+                    .or_else(|| legacy.as_ref().map(|(_, cut)| cut)),
+                notes.to_vec(),
+            ),
             |rows, indexed| {
                 cursor::ArchiveCapture::validate_raw_capture(
                     rows,
@@ -1140,6 +1212,7 @@ impl AgentTranscriptStore {
             arrivals: Vec::new(),
             committed_legacy_interruptions: BTreeSet::new(),
             legacy_followup_pairs: Vec::new(),
+            legacy_interruptions: envelope.manifest.legacy_interruptions.clone(),
             archive_cut: envelope.manifest.archive_cut.clone(),
             execution_sources: BTreeMap::new(),
         }))
@@ -1170,12 +1243,19 @@ impl AgentTranscriptStore {
             rows,
             snapshot.covered_archive_frontier(),
         )?;
+        let audit_rows = legacy_interruption::qualify_archive_tail(
+            &snapshot.legacy_interruptions,
+            conversation_id,
+            &view.committed,
+            snapshot.covered_archive_frontier(),
+        )?;
         let qualified = escrow::qualify_rows(
             escrow,
             conversation_id,
             rows,
             &execution_sources,
             escrow::RowAdmission::AuthoredArrivals,
+            &audit_rows,
             |reference| payload::read(&self.root.join(conversation_id), reference),
         )?;
         snapshot.committed_legacy_interruptions = qualified
@@ -1191,6 +1271,7 @@ impl AgentTranscriptStore {
             .map(|row| row.sequence)
             .collect();
         snapshot.qualified_rows = qualified.copies;
+        snapshot.qualified_rows.extend(qualified.audit_slots);
         snapshot.arrivals = qualified.arrivals;
         snapshot.execution_sources = execution_sources;
         for (index, row) in snapshot.arrivals.iter().enumerate() {
@@ -1496,6 +1577,12 @@ impl AgentTranscriptStore {
             &rows,
             proposal.backing.archive.cut.through_sequence(),
         )?;
+        let audit_rows = legacy_interruption::qualify_archive_tail(
+            &manifest.legacy_interruptions,
+            &manifest.conversation_id,
+            &rows,
+            proposal.backing.archive.cut.through_sequence(),
+        )?;
         escrow::qualify_rows(
             manifest.source_escrow.as_deref().unwrap_or_default(),
             &manifest.conversation_id,
@@ -1508,6 +1595,7 @@ impl AgentTranscriptStore {
                 // has no in-memory exact capture for accounting normalization.
                 captured: &[],
             },
+            &audit_rows,
             |reference| {
                 if let Some(content) = proposal.payloads.get(&reference.sha256) {
                     reference.validate(content.as_bytes())?;
@@ -1698,17 +1786,19 @@ impl Envelope {
             (manifest.version, manifest.head_policy, manifest.head),
             (4..=11, None, Some(_))
                 | (
-                    MODE_MANIFEST_VERSION | ISLAND_MANIFEST_VERSION,
+                    MODE_MANIFEST_VERSION
+                        | ISLAND_MANIFEST_VERSION
+                        | LEGACY_INTERRUPTION_MANIFEST_VERSION,
                     Some(ReplayHeadPolicy::Summary),
                     Some(_)
                 )
                 | (
-                    MODE_MANIFEST_VERSION,
+                    MODE_MANIFEST_VERSION | LEGACY_INTERRUPTION_MANIFEST_VERSION,
                     Some(ReplayHeadPolicy::IntentionalOmission),
                     None
                 )
         );
-        let empty_raw_root = manifest.version == MODE_MANIFEST_VERSION
+        let empty_raw_root = manifest.version >= MODE_MANIFEST_VERSION
             && manifest.committed_head_policy() == ReplayHeadPolicy::IntentionalOmission
             && manifest.is_source_preserving_root();
         if !matches!(
@@ -1717,9 +1807,13 @@ impl Envelope {
                 manifest.source_escrow.is_some(),
                 manifest.archive_cut.is_some()
             ),
-            (4, false, false) | (5, true, false) | (6..=13, true, true)
+            (4, false, false)
+                | (5, true, false)
+                | (6..=LEGACY_INTERRUPTION_MANIFEST_VERSION, true, true)
         ) || manifest.conversation_id != conversation_id
             || !valid_head_policy
+            || (manifest.version == LEGACY_INTERRUPTION_MANIFEST_VERSION)
+                == manifest.legacy_interruptions.is_empty()
             || manifest.version < 11 && manifest.raw_revision_origin.is_some()
             || manifest.version == 11 && manifest.raw_revision_origin.is_none()
             || manifest.revision == 0
@@ -1759,6 +1853,22 @@ impl Envelope {
                 != manifest.covered.len()
         {
             return Err(invalid("manifest integrity, identity or parent is invalid"));
+        }
+        legacy_interruption::validate(&manifest.legacy_interruptions)?;
+        for note in &manifest.legacy_interruptions {
+            let id = note.marker_id()?;
+            if manifest.source_checkpoint.contains_occurrence(id)
+                || manifest.checkpoint.contains_occurrence(id)
+                || manifest
+                    .source_escrow
+                    .iter()
+                    .flatten()
+                    .any(|item| item.occurrence_id() == id)
+            {
+                return Err(invalid(
+                    "audit-only legacy interruption repeats canonical source",
+                ));
+            }
         }
         if let Some(escrow) = &manifest.source_escrow {
             escrow::validate(escrow)?;

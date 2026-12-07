@@ -32,8 +32,10 @@ impl CopyOrigin {
             bytes: 0,
         }
         .validate_format()?;
-        if !matches!(manifest.version, 8..=10 | MODE_MANIFEST_VERSION)
-            || manifest.memory_copy_origin.is_some()
+        if !matches!(
+            manifest.version,
+            8..=10 | MODE_MANIFEST_VERSION | LEGACY_INTERRUPTION_MANIFEST_VERSION
+        ) || manifest.memory_copy_origin.is_some()
             || manifest.prefix_origin.is_some()
             || self.conversation == manifest.conversation_id
             || self.identity.epoch_revision == 0
@@ -66,8 +68,10 @@ pub(super) struct MemoryCopyOrigin {
 impl MemoryCopyOrigin {
     pub(super) fn validate(&self, manifest: &Manifest) -> Result<()> {
         mez_agent::transcript::validate_conversation_id(&self.conversation)?;
-        if !matches!(manifest.version, 9 | 10 | MODE_MANIFEST_VERSION)
-            || manifest.copy_origin.is_some()
+        if !matches!(
+            manifest.version,
+            9 | 10 | MODE_MANIFEST_VERSION | LEGACY_INTERRUPTION_MANIFEST_VERSION
+        ) || manifest.copy_origin.is_some()
             || manifest.prefix_origin.is_some()
             || self.conversation == manifest.conversation_id
             || self.epoch_revision == 0
@@ -99,6 +103,8 @@ pub struct ReplayEpochCopy {
     payloads: BTreeMap<String, String>,
     /// Original full-row proofs captured while the source lease is held.
     indexed_origins: super::super::TranscriptRowOrigins,
+    legacy_interruptions: Vec<legacy_interruption::LegacyInterruption>,
+    legacy_followups: BTreeMap<u64, mez_agent::TranscriptEntry>,
 }
 
 impl ReplayEpochCopy {
@@ -108,7 +114,11 @@ impl ReplayEpochCopy {
         cut: cursor::ArchiveCut,
     ) -> Result<(Envelope, BTreeMap<String, String>)> {
         let manifest = Manifest {
-            version: MODE_MANIFEST_VERSION,
+            version: if self.legacy_interruptions.is_empty() {
+                MODE_MANIFEST_VERSION
+            } else {
+                LEGACY_INTERRUPTION_MANIFEST_VERSION
+            },
             conversation_id: self.target,
             epoch_revision: self.origin.epoch_revision(),
             revision: 1,
@@ -126,6 +136,7 @@ impl ReplayEpochCopy {
             prefix_origin: None,
             raw_revision_origin: None,
             source_escrow: Some(self.escrow),
+            legacy_interruptions: self.legacy_interruptions,
             archive_cut: Some(cut),
         };
         Ok((
@@ -172,6 +183,22 @@ impl AgentTranscriptStore {
             .ok_or_else(|| invalid("copied source requires explicit archive-cut migration"))?;
         cut.verify_archived(self, source, escrow)?;
         cut.verify_complete_source(self, source)?;
+        let legacy_interruptions = envelope.manifest.legacy_interruptions.clone();
+        let mut legacy_followups = BTreeMap::new();
+        for note in &legacy_interruptions {
+            if note.marker().conversation_id == source {
+                note.verify_archive_tail(source, rows, 0)?;
+                let sequence = note.marker().sequence + 1;
+                let index = rows
+                    .binary_search_by_key(&sequence, |row| row.sequence)
+                    .map_err(|_| invalid("saved copy lost original legacy follow-up"))?;
+                legacy_followups.insert(sequence, rows[index].clone());
+            } else if note.marker().conversation_id == target {
+                return Err(invalid(
+                    "saved copy target aliases inherited interruption evidence",
+                ));
+            }
+        }
         let indexed_origins = self.available_indexed_row_origins_locked(source, rows)?;
         if rows
             .iter()
@@ -216,6 +243,8 @@ impl AgentTranscriptStore {
             archive_frontier: cut.through_sequence(),
             payloads,
             indexed_origins,
+            legacy_interruptions,
+            legacy_followups,
         }))
     }
 
@@ -225,7 +254,7 @@ impl AgentTranscriptStore {
     /// existing command worker and shares its generation-safe compensation.
     pub fn publish_replay_copy_locked(
         &self,
-        copy: ReplayEpochCopy,
+        mut copy: ReplayEpochCopy,
         rows: &[mez_agent::TranscriptEntry],
         cancelled: &[&AtomicBool],
     ) -> Result<()> {
@@ -264,6 +293,15 @@ impl AgentTranscriptStore {
         let cut =
             cursor::ArchiveCut::for_copied_archive(self, &copy.target, copy.archive_frontier)?;
         cut.verify_archived(self, &copy.target, &copy.escrow)?;
+        for note in &mut copy.legacy_interruptions {
+            if note.marker().conversation_id == copy.origin.conversation {
+                let followup = copy
+                    .legacy_followups
+                    .get(&(note.marker().sequence + 1))
+                    .ok_or_else(|| invalid("saved copy lost captured legacy follow-up"))?;
+                note.retarget_archive_copy(followup, &copy.target, rows)?;
+            }
+        }
         let (envelope, payloads) = copy.into_envelope(cut)?;
         let bytes = encode(&envelope)?;
         if bytes.len() as u64 > MANIFEST_LIMIT {
