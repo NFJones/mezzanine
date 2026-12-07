@@ -5,6 +5,139 @@
 use super::*;
 
 #[test]
+#[ignore = "known failure 5024be9d: external completion refusal lacks bounded local retirement"]
+fn runtime_mcp_completion_contains_required_audit_refusal() {
+    run_completion_audit_refusal_case(false);
+}
+
+/// The real forced retirement path must keep the committed source and first
+/// error even while the worker still propagates the failed audit gate.
+#[test]
+fn runtime_mcp_completion_audit_refusal_retains_original_source() {
+    run_completion_audit_refusal_case(true);
+}
+
+fn run_completion_audit_refusal_case(check_retirement: bool) {
+    let mut body = heap_pinned_completion_audit_refusal_case(check_retirement);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(body.as_mut());
+}
+
+#[inline(never)]
+fn heap_pinned_completion_audit_refusal_case(
+    check_retirement: bool,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> {
+    Box::pin(completion_audit_refusal_case(check_retirement))
+}
+
+async fn completion_audit_refusal_case(check_retirement: bool) {
+    use crate::security::audit::{AuditConfig, AuditLog};
+
+    let (root, mut service, dispatch) = Box::pin(claim_counted_fixture_call()).await;
+    let turn = dispatch.turn.clone();
+    let turn_id = turn.turn_id.clone();
+    let action_id = dispatch.action.id.clone();
+    let (_, group) = service.completion_source_group_for_tests(&turn_id).unwrap();
+    service.set_audit_log(AuditLog::new(AuditConfig {
+        enabled: false,
+        required: true,
+        path: root.join("audit.jsonl"),
+        hash_chain: true,
+    }));
+    let (handle, actor) =
+        AsyncRuntimeSessionActor::new(service, AsyncRuntimeActorConfig::default()).unwrap();
+    let client = async {
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            execute_approved_external_action(handle.clone(), dispatch),
+        )
+        .await;
+        handle.shutdown().await.unwrap();
+        result
+    };
+    let (worker, exit) = tokio::join!(client, actor.run());
+    let mut service = exit.service;
+    let retained = service
+        .agent_turn_executions()
+        .get(&turn_id)
+        .and_then(|execution| {
+            execution
+                .action_results
+                .iter()
+                .find(|result| result.action_id == action_id)
+        })
+        .cloned();
+    let pending = service.agent_provider_task_is_pending(&turn_id);
+    let retirement = check_retirement.then(|| {
+        let before = service.original_completion_source_for_tests(&turn_id, &group);
+        let stop = service.prepare_completion_forced_retirement(&turn);
+        let after = service.original_completion_source_for_tests(&turn_id, &group);
+        let failures = service.completion_required_failures_for_tests(&turn_id);
+        let pending_after = service.agent_provider_task_is_pending(&turn_id);
+        (before, stop, after, failures, pending_after)
+    });
+    let count = fs::read_to_string(root.join("calls")).map(|calls| calls.lines().count());
+    service.terminate_all_pane_processes().unwrap();
+    drop(service);
+    fs::remove_dir_all(root).unwrap();
+
+    assert_eq!(count.unwrap(), 1);
+    let retained =
+        retained.unwrap_or_else(|| panic!("canonical result missing; worker={worker:?}"));
+    assert_eq!(retained.status, ActionStatus::Succeeded);
+    assert!(retained.content_text().contains("hello from mcp"));
+    assert!(!pending, "the refused turn cannot continue");
+    if let Some((before, stop, after, failures, pending_after)) = retirement {
+        assert!(!pending_after, "retirement cannot queue a continuation");
+        let error = worker.unwrap().unwrap_err();
+        assert_eq!(error.kind(), crate::error::MezErrorKind::Forbidden);
+        let (before_execution, before_context, before_error) = before.unwrap();
+        let (after_execution, after_context, after_error) = after.unwrap();
+        assert_eq!(
+            before_execution.action_results,
+            after_execution.action_results
+        );
+        let label = format!("action result {action_id}");
+        let mut results = before_context.chronology().iter().filter(|event| {
+            event
+                .execution_group_id()
+                .is_some_and(|id| id.as_str() == group)
+                && event.block().source == mez_agent::context::ContextSourceKind::ActionResult
+                && event.block().label == label
+        });
+        let persisted_result = results
+            .next()
+            .expect("original result must commit to context");
+        assert_eq!(
+            persisted_result.block().content,
+            mez_agent::action_result_context_content(&retained)
+        );
+        assert!(results.next().is_none(), "context result must commit once");
+        assert_eq!(before_context.chronology(), after_context.chronology());
+        assert_eq!(before_context.blocks(), after_context.blocks());
+        for cause in [
+            before_error.unwrap(),
+            stop.unwrap_err(),
+            after_error.unwrap(),
+        ] {
+            assert_eq!(cause.kind(), error.kind());
+            assert_eq!(cause.message(), error.message());
+        }
+        assert_eq!(failures.first().unwrap().0, "external_audit_entered");
+        return;
+    }
+    assert!(
+        worker
+            .unwrap()
+            .expect("completion refusal escaped the worker")
+            .is_none()
+    );
+}
+
+#[test]
 fn runtime_provider_failure_refusal_retains_issued_mcp_outcome() {
     let mut body = heap_pinned_refusal_case();
     tokio::runtime::Builder::new_current_thread()
@@ -19,7 +152,11 @@ fn heap_pinned_refusal_case() -> std::pin::Pin<Box<dyn std::future::Future<Outpu
     Box::pin(refusal_case())
 }
 
-async fn refusal_case() {
+async fn claim_counted_fixture_call() -> (
+    std::path::PathBuf,
+    RuntimeSessionService,
+    crate::runtime::RuntimeApprovedExternalActionDispatch,
+) {
     let root = temp_root("mcp-provider-failure-refusal");
     fs::create_dir_all(&root).unwrap();
     let calls = root.join("calls");
@@ -50,6 +187,12 @@ async fn refusal_case() {
         .unwrap();
     let dispatch =
         claim_fixture_call(&mut service, "turn-1", "retained-call", "original-work").await;
+    (root, service, dispatch)
+}
+
+async fn refusal_case() {
+    let (root, mut service, dispatch) = Box::pin(claim_counted_fixture_call()).await;
+    let calls = root.join("calls");
     let turn = dispatch.turn;
     let action = dispatch.action;
     let attempt = dispatch.attempt;
