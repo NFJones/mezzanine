@@ -271,6 +271,37 @@ async fn async_program_hook_reports_actual_spawn_failure() {
     assert_eq!(result.failure.unwrap().kind, HookFailureKind::Spawn);
 }
 
+/// A failed pipe collection cannot erase a real exit status or turn a
+/// completed process into an unproven retirement.
+#[tokio::test(flavor = "current_thread")]
+async fn async_program_hook_preserves_exit_status_on_capture_failure() {
+    let hook = HookDefinition {
+        id: "capture-error".into(),
+        event: HookEvent::SessionDetach,
+        invocation: HookInvocation::Program {
+            command: "/bin/sh".into(),
+            args: vec!["-c".into(), "printf captured; exit 7".into()],
+        },
+        enabled: true,
+        required: false,
+        agent_hook: false,
+        matcher_groups: Vec::new(),
+        timeout_ms: Some(5000),
+        on_failure: None,
+    };
+    let plan = plan_hook(&hook).unwrap().unwrap();
+    let result = super::execution::execute_program_hook_with_capture_fault_for_tests(&plan)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.status, HookExecutionStatus::Failed);
+    assert_eq!(result.exit_code, Some(7));
+    let failure = result.failure.unwrap();
+    assert_eq!(failure.kind, HookFailureKind::OutputCapture);
+    assert!(!failure.retryable);
+    assert!(failure.message.contains("fixture stdout capture failed"));
+}
+
 /// Wait for the launched shell to identify itself, then cancel. The executor
 /// must have reaped that direct child by the time it returns `None`.
 #[cfg(unix)]

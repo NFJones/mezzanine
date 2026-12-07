@@ -23202,10 +23202,15 @@ actor ownership. Payload writes, stdout and stderr drains, process waiting,
 and pipe EOF MUST share one finite total deadline. Standard input MUST close
 after the payload, output retention MUST be bounded while both streams
 continue to drain, and timeout or cancellation MUST terminate the private
-process group and reap the direct child. A blocking pre-shell program hook
-MUST retain typed continuation ownership until its worker result either denies
-or resumes the guarded shell phase; stale results after turn settlement MUST
-NOT resume an action.
+process group and reap the direct child. If the direct-child wait fails, the
+runtime MUST retain the unproven retirement at the original hook claim, without
+acknowledging cancellation, launching a replacement hook, or treating that
+failure alone as grounds to stop unrelated services. An output capture failure
+after a confirmed reap is a hook failure, not a spawn failure, and MUST retain
+the observed exit code when available. A blocking pre-shell program hook MUST
+retain typed continuation ownership until its worker result either denies or
+resumes the guarded shell phase; stale results after turn settlement MUST NOT
+resume an action.
 
 Synchronous program-hook output readers MUST support cancellation independently
 of pipe EOF. Timeout MUST retire reader ownership after terminating and reaping

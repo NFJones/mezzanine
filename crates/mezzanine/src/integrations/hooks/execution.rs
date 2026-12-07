@@ -220,6 +220,31 @@ pub async fn execute_program_hook_async_with_cancellation<C>(
 where
     C: std::future::Future<Output = ()>,
 {
+    execute_program_hook_async_inner(
+        plan,
+        cancellation,
+        #[cfg(test)]
+        false,
+    )
+    .await
+}
+
+/// Uses the real process and pipe join path with one test-local stdout fault.
+#[cfg(test)]
+pub(super) async fn execute_program_hook_with_capture_fault_for_tests(
+    plan: &HookExecutionPlan,
+) -> Result<Option<HookExecutionResult>> {
+    execute_program_hook_async_inner(plan, std::future::pending(), true).await
+}
+
+async fn execute_program_hook_async_inner<C>(
+    plan: &HookExecutionPlan,
+    cancellation: C,
+    #[cfg(test)] fail_capture: bool,
+) -> Result<Option<HookExecutionResult>>
+where
+    C: std::future::Future<Output = ()>,
+{
     if plan.run_in_focused_shell {
         return Err(MezError::invalid_args(
             "focused-shell hooks must be executed through the pane shell",
@@ -255,7 +280,18 @@ where
     io_tasks.spawn(async move {
         ProgramHookIoOutput::Stdin(write_async_child_stdin(stdin, &payload).await)
     });
-    io_tasks.spawn(async move { ProgramHookIoOutput::Stdout(read_async_child_pipe(stdout).await) });
+    io_tasks.spawn(async move {
+        let output = read_async_child_pipe(stdout).await;
+        #[cfg(test)]
+        let output = output.and_then(|output| {
+            if fail_capture {
+                Err(MezError::invalid_state("fixture stdout capture failed"))
+            } else {
+                Ok(output)
+            }
+        });
+        ProgramHookIoOutput::Stdout(output)
+    });
     io_tasks.spawn(async move { ProgramHookIoOutput::Stderr(read_async_child_pipe(stderr).await) });
 
     let deadline = tokio::time::Instant::now() + Duration::from_millis(plan.timeout_ms);
