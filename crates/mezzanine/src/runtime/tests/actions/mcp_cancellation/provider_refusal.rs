@@ -30,6 +30,88 @@ fn runtime_mcp_completion_enabled_audit_append_error_remains_unqualified() {
     run_completion_audit_refusal_case(CompletionAuditCase::EnabledAppendFailure);
 }
 
+/// Only the first callback for the actual attempt qualifies for local audit
+/// refusal. Wrong attempts and duplicate delivery cannot acquire that proof.
+#[test]
+fn runtime_mcp_completion_audit_refusal_preserves_attempt_identity() {
+    let mut body = heap_pinned_audit_refusal_attempt_case();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(body.as_mut());
+}
+
+#[inline(never)]
+fn heap_pinned_audit_refusal_attempt_case()
+-> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> {
+    Box::pin(audit_refusal_attempt_case())
+}
+
+async fn audit_refusal_attempt_case() {
+    use crate::runtime::RuntimeApprovedExternalActionOutcome;
+    use crate::security::audit::{AuditConfig, AuditLog};
+
+    let (root, mut service, dispatch) = Box::pin(claim_counted_fixture_call()).await;
+    let original = execute_counted_fixture_call(dispatch).await;
+    let turn = original.turn_id.clone();
+    let action = original.action_id.clone();
+    let attempt = original.attempt.clone();
+    let original_result = original.result.as_ref().unwrap().clone();
+    let original_context = service.agent_turn_contexts()[&turn].clone();
+    let audit_path = root.join("audit.jsonl");
+    service.set_audit_log(AuditLog::new(AuditConfig {
+        enabled: false,
+        required: true,
+        path: audit_path.clone(),
+        hash_chain: true,
+    }));
+    let received = |attempt| RuntimeApprovedExternalActionOutcome {
+        turn_id: turn.clone(),
+        action_id: action.clone(),
+        attempt,
+        result: Ok(original_result.clone()),
+        mcp_transport: None,
+    };
+    let stale = service
+        .complete_external_action_with_retained_refusal(received(format!("{attempt}-stale")));
+    let unchanged_before = service.agent_turn_contexts()[&turn] == original_context;
+    let first = service.complete_external_action_with_retained_refusal(original);
+    let context = service.agent_turn_contexts()[&turn].clone();
+    let failures = service.completion_required_failures_for_tests(&turn);
+    let replay = service.complete_external_action_with_retained_refusal(received(attempt.clone()));
+    let unchanged_after = service.agent_turn_contexts()[&turn] == context;
+    let replay_failures = service.completion_required_failures_for_tests(&turn);
+    let canonical = service.agent_turn_executions()[&turn]
+        .action_results
+        .iter()
+        .find(|result| result.action_id == action)
+        .cloned();
+    let pending = service.agent_provider_task_is_pending(&turn);
+    let calls = fs::read_to_string(root.join("calls"));
+    let audit_written = audit_path.exists();
+    service.terminate_all_pane_processes().unwrap();
+    drop(service);
+    fs::remove_dir_all(root).unwrap();
+
+    assert!(matches!(stale.unwrap(), (false, None)));
+    assert!(unchanged_before);
+    let (applied, refusal) = first.unwrap();
+    assert!(!applied);
+    let refusal = refusal.expect("the exact first callback owns the refusal");
+    assert_eq!(refusal.kind(), crate::error::MezErrorKind::Forbidden);
+    let replay = replay.expect_err("a duplicate is not newly qualified");
+    assert_eq!(replay.kind(), refusal.kind());
+    assert_eq!(replay.message(), refusal.message());
+    assert!(unchanged_after);
+    assert_eq!(failures.len(), replay_failures.len());
+    assert_eq!(failures.first().unwrap().0, "external_audit_policy_refused");
+    assert_eq!(canonical, Some(original_result));
+    assert!(!pending);
+    assert!(!audit_written);
+    assert_eq!(calls.unwrap().lines().count(), 1);
+}
+
 fn run_completion_audit_refusal_case(case: CompletionAuditCase) {
     let mut body = heap_pinned_completion_audit_refusal_case(case);
     tokio::runtime::Builder::new_current_thread()
