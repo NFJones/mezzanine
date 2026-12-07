@@ -13,25 +13,33 @@ use crate::test_support::replay_epoch::{CONVERSATION, Fixture, OLD_PROMPT, SAVED
 /// A follow-up that actually claims the same authored slot must still fail.
 #[test]
 fn replay_epoch_preserves_authored_interruption_and_followup() {
-    check_interruption_followup(false, FollowupSlot::Later);
-    check_interruption_followup(false, FollowupSlot::Frontier);
+    check_interruption_followup(false, FollowupSlot::Later, false);
+    check_interruption_followup(false, FollowupSlot::Frontier, false);
 }
 
 /// The old writer saved the note but did not allocate a live chronology slot.
 #[test]
 #[ignore = "legacy interruption consumes the follow-up's reserved slot; bd7eded0"]
 fn replay_epoch_legacy_interruption_preserves_followup_reservation() {
-    check_interruption_followup(true, FollowupSlot::Frontier);
+    check_interruption_followup(true, FollowupSlot::Frontier, false);
+}
+
+#[test]
+#[ignore = "accounted legacy interruption also consumes the reserved slot; bd7eded0"]
+fn replay_epoch_accounted_legacy_interruption_preserves_followup_reservation() {
+    check_interruption_followup(true, FollowupSlot::Frontier, true);
 }
 
 #[test]
 fn replay_epoch_legacy_interruption_with_room_remains_in_history() {
-    check_interruption_followup(true, FollowupSlot::Later);
+    for accounted in [false, true] {
+        check_interruption_followup(true, FollowupSlot::Later, accounted);
+    }
 }
 
 #[test]
 fn replay_epoch_legacy_interruption_cannot_excuse_an_earlier_reservation() {
-    check_interruption_followup(true, FollowupSlot::BeforeFrontier);
+    check_interruption_followup(true, FollowupSlot::BeforeFrontier, false);
 }
 
 #[derive(Clone, Copy)]
@@ -41,7 +49,7 @@ enum FollowupSlot {
     Later,
 }
 
-fn check_interruption_followup(legacy: bool, slot: FollowupSlot) {
+fn check_interruption_followup(legacy: bool, slot: FollowupSlot, accounted: bool) {
     {
         let fixture = Fixture::new();
         let frontier = fixture.source.checkpoint().unwrap().next_event_sequence();
@@ -88,8 +96,15 @@ fn check_interruption_followup(legacy: bool, slot: FollowupSlot) {
                 .unwrap(),
         })
         .collect::<Vec<_>>();
-        for row in &rows {
-            fixture.store.append(row).unwrap();
+        if accounted {
+            let batch = crate::storage::transcript::TranscriptAppendBatch::owned_rows(rows.clone())
+                .unwrap();
+            fixture
+                .store
+                .commit_accounted_transcript_batch(&batch, 123)
+                .unwrap();
+        } else {
+            fixture.store.append_many(&rows).unwrap();
         }
         let history = execute_runtime_agent_history_epoch_work(work(&fixture, "other-pane"));
         assert_eq!(fixture.store.inspect(CONVERSATION).unwrap(), rows);
