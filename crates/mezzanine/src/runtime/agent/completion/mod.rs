@@ -61,6 +61,8 @@ pub(super) enum ExternalCompletionPhase {
     CanonicalRetained,
     ContextEntered,
     ContextCommitted,
+    /// The current required MCP audit writer refused before append entry.
+    AuditPolicyRefused,
     AuditEntered,
     AuditAccepted,
     HooksEntered,
@@ -82,6 +84,7 @@ impl ExternalCompletionPhase {
             Self::CanonicalRetained => "external_canonical_retained",
             Self::ContextEntered => "external_context_entered",
             Self::ContextCommitted => "external_context_committed",
+            Self::AuditPolicyRefused => "external_audit_policy_refused",
             Self::AuditEntered => "external_audit_entered",
             Self::AuditAccepted => "external_audit_accepted",
             Self::HooksEntered => "external_hooks_entered",

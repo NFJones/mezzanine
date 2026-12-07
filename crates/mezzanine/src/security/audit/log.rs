@@ -41,6 +41,13 @@ impl AuditLog {
         &self.config
     }
 
+    /// A policy refusal before any append state can change. Callers deciding
+    /// an entered phase must use this on the same writer, without yielding.
+    pub(crate) fn required_disabled_refusal(&self) -> Option<MezError> {
+        (!self.config.enabled && self.config.required)
+            .then(|| MezError::forbidden("audit logging is required but disabled"))
+    }
+
     /// Runs the with retention operation for this subsystem.
     ///
     /// The function keeps parsing, state changes, and error propagation in
@@ -72,12 +79,10 @@ impl AuditLog {
         mut record: AuditRecord,
         tracked: bool,
     ) -> Result<Option<AuditWrite>> {
+        if let Some(error) = self.required_disabled_refusal() {
+            return Err(error);
+        }
         if !self.config.enabled {
-            if self.config.required {
-                return Err(MezError::forbidden(
-                    "audit logging is required but disabled",
-                ));
-            }
             return Ok(None);
         }
 

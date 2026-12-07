@@ -1145,8 +1145,19 @@ impl RuntimeSessionService {
         self.external_completion_phase(key, ExternalCompletionPhase::ContextEntered)?;
         self.append_settled_external_action_context(&turn.turn_id, &result)?;
         self.external_completion_phase(key, ExternalCompletionPhase::ContextCommitted)?;
-        self.external_completion_phase(key, ExternalCompletionPhase::AuditEntered)?;
         if matches!(&action.payload, AgentActionPayload::McpCall { .. }) {
+            // This check and the subsequent append are serialized by the
+            // actor. Only the current writer's pre-append policy refusal can
+            // take this phase; an entered append's error remains distinct.
+            if let Some(error) = self
+                .persistence
+                .audit_log()
+                .and_then(crate::security::audit::AuditLog::required_disabled_refusal)
+            {
+                self.external_completion_phase(key, ExternalCompletionPhase::AuditPolicyRefused)?;
+                return Err(error);
+            }
+            self.external_completion_phase(key, ExternalCompletionPhase::AuditEntered)?;
             self.append_approved_mcp_action_audit(
                 &turn,
                 &action,
@@ -1172,6 +1183,7 @@ impl RuntimeSessionService {
                 self.external_completion_phase(key, ExternalCompletionPhase::HooksAccepted)?;
             }
         } else {
+            self.external_completion_phase(key, ExternalCompletionPhase::AuditEntered)?;
             self.append_agent_network_action_audit(
                 &turn,
                 &action,

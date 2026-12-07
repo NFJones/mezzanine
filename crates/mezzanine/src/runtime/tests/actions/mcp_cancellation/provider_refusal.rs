@@ -126,7 +126,7 @@ async fn completion_audit_refusal_case(check_retirement: bool) {
             assert_eq!(cause.kind(), error.kind());
             assert_eq!(cause.message(), error.message());
         }
-        assert_eq!(failures.first().unwrap().0, "external_audit_entered");
+        assert_eq!(failures.first().unwrap().0, "external_audit_policy_refused");
         return;
     }
     assert!(
