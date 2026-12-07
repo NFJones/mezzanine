@@ -13,33 +13,45 @@ use crate::test_support::replay_epoch::{CONVERSATION, Fixture, OLD_PROMPT, SAVED
 /// A follow-up that actually claims the same authored slot must still fail.
 #[test]
 fn replay_epoch_preserves_authored_interruption_and_followup() {
-    check_interruption_followup(false, FollowupSlot::Later, false);
-    check_interruption_followup(false, FollowupSlot::Frontier, false);
+    check_interruption_followup(false, FollowupSlot::Later, InterruptionSource::Direct);
+    check_interruption_followup(false, FollowupSlot::Frontier, InterruptionSource::Direct);
 }
 
 /// The old writer saved the note but did not allocate a live chronology slot.
 #[test]
 #[ignore = "legacy interruption consumes the follow-up's reserved slot; bd7eded0"]
 fn replay_epoch_legacy_interruption_preserves_followup_reservation() {
-    check_interruption_followup(true, FollowupSlot::Frontier, false);
+    check_interruption_followup(true, FollowupSlot::Frontier, InterruptionSource::Direct);
 }
 
 #[test]
 #[ignore = "accounted legacy interruption also consumes the reserved slot; bd7eded0"]
 fn replay_epoch_accounted_legacy_interruption_preserves_followup_reservation() {
-    check_interruption_followup(true, FollowupSlot::Frontier, true);
+    check_interruption_followup(true, FollowupSlot::Frontier, InterruptionSource::Accounted);
 }
 
 #[test]
 fn replay_epoch_legacy_interruption_with_room_remains_in_history() {
-    for accounted in [false, true] {
-        check_interruption_followup(true, FollowupSlot::Later, accounted);
+    for source in [InterruptionSource::Direct, InterruptionSource::Accounted] {
+        check_interruption_followup(true, FollowupSlot::Later, source);
     }
 }
 
 #[test]
 fn replay_epoch_legacy_interruption_cannot_excuse_an_earlier_reservation() {
-    check_interruption_followup(true, FollowupSlot::BeforeFrontier, false);
+    check_interruption_followup(
+        true,
+        FollowupSlot::BeforeFrontier,
+        InterruptionSource::Direct,
+    );
+}
+
+/// An accounted pending image can enter replay normally but cannot stand in
+/// for a committed archive row when its allocation would cause a conflict.
+#[test]
+fn replay_epoch_pending_legacy_interruption_cannot_excuse_collision() {
+    check_interruption_followup(true, FollowupSlot::Later, InterruptionSource::Pending);
+    check_interruption_followup(true, FollowupSlot::Frontier, InterruptionSource::Pending);
 }
 
 #[derive(Clone, Copy)]
@@ -49,7 +61,14 @@ enum FollowupSlot {
     Later,
 }
 
-fn check_interruption_followup(legacy: bool, slot: FollowupSlot, accounted: bool) {
+#[derive(Clone, Copy)]
+enum InterruptionSource {
+    Direct,
+    Accounted,
+    Pending,
+}
+
+fn check_interruption_followup(legacy: bool, slot: FollowupSlot, source: InterruptionSource) {
     {
         let fixture = Fixture::new();
         let frontier = fixture.source.checkpoint().unwrap().next_event_sequence();
@@ -96,20 +115,35 @@ fn check_interruption_followup(legacy: bool, slot: FollowupSlot, accounted: bool
                 .unwrap(),
         })
         .collect::<Vec<_>>();
-        if accounted {
-            let batch = crate::storage::transcript::TranscriptAppendBatch::owned_rows(rows.clone())
-                .unwrap();
-            fixture
-                .store
-                .commit_accounted_transcript_batch(&batch, 123)
-                .unwrap();
-        } else {
-            fixture.store.append_many(&rows).unwrap();
+        let mut read = work(&fixture, "other-pane");
+        let pending = matches!(source, InterruptionSource::Pending);
+        match source {
+            InterruptionSource::Direct => {
+                fixture.store.append_many(&rows).unwrap();
+            }
+            InterruptionSource::Accounted | InterruptionSource::Pending => {
+                let batch =
+                    crate::storage::transcript::TranscriptAppendBatch::owned_rows(rows.clone())
+                        .unwrap();
+                if pending {
+                    read.inputs.pending_entries =
+                        crate::runtime::persistence::RuntimePendingTranscriptContext::from_batch(
+                            &batch,
+                        )
+                        .unwrap();
+                } else {
+                    fixture
+                        .store
+                        .commit_accounted_transcript_batch(&batch, 123)
+                        .unwrap();
+                }
+            }
         }
-        let history = execute_runtime_agent_history_epoch_work(work(&fixture, "other-pane"));
-        assert_eq!(fixture.store.inspect(CONVERSATION).unwrap(), rows);
+        let history = execute_runtime_agent_history_epoch_work(read);
+        let committed = fixture.store.inspect(CONVERSATION).unwrap();
+        assert_eq!(committed, if pending { &[][..] } else { &rows[..] });
         let conflicting = matches!(slot, FollowupSlot::BeforeFrontier)
-            || (!legacy && matches!(slot, FollowupSlot::Frontier));
+            || ((!legacy || pending) && matches!(slot, FollowupSlot::Frontier));
         if !conflicting {
             let history = history.unwrap();
             let snapshot = history.records.replay_snapshot().unwrap();
@@ -124,7 +158,7 @@ fn check_interruption_followup(legacy: bool, slot: FollowupSlot, accounted: bool
             let followup = tail.last().unwrap();
             assert_eq!(followup.record(), prompt_record);
             assert_eq!(followup.sequence().get(), followup_sequence);
-            if legacy {
+            if legacy && !pending {
                 assert_legacy_interruption_publication(
                     &fixture,
                     &snapshot,
@@ -137,7 +171,7 @@ fn check_interruption_followup(legacy: bool, slot: FollowupSlot, accounted: bool
         } else {
             assert!(
                 history.is_err(),
-                "authored reservations must never be dropped"
+                "an authored reservation conflict must not be silently resolved"
             );
         }
     }
