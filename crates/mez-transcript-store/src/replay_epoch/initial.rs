@@ -488,6 +488,7 @@ impl InitialReplayEpoch {
             qualified_rows: BTreeSet::new(),
             arrivals: Vec::new(),
             committed_legacy_interruptions: BTreeSet::new(),
+            legacy_frontier_pair: false,
             archive_cut: self.envelope.manifest.archive_cut.clone(),
             execution_sources: BTreeMap::new(),
         })

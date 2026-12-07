@@ -165,6 +165,136 @@ fn legacy_interruption_qualification_requires_exact_committed_arrival() {
     }
 }
 
+/// The exact committed follow-up is required, even when a numbered prelude
+/// rather than the prompt itself owns the first reservation at the frontier.
+#[test]
+fn legacy_frontier_pair_requires_both_original_committed_rows() {
+    const CID: &str = "conversation-a";
+    for (accounted, offset, prelude, wrong_start) in [
+        (false, 0, false, false),
+        (true, 0, false, false),
+        (false, 2048, false, false),
+        (false, 0, true, false),
+        (true, 0, true, false),
+        (true, 0, true, true),
+    ] {
+        let fixture = Fixture::new();
+        fixture
+            .store
+            .publish_replay_epoch(&proposal(&fixture, &source(), None, "summary"))
+            .unwrap();
+        let read = |pending: &[TranscriptEntry]| {
+            fixture
+                .store
+                .conversation_replay_snapshot(CID, pending, |_| None)
+                .unwrap()
+                .replay
+                .unwrap()
+        };
+        let frontier = read(&[]).checkpoint().next_event_sequence();
+        let marker = interrupted_turn_context_block("first prompt", "stopped", &[]);
+        let prompt = ContextBlock::user_event("user prompt", "follow-up");
+        let marker_record = mez_agent::ContextBlockRecord::allocate(&marker).unwrap();
+        let prompt_record = mez_agent::ContextBlockRecord::allocate(&prompt).unwrap();
+        let make_row = |sequence, turn_id: &str, event, record| TranscriptEntry {
+            conversation_id: CID.into(),
+            sequence,
+            created_at_unix_seconds: 1,
+            role: TranscriptRole::System,
+            turn_id: turn_id.into(),
+            agent_id: "original-agent".into(),
+            pane_id: "original-pane".into(),
+            content: TranscriptContextRecord::new(event, record, None)
+                .unwrap()
+                .to_transcript_content()
+                .unwrap(),
+        };
+        let marker = make_row(
+            1,
+            "first-turn",
+            TranscriptContextEvent::InterruptedTurn {
+                event_sequence: None,
+                prompt: "first prompt".into(),
+                reason: "stopped".into(),
+                evidence: Vec::new(),
+            },
+            marker_record,
+        );
+        let prelude_row = prelude.then(|| {
+            let block = ContextBlock::reference_event(
+                mez_agent::ContextSourceKind::Configuration,
+                "fixture prelude",
+                "follow-up settings",
+            );
+            let record = mez_agent::ContextBlockRecord::allocate(&block).unwrap();
+            (
+                make_row(
+                    2,
+                    "follow-up-turn",
+                    TranscriptContextEvent::prompt_boundary_with_event_sequence(
+                        block.source,
+                        frontier + offset,
+                        block.label,
+                        block.content,
+                    )
+                    .unwrap(),
+                    record,
+                ),
+                record.occurrence_id(),
+            )
+        });
+        let task_start = prelude_row
+            .as_ref()
+            .filter(|_| !wrong_start)
+            .map_or(prompt_record.occurrence_id(), |(_, id)| *id);
+        let followup = make_row(
+            if prelude { 3 } else { 2 },
+            "follow-up-turn",
+            TranscriptContextEvent::task_admission(
+                frontier + offset + if prelude { 1024 } else { 0 },
+                task_start,
+                prompt.label,
+                prompt.content,
+            )
+            .unwrap(),
+            prompt_record,
+        );
+        let first = prelude_row.as_ref().map_or(&followup, |(row, _)| row);
+        let mut rows = vec![marker.clone()];
+        rows.extend(prelude_row.as_ref().map(|(row, _)| row.clone()));
+        rows.push(followup.clone());
+        let append = |row: &TranscriptEntry| {
+            if accounted {
+                let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+                fixture
+                    .store
+                    .commit_accounted_transcript_batch(&batch, 1)
+                    .unwrap();
+            } else {
+                fixture
+                    .store
+                    .append_many(std::slice::from_ref(row))
+                    .unwrap();
+            }
+        };
+        assert!(read(&rows).legacy_interruption_frontier_pair().is_none());
+        append(&marker);
+        if let Some((row, _)) = &prelude_row {
+            append(row);
+            assert!(read(&[]).legacy_interruption_frontier_pair().is_none());
+        }
+        let mixed = read(std::slice::from_ref(&followup));
+        assert!(mixed.is_committed_legacy_interruption(&marker));
+        assert!(mixed.row_is_authored_arrival(followup.sequence));
+        assert!(mixed.legacy_interruption_frontier_pair().is_none());
+        append(&followup);
+        assert_eq!(
+            read(&[]).legacy_interruption_frontier_pair(),
+            (offset == 0 && !wrong_start).then_some((&marker, first)),
+        );
+    }
+}
+
 /// A committed direct write has no row-image index to rescue a missing row.
 /// A successor must reject its disappearance before and after preparation.
 #[test]

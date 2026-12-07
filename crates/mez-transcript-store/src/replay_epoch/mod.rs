@@ -122,6 +122,9 @@ pub struct ReplayEpochSnapshot {
     arrivals: Vec<mez_agent::TranscriptEntry>,
     /// Slots in `arrivals` with a matching physical legacy interruption row.
     committed_legacy_interruptions: BTreeSet<u64>,
+    /// Whether the first two authored arrivals are an exact committed pair at
+    /// the checkpoint frontier. The renderer must still check the chronology.
+    legacy_frontier_pair: bool,
     archive_cut: Option<cursor::ArchiveCut>,
     /// Bounded original execution descriptors checked under this snapshot's
     /// mutation lease and archive cut. They cannot select covered model source.
@@ -169,6 +172,21 @@ impl ReplayEpochSnapshot {
                 .is_ok_and(|index| &self.arrivals[index] == row)
     }
 
+    /// Returns the original committed marker and follow-up images when they
+    /// form a candidate collision at the checkpoint frontier. This only
+    /// qualifies the pair's storage provenance; it does not authorize omission.
+    pub fn legacy_interruption_frontier_pair(
+        &self,
+    ) -> Option<(&mez_agent::TranscriptEntry, &mez_agent::TranscriptEntry)> {
+        if !self.legacy_frontier_pair {
+            return None;
+        }
+        let [marker, followup, ..] = self.arrivals.as_slice() else {
+            return None;
+        };
+        Some((marker, followup))
+    }
+
     /// Borrows the exact committed identity captured with this checked source.
     pub fn identity(&self) -> &ReplayEpochIdentity {
         &self.identity
@@ -185,6 +203,111 @@ impl ReplayEpochSnapshot {
     pub fn row_is_qualified_copy(&self, sequence: u64) -> bool {
         self.qualified_rows.contains(&sequence)
     }
+}
+
+/// A deliberately narrow witness: a committed interruption is followed by
+/// the first reserved row of a committed follow-up prompt from the same pane
+/// and agent. Any numbered prelude must be bound by the actual prompt admission.
+/// Canonical replay still decides whether omitting the marker would fix import.
+fn legacy_frontier_pair(
+    snapshot: &ReplayEpochSnapshot,
+    committed: &[mez_agent::TranscriptEntry],
+) -> Result<bool> {
+    use mez_agent::transcript::{TranscriptContextEvent, TranscriptContextRecord};
+
+    let [marker, followup, remaining @ ..] = snapshot.arrivals.as_slice() else {
+        return Ok(false);
+    };
+    let is_committed = |row: &mez_agent::TranscriptEntry| {
+        committed
+            .binary_search_by_key(&row.sequence, |entry| entry.sequence)
+            .is_ok_and(|index| &committed[index] == row)
+    };
+    if !snapshot.is_committed_legacy_interruption(marker)
+        || marker.sequence.checked_add(1) != Some(followup.sequence)
+        || marker.conversation_id != followup.conversation_id
+        || marker.pane_id != followup.pane_id
+        || marker.agent_id != followup.agent_id
+        || marker.turn_id == followup.turn_id
+        || !is_committed(followup)
+    {
+        return Ok(false);
+    }
+    let Some(marker) = TranscriptContextRecord::from_transcript_content(&marker.content)? else {
+        return Ok(false);
+    };
+    let Some(first) = TranscriptContextRecord::from_transcript_content(&followup.content)? else {
+        return Ok(false);
+    };
+    let followup_id = first.record().occurrence_id();
+    let reserved = match first.event() {
+        TranscriptContextEvent::UserEvent {
+            event_sequence,
+            label,
+            ..
+        } if label == "user prompt" => *event_sequence,
+        TranscriptContextEvent::TaskAdmission {
+            event_sequence,
+            task_start,
+            label,
+            ..
+        } if *task_start == followup_id && label == "user prompt" => *event_sequence,
+        TranscriptContextEvent::McpCatalogSnapshot { event_sequence, .. }
+        | TranscriptContextEvent::PromptBoundary {
+            event_sequence: Some(event_sequence),
+            ..
+        } => {
+            let mut previous_slot = followup.sequence;
+            let mut found_prompt = false;
+            for row in remaining {
+                if previous_slot.checked_add(1) != Some(row.sequence)
+                    || row.conversation_id != followup.conversation_id
+                    || row.pane_id != followup.pane_id
+                    || row.agent_id != followup.agent_id
+                    || row.turn_id != followup.turn_id
+                    || !is_committed(row)
+                {
+                    return Ok(false);
+                }
+                let Some(record) = TranscriptContextRecord::from_transcript_content(&row.content)?
+                else {
+                    return Ok(false);
+                };
+                if snapshot
+                    .checkpoint
+                    .contains_occurrence(record.record().occurrence_id())
+                {
+                    return Ok(false);
+                }
+                match record.event() {
+                    TranscriptContextEvent::TaskAdmission {
+                        task_start, label, ..
+                    } if *task_start == followup_id && label == "user prompt" => {
+                        found_prompt = true;
+                        break;
+                    }
+                    TranscriptContextEvent::McpCatalogSnapshot { .. }
+                    | TranscriptContextEvent::PromptBoundary {
+                        event_sequence: Some(_),
+                        ..
+                    }
+                    | TranscriptContextEvent::EnvironmentSnapshot { .. } => {}
+                    _ => return Ok(false),
+                }
+                previous_slot = row.sequence;
+            }
+            if !found_prompt {
+                return Ok(false);
+            }
+            *event_sequence
+        }
+        _ => return Ok(false),
+    };
+    Ok(reserved == snapshot.checkpoint.next_event_sequence()
+        && !snapshot
+            .checkpoint
+            .contains_occurrence(marker.record().occurrence_id())
+        && !snapshot.checkpoint.contains_occurrence(followup_id))
 }
 
 /// Complete current authority; old covered source is not a replay membership.
@@ -409,6 +532,7 @@ impl ReplayEpochCommit {
             qualified_rows: BTreeSet::new(),
             arrivals: Vec::new(),
             committed_legacy_interruptions: BTreeSet::new(),
+            legacy_frontier_pair: false,
             archive_cut: proposal.envelope.manifest.archive_cut.clone(),
             execution_sources: BTreeMap::new(),
         })
@@ -972,6 +1096,7 @@ impl AgentTranscriptStore {
             qualified_rows: BTreeSet::new(),
             arrivals: Vec::new(),
             committed_legacy_interruptions: BTreeSet::new(),
+            legacy_frontier_pair: false,
             archive_cut: envelope.manifest.archive_cut.clone(),
             execution_sources: BTreeMap::new(),
         }))
@@ -1025,6 +1150,7 @@ impl AgentTranscriptStore {
         snapshot.qualified_rows = qualified.copies;
         snapshot.arrivals = qualified.arrivals;
         snapshot.execution_sources = execution_sources;
+        snapshot.legacy_frontier_pair = legacy_frontier_pair(snapshot, &view.committed)?;
         Ok(())
     }
 

@@ -117,6 +117,14 @@ impl<P> ReplayEpochCheckpoint<P> {
         self.next_event_sequence
     }
 
+    /// Checks whether this checkpoint already contains the original occurrence,
+    /// including its head. Absence does not qualify an external arrival.
+    pub fn contains_occurrence(&self, id: ContextBlockOccurrenceId) -> bool {
+        self.events
+            .iter()
+            .any(|event| event.record.occurrence_id() == id)
+    }
+
     /// Transforms each event payload once, in canonical order, without changing
     /// membership, semantic framing, source IDs or lifecycle metadata. Storage
     /// can replace bytes with checked immutable references and resolve them
