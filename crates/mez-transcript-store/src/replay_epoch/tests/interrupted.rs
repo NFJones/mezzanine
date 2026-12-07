@@ -321,9 +321,28 @@ fn legacy_frontier_pair_requires_both_original_committed_rows() {
         assert!(mixed.is_committed_legacy_interruption(&marker));
         assert!(mixed.row_is_authored_arrival(followup.sequence));
         assert!(mixed.legacy_interruption_followup_pairs().next().is_none());
+        let slot = mez_agent::ContextEventSequence::new(reserved).unwrap();
+        let first_record = TranscriptContextRecord::from_transcript_content(&first.content)
+            .unwrap()
+            .unwrap()
+            .record();
+        let rewind = mez_agent::ImportedArrivalRewind {
+            arrival: first_record.occurrence_id(),
+            previous: Some(marker_record.occurrence_id()),
+            previous_sequence: Some(slot),
+            reserved: slot,
+            next: reserved + 1024,
+        };
+        assert!(
+            mixed
+                .legacy_interruption_for_rewind(rewind)
+                .unwrap()
+                .is_none()
+        );
         append(&followup);
+        let committed = read(&[]);
         assert_eq!(
-            read(&[])
+            committed
                 .legacy_interruption_followup_pairs()
                 .collect::<Vec<_>>(),
             (offset == 0 && !wrong_start)
@@ -331,6 +350,42 @@ fn legacy_frontier_pair_requires_both_original_committed_rows() {
                 .into_iter()
                 .collect::<Vec<_>>(),
         );
+        assert_eq!(
+            committed.legacy_interruption_for_rewind(rewind).unwrap(),
+            (offset == 0 && !wrong_start).then_some(&marker),
+        );
+        for wrong in [
+            mez_agent::ImportedArrivalRewind {
+                previous: None,
+                ..rewind
+            },
+            mez_agent::ImportedArrivalRewind {
+                previous_sequence: None,
+                ..rewind
+            },
+            mez_agent::ImportedArrivalRewind {
+                arrival: marker_record.occurrence_id(),
+                ..rewind
+            },
+            mez_agent::ImportedArrivalRewind {
+                next: reserved,
+                ..rewind
+            },
+            mez_agent::ImportedArrivalRewind {
+                reserved: mez_agent::ContextEventSequence::new(reserved + 1).unwrap(),
+                previous_sequence: Some(
+                    mez_agent::ContextEventSequence::new(reserved + 1).unwrap(),
+                ),
+                ..rewind
+            },
+        ] {
+            assert!(
+                committed
+                    .legacy_interruption_for_rewind(wrong)
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 }
 

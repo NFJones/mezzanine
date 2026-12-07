@@ -21,13 +21,21 @@ fn replay_epoch_preserves_authored_interruption_and_followup() {
 #[test]
 #[ignore = "legacy interruption consumes the follow-up's reserved slot; bd7eded0"]
 fn replay_epoch_legacy_interruption_preserves_followup_reservation() {
-    check_interruption_followup(true, FollowupSlot::Frontier, InterruptionSource::Direct);
+    check_interruption_followup(
+        true,
+        FollowupSlot::AfterStoppedPrompt,
+        InterruptionSource::Direct,
+    );
 }
 
 #[test]
 #[ignore = "accounted legacy interruption also consumes the reserved slot; bd7eded0"]
 fn replay_epoch_accounted_legacy_interruption_preserves_followup_reservation() {
-    check_interruption_followup(true, FollowupSlot::Frontier, InterruptionSource::Accounted);
+    check_interruption_followup(
+        true,
+        FollowupSlot::AfterStoppedPrompt,
+        InterruptionSource::Accounted,
+    );
 }
 
 #[test]
@@ -58,6 +66,7 @@ fn replay_epoch_pending_legacy_interruption_cannot_excuse_collision() {
 enum FollowupSlot {
     BeforeFrontier,
     Frontier,
+    AfterStoppedPrompt,
     Later,
 }
 
@@ -72,6 +81,19 @@ fn check_interruption_followup(legacy: bool, slot: FollowupSlot, source: Interru
     {
         let fixture = Fixture::new();
         let frontier = fixture.source.checkpoint().unwrap().next_event_sequence();
+        let stopped = matches!(slot, FollowupSlot::AfterStoppedPrompt).then(|| {
+            let block = ContextBlock::user_event("user prompt", OLD_PROMPT);
+            let record = ContextBlockRecord::allocate(&block).unwrap();
+            let event = TranscriptContextEvent::task_admission(
+                frontier,
+                record.occurrence_id(),
+                block.label,
+                block.content,
+            )
+            .unwrap();
+            ("original-turn", event, record)
+        });
+        let stopped_record = stopped.as_ref().map(|(_, _, record)| *record);
         let marker =
             mez_agent::transcript::interrupted_turn_context_block(OLD_PROMPT, "stopped", &[]);
         let marker_record = ContextBlockRecord::allocate(&marker).unwrap();
@@ -86,6 +108,7 @@ fn check_interruption_followup(legacy: bool, slot: FollowupSlot, source: Interru
         let followup_sequence = match slot {
             FollowupSlot::BeforeFrontier => frontier - 1024,
             FollowupSlot::Frontier => frontier,
+            FollowupSlot::AfterStoppedPrompt => frontier + 1024,
             FollowupSlot::Later => frontier + 2048,
         };
         let prompt_event = TranscriptContextEvent::task_admission(
@@ -95,26 +118,27 @@ fn check_interruption_followup(legacy: bool, slot: FollowupSlot, source: Interru
             prompt.content.clone(),
         )
         .unwrap();
-        let rows = [
-            ("original-turn", marker_event, marker_record),
-            ("followup-turn", prompt_event, prompt_record),
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(index, (turn_id, event, record))| TranscriptEntry {
-            conversation_id: CONVERSATION.into(),
-            sequence: index as u64 + 1,
-            created_at_unix_seconds: 123,
-            role: TranscriptRole::System,
-            turn_id: turn_id.into(),
-            agent_id: "original-agent".into(),
-            pane_id: "original-pane".into(),
-            content: TranscriptContextRecord::new(event, record, None)
-                .unwrap()
-                .to_transcript_content()
-                .unwrap(),
-        })
-        .collect::<Vec<_>>();
+        let rows = stopped
+            .into_iter()
+            .chain([
+                ("original-turn", marker_event, marker_record),
+                ("followup-turn", prompt_event, prompt_record),
+            ])
+            .enumerate()
+            .map(|(index, (turn_id, event, record))| TranscriptEntry {
+                conversation_id: CONVERSATION.into(),
+                sequence: index as u64 + 1,
+                created_at_unix_seconds: 123,
+                role: TranscriptRole::System,
+                turn_id: turn_id.into(),
+                agent_id: "original-agent".into(),
+                pane_id: "original-pane".into(),
+                content: TranscriptContextRecord::new(event, record, None)
+                    .unwrap()
+                    .to_transcript_content()
+                    .unwrap(),
+            })
+            .collect::<Vec<_>>();
         let mut read = work(&fixture, "other-pane");
         let pending = matches!(source, InterruptionSource::Pending);
         match source {
@@ -150,6 +174,13 @@ fn check_interruption_followup(legacy: bool, slot: FollowupSlot, source: Interru
             let context = history.records.import_context(history.blocks).unwrap();
             let tail = &context.chronology()[fixture.source.context().chronology().len()..];
             let retain_marker = !legacy || matches!(slot, FollowupSlot::Later);
+            let tail = if let Some(stopped_record) = stopped_record {
+                assert_eq!(tail[0].record(), stopped_record);
+                assert_eq!(tail[0].sequence().get(), frontier);
+                &tail[1..]
+            } else {
+                tail
+            };
             assert_eq!(tail.len(), if retain_marker { 2 } else { 1 });
             if retain_marker {
                 assert_eq!(tail[0].record(), marker_record);

@@ -183,6 +183,48 @@ impl ReplayEpochSnapshot {
             .map(|&index| (&self.arrivals[index], &self.arrivals[index + 1]))
     }
 
+    /// Identifies the physical legacy row that spent the follow-up's reserved
+    /// slot in a rejected import. Matching does not remove the row, prove that
+    /// the remaining import succeeds, or authorize a successor checkpoint.
+    pub fn legacy_interruption_for_rewind(
+        &self,
+        rewind: mez_agent::ImportedArrivalRewind,
+    ) -> Result<Option<&mez_agent::TranscriptEntry>> {
+        use mez_agent::transcript::{TranscriptContextEvent, TranscriptContextRecord};
+
+        if rewind.previous_sequence != Some(rewind.reserved) || rewind.next <= rewind.reserved.get()
+        {
+            return Ok(None);
+        }
+        for (marker, followup) in self.legacy_interruption_followup_pairs() {
+            let (Some(original), Some(first)) = (
+                TranscriptContextRecord::from_transcript_content(&marker.content)?,
+                TranscriptContextRecord::from_transcript_content(&followup.content)?,
+            ) else {
+                return Err(invalid("qualified legacy interruption evidence is missing"));
+            };
+            if Some(original.record().occurrence_id()) != rewind.previous
+                || first.record().occurrence_id() != rewind.arrival
+            {
+                continue;
+            }
+            let reserved = match first.event() {
+                TranscriptContextEvent::UserEvent { event_sequence, .. }
+                | TranscriptContextEvent::TaskAdmission { event_sequence, .. }
+                | TranscriptContextEvent::McpCatalogSnapshot { event_sequence, .. }
+                | TranscriptContextEvent::PromptBoundary {
+                    event_sequence: Some(event_sequence),
+                    ..
+                } => *event_sequence,
+                _ => return Err(invalid("qualified legacy follow-up has no reservation")),
+            };
+            if reserved == rewind.reserved.get() {
+                return Ok(Some(marker));
+            }
+        }
+        Ok(None)
+    }
+
     /// Borrows the exact committed identity captured with this checked source.
     pub fn identity(&self) -> &ReplayEpochIdentity {
         &self.identity
