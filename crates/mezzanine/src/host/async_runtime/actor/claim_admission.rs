@@ -204,6 +204,14 @@ mod tests {
         run_completion_handoff(false, Some("after_lease"), HandoffSource::RuntimeOnly).await;
     }
 
+    /// An actual retained input suffix after lease admission is local pressure,
+    /// not an actor transport failure. Its original inputs still drain once.
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "9d7cbffb: enable with bounded retirement of the original refusal backing"]
+    async fn provider_post_lease_retained_pressure_returns_no_dispatch() {
+        run_completion_handoff(false, Some("retained_pressure"), HandoffSource::RuntimeOnly).await;
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn budget_provider_accounting_pin_requires_a_transferred_claim_reply() {
         use crate::config::{ConfigFormat, ConfigLayer, ConfigScope};
@@ -811,10 +819,25 @@ mod tests {
             RuntimeSideEffect::ScheduleTimer { key, .. } if key.kind == RuntimeTimerKind::ProviderClaim)));
         assert!(actor.service.agent_provider_task_is_pending(&turn.turn_id));
         assert!(!actor.service.agent_provider_task_is_claimed(&turn.turn_id));
-        if let Some(fault) = fault {
+        let pressure = fault == Some("retained_pressure");
+        let admitted_lease = pressure || fault == Some("after_lease");
+        let mut expected_inputs = Vec::new();
+        if pressure {
+            actor.side_effect_buffer = 1;
+            for index in 0..actor.committed_side_effect_overshoot() + 3 {
+                let bytes = format!("retained-after-lease-{index}").into_bytes();
+                expected_inputs.push(bytes.clone());
+                actor.service.queue_deferred_pane_input_for_tests(
+                    RuntimeSideEffect::WritePaneInput {
+                        pane_id: "%1".into(),
+                        bytes,
+                    },
+                );
+            }
+        } else if let Some(fault) = fault {
             actor.service.set_provider_handoff_fault_for_tests(fault);
         }
-        if !accept_lease && fault != Some("after_lease") {
+        if !accept_lease && !admitted_lease {
             actor.side_effect_buffer = 1;
             actor
                 .queue_runtime_side_effects(vec![RuntimeSideEffect::DispatchAgentProvider {
@@ -835,6 +858,7 @@ mod tests {
             )
             .await;
         let refusal = receive.await.unwrap();
+        let retained_after_claim = actor.service.deferred_service_dispatches_pending();
         // Freeze the immediate post-Claim facts BEFORE drain can reconcile
         // pending work and BEFORE teardown. Missing custody stays an Option
         // until the legal refusal/conservation preconditions have been checked.
@@ -917,7 +941,16 @@ mod tests {
                 reply,
             })
             .await;
-        let drained = receive.await;
+        let mut queued = receive.await.unwrap().unwrap();
+        if pressure {
+            for _ in 0..=expected_inputs.len() {
+                let batch = actor.drain_runtime_side_effects(1024).unwrap();
+                if batch.is_empty() {
+                    break;
+                }
+                queued.extend(batch);
+            }
+        }
         // Shutdown is handled by the actor's synchronous message boundary, not
         // handle_request. Settle this workerless fixture before any expected
         // assertion failure; teardown must not replace the frozen evidence.
@@ -927,7 +960,6 @@ mod tests {
         let shutdown = receive.await;
         drop(actor);
 
-        let queued = drained.unwrap().unwrap();
         assert!(shutdown_requested);
         assert!(
             shutdown.unwrap().is_ok(),
@@ -978,9 +1010,9 @@ mod tests {
             generation_after_claim, 1,
             "setup: request must reach actual provisional claim recording"
         );
-        assert_eq!(timer_after_claim.is_some(), fault == Some("after_lease"));
+        assert_eq!(timer_after_claim.is_some(), admitted_lease);
         assert!(!claimed_after_claim);
-        if fault != Some("after_lease") {
+        if !admitted_lease {
             assert!(queued.iter().any(|effect| matches!(effect,
             RuntimeSideEffect::DispatchAgentProvider { turn_id, .. } if turn_id == "unrelated-retained-work")));
         }
@@ -991,7 +1023,7 @@ mod tests {
             RuntimeSideEffect::ScheduleTimer { key, .. }
                 if key.kind == RuntimeTimerKind::ProviderClaim && key.owner_id == turn.turn_id))
                 .count(),
-            usize::from(fault == Some("after_lease"))
+            usize::from(admitted_lease)
         );
         let (issued_turn, issued_provider, issued_model, _issued_origin) = accounting_after_claim
             .expect("setup: provisional claim must retain its actual issued accounting owner");
@@ -1028,6 +1060,35 @@ mod tests {
         );
         assert!(!pending_after_claim);
         assert!(external_after_claim.is_empty());
+        if pressure {
+            assert!(
+                retained_after_claim,
+                "actual accepted inputs must exceed capacity"
+            );
+            let phases = phases_after_claim.as_ref().map(|phase| {
+                (
+                    phase.task_accepted,
+                    phase.scheduler_accepted,
+                    phase.settlement_terminal,
+                )
+            });
+            assert!(
+                terminal && critical_after_claim.is_none(),
+                "ledger={ledger_after_claim:?}; admission={critical_after_claim:?}; reply={refusal:?}; phases={phases:?}"
+            );
+            let observed = queued
+                .iter()
+                .filter_map(|effect| match effect {
+                    RuntimeSideEffect::WritePaneInput { bytes, .. } => Some(bytes.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(observed, expected_inputs);
+            assert!(
+                matches!(refusal, Ok(None)),
+                "settled pressure escaped as a service error: {refusal:?}"
+            );
+        }
         if source == HandoffSource::FreshLoop {
             // Diagnostic only: these values were frozen immediately after
             // Claim. Never recapture actor/pane/root state after drain/teardown
