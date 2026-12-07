@@ -327,6 +327,58 @@ impl RuntimeSessionService {
         }
     }
 
+    /// Identifies a returned physical audit failure on the original joined
+    /// producer. This observation cannot accept a gate or release custody.
+    #[cfg(test)]
+    pub(crate) fn has_joined_filesystem_audit_failure(
+        &self,
+        producer: &crate::runtime::native_filesystem::NativeFilesystemProducer,
+    ) -> bool {
+        use crate::security::audit::AuditAppendStatus;
+
+        let attempt = producer.attempt();
+        let Ok(key) = self.filesystem_completion_key(attempt) else {
+            return false;
+        };
+        let settlements = &self.agent.completion_settlements;
+        let Some(receipt) = settlements.filesystem.get(&key) else {
+            return false;
+        };
+        let phase = FilesystemCompletionPhase::AuditPhysicalFailed;
+        if receipt.phase != phase
+            || receipt.failure.is_none()
+            || !receipt.audit_append_deferred
+            || !settlements.groups.get(&key.0).is_some_and(|group| {
+                group.group == receipt.owner.group
+                    && group
+                        .context_committed
+                        .contains(&(key.1.clone(), key.2.clone()))
+                    && group.primary_failure.as_ref().is_some_and(|failure| {
+                        failure.stage == phase.stage()
+                            && failure.action_id.as_deref() == Some(key.1.as_str())
+                            && failure.attempt.as_deref() == Some(key.2.as_str())
+                    })
+            })
+        {
+            return false;
+        }
+        receipt
+            .audit_append
+            .as_ref()
+            .and_then(|write| write.receipt.as_ref())
+            .is_some_and(|physical| {
+                physical.worker_joined()
+                    && matches!(physical.status(), AuditAppendStatus::ReturnedFailure(_))
+            })
+            && self
+                .retained_native_filesystem_producer(attempt)
+                .is_some_and(|original| original.same(producer))
+            && producer.joined_outcome().is_some_and(|joined| {
+                self.retained_native_filesystem_outcome(attempt)
+                    .is_some_and(|retained| Arc::ptr_eq(&joined, &retained))
+            })
+    }
+
     /// Observes only an actual receipt already owned by a filesystem attempt.
     /// Callback labels contain no success bit. Lost notifications can be
     /// reconciled by the ordinary projection callback reading the same receipt.

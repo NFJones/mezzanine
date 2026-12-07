@@ -266,6 +266,133 @@ async fn filesystem_root_registers_before_claim_and_removes_only_exact_ack() {
     );
 }
 
+/// A committed patch with a failed physical audit append must not fail the
+/// provider reaper or be mistaken for a completed archive transfer.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "known failure bfc25bef: joined post-commit failure lacks bounded local settlement custody"]
+async fn filesystem_root_contains_post_commit_audit_failure() {
+    Box::pin(qualify_joined_filesystem_audit_failure(true)).await;
+}
+
+/// The real patch and audit workers leave enough evidence to distinguish an
+/// exact joined producer from another allocation naming the same attempt.
+#[tokio::test(flavor = "current_thread")]
+async fn filesystem_root_identifies_original_joined_audit_failure() {
+    Box::pin(qualify_joined_filesystem_audit_failure(false)).await;
+}
+
+async fn qualify_joined_filesystem_audit_failure(expect_containment: bool) {
+    use crate::security::audit::{AuditConfig, AuditLog};
+
+    let (root, service, offers) = Box::pin(fixture_with_config(1, |service| {
+        let audit_parent = service
+            .agent_transcript_store()
+            .unwrap()
+            .root()
+            .parent()
+            .unwrap()
+            .join("blocked-audit");
+        std::fs::write(&audit_parent, b"not a directory").unwrap();
+        service.use_audit_effect_adapter();
+        service.set_audit_log(AuditLog::new(AuditConfig {
+            enabled: true,
+            required: true,
+            path: audit_parent.join("events.jsonl"),
+            hash_chain: true,
+        }));
+    }))
+    .await;
+    let (handle, actor) = actor(service);
+    let mut workers = JoinSet::new();
+    let mut owners = AgentProviderWorkerOwners::default();
+    let drains: ProviderObservationDrains = Default::default();
+    Box::pin(filesystem_ownership::recover_filesystem_workers(
+        &handle,
+        &mut workers,
+        &mut owners,
+        &drains,
+    ))
+    .await
+    .unwrap();
+    let id = *owners.keys().next().unwrap();
+    let producer = worker_ownership::filesystem_owner_for_tests(&owners, id).unwrap();
+    let stop = AtomicBool::new(false);
+    let (joined, persistence, pump) = tokio::join!(
+        async {
+            let joined =
+                tokio::time::timeout(Duration::from_secs(10), workers.join_next_with_id()).await;
+            stop.store(true, Ordering::Release);
+            joined
+        },
+        crate::host::async_runtime::run_async_persistence_side_effect_service(
+            &handle,
+            crate::host::async_runtime::AsyncRuntimeSideEffectServiceConfig {
+                max_polls: 10_000,
+                drain_limit: 64,
+                idle_interval: Duration::from_millis(1),
+            },
+            |_, _| stop.load(Ordering::Acquire),
+        ),
+        async {
+            // Empty batches never reach the actor. A stale timer exercises
+            // ingress and drains deferred work without applying a timer.
+            while !stop.load(Ordering::Acquire) {
+                use crate::runtime::{
+                    RuntimeEventBatch, RuntimeTimerKey, RuntimeTimerKind, TimerEvent,
+                };
+                let mut batch = RuntimeEventBatch::new();
+                batch.push(RuntimeEvent::Timer(TimerEvent {
+                    key: RuntimeTimerKey::new(RuntimeTimerKind::ProviderPoll, "stale-fixture", 0),
+                    now_ms: 0,
+                }));
+                assert_eq!(handle.submit_runtime_events(batch).await?.applied, 0);
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            Ok::<(), crate::error::MezError>(())
+        },
+    );
+    let adopted = match joined {
+        Ok(Some(joined)) => Some(
+            record_owned_agent_provider_worker(
+                joined,
+                &handle,
+                &mut report(&handle),
+                &mut owners,
+                &drains,
+            )
+            .await,
+        ),
+        _ => None,
+    };
+    let service = finish(&handle, actor).await;
+    pump.unwrap();
+    assert_eq!(
+        persistence.unwrap().failed,
+        1,
+        "reaper outcome: {adopted:?}; patch exists: {}",
+        root.0.join("native-files/f0").exists()
+    );
+    assert_eq!(
+        std::fs::read(root.0.join("native-files/f0")).unwrap(),
+        b"root-0\n"
+    );
+    assert!(
+        service
+            .retained_native_filesystem_outcome(offers[0].attempt())
+            .is_some()
+    );
+    assert!(producer.transfer_acknowledgement().unwrap().is_none());
+    assert!(service.has_joined_filesystem_audit_failure(&producer));
+    let replacement = crate::runtime::native_filesystem::NativeFilesystemProducer::new(
+        producer.attempt().clone(),
+    );
+    assert!(!service.has_joined_filesystem_audit_failure(&replacement));
+    let adopted = adopted.expect("the original filesystem monitor did not join");
+    if expect_containment {
+        adopted.expect("a failed post-commit audit must not stop the provider reaper");
+    }
+}
+
 /// Physical patch completion and a joined producer are not archive transfer.
 /// Hold the real writer off until an exhausted root observes that distinction.
 #[tokio::test(flavor = "current_thread")]
