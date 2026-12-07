@@ -692,6 +692,7 @@ fn qualify_peer_presentation_restart_timing(
             path,
             attempts: vec![attempt],
             entries: entries.len(),
+            stage: crate::runtime::PresentationAppendFailureStage::Uncertain,
             error: "injected presentation write failure".to_string(),
         })
         .unwrap();
@@ -968,6 +969,8 @@ fn qualify_peer_presentation_restart_timing(
                                     path,
                                     attempts: vec![attempt],
                                     entries: entries.len(),
+                                    stage:
+                                        crate::runtime::PresentationAppendFailureStage::Uncertain,
                                     error: "injected restarted presentation failure".to_string(),
                                 },
                             )
@@ -1407,6 +1410,7 @@ fn runtime_partial_presentation_drain_defers_and_deduplicates_receipt_retry() {
             path: first_path,
             attempts: vec![first_attempt],
             entries: first_entries.len(),
+            stage: crate::runtime::PresentationAppendFailureStage::Uncertain,
             error: "injected first presentation failure".to_string(),
         })
         .unwrap();
@@ -1494,6 +1498,7 @@ fn runtime_partial_presentation_drain_defers_and_deduplicates_receipt_retry() {
             path: retry_path,
             attempts: vec![retry_attempt],
             entries: retry_entries.len(),
+            stage: crate::runtime::PresentationAppendFailureStage::Uncertain,
             error: "injected repeated presentation failure".to_string(),
         })
         .unwrap();

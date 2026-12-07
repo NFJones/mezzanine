@@ -409,6 +409,7 @@ impl RuntimeSessionService {
                 path,
                 attempts,
                 entries,
+                stage,
                 error,
             } => {
                 let Some((conversation_clear, screen_owners)) = self
@@ -444,6 +445,7 @@ impl RuntimeSessionService {
                     "path": path.to_string_lossy(),
                     "state": "failed",
                     "entries": entries,
+                    "append_stage": stage.as_str(),
                     "error": error,
                 })
                 .to_string()

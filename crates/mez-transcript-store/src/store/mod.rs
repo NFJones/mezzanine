@@ -2570,14 +2570,24 @@ impl AgentTranscriptStore {
         &self,
         entries: &[AgentPresentationEntry],
     ) -> Result<usize> {
+        self.append_presentation_many_observed_async(entries)
+            .await
+            .map_err(PresentationAppendFailure::into_error)
+    }
+
+    /// Preserves the first-row write boundary across the blocking worker join.
+    pub async fn append_presentation_many_observed_async(
+        &self,
+        entries: &[AgentPresentationEntry],
+    ) -> std::result::Result<usize, PresentationAppendFailure> {
         let store = self.clone();
         let entries = entries.to_vec();
-        tokio::task::spawn_blocking(move || store.append_presentation_many(&entries))
+        tokio::task::spawn_blocking(move || store.append_presentation_many_observed(&entries))
             .await
             .map_err(|error| {
-                TranscriptStoreError::invalid_state(format!(
+                PresentationAppendFailure::Uncertain(TranscriptStoreError::invalid_state(format!(
                     "presentation persistence worker join failed: {error}"
-                ))
+                )))
             })?
     }
 

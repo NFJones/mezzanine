@@ -397,6 +397,7 @@ async fn async_actor_peer_presentation_retry_timer_waits_for_write_and_settles()
                 path,
                 attempts: vec![attempt],
                 entries: entries.len(),
+                stage: crate::runtime::PresentationAppendFailureStage::Uncertain,
                 error: "injected write failure".to_string(),
             },
         ));

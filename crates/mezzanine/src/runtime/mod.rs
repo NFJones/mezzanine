@@ -609,10 +609,10 @@ pub use transitions::{
     AgentSessionTitleOutcome, AsyncHookEvent, ClientClipboardWrite, ClientEvent,
     HostClipboardEvent, HostClipboardPasteTarget, PaneEvent, PaneForegroundProcessObservation,
     PaneProcessEvent, PaneProcessInstance, PaneProcessIoEffect, PersistenceEvent,
-    PersistenceTarget, PersistenceWriteMode, ProcessEvent, RenderInvalidationReason, RuntimeEvent,
-    RuntimeEventBatch, RuntimeEventIngressReport, RuntimeNativeFilesystemOffer, RuntimeSideEffect,
-    RuntimeTimerKey, RuntimeTimerKind, RuntimeTransition, SessionArchiveOperation, ShutdownEvent,
-    TimerEvent,
+    PersistenceTarget, PersistenceWriteMode, PresentationAppendFailureStage, ProcessEvent,
+    RenderInvalidationReason, RuntimeEvent, RuntimeEventBatch, RuntimeEventIngressReport,
+    RuntimeNativeFilesystemOffer, RuntimeSideEffect, RuntimeTimerKey, RuntimeTimerKind,
+    RuntimeTransition, SessionArchiveOperation, ShutdownEvent, TimerEvent,
 };
 
 pub(crate) use auto_sizing::runtime_execute_auto_sizing_with_async_provider;

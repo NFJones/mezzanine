@@ -461,6 +461,7 @@ fn runtime_agent_resize_ignores_duplicate_presentation_completion() {
         path,
         attempts,
         entries,
+        stage: crate::runtime::PresentationAppendFailureStage::Uncertain,
         error: "fixture: unmatched write failure".into(),
     };
     for event in [
@@ -598,6 +599,7 @@ fn runtime_same_conversation_resume_refuses_incomplete_ordinary_presentation() {
                         path,
                         attempts: vec![attempt],
                         entries,
+                        stage: crate::runtime::PresentationAppendFailureStage::NotIssued,
                         error: "fixture: append failed before publication".into(),
                     },
                 )
@@ -692,6 +694,7 @@ fn assert_resume_rollback_preserves_presentation_failure(fail_before_resume: boo
                 path: path.clone(),
                 attempts: vec![attempt],
                 entries,
+                stage: crate::runtime::PresentationAppendFailureStage::NotIssued,
                 error: "fixture: append failed before publication".into(),
             })
             .unwrap();
@@ -818,6 +821,7 @@ fn assert_resize_after_presentation_write_failure(replace_screen: bool) {
             path,
             attempts: vec![attempt],
             entries,
+            stage: crate::runtime::PresentationAppendFailureStage::NotIssued,
             error: "fixture: append failed before publication".into(),
         })
         .unwrap();

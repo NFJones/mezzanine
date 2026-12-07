@@ -668,6 +668,25 @@ pub enum AsyncHookEvent {
     },
 }
 
+/// Evidence about this append attempt, not authorization to retry it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresentationAppendFailureStage {
+    /// No row write was attempted by this invocation.
+    NotIssued,
+    /// The attempt may have changed durable storage.
+    Uncertain,
+}
+
+impl PresentationAppendFailureStage {
+    /// Stable diagnostic spelling, independent of the error message.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::NotIssued => "not_issued",
+            Self::Uncertain => "uncertain",
+        }
+    }
+}
+
 /// Event emitted by an async persistence worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PersistenceEvent {
@@ -817,6 +836,8 @@ pub enum PersistenceEvent {
         attempts: Vec<u64>,
         /// Number of entries no longer in flight; not a durability receipt.
         entries: usize,
+        /// Whether the current attempt could have written rows.
+        stage: PresentationAppendFailureStage,
         /// Human-readable write failure.
         error: String,
     },

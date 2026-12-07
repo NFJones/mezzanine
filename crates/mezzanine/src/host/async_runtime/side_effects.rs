@@ -1545,7 +1545,10 @@ where
                         .map(|entry| entry.conversation_id.clone())
                         .unwrap_or_default();
                     let entry_count = entries.len();
-                    match store.append_presentation_many_async(&entries).await {
+                    match store
+                        .append_presentation_many_observed_async(&entries)
+                        .await
+                    {
                         Ok(bytes) => {
                             report.completed = report.completed.saturating_add(1);
                             report.bytes_written = report.bytes_written.saturating_add(bytes);
@@ -1567,7 +1570,11 @@ where
                                     path,
                                     attempts,
                                     entries: entry_count,
-                                    error: error.message().to_string(),
+                                    stage: match &error {
+                                        mez_transcript_store::store::PresentationAppendFailure::NotIssued(_) => crate::runtime::PresentationAppendFailureStage::NotIssued,
+                                        mez_transcript_store::store::PresentationAppendFailure::Uncertain(_) => crate::runtime::PresentationAppendFailureStage::Uncertain,
+                                    },
+                                    error: error.into_error().message().to_string(),
                                 },
                             ));
                         }

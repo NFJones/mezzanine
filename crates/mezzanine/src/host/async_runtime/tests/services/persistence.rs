@@ -1261,6 +1261,15 @@ async fn async_persistence_side_effect_service_batches_adjacent_presentations() 
 /// failure so an older durable prefix cannot replace the accepted output.
 #[tokio::test(flavor = "current_thread")]
 async fn async_failed_presentation_batch_fences_live_resize() {
+    Box::pin(assert_failed_presentation_batch_fences_live_resize(false)).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn async_uncertain_presentation_batch_fences_live_resize() {
+    Box::pin(assert_failed_presentation_batch_fences_live_resize(true)).await;
+}
+
+async fn assert_failed_presentation_batch_fences_live_resize(after_write: bool) {
     let root = std::env::temp_dir().join(format!(
         "mez-presentation-failure-{}",
         crate::storage::token_usage::new_token_usage_event_id()
@@ -1280,8 +1289,14 @@ async fn async_failed_presentation_batch_fences_live_resize() {
         .unwrap();
     let path = store.presentation_path(&conversation).unwrap();
     let backup = root.join("prefix-backup");
-    std::fs::rename(&path, &backup).unwrap();
-    std::fs::create_dir(&path).unwrap();
+    // Obstruct index publication only after the rows have been written.
+    let index_staging = path.with_file_name("presentation-index.tsv.pending");
+    if after_write {
+        std::fs::create_dir(&index_staging).unwrap();
+    } else {
+        std::fs::rename(&path, &backup).unwrap();
+        std::fs::create_dir(&path).unwrap();
+    }
     service.use_transcript_effect_adapter();
     for text in ["FIRSTTAIL", "SECONDTAIL"] {
         service
@@ -1322,9 +1337,36 @@ async fn async_failed_presentation_batch_fences_live_resize() {
         report
     };
     let (report, mut exit) = tokio::join!(client, actor.run());
-    std::fs::remove_dir(&path).unwrap();
-    std::fs::rename(&backup, &path).unwrap();
+    if after_write {
+        std::fs::remove_dir(&index_staging).unwrap();
+    } else {
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&backup, &path).unwrap();
+    }
     let durable = store.inspect_presentation(&conversation).unwrap();
+    let expected_stage = if after_write {
+        "uncertain"
+    } else {
+        "not_issued"
+    };
+    let failures: Vec<_> = exit
+        .service
+        .event_log()
+        .unwrap()
+        .replay_for(&EventAudience::SessionView)
+        .iter()
+        .filter_map(|event| serde_json::from_str::<serde_json::Value>(&event.payload).ok())
+        .filter(|event| {
+            event["worker"] == "async-persistence"
+                && event["target"] == "transcript"
+                && event["state"] == "failed"
+                && event["conversation_id"] == conversation.as_str()
+                && event["path"] == path.to_str().unwrap()
+        })
+        .collect();
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert_eq!(failures[0]["append_stage"], expected_stage);
+    assert_eq!(failures[0]["entries"], 2);
     assert!(
         exit.service.ordinary_presentation_write_failed("%1"),
         "the actor must accept the coalesced failure, not just leave writes pending"
@@ -1347,8 +1389,16 @@ async fn async_failed_presentation_batch_fences_live_resize() {
         report.failed, 1,
         "the adjacent writes coalesced before failure"
     );
-    assert_eq!(durable.len(), 1);
-    assert_eq!(durable[0].source_text.as_deref(), Some("DURABLEPREFIX"));
+    let sources: Vec<_> = durable
+        .iter()
+        .map(|row| row.source_text.as_deref())
+        .collect();
+    let expected: &[_] = if after_write {
+        &[Some("DURABLEPREFIX"), Some("FIRSTTAIL"), Some("SECONDTAIL")]
+    } else {
+        &[Some("DURABLEPREFIX")]
+    };
+    assert_eq!(sources, expected);
     assert!(work.is_none(), "failed batch must fence canonical replay");
     for marker in ["DURABLEPREFIX", "FIRSTTAIL", "SECONDTAIL"] {
         assert_eq!(visible.matches(marker).count(), 1, "{visible}");
