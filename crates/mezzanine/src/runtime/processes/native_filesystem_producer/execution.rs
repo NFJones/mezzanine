@@ -21,8 +21,8 @@ pub(super) enum Execution {
         /// Original immutable identity survives even an unexpected join failure.
         work: Arc<crate::runtime::agent::native_filesystem::NativeFilesystemWork>,
     },
-    /// Original immutable observed outcome remains until checked handoff.
-    Joined(Arc<NativePatchWorkerOutcome>),
+    /// Terminal outcome is published in the producer's immutable slot.
+    Joined,
 }
 
 /// Builds positive never-started evidence from the still-owned dispatch slot.

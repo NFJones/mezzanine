@@ -10,7 +10,7 @@
 //! cancellation, but is not join, canonical settlement or durable acknowledgement.
 //! Runtime service retirement must keep an external owner until those gates finish.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::error::{MezError, Result};
 use crate::runtime::agent::native_filesystem::{
@@ -76,8 +76,10 @@ struct Inner {
     claim_changed: tokio::sync::Notify,
     /// One original archive verifier remains root-owned across actor replacement.
     archive: Mutex<Option<archive::ArchiveWorkerOwner>>,
-    /// Actual blocking task handle and original observed outcome.
+    /// Actual blocking task handle and serialized execution state.
     execution: tokio::sync::Mutex<Execution>,
+    /// Original terminal outcome, published only by the execution owner.
+    joined: OnceLock<Arc<NativePatchWorkerOutcome>>,
     /// Original endpoint journal bounded by admitted operations and diff budget;
     /// live delivery exposes only its first 64 confirmations.
     progress: Mutex<
@@ -179,6 +181,7 @@ impl NativeFilesystemProducer {
             claim_changed: tokio::sync::Notify::new(),
             archive: Mutex::new(None),
             execution: tokio::sync::Mutex::new(Execution::Unstarted),
+            joined: OnceLock::new(),
             progress: Mutex::new(Vec::new()),
             progress_fact_bytes: std::sync::atomic::AtomicUsize::new(0),
             budget: tokio::sync::Mutex::new(None),
@@ -348,14 +351,16 @@ impl NativeFilesystemProducer {
         Ok(true)
     }
 
-    /// Inspects only cached actual native join evidence; never starts work or
-    /// consumes a handle. A busy observer leaves transfer pending.
+    /// Reads only the original terminal outcome. A concurrent observer cannot
+    /// hide published evidence; this never starts work or consumes a handle.
     pub(crate) fn joined_outcome(&self) -> Option<Arc<NativePatchWorkerOutcome>> {
-        let execution = self.0.execution.try_lock().ok()?;
-        match &*execution {
-            Execution::Joined(raw) => Some(Arc::clone(raw)),
-            _ => None,
-        }
+        self.0.joined.get().map(Arc::clone)
+    }
+
+    /// Holds the actual observer lock while the actor checks terminal evidence.
+    #[cfg(test)]
+    pub(crate) async fn hold_execution_for_tests(&self) -> impl Drop + '_ {
+        self.0.execution.lock().await
     }
 
     /// Requires every actual captured confirmation in the raw outcome before
@@ -456,8 +461,10 @@ impl NativeFilesystemProducer {
                 MezError::invalid_state("native filesystem admission lock poisoned")
             })?;
             if let Some(dispatch) = admission.dispatch.take() {
-                *execution =
-                    Execution::Joined(Arc::new(execution::unstarted(&dispatch.work.identity)));
+                self.publish_joined_outcome(
+                    &mut execution,
+                    Arc::new(execution::unstarted(&dispatch.work.identity)),
+                )?;
             }
         }
         let outcome = self.observe_locked(&mut execution).await;
@@ -492,14 +499,29 @@ impl NativeFilesystemProducer {
                     Arc::new(lost)
                 }
             };
-            *execution = Execution::Joined(outcome);
+            self.publish_joined_outcome(execution, outcome)?;
         }
         match execution {
             Execution::Unstarted => Ok(None),
-            Execution::Joined(outcome) => Ok(Some(Arc::clone(outcome))),
+            Execution::Joined => self.joined_outcome().map(Some).ok_or_else(|| {
+                MezError::invalid_state("native filesystem joined outcome unavailable")
+            }),
             Execution::Running { .. } => Err(MezError::invalid_state(
                 "native filesystem join did not retain outcome",
             )),
         }
+    }
+
+    /// Publishes under the serialized execution owner, after actual observation
+    /// or positive proof that the original dispatch never started.
+    fn publish_joined_outcome(
+        &self,
+        execution: &mut Execution,
+        outcome: Arc<NativePatchWorkerOutcome>,
+    ) -> Result<()> {
+        *execution = Execution::Joined;
+        self.0.joined.set(outcome).map_err(|_| {
+            MezError::invalid_state("native filesystem joined outcome was already published")
+        })
     }
 }

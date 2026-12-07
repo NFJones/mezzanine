@@ -2036,8 +2036,34 @@ impl AsyncRuntimeSessionHandle {
         &self,
         attempt: crate::runtime::native_filesystem::NativeFilesystemAttempt,
     ) -> Result<bool> {
+        use crate::runtime::native_filesystem::NativeFilesystemProjection;
+        match self
+            .request(
+                |reply| AsyncRuntimeRequest::ProjectNativeFilesystemCompletion {
+                    attempt,
+                    producer: None,
+                    reply,
+                },
+            )
+            .await??
+        {
+            NativeFilesystemProjection::Advanced(advanced) => Ok(advanced),
+            NativeFilesystemProjection::RetainedAuditFailure(error) => Err(error),
+        }
+    }
+
+    /// Observes original joined projection. Channel and unqualified reducer
+    /// failures are errors; retained audit failure is separately classified.
+    pub(crate) async fn project_joined_filesystem_completion(
+        &self,
+        producer: &crate::runtime::native_filesystem::NativeFilesystemProducer,
+    ) -> Result<crate::runtime::native_filesystem::NativeFilesystemProjection> {
         self.request(
-            |reply| AsyncRuntimeRequest::ProjectNativeFilesystemCompletion { attempt, reply },
+            |reply| AsyncRuntimeRequest::ProjectNativeFilesystemCompletion {
+                attempt: producer.attempt().clone(),
+                producer: Some(producer.clone()),
+                reply,
+            },
         )
         .await?
     }

@@ -4384,8 +4384,20 @@ impl AsyncRuntimeSessionActor {
                 let _ = reply.send(result);
                 false
             }
-            AsyncRuntimeRequest::ProjectNativeFilesystemCompletion { attempt, reply } => {
-                let result = self.service.project_native_filesystem_completion(&attempt);
+            AsyncRuntimeRequest::ProjectNativeFilesystemCompletion {
+                attempt,
+                producer,
+                reply,
+            } => {
+                use crate::runtime::native_filesystem::NativeFilesystemProjection;
+                let result = if let Some(producer) = producer {
+                    self.service
+                        .project_joined_filesystem_completion(&attempt, &producer)
+                } else {
+                    self.service
+                        .project_native_filesystem_completion(&attempt)
+                        .map(NativeFilesystemProjection::Advanced)
+                };
                 let _ = reply.send(result);
                 false
             }

@@ -1489,8 +1489,11 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
     ProjectNativeFilesystemCompletion {
         /// Exact raw-owning opaque actor attempt.
         attempt: crate::runtime::native_filesystem::NativeFilesystemAttempt,
-        /// Canonical/context acceptance only, never archive/durable transfer.
-        reply: oneshot::Sender<Result<bool>>,
+        /// Actual joined allocation, if the caller is observing a producer.
+        producer: Option<crate::runtime::native_filesystem::NativeFilesystemProducer>,
+        /// Projection or retained failure, never archive/durable transfer.
+        reply:
+            oneshot::Sender<Result<crate::runtime::native_filesystem::NativeFilesystemProjection>>,
     },
     /// Applies one approved external-action worker result inside the actor.
     CompleteApprovedExternalAction {

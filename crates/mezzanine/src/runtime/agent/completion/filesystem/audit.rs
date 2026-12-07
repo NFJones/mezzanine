@@ -327,9 +327,47 @@ impl RuntimeSessionService {
         }
     }
 
+    /// Adopts only the registered producer's actual joined outcome. A duplicate
+    /// verifies the original raw allocation without reentering raw adoption,
+    /// which would return the sticky error before projection can classify it.
+    pub(crate) fn project_joined_filesystem_completion(
+        &mut self,
+        attempt: &NativeFilesystemAttempt,
+        producer: &crate::runtime::native_filesystem::NativeFilesystemProducer,
+    ) -> Result<crate::runtime::native_filesystem::NativeFilesystemProjection> {
+        use crate::runtime::native_filesystem::NativeFilesystemProjection;
+
+        if producer.attempt() != attempt
+            || !self
+                .retained_native_filesystem_producer(attempt)
+                .is_some_and(|original| original.same(producer))
+        {
+            return Err(MezError::conflict("filesystem projection producer changed"));
+        }
+        let joined = producer.joined_outcome().ok_or_else(|| {
+            MezError::conflict("filesystem projection requires the original joined outcome")
+        })?;
+        if let Some(error) = self.native_filesystem_attempt_failure(attempt) {
+            return Err(error.clone());
+        }
+        if let Some(retained) = self.retained_native_filesystem_outcome(attempt) {
+            if !Arc::ptr_eq(&joined, &retained) {
+                return Err(MezError::conflict("filesystem projection outcome changed"));
+            }
+        } else {
+            self.retain_native_filesystem_outcome(attempt, joined)?;
+        }
+        match self.project_native_filesystem_completion(attempt) {
+            Ok(advanced) => Ok(NativeFilesystemProjection::Advanced(advanced)),
+            Err(error) if self.has_joined_filesystem_audit_failure(producer) => {
+                Ok(NativeFilesystemProjection::RetainedAuditFailure(error))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Identifies a returned physical audit failure on the original joined
     /// producer. This observation cannot accept a gate or release custody.
-    #[cfg(test)]
     pub(crate) fn has_joined_filesystem_audit_failure(
         &self,
         producer: &crate::runtime::native_filesystem::NativeFilesystemProducer,

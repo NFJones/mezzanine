@@ -364,6 +364,31 @@ async fn qualify_joined_filesystem_audit_failure(expect_containment: bool) {
         ),
         _ => None,
     };
+    use crate::runtime::native_filesystem::NativeFilesystemProjection;
+    // A concurrent observer can hold this lock even after the actual join.
+    // The actor must neither wait for it nor report a false conflict.
+    let observer = producer.hold_execution_for_tests().await;
+    for _ in 0..2 {
+        let projection = tokio::time::timeout(
+            Duration::from_secs(5),
+            handle.project_joined_filesystem_completion(&producer),
+        )
+        .await
+        .expect("projection must not wait for the observer")
+        .unwrap();
+        let NativeFilesystemProjection::RetainedAuditFailure(error) = projection else {
+            panic!("the original joined producer must report its retained audit failure");
+        };
+        assert_eq!(error.kind(), crate::error::MezErrorKind::Io);
+    }
+    drop(observer);
+    let replacement = crate::runtime::native_filesystem::NativeFilesystemProducer::new(
+        producer.attempt().clone(),
+    );
+    assert!(matches!(
+        handle.project_joined_filesystem_completion(&replacement).await,
+        Err(error) if error.kind() == crate::error::MezErrorKind::Conflict
+    ));
     let service = finish(&handle, actor).await;
     pump.unwrap();
     assert_eq!(
@@ -383,9 +408,6 @@ async fn qualify_joined_filesystem_audit_failure(expect_containment: bool) {
     );
     assert!(producer.transfer_acknowledgement().unwrap().is_none());
     assert!(service.has_joined_filesystem_audit_failure(&producer));
-    let replacement = crate::runtime::native_filesystem::NativeFilesystemProducer::new(
-        producer.attempt().clone(),
-    );
     assert!(!service.has_joined_filesystem_audit_failure(&replacement));
     let adopted = adopted.expect("the original filesystem monitor did not join");
     if expect_containment {

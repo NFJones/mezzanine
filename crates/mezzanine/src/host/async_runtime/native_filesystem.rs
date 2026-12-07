@@ -65,13 +65,17 @@ pub(crate) async fn project_joined_native_filesystem_facts(
     handle: &AsyncRuntimeSessionHandle,
     producer: &NativeFilesystemProducer,
 ) -> Result<Option<Arc<NativePatchWorkerOutcome>>> {
-    let Some(outcome) = retain_joined_native_filesystem_outcome(handle, producer).await? else {
+    let Some(outcome) = producer.observe().await? else {
         return Ok(None);
     };
-    handle
-        .project_native_filesystem_completion(producer.attempt().clone())
-        .await?;
-    Ok(Some(outcome))
+    use crate::runtime::native_filesystem::NativeFilesystemProjection;
+    match handle
+        .project_joined_filesystem_completion(producer)
+        .await?
+    {
+        NativeFilesystemProjection::Advanced(_) => Ok(Some(outcome)),
+        NativeFilesystemProjection::RetainedAuditFailure(error) => Err(error),
+    }
 }
 
 /// Joins and projects original facts, then observes actual checked archive
