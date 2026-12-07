@@ -365,11 +365,20 @@ async fn native_shell_reaper_contains_post_hook_audit_reload_refusal() {
     );
     assert_eq!(effects.unwrap(), b"x");
     assert!(!hook_launched, "refused start must not launch the hook");
+    let (retained, plan) = exit
+        .service
+        .native_hook_start_refusal_for_tests(&original)
+        .expect("the exact receipt must own the raw result and unlaunched plan");
+    assert_eq!(retained.command, original.command);
+    assert_eq!(retained.started_at_unix_ms, original.started_at_unix_ms);
     assert_eq!(
-        original.result.as_ref().unwrap().stdout,
+        retained.result.as_ref().unwrap().stdout,
         "original-shell-result"
     );
-    // The raw outcome transfers to canonical custody before the post-hook.
+    assert_eq!(plan.hook_id, "held");
+    assert_eq!(plan.program.as_deref(), Some("/bin/sh"));
+    assert_eq!(plan.args.last().map(String::as_str), hook_counter.to_str());
+    // The canonical result also remains owned alongside the raw outcome.
     let (_, original_group) = exit
         .service
         .completion_source_group_for_tests(&turn_id)

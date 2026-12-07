@@ -679,6 +679,30 @@ impl RuntimeSessionService {
         Ok(())
     }
 
+    /// Reads the original refused receipt without adopting or replaying it.
+    #[cfg(test)]
+    pub(crate) fn native_hook_start_refusal_for_tests(
+        &self,
+        outcome: &RuntimeNativeShellOutcome,
+    ) -> Option<(
+        &RuntimeNativeShellOutcome,
+        &crate::runtime::HookExecutionPlan,
+    )> {
+        let key = (
+            outcome.turn_id.clone(),
+            outcome.action_id.clone(),
+            outcome.marker.clone(),
+        );
+        let receipt = self.agent.completion_settlements.native.get(&key)?;
+        if receipt.phase != NativeCompletionPhase::HookStartPolicyRefused {
+            return None;
+        }
+        Some((
+            receipt.raw.as_deref()?,
+            receipt.hook_start_refused.as_deref()?,
+        ))
+    }
+
     /// Retains original typed failure and finite stage provenance without retry.
     pub(in crate::runtime::agent) fn fail_native_completion(
         &mut self,
