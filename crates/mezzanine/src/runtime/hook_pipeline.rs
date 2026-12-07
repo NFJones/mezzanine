@@ -101,11 +101,27 @@ impl RuntimeSessionService {
     /// Emits a bounded incompatibility diagnostic without running or queueing
     /// an executable handler. Completed effects are never rolled back.
     fn record_native_hook_incompatibility(&mut self, plan: &HookExecutionPlan) -> Result<()> {
-        self.append_lifecycle_event(EventKind::HookFailed, serde_json::json!({
+        self.publish_native_hook_incompatibility(
+            plan,
+            Self::native_hook_incompatibility_payload(plan),
+        )
+    }
+
+    fn native_hook_incompatibility_payload(plan: &HookExecutionPlan) -> String {
+        serde_json::json!({
             "hook_id": plan.hook_id, "hook_event": runtime_hook_event_name(plan.event),
             "failure_kind": "native_process_incompatible", "retryable": false,
             "message": "executable hook unavailable on native basic-action path; no handler ran",
-        }).to_string())?;
+        })
+        .to_string()
+    }
+
+    fn publish_native_hook_incompatibility(
+        &mut self,
+        plan: &HookExecutionPlan,
+        payload: String,
+    ) -> Result<()> {
+        self.append_lifecycle_event(EventKind::HookFailed, payload)?;
         if let Some(pane) = plan.target_pane_id.as_deref() {
             self.append_agent_status_text_to_terminal_buffer(
                 pane,
@@ -246,22 +262,32 @@ impl RuntimeSessionService {
     /// Diagnoses frozen original filesystem completion plans without entering
     /// executable paths. Completion incompatibility never rolls back effects.
     /// Original ownership remains in each plan's semantic payload; stale pane
-    /// conversations receive no terminal status paint. Diagnostic errors are
-    /// propagated to the caller's entered gate and cannot authorize a retry.
+    /// conversations receive no terminal status paint. The inner error is only
+    /// the exact serialized payload exceeding this actor's event-log limit
+    /// before append. Other publication errors remain in the outer Result.
     pub(super) fn complete_native_filesystem_hook_plans(
         &mut self,
         plans: Vec<HookExecutionPlan>,
         paint_current_conversation: bool,
-    ) -> Result<()> {
+    ) -> Result<Option<MezError>> {
         for mut plan in plans {
             plan.target_pane_id = if paint_current_conversation {
                 runtime_hook_target_pane_id(&plan.event_payload_json)
             } else {
                 None
             };
-            self.record_native_hook_incompatibility(&plan)?;
+            let payload = Self::native_hook_incompatibility_payload(&plan);
+            if self
+                .event_log()
+                .is_some_and(|log| payload.len() > log.payload_limit())
+            {
+                return Ok(Some(MezError::invalid_args(
+                    "event payload exceeds configured limit",
+                )));
+            }
+            self.publish_native_hook_incompatibility(&plan, payload)?;
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Runs the run configured pre action hooks operation for this subsystem.

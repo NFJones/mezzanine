@@ -4326,12 +4326,23 @@ impl AsyncRuntimeSessionActor {
             } => {
                 use crate::runtime::native_filesystem::NativeFilesystemProjection;
                 let result = (|| {
-                    if let Some(producer) = producer
-                        && let NativeFilesystemProjection::RetainedAuditFailure(error) = self
+                    if let Some(producer) = producer {
+                        match self
                             .service
                             .project_joined_filesystem_completion(&attempt, &producer)?
-                    {
-                        return Ok(NativeFilesystemProjection::RetainedAuditFailure(error));
+                        {
+                            NativeFilesystemProjection::Advanced(_) => {}
+                            NativeFilesystemProjection::RetainedAuditFailure(error) => {
+                                return Ok(NativeFilesystemProjection::RetainedAuditFailure(error));
+                            }
+                            NativeFilesystemProjection::RetainedHookDiagnosticRefusal(error) => {
+                                return Ok(
+                                    NativeFilesystemProjection::RetainedHookDiagnosticRefusal(
+                                        error,
+                                    ),
+                                );
+                            }
+                        }
                     }
                     // No audit callback can install a new failure between
                     // joined projection and this source admission check.

@@ -83,8 +83,8 @@ pub(super) struct FilesystemRootOwner(std::sync::Arc<FilesystemRootInner>);
 struct FilesystemRootInner {
     /// Original allocation retained through every recovery observer.
     producer: NativeFilesystemProducer,
-    /// Original joined audit failure; the root remains charged, without polling.
-    retained_audit_failure: std::sync::OnceLock<MezError>,
+    /// Original qualified settlement failure; the root remains charged, without polling.
+    retained_failure: std::sync::OnceLock<MezError>,
     /// Actual recovery join/result retained even when an observer is dropped.
     recovery: tokio::sync::Mutex<FilesystemRecovery>,
     /// Actual writer health shared independently of the driver state mutex.
@@ -103,7 +103,7 @@ enum FilesystemRecovery {
 #[derive(Clone, Debug)]
 pub(super) enum FilesystemRetirement {
     Transferred,
-    RetainedAuditFailure(MezError),
+    RetainedFailure(MezError),
 }
 impl Drop for FilesystemRootInner {
     /// Last-owner loss only requests stop and aborts an observer; it cannot
@@ -123,7 +123,7 @@ impl FilesystemRootOwner {
     ) -> Self {
         Self(std::sync::Arc::new(FilesystemRootInner {
             producer,
-            retained_audit_failure: std::sync::OnceLock::new(),
+            retained_failure: std::sync::OnceLock::new(),
             recovery: tokio::sync::Mutex::new(FilesystemRecovery::Unstarted),
             persistence,
         }))
@@ -133,8 +133,8 @@ impl FilesystemRootOwner {
         &self.0.producer
     }
     /// The joined monitor retained the actor-qualified negative disposition.
-    pub(super) fn audit_failure_is_retained(&self) -> bool {
-        self.0.retained_audit_failure.get().is_some()
+    pub(super) fn failure_is_retained(&self) -> bool {
+        self.0.retained_failure.get().is_some()
     }
     /// Requires the exact opaque original transfer, not a finished monitor bit.
     pub(super) fn acknowledged(&self) -> Result<bool> {
@@ -153,7 +153,7 @@ impl FilesystemRootOwner {
     /// recoveries can project original facts needed by ordered publication.
     pub(super) async fn start_recovery(&self, handle: &AsyncRuntimeSessionHandle) {
         let mut state = self.0.recovery.lock().await;
-        if matches!(*state, FilesystemRecovery::Unstarted) && !self.audit_failure_is_retained() {
+        if matches!(*state, FilesystemRecovery::Unstarted) && !self.failure_is_retained() {
             let producer = self.0.producer.clone();
             let handle = handle.clone();
             let persistence = self.0.persistence.clone();
@@ -175,7 +175,7 @@ impl FilesystemRootOwner {
     /// Polls readiness without borrowing any actual handle out of root custody.
     pub(super) fn recovery_ready(&self) -> bool {
         self.0.recovery.try_lock().is_ok_and(|state| match &*state {
-            FilesystemRecovery::Joined(Ok(FilesystemRetirement::RetainedAuditFailure(_))) => false,
+            FilesystemRecovery::Joined(Ok(FilesystemRetirement::RetainedFailure(_))) => false,
             FilesystemRecovery::Joined(_) => true,
             FilesystemRecovery::Running(handle) => handle.is_finished(),
             _ => false,
@@ -204,10 +204,10 @@ impl FilesystemRootOwner {
             FilesystemRecovery::Joined(result) => result.clone(),
             FilesystemRecovery::Unstarted => self
                 .0
-                .retained_audit_failure
+                .retained_failure
                 .get()
                 .cloned()
-                .map(FilesystemRetirement::RetainedAuditFailure)
+                .map(FilesystemRetirement::RetainedFailure)
                 .ok_or_else(|| MezError::invalid_state("filesystem recovery join missing")),
             FilesystemRecovery::Running(_) => {
                 Err(MezError::invalid_state("filesystem recovery join missing"))
@@ -323,9 +323,12 @@ async fn monitor(
                 }
                 return Ok(None);
             }
-            JoinedFilesystemSettlement::RetainedAuditFailure(error) => {
-                root.0.retained_audit_failure.set(error).map_err(|_| {
-                    MezError::invalid_state("filesystem monitor audit failure already retained")
+            JoinedFilesystemSettlement::RetainedAuditFailure(error)
+            | JoinedFilesystemSettlement::RetainedHookDiagnosticRefusal(error) => {
+                root.0.retained_failure.set(error).map_err(|_| {
+                    MezError::invalid_state(
+                        "filesystem monitor settlement failure already retained",
+                    )
                 })?;
                 return Ok(None);
             }
@@ -344,7 +347,7 @@ pub(super) async fn retire_filesystem_owner(
 ) -> Result<()> {
     match retire_filesystem_owner_with_dependencies(handle, producer, None).await? {
         FilesystemRetirement::Transferred => Ok(()),
-        FilesystemRetirement::RetainedAuditFailure(error) => Err(error),
+        FilesystemRetirement::RetainedFailure(error) => Err(error),
     }
 }
 
@@ -367,8 +370,9 @@ async fn retire_filesystem_owner_with_dependencies(
             match observe_joined_filesystem_settlement(handle, producer).await? {
                 JoinedFilesystemSettlement::Pending => false,
                 JoinedFilesystemSettlement::Transferred(ack) => ack.acknowledges(producer),
-                JoinedFilesystemSettlement::RetainedAuditFailure(error) => {
-                    return Ok(FilesystemRetirement::RetainedAuditFailure(error));
+                JoinedFilesystemSettlement::RetainedAuditFailure(error)
+                | JoinedFilesystemSettlement::RetainedHookDiagnosticRefusal(error) => {
+                    return Ok(FilesystemRetirement::RetainedFailure(error));
                 }
             }
         };

@@ -1979,7 +1979,8 @@ impl AsyncRuntimeSessionHandle {
             .await??
         {
             NativeFilesystemProjection::Advanced(source) => Ok(source),
-            NativeFilesystemProjection::RetainedAuditFailure(error) => Err(error),
+            NativeFilesystemProjection::RetainedAuditFailure(error)
+            | NativeFilesystemProjection::RetainedHookDiagnosticRefusal(error) => Err(error),
         }
     }
 
@@ -2080,7 +2081,8 @@ impl AsyncRuntimeSessionHandle {
             .await??
         {
             NativeFilesystemProjection::Advanced(advanced) => Ok(advanced),
-            NativeFilesystemProjection::RetainedAuditFailure(error) => Err(error),
+            NativeFilesystemProjection::RetainedAuditFailure(error)
+            | NativeFilesystemProjection::RetainedHookDiagnosticRefusal(error) => Err(error),
         }
     }
 

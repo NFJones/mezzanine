@@ -40,4 +40,7 @@ pub(crate) enum NativeFilesystemProjection<T = bool> {
     /// The original joined producer and required audit failure remain owned.
     /// This neither accepts audit nor permits replay or continued dispatch.
     RetainedAuditFailure(crate::MezError),
+    /// A committed patch's non-executable hook diagnostic was refused before
+    /// append. The required hook gate is still failed, not accepted.
+    RetainedHookDiagnosticRefusal(crate::MezError),
 }

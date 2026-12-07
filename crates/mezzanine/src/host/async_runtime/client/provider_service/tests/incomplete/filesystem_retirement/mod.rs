@@ -667,7 +667,7 @@ async fn filesystem_retirement_audit_failure_keeps_driver_and_control_live() {
                     &driver_handle,
                     AsyncAgentProviderServiceConfig::new(1).unwrap(),
                     move |polls, state| {
-                        if probe.audit_failure_is_retained() {
+                        if probe.failure_is_retained() {
                             let first = *first.get_or_insert(polls);
                             if polls >= first.saturating_add(2)
                                 && let Some(parked) = parked.take()

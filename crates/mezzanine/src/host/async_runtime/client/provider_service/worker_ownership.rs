@@ -813,7 +813,7 @@ pub(super) async fn record_owned_agent_provider_worker(
             Ok((_, Ok(Some(_)))) => Err(MezError::invalid_state(
                 "filesystem monitor returned an unrelated runtime event",
             )),
-            Ok((_, Ok(None))) if owner.audit_failure_is_retained() => {
+            Ok((_, Ok(None))) if owner.failure_is_retained() => {
                 return ensure_filesystem_failure_has_no_transfer(&owner);
             }
             _ => {
@@ -900,7 +900,7 @@ pub(super) async fn drain_filesystem_recoveries(
         let retired = owner.observe_recovery(handle).await;
         if matches!(
             &retired,
-            Ok(super::filesystem_ownership::FilesystemRetirement::RetainedAuditFailure(_))
+            Ok(super::filesystem_ownership::FilesystemRetirement::RetainedFailure(_))
         ) {
             ensure_filesystem_failure_has_no_transfer(&owner)?;
             continue;
@@ -915,13 +915,13 @@ pub(super) async fn drain_filesystem_recoveries(
 }
 
 /// A parked root still owns its source. Contradictory receipt state is not a
-/// local audit failure and must not be silently classified as one.
+/// qualified local failure and must not be silently classified as one.
 fn ensure_filesystem_failure_has_no_transfer(
     owner: &super::filesystem_ownership::FilesystemRootOwner,
 ) -> Result<()> {
     if owner.acknowledged()? {
         return Err(MezError::invalid_state(
-            "retained filesystem audit failure has a transfer acknowledgement",
+            "retained filesystem settlement failure has a transfer acknowledgement",
         ));
     }
     Ok(())
@@ -1018,11 +1018,9 @@ pub(super) async fn retire_agent_provider_workers(
     for id in retained_ids {
         if let Some(owner) = owners.get(&id).and_then(filesystem_owner) {
             let retired = match owner.observe_recovery(handle).await {
-                Ok(super::filesystem_ownership::FilesystemRetirement::RetainedAuditFailure(
-                    error,
-                )) => {
+                Ok(super::filesystem_ownership::FilesystemRetirement::RetainedFailure(error)) => {
                     keep_cleanup_error(failures, Err(error.with_context(
-                        "filesystem root retains unarchived source after required audit failure",
+                        "filesystem root retains unarchived source after required settlement failure",
                     )));
                     keep_cleanup_error(failures, ensure_filesystem_failure_has_no_transfer(&owner));
                     continue;

@@ -62,7 +62,13 @@ impl RuntimeSessionService {
                 .get(&key.0)
                 .is_some_and(|group| !group.paint_revoked);
         self.filesystem_completion_phase(key, FilesystemCompletionPhase::HooksEntered)?;
-        self.complete_native_filesystem_hook_plans(plans, paint)?;
+        if let Some(error) = self.complete_native_filesystem_hook_plans(plans, paint)? {
+            self.filesystem_completion_phase(
+                key,
+                FilesystemCompletionPhase::HookDiagnosticRefused,
+            )?;
+            return Err(error);
+        }
         self.filesystem_completion_phase(key, FilesystemCompletionPhase::HooksAccepted)?;
         Ok(true)
     }

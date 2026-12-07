@@ -364,8 +364,23 @@ impl RuntimeSessionService {
         }
         match self.project_native_filesystem_completion(attempt) {
             Ok(advanced) => Ok(NativeFilesystemProjection::Advanced(advanced)),
-            Err(error) if self.has_joined_filesystem_audit_failure(producer) => {
+            Err(error)
+                if self.has_joined_filesystem_failure(
+                    producer,
+                    FilesystemCompletionPhase::AuditPhysicalFailed,
+                ) =>
+            {
                 Ok(NativeFilesystemProjection::RetainedAuditFailure(error))
+            }
+            Err(error)
+                if self.has_joined_filesystem_failure(
+                    producer,
+                    FilesystemCompletionPhase::HookDiagnosticRefused,
+                ) =>
+            {
+                Ok(NativeFilesystemProjection::RetainedHookDiagnosticRefusal(
+                    error,
+                ))
             }
             Err(error) => Err(error),
         }
@@ -373,9 +388,19 @@ impl RuntimeSessionService {
 
     /// Identifies a returned physical audit failure on the original joined
     /// producer. This observation cannot accept a gate or release custody.
+    #[cfg(test)]
     pub(crate) fn has_joined_filesystem_audit_failure(
         &self,
         producer: &crate::runtime::native_filesystem::NativeFilesystemProducer,
+    ) -> bool {
+        self.has_joined_filesystem_failure(producer, FilesystemCompletionPhase::AuditPhysicalFailed)
+    }
+
+    /// Checks provenance at the required gate, not the error kind or text.
+    fn has_joined_filesystem_failure(
+        &self,
+        producer: &crate::runtime::native_filesystem::NativeFilesystemProducer,
+        phase: FilesystemCompletionPhase,
     ) -> bool {
         use crate::security::audit::AuditAppendStatus;
 
@@ -387,10 +412,8 @@ impl RuntimeSessionService {
         let Some(receipt) = settlements.filesystem.get(&key) else {
             return false;
         };
-        let phase = FilesystemCompletionPhase::AuditPhysicalFailed;
         if receipt.phase != phase
             || receipt.failure.is_none()
-            || !receipt.audit_append_deferred
             || !settlements.groups.get(&key.0).is_some_and(|group| {
                 group.group == receipt.owner.group
                     && group
@@ -405,20 +428,34 @@ impl RuntimeSessionService {
         {
             return false;
         }
-        receipt
-            .audit_append
-            .as_ref()
-            .and_then(|write| write.receipt.as_ref())
-            .is_some_and(|physical| {
-                physical.worker_joined()
-                    && matches!(physical.status(), AuditAppendStatus::ReturnedFailure(_))
-            })
+        let gate_proven = match phase {
+            FilesystemCompletionPhase::AuditPhysicalFailed => {
+                receipt.audit_append_deferred
+                    && receipt
+                        .audit_append
+                        .as_ref()
+                        .and_then(|write| write.receipt.as_ref())
+                        .is_some_and(|physical| {
+                            physical.worker_joined()
+                                && matches!(
+                                    physical.status(),
+                                    AuditAppendStatus::ReturnedFailure(_)
+                                )
+                        })
+            }
+            FilesystemCompletionPhase::HookDiagnosticRefused => receipt.audit_append.is_none(),
+            _ => false,
+        };
+        gate_proven
             && self
                 .retained_native_filesystem_producer(attempt)
                 .is_some_and(|original| original.same(producer))
             && producer.joined_outcome().is_some_and(|joined| {
-                self.retained_native_filesystem_outcome(attempt)
-                    .is_some_and(|retained| Arc::ptr_eq(&joined, &retained))
+                (phase != FilesystemCompletionPhase::HookDiagnosticRefused
+                    || !joined.receipts.is_empty())
+                    && self
+                        .retained_native_filesystem_outcome(attempt)
+                        .is_some_and(|retained| Arc::ptr_eq(&joined, &retained))
             })
     }
 

@@ -14312,6 +14312,12 @@ admission fences remain in force. Shutdown MUST report the original failure
 and unarchived source while retiring other eligible owners. Uncertain append
 outcomes, actor or channel loss and shared failures are not this disposition.
 
+The same retention rule applies when the exact joined patch has confirmed
+effects and its first required failure is an original non-executable completion
+hook diagnostic refused before append for exceeding the event payload limit.
+This does not accept the hook gate or replay any earlier diagnostics. Other
+hook, presentation, and event-log errors MUST NOT be inferred to be this refusal.
+
 Supervised persistence MUST retain its actual ordered-writer task and observed
 join result outside abortable service wrappers. Before wrappers can first poll,
 the supervisor MUST bind dependencies by actual actor admission identity and

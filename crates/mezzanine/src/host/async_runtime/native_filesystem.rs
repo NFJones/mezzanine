@@ -76,7 +76,8 @@ pub(crate) async fn project_joined_native_filesystem_facts(
         .await?
     {
         NativeFilesystemProjection::Advanced(_) => Ok(Some(outcome)),
-        NativeFilesystemProjection::RetainedAuditFailure(error) => Err(error),
+        NativeFilesystemProjection::RetainedAuditFailure(error)
+        | NativeFilesystemProjection::RetainedHookDiagnosticRefusal(error) => Err(error),
     }
 }
 
@@ -128,7 +129,8 @@ pub(crate) async fn transfer_joined_native_filesystem_producer(
     match observe_joined_filesystem_settlement(handle, producer).await? {
         JoinedFilesystemSettlement::Pending => Ok(None),
         JoinedFilesystemSettlement::Transferred(transfer) => Ok(Some(transfer)),
-        JoinedFilesystemSettlement::RetainedAuditFailure(error) => Err(error),
+        JoinedFilesystemSettlement::RetainedAuditFailure(error)
+        | JoinedFilesystemSettlement::RetainedHookDiagnosticRefusal(error) => Err(error),
     }
 }
 
@@ -138,6 +140,7 @@ pub(crate) enum JoinedFilesystemSettlement {
     Pending,
     Transferred(crate::runtime::native_filesystem::NativeFilesystemTransfer),
     RetainedAuditFailure(MezError),
+    RetainedHookDiagnosticRefusal(MezError),
 }
 
 /// Observes the exact joined producer and advances only its original gates.
@@ -164,6 +167,11 @@ pub(crate) async fn observe_joined_filesystem_settlement(
         NativeFilesystemProjection::Advanced(None) => return Ok(Pending),
         NativeFilesystemProjection::RetainedAuditFailure(error) => {
             return Ok(RetainedAuditFailure(error));
+        }
+        NativeFilesystemProjection::RetainedHookDiagnosticRefusal(error) => {
+            return Ok(JoinedFilesystemSettlement::RetainedHookDiagnosticRefusal(
+                error,
+            ));
         }
     };
     if !handle

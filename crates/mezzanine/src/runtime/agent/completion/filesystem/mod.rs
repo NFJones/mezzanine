@@ -51,6 +51,8 @@ pub(super) enum FilesystemCompletionPhase {
     ContextCommitted,
     /// Non-executable completed-hook classification entered, not acknowledged.
     HooksEntered,
+    /// The exact diagnostic payload exceeded the original append boundary.
+    HookDiagnosticRefused,
     /// Original configured completion hooks were diagnosed without execution.
     HooksAccepted,
     /// Original audit append entered; acknowledgement remains unproven.
@@ -81,6 +83,7 @@ impl FilesystemCompletionPhase {
             Self::ContextEntered => "filesystem_context_entered",
             Self::ContextCommitted => "filesystem_context_committed",
             Self::HooksEntered => "filesystem_hooks_entered",
+            Self::HookDiagnosticRefused => "filesystem_hook_diagnostic_refused",
             Self::HooksAccepted => "filesystem_hooks_accepted",
             Self::AuditEntered => "filesystem_audit_entered",
             Self::AuditNotRequired => "filesystem_audit_not_required",

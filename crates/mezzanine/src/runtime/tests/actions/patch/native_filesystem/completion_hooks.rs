@@ -234,7 +234,7 @@ fn native_filesystem_completed_hook_diagnostic_failure_cannot_replay() {
             .service
             .filesystem_completion_phase_for_tests(&attempt)
             .unwrap(),
-        "filesystem_hooks_entered"
+        "filesystem_hook_diagnostic_refused"
     );
     fixture
         .service
@@ -267,6 +267,56 @@ fn native_filesystem_completed_hook_diagnostic_failure_cannot_replay() {
             .service
             .completion_provider_continuation_ready(&fixture.turn.turn_id)
     );
+}
+
+/// The joined producer must retain the diagnostic refusal without returning a
+/// shared service error, accepting another gate, or replaying any effect.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "current_thread")]
+async fn native_filesystem_joined_hook_diagnostic_refusal_stays_local() {
+    use super::async_producer::ActorFixture;
+    use crate::host::async_runtime::native_filesystem::{
+        JoinedFilesystemSettlement, claim_and_start_native_filesystem_producer,
+        observe_joined_filesystem_settlement,
+    };
+    use crate::runtime::native_filesystem::NativeFilesystemProducer;
+
+    let mut fixture = Fixture::new();
+    install_completed_hooks(&mut fixture, true, "confirmed");
+    let attempt = fixture.queue();
+    fixture
+        .service
+        .control
+        .replace_event_log(Some(EventLog::new(100, 512).unwrap()));
+    let producer = NativeFilesystemProducer::new(attempt.clone());
+    producer.register_root().unwrap();
+    let actor = ActorFixture::new(fixture);
+    let started = claim_and_start_native_filesystem_producer(actor.handle.clone(), &producer).await;
+    let first = observe_joined_filesystem_settlement(&actor.handle, &producer).await;
+    let repeated = observe_joined_filesystem_settlement(&actor.handle, &producer).await;
+    let fixture = actor.finish().await;
+    assert!(started.unwrap());
+    let raw = producer.joined_outcome().unwrap();
+    assert_eq!(
+        fs::read(fixture.root.join("file")).unwrap(),
+        b"native data\n"
+    );
+    assert!(Arc::ptr_eq(
+        &raw,
+        &fixture
+            .service
+            .retained_native_filesystem_outcome(&attempt)
+            .unwrap()
+    ));
+    assert_eq!(hook_events(&fixture).len(), 1);
+    assert!(producer.transfer_acknowledgement().unwrap().is_none());
+    for outcome in [first, repeated] {
+        assert!(matches!(
+            outcome.expect("qualified hook diagnostic refusal escaped the settlement bridge"),
+            JoinedFilesystemSettlement::RetainedHookDiagnosticRefusal(error)
+                if error.kind() == crate::error::MezErrorKind::InvalidArgs
+        ));
+    }
 }
 
 /// A completion matcher for another effect certainty is excluded without
