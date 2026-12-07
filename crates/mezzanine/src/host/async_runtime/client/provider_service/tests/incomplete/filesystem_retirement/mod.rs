@@ -58,6 +58,29 @@ async fn fixture_with_budget(
     RuntimeSessionService,
     Vec<RuntimeNativeFilesystemOffer>,
 ) {
+    let (root, service, offers, ()) = Box::pin(fixture_with_setup(
+        count,
+        async move |service, _root| configure(service),
+        budget_enabled,
+        partial_move,
+    ))
+    .await;
+    (root, service, offers)
+}
+
+/// Completes async fixture setup before the first patch captures immutable
+/// policy and audit-writer identity. Returns the setup's separately owned work.
+async fn fixture_with_setup<T>(
+    count: usize,
+    setup: impl AsyncFnOnce(&mut RuntimeSessionService, &Root) -> T,
+    budget_enabled: bool,
+    partial_move: bool,
+) -> (
+    Root,
+    RuntimeSessionService,
+    Vec<RuntimeNativeFilesystemOffer>,
+    T,
+) {
     let (mut service, agent, turn_id) =
         Box::pin(prepared_fixture("qualify filesystem root ownership")).await;
     let base = service
@@ -147,7 +170,7 @@ async fn fixture_with_budget(
         .agent_turn_executions_mut()
         .insert(turn_id, execution.clone());
     service.use_transcript_effect_adapter();
-    configure(&mut service);
+    let setup = setup(&mut service, &root).await;
     let mut offers = Vec::new();
     for action in &actions {
         offers.push(RuntimeNativeFilesystemOffer::new(
@@ -156,7 +179,7 @@ async fn fixture_with_budget(
                 .unwrap(),
         ));
     }
-    (root, service, offers)
+    (root, service, offers, setup)
 }
 
 /// Uses the real actor with an actual join owned through normal test teardown.
@@ -475,6 +498,93 @@ async fn qualify_joined_filesystem_audit_failure(expect_containment: bool, cance
     assert!(!service.has_joined_filesystem_audit_failure(&replacement));
 }
 
+/// Captures one already-audited response's original bookkeeping offer. Only
+/// this read/settlement phase is held while the other pane's audit fails.
+async fn prepare_audited_sibling(
+    service: &mut RuntimeSessionService,
+    root: &Root,
+) -> (String, RuntimeSideEffect) {
+    use super::super::request_validation::FinalProvider;
+    use crate::security::audit::{AuditConfig, AuditLog};
+
+    let audit = root.0.join("sibling-audit/events.jsonl");
+    service.set_audit_log(AuditLog::new(AuditConfig {
+        enabled: true,
+        required: true,
+        path: audit.clone(),
+        hash_chain: true,
+    }));
+    service.use_provider_settlement_effect_adapter();
+    let primary = service
+        .session()
+        .clients()
+        .iter()
+        .find(|client| service.session().is_attached_primary(&client.id))
+        .unwrap()
+        .id
+        .clone();
+    let pane = service
+        .split_pane_with_process(
+            &primary,
+            mez_mux::layout::SplitDirection::Vertical,
+            Some("cat >/dev/null"),
+        )
+        .unwrap()
+        .pane_id
+        .to_string();
+    service
+        .agent_shell_store_mut()
+        .enter_or_resume(&pane)
+        .unwrap();
+    service
+        .execute_agent_shell_command(&primary, "complete unaffected sibling")
+        .unwrap();
+    let task = service
+        .pending_agent_provider_tasks()
+        .into_iter()
+        .find(|task| task.pane_id == pane)
+        .unwrap();
+    let turn = task.turn_id;
+    let agent = AgentId::opaque(task.agent_id).unwrap();
+    let prepared = service.prepare_agent_provider_work(&turn).unwrap();
+    let prepared = RuntimeSessionService::execute_agent_provider_preparation(prepared).await;
+    service.apply_agent_provider_preparation(prepared).unwrap();
+    let dispatch = service
+        .claim_configured_agent_provider_task(&agent, &turn)
+        .unwrap()
+        .unwrap();
+    let (sender, _receiver) = tokio::sync::mpsc::channel(8);
+    let observer = ProviderWireRequestObserver::new(&dispatch.turn.conversation_id, &pane, sender);
+    let execution = run_incomplete_fixture(&FinalProvider, &observer, &dispatch, 0, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        execution.terminal_state,
+        mez_agent::AgentTurnState::Completed
+    );
+    assert!(
+        service
+            .apply_agent_provider_completed_event(&agent, &turn, execution)
+            .await
+            .unwrap()
+    );
+    let records = std::fs::read_to_string(audit).unwrap();
+    assert!(records.lines().any(|line| line.contains("provider_request")
+        && line.contains(&turn)
+        && line.contains("succeeded")));
+    let mut effects = service.drain_provider_settlement_transition().side_effects;
+    assert_eq!(
+        effects.len(),
+        1,
+        "only the original sibling bookkeeping offer"
+    );
+    let work = effects.pop().unwrap();
+    assert!(
+        matches!(&work, RuntimeSideEffect::SettleAgentProviderPersistence { work } if work.turn.turn_id == turn && work.bookkeeping_read.is_some())
+    );
+    (turn, work)
+}
+
 /// Exercises repeated iterations of the actual provider loop after its reaper
 /// sees the failure, with an already initialized control connection and writer.
 #[tokio::test(flavor = "current_thread")]
@@ -489,9 +599,20 @@ async fn filesystem_retirement_audit_failure_keeps_driver_and_control_live() {
     };
     use tokio::net::UnixStream;
 
-    let (root, service, mut offers) = Box::pin(fixture_with_config(1, fail_audit_append)).await;
+    let (root, service, mut offers, (sibling, sibling_work)) = Box::pin(fixture_with_setup(
+        1,
+        async |service, root| {
+            let sibling = prepare_audited_sibling(service, root).await;
+            fail_audit_append(service);
+            sibling
+        },
+        false,
+        false,
+    ))
+    .await;
     let offer = offers.pop().unwrap();
     let attempt = offer.attempt().clone();
+    let sibling_store = service.agent_turn_transcript_store(&sibling).unwrap();
     let (handle, actor) = actor(service);
     let (mut client, mut server) = UnixStream::pair().unwrap();
     let control_handle = handle.clone();
@@ -601,6 +722,61 @@ async fn filesystem_retirement_audit_failure_keeps_driver_and_control_live() {
     })
     .await
     .unwrap();
+    assert!(handle.agent_turn_is_running(&sibling).await.unwrap());
+    let RuntimeSideEffect::SettleAgentProviderPersistence { work: original } = &sibling_work else {
+        panic!("expected the original sibling bookkeeping offer");
+    };
+    let sibling_conversation = original.turn.conversation_id.clone();
+    // Only bookkeeping is released here. The original response and its
+    // required audit were accepted before the patch fault; do not re-claim it.
+    assert_eq!(
+        handle
+            .queue_runtime_side_effects(vec![sibling_work])
+            .await
+            .unwrap(),
+        1
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while handle.agent_turn_is_running(&sibling).await.unwrap() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("independent sibling must settle while the patch remains parked");
+    // The ledger can finish before the ordered writer commits the append.
+    let rows = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match sibling_store.inspect(&sibling_conversation) {
+                Ok(rows)
+                    if rows.iter().any(|row| {
+                        row.turn_id == sibling
+                            && row.role == mez_agent::transcript::TranscriptRole::Assistant
+                            && row.content.contains("healthy sibling completed")
+                    }) =>
+                {
+                    break rows;
+                }
+                Ok(_) => {}
+                Err(error)
+                    if error.kind() == mez_transcript_store::TranscriptStoreErrorKind::NotFound => {
+                }
+                Err(error) => panic!("sibling transcript inspection failed: {error}"),
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the original sibling response must reach its durable transcript");
+    assert_eq!(
+        rows.iter()
+            .filter(
+                |row| row.turn_id == sibling && row.content.contains("healthy sibling completed")
+            )
+            .filter(|row| row.role == mez_agent::transcript::TranscriptRole::Assistant)
+            .count(),
+        1,
+        "the sibling response must be durable before shutdown"
+    );
     let after = round_trip(
         &mut client,
         r#"{"jsonrpc":"2.0","id":"after","method":"session/get","params":{}}"#,
@@ -639,6 +815,18 @@ async fn filesystem_retirement_audit_failure_keeps_driver_and_control_live() {
     );
     drop(state);
     let service = finish(&handle, actor).await;
+    assert!(service.completion_admission_is_inhibited());
+    assert_eq!(
+        service.agent_turn_ledger().turn(&sibling).unwrap().state,
+        mez_agent::AgentTurnState::Completed
+    );
+    assert!(
+        retained
+            .producer()
+            .transfer_acknowledgement()
+            .unwrap()
+            .is_none()
+    );
     // Other operations can also write to this sink; verify this patch's own
     // receipt rather than inferring its outcome from aggregate writer counts.
     let (append, deferred) = service

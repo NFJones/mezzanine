@@ -11,7 +11,7 @@ use crate::host::async_runtime::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
-struct FinalProvider;
+pub(super) struct FinalProvider;
 
 impl AsyncModelProvider for FinalProvider {
     fn provider_id(&self) -> &str {
