@@ -1,6 +1,7 @@
 //! Configured hook queues, transactions, and bounded results.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, atomic::AtomicBool};
 
 use crate::integrations::hooks::{FocusedShellHookQueue, HookDefinition, HookExecutionResult};
 use crate::runtime::AsyncHookEvent;
@@ -17,6 +18,7 @@ pub(super) struct RuntimeHookState {
     focused_shell_transactions: BTreeMap<String, PendingFocusedShellHookTransaction>,
     pending_program_continuations: BTreeSet<PendingProgramHookContinuation>,
     audit_refused_program_result: Option<(AsyncHookEvent, Option<crate::MezError>)>,
+    program_hook_launch_authority: Arc<AtomicBool>,
     focused_shell_results: Vec<HookExecutionResult>,
 }
 
@@ -29,6 +31,7 @@ impl Default for RuntimeHookState {
             focused_shell_transactions: BTreeMap::new(),
             pending_program_continuations: BTreeSet::new(),
             audit_refused_program_result: None,
+            program_hook_launch_authority: Arc::new(AtomicBool::new(true)),
             focused_shell_results: Vec::new(),
         }
     }
@@ -95,6 +98,10 @@ impl RuntimeHookState {
         &mut self,
     ) -> &mut Option<(AsyncHookEvent, Option<crate::MezError>)> {
         &mut self.audit_refused_program_result
+    }
+
+    pub(super) fn program_hook_launch_authority(&mut self) -> &mut Arc<AtomicBool> {
+        &mut self.program_hook_launch_authority
     }
 
     pub(super) fn focused_shell_results(&self) -> &[HookExecutionResult] {

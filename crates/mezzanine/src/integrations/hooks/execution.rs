@@ -213,6 +213,7 @@ pub async fn execute_program_hook_async(plan: &HookExecutionPlan) -> Result<Hook
 /// Cancellation signals the private process group and confirms the direct child
 /// was reaped before returning `None`. A failed spawn or confirmed timeout is
 /// a policy-visible result; a failed wait is not evidence of retirement.
+#[cfg(test)]
 pub async fn execute_program_hook_async_with_cancellation<C>(
     plan: &HookExecutionPlan,
     cancellation: C,
@@ -220,13 +221,43 @@ pub async fn execute_program_hook_async_with_cancellation<C>(
 where
     C: std::future::Future<Output = ()>,
 {
-    execute_program_hook_async_inner(
+    let mut launch_refused = false;
+    execute_program_hook_async_inner(plan, cancellation, || true, &mut launch_refused, false).await
+}
+
+/// The audit owner revoked this offer before issuance, independently of child
+/// cancellation or completion. `Executed` preserves the existing reap result.
+pub(crate) enum ProgramHookLaunchOutcome {
+    Refused,
+    Executed(Option<HookExecutionResult>),
+}
+
+/// Runs the last authorization check immediately before submitting the spawn.
+/// Once the check grants issuance, policy changes affect settlement, not the
+/// ownership of this attempt. There is no await between the check and spawn.
+pub(crate) async fn execute_offered_program_hook<C>(
+    plan: &HookExecutionPlan,
+    cancellation: C,
+    authorize_launch: impl FnOnce() -> bool,
+) -> Result<ProgramHookLaunchOutcome>
+where
+    C: std::future::Future<Output = ()>,
+{
+    let mut launch_refused = false;
+    let result = execute_program_hook_async_inner(
         plan,
         cancellation,
+        authorize_launch,
+        &mut launch_refused,
         #[cfg(test)]
         false,
     )
-    .await
+    .await?;
+    Ok(if launch_refused {
+        ProgramHookLaunchOutcome::Refused
+    } else {
+        ProgramHookLaunchOutcome::Executed(result)
+    })
 }
 
 /// Uses the real process and pipe join path with one test-local stdout fault.
@@ -234,12 +265,14 @@ where
 pub(super) async fn execute_program_hook_with_capture_fault_for_tests(
     plan: &HookExecutionPlan,
 ) -> Result<Option<HookExecutionResult>> {
-    execute_program_hook_async_inner(plan, std::future::pending(), true).await
+    execute_program_hook_async_inner(plan, std::future::pending(), || true, &mut false, true).await
 }
 
 async fn execute_program_hook_async_inner<C>(
     plan: &HookExecutionPlan,
     cancellation: C,
+    authorize_launch: impl FnOnce() -> bool,
+    launch_refused: &mut bool,
     #[cfg(test)] fail_capture: bool,
 ) -> Result<Option<HookExecutionResult>>
 where
@@ -265,6 +298,10 @@ where
     {
         use std::os::unix::process::CommandExt;
         command.as_std_mut().process_group(0);
+    }
+    if !authorize_launch() {
+        *launch_refused = true;
+        return Ok(None);
     }
     let mut child = match command.spawn() {
         Ok(child) => child,

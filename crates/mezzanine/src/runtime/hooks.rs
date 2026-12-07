@@ -16,6 +16,10 @@ use super::{
     runtime_hook_target_pane_id,
 };
 use crate::runtime::{AsyncHookEvent, RuntimeSideEffect, RuntimeTransition};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 // Focused shell hook queueing and lifecycle hook dispatch.
 
@@ -33,6 +37,18 @@ impl RuntimeSessionService {
             let policy = writer.configuration();
             policy.required && !policy.enabled
         })
+    }
+
+    /// Revoke outstanding launch offers on required-disabled audit, without waiting
+    /// for any worker that has already crossed the issuance boundary.
+    pub(super) fn revoke_program_hook_launch_offers(&mut self) {
+        let authority = self.integration.program_hook_launch_authority();
+        authority.store(false, Ordering::SeqCst);
+        *authority = Arc::new(AtomicBool::new(true));
+    }
+
+    pub(crate) fn program_hook_launch_authority(&mut self) -> Arc<AtomicBool> {
+        Arc::clone(self.integration.program_hook_launch_authority())
     }
 
     /// A worker may start another child only when its settlement slot is clear.
@@ -132,6 +148,16 @@ impl RuntimeSessionService {
                 }
             }
             AsyncHookEvent::ProgramCancelled { .. } => false,
+            refused @ AsyncHookEvent::ProgramLaunchRefused { .. } => {
+                let slot = self.integration.audit_refused_program_result();
+                if slot.is_none() {
+                    *slot = Some((refused, None));
+                    let _ = self.append_runtime_diagnostic_event(
+                        r#"{"hook_launch_refused":"audit_required_but_disabled"}"#.into(),
+                    );
+                }
+                false
+            }
             uncertain @ AsyncHookEvent::ProgramRetirementUnproven { .. } => {
                 let slot = self.integration.audit_refused_program_result();
                 if slot.is_none() {

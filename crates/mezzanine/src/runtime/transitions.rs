@@ -638,6 +638,11 @@ pub enum AsyncHookEvent {
         /// Original actor-issued hook receipt.
         receipt: HookCompletionReceipt,
     },
+    /// Required-disabled audit revoked the offer before the worker issued a spawn.
+    ProgramLaunchRefused {
+        /// Original actor-issued hook receipt, not a completion ACK.
+        receipt: HookCompletionReceipt,
+    },
     /// The worker cannot prove retirement; this is not a completion or ACK.
     ProgramRetirementUnproven {
         /// Original actor-issued hook receipt.

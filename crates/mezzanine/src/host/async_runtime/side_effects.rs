@@ -26,7 +26,7 @@ use tokio::time::Instant;
 use crate::host::terminal::attached_terminal_output_disconnected;
 use crate::host::terminal::read_host_clipboard_plan_async;
 use crate::integrations::hooks::{
-    HookExecutionPlan, HookExecutionResult, execute_program_hook_async_with_cancellation,
+    HookExecutionPlan, ProgramHookLaunchOutcome, execute_offered_program_hook,
 };
 use crate::runtime::{
     MAX_CONCURRENT_PANE_STATUS_PROVIDERS, SessionArchiveOperation, apply_registry_update_async,
@@ -461,7 +461,48 @@ pub fn build_async_runtime_timer_side_effect_service(
 pub async fn run_async_hook_side_effect_service<S>(
     handle: &AsyncRuntimeSessionHandle,
     config: AsyncRuntimeSideEffectServiceConfig,
+    should_stop: S,
+) -> Result<AsyncHookSideEffectServiceReport>
+where
+    S: FnMut(u64, RuntimeLifecycleState) -> bool,
+{
+    run_async_hook_side_effect_service_inner(
+        handle,
+        config,
+        should_stop,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(super) async fn run_async_hook_worker_with_held_offer_for_tests(
+    handle: &AsyncRuntimeSessionHandle,
+    held: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+) -> Result<AsyncHookSideEffectServiceReport> {
+    run_async_hook_side_effect_service_inner(
+        handle,
+        AsyncRuntimeSideEffectServiceConfig {
+            max_polls: 1,
+            drain_limit: 1,
+            idle_interval: Duration::from_millis(1),
+        },
+        |_, _| false,
+        Some((held, release)),
+    )
+    .await
+}
+
+async fn run_async_hook_side_effect_service_inner<S>(
+    handle: &AsyncRuntimeSessionHandle,
+    config: AsyncRuntimeSideEffectServiceConfig,
     mut should_stop: S,
+    #[cfg(test)] mut held_offer: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
 ) -> Result<AsyncHookSideEffectServiceReport>
 where
     S: FnMut(u64, RuntimeLifecycleState) -> bool,
@@ -503,6 +544,13 @@ where
             continue;
         };
 
+        #[cfg(test)]
+        if let Some((held, release)) = held_offer.take() {
+            held.send(()).expect("fixture still observing worker");
+            release.await.expect("fixture releases held offer");
+        }
+
+        let authority = offer.launch_authority();
         let Some((
             receipt,
             RuntimeSideEffect::RunProgramHook {
@@ -519,8 +567,12 @@ where
             .as_ref()
             .map(|continuation| continuation.turn_id.as_str());
         let event =
-            match execute_program_hook_on_async_worker(handle, &plan, cancellation_turn_id).await {
-                Ok(Some(result)) => {
+            match execute_program_hook_on_async_worker(handle, &plan, cancellation_turn_id, || {
+                authority.load(std::sync::atomic::Ordering::SeqCst)
+            })
+            .await
+            {
+                Ok(ProgramHookLaunchOutcome::Executed(Some(result))) => {
                     report.completed = report.completed.saturating_add(1);
                     AsyncHookEvent::ProgramCompleted {
                         receipt,
@@ -530,7 +582,13 @@ where
                         continuation,
                     }
                 }
-                Ok(None) => AsyncHookEvent::ProgramCancelled { receipt },
+                Ok(ProgramHookLaunchOutcome::Executed(None)) => {
+                    AsyncHookEvent::ProgramCancelled { receipt }
+                }
+                Ok(ProgramHookLaunchOutcome::Refused) => {
+                    report.failed = report.failed.saturating_add(1);
+                    AsyncHookEvent::ProgramLaunchRefused { receipt }
+                }
                 Err(error) => {
                     report.failed = report.failed.saturating_add(1);
                     AsyncHookEvent::ProgramRetirementUnproven {
@@ -2886,7 +2944,8 @@ async fn execute_program_hook_on_async_worker(
     handle: &AsyncRuntimeSessionHandle,
     plan: &HookExecutionPlan,
     cancellation_turn_id: Option<&str>,
-) -> Result<Option<HookExecutionResult>> {
+    authorize_launch: impl FnOnce() -> bool,
+) -> Result<ProgramHookLaunchOutcome> {
     let cancellation = async {
         let Some(turn_id) = cancellation_turn_id else {
             std::future::pending::<()>().await;
@@ -2900,7 +2959,7 @@ async fn execute_program_hook_on_async_worker(
             }
         }
     };
-    execute_program_hook_async_with_cancellation(plan, cancellation).await
+    execute_offered_program_hook(plan, cancellation, authorize_launch).await
 }
 
 /// Runs the drain due timers operation for this subsystem.

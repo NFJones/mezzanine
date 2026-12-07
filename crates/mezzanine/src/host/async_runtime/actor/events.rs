@@ -1842,6 +1842,7 @@ impl AsyncRuntimeSessionActor {
             || matches!(
                 hook_event,
                 AsyncHookEvent::ProgramCompleted { .. }
+                    | AsyncHookEvent::ProgramLaunchRefused { .. }
                     | AsyncHookEvent::ProgramRetirementUnproven { .. }
             ))
             && !self

@@ -98,6 +98,12 @@ an operation that has not completed; after the triggering event has completed,
 the same failure is reported as a warning. Inspect hook failures with
 `show-messages` and audit records rather than assuming an event completed.
 
+Reloading configuration with `audit.required = true` and `audit.enabled = false`
+revokes async program-hook offers that workers have not yet committed to issue.
+This refusal is distinct from an executed hook's result. Re-enabling audit does
+not replay a refused offer; any already-issued attempt keeps its original
+completion owner.
+
 Native basic-action paths do not execute or queue program/focused-shell hooks
 for prompt, turn, permission, semantic patch or MCP events. A required or
 blocking pre-action handler blocks explicitly as incompatible, including a

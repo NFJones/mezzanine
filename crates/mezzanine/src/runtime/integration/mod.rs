@@ -845,6 +845,12 @@ impl RuntimeIntegrationComponent {
         self.hooks.audit_refused_program_result()
     }
 
+    pub(super) fn program_hook_launch_authority(
+        &mut self,
+    ) -> &mut std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.hooks.program_hook_launch_authority()
+    }
+
     /// Returns retained focused-shell hook results.
     pub(crate) fn focused_shell_hook_results(&self) -> &[HookExecutionResult] {
         self.hooks.focused_shell_results()

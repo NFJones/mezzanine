@@ -23228,6 +23228,11 @@ Hooks that can mutate files, execute commands, access network resources, or
 read credentials MUST be subject to permission policy.
 
 Hook failures MUST be recorded in the audit log when audit logging is enabled.
+Installing a required-but-disabled audit policy revokes outstanding async
+program-hook offers that have not crossed the worker's issuance boundary.
+The runtime MUST retain a refusal without reporting hook completion or
+reissuing the refused offer when audit is enabled again. Work that has
+crossed issuance remains owned by its original completion path.
 
 Hook identifiers MUST be nonempty and contain at most 256 UTF-8 bytes.
 Async hook failure diagnostics MUST respect the event payload limit without

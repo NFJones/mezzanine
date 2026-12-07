@@ -2,6 +2,184 @@
 
 use super::super::*;
 
+/// An offer taken before audit revocation does not authorize a later launch.
+#[tokio::test(flavor = "current_thread")]
+async fn async_hook_worker_does_not_launch_held_offer_after_audit_reload() {
+    assert_held_hook_revocation(false).await;
+}
+
+/// A dropped delivery must not erase or replace the original revoked receipt.
+#[tokio::test(flavor = "current_thread")]
+async fn async_hook_worker_keeps_original_receipt_when_revoked_offer_is_dropped() {
+    assert_held_hook_revocation(true).await;
+}
+
+async fn assert_held_hook_revocation(drop_offer: bool) {
+    use crate::control::{decode_control_frame, encode_control_body};
+    use crate::host::async_runtime::side_effects::run_async_hook_worker_with_held_offer_for_tests;
+    use crate::protocol::event::EventKind;
+
+    let root = std::env::temp_dir().join(format!(
+        "mez-held-hook-reload-{}",
+        String::from(mez_agent::ContextBlockOccurrenceId::allocate())
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let config = root.join("config.toml");
+    let marker = root.join("launched");
+    let audit = root.join("audit.jsonl");
+    let initial = format!(
+        "[audit]\nenabled=true\nrequired=true\npath={}\n\
+         [hooks.held]\nevent='client_attach'\nprogram='/bin/sh'\n\
+         timeout_ms=1000\nargs=['-c', 'printf x >> \"$1\"', 'hook', {}]\n",
+        serde_json::to_string(&audit).unwrap(),
+        serde_json::to_string(&marker).unwrap(),
+    );
+    let revoked = initial.replace("enabled=true", "enabled=false");
+    std::fs::write(&config, &initial).unwrap();
+    let mut service = test_service_with_event_log();
+    service.use_hook_effect_adapter();
+    service
+        .replace_config_layers(vec![ConfigLayer {
+            name: "primary".into(),
+            path: Some(config.clone()),
+            format: ConfigFormat::Toml,
+            scope: ConfigScope::Primary,
+            trusted: true,
+            text: initial,
+        }])
+        .unwrap();
+    let primary = service
+        .attach_primary("held-hook-reload", true, Size::new(80, 24).unwrap(), 120)
+        .unwrap();
+    let offers = service.drain_program_hook_transition().side_effects;
+    assert!(
+        matches!(&offers[..], [RuntimeSideEffect::RunProgramHook { plan, .. }] if plan.hook_id == "held")
+    );
+    let hook_actions = || {
+        std::fs::read_to_string(&audit)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|entry| entry["metadata"]["hook_id"] == "held")
+            .map(|entry| entry["action"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(hook_actions(), ["runtime_lifecycle_program_hook_start"]);
+    let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
+        .build()
+        .unwrap();
+
+    let client = async {
+        assert_eq!(handle.queue_runtime_side_effects(offers).await.unwrap(), 1);
+        let (offer, worker) = if drop_offer {
+            (
+                Some(handle.offer_program_hook().await.unwrap().unwrap()),
+                None,
+            )
+        } else {
+            let worker_handle = handle.clone();
+            let (held, observing) = tokio::sync::oneshot::channel();
+            let (release, released) = tokio::sync::oneshot::channel();
+            let worker = tokio::spawn(async move {
+                run_async_hook_worker_with_held_offer_for_tests(&worker_handle, held, released)
+                    .await
+            });
+            tokio::time::timeout(Duration::from_secs(5), observing)
+                .await
+                .unwrap()
+                .unwrap();
+            (None, Some((release, worker)))
+        };
+        assert!(!marker.exists());
+        std::fs::write(&config, &revoked).unwrap();
+        let reload = handle
+            .handle_control_input_for_connection_with_snapshots(
+                encode_control_body(r#"{"jsonrpc":"2.0","id":"held-reload","method":"config/reload","params":{"idempotency_key":"held-hook-reload"}}"#),
+                4096,
+                ControlConnectionState::trusted_existing_client(primary.clone()),
+                crate::storage::snapshot::SnapshotRepository::new(root.join("snapshots")),
+            )
+            .await
+            .unwrap();
+        let (body, _) = decode_control_frame(&reload.output, 4096).unwrap();
+        assert!(
+            body.contains("audit logging is required but disabled")
+                || body.contains(r#""operation":"reload""#),
+            "{body}"
+        );
+        let dropped_receipt = offer.map(|offer| {
+            let receipt = offer.receipt_for_test().unwrap();
+            drop(offer);
+            receipt
+        });
+        if let Some((release, worker)) = worker {
+            release.send(()).unwrap();
+            let report = tokio::time::timeout(Duration::from_secs(5), worker)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!((report.drained, report.completed, report.failed), (1, 0, 1));
+            assert_eq!((report.submitted_events, report.applied_events), (1, 0));
+        }
+        assert!(handle.offer_program_hook().await.unwrap().is_none());
+        assert!(
+            !marker.exists(),
+            "held hook launched after required audit was revoked"
+        );
+        // The live control request itself still requires the original audit policy.
+        let restored = revoked.replace("enabled=false", "enabled=true");
+        std::fs::write(&config, &restored).unwrap();
+        let restore = handle
+            .handle_control_input_for_connection_with_snapshots(
+                encode_control_body(r#"{"jsonrpc":"2.0","id":"held-restore","method":"config/reload","params":{"idempotency_key":"held-hook-restore"}}"#),
+                4096,
+                ControlConnectionState::trusted_existing_client(primary),
+                crate::storage::snapshot::SnapshotRepository::new(root.join("snapshots")),
+            )
+            .await
+            .unwrap();
+        let (body, _) = decode_control_frame(&restore.output, 4096).unwrap();
+        assert!(
+            body.contains("audit logging is required but disabled"),
+            "{body}"
+        );
+        assert!(handle.offer_program_hook().await.unwrap().is_none());
+        assert_eq!(
+            handle.lifecycle_state().await.unwrap(),
+            RuntimeLifecycleState::Running
+        );
+        handle.shutdown().await.unwrap();
+        dropped_receipt
+    };
+    let (dropped_receipt, mut exit) = tokio::join!(client, actor.run());
+    assert_eq!(exit.service.config_layers()[0].text, revoked);
+    assert!(
+        exit.service
+            .event_log()
+            .unwrap()
+            .replay_for(&EventAudience::SessionView)
+            .iter()
+            .any(|event| event.kind == EventKind::ConfigChanged)
+    );
+    let refusal = exit.service.refused_program_hook_for_test().cloned();
+    let actions = hook_actions();
+    let launched = marker.exists();
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(
+        !launched,
+        "held hook launched after required audit was revoked"
+    );
+    assert_eq!(actions, ["runtime_lifecycle_program_hook_start"]);
+    let Some(AsyncHookEvent::ProgramLaunchRefused { receipt }) = refusal else {
+        panic!("original offer has no retained launch refusal: {refusal:?}");
+    };
+    assert!(!receipt.is_adopted());
+    if let Some(dropped_receipt) = dropped_receipt {
+        assert_eq!(receipt, dropped_receipt);
+    }
+}
+
 /// Hold an admitted hook across a live reload of required audit policy.
 #[tokio::test(flavor = "current_thread")]
 async fn async_hook_worker_survives_required_audit_reload() {

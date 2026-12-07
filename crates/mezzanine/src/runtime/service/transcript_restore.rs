@@ -86,6 +86,10 @@ impl RuntimeSessionService {
             }
         }
         audit_log.set_defer_writes(self.persistence.audit_uses_adapter());
+        let policy = audit_log.configuration();
+        if policy.required && !policy.enabled {
+            self.revoke_program_hook_launch_offers();
+        }
         self.persistence.set_audit_log(audit_log);
     }
 

@@ -17,9 +17,19 @@ use std::sync::{
 pub(in crate::host::async_runtime) struct ProgramHookOffer {
     work: Option<(HookCompletionReceipt, RuntimeSideEffect)>,
     unstarted_drop: Arc<AtomicBool>,
+    launch_authority: Arc<AtomicBool>,
 }
 
 impl ProgramHookOffer {
+    #[cfg(test)]
+    pub(in crate::host::async_runtime) fn receipt_for_test(&self) -> Option<HookCompletionReceipt> {
+        self.work.as_ref().map(|(receipt, _)| receipt.clone())
+    }
+
+    pub(in crate::host::async_runtime) fn launch_authority(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.launch_authority)
+    }
+
     pub(in crate::host::async_runtime) fn begin(
         mut self,
     ) -> Option<(HookCompletionReceipt, RuntimeSideEffect)> {
@@ -40,6 +50,7 @@ struct ClaimedProgramHook {
     receipt: HookCompletionReceipt,
     effect: RuntimeSideEffect,
     unstarted_drop: Arc<AtomicBool>,
+    launch_authority: Arc<AtomicBool>,
 }
 
 /// One ordered persistence effect; recovered claims keep their original owner.
@@ -700,18 +711,24 @@ impl RuntimeSideEffectRouter {
     }
 
     /// Retains the original effect outside the evictable queue. An unstarted
-    /// drop gets a fresh receipt; an issued child is never offered again.
-    pub(super) fn offer_program_hook(&mut self) -> (Option<ProgramHookOffer>, bool) {
+    /// unrevoked drop gets a fresh receipt; an issued child is never offered again.
+    pub(super) fn offer_program_hook(
+        &mut self,
+        launch_authority: Arc<AtomicBool>,
+    ) -> (Option<ProgramHookOffer>, bool) {
         let newly_drained = self.claimed_hook.is_none();
         if let Some(claim) = &self.claimed_hook
-            && !claim.unstarted_drop.load(Ordering::Acquire)
+            && (!claim.unstarted_drop.load(Ordering::Acquire)
+                || !claim.launch_authority.load(Ordering::SeqCst))
         {
+            // A concurrent drop may become visible after the actor checked
+            // for refusal. Never replace a revoked receipt on that poll.
             return (None, false);
         }
-        let effect = if let Some(claim) = self.claimed_hook.take() {
-            claim.effect
+        let (effect, launch_authority) = if let Some(claim) = self.claimed_hook.take() {
+            (claim.effect, claim.launch_authority)
         } else if let Some(effect) = self.hooks.pop_front() {
-            effect
+            (effect, launch_authority)
         } else {
             return (None, false);
         };
@@ -720,13 +737,26 @@ impl RuntimeSideEffectRouter {
         let offer = ProgramHookOffer {
             work: Some((receipt.clone(), effect.clone())),
             unstarted_drop: Arc::clone(&unstarted_drop),
+            launch_authority: Arc::clone(&launch_authority),
         };
         self.claimed_hook = Some(ClaimedProgramHook {
             receipt,
             effect,
             unstarted_drop,
+            launch_authority,
         });
         (Some(offer), newly_drained)
+    }
+
+    /// A dropped, revoked offer proves no spawn was issued. Keep the original
+    /// claim in place so the actor can record refusal against its original receipt.
+    pub(super) fn dropped_revoked_program_hook(&self) -> Option<AsyncHookEvent> {
+        let claim = self.claimed_hook.as_ref()?;
+        (claim.unstarted_drop.load(Ordering::Acquire)
+            && !claim.launch_authority.load(Ordering::SeqCst))
+        .then(|| AsyncHookEvent::ProgramLaunchRefused {
+            receipt: claim.receipt.clone(),
+        })
     }
 
     /// A receipt alone does not substitute a new plan or continuation for the
@@ -762,6 +792,9 @@ impl RuntimeSideEffectRouter {
                 | AsyncHookEvent::ProgramRetirementUnproven { receipt, .. },
                 _,
             ) => *receipt == claim.receipt,
+            (AsyncHookEvent::ProgramLaunchRefused { receipt }, _) => {
+                *receipt == claim.receipt && !claim.launch_authority.load(Ordering::SeqCst)
+            }
             _ => false,
         }
     }
