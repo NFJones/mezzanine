@@ -93,6 +93,7 @@ fn external_shell_hook_drains_and_bounds_both_output_streams() {
 fn runtime_applies_configured_lifecycle_hooks() {
     let root = temp_root("configured-hooks");
     let payload_path = root.join("attach-payload.json");
+    let audit_path = root.join("audit.jsonl");
     let mut service = test_runtime_service();
     let report = service
         .replace_config_layers(vec![ConfigLayer {
@@ -102,8 +103,9 @@ fn runtime_applies_configured_lifecycle_hooks() {
             scope: ConfigScope::Primary,
             trusted: true,
             text: format!(
-                "[hooks.attach]\nevent = \"client_attach\"\nprogram = \"/bin/sh\"\nargs = [\"-c\", \"cat > \\\"$1\\\"\", \"hook\", \"{}\"]\n\n[hooks.focused]\nevent = \"client_attach\"\ncommand = \"printf hook-from-config\"\nagent_hook = true\non_failure = \"warn\"\n",
-                payload_path.display()
+                "[audit]\nenabled=true\nrequired=true\npath={}\n\n[hooks.attach]\nevent = \"client_attach\"\nprogram = \"/bin/sh\"\nargs = [\"-c\", \"cat > \\\"$1\\\"\", \"hook\", {}]\n\n[hooks.focused]\nevent = \"client_attach\"\ncommand = \"printf hook-from-config\"\nagent_hook = true\non_failure = \"warn\"\n",
+                serde_json::to_string(&audit_path).unwrap(),
+                serde_json::to_string(&payload_path).unwrap(),
             ),
         }])
         .unwrap();
@@ -116,6 +118,20 @@ fn runtime_applies_configured_lifecycle_hooks() {
     let payload = fs::read_to_string(&payload_path).unwrap();
     assert!(payload.contains(r#""client_id":"#), "{payload}");
     assert!(payload.contains(primary.as_str()), "{payload}");
+    let hook_actions: Vec<_> = fs::read_to_string(&audit_path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|entry| entry["metadata"]["hook_id"] == "attach")
+        .map(|entry| entry["action"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        hook_actions,
+        [
+            "runtime_lifecycle_program_hook_start",
+            "runtime_lifecycle_program_hook",
+        ]
+    );
     assert_eq!(service.focused_shell_hook_queue_len(), 1);
     let _ = fs::remove_dir_all(root);
 }
