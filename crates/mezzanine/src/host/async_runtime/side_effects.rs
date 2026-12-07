@@ -1204,7 +1204,11 @@ where
                                     report.bytes_written.saturating_add(byte_count);
                             }
                         }
-                        Ok((crate::security::audit::AuditAppendStatus::Failed(_), performed)) => {
+                        Ok((
+                            crate::security::audit::AuditAppendStatus::ReturnedFailure(_)
+                            | crate::security::audit::AuditAppendStatus::Failed(_),
+                            performed,
+                        )) => {
                             if performed {
                                 report.failed = report.failed.saturating_add(1);
                             }

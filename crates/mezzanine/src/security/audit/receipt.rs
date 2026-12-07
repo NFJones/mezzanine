@@ -24,7 +24,10 @@ pub(crate) enum AuditAppendStatus {
     InFlight,
     /// Actual append, sync, permissions and retention returned successfully.
     Accepted,
-    /// A failed or unwound entered write is uncertain and cannot replay.
+    /// The physical writer returned an error. Bytes may have changed; this
+    /// is neither acceptance nor permission to replay, and does not prove join.
+    ReturnedFailure(MezError),
+    /// Delivery, unwind, or unproven state, not a returned physical I/O error.
     Failed(MezError),
 }
 
@@ -89,7 +92,9 @@ impl fmt::Debug for AuditAppendReceipt {
                     AuditAppendStatus::Queued => "queued",
                     AuditAppendStatus::InFlight => "in-flight",
                     AuditAppendStatus::Accepted => "accepted",
-                    AuditAppendStatus::Failed(_) => "failed",
+                    AuditAppendStatus::ReturnedFailure(_) | AuditAppendStatus::Failed(_) => {
+                        "failed"
+                    }
                 },
             )
             .finish()
@@ -180,7 +185,7 @@ impl AuditAppendGuard {
         if let Ok(mut state) = self.receipt.0.status.lock() {
             *state = match result {
                 Ok(()) => AuditAppendStatus::Accepted,
-                Err(error) => AuditAppendStatus::Failed(error),
+                Err(error) => AuditAppendStatus::ReturnedFailure(error),
             };
         }
         self.finished = true;
@@ -497,17 +502,39 @@ mod tests {
         let encoded = queued.bytes.clone();
         let path = queued.path.clone();
         let work = queued.into_tracked().unwrap();
+        let receipt = work.receipt().unwrap();
+        assert!(!receipt.worker_joined());
         assert!(matches!(
             work.execute_owned().await.unwrap(),
-            (AuditAppendStatus::Failed(_), true)
+            (AuditAppendStatus::ReturnedFailure(_), true)
         ));
+        assert!(receipt.worker_joined());
         assert!(std::fs::read(&path).unwrap().ends_with(&encoded));
         std::fs::write(&path, &encoded).unwrap();
         assert!(matches!(
             work.execute_owned().await.unwrap(),
-            (AuditAppendStatus::Failed(_), false)
+            (AuditAppendStatus::ReturnedFailure(_), false)
         ));
         assert_eq!(std::fs::read(&path).unwrap(), encoded);
+    }
+
+    /// Observing a pre-entry delivery failure can join a task without any
+    /// physical writer having returned. It must not certify a returned error.
+    #[tokio::test]
+    async fn tracked_audit_unstarted_failure_is_not_a_returned_failure() {
+        let fixture = Fixture::new();
+        let work = fixture
+            .queued(AuditRetentionPolicy::disabled())
+            .into_tracked()
+            .unwrap();
+        let receipt = work.receipt().unwrap();
+        work.fail_unstarted_delivery(MezError::invalid_state("fixture delivery failure"));
+        assert!(matches!(
+            work.execute_owned().await.unwrap(),
+            (AuditAppendStatus::Failed(_), false)
+        ));
+        assert!(receipt.worker_joined());
+        assert!(!fixture.root.join("events.jsonl").exists());
     }
 
     /// Cancellation of an observer while the real blocking job is admitted

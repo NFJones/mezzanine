@@ -245,7 +245,9 @@ impl RuntimeSessionService {
             .is_some_and(|physical| {
                 matches!(
                     physical.status(),
-                    AuditAppendStatus::Accepted | AuditAppendStatus::Failed(_)
+                    AuditAppendStatus::Accepted
+                        | AuditAppendStatus::ReturnedFailure(_)
+                        | AuditAppendStatus::Failed(_)
                 )
             });
         if terminal {
@@ -310,7 +312,7 @@ impl RuntimeSessionService {
                 )?;
                 Ok(true)
             }
-            AuditAppendStatus::Failed(error) => {
+            AuditAppendStatus::ReturnedFailure(error) | AuditAppendStatus::Failed(error) => {
                 Err(error.with_context("native filesystem physical audit settlement"))
             }
         }
