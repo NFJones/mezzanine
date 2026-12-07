@@ -462,6 +462,47 @@ fn presentation_appends_preserve_a_torn_tail_with_an_index() {
     assert_eq!(index_after, index_before);
 }
 
+/// A complete encoded row body is not a complete record without its delimiter.
+#[test]
+fn presentation_replay_refuses_decodable_unterminated_row() {
+    use crate::store::PresentationAppendFailure;
+    use std::sync::atomic::Ordering;
+
+    let root = temp_root("presentation-replay-unterminated-row");
+    let store = AgentTranscriptStore::new(root.clone());
+    let first = presentation("history", 1);
+    let second = presentation("history", 2);
+    store.append_presentation(&first).unwrap();
+    let complete = store.inspect_presentation("history").unwrap();
+    store
+        .tear_next_presentation_batch
+        .store(true, Ordering::SeqCst);
+    let failure = store.append_presentation_many_observed(std::slice::from_ref(&second));
+    let path = store.presentation_path("history").unwrap();
+    let torn = fs::read(&path).unwrap();
+    let reopened = AgentTranscriptStore::new(root.clone());
+    let replay = reopened.inspect_presentation("history");
+    let snapshot_refused = reopened.lock_presentation_snapshot("history").is_err();
+    let after = fs::read(&path).unwrap();
+    fs::remove_dir_all(root).unwrap();
+
+    assert_eq!(complete, vec![first]);
+    assert!(matches!(
+        failure,
+        Err(PresentationAppendFailure::Uncertain(_))
+    ));
+    assert!(!torn.ends_with(b"\n"));
+    let body_start = torn.iter().rposition(|byte| *byte == b'\n').unwrap() + 1;
+    let body = &torn[body_start..];
+    assert_eq!(
+        AgentPresentationEntry::decode(std::str::from_utf8(body).unwrap()).unwrap(),
+        second
+    );
+    assert_eq!(after, torn);
+    assert!(replay.is_err(), "replay accepted a torn row: {replay:?}");
+    assert!(snapshot_refused);
+}
+
 /// A post-sync index failure leaves complete rows, not an unused sequence.
 #[test]
 fn presentation_sequence_accounts_for_complete_rows_beyond_stale_index() {

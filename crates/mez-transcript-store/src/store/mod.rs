@@ -2782,13 +2782,17 @@ impl AgentTranscriptStore {
                 }
                 _ => 0,
             };
-            data.push_str(
-                &String::from_utf8(tail[retired..].to_vec()).map_err(|error| {
-                    TranscriptStoreError::invalid_args(format!(
-                        "presentation cleartext tail is not UTF-8: {error}"
-                    ))
-                })?,
-            );
+            let tail = &tail[retired..];
+            if !tail.is_empty() && !tail.ends_with(b"\n") {
+                return Err(TranscriptStoreError::invalid_state(
+                    "presentation tail has an unterminated row",
+                ));
+            }
+            data.push_str(std::str::from_utf8(tail).map_err(|error| {
+                TranscriptStoreError::invalid_args(format!(
+                    "presentation cleartext tail is not UTF-8: {error}"
+                ))
+            })?);
         }
         if data.is_empty() {
             return Ok(Vec::new());
