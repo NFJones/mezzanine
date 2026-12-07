@@ -482,9 +482,10 @@ async fn filesystem_retirement_audit_failure_keeps_driver_and_control_live() {
     use super::super::request_validation::round_trip;
     use crate::control::ControlConnectionState;
     use crate::host::async_runtime::{
-        AsyncRuntimeControlConnectionConfig, AsyncRuntimeSideEffectServiceConfig,
-        run_async_persistence_side_effect_service, run_async_runtime_timer_side_effect_service,
-        serve_async_runtime_control_connection_loop,
+        AsyncRuntimeControlConnectionConfig, AsyncRuntimeService, AsyncRuntimeServiceExit,
+        AsyncRuntimeSideEffectServiceConfig, build_async_persistence_side_effect_service,
+        build_async_runtime_timer_side_effect_service, serve_async_runtime_control_connection_loop,
+        supervise_async_runtime_services,
     };
     use tokio::net::UnixStream;
 
@@ -512,7 +513,8 @@ async fn filesystem_retirement_audit_failure_keeps_driver_and_control_live() {
     assert_eq!(before["id"], "init");
     assert!(before.get("error").is_none(), "{before}");
 
-    let work = AgentProviderWorkRetirement::new(handle.clone());
+    let retirement = AgentProviderServiceRetirement::new(handle.clone());
+    let work = retirement.work();
     let (id, retained) = {
         let mut state = work.state.lock().await;
         let ProviderServiceState {
@@ -532,63 +534,68 @@ async fn filesystem_retirement_audit_failure_keeps_driver_and_control_live() {
     let mut parked = Some(parked);
     let mut first = None;
     let probe = retained.clone();
-    let stop = Arc::new(AtomicBool::new(false));
-    let mut driver = tokio::spawn(Box::pin({
-        let (handle, stop, work) = (handle.clone(), stop.clone(), work.clone());
-        async move {
-            run_async_agent_provider_service_owned(
-                &handle,
-                AsyncAgentProviderServiceConfig::new(1).unwrap(),
-                move |polls, _| {
-                    if probe.audit_failure_is_retained() {
-                        let first = *first.get_or_insert(polls);
-                        if polls >= first.saturating_add(2)
-                            && let Some(parked) = parked.take()
-                        {
-                            let _ = parked.send(());
+    let driver_handle = handle.clone();
+    let driver_retirement = retirement.clone();
+    // Same driver and retirement registration as the production builder;
+    // the existing poll callback provides a deterministic test observation.
+    let mut provider = AsyncRuntimeService::new_auxiliary("audit-fault-provider", async move {
+        let work = driver_retirement.work();
+        driver_retirement
+            .start_driver(async move {
+                run_async_agent_provider_service_owned(
+                    &driver_handle,
+                    AsyncAgentProviderServiceConfig::new(1).unwrap(),
+                    move |polls, state| {
+                        if probe.audit_failure_is_retained() {
+                            let first = *first.get_or_insert(polls);
+                            if polls >= first.saturating_add(2)
+                                && let Some(parked) = parked.take()
+                            {
+                                let _ = parked.send(());
+                            }
                         }
-                    }
-                    stop.load(Ordering::Acquire)
-                },
-                work,
-            )
-            .await
-        }
-    }));
-    let persistence = tokio::spawn(Box::pin({
-        let (handle, stop) = (handle.clone(), stop.clone());
+                        crate::host::async_runtime::provider::is_terminal_runtime_lifecycle_state(
+                            state,
+                        )
+                    },
+                    work,
+                )
+                .await
+            })
+            .await?;
+        let report = driver_retirement.join_driver().await?;
+        Ok(AsyncRuntimeServiceExit::completed(report.executions))
+    });
+    provider.agent_provider_retirement = Some(retirement);
+    let config = AsyncRuntimeSideEffectServiceConfig {
+        max_polls: 10_000,
+        drain_limit: 64,
+        idle_interval: Duration::from_millis(1),
+    };
+    let persistence = build_async_persistence_side_effect_service(
+        "audit-fault-persistence",
+        handle.clone(),
+        config,
+    )
+    .unwrap();
+    let timer = build_async_runtime_timer_side_effect_service(
+        "audit-fault-timer",
+        handle.clone(),
+        config,
+        0,
+    )
+    .unwrap();
+    let primary = AsyncRuntimeService::new("audit-fault-primary", std::future::pending());
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let mut supervision = tokio::spawn(supervise_async_runtime_services(
+        vec![provider, persistence, timer, primary],
         async move {
-            run_async_persistence_side_effect_service(
-                &handle,
-                AsyncRuntimeSideEffectServiceConfig {
-                    max_polls: 10_000,
-                    drain_limit: 64,
-                    idle_interval: Duration::from_millis(1),
-                },
-                |_, _| stop.load(Ordering::Acquire),
-            )
-            .await
-        }
-    }));
-    let timer = tokio::spawn(Box::pin({
-        let (handle, stop) = (handle.clone(), stop.clone());
-        async move {
-            run_async_runtime_timer_side_effect_service(
-                &handle,
-                AsyncRuntimeSideEffectServiceConfig {
-                    max_polls: 10_000,
-                    drain_limit: 64,
-                    idle_interval: Duration::from_millis(1),
-                },
-                0,
-                |_, _| stop.load(Ordering::Acquire),
-            )
-            .await
-        }
-    }));
+            let _ = stopped.await;
+        },
+    ));
     tokio::time::timeout(Duration::from_secs(10), async {
         tokio::select! {
-            result = &mut driver => panic!("provider exited before explicit stop: {result:?}"),
+            result = &mut supervision => panic!("supervision ended before explicit stop: {result:?}"),
             result = observed => result.expect("provider did not complete post-reap polls"),
         }
     })
@@ -606,7 +613,7 @@ async fn filesystem_retirement_audit_failure_keeps_driver_and_control_live() {
         handle.lifecycle_state().await.unwrap(),
         RuntimeLifecycleState::Running
     );
-    assert!(!driver.is_finished());
+    assert!(!supervision.is_finished());
     assert!(
         retained
             .producer()
@@ -615,8 +622,8 @@ async fn filesystem_retirement_audit_failure_keeps_driver_and_control_live() {
             .is_none()
     );
 
-    stop.store(true, Ordering::Release);
-    let error = tokio::time::timeout(Duration::from_secs(10), &mut driver)
+    stop.send(()).unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(10), &mut supervision)
         .await
         .unwrap()
         .unwrap()
@@ -631,12 +638,9 @@ async fn filesystem_retirement_audit_failure_keeps_driver_and_control_live() {
             .same(&worker_ownership::filesystem_owner_for_tests(&state.owners, id).unwrap())
     );
     drop(state);
-    timer.await.unwrap().unwrap();
-    let persistence = persistence.await.unwrap().unwrap();
     let service = finish(&handle, actor).await;
-    // Control traffic can also write to this sink. The reaper-only fixture
-    // checks the exact count; here verify the original patch's own receipt.
-    assert!(persistence.failed >= 1);
+    // Other operations can also write to this sink; verify this patch's own
+    // receipt rather than inferring its outcome from aggregate writer counts.
     let (append, deferred) = service
         .filesystem_audit_append_for_tests(&attempt)
         .unwrap()
