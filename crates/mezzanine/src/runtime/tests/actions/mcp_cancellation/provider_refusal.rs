@@ -4,21 +4,35 @@
 
 use super::*;
 
+#[derive(Clone, Copy)]
+enum CompletionAuditCase {
+    WorkerSurvival,
+    DisabledPolicyCustody,
+    EnabledAppendFailure,
+}
+
 #[test]
 #[ignore = "known failure 5024be9d: external completion refusal lacks bounded local retirement"]
 fn runtime_mcp_completion_contains_required_audit_refusal() {
-    run_completion_audit_refusal_case(false);
+    run_completion_audit_refusal_case(CompletionAuditCase::WorkerSurvival);
 }
 
 /// The real forced retirement path must keep the committed source and first
 /// error even while the worker still propagates the failed audit gate.
 #[test]
 fn runtime_mcp_completion_audit_refusal_retains_original_source() {
-    run_completion_audit_refusal_case(true);
+    run_completion_audit_refusal_case(CompletionAuditCase::DisabledPolicyCustody);
 }
 
-fn run_completion_audit_refusal_case(check_retirement: bool) {
-    let mut body = heap_pinned_completion_audit_refusal_case(check_retirement);
+/// An enabled writer enters append before its file-open error. That error
+/// must not become a pre-append policy refusal or allow provider continuation.
+#[test]
+fn runtime_mcp_completion_enabled_audit_append_error_remains_unqualified() {
+    run_completion_audit_refusal_case(CompletionAuditCase::EnabledAppendFailure);
+}
+
+fn run_completion_audit_refusal_case(case: CompletionAuditCase) {
+    let mut body = heap_pinned_completion_audit_refusal_case(case);
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -28,12 +42,12 @@ fn run_completion_audit_refusal_case(check_retirement: bool) {
 
 #[inline(never)]
 fn heap_pinned_completion_audit_refusal_case(
-    check_retirement: bool,
+    case: CompletionAuditCase,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> {
-    Box::pin(completion_audit_refusal_case(check_retirement))
+    Box::pin(completion_audit_refusal_case(case))
 }
 
-async fn completion_audit_refusal_case(check_retirement: bool) {
+async fn completion_audit_refusal_case(case: CompletionAuditCase) {
     use crate::security::audit::{AuditConfig, AuditLog};
 
     let (root, mut service, dispatch) = Box::pin(claim_counted_fixture_call()).await;
@@ -41,25 +55,52 @@ async fn completion_audit_refusal_case(check_retirement: bool) {
     let turn_id = turn.turn_id.clone();
     let action_id = dispatch.action.id.clone();
     let (_, group) = service.completion_source_group_for_tests(&turn_id).unwrap();
+    let enabled = matches!(case, CompletionAuditCase::EnabledAppendFailure);
+    let audit_path = root.join("audit.jsonl");
+    if enabled {
+        // A directory cannot be opened for append, even under elevated test UIDs.
+        fs::create_dir(&audit_path).unwrap();
+    }
     service.set_audit_log(AuditLog::new(AuditConfig {
-        enabled: false,
+        enabled,
         required: true,
-        path: root.join("audit.jsonl"),
+        path: audit_path,
         hash_chain: true,
     }));
-    let (handle, actor) =
-        AsyncRuntimeSessionActor::new(service, AsyncRuntimeActorConfig::default()).unwrap();
-    let client = async {
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(8),
-            execute_approved_external_action(handle.clone(), dispatch),
-        )
+    let (worker, mut service) = if enabled {
+        // Actor construction enables deferred audit writes. Use the actual
+        // synchronous reducer here to observe the file-open error on entry.
+        let worker = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            let outcome = execute_counted_fixture_call(dispatch).await;
+            service
+                .complete_approved_external_action(outcome)
+                .map(|_| ())
+        })
         .await;
-        handle.shutdown().await.unwrap();
-        result
+        (worker, service)
+    } else {
+        let (handle, actor) =
+            AsyncRuntimeSessionActor::new(service, AsyncRuntimeActorConfig::default()).unwrap();
+        let client = async {
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(8),
+                execute_approved_external_action(handle.clone(), dispatch),
+            )
+            .await;
+            handle.shutdown().await.unwrap();
+            result.map(|result| {
+                result.and_then(|event| {
+                    if event.is_some() {
+                        Err(MezError::invalid_state("unexpected external worker event"))
+                    } else {
+                        Ok(())
+                    }
+                })
+            })
+        };
+        let (worker, exit) = tokio::join!(client, actor.run());
+        (worker, exit.service)
     };
-    let (worker, exit) = tokio::join!(client, actor.run());
-    let mut service = exit.service;
     let retained = service
         .agent_turn_executions()
         .get(&turn_id)
@@ -71,6 +112,7 @@ async fn completion_audit_refusal_case(check_retirement: bool) {
         })
         .cloned();
     let pending = service.agent_provider_task_is_pending(&turn_id);
+    let check_retirement = !matches!(case, CompletionAuditCase::WorkerSurvival);
     let retirement = check_retirement.then(|| {
         let before = service.original_completion_source_for_tests(&turn_id, &group);
         let stop = service.prepare_completion_forced_retirement(&turn);
@@ -93,7 +135,15 @@ async fn completion_audit_refusal_case(check_retirement: bool) {
     if let Some((before, stop, after, failures, pending_after)) = retirement {
         assert!(!pending_after, "retirement cannot queue a continuation");
         let error = worker.unwrap().unwrap_err();
-        assert_eq!(error.kind(), crate::error::MezErrorKind::Forbidden);
+        let (kind, stage) = if enabled {
+            (crate::error::MezErrorKind::Io, "external_audit_entered")
+        } else {
+            (
+                crate::error::MezErrorKind::Forbidden,
+                "external_audit_policy_refused",
+            )
+        };
+        assert_eq!(error.kind(), kind);
         let (before_execution, before_context, before_error) = before.unwrap();
         let (after_execution, after_context, after_error) = after.unwrap();
         assert_eq!(
@@ -126,15 +176,12 @@ async fn completion_audit_refusal_case(check_retirement: bool) {
             assert_eq!(cause.kind(), error.kind());
             assert_eq!(cause.message(), error.message());
         }
-        assert_eq!(failures.first().unwrap().0, "external_audit_policy_refused");
+        assert_eq!(failures.first().unwrap().0, stage);
         return;
     }
-    assert!(
-        worker
-            .unwrap()
-            .expect("completion refusal escaped the worker")
-            .is_none()
-    );
+    worker
+        .unwrap()
+        .expect("completion refusal escaped the worker");
 }
 
 #[test]
@@ -190,9 +237,10 @@ async fn claim_counted_fixture_call() -> (
     (root, service, dispatch)
 }
 
-async fn refusal_case() {
-    let (root, mut service, dispatch) = Box::pin(claim_counted_fixture_call()).await;
-    let calls = root.join("calls");
+/// Execute one real call and return its result and original lease for adoption.
+async fn execute_counted_fixture_call(
+    dispatch: crate::runtime::RuntimeApprovedExternalActionDispatch,
+) -> crate::runtime::RuntimeApprovedExternalActionOutcome {
     let turn = dispatch.turn;
     let action = dispatch.action;
     let attempt = dispatch.attempt;
@@ -204,38 +252,53 @@ async fn refusal_case() {
         .await
         .unwrap();
     assert!(!response.is_error);
-    assert_eq!(fs::read_to_string(&calls).unwrap().lines().count(), 1);
     let request = mez_agent::McpExecutionRequest::from(&mcp.plan);
     let result =
         mez_agent::mcp_response_to_action_result(&turn, &action, &request, response.into())
             .unwrap();
     let returned_transport = transports.take("fixture").unwrap();
-    let execution = service.agent_turn_executions()[&turn.turn_id].clone();
-    let context = service.agent_turn_contexts()[&turn.turn_id].clone();
+    crate::runtime::RuntimeApprovedExternalActionOutcome {
+        turn_id: turn.turn_id,
+        action_id: action.id,
+        attempt,
+        result: Ok(result),
+        mcp_transport: Some(("fixture".into(), returned_transport)),
+    }
+}
+
+async fn refusal_case() {
+    let (root, mut service, dispatch) = Box::pin(claim_counted_fixture_call()).await;
+    let calls = root.join("calls");
+    let original = execute_counted_fixture_call(dispatch).await;
+    let turn_id = original.turn_id.clone();
+    let action_id = original.action_id.clone();
+    let attempt = original.attempt.clone();
+    let result = original.result.as_ref().unwrap().clone();
+    assert_eq!(fs::read_to_string(&calls).unwrap().lines().count(), 1);
+    let execution = service.agent_turn_executions()[&turn_id].clone();
+    let context = service.agent_turn_contexts()[&turn_id].clone();
     service
         .fail_configured_agent_provider_task(
-            &turn.turn_id,
+            &turn_id,
             &MezError::from(mez_agent::AgentContextError::new(
                 "request context refused after MCP effect",
             )),
         )
         .unwrap();
     let outcome = || crate::runtime::RuntimeApprovedExternalActionOutcome {
-        turn_id: turn.turn_id.clone(),
-        action_id: action.id.clone(),
+        turn_id: turn_id.clone(),
+        action_id: action_id.clone(),
         attempt: attempt.clone(),
         result: Ok(result.clone()),
         mcp_transport: None,
     };
     // Return the exact completed lease with the original result. A lost reply
     // carries the same result/attempt, never another transport execution.
-    let mut original = outcome();
-    original.mcp_transport = Some(("fixture".into(), returned_transport));
     let applied = service.complete_approved_external_action(original);
-    let retained = service.retained_external_result_for_tests(&turn.turn_id, &action.id, &attempt);
+    let retained = service.retained_external_result_for_tests(&turn_id, &action_id, &attempt);
     let duplicate = service.complete_approved_external_action(outcome());
-    let unchanged = service.agent_turn_contexts()[&turn.turn_id] == context
-        && service.agent_turn_executions()[&turn.turn_id] == execution;
+    let unchanged = service.agent_turn_contexts()[&turn_id] == context
+        && service.agent_turn_executions()[&turn_id] == execution;
     let call_count = fs::read_to_string(&calls).unwrap().lines().count();
     let returned_lease = service
         .integration
@@ -244,7 +307,6 @@ async fn refusal_case() {
         .contains_key("fixture");
     service.terminate_all_pane_processes().unwrap();
     drop(service);
-    drop(transports);
     fs::remove_dir_all(root).unwrap();
     assert!(
         applied.unwrap(),
