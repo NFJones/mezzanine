@@ -18,8 +18,24 @@ fn install_completed_hooks(fixture: &mut Fixture, oversized_second: bool, certai
     fixture.service.use_hook_effect_adapter();
     fixture
         .service
-        .control
-        .replace_event_log(Some(EventLog::new(100, 8192).unwrap()));
+        .replace_event_log_for_tests(EventLog::new(100, 8192).unwrap());
+    install_completed_hook_definitions(&mut fixture.service, oversized_second, certainty);
+}
+
+impl RuntimeSessionService {
+    /// Installs the same oversized post-patch diagnostic used in the actor
+    /// regression, for a root fixture running the supervised provider driver.
+    pub(crate) fn install_native_patch_hook_refusal_for_tests(&mut self) {
+        self.use_hook_effect_adapter();
+        install_completed_hook_definitions(self, true, "confirmed");
+    }
+}
+
+fn install_completed_hook_definitions(
+    service: &mut RuntimeSessionService,
+    oversized_second: bool,
+    certainty: &str,
+) {
     let definitions = [false, true]
         .into_iter()
         .map(|focused| HookDefinition {
@@ -70,10 +86,7 @@ fn install_completed_hooks(fixture: &mut Fixture, oversized_second: bool, certai
             on_failure: Some(HookOnFailure::Block),
         })
         .collect();
-    fixture
-        .service
-        .integration
-        .replace_hook_definitions(definitions);
+    service.integration.replace_hook_definitions(definitions);
 }
 
 /// Reads actual emitted incompatibility events, excluding unrelated lifecycle

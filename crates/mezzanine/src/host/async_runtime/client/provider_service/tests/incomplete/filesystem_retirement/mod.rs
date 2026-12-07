@@ -589,6 +589,17 @@ async fn prepare_audited_sibling(
 /// sees the failure, with an already initialized control connection and writer.
 #[tokio::test(flavor = "current_thread")]
 async fn filesystem_retirement_audit_failure_keeps_driver_and_control_live() {
+    Box::pin(qualify_supervised_filesystem_failure(false)).await;
+}
+
+/// The original patch's hook diagnostic refusal must stay local through the
+/// actual monitor, reaper, and explicit supervisor shutdown.
+#[tokio::test(flavor = "current_thread")]
+async fn filesystem_retirement_hook_refusal_keeps_driver_and_control_live() {
+    Box::pin(qualify_supervised_filesystem_failure(true)).await;
+}
+
+async fn qualify_supervised_filesystem_failure(hook_refusal: bool) {
     use super::super::request_validation::round_trip;
     use crate::control::ControlConnectionState;
     use crate::host::async_runtime::{
@@ -599,17 +610,27 @@ async fn filesystem_retirement_audit_failure_keeps_driver_and_control_live() {
     };
     use tokio::net::UnixStream;
 
-    let (root, service, mut offers, (sibling, sibling_work)) = Box::pin(fixture_with_setup(
+    let (root, mut service, mut offers, (sibling, sibling_work)) = Box::pin(fixture_with_setup(
         1,
-        async |service, root| {
+        async move |service, root| {
             let sibling = prepare_audited_sibling(service, root).await;
-            fail_audit_append(service);
+            if hook_refusal {
+                service.install_native_patch_hook_refusal_for_tests();
+            } else {
+                fail_audit_append(service);
+            }
             sibling
         },
         false,
         false,
     ))
     .await;
+    if hook_refusal {
+        // The patch already owns its frozen definitions. Keep the short
+        // diagnostic publishable but reject the oversized one before append.
+        service
+            .replace_event_log_for_tests(crate::protocol::event::EventLog::new(100, 512).unwrap());
+    }
     let offer = offers.pop().unwrap();
     let attempt = offer.attempt().clone();
     let sibling_store = service.agent_turn_transcript_store(&sibling).unwrap();
@@ -804,8 +825,6 @@ async fn filesystem_retirement_audit_failure_keeps_driver_and_control_live() {
         .unwrap()
         .unwrap()
         .unwrap_err();
-    assert_eq!(error.kind(), crate::error::MezErrorKind::Io);
-    assert!(error.message().contains("retains unarchived source"));
     let state = work.state.lock().await;
     assert_eq!(state.owners.len(), 1);
     assert!(
@@ -815,6 +834,7 @@ async fn filesystem_retirement_audit_failure_keeps_driver_and_control_live() {
     );
     drop(state);
     let service = finish(&handle, actor).await;
+    assert!(error.message().contains("retains unarchived source"));
     assert!(service.completion_admission_is_inhibited());
     assert_eq!(
         service.agent_turn_ledger().turn(&sibling).unwrap().state,
@@ -829,22 +849,47 @@ async fn filesystem_retirement_audit_failure_keeps_driver_and_control_live() {
     );
     // Other operations can also write to this sink; verify this patch's own
     // receipt rather than inferring its outcome from aggregate writer counts.
-    let (append, deferred) = service
-        .filesystem_audit_append_for_tests(&attempt)
-        .unwrap()
-        .unwrap();
-    let receipt = append.receipt.unwrap();
-    assert!(deferred && receipt.worker_joined());
-    assert!(service.has_joined_filesystem_audit_failure(retained.producer()));
+    let audit = service.filesystem_audit_append_for_tests(&attempt).unwrap();
+    if hook_refusal {
+        assert_eq!(error.kind(), crate::error::MezErrorKind::InvalidArgs);
+        assert!(
+            error
+                .message()
+                .contains("event payload exceeds configured limit")
+        );
+        assert!(audit.is_none(), "hook refusal cannot admit patch audit");
+        assert_eq!(
+            service
+                .event_log()
+                .unwrap()
+                .replay_for(&crate::protocol::event::EventAudience::AllPrimaries)
+                .into_iter()
+                .filter(|event| event.kind == mez_control_wire::EventKind::HookFailed)
+                .count(),
+            1,
+            "the earlier diagnostic must not be replayed during retirement"
+        );
+    } else {
+        assert_eq!(error.kind(), crate::error::MezErrorKind::Io);
+        assert!(
+            error
+                .message()
+                .contains("native filesystem physical audit settlement")
+        );
+        let (append, deferred) = audit.unwrap();
+        assert!(deferred && append.receipt.unwrap().worker_joined());
+        assert!(service.has_joined_filesystem_audit_failure(retained.producer()));
+    }
     assert_eq!(
         std::fs::read(root.0.join("native-files/f0")).unwrap(),
         b"root-0\n"
     );
-    assert!(
-        service
+    assert!(Arc::ptr_eq(
+        &retained.producer().joined_outcome().unwrap(),
+        &service
             .retained_native_filesystem_outcome(&attempt)
-            .is_some()
-    );
+            .unwrap(),
+    ));
 }
 
 /// Physical patch completion and a joined producer are not archive transfer.
