@@ -50,6 +50,8 @@ mod memory;
 pub use memory::ReplayMemorySource;
 mod cursor;
 mod escrow;
+#[cfg(test)]
+mod legacy_interruption;
 mod peer_controls;
 pub use peer_controls::{origin as peer_control_origin, qualify as qualify_peer_controls};
 mod payload;

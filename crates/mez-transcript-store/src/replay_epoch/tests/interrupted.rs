@@ -354,6 +354,37 @@ fn legacy_frontier_pair_requires_both_original_committed_rows() {
             committed.legacy_interruption_for_rewind(rewind).unwrap(),
             (offset == 0 && !wrong_start).then_some(&marker),
         );
+        if let Some(witnessed) = committed.legacy_interruption_for_rewind(rewind).unwrap() {
+            use super::super::legacy_interruption::{LegacyInterruption, validate};
+
+            let receipt = LegacyInterruption::capture(witnessed, first, rewind).unwrap();
+            let receipt: LegacyInterruption =
+                serde_json::from_slice(&serde_json::to_vec(&receipt).unwrap()).unwrap();
+            assert_eq!(receipt.marker(), &marker);
+            validate(std::slice::from_ref(&receipt)).unwrap();
+            assert!(validate(&[receipt.clone(), receipt.clone()]).is_err());
+            receipt.verify_archive_tail(CID, &rows, 0).unwrap();
+            let marker_index = usize::try_from(marker.sequence - 1).unwrap();
+            let followup_index = marker_index + 1;
+            receipt
+                .verify_archive_tail(CID, &rows[followup_index..], marker.sequence)
+                .unwrap();
+            assert!(
+                receipt
+                    .verify_archive_tail(CID, &rows[..followup_index], 0)
+                    .is_err()
+            );
+            assert!(
+                receipt
+                    .verify_archive_tail(CID, &rows[followup_index..], 0)
+                    .is_err()
+            );
+            for index in [marker_index, followup_index] {
+                let mut changed = rows.clone();
+                changed[index].created_at_unix_seconds += 1;
+                assert!(receipt.verify_archive_tail(CID, &changed, 0).is_err());
+            }
+        }
         for wrong in [
             mez_agent::ImportedArrivalRewind {
                 previous: None,
