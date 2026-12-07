@@ -326,7 +326,7 @@ impl AgentTranscriptStore {
             view.logical.retain(|row| row.sequence <= frontier);
         }
         if let Some(replay) = &mut replay {
-            self.qualify_replay_source_copies_locked(conversation_id, replay, &view.logical)?;
+            self.qualify_replay_source_copies_locked(conversation_id, replay, &view)?;
             // A delayed copy is not a later stable producer. Only genuinely new
             // rows can supersede the checkpoint's descriptive baseline.
             for row in &view.logical {

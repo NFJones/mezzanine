@@ -120,6 +120,8 @@ pub struct ReplayEpochSnapshot {
     /// Original new authored rows from this same checked logical view. The
     /// runtime must qualify pending accounting/native source before adoption.
     arrivals: Vec<mez_agent::TranscriptEntry>,
+    /// Slots in `arrivals` with a matching physical legacy interruption row.
+    committed_legacy_interruptions: BTreeSet<u64>,
     archive_cut: Option<cursor::ArchiveCut>,
     /// Bounded original execution descriptors checked under this snapshot's
     /// mutation lease and archive cut. They cannot select covered model source.
@@ -154,6 +156,17 @@ impl ReplayEpochSnapshot {
         self.arrivals
             .binary_search_by_key(&sequence, |row| row.sequence)
             .is_ok()
+    }
+
+    /// Checks the full image of an unsequenced interruption arrival against this
+    /// snapshot's committed window. This is not permission to omit it from
+    /// model history or evidence that a pending append has settled.
+    pub fn is_committed_legacy_interruption(&self, row: &mez_agent::TranscriptEntry) -> bool {
+        self.committed_legacy_interruptions.contains(&row.sequence)
+            && self
+                .arrivals
+                .binary_search_by_key(&row.sequence, |candidate| candidate.sequence)
+                .is_ok_and(|index| &self.arrivals[index] == row)
     }
 
     /// Borrows the exact committed identity captured with this checked source.
@@ -394,6 +407,7 @@ impl ReplayEpochCommit {
             )?,
             qualified_rows: BTreeSet::new(),
             arrivals: Vec::new(),
+            committed_legacy_interruptions: BTreeSet::new(),
             archive_cut: proposal.envelope.manifest.archive_cut.clone(),
             execution_sources: BTreeMap::new(),
         })
@@ -946,6 +960,7 @@ impl AgentTranscriptStore {
             )?,
             qualified_rows: BTreeSet::new(),
             arrivals: Vec::new(),
+            committed_legacy_interruptions: BTreeSet::new(),
             archive_cut: envelope.manifest.archive_cut.clone(),
             execution_sources: BTreeMap::new(),
         }))
@@ -960,8 +975,9 @@ impl AgentTranscriptStore {
         &self,
         conversation_id: &str,
         snapshot: &mut ReplayEpochSnapshot,
-        rows: &[mez_agent::TranscriptEntry],
+        view: &crate::store::ConversationTranscriptView,
     ) -> Result<()> {
+        let rows = &view.logical;
         let Some(escrow) = &snapshot.escrow else {
             if !rows.is_empty() {
                 return Err(TranscriptStoreError::conflict(
@@ -983,6 +999,18 @@ impl AgentTranscriptStore {
             escrow::RowAdmission::AuthoredArrivals,
             |reference| payload::read(&self.root.join(conversation_id), reference),
         )?;
+        snapshot.committed_legacy_interruptions = qualified
+            .arrivals
+            .iter()
+            .filter(|row| {
+                qualified.legacy_interruptions.contains(&row.sequence)
+                    && view
+                        .committed
+                        .binary_search_by_key(&row.sequence, |committed| committed.sequence)
+                        .is_ok_and(|index| &view.committed[index] == *row)
+            })
+            .map(|row| row.sequence)
+            .collect();
         snapshot.qualified_rows = qualified.copies;
         snapshot.arrivals = qualified.arrivals;
         snapshot.execution_sources = execution_sources;

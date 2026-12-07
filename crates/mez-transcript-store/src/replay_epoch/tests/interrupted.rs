@@ -88,3 +88,79 @@ fn interrupted_reference_requires_original_producer_and_semantics() {
         );
     }
 }
+
+/// The logical view can include an exact pending row, but only a matching row
+/// in the physical window qualifies. A reused slot is not a row identity.
+#[test]
+fn legacy_interruption_qualification_requires_exact_committed_arrival() {
+    const CID: &str = "conversation-a";
+    for accounted in [false, true] {
+        let fixture = Fixture::new();
+        let owner = source();
+        fixture
+            .store
+            .publish_replay_epoch(&proposal(&fixture, &owner, None, "summary"))
+            .unwrap();
+
+        let block = interrupted_turn_context_block("original prompt", "stopped", &[]);
+        let make_row = |sequence, event_sequence| TranscriptEntry {
+            conversation_id: CID.into(),
+            sequence,
+            created_at_unix_seconds: 1,
+            role: TranscriptRole::System,
+            turn_id: "hint-turn".into(),
+            agent_id: "hint-agent".into(),
+            pane_id: "hint-pane".into(),
+            content: TranscriptContextRecord::new(
+                TranscriptContextEvent::InterruptedTurn {
+                    event_sequence,
+                    prompt: "original prompt".into(),
+                    reason: "stopped".into(),
+                    evidence: Vec::new(),
+                },
+                mez_agent::ContextBlockRecord::allocate(&block).unwrap(),
+                None,
+            )
+            .unwrap()
+            .to_transcript_content()
+            .unwrap(),
+        };
+        let legacy = make_row(1, None);
+        let sequenced = make_row(2, Some(8192));
+        let rows = [legacy.clone(), sequenced.clone()];
+        let read = |pending: &[TranscriptEntry]| {
+            fixture
+                .store
+                .conversation_replay_snapshot(CID, pending, |_| None)
+        };
+        let pending = read(&rows).unwrap();
+        assert!(pending.view.committed.is_empty());
+        let pending = pending.replay.unwrap();
+        assert!(pending.row_is_authored_arrival(legacy.sequence));
+        assert!(!pending.is_committed_legacy_interruption(&legacy));
+
+        if accounted {
+            let batch = crate::TranscriptAppendBatch::owned_rows(rows.to_vec()).unwrap();
+            fixture
+                .store
+                .commit_accounted_transcript_batch(&batch, 1)
+                .unwrap();
+        } else {
+            fixture.store.append_many(&rows).unwrap();
+        }
+        let committed = read(&rows).unwrap();
+        assert_eq!(committed.view.committed, rows);
+        let committed = committed.replay.unwrap();
+        assert!(committed.row_is_authored_arrival(legacy.sequence));
+        assert!(committed.is_committed_legacy_interruption(&legacy));
+        assert!(committed.row_is_authored_arrival(sequenced.sequence));
+        assert!(!committed.is_committed_legacy_interruption(&sequenced));
+
+        let altered = TranscriptEntry {
+            created_at_unix_seconds: 2,
+            ..legacy
+        };
+        assert!(!committed.is_committed_legacy_interruption(&altered));
+        assert!(read(&[altered]).is_err());
+    }
+}

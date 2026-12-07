@@ -1245,6 +1245,7 @@ pub(super) enum RowAdmission<'a> {
 pub(super) struct QualifiedRows {
     pub(super) copies: BTreeSet<u64>,
     pub(super) arrivals: Vec<TranscriptEntry>,
+    pub(super) legacy_interruptions: BTreeSet<u64>,
 }
 
 /// Qualifies zero-model lifecycle controls against original escrow and actual
@@ -1523,6 +1524,7 @@ pub(super) fn qualify_rows(
     let mut groups = BTreeSet::new();
     let mut arrivals = Vec::new();
     let mut arrival_sequences = BTreeSet::new();
+    let mut legacy_interruptions = BTreeSet::new();
     let controls = if rows.iter().any(|row| {
         row.role == TranscriptRole::System
             && row
@@ -1606,6 +1608,15 @@ pub(super) fn qualify_rows(
                 | TranscriptContextEvent::InterruptedTurn { .. }
         ) {
             ReplaySourceOrigin::new(&row.turn_id, &row.agent_id, &row.pane_id)?;
+            if matches!(
+                authored.event(),
+                TranscriptContextEvent::InterruptedTurn {
+                    event_sequence: None,
+                    ..
+                }
+            ) {
+                legacy_interruptions.insert(row.sequence);
+            }
             arrival_sequences.insert(row.sequence);
             arrivals.push(row.clone());
         } else {
@@ -1718,6 +1729,7 @@ pub(super) fn qualify_rows(
     Ok(QualifiedRows {
         copies: qualified,
         arrivals,
+        legacy_interruptions,
     })
 }
 
