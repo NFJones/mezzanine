@@ -12,13 +12,12 @@ enum CompletionAuditCase {
 }
 
 #[test]
-#[ignore = "known failure 5024be9d: external completion refusal lacks bounded local retirement"]
 fn runtime_mcp_completion_contains_required_audit_refusal() {
     run_completion_audit_refusal_case(CompletionAuditCase::WorkerSurvival);
 }
 
-/// The real forced retirement path must keep the committed source and first
-/// error even while the worker still propagates the failed audit gate.
+/// The forced retirement path must keep the committed source and first error
+/// even when the ordinary worker can finish without accepting the audit gate.
 #[test]
 fn runtime_mcp_completion_audit_refusal_retains_original_source() {
     run_completion_audit_refusal_case(CompletionAuditCase::DisabledPolicyCustody);
@@ -134,7 +133,15 @@ async fn completion_audit_refusal_case(case: CompletionAuditCase) {
     assert!(!pending, "the refused turn cannot continue");
     if let Some((before, stop, after, failures, pending_after)) = retirement {
         assert!(!pending_after, "retirement cannot queue a continuation");
-        let error = worker.unwrap().unwrap_err();
+        let (before_execution, before_context, before_error) = before.unwrap();
+        let error = before_error.unwrap();
+        if enabled {
+            let append_error = worker.unwrap().unwrap_err();
+            assert_eq!(append_error.kind(), error.kind());
+            assert_eq!(append_error.message(), error.message());
+        } else {
+            worker.unwrap().expect("policy refusal escaped the worker");
+        }
         let (kind, stage) = if enabled {
             (crate::error::MezErrorKind::Io, "external_audit_entered")
         } else {
@@ -144,7 +151,6 @@ async fn completion_audit_refusal_case(case: CompletionAuditCase) {
             )
         };
         assert_eq!(error.kind(), kind);
-        let (before_execution, before_context, before_error) = before.unwrap();
         let (after_execution, after_context, after_error) = after.unwrap();
         assert_eq!(
             before_execution.action_results,
@@ -168,11 +174,7 @@ async fn completion_audit_refusal_case(case: CompletionAuditCase) {
         assert!(results.next().is_none(), "context result must commit once");
         assert_eq!(before_context.chronology(), after_context.chronology());
         assert_eq!(before_context.blocks(), after_context.blocks());
-        for cause in [
-            before_error.unwrap(),
-            stop.unwrap_err(),
-            after_error.unwrap(),
-        ] {
+        for cause in [stop.unwrap_err(), after_error.unwrap()] {
             assert_eq!(cause.kind(), error.kind());
             assert_eq!(cause.message(), error.message());
         }

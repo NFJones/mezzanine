@@ -32,7 +32,9 @@ mod message;
 mod render;
 mod request;
 
-pub(in crate::host::async_runtime) use request::TranscriptReceiptReply;
+pub(in crate::host::async_runtime) use request::{
+    ExternalActionCompletion, TranscriptReceiptReply,
+};
 
 #[cfg(test)]
 pub use attached::{

@@ -3180,13 +3180,13 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
                                 foreign.2.push_str("-foreign");
                                 assert!(!handle.complete_joined_budget_external_action(foreign, custody.clone().unwrap()).await.unwrap());
                                 assert!(!handle.complete_joined_budget_external_action(late_key.clone(), custody.clone().unwrap()).await.unwrap());
-                                assert!(!handle.complete_approved_external_action(crate::runtime::RuntimeApprovedExternalActionOutcome {
+                                assert!(matches!(handle.complete_approved_external_action(crate::runtime::RuntimeApprovedExternalActionOutcome {
                                     turn_id: late_key.0.clone(),
                                     action_id: late_key.1.clone(),
                                     attempt: late_key.2.clone(),
                                     result: Err(MezError::invalid_state("substituted external outcome")),
                                     mcp_transport: None,
-                                }).await.unwrap());
+                                }).await.unwrap(), crate::host::async_runtime::actor_types::ExternalActionCompletion::Applied(false)));
                                 handle.execute_agent_shell_command(primary.clone(), "/stop".into()).await.unwrap();
                                 handle.execute_terminal_command(primary.clone(), "list-panes".into()).await.unwrap();
                                 if !stdio_signal_failure && !archive_before_stdio {

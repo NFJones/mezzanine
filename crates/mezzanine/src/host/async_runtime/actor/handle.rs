@@ -2104,10 +2104,10 @@ impl AsyncRuntimeSessionHandle {
     }
 
     /// Returns one approved external-action result to actor-owned state.
-    pub async fn complete_approved_external_action(
+    pub(in crate::host::async_runtime) async fn complete_approved_external_action(
         &self,
         outcome: RuntimeApprovedExternalActionOutcome,
-    ) -> Result<bool> {
+    ) -> Result<crate::host::async_runtime::actor_types::ExternalActionCompletion> {
         self.request(|reply| AsyncRuntimeRequest::CompleteApprovedExternalAction { outcome, reply })
             .await?
     }

@@ -21,6 +21,12 @@ use crate::runtime::{PaneInputDispatch, RuntimeEventConnectionTable};
 use crate::runtime::{RuntimeAgentProviderPreparationOutcome, RuntimeAgentProviderPreparationWork};
 use std::time::Instant;
 
+/// Actor disposition for ordinary external delivery, independent of storage.
+pub(in crate::host::async_runtime) enum ExternalActionCompletion {
+    Applied(bool),
+    RetainedAuditRefusal(crate::MezError),
+}
+
 /// Original producer reply retained while its transcript receipts are synced.
 pub(in crate::host::async_runtime) enum TranscriptReceiptReply {
     /// Startup transfer has no caller, but still gates the worker lane.
@@ -56,6 +62,11 @@ pub(in crate::host::async_runtime) enum TranscriptReceiptReply {
     TerminalLayoutTail(Box<super::super::actor::terminal_layout::TerminalLayoutPublication>),
     /// A settled asynchronous action or command result.
     Applied(oneshot::Sender<Result<bool>>, Result<bool>),
+    /// Ordinary external delivery, including a retained negative disposition.
+    ExternalAction(
+        oneshot::Sender<Result<ExternalActionCompletion>>,
+        Result<ExternalActionCompletion>,
+    ),
     /// Interactive terminal step whose transcript effects require a receipt.
     TerminalStep(
         oneshot::Sender<Result<AttachedClientStepApplication>>,
@@ -1506,8 +1517,8 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
     CompleteApprovedExternalAction {
         /// Worker result, including any MCP transport returning to actor ownership.
         outcome: RuntimeApprovedExternalActionOutcome,
-        /// Reports whether the active turn accepted the result.
-        reply: oneshot::Sender<Result<bool>>,
+        /// Reports application or exact retained refusal, not a durable ACK.
+        reply: oneshot::Sender<Result<ExternalActionCompletion>>,
     },
     /// Delivers the original budget exchange after the host observes its join.
     CompleteJoinedBudgetExternalAction {

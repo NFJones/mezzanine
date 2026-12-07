@@ -1646,10 +1646,15 @@ pub(crate) async fn execute_approved_external_action(
         }
         return Ok(None);
     }
-    let _accepted = tokio::select! {
+    let disposition = tokio::select! {
         biased;
         _ = cancellation.cancelled() => return Ok(None),
         result = handle.complete_approved_external_action(outcome) => result?,
+    };
+    use crate::host::async_runtime::actor_types::ExternalActionCompletion;
+    let _accepted = match disposition {
+        ExternalActionCompletion::Applied(accepted) => accepted,
+        ExternalActionCompletion::RetainedAuditRefusal(_cause) => return Ok(None),
     };
     #[cfg(test)]
     if _accepted && let Some(observer) = accepted_result_for_tests {

@@ -885,7 +885,10 @@ async fn joined_dialogue_actor_external_sibling_retains_attempt_and_original_res
             })
             .await
     );
-    assert!(receiver.await.unwrap().unwrap());
+    assert!(matches!(
+        receiver.await.unwrap().unwrap(),
+        crate::host::async_runtime::actor_types::ExternalActionCompletion::Applied(true)
+    ));
     actor
         .service
         .apply_peer_message_delivery_timer(crate::runtime::current_unix_millis(), 4)
@@ -1155,7 +1158,10 @@ async fn joined_dialogue_actor_coordination_external_completion_releases_capacit
             })
             .await
     );
-    assert!(receiver.await.unwrap().unwrap());
+    assert!(matches!(
+        receiver.await.unwrap().unwrap(),
+        crate::host::async_runtime::actor_types::ExternalActionCompletion::Applied(true)
+    ));
     assert_eq!(
         actor
             .service
@@ -1526,7 +1532,10 @@ async fn joined_dialogue_actor_fetch_result_reaches_next_inference_before_answer
             })
             .await
     );
-    assert!(receiver.await.unwrap().unwrap());
+    assert!(matches!(
+        receiver.await.unwrap().unwrap(),
+        crate::host::async_runtime::actor_types::ExternalActionCompletion::Applied(true)
+    ));
     assert!(
         actor
             .service

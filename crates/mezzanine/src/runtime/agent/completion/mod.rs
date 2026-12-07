@@ -598,6 +598,61 @@ impl RuntimeSessionService {
             });
     }
 
+    /// Separates a newly recorded, original MCP policy refusal from an
+    /// unqualified completion error. A refusal is not audit or archive acceptance.
+    pub(crate) fn complete_external_action_with_retained_refusal(
+        &mut self,
+        outcome: RuntimeApprovedExternalActionOutcome,
+    ) -> Result<(bool, Option<MezError>)> {
+        let key = (
+            outcome.turn_id.clone(),
+            outcome.action_id.clone(),
+            outcome.attempt.clone(),
+        );
+        // Capture eligibility before delivery. A duplicate or stale outcome
+        // cannot borrow a refusal retained by an earlier callback.
+        let original = self
+            .agent
+            .completion_settlements
+            .external
+            .get(&key)
+            .filter(|receipt| {
+                receipt.phase == ExternalCompletionPhase::Issued
+                    && receipt.budget_custody.is_none()
+                    && !receipt.staged_budget_claim
+            })
+            .and_then(|receipt| {
+                let group = self.agent.completion_settlements.groups.get(&key.0)?;
+                (group.group == receipt.owner.group && group.primary_failure.is_none())
+                    .then(|| group.identity.clone())
+            });
+        match self.complete_approved_external_action(outcome) {
+            Ok(applied) => Ok((applied, None)),
+            Err(error) => {
+                if let Some(original) = original
+                    && let Some(group) = self.agent.completion_settlements.groups.get(&key.0)
+                    && std::sync::Arc::ptr_eq(&original, &group.identity)
+                    && group
+                        .context_committed
+                        .contains(&(key.1.clone(), key.2.clone()))
+                    && let Some(receipt) = self.agent.completion_settlements.external.get(&key)
+                    && receipt.owner.group == group.group
+                    && receipt.phase == ExternalCompletionPhase::AuditPolicyRefused
+                    && receipt.failure.is_some()
+                    && let Some(first) = group.primary_failure.as_ref()
+                    && first.stage == ExternalCompletionPhase::AuditPolicyRefused.stage_name()
+                    && first.action_id.as_deref() == Some(key.1.as_str())
+                    && first.attempt.as_deref() == Some(key.2.as_str())
+                {
+                    // Keep the bounded group and canonical backing in their
+                    // existing slots; issued siblings still own their delivery.
+                    return Ok((false, Some((*first.error).clone())));
+                }
+                Err(error)
+            }
+        }
+    }
+
     /// The ordinary callback cannot substitute result bytes for a joined exchange.
     pub(super) fn external_completion_requires_join(
         &self,

@@ -408,6 +408,11 @@ impl AsyncRuntimeSessionActor {
                 let _ = sender.send(report);
                 None
             }
+            TranscriptReceiptReply::ExternalAction(sender, original) => {
+                let layout = publication.result;
+                let _ = sender.send(original.and_then(|value| layout.map(|_| value)));
+                None
+            }
             other => Some(other),
         };
         if let Some(control) = publication.control {
@@ -500,6 +505,7 @@ fn original_terminal_reply_error(reply: &TranscriptReceiptReply) -> Option<MezEr
         | TranscriptReceiptReply::TerminalStep(_, Err(error)) => Some(error.clone()),
         TranscriptReceiptReply::Control(_, result) => result.as_ref().as_ref().err().cloned(),
         TranscriptReceiptReply::Applied(_, Err(error))
+        | TranscriptReceiptReply::ExternalAction(_, Err(error))
         | TranscriptReceiptReply::EventError(_, error) => Some(error.clone()),
         _ => None,
     }

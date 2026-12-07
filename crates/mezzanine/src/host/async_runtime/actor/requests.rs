@@ -4431,29 +4431,51 @@ impl AsyncRuntimeSessionActor {
                 let _ = reply.send(result);
                 false
             }
-            request @ (AsyncRuntimeRequest::CompleteApprovedExternalAction { .. }
-            | AsyncRuntimeRequest::CompleteJoinedBudgetExternalAction { .. }) => {
+            AsyncRuntimeRequest::CompleteApprovedExternalAction { outcome, reply } => {
+                use crate::host::async_runtime::actor_types::ExternalActionCompletion;
                 let previous_lifecycle_state = self.service.lifecycle_state();
                 let previous_id = self.side_effect_routes.next_transcript_claim_id();
-                let (result, reply) = match request {
-                    AsyncRuntimeRequest::CompleteApprovedExternalAction { outcome, reply } => (
-                        self.service.complete_approved_external_action(outcome),
-                        reply,
-                    ),
-                    AsyncRuntimeRequest::CompleteJoinedBudgetExternalAction {
-                        key,
-                        custody,
-                        adopted,
-                        reply,
-                    } => {
-                        let result = self
-                            .service
-                            .complete_joined_budget_external_action(key, custody);
-                        let _ = adopted.send(());
-                        (result, reply)
+                let result = self
+                    .service
+                    .complete_external_action_with_retained_refusal(outcome);
+                self.dispatch_bookkeeping_candidates();
+                let result = result.and_then(|(applied, refusal)| {
+                    if let Some(error) = refusal {
+                        // Preserve the failed reducer's dispatch behavior. The
+                        // negative reply still passes through receipt admission.
+                        return Ok(ExternalActionCompletion::RetainedAuditRefusal(error));
                     }
-                    _ => unreachable!("matched external completion request"),
-                };
+                    self.queue_deferred_pane_io_side_effects_from_service()?;
+                    self.queue_pending_provider_dispatch_side_effects()?;
+                    Ok(ExternalActionCompletion::Applied(applied))
+                });
+                let should_notify = matches!(result, Ok(ExternalActionCompletion::Applied(_)));
+                if let Some(TranscriptReceiptReply::ExternalAction(reply, result)) = self
+                    .start_transcript_receipt_admission(
+                        previous_id,
+                        TranscriptReceiptReply::ExternalAction(reply, result),
+                    )
+                {
+                    let _ = reply.send(result);
+                }
+                if should_notify {
+                    self.notify_event_delivery();
+                }
+                self.notify_lifecycle_state_if_changed(previous_lifecycle_state);
+                false
+            }
+            AsyncRuntimeRequest::CompleteJoinedBudgetExternalAction {
+                key,
+                custody,
+                adopted,
+                reply,
+            } => {
+                let previous_lifecycle_state = self.service.lifecycle_state();
+                let previous_id = self.side_effect_routes.next_transcript_claim_id();
+                let result = self
+                    .service
+                    .complete_joined_budget_external_action(key, custody);
+                let _ = adopted.send(());
                 self.dispatch_bookkeeping_candidates();
                 let result = result.and_then(|applied| {
                     self.queue_deferred_pane_io_side_effects_from_service()?;
@@ -4931,6 +4953,11 @@ impl AsyncRuntimeSessionActor {
                             Some(error) if result.is_ok() => Err(error),
                             _ => result,
                         });
+                    }
+                    TranscriptReceiptReply::ExternalAction(sender, result) => {
+                        let _ = sender.send(
+                            result.and_then(|disposition| failure.map_or(Ok(disposition), Err)),
+                        );
                     }
                     TranscriptReceiptReply::TerminalStep(sender, result) => {
                         let _ = sender.send(match failure {
