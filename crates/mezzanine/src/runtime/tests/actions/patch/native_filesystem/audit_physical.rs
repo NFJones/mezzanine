@@ -196,6 +196,13 @@ async fn native_filesystem_audit_actual_worker_failure_cannot_replay_after_repai
         .unwrap_err();
     assert_eq!(first.message(), repeated.message());
     let fixture = actor.finish().await;
+    assert_eq!(
+        fixture
+            .service
+            .filesystem_completion_phase_for_tests(&attempt)
+            .unwrap(),
+        "filesystem_audit_physical_failed"
+    );
     assert!(Arc::ptr_eq(
         &raw,
         &fixture

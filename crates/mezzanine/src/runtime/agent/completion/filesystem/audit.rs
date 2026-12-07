@@ -312,7 +312,16 @@ impl RuntimeSessionService {
                 )?;
                 Ok(true)
             }
-            AuditAppendStatus::ReturnedFailure(error) | AuditAppendStatus::Failed(error) => {
+            AuditAppendStatus::ReturnedFailure(error) => {
+                // Assign provenance at the failing gate, while the original
+                // receipt has no previous error. This does not prove join.
+                self.filesystem_completion_phase(
+                    key,
+                    FilesystemCompletionPhase::AuditPhysicalFailed,
+                )?;
+                Err(error.with_context("native filesystem physical audit settlement"))
+            }
+            AuditAppendStatus::Failed(error) => {
                 Err(error.with_context("native filesystem physical audit settlement"))
             }
         }

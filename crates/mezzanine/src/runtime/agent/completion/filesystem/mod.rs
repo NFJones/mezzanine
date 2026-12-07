@@ -59,6 +59,8 @@ pub(super) enum FilesystemCompletionPhase {
     AuditNotRequired,
     /// Writer accepted this record; deferred physical persistence is separate.
     AuditAppendAccepted,
+    /// The original physical writer returned failure; no gate is accepted.
+    AuditPhysicalFailed,
     /// Exact original receipt proves the qualified physical append completed.
     AuditPhysicalAccepted,
     /// Immutable native display source remains owned across optional install failure.
@@ -83,6 +85,7 @@ impl FilesystemCompletionPhase {
             Self::AuditEntered => "filesystem_audit_entered",
             Self::AuditNotRequired => "filesystem_audit_not_required",
             Self::AuditAppendAccepted => "filesystem_audit_append_accepted",
+            Self::AuditPhysicalFailed => "filesystem_audit_physical_failed",
             Self::AuditPhysicalAccepted => "filesystem_audit_physical_accepted",
             Self::PublicationHeld => "filesystem_publication_held",
             Self::PublicationAccepted => "filesystem_publication_accepted",
