@@ -164,3 +164,99 @@ fn legacy_interruption_qualification_requires_exact_committed_arrival() {
         assert!(read(&[altered]).is_err());
     }
 }
+
+/// A committed direct write has no row-image index to rescue a missing row.
+/// A successor must reject its disappearance before and after preparation.
+#[test]
+fn replay_publication_requires_captured_committed_interruption() {
+    const CID: &str = "conversation-a";
+    let fixture = Fixture::new();
+    let first = proposal(&fixture, &source(), None, "original head");
+    let parent = fixture.store.publish_replay_epoch(&first).unwrap();
+    let block = interrupted_turn_context_block("original prompt", "stopped", &[]);
+    let record = mez_agent::ContextBlockRecord::allocate(&block).unwrap();
+    let row = TranscriptEntry {
+        conversation_id: CID.into(),
+        sequence: 1,
+        created_at_unix_seconds: 1,
+        role: TranscriptRole::System,
+        turn_id: "stopped-turn".into(),
+        agent_id: "original-agent".into(),
+        pane_id: "original-pane".into(),
+        content: TranscriptContextRecord::new(
+            TranscriptContextEvent::InterruptedTurn {
+                event_sequence: None,
+                prompt: "original prompt".into(),
+                reason: "stopped".into(),
+                evidence: Vec::new(),
+            },
+            record,
+            None,
+        )
+        .unwrap()
+        .to_transcript_content()
+        .unwrap(),
+    };
+    fixture
+        .store
+        .append_many(std::slice::from_ref(&row))
+        .unwrap();
+    let snapshot = fixture
+        .store
+        .conversation_replay_snapshot(CID, &[], |_| None)
+        .unwrap()
+        .replay
+        .unwrap();
+    assert!(snapshot.is_committed_legacy_interruption(&row));
+    let (_, owner) = fixture.load();
+    let mut context = owner.into_owned_context();
+    context
+        .append_imported_replay_arrivals(vec![block], &[(0, record)], &[], &[])
+        .unwrap();
+    let mut owner =
+        ReplayEpochContext::from_owned_context(ReplayConversationId::new(CID).unwrap(), context)
+            .unwrap();
+    owner
+        .append_fact("later evidence", "eligible successor source")
+        .unwrap();
+    let prepare = || {
+        fixture.store.prepare_replay_epoch(
+            origin().capture(Some(&snapshot)),
+            CID,
+            Some(parent.identity().clone()),
+            &owner,
+            plan(&owner),
+            ReplayHeadPublication::Summary("successor".into()),
+        )
+    };
+
+    // Mutate only this generated fixture's archive. Restore the same bytes
+    // before retry so the success control uses the exact original proposal.
+    let path = fixture.store.transcript_path(CID).unwrap();
+    let original = fs::read(&path).unwrap();
+    fs::write(&path, []).unwrap();
+    let preparation = prepare();
+    fs::write(&path, &original).unwrap();
+    assert!(
+        preparation
+            .unwrap_err()
+            .message()
+            .contains("captured committed interruption row is missing")
+    );
+
+    let successor = prepare().unwrap();
+    fs::write(&path, []).unwrap();
+    let publication = fixture.store.publish_replay_epoch(&successor);
+    assert_eq!(&fixture.load().0, parent.identity());
+    fs::write(&path, &original).unwrap();
+    assert!(
+        publication
+            .unwrap_err()
+            .message()
+            .contains("captured committed interruption row is missing")
+    );
+
+    let committed = fixture.store.publish_replay_epoch(&successor).unwrap();
+    assert_eq!(&fixture.load().0, committed.identity());
+    assert_eq!(fs::read(&path).unwrap(), original);
+}

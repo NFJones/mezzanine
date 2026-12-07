@@ -312,6 +312,8 @@ impl ArchiveCapture {
     pub(super) fn validate_raw_capture(
         rows: &[TranscriptEntry],
         captured: &[TranscriptEntry],
+        required_committed: &BTreeSet<u64>,
+        sealed_through: u64,
     ) -> Result<()> {
         if captured.is_empty() {
             return Ok(());
@@ -332,6 +334,14 @@ impl ArchiveCapture {
                 .binary_search_by_key(&row.sequence, |actual| actual.sequence)
                 .ok()
                 .map(|index| &rows[index]);
+            // Publication has already verified any sealed prefix byte for
+            // byte. Outside it, absence is valid only for pending captures.
+            if row.sequence > sealed_through
+                && required_committed.contains(&row.sequence)
+                && placed.is_none()
+            {
+                return Err(invalid("captured committed interruption row is missing"));
+            }
             if placed.is_some_and(|actual| actual != row)
                 || by_occurrence
                     .get(&record.record().occurrence_id())

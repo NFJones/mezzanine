@@ -295,6 +295,7 @@ struct OriginalSourceBacking {
     legacy_raw: Option<ReplayRawHistorySource>,
     inherited: Vec<escrow::EscrowOccurrence>,
     arrivals: Vec<mez_agent::TranscriptEntry>,
+    committed_legacy_interruptions: BTreeSet<u64>,
     archive: cursor::ArchiveCapture,
 }
 
@@ -783,6 +784,10 @@ impl AgentTranscriptStore {
             || capture.raw_rows.to_vec(),
             |capture| capture.arrivals.clone(),
         );
+        let committed_legacy_interruptions =
+            capture.history.map_or_else(BTreeSet::new, |history| {
+                history.committed_legacy_interruptions.clone()
+            });
         if !capture.continued_rows.is_empty() {
             let mut by_slot = BTreeMap::new();
             for row in arrivals
@@ -814,7 +819,12 @@ impl AgentTranscriptStore {
                 .and_then(|current| current.manifest.archive_cut.as_ref())
                 .or_else(|| legacy.as_ref().map(|(_, cut)| cut)),
             |rows, indexed| {
-                cursor::ArchiveCapture::validate_raw_capture(rows, &arrivals)?;
+                cursor::ArchiveCapture::validate_raw_capture(
+                    rows,
+                    &arrivals,
+                    &committed_legacy_interruptions,
+                    0,
+                )?;
                 if let Some(ids) = capture.continued_occurrences.filter(|ids| !ids.is_empty()) {
                     escrow::recover_continued_rows(
                         inherited,
@@ -852,6 +862,7 @@ impl AgentTranscriptStore {
                 legacy_raw: capture.legacy_raw.cloned(),
                 inherited: inherited.to_vec(),
                 arrivals,
+                committed_legacy_interruptions,
                 archive,
             },
         )
@@ -1297,7 +1308,12 @@ impl AgentTranscriptStore {
             }
             Err(error) => return Err(error),
         };
-        cursor::ArchiveCapture::validate_raw_capture(&rows, &proposal.backing.arrivals)?;
+        cursor::ArchiveCapture::validate_raw_capture(
+            &rows,
+            &proposal.backing.arrivals,
+            &proposal.backing.committed_legacy_interruptions,
+            proposal.backing.archive.cut.through_sequence(),
+        )?;
         let execution_sources = self.indexed_execution_sources_locked(
             &manifest.conversation_id,
             &rows,
