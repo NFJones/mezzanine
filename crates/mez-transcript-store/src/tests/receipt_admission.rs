@@ -1336,6 +1336,86 @@ fn accounted_commit_preserves_late_placement_destination() {
     assert!(remaining.unwrap().is_empty());
 }
 
+/// An equivalent SQLite image is not the file this commit initialized.
+#[test]
+fn accounted_commit_preserves_replaced_placement_staging_image() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let root = temp_root("accounted-replaced-placement-stage");
+    let store = AgentTranscriptStore::new(&root);
+    let row = entry("conversation-b", 1, TranscriptRole::User);
+    let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+    let conversation = batch.conversation_id();
+    store.accept_transcript_append_receipt(&batch, 1).unwrap();
+    let raw = store.transcript_path(conversation).unwrap();
+    let staging = raw.with_file_name(".row-origins.sqlite3.new");
+    let saved = raw.with_file_name("saved-stage");
+    let placement = raw.with_file_name("row-origins.sqlite3");
+    let receipts = fs::read_dir(root.join(".append-receipts"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    assert_eq!(receipts.len(), 1);
+    let receipt = &receipts[0];
+    let receipt_bytes = fs::read(receipt).unwrap();
+
+    let (observed, entered) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    *store.row_origins_publication_barrier.lock().unwrap() =
+        Some(crate::types::ArchiveRecoveryReadBarrier { observed, resume });
+    let writer = thread::spawn({
+        let store = store.clone();
+        let batch = batch.clone();
+        move || store.commit_accounted_transcript_batch(&batch, 1)
+    });
+    let reached = entered.recv_timeout(Duration::from_secs(5));
+    let installed = reached.is_ok().then(|| -> std::io::Result<_> {
+        fs::rename(&staging, &saved)?;
+        let image = fs::read(&saved)?;
+        fs::write(&staging, &image)?;
+        fs::set_permissions(&staging, fs::Permissions::from_mode(0o640))?;
+        Ok((fs::metadata(&staging)?, image))
+    });
+    let released = release.send(());
+    let refused = writer.join().unwrap();
+
+    let after = fs::metadata(&staging);
+    let staged_bytes = fs::read(&staging);
+    let original_bytes = fs::read(&saved);
+    let payload_exists = raw.exists() || placement.exists();
+    let held = fs::read(receipt);
+    let recovered = if !payload_exists && after.is_ok() && saved.exists() {
+        fs::rename(&saved, &staging).unwrap();
+        Some(store.commit_accounted_transcript_batch(&batch, 1))
+    } else {
+        None
+    };
+    let rows = store.inspect(conversation);
+    let remaining = store.pending_append_receipts();
+    fs::remove_dir_all(root).unwrap();
+
+    reached.expect("commit did not reach placement publication");
+    let (installed, image) = installed.unwrap().unwrap();
+    released.unwrap();
+    let after = after.expect("commit moved the replacement staging image");
+    assert_eq!(
+        (after.dev(), after.ino()),
+        (installed.dev(), installed.ino())
+    );
+    assert_eq!(after.mode() & 0o777, 0o640);
+    assert_eq!(staged_bytes.unwrap(), image);
+    assert_eq!(original_bytes.unwrap(), image);
+    assert!(!payload_exists);
+    assert_eq!(held.unwrap(), receipt_bytes);
+    assert_eq!(
+        refused.unwrap_err().kind(),
+        crate::TranscriptStoreErrorKind::Conflict
+    );
+    assert!(recovered.unwrap().unwrap() > 0);
+    assert_eq!(rows.unwrap(), vec![row]);
+    assert!(remaining.unwrap().is_empty());
+}
+
 /// A staging entry created after cleanup cannot be reused by the running commit.
 #[test]
 fn accounted_commit_preserves_late_placement_staging_entry() {

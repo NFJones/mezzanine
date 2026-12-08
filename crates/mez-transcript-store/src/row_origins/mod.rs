@@ -58,7 +58,7 @@ fn discard_interrupted_row_origins_staging(path: &Path) -> Result<()> {
 
 /// Creates a private file without truncating an entry that appears after
 /// cleanup. SQLite still opens the name separately.
-fn create_row_origins_staging(path: &Path) -> Result<()> {
+fn create_row_origins_staging(path: &Path) -> Result<fs::File> {
     let file = match fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -74,6 +74,48 @@ fn create_row_origins_staging(path: &Path) -> Result<()> {
         Err(error) => return Err(error.into()),
     };
     file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    Ok(file)
+}
+
+/// Checks whether a name still selects the file created for initialization.
+/// This is not an atomic rename precondition or a binding to SQLite's VFS.
+fn check_initialized_row_origins_name(path: &Path, file: &fs::File) -> Result<()> {
+    let changed = || {
+        TranscriptStoreError::conflict("transcript row origins file changed during initialization")
+    };
+    let named = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(changed()),
+        Err(error) => return Err(error.into()),
+    };
+    let opened = file.metadata()?;
+    if !named.is_file()
+        || named.nlink() != 1
+        || opened.nlink() != 1
+        || (named.dev(), named.ino()) != (opened.dev(), opened.ino())
+    {
+        return Err(changed());
+    }
+    Ok(())
+}
+
+/// Checks the directory name separately from the staging file's identity.
+/// The directory descriptor anchors rename and sync, not SQLite's opens.
+fn check_row_origins_directory(path: &Path, directory: &fs::File) -> Result<()> {
+    let changed = || {
+        TranscriptStoreError::conflict(
+            "transcript row origins directory changed during initialization",
+        )
+    };
+    let named = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(changed()),
+        Err(error) => return Err(error.into()),
+    };
+    let opened = directory.metadata()?;
+    if !named.is_dir() || (named.dev(), named.ino()) != (opened.dev(), opened.ino()) {
+        return Err(changed());
+    }
     Ok(())
 }
 
@@ -121,12 +163,24 @@ impl AgentTranscriptStore {
     pub(super) fn open_row_origins_locked(&self, conversation: &str) -> Result<Connection> {
         let directory = self.row_origins_directory_locked(conversation)?;
         let path = directory.join(FILE_NAME);
-        if !path.exists() {
+        let published = if !path.exists() {
             if self.row_origins_required_locked(conversation)? {
                 return Err(TranscriptStoreError::invalid_state(
                     "required transcript row origins are missing",
                 ));
             }
+            let parent = fs::File::from(
+                rustix::fs::open(
+                    &directory,
+                    rustix::fs::OFlags::RDONLY
+                        | rustix::fs::OFlags::DIRECTORY
+                        | rustix::fs::OFlags::NOFOLLOW
+                        | rustix::fs::OFlags::CLOEXEC,
+                    rustix::fs::Mode::empty(),
+                )
+                .map_err(std::io::Error::from)?,
+            );
+            check_row_origins_directory(&directory, &parent)?;
             let temporary = directory.join(STAGING_FILE_NAME);
             discard_interrupted_row_origins_staging(&temporary)?;
             #[cfg(test)]
@@ -140,11 +194,15 @@ impl AgentTranscriptStore {
                         .unwrap();
                 }
             }
-            create_row_origins_staging(&temporary)?;
+            let staging = create_row_origins_staging(&temporary)?;
+            check_row_origins_directory(&directory, &parent)?;
+            check_initialized_row_origins_name(&temporary, &staging)?;
             let connection = Connection::open_with_flags(
                 &temporary,
                 OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?;
+            check_row_origins_directory(&directory, &parent)?;
+            check_initialized_row_origins_name(&temporary, &staging)?;
             connection.execute_batch(
                 "PRAGMA synchronous=FULL;
                  BEGIN IMMEDIATE;
@@ -172,11 +230,13 @@ impl AgentTranscriptStore {
             // The live name may have appeared while SQLite built the staging
             // image. Keep that entry and leave staging for the existing retry
             // path rather than silently replacing the live database.
+            check_row_origins_directory(&directory, &parent)?;
+            check_initialized_row_origins_name(&temporary, &staging)?;
             match rustix::fs::renameat_with(
-                rustix::fs::CWD,
-                &temporary,
-                rustix::fs::CWD,
-                &path,
+                &parent,
+                STAGING_FILE_NAME,
+                &parent,
+                FILE_NAME,
                 rustix::fs::RenameFlags::NOREPLACE,
             ) {
                 Ok(()) => {}
@@ -187,12 +247,21 @@ impl AgentTranscriptStore {
                 }
                 Err(error) => return Err(std::io::Error::from(error).into()),
             }
-            fs::File::open(&directory)?.sync_all()?;
-        }
+            parent.sync_all()?;
+            check_row_origins_directory(&directory, &parent)?;
+            check_initialized_row_origins_name(&path, &staging)?;
+            Some((parent, staging))
+        } else {
+            None
+        };
         let connection = Connection::open_with_flags(
             &path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
+        if let Some((parent, staging)) = published {
+            check_row_origins_directory(&directory, &parent)?;
+            check_initialized_row_origins_name(&path, &staging)?;
+        }
         let version: u32 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if !matches!(version, 1..=5) {
             return Err(TranscriptStoreError::invalid_state(
