@@ -23,6 +23,121 @@ fn runtime_mcp_completion_audit_refusal_retains_original_source() {
     run_completion_audit_refusal_case(CompletionAuditCase::DisabledPolicyCustody);
 }
 
+/// Stop enters original-owner retirement but cannot discard the required failure
+/// or rerun the already completed external call.
+#[test]
+fn runtime_mcp_completion_audit_refusal_survives_live_stop() {
+    let mut body = heap_pinned_live_stop_after_audit_refusal();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(body.as_mut());
+}
+
+#[inline(never)]
+fn heap_pinned_live_stop_after_audit_refusal()
+-> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> {
+    Box::pin(live_stop_after_audit_refusal())
+}
+
+async fn live_stop_after_audit_refusal() {
+    use crate::security::audit::{AuditConfig, AuditLog};
+    use std::time::Duration;
+
+    let (root, mut service, dispatch) = Box::pin(claim_counted_fixture_call()).await;
+    let turn = dispatch.turn.clone();
+    let action_id = dispatch.action.id.clone();
+    let (_, group) = service
+        .completion_source_group_for_tests(&turn.turn_id)
+        .unwrap();
+    let primary = service.session().layout_owner_client_id().unwrap().clone();
+    let audit_path = root.join("stop-audit.jsonl");
+    let writer = AuditLog::new(AuditConfig {
+        enabled: false,
+        required: true,
+        path: audit_path.clone(),
+        hash_chain: true,
+    });
+    let original_refusal = writer.required_disabled_refusal().unwrap();
+    service.set_audit_log(writer);
+    let (handle, actor) =
+        AsyncRuntimeSessionActor::new(service, AsyncRuntimeActorConfig::default()).unwrap();
+    let client = async {
+        let outcome = execute_approved_external_action(handle.clone(), dispatch).await;
+        let stop = handle
+            .execute_agent_shell_command(primary, "/stop".into())
+            .await;
+        let state = handle.lifecycle_state().await;
+        handle.shutdown().await.unwrap();
+        (outcome, stop, state)
+    };
+    let ((outcome, stop, state), mut exit) = tokio::time::timeout(Duration::from_secs(12), async {
+        tokio::join!(client, actor.run())
+    })
+    .await
+    .expect("external completion, Stop, and actor shutdown must finish");
+    let retained = exit
+        .service
+        .original_completion_source_for_tests(&turn.turn_id, &group);
+    let failures = exit
+        .service
+        .completion_required_failures_for_tests(&turn.turn_id);
+    let pending = exit.service.agent_provider_task_is_pending(&turn.turn_id);
+    let calls = fs::read_to_string(root.join("calls"));
+    let audit_written = audit_path.exists();
+    exit.service.terminate_all_pane_processes().unwrap();
+    drop(exit);
+    fs::remove_dir_all(root).unwrap();
+
+    assert!(outcome.unwrap().is_none());
+    assert_eq!(state.unwrap(), RuntimeLifecycleState::Running);
+    assert!(!pending);
+    assert!(!audit_written);
+    assert_eq!(calls.unwrap().lines().count(), 1);
+    let (execution, context, cause) = retained.expect("Stop must retain the original group");
+    let cause = cause.unwrap();
+    assert_eq!(cause.kind(), original_refusal.kind());
+    assert_eq!(cause.message(), original_refusal.message());
+    let stop: serde_json::Value = serde_json::from_str(&stop.unwrap()).unwrap();
+    assert_eq!(stop["pane_id"], turn.pane_id);
+    assert_eq!(stop["command"], "stop");
+    assert_eq!(stop["kind"], "display");
+    assert!(stop["turn"].is_null());
+    assert_eq!(
+        stop["body"],
+        format!(
+            "agent command error: {} (forbidden)",
+            original_refusal.message()
+        )
+    );
+    assert_eq!(failures.first().unwrap().0, "external_audit_policy_refused");
+    let result = execution
+        .action_results
+        .iter()
+        .find(|result| result.action_id == action_id)
+        .unwrap();
+    assert_eq!(result.status, ActionStatus::Succeeded);
+    assert!(result.content_text().contains("hello from mcp"));
+    let label = format!("action result {action_id}");
+    let results = context
+        .chronology()
+        .iter()
+        .filter(|event| {
+            event
+                .execution_group_id()
+                .is_some_and(|id| id.as_str() == group)
+                && event.block().source == mez_agent::context::ContextSourceKind::ActionResult
+                && event.block().label == label
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(results.len(), 1);
+    assert_eq!(
+        results[0].block().content,
+        mez_agent::action_result_context_content(result)
+    );
+}
+
 /// An enabled writer enters append before its file-open error. That error
 /// must not become a pre-append policy refusal or allow provider continuation.
 #[test]
