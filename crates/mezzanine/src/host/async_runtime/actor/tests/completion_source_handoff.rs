@@ -840,6 +840,13 @@ fn ordinary_mcp_receipt_recovery_reconciles_a_durable_partial_append() {
     run_mcp_receipt_case(false, McpAppendFault::AfterFirstRow);
 }
 
+/// Startup can recover the exact synced receipt without the original actor or
+/// a repeat of the MCP exchange. This is disk recovery, not live continuation.
+#[test]
+fn ordinary_mcp_synced_receipt_survives_loss_of_actor_ownership() {
+    run_mcp_receipt_case(false, McpAppendFault::ReopenBeforeWrite);
+}
+
 /// A persistent write fault must leave the original archive unavailable, not spin.
 #[test]
 fn ordinary_mcp_archive_stops_automatic_retries_after_exhaustion() {
@@ -851,6 +858,7 @@ enum McpAppendFault {
     None,
     BeforeWrite,
     AfterFirstRow,
+    ReopenBeforeWrite,
     Persistent,
 }
 
@@ -912,6 +920,8 @@ async fn mcp_receipt_case(rebind: bool, fault: McpAppendFault) {
     assert_eq!(calls(), 1);
 
     let (handle, mut actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+    let history_workers = (fault == McpAppendFault::ReopenBeforeWrite)
+        .then(|| actor.retain_history_workers_for_tests());
     let (reply, completed) = tokio::sync::oneshot::channel();
     Box::pin(
         actor
@@ -1114,6 +1124,41 @@ async fn mcp_receipt_case(rebind: bool, fault: McpAppendFault) {
             .has_ready_transcript_append_for_tests(64, &|row| row == &suffix[0])
     );
     assert!(actor.service.pending_agent_provider_tasks().is_empty());
+
+    if let Some(workers) = history_workers {
+        actor.service.terminate_all_pane_processes().unwrap();
+        drop(actor);
+        drop(handle);
+        tokio::time::timeout(Duration::from_secs(5), workers.join())
+            .await
+            .expect("original history workers must retire before reopening")
+            .unwrap();
+        drop(store);
+
+        let reopened = crate::storage::transcript::AgentTranscriptStore::new(store_root);
+        assert_eq!(fs::read(&path).unwrap(), prefix_bytes);
+        assert_eq!(
+            reopened.pending_append_receipts().unwrap(),
+            vec![suffix.clone()]
+        );
+        let required =
+            std::collections::BTreeMap::from([(cid.as_str(), suffix.last().unwrap().sequence)]);
+        let expected = [prefix, suffix].concat();
+        for _ in 0..2 {
+            assert!(
+                reopened
+                    .recover_append_receipts_for_startup(&required, Default::default())
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(reopened.inspect(cid).unwrap(), expected);
+            assert!(fs::read(&path).unwrap().starts_with(&prefix_bytes));
+            assert!(reopened.pending_append_receipts().unwrap().is_empty());
+            assert!(!receipt.exists());
+            assert_eq!(calls(), 1);
+        }
+        return;
+    }
 
     let persistent_fault = fault == McpAppendFault::Persistent;
     let writer = async {
