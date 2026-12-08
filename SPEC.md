@@ -14248,7 +14248,9 @@ permit its replacement before observed join. Stale unstarted work MUST have its
 start admission closed before replacement. Only a joined genuine seal bound to
 the exact original source and producer allocation may satisfy saved storage;
 matching paths, counts, attempts or generic completion notifications cannot.
-Waiting reads MAY be explicitly rechecked; success and failure MUST be cached.
+Waiting reads MAY be explicitly rechecked at a bounded rate per verifier;
+success and failure MUST be cached. A writer reply is not required to recheck
+the physical prefix after the cooldown.
 Original no-save policy MUST remain distinct from a physical synchronization.
 Physical acceptance MUST NOT itself release raw outcomes, producers or groups.
 

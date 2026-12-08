@@ -126,10 +126,19 @@ async fn native_filesystem_physical_archive_requires_real_writer_and_root_join()
     persist(&actor).await;
     assert_eq!(store.inspect(&conversation).unwrap(), expected_rows);
     assert!(store.pending_append_receipts().unwrap().is_empty());
-    let settled = seal_joined_native_filesystem_archive(&actor.handle, &producer)
-        .await
-        .unwrap()
-        .unwrap();
+    let settled = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(settled) = seal_joined_native_filesystem_archive(&actor.handle, &producer)
+                .await
+                .unwrap()
+            {
+                break settled;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
     assert!(receipt.observed().unwrap().unwrap());
     assert!(
         actor

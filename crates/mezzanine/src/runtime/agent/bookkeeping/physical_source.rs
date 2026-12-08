@@ -11,6 +11,12 @@ use super::*;
 use crate::storage::transcript::{TranscriptPrefixExpectation, TranscriptPrefixSeal};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::time::Instant;
+
+/// A monitor tick is not evidence of storage progress. Leave room for the
+/// writer to settle the receipt without making its reply a verification gate.
+const WAITING_RECHECK_INTERVAL: Duration = Duration::from_millis(250);
 
 /// No actor state or caller-supplied success value crosses into this worker.
 #[derive(Clone)]
@@ -43,7 +49,10 @@ enum PhysicalWorker {
     /// Immutable work executes while this actual handle remains owned here.
     Running(tokio::task::JoinHandle<Result<Option<TranscriptPrefixSeal>>>),
     /// Result is retained after actual join, including pending dependencies.
-    Joined(Result<Option<TranscriptPrefixSeal>>),
+    Joined {
+        result: Result<Option<TranscriptPrefixSeal>>,
+        recheck_after: Instant,
+    },
 }
 
 /// Short synchronous start/replacement fence, never held over I/O or await.
@@ -109,8 +118,8 @@ impl RuntimeTranscriptPrefixReceipt {
         self.run(false).await
     }
 
-    /// Explicitly retries only a joined Waiting read, never a failed or verified
-    /// synchronization. One actual worker remains the finite concurrency bound.
+    /// Retries only a joined Waiting read after its cooldown, never a failed
+    /// or verified synchronization. Does not wait for the cooldown to expire.
     pub(crate) async fn recheck(&self) -> Result<Option<TranscriptPrefixSeal>> {
         self.run(true).await
     }
@@ -131,7 +140,7 @@ impl RuntimeTranscriptPrefixReceipt {
     pub(crate) fn observed(&self) -> Option<Result<bool>> {
         let worker = self.0.worker.try_lock().ok()?;
         match &*worker {
-            PhysicalWorker::Joined(result) => Some(result.clone().and_then(|seal| {
+            PhysicalWorker::Joined { result, .. } => Some(result.clone().and_then(|seal| {
                 if let Some(seal) = seal {
                     let work =
                         self.0.work.lock().map_err(|_| {
@@ -153,7 +162,9 @@ impl RuntimeTranscriptPrefixReceipt {
     async fn run(&self, recheck: bool) -> Result<Option<TranscriptPrefixSeal>> {
         let mut worker = self.0.worker.lock().await;
         let start = matches!(*worker, PhysicalWorker::Unstarted)
-            || (recheck && matches!(*worker, PhysicalWorker::Joined(Ok(None))));
+            || (recheck
+                && matches!(*worker, PhysicalWorker::Joined { result: Ok(None), recheck_after }
+                    if Instant::now() >= recheck_after));
         if start {
             let admission = &mut *self
                 .0
@@ -162,7 +173,7 @@ impl RuntimeTranscriptPrefixReceipt {
                 .map_err(|_| MezError::invalid_state("physical source admission poisoned"))?;
             if admission.closed {
                 return match &*worker {
-                    PhysicalWorker::Joined(result) => result.clone(),
+                    PhysicalWorker::Joined { result, .. } => result.clone(),
                     _ => Ok(None),
                 };
             }
@@ -203,11 +214,14 @@ impl RuntimeTranscriptPrefixReceipt {
                     })
                 })
                 .and_then(|result| result);
-            *worker = PhysicalWorker::Joined(joined);
+            *worker = PhysicalWorker::Joined {
+                result: joined,
+                recheck_after: Instant::now() + WAITING_RECHECK_INTERVAL,
+            };
             self.0.joined.store(true, Ordering::Release);
         }
         match &*worker {
-            PhysicalWorker::Joined(result) => result.clone(),
+            PhysicalWorker::Joined { result, .. } => result.clone(),
             _ => Ok(None),
         }
     }
@@ -291,9 +305,9 @@ mod tests {
         }
     }
 
-    /// Waiting is cached until explicit recheck. A closed stale unstarted owner
-    /// cannot begin I/O even if its original physical dependencies later arrive.
-    #[tokio::test]
+    /// Waiting is cached through cooldown even when the rows become available.
+    /// A closed stale owner cannot begin I/O after its dependencies arrive.
+    #[tokio::test(start_paused = true)]
     async fn physical_worker_waiting_recheck_and_stale_start() {
         let fixture = Fixture::new();
         let receipt = fixture.receipt();
@@ -303,6 +317,10 @@ mod tests {
         assert!(!receipt.observed().unwrap().unwrap());
         fixture.store.append(&fixture.row).unwrap();
         assert!(receipt.observe().await.unwrap().is_none());
+        assert!(receipt.recheck().await.unwrap().is_none());
+        tokio::time::advance(WAITING_RECHECK_INTERVAL - Duration::from_millis(1)).await;
+        assert!(receipt.recheck().await.unwrap().is_none());
+        tokio::time::advance(Duration::from_millis(1)).await;
         assert!(receipt.recheck().await.unwrap().is_some());
         assert!(receipt.observed().unwrap().unwrap());
         assert!(stale.observe().await.unwrap().is_none());
