@@ -654,17 +654,23 @@ pub(super) async fn next_completion(actor: &mut AsyncRuntimeSessionActor) -> Asy
 /// A completed MCP exchange must not be repeated to recover its archive receipt.
 #[test]
 fn ordinary_mcp_completion_recovers_original_archive_receipt() {
-    run_mcp_receipt_case(false);
+    run_mcp_receipt_case(false, false);
 }
 
 /// Recovery belongs to the original archive, not to the pane's current binding.
 #[test]
 fn ordinary_mcp_receipt_recovery_preserves_original_archive_after_rebind() {
-    run_mcp_receipt_case(true);
+    run_mcp_receipt_case(true, false);
 }
 
-fn run_mcp_receipt_case(rebind: bool) {
-    let mut body = heap_pinned_mcp_receipt_case(rebind);
+/// A synced receipt must still fence inference through a failed physical append.
+#[test]
+fn ordinary_mcp_receipt_recovery_retries_the_original_physical_append() {
+    run_mcp_receipt_case(false, true);
+}
+
+fn run_mcp_receipt_case(rebind: bool, fail_append: bool) {
+    let mut body = heap_pinned_mcp_receipt_case(rebind, fail_append);
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -675,24 +681,24 @@ fn run_mcp_receipt_case(rebind: bool) {
 #[inline(never)]
 fn heap_pinned_mcp_receipt_case(
     rebind: bool,
+    fail_append: bool,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> {
-    Box::pin(mcp_receipt_case(rebind))
+    Box::pin(mcp_receipt_case(rebind, fail_append))
 }
 
-async fn mcp_receipt_case(rebind: bool) {
+async fn mcp_receipt_case(rebind: bool, fail_append: bool) {
     use crate::host::async_runtime::{
         AsyncRuntimeSideEffectServiceConfig, run_async_persistence_side_effect_service,
     };
     use crate::protocol::event::{EventAudience, EventKind};
     use crate::runtime::{claim_counted_mcp_archive_fixture, execute_counted_fixture_call};
-    use crate::storage::transcript::AgentTranscriptStore;
     use mez_agent::transcript::{TranscriptContextEvent, TranscriptContextRecord, TranscriptRole};
     use std::{fs, time::Duration};
 
     let (root, service, dispatch) = Box::pin(claim_counted_mcp_archive_fixture()).await;
     let root = FixtureRoot(root);
     let store_root = root.0.join("transcripts");
-    let store = AgentTranscriptStore::new(store_root.clone());
+    let store = service.agent_transcript_store().unwrap().clone();
     let turn = dispatch.turn.clone();
     let cid = &turn.conversation_id;
     let path = store.transcript_path(cid).unwrap();
@@ -925,6 +931,53 @@ async fn mcp_receipt_case(rebind: bool) {
     assert!(actor.service.pending_agent_provider_tasks().is_empty());
 
     let writer = async {
+        if fail_append {
+            // The writer tries the same receipt twice in one physical dispatch.
+            store.fail_transcript_append_attempts(2);
+            let refused = run_async_persistence_side_effect_service(
+                &handle,
+                AsyncRuntimeSideEffectServiceConfig {
+                    max_polls: 1,
+                    ..Default::default()
+                },
+                |_, _| false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(refused.failed, 1);
+            assert_eq!(refused.applied_events, 1);
+            assert_eq!(fs::read(&path).unwrap(), prefix_bytes);
+            assert_eq!(
+                store.pending_append_receipts().unwrap(),
+                vec![suffix.clone()]
+            );
+            assert!(receipt.is_file());
+            assert!(
+                handle
+                    .owns_transcript_claim_for_tests(batch.clone(), path.clone())
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                handle
+                    .provider_turn_state_and_ownership_for_tests(&turn.turn_id)
+                    .await
+                    .unwrap()
+                    .1,
+                (true, false)
+            );
+            assert!(
+                handle
+                    .pending_agent_provider_tasks()
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(handle.drain_agent_provider_dispatch_side_effects(64).await.unwrap().iter().all(|effect| {
+                !matches!(effect, RuntimeSideEffect::DispatchAgentProvider { turn_id, .. } if turn_id == &turn.turn_id)
+            }));
+            assert_eq!(calls(), 1);
+        }
         let report = run_async_persistence_side_effect_service(
             &handle,
             AsyncRuntimeSideEffectServiceConfig::default(),
