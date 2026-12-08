@@ -403,11 +403,20 @@ async fn async_control_prompt_config_change_rejects_late_history() {
     }
 }
 
+/// A disk-only trust change must invalidate the original worker's history.
+#[tokio::test(flavor = "current_thread")]
+async fn async_control_prompt_disk_trust_revocation_rejects_late_history() {
+    for snapshots in [false, true] {
+        qualify_prompt_history_worker(true, snapshots, HeldPromptChange::TrustRevocation).await;
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HeldPromptChange {
     None,
     StopAndRebind,
     Config,
+    TrustRevocation,
 }
 
 /// Diagnostic timing only: there is no wall-clock performance threshold.
@@ -428,6 +437,7 @@ async fn qualify_prompt_history_worker_with_archive(
     change: HeldPromptChange,
     rows: u64,
 ) {
+    use crate::security::project::{ProjectTrustStore, TrustDecision};
     use futures_util::FutureExt;
 
     let started = StdArc::new(tokio::sync::Notify::new());
@@ -446,6 +456,19 @@ async fn qualify_prompt_history_worker_with_archive(
     service
         .start_initial_pane_process(Some("cat >/dev/null"))
         .unwrap();
+    let trust_fixture = (change == HeldPromptChange::TrustRevocation).then(|| {
+        let project = transcript_root.join("project");
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        let path = transcript_root.join("trust.json");
+        let mut trusted = ProjectTrustStore::default();
+        trusted
+            .decide(project.clone(), TrustDecision::Trusted, None)
+            .unwrap();
+        trusted.save_to_file(&path).unwrap();
+        service.set_project_trust_store(trusted.clone(), Some(path.clone()));
+        service.set_pane_current_working_directory("%1", project.clone());
+        (project, path, trusted)
+    });
     let conversation = service
         .agent_shell_store_mut()
         .enter_or_resume("%1")
@@ -721,6 +744,14 @@ async fn qualify_prompt_history_worker_with_archive(
                 let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
                 assert_eq!(parsed["result"]["applied"], true, "{body}");
                 mutation.connection
+            } else if let Some((project, path, trusted)) = &trust_fixture {
+                let mut revoked = trusted.clone();
+                revoked
+                    .decide(project.clone(), TrustDecision::Revoked, None)
+                    .unwrap();
+                // No actor request installs the new decision before the callback.
+                revoked.save_to_file(path).unwrap();
+                original.connection.clone()
             } else {
                 let stop = crate::control::encode_control_body(
                     r#"{"jsonrpc":"2.0","id":"stop","method":"agent/shell/command","params":{"idempotency_key":"stop-once","input":"/stop"}}"#,
@@ -768,10 +799,34 @@ async fn qualify_prompt_history_worker_with_archive(
             );
             let duplicate = control_request(frame.clone(), connection).await;
             assert_eq!(duplicate.output, original.output);
+            let connection = if let Some((project, _, _)) = &trust_fixture {
+                let restore = crate::control::encode_control_body(
+                    &serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": "restore-trust",
+                        "method": "project/trust/decide",
+                        "params": {
+                            "project_root": project,
+                            "decision": "trust",
+                            "idempotency_key": "restore-held-prompt-trust",
+                        },
+                    })
+                    .to_string(),
+                );
+                let restored = control_request(restore, duplicate.connection).await;
+                let (body, _) =
+                    crate::control::decode_control_frame(&restored.output, 4096).unwrap();
+                let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+                assert!(parsed.get("error").is_none(), "{body}");
+                assert!(body.contains(r#""state":"trusted""#), "{body}");
+                restored.connection
+            } else {
+                duplicate.connection
+            };
             let replacement = crate::control::encode_control_body(
                 r#"{"jsonrpc":"2.0","id":"replacement","method":"agent/shell/command","params":{"idempotency_key":"replacement-once","input":"prepare replacement history"}}"#,
             );
-            let accepted = control_request(replacement, duplicate.connection).await;
+            let accepted = control_request(replacement, connection).await;
             let (body, _) = crate::control::decode_control_frame(&accepted.output, 4096).unwrap();
             let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
             assert_eq!(parsed["result"]["command"], "prompt", "{body}");
