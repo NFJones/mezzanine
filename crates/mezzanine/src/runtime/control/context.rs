@@ -979,7 +979,7 @@ fn runtime_agent_history_epoch_from_selected_entries(
     if accounting.is_some() && history.provider_history_repair_identity.is_none() {
         match history.records.qualify_raw_history(
             &inputs.conversation_id,
-            history.blocks.clone(),
+            &history.blocks,
             &history.execution_events,
             &entries,
         ) {

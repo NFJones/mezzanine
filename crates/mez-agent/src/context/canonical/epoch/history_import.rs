@@ -21,12 +21,13 @@ impl ReplayEpochContext {
     /// supersession grants no execution closure, dispatch or append receipt.
     pub fn from_imported_history(
         conversation: ReplayConversationId,
-        blocks: Vec<ContextBlock>,
+        blocks: impl AsRef<[ContextBlock]>,
         records: &[(usize, ContextBlockRecord)],
         execution: &[ImportedExecutionEvent],
         reservations: &[(ContextBlockOccurrenceId, ContextEventSequence)],
         tasks: &[(ContextBlockOccurrenceId, ContextBlockOccurrenceId)],
     ) -> AgentContextResult<Self> {
+        let blocks = blocks.as_ref();
         let invalid = || AgentContextError::new("invalid initial replay history projection");
         if records.len() != blocks.len()
             || records

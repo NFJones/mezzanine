@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 /// checked anchors before canonical membership or lifecycle handles exist.
 pub(super) fn bootstrap(
     conversation: mez_agent::ReplayConversationId,
-    blocks: Vec<ContextBlock>,
+    blocks: &[ContextBlock],
     arrivals: &RuntimeContextRecords,
     execution: &[mez_agent::ImportedExecutionEvent],
 ) -> Result<mez_agent::ReplayEpochContext> {

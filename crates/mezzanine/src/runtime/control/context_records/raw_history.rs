@@ -16,7 +16,7 @@ impl RuntimeContextRecords {
     pub(in crate::runtime::control) fn qualify_raw_history(
         &mut self,
         conversation: &str,
-        blocks: Vec<ContextBlock>,
+        blocks: &[ContextBlock],
         execution: &[mez_agent::ImportedExecutionEvent],
         rows: &[TranscriptEntry],
     ) -> Result<Option<Vec<ContextBlock>>> {
@@ -63,7 +63,7 @@ impl RuntimeContextRecords {
                 .iter()
                 .any(|(_, record)| !authored.contains_key(&record.occurrence_id()));
         let framing = if legacy {
-            Some(self.legacy_raw_framing(conversation, &blocks, execution)?)
+            Some(self.legacy_raw_framing(conversation, blocks, execution)?)
         } else {
             None
         };
@@ -109,7 +109,7 @@ impl RuntimeContextRecords {
         // The final owner is built with the checked whole-source framing below;
         // no provisional owner, source seal or execution handle escapes here.
         let conversation = mez_agent::ReplayConversationId::new(conversation)?;
-        let imported = replay_arrivals::bootstrap(conversation, blocks.to_vec(), self, execution)?;
+        let imported = replay_arrivals::bootstrap(conversation, blocks, self, execution)?;
         let context = imported.context();
         let explicit = execution
             .iter()
