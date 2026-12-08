@@ -703,6 +703,67 @@ fn first_receipt_publication_repairs_directory_mode() {
     );
 }
 
+/// Retry may repair the original private receipt, but not a shared file.
+#[test]
+fn accounted_receipt_retry_repairs_only_an_exclusive_receipt() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let root = temp_root("accounted-existing-receipt-repair");
+    let store = AgentTranscriptStore::new(&root);
+    let row = entry("conversation-b", 1, TranscriptRole::User);
+    let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+    store.accept_transcript_append_receipt(&batch, 1).unwrap();
+    let directory = root.join(".append-receipts");
+    let mut entries = fs::read_dir(&directory).unwrap();
+    let receipt = entries.next().unwrap().unwrap().path();
+    assert!(entries.next().is_none());
+    drop(entries);
+    let bytes = fs::read(&receipt).unwrap();
+    let initial = fs::metadata(&receipt).unwrap();
+    let shared = root.join("receipt-copy");
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o750)).unwrap();
+    fs::set_permissions(&receipt, fs::Permissions::from_mode(0o640)).unwrap();
+    fs::hard_link(&receipt, &shared).unwrap();
+
+    let refused = store.accept_transcript_append_receipt(&batch, 1);
+    let shared_mode = fs::metadata(&shared).unwrap().mode() & 0o777;
+    let shared_bytes = fs::read(&shared).unwrap();
+    let directory_mode = fs::metadata(&directory).unwrap().mode() & 0o777;
+    fs::remove_file(&shared).unwrap();
+
+    let repaired = store.accept_transcript_append_receipt(&batch, 1);
+    let after = fs::metadata(&receipt).unwrap();
+    let after_bytes = fs::read(&receipt).unwrap();
+    let repaired_directory_mode = fs::metadata(&directory).unwrap().mode() & 0o777;
+    let pending = store.pending_append_receipts();
+    let raw_exists = store
+        .transcript_path(batch.conversation_id())
+        .unwrap()
+        .exists();
+    let committed = store.commit_accounted_transcript_batch(&batch, 1);
+    let rows = store.inspect(batch.conversation_id());
+    let remaining = store.pending_append_receipts();
+    fs::remove_dir_all(root).unwrap();
+
+    assert_eq!(shared_mode, 0o640);
+    assert_eq!(shared_bytes, bytes);
+    assert_eq!(directory_mode, 0o750);
+    assert_eq!(
+        refused.unwrap_err().kind(),
+        crate::TranscriptStoreErrorKind::Conflict
+    );
+    repaired.unwrap();
+    assert_eq!((after.dev(), after.ino()), (initial.dev(), initial.ino()));
+    assert_eq!(after.mode() & 0o777, 0o600);
+    assert_eq!(repaired_directory_mode, 0o700);
+    assert_eq!(after_bytes, bytes);
+    assert_eq!(pending.unwrap(), vec![vec![row.clone()]]);
+    assert!(!raw_exists);
+    assert!(committed.unwrap() > 0);
+    assert_eq!(rows.unwrap(), vec![row]);
+    assert!(remaining.unwrap().is_empty());
+}
+
 /// Extending an archive must not write into a substitute for the validated prefix.
 #[test]
 fn accounted_extension_refuses_replaced_raw_prefix() {

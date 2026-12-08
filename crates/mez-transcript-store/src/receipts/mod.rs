@@ -43,7 +43,6 @@ use super::custody::CustodyAppendPlan;
 use super::custody::CustodyReceiptKind;
 use super::encoding::{decode_transcript_entry, encode_transcript_entry};
 use super::types::{AgentCompactionEpoch, AgentTranscriptStore};
-use crate::permissions::{set_private_dir_permissions, set_private_file_permissions};
 
 pub(super) mod custody;
 /// Initial projection publication and whole-payload recovery checks.
@@ -925,12 +924,7 @@ impl AgentTranscriptStore {
                     && existing.row_accounting == receipt.row_accounting
                     && existing.initial_replay_epoch == receipt.initial_replay_epoch
                 {
-                    let directory = self.append_receipt_directory();
-                    set_private_dir_permissions(&directory)?;
-                    set_private_file_permissions(&directory.join(existing.filename()))?;
-                    fs::File::open(&directory)?.sync_all()?;
-                    fs::File::open(&self.root)?.sync_all()?;
-                    return Ok(());
+                    return self.sync_existing_append_receipt(batch, existing);
                 }
                 return Err(TranscriptStoreError::conflict(
                     "transcript receipt identity changed",
@@ -1091,6 +1085,89 @@ impl AgentTranscriptStore {
         directory.sync_all()?;
         root.sync_all()?;
         check_receipt_directory_selection(&directory_path, &directory)
+    }
+
+    /// Requalifies the retained payload before repairing mode and durability.
+    /// The inventory routes this lookup but does not authorize pathname writes.
+    fn sync_existing_append_receipt(
+        &self,
+        batch: &TranscriptAppendBatch,
+        expected: &AppendReceipt,
+    ) -> Result<()> {
+        let root = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY)
+            .open(&self.root)?;
+        let directory = fs::File::from(
+            openat(
+                &root,
+                ".append-receipts",
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(std::io::Error::from)?,
+        );
+        let directory_path = self.append_receipt_directory();
+        let name = expected.filename();
+        let changed =
+            || TranscriptStoreError::conflict("transcript receipt changed during admission");
+        let inspect = || {
+            statat(&directory, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(std::io::Error::from)
+                .map_err(TranscriptStoreError::from)
+        };
+        let inspected = inspect()?;
+        if FileType::from_raw_mode(inspected.st_mode) != FileType::RegularFile
+            || inspected.st_nlink != 1
+        {
+            return Err(changed());
+        }
+        let mut file = fs::File::from(
+            openat(
+                &directory,
+                name.as_str(),
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(std::io::Error::from)?,
+        );
+        let opened = fstat(&file).map_err(std::io::Error::from)?;
+        let same_entry = |selected: rustix::fs::Stat| {
+            FileType::from_raw_mode(selected.st_mode) == FileType::RegularFile
+                && selected.st_nlink == 1
+                && (selected.st_dev, selected.st_ino) == (inspected.st_dev, inspected.st_ino)
+        };
+        if !same_entry(opened) {
+            return Err(changed());
+        }
+        let mut stored = Vec::new();
+        file.read_to_end(&mut stored)?;
+        let actual: AppendReceipt = serde_json::from_slice(&stored).map_err(|error| {
+            TranscriptStoreError::invalid_state(format!(
+                "transcript receipt decode failed: {error}"
+            ))
+        })?;
+        if actual.version != expected.version
+            || actual.filename() != name
+            || actual.digest != expected.digest
+            || actual.batch()? != *batch
+        {
+            return Err(changed());
+        }
+        let check_selection = || -> Result<()> {
+            check_receipt_directory_selection(&directory_path, &directory)?;
+            if !same_entry(inspect()?) {
+                return Err(changed());
+            }
+            Ok(())
+        };
+        check_selection()?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.sync_all()?;
+        directory.set_permissions(fs::Permissions::from_mode(0o700))?;
+        directory.sync_all()?;
+        root.sync_all()?;
+        check_selection()
     }
 
     /// Seeds a genuine historical selective intent through the original journal
