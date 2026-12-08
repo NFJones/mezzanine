@@ -1124,6 +1124,119 @@ mod tests {
     use crate::error::MezErrorKind;
     use crate::runtime::RuntimeLifecycleState;
 
+    /// Actor ingress loss after a real ordinary MCP exchange is not a
+    /// turn-local refusal. No fabricated result or cancellation drives the join.
+    #[test]
+    fn ordinary_mcp_completion_reply_loss_remains_fatal() {
+        let mut body = heap_pinned_ordinary_mcp_reply_loss();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(body.as_mut());
+    }
+
+    #[inline(never)]
+    fn heap_pinned_ordinary_mcp_reply_loss()
+    -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> {
+        Box::pin(ordinary_mcp_reply_loss())
+    }
+
+    async fn ordinary_mcp_reply_loss() {
+        use crate::host::async_runtime::{AsyncRuntimeRequest, AsyncRuntimeSessionActor};
+        use crate::runtime::claim_counted_mcp_archive_fixture;
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        let (root, service, dispatch) = Box::pin(claim_counted_mcp_archive_fixture()).await;
+        let key = (
+            dispatch.turn.turn_id.clone(),
+            dispatch.action.id.clone(),
+            dispatch.attempt.clone(),
+        );
+        let cancelled = dispatch.cancellation.flag();
+        assert!(dispatch.budget_custody.is_none());
+        let (handle, mut actor) =
+            AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+        let mut workers = JoinSet::new();
+        let mut owners = AgentProviderWorkerOwners::default();
+        let drains = ProviderObservationDrains::default();
+        let mut report = AsyncAgentProviderPollReport {
+            polls: 0,
+            executions: 0,
+            idle_polls: 0,
+            terminal_state: RuntimeLifecycleState::Running,
+        };
+        spawn_owned_external_agent_worker(&mut workers, &mut owners, handle.clone(), dispatch);
+        let result = tokio::time::timeout(Duration::from_secs(8), async {
+            let produced = loop {
+                let notified = actor.request_ingress_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let observed = {
+                    let ingress = actor.request_ingress.lock().unwrap();
+                    ingress
+                        .normal_requests
+                        .iter()
+                        .chain(&ingress.interactive_requests)
+                        .chain(&ingress.urgent_requests)
+                        .chain(&ingress.maintenance_requests)
+                        .find_map(|queued| match &queued.envelope.request {
+                            AsyncRuntimeRequest::CompleteApprovedExternalAction {
+                                outcome, ..
+                            } => {
+                                assert_eq!(
+                                    (&outcome.turn_id, &outcome.action_id, &outcome.attempt),
+                                    (&key.0, &key.1, &key.2)
+                                );
+                                Some(outcome.result.clone())
+                            }
+                            _ => None,
+                        })
+                };
+                if let Some(observed) = observed {
+                    break observed.unwrap();
+                }
+                notified.await;
+            };
+            assert_eq!(produced.status, mez_agent::ActionStatus::Succeeded);
+            assert!(produced.content_text().contains("hello from mcp"));
+            assert!(!cancelled.load(Ordering::SeqCst));
+            // Closing the real sender drops the queued response without
+            // submitting it to the reducer or cancelling the external action.
+            actor.sender.close();
+            let joined = workers.join_next_with_id().await.unwrap();
+            record_agent_provider_driver_join(
+                joined,
+                &handle,
+                &mut report,
+                &mut owners,
+                &drains,
+                &mut workers,
+            )
+            .await
+        })
+        .await;
+        let applied = actor.service.agent_turn_executions()[&key.0].action_results[0].status;
+        let calls = std::fs::read_to_string(root.join("calls"));
+        actor.service.terminate_all_pane_processes().unwrap();
+        drop(actor);
+        std::fs::remove_dir_all(root).unwrap();
+
+        let failure = result
+            .expect("the original external worker must join")
+            .unwrap_err();
+        assert_eq!(failure.kind(), MezErrorKind::InvalidState);
+        assert_eq!(
+            failure.message(),
+            "async runtime session actor reply was dropped"
+        );
+        assert_eq!(applied, mez_agent::ActionStatus::Running);
+        assert!(workers.is_empty());
+        assert_eq!(report.executions, 0);
+        assert_eq!(calls.unwrap().lines().count(), 1);
+    }
+
     /// The inference branch must commit ownership before polling its monitor.
     /// Dropping the last dispatch value after that point is not abandonment.
     #[tokio::test]
