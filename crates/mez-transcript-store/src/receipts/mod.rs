@@ -25,7 +25,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use mez_agent::transcript::{TranscriptEntry, validate_conversation_id};
@@ -768,23 +768,44 @@ impl AgentTranscriptStore {
         self.accept_prepared_transcript_receipt_locked(batch, &receipt, &_lock)
     }
 
-    /// Checks the payload name before recovery opens any conversation sidecars.
+    /// Checks the payload directory and raw file before recovery opens sidecars.
     fn acquire_ordinary_transcript_lock(&self, conversation_id: &str) -> Result<fs::File> {
         let lease = self.acquire_conversation_lock_without_recovery(conversation_id)?;
-        self.check_ordinary_transcript_directory(conversation_id)?;
+        self.check_ordinary_transcript_destination(conversation_id)?;
         self.recover_replay_raw_revision_locked(conversation_id)?;
         self.recover_row_origins_rewrite_locked(conversation_id)?;
         Ok(lease)
     }
 
-    /// Rejects a pre-existing alias; a first append may have no payload directory.
-    /// This pathname check does not fence an external replacement race.
-    fn check_ordinary_transcript_directory(&self, conversation_id: &str) -> Result<()> {
+    /// Rejects aliases already present in the payload directory or raw file.
+    /// A first append may have neither. This does not pin either pathname
+    /// against concurrent replacement or qualify the placement sidecars.
+    fn check_ordinary_transcript_destination(&self, conversation_id: &str) -> Result<()> {
         match fs::symlink_metadata(self.root.join(conversation_id)) {
-            Ok(metadata) if metadata.is_dir() => Ok(()),
-            Ok(_) => Err(TranscriptStoreError::conflict(
-                "ordinary transcript destination is not a real directory",
-            )),
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                return Err(TranscriptStoreError::conflict(
+                    "ordinary transcript destination is not a real directory",
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+        match fs::symlink_metadata(self.transcript_path_for(conversation_id)?) {
+            Ok(metadata) => {
+                #[cfg(unix)]
+                if metadata.is_file() && metadata.nlink() != 1 {
+                    return Err(TranscriptStoreError::conflict(
+                        "ordinary transcript raw file does not have exactly one link",
+                    ));
+                }
+                if !metadata.is_file() {
+                    return Err(TranscriptStoreError::invalid_state(
+                        "ordinary transcript path is not a regular file",
+                    ));
+                }
+                Ok(())
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.into()),
         }
@@ -812,7 +833,7 @@ impl AgentTranscriptStore {
         _lease: &fs::File,
     ) -> Result<()> {
         if batch.row_accounting().is_some() {
-            self.check_ordinary_transcript_directory(&receipt.conversation_id)?;
+            self.check_ordinary_transcript_destination(&receipt.conversation_id)?;
         }
         let entries = batch.entries();
         self.ensure_custody_receipts_settled_locked(&receipt.conversation_id)?;

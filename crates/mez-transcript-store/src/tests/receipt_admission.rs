@@ -76,6 +76,76 @@ fn accounted_commit_preserves_receipt_when_destination_becomes_an_alias() {
     assert!(remaining.is_empty());
 }
 
+/// Distinct conversation directories do not make hard-linked raw files independent.
+#[cfg(unix)]
+#[test]
+fn accounted_receipt_refuses_hard_linked_raw_destination() {
+    let root = temp_root("accounted-raw-alias-admission");
+    let store = AgentTranscriptStore::new(&root);
+    let row = entry("conversation-b", 1, TranscriptRole::User);
+    let batch = crate::TranscriptAppendBatch::owned_rows(vec![row]).unwrap();
+    let original = store.transcript_path("conversation-a").unwrap();
+    let alias = store.transcript_path(batch.conversation_id()).unwrap();
+    fs::create_dir_all(original.parent().unwrap()).unwrap();
+    fs::create_dir_all(alias.parent().unwrap()).unwrap();
+    fs::write(&original, b"").unwrap();
+    fs::hard_link(&original, &alias).unwrap();
+
+    let admission = store.accept_transcript_append_receipt(&batch, 1);
+    let receipts = store.pending_append_receipts().unwrap();
+    let original_bytes = fs::read(&original).unwrap();
+    fs::remove_dir_all(root).unwrap();
+
+    assert_eq!(
+        admission.unwrap_err().kind(),
+        crate::TranscriptStoreErrorKind::Conflict
+    );
+    assert!(
+        receipts.is_empty(),
+        "an aliased destination cannot own a fresh receipt"
+    );
+    assert!(original_bytes.is_empty());
+}
+
+/// A newly aliased raw destination cannot consume the already-synced receipt.
+#[cfg(unix)]
+#[test]
+fn accounted_commit_preserves_receipt_when_raw_destination_is_hard_linked() {
+    let root = temp_root("accounted-raw-alias-commit");
+    let store = AgentTranscriptStore::new(&root);
+    let row = entry("conversation-b", 1, TranscriptRole::User);
+    let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+    store.accept_transcript_append_receipt(&batch, 1).unwrap();
+    let original = store.transcript_path("conversation-a").unwrap();
+    let alias = store.transcript_path(batch.conversation_id()).unwrap();
+    fs::create_dir_all(original.parent().unwrap()).unwrap();
+    fs::create_dir_all(alias.parent().unwrap()).unwrap();
+    fs::write(&original, b"").unwrap();
+    fs::hard_link(&original, &alias).unwrap();
+
+    let refused = store.commit_accounted_transcript_batch(&batch, 1);
+    let original_bytes = fs::read(&original).unwrap();
+    fs::remove_file(&alias).unwrap();
+    let held = store.pending_append_receipts().unwrap();
+    let recovered = store.commit_accounted_transcript_batch(&batch, 1);
+    let rows = store.inspect(&row.conversation_id).unwrap();
+    let remaining = store.pending_append_receipts().unwrap();
+    fs::remove_dir_all(root).unwrap();
+
+    assert_eq!(
+        refused.unwrap_err().kind(),
+        crate::TranscriptStoreErrorKind::Conflict
+    );
+    assert!(
+        original_bytes.is_empty(),
+        "commit changed the foreign raw file"
+    );
+    assert_eq!(held, vec![vec![row.clone()]]);
+    assert!(recovered.unwrap() > 0);
+    assert_eq!(rows, vec![row]);
+    assert!(remaining.is_empty());
+}
+
 /// The ordinary accounted path must retire B's own receipt even while A's
 /// writer holds its conversation mutation lease inside the same store.
 #[test]
