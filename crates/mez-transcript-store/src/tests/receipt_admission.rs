@@ -445,6 +445,65 @@ fn accounted_matched_settlement_preserves_receipt_when_raw_is_replaced() {
     assert!(remaining.unwrap().is_empty());
 }
 
+/// Settlement must not delete a receipt in a directory other than the one read.
+#[test]
+fn accounted_settlement_preserves_receipts_when_directory_changes() {
+    let root = temp_root("accounted-replaced-receipt-directory");
+    let store = AgentTranscriptStore::new(&root);
+    let row = entry("conversation-b", 1, TranscriptRole::User);
+    let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+    store.accept_transcript_append_receipt(&batch, 1).unwrap();
+    let directory = root.join(".append-receipts");
+    let original = root.join("original-receipts");
+    let substitute = root.join("substitute-receipts");
+    fs::create_dir(&substitute).unwrap();
+    let mut receipts = fs::read_dir(&directory).unwrap();
+    let name = receipts.next().unwrap().unwrap().file_name();
+    assert!(receipts.next().is_none());
+    drop(receipts);
+    let bytes = fs::read(directory.join(&name)).unwrap();
+    fs::write(substitute.join(&name), &bytes).unwrap();
+
+    let (observed, entered) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    *store.receipt_settlement_scan_barrier.lock().unwrap() =
+        Some(crate::types::ArchiveRecoveryReadBarrier { observed, resume });
+    let writer = thread::spawn({
+        let store = store.clone();
+        let batch = batch.clone();
+        move || store.commit_accounted_transcript_batch(&batch, 1)
+    });
+    let reached = entered.recv_timeout(Duration::from_secs(5));
+    let swapped = reached.is_ok().then(|| {
+        fs::rename(&directory, &original)?;
+        fs::rename(&substitute, &directory)
+    });
+    let released = release.send(());
+    let refused = writer.join().unwrap();
+    reached.expect("commit did not reach receipt settlement");
+    swapped.unwrap().unwrap();
+    released.unwrap();
+
+    let held = fs::read(original.join(&name));
+    let untouched = fs::read(directory.join(&name));
+    fs::rename(&directory, &substitute).unwrap();
+    fs::rename(&original, &directory).unwrap();
+    let recovered = store.commit_accounted_transcript_batch(&batch, 1);
+    let rows = store.inspect(batch.conversation_id());
+    let remaining = store.pending_append_receipts();
+    fs::remove_dir_all(root).unwrap();
+
+    assert_eq!(untouched.expect("settlement removed the substitute"), bytes);
+    assert_eq!(held.unwrap(), bytes);
+    assert_eq!(
+        refused.unwrap_err().kind(),
+        crate::TranscriptStoreErrorKind::Conflict
+    );
+    assert_eq!(recovered.unwrap(), 0);
+    assert_eq!(rows.unwrap(), vec![row]);
+    assert!(remaining.unwrap().is_empty());
+}
+
 /// Extending an archive must not write into a substitute for the validated prefix.
 #[test]
 fn accounted_extension_refuses_replaced_raw_prefix() {

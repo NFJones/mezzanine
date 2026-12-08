@@ -23,12 +23,13 @@
 //! promise; incomplete incompatible projection stays retained without replay.
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use mez_agent::transcript::{TranscriptEntry, validate_conversation_id};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, openat, statat, unlinkat};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -475,6 +476,23 @@ fn receipt_conversation_id(path: &Path) -> Result<Option<&str>> {
         }
     }
     Ok((!staging).then_some(conversation_id))
+}
+
+/// Checks that the configured receipt name still selects the open directory.
+/// The descriptor binds I/O, but this check is not a namespace lease.
+fn check_receipt_directory_selection(path: &Path, directory: &fs::File) -> Result<()> {
+    let changed =
+        || TranscriptStoreError::conflict("transcript receipt directory changed during settlement");
+    let selected = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(changed()),
+        Err(error) => return Err(error.into()),
+    };
+    let opened = directory.metadata()?;
+    if !selected.is_dir() || (selected.dev(), selected.ino()) != (opened.dev(), opened.ino()) {
+        return Err(changed());
+    }
+    Ok(())
 }
 
 impl AgentTranscriptStore {
@@ -1162,10 +1180,14 @@ impl AgentTranscriptStore {
         _lease: &fs::File,
         source: Option<&crate::store::ReconciledRawTranscript>,
     ) -> Result<()> {
-        let directory = self.append_receipt_directory();
-        match fs::symlink_metadata(&directory) {
-            Ok(metadata) if metadata.file_type().is_dir() => {}
-            Ok(_) => {
+        let directory_path = self.append_receipt_directory();
+        let directory = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&directory_path)
+        {
+            Ok(directory) => directory,
+            Err(error) if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
                 return Err(TranscriptStoreError::invalid_state(
                     "transcript receipt directory is not a real directory",
                 ));
@@ -1174,21 +1196,55 @@ impl AgentTranscriptStore {
                 return self.verify_settling_append_receipt(batch, source, false);
             }
             Err(error) => return Err(error.into()),
-        }
-        let path = directory.join(receipt.filename());
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.file_type().is_file() => {}
+        };
+        let name = receipt.filename();
+        // Reject existing special entries before opening them. Keep the
+        // descriptor check below: the name can change after this inspection.
+        let inspected = match statat(&directory, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => stat,
             Ok(_) => {
                 return Err(TranscriptStoreError::invalid_state(
                     "transcript receipt is not a regular file",
                 ));
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return self.verify_settling_append_receipt(batch, source, false);
+            Err(rustix::io::Errno::NOENT) => {
+                self.verify_settling_append_receipt(batch, source, false)?;
+                return check_receipt_directory_selection(&directory_path, &directory);
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(std::io::Error::from(error).into()),
+        };
+        let mut file = match openat(
+            &directory,
+            name.as_str(),
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(file) => fs::File::from(file),
+            Err(rustix::io::Errno::LOOP) => {
+                return Err(TranscriptStoreError::invalid_state(
+                    "transcript receipt is not a regular file",
+                ));
+            }
+            Err(rustix::io::Errno::NOENT) => {
+                return Err(TranscriptStoreError::conflict(
+                    "transcript receipt file changed during settlement",
+                ));
+            }
+            Err(error) => return Err(std::io::Error::from(error).into()),
+        };
+        let opened = fstat(&file).map_err(std::io::Error::from)?;
+        if FileType::from_raw_mode(opened.st_mode) != FileType::RegularFile {
+            return Err(TranscriptStoreError::invalid_state(
+                "transcript receipt is not a regular file",
+            ));
         }
-        let stored = fs::read(&path)?;
+        if (opened.st_dev, opened.st_ino) != (inspected.st_dev, inspected.st_ino) {
+            return Err(TranscriptStoreError::conflict(
+                "transcript receipt file changed during settlement",
+            ));
+        }
+        let mut stored = Vec::new();
+        file.read_to_end(&mut stored)?;
         let actual: AppendReceipt = serde_json::from_slice(&stored).map_err(|error| {
             TranscriptStoreError::invalid_state(format!(
                 "transcript receipt decode failed: {error}"
@@ -1219,8 +1275,17 @@ impl AgentTranscriptStore {
             }
         }
         self.verify_settling_append_receipt(batch, source, true)?;
-        fs::remove_file(&path)?;
-        fs::File::open(&directory)?.sync_all()?;
+        check_receipt_directory_selection(&directory_path, &directory)?;
+        let selected = statat(&directory, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(std::io::Error::from)?;
+        if (selected.st_dev, selected.st_ino) != (opened.st_dev, opened.st_ino) {
+            return Err(TranscriptStoreError::conflict(
+                "transcript receipt file changed during settlement",
+            ));
+        }
+        unlinkat(&directory, name.as_str(), AtFlags::empty()).map_err(std::io::Error::from)?;
+        directory.sync_all()?;
+        check_receipt_directory_selection(&directory_path, &directory)?;
         Ok(())
     }
 
