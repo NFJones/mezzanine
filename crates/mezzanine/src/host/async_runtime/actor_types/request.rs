@@ -21,7 +21,7 @@ use crate::runtime::{PaneInputDispatch, RuntimeEventConnectionTable};
 use crate::runtime::{RuntimeAgentProviderPreparationOutcome, RuntimeAgentProviderPreparationWork};
 use std::time::Instant;
 
-/// Actor disposition for ordinary external delivery, independent of storage.
+/// Actor disposition for external delivery, independent of storage.
 pub(in crate::host::async_runtime) enum ExternalActionCompletion {
     Applied(bool),
     RetainedAuditRefusal(crate::MezError),
@@ -62,7 +62,7 @@ pub(in crate::host::async_runtime) enum TranscriptReceiptReply {
     TerminalLayoutTail(Box<super::super::actor::terminal_layout::TerminalLayoutPublication>),
     /// A settled asynchronous action or command result.
     Applied(oneshot::Sender<Result<bool>>, Result<bool>),
-    /// Ordinary external delivery, including a retained negative disposition.
+    /// External delivery, including a retained negative disposition.
     ExternalAction(
         oneshot::Sender<Result<ExternalActionCompletion>>,
         Result<ExternalActionCompletion>,
@@ -1532,7 +1532,7 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
         custody: crate::runtime::RuntimeExternalBudgetCustody,
         /// The reducer has returned; this is not a transcript admission or append ACK.
         adopted: oneshot::Sender<()>,
-        reply: oneshot::Sender<Result<bool>>,
+        reply: oneshot::Sender<Result<ExternalActionCompletion>>,
     },
     /// Rechecks an original detached action after off-actor stdio cleanup.
     ObserveBudgetExternalStdioRetirement {

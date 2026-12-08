@@ -463,23 +463,23 @@ impl RuntimeSessionService {
         &mut self,
         key: ExternalCompletionKey,
         delivered: crate::runtime::RuntimeExternalBudgetCustody,
-    ) -> Result<bool> {
+    ) -> Result<(bool, Option<MezError>)> {
         let Some(receipt) = self.agent.completion_settlements.external.get_mut(&key) else {
-            return Ok(false);
+            return Ok((false, None));
         };
         if receipt.phase != ExternalCompletionPhase::Issued {
-            return Ok(false);
+            return Ok((false, None));
         }
         let Some(outcome) = receipt
             .budget_custody
             .as_ref()
             .and_then(|custody| custody.take_joined(&delivered))
         else {
-            return Ok(false);
+            return Ok((false, None));
         };
         let Some(mut outcome) = outcome else {
             receipt.joined_without_outcome = true;
-            return Ok(false);
+            return Ok((false, None));
         };
         if (
             outcome.turn_id.as_str(),
@@ -501,9 +501,17 @@ impl RuntimeSessionService {
             receipt.raw = Some(outcome);
             receipt.phase = ExternalCompletionPhase::OutcomeRetained;
             self.queue_detached_budget_external_archive(&key);
-            return Ok(true);
+            return Ok((true, None));
         }
-        self.apply_approved_external_worker_outcome(*outcome)
+        let original = self
+            .agent
+            .completion_settlements
+            .groups
+            .get(&key.0)
+            .filter(|group| group.group == receipt.owner.group && group.primary_failure.is_none())
+            .map(|group| group.identity.clone());
+        let result = self.apply_approved_external_worker_outcome(*outcome);
+        self.classify_external_completion(&key, original, result)
     }
 
     /// Archives only locally observed result facts; the original interrupted
@@ -626,7 +634,18 @@ impl RuntimeSessionService {
                 (group.group == receipt.owner.group && group.primary_failure.is_none())
                     .then(|| group.identity.clone())
             });
-        match self.complete_approved_external_action(outcome) {
+        let result = self.complete_approved_external_action(outcome);
+        self.classify_external_completion(&key, original, result)
+    }
+
+    /// Only a newly retained refusal on the original group and attempt is local.
+    fn classify_external_completion(
+        &self,
+        key: &ExternalCompletionKey,
+        original: Option<std::sync::Arc<()>>,
+        result: Result<bool>,
+    ) -> Result<(bool, Option<MezError>)> {
+        match result {
             Ok(applied) => Ok((applied, None)),
             Err(error) => {
                 if let Some(original) = original
@@ -635,7 +654,7 @@ impl RuntimeSessionService {
                     && group
                         .context_committed
                         .contains(&(key.1.clone(), key.2.clone()))
-                    && let Some(receipt) = self.agent.completion_settlements.external.get(&key)
+                    && let Some(receipt) = self.agent.completion_settlements.external.get(key)
                     && receipt.owner.group == group.group
                     && receipt.phase == ExternalCompletionPhase::AuditPolicyRefused
                     && receipt.failure.is_some()

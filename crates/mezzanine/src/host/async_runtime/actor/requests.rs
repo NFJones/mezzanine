@@ -4495,6 +4495,7 @@ impl AsyncRuntimeSessionActor {
                 adopted,
                 reply,
             } => {
+                use crate::host::async_runtime::actor_types::ExternalActionCompletion;
                 let previous_lifecycle_state = self.service.lifecycle_state();
                 let previous_id = self.side_effect_routes.next_transcript_claim_id();
                 let result = self
@@ -4502,16 +4503,19 @@ impl AsyncRuntimeSessionActor {
                     .complete_joined_budget_external_action(key, custody);
                 let _ = adopted.send(());
                 self.dispatch_bookkeeping_candidates();
-                let result = result.and_then(|applied| {
+                let result = result.and_then(|(applied, refusal)| {
+                    if let Some(error) = refusal {
+                        return Ok(ExternalActionCompletion::RetainedAuditRefusal(error));
+                    }
                     self.queue_deferred_pane_io_side_effects_from_service()?;
                     self.queue_pending_provider_dispatch_side_effects()?;
-                    Ok(applied)
+                    Ok(ExternalActionCompletion::Applied(applied))
                 });
-                let should_notify = result.is_ok();
-                if let Some(TranscriptReceiptReply::Applied(reply, result)) = self
+                let should_notify = matches!(result, Ok(ExternalActionCompletion::Applied(_)));
+                if let Some(TranscriptReceiptReply::ExternalAction(reply, result)) = self
                     .start_transcript_receipt_admission(
                         previous_id,
-                        TranscriptReceiptReply::Applied(reply, result),
+                        TranscriptReceiptReply::ExternalAction(reply, result),
                     )
                 {
                     let _ = reply.send(result);

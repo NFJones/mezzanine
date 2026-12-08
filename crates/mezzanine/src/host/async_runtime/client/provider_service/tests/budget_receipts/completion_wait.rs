@@ -1080,6 +1080,105 @@ async fn budget_issued_mcp_result_is_retained_when_stopped_before_handoff() {
     Box::pin(qualify(CompletionCase::McpStopBeforeHandoff)).await;
 }
 
+/// An exact joined completion refused by required audit must not escape
+/// through the shared worker retirement boundary or repeat the exchange.
+#[tokio::test]
+async fn budget_issued_mcp_required_audit_refusal_stays_local() {
+    Box::pin(qualify(CompletionCase::McpRequiredAuditRefusal)).await;
+}
+
+/// Stop can retire live backing; verify the original canonical occurrence
+/// and its causal evidence in the archive reached by the actual writer.
+fn assert_budget_mcp_audit_refusal_archive(
+    (store, conversation, agent, pane): (
+        crate::storage::transcript::AgentTranscriptStore,
+        String,
+        String,
+        String,
+    ),
+    (turn, action, attempt): &(String, String, String),
+) {
+    use mez_agent::ContextSourceKind;
+    use mez_agent::transcript::{TranscriptContextEvent, TranscriptContextRecord};
+
+    let rows = store.inspect(&conversation).unwrap();
+    let records = rows
+        .iter()
+        .filter(|row| {
+            row.conversation_id == conversation
+                && row.turn_id == *turn
+                && row.agent_id == agent
+                && row.pane_id == pane
+        })
+        .filter_map(|row| TranscriptContextRecord::from_transcript_content(&row.content).unwrap())
+        .collect::<Vec<_>>();
+    let result_label = format!("action result {action}");
+    let results = records
+        .iter()
+        .filter_map(|record| match record.event() {
+            TranscriptContextEvent::ExecutionBlock {
+                source: ContextSourceKind::ActionResult,
+                execution_group_id: Some(group),
+                label,
+                content,
+                ..
+            } if label == &result_label => Some((group, content)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let [(group, content)] = results.as_slice() else {
+        panic!("the original MCP action must have exactly one canonical result");
+    };
+    assert!(content.starts_with(&format!("[action_result {action} mcp_call succeeded]\n")));
+    assert!(content.lines().any(|line| line == "original MCP result"));
+    let exact_attempt = serde_json::json!([action, attempt]);
+    let mut refusal_records = 0;
+    for record in &records {
+        let TranscriptContextEvent::ExecutionBlock {
+            source: ContextSourceKind::CommittedEvidence,
+            label,
+            content,
+            ..
+        } = record.event()
+        else {
+            continue;
+        };
+        if label != "completion settlement evidence v1" {
+            continue;
+        }
+        let evidence: serde_json::Value = serde_json::from_str(content).unwrap();
+        let settlement = &evidence["completion_settlement"];
+        if settlement["group"] != group.as_str() {
+            continue;
+        }
+        let failures = settlement["required_failures"].as_array().unwrap();
+        let Some(first) = failures.first() else {
+            continue;
+        };
+        assert_eq!(settlement["turn_id"], *turn);
+        assert_eq!(
+            first,
+            &serde_json::json!({
+                "stage":"external_audit_policy_refused", "error_kind":"forbidden",
+                "action_id":action, "attempt":attempt,
+            })
+        );
+        for field in [
+            "issued_attempts",
+            "retained_delivery_ids",
+            "context_committed_ids",
+        ] {
+            assert_eq!(settlement[field], serde_json::json!([exact_attempt]));
+        }
+        assert_eq!(settlement["automatic_replay_allowed"], false);
+        refusal_records += 1;
+    }
+    assert!(
+        refusal_records > 0,
+        "the original group must archive its refusal"
+    );
+}
+
 /// A failed physical append must not release the original joined result.
 #[tokio::test]
 async fn budget_issued_mcp_archive_refusal_retains_original_result() {
@@ -1284,6 +1383,7 @@ enum CompletionCase {
     McpPostFence,
     McpSchemaDrift,
     McpStop,
+    McpRequiredAuditRefusal,
     McpStopBeforeHandoff,
     McpStopArchiveRefused,
     McpStopBeforeResponse,
@@ -1836,6 +1936,7 @@ fn spawn_completion_actor(
 
 async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
     // Share the policy and real worker setup with the budget-only control.
+    let refuse_mcp_audit = mode == CompletionCase::McpRequiredAuditRefusal;
     let refuse_external_archive = mode == CompletionCase::McpStopArchiveRefused;
     let archive_before_stdio = mode == CompletionCase::McpStdioArchiveFirst;
     let stdio_signal_failure = mode == CompletionCase::McpStdioSignalFailure;
@@ -1849,7 +1950,7 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
     let stop_while_held = mode == CompletionCase::NativeHeldResultStop || refuse_archive;
     let mode = if pause_while_held || stop_while_held {
         CompletionCase::NativeClaimBeforeRecross
-    } else if stop_mcp_before_handoff || stop_mcp_before_response {
+    } else if stop_mcp_before_handoff || stop_mcp_before_response || refuse_mcp_audit {
         CompletionCase::McpBeforeRecross
     } else {
         mode
@@ -1976,6 +2077,30 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
         stdio_mcp.then_some(stop_mcp_before_response),
     )
     .await;
+    let audit_reload = if refuse_mcp_audit {
+        let fixture_root = root.0.as_ref().unwrap();
+        let config = fixture_root.join("completion-audit.toml");
+        let audit = fixture_root.join("completion-audit.jsonl");
+        let mut layers = service.config_layers().to_vec();
+        assert_eq!(layers.len(), 1);
+        layers[0].path = Some(config.clone());
+        layers[0].text.push_str(&format!(
+            "\n[audit]\nenabled=true\nrequired=true\npath={}\n",
+            serde_json::to_string(&audit).unwrap(),
+        ));
+        let revoked = layers[0]
+            .text
+            .replace("[audit]\nenabled=true", "[audit]\nenabled=false");
+        std::fs::write(&config, &layers[0].text).unwrap();
+        service.replace_config_layers_async(layers).await.unwrap();
+        Some((
+            config,
+            revoked,
+            fixture_root.join("completion-audit-snapshots"),
+        ))
+    } else {
+        None
+    };
     if mode == CompletionCase::StopBeforeAdoption {
         // This fixture drives the already-prepared dispatch directly into the
         // monitor rather than receiving a claim reply. Record that transfer
@@ -2175,6 +2300,14 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
     )
     .then(|| queue_independent_title(&mut service, &primary));
     let turn = dispatch.turn.turn_id.clone();
+    let audit_refusal_archive = refuse_mcp_audit.then(|| {
+        (
+            service.agent_transcript_store().unwrap().clone(),
+            dispatch.turn.conversation_id.clone(),
+            dispatch.turn.agent_id.clone(),
+            dispatch.turn.pane_id.clone(),
+        )
+    });
     let external_archive = stop_mcp_before_handoff.then(|| {
         (
             service.agent_transcript_store().unwrap().clone(),
@@ -3114,7 +3247,7 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
                             assert!(handle.claim_approved_external_action(turn.clone(), action.clone()).await.unwrap().is_none());
                             return Ok(published);
                         }
-                        let handoff_gate = stop_mcp_before_handoff.then(|| Arc::new((
+                        let handoff_gate = (stop_mcp_before_handoff || refuse_mcp_audit).then(|| Arc::new((
                             tokio::sync::Notify::new(), tokio::sync::Notify::new(),
                         )));
                         dispatch.result_handoff_gate_for_tests = handoff_gate.clone();
@@ -3176,6 +3309,19 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
                                 tokio::time::timeout(Duration::from_secs(5), gate.0.notified())
                                     .await.expect("physical MCP result did not reach handoff");
                                 assert!(accepted_external_result.lock().unwrap().is_none());
+                                if let Some((path, revoked, snapshots)) = &audit_reload {
+                                    std::fs::write(path, revoked).unwrap();
+                                    let reload = handle.handle_control_input_for_connection_with_snapshots(
+                                        crate::control::encode_control_body(r#"{"jsonrpc":"2.0","id":"reload","method":"config/reload","params":{"idempotency_key":"budget-mcp-audit-refusal"}}"#),
+                                        4096,
+                                        crate::control::ControlConnectionState::trusted_existing_client(primary.clone()),
+                                        crate::storage::snapshot::SnapshotRepository::new(snapshots.clone()),
+                                    ).await.unwrap();
+                                    let (body, _) = crate::control::decode_control_frame(&reload.output, 4096).unwrap();
+                                    assert!(body.contains("audit logging is required but disabled") || body.contains(r#""operation":"reload""#), "{body}");
+                                    assert!(handle.agent_turn_is_running(&turn).await.unwrap());
+                                    return;
+                                }
                                 let mut foreign = late_key.clone();
                                 foreign.2.push_str("-foreign");
                                 assert!(!handle.complete_joined_budget_external_action(foreign, custody.clone().unwrap()).await.unwrap());
@@ -3238,6 +3384,18 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
                             assert_eq!(handle.detached_external_receipt_for_tests(late_key.clone(), root).await.unwrap(), None);
                         } else {
                             record_owned_agent_provider_worker(result, &handle, &mut report, &mut native_owners, &drains).await.map_err(|error| error.to_string())?;
+                        }
+                        if refuse_mcp_audit {
+                            assert!(native_owners.is_empty(), "refusal must not leave a delivery worker to retry");
+                            assert!(accepted_external_result.lock().unwrap().is_none(), "refusal is not acceptance");
+                            let (state, ownership) = handle.provider_turn_state_and_ownership_for_tests(&turn).await.unwrap();
+                            assert!(state.is_some(), "the original turn must still be observable before Stop");
+                            assert_eq!(ownership, (false, false), "refusal must not queue or claim a continuation even under budget hold");
+                            assert!(!handle.complete_joined_budget_external_action(late_key.clone(), custody.unwrap()).await.unwrap(), "duplicate delivery cannot qualify again");
+                            assert!(handle.claim_approved_external_action(turn.clone(), action.clone()).await.unwrap().is_none());
+                            assert_eq!(handle.lifecycle_state().await.unwrap(), RuntimeLifecycleState::Running);
+                            late_external_key = Some(late_key);
+                            return Ok(published);
                         }
                         if stdio_mcp && !archive_before_stdio {
                             let custody = custody.as_ref().unwrap();
@@ -3692,6 +3850,11 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
         Ok(())
     };
     exit.service.terminate_all_pane_processes().unwrap();
+    if refuse_mcp_audit && matches!(&exercise, Ok(Ok(_))) {
+        let key = late_external_key.as_ref().unwrap();
+        assert_budget_mcp_audit_refusal_archive(audit_refusal_archive.unwrap(), key);
+        assert!(!exit.service.agent_provider_task_is_pending(&key.0));
+    }
     let known = store.budget_account(&member.root).unwrap().known;
     let effects = std::fs::read(&counter).unwrap_or_default();
     let stdio_calls =

@@ -711,9 +711,14 @@ async fn deliver_joined_external_owner(
             .observe_budget_external_stdio_retirement(owner.key.clone(), owner.custody.clone())
             .await?;
     }
-    let _accepted = response?
+    let disposition = response?
         .await
         .map_err(|_| MezError::invalid_state("async runtime session actor reply was dropped"))??;
+    use crate::host::async_runtime::actor_types::ExternalActionCompletion;
+    let _accepted = match disposition {
+        ExternalActionCompletion::Applied(applied) => applied,
+        ExternalActionCompletion::RetainedAuditRefusal(_cause) => return Ok(()),
+    };
     #[cfg(test)]
     if _accepted && let Some(observer) = &owner.observer {
         *observer.lock().unwrap() = observation;
@@ -1421,7 +1426,9 @@ mod tests {
         };
         // There is no actor receipt for this synthetic task; false is the
         // ordinary stale delivery reply, not a fabricated accepted outcome.
-        let _ = reply.send(Ok(false));
+        let _ = reply.send(Ok(
+            crate::host::async_runtime::actor_types::ExternalActionCompletion::Applied(false),
+        ));
         stop.store(true, Ordering::Release);
         let report = tokio::time::timeout(deadline, driver).await;
         handle.shutdown().await.unwrap();
