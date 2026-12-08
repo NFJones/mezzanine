@@ -818,6 +818,33 @@ async fn mcp_receipt_case(rebind: bool) {
     assert!(actor.service.pending_agent_provider_tasks().is_empty());
     assert_eq!(calls(), 1);
 
+    // Explicit recovery is one admission attempt, not a successful ACK or
+    // permission to regenerate the outcome while the obstruction persists.
+    for _ in 0..2 {
+        let (reply, recovered) = tokio::sync::oneshot::channel();
+        Box::pin(actor.handle_request(AsyncRuntimeRequest::RecoverClaimedTranscripts { reply }))
+            .await;
+        let refused = next_completion(&mut actor).await;
+        assert!(
+            matches!(&refused, AsyncRuntimeRequest::CompleteTranscriptReceipts { results, .. }
+            if matches!(results.as_slice(), [(retry_id, Err(error))] if *retry_id == id
+                && error.kind() == crate::error::MezErrorKind::InvalidState
+                && error.message() == "transcript receipt staging path is not a regular file"))
+        );
+        Box::pin(actor.handle_request(refused)).await;
+        assert_eq!(recovered.await.unwrap().unwrap(), 0);
+        assert_eq!(
+            actor
+                .side_effect_routes
+                .held_transcript_receipt_for_tests(id, &path),
+            Some((&batch, true))
+        );
+        assert!(actor.service.pending_agent_provider_tasks().is_empty());
+        assert!(store.pending_append_receipts().unwrap().is_empty());
+        assert_eq!(fs::read(&path).unwrap(), prefix_bytes);
+        assert_eq!(calls(), 1);
+    }
+
     let replacement = "mcp-receipt-replacement";
     assert_ne!(cid, replacement);
     if rebind {
