@@ -146,6 +146,63 @@ fn accounted_commit_preserves_receipt_when_raw_destination_is_hard_linked() {
     assert!(remaining.is_empty());
 }
 
+/// The root-level fallback is a raw input even before a payload directory exists.
+#[cfg(unix)]
+#[test]
+fn accounted_legacy_archive_rejects_hard_link_before_and_after_receipt_sync() {
+    let root = temp_root("accounted-legacy-alias");
+    let store = AgentTranscriptStore::new(&root);
+    let row = entry("conversation-b", 1, TranscriptRole::User);
+    let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+    let original = store.legacy_transcript_path_for("conversation-a").unwrap();
+    let legacy = store
+        .legacy_transcript_path_for(batch.conversation_id())
+        .unwrap();
+    fs::create_dir_all(&root).unwrap();
+    fs::write(&original, b"").unwrap();
+    fs::hard_link(&original, &legacy).unwrap();
+
+    let admission = store.accept_transcript_append_receipt(&batch, 1);
+    let fresh_receipts = store.pending_append_receipts();
+    let fresh_bytes = fs::read(&original).unwrap();
+    fs::remove_file(&legacy).unwrap();
+    if let Ok(()) = admission {
+        fs::remove_dir_all(root).unwrap();
+        panic!("ordinary admission accepted an aliased legacy archive");
+    }
+
+    // A regular single-link legacy archive can still own a receipt.
+    fs::write(&legacy, b"").unwrap();
+    let accepted = store.accept_transcript_append_receipt(&batch, 1);
+    fs::remove_file(&legacy).unwrap();
+    fs::hard_link(&original, &legacy).unwrap();
+    let commit = store.commit_accounted_transcript_batch(&batch, 1);
+    let foreign_bytes = fs::read(&original).unwrap();
+    let raw_exists = store
+        .transcript_path(batch.conversation_id())
+        .unwrap()
+        .exists();
+    fs::remove_file(&legacy).unwrap();
+    let held = store.pending_append_receipts();
+    let recovered = store.commit_accounted_transcript_batch(&batch, 1);
+    let rows = store.inspect(&row.conversation_id);
+    let remaining = store.pending_append_receipts();
+    fs::remove_dir_all(root).unwrap();
+
+    let conflict = crate::TranscriptStoreErrorKind::Conflict;
+    assert_eq!(admission.unwrap_err().kind(), conflict);
+    assert!(fresh_receipts.unwrap().is_empty());
+    assert!(fresh_bytes.is_empty());
+    accepted.unwrap();
+    assert_eq!(commit.unwrap_err().kind(), conflict);
+    assert!(foreign_bytes.is_empty());
+    assert!(!raw_exists);
+    assert_eq!(held.unwrap(), vec![vec![row.clone()]]);
+    assert!(recovered.unwrap() > 0);
+    assert_eq!(rows.unwrap(), vec![row]);
+    assert!(remaining.unwrap().is_empty());
+}
+
 /// A valid placement database can belong to another conversation's lease.
 #[cfg(unix)]
 #[test]

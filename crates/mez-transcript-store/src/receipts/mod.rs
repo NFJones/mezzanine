@@ -789,10 +789,23 @@ impl AgentTranscriptStore {
                     "ordinary transcript destination is not a real directory",
                 ));
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        match fs::symlink_metadata(self.transcript_path_for(conversation_id)?) {
+        let raw = self.transcript_path_for(conversation_id)?;
+        Self::check_ordinary_raw_path(&raw)?;
+        // Recovery can name the legacy layout independently of the current
+        // read fallback, and a legacy file can exist without a directory.
+        let legacy = self.legacy_transcript_path_for(conversation_id)?;
+        if legacy != raw {
+            Self::check_ordinary_raw_path(&legacy)?;
+        }
+        super::row_origins::check_ordinary_placement_destination(&directory)
+    }
+
+    /// Allows an absent raw file but does not follow a final symlink.
+    fn check_ordinary_raw_path(path: &Path) -> Result<()> {
+        match fs::symlink_metadata(path) {
             Ok(metadata) => {
                 #[cfg(unix)]
                 if metadata.is_file() && metadata.nlink() != 1 {
@@ -805,11 +818,11 @@ impl AgentTranscriptStore {
                         "ordinary transcript path is not a regular file",
                     ));
                 }
+                Ok(())
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
         }
-        super::row_origins::check_ordinary_placement_destination(&directory)
     }
 
     /// Admits the receipt prepared from this same immutable batch while its
