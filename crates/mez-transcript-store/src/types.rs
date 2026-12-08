@@ -261,6 +261,12 @@ pub struct AgentTranscriptStore {
     /// One-shot pause before the final receipt overlap scan.
     #[cfg(test)]
     pub(super) receipt_settlement_scan_barrier: Arc<Mutex<Option<ArchiveRecoveryReadBarrier>>>,
+    /// One-shot pause after validating raw history, before extending it.
+    #[cfg(test)]
+    pub(super) raw_extension_barrier: Arc<Mutex<Option<ArchiveRecoveryReadBarrier>>>,
+    /// One-shot pause after legacy raw rename, before repairing its mode.
+    #[cfg(test)]
+    pub(super) legacy_promotion_barrier: Arc<Mutex<Option<ArchiveRecoveryReadBarrier>>>,
     /// Test-only one-shot failure immediately before replacing session metadata.
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fail_agent_session_metadata_write: Arc<AtomicBool>,

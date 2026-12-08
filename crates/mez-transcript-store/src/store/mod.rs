@@ -30,9 +30,9 @@ use sha2::{Digest, Sha256};
 use crate::error::{Result, TranscriptStoreError, TranscriptStoreErrorKind};
 use mez_agent::transcript::{bound_session_title, is_display_format_character};
 
-/// Open raw source retained from matched-only repair through receipt retirement.
+/// Open raw source retained from reconciliation through receipt retirement.
 /// The caller must hold the same conversation lease for the entire operation.
-pub(super) struct MatchedRawTranscript {
+pub(super) struct ReconciledRawTranscript {
     path: PathBuf,
     file: std_fs::File,
 }
@@ -494,6 +494,14 @@ struct LegacyTranscriptPromotion {
     legacy_path: PathBuf,
     transcript_path: PathBuf,
 }
+
+/// Reconciliation may move only a legacy archive it has already validated.
+enum LegacyRawPromotion<'a> {
+    Discover,
+    Preserve,
+    Checked(&'a std_fs::File),
+}
+
 /// Defines the SESSION PRESENTATION FILE NAME const used by this subsystem.
 ///
 /// Keeping this value documented makes the contract explicit at the module
@@ -799,6 +807,10 @@ impl AgentTranscriptStore {
             fail_agent_session_metadata_write: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             receipt_settlement_scan_barrier: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            raw_extension_barrier: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            legacy_promotion_barrier: Arc::new(Mutex::new(None)),
             #[cfg(any(test, feature = "test-support"))]
             active_metadata_fault: Arc::new(AtomicU8::new(0)),
             #[cfg(any(test, feature = "test-support"))]
@@ -863,6 +875,10 @@ impl AgentTranscriptStore {
             fail_compaction_epoch_write: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             receipt_settlement_scan_barrier: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            raw_extension_barrier: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            legacy_promotion_barrier: Arc::new(Mutex::new(None)),
             replay_epoch_fault: Arc::new(Mutex::new(None)),
             active_metadata_fault: Arc::new(AtomicU8::new(0)),
             fail_compaction_epoch_before_rename: Arc::new(AtomicBool::new(false)),
@@ -1435,19 +1451,19 @@ impl AgentTranscriptStore {
             .map(|(bytes, _)| bytes)
     }
 
-    /// Carries the repaired source only when all rows already matched. An
-    /// extension still uses the existing write path and returns no witness.
+    /// Retains the checked descriptor used to sync or write every nonempty
+    /// span so ordinary settlement can verify that same physical source.
     pub(super) fn reconcile_conversation_rows_locked(
         &self,
         conversation_id: &str,
         entries: &[&TranscriptEntry],
         _lease: &std_fs::File,
-    ) -> Result<(usize, Option<MatchedRawTranscript>)> {
+    ) -> Result<(usize, Option<ReconciledRawTranscript>)> {
         if entries.is_empty() {
             return Ok((0, None));
         }
         let mut bytes = 0usize;
-        let path = self.existing_transcript_path_for(conversation_id)?;
+        let mut path = self.existing_transcript_path_for(conversation_id)?;
         let mut source = match std_fs::symlink_metadata(&path) {
             Ok(_) => Some(Self::open_checked_raw_transcript(
                 &path,
@@ -1477,6 +1493,17 @@ impl AgentTranscriptStore {
                 "transcript append sequence conflicts with durable contents",
             ));
         }
+        #[cfg(test)]
+        if matched < entries.len() {
+            let barrier = self.raw_extension_barrier.lock().unwrap().take();
+            if let Some(barrier) = barrier {
+                barrier.observed.send(()).unwrap();
+                barrier
+                    .resume
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap();
+            }
+        }
         let mut next_sequence = committed.saturating_add(1);
         for &entry in &entries[matched..] {
             if entry.sequence != next_sequence {
@@ -1490,7 +1517,18 @@ impl AgentTranscriptStore {
                     )
                 });
             }
-            bytes = bytes.saturating_add(self.append_one_locked(entry)?);
+            if bytes == 0 {
+                let writer =
+                    self.open_reconciled_raw_writer(conversation_id, &path, source.as_ref())?;
+                path = writer.path;
+                source = Some(writer.file);
+            }
+            let file = source.as_mut().ok_or_else(|| {
+                TranscriptStoreError::invalid_state("transcript extension has no raw writer")
+            })?;
+            self.check_selected_raw_transcript(conversation_id, &path, file)?;
+            bytes = bytes.saturating_add(self.write_transcript_row_locked(entry, file)?);
+            self.check_selected_raw_transcript(conversation_id, &path, file)?;
             next_sequence = next_sequence.saturating_add(1);
             #[cfg(any(test, feature = "test-support"))]
             if self
@@ -1534,11 +1572,11 @@ impl AgentTranscriptStore {
             }
             self.upsert_catalog_from_files(conversation_id, None)?;
             self.check_selected_raw_transcript(conversation_id, &path, file)?;
-            if matched == entries.len() {
-                return Ok((0, source.map(|file| MatchedRawTranscript { path, file })));
-            }
         }
-        Ok((bytes, None))
+        Ok((
+            bytes,
+            source.map(|file| ReconciledRawTranscript { path, file }),
+        ))
     }
 
     /// Reads the authoritative compaction summary and replay boundary, if one exists.
@@ -2949,17 +2987,94 @@ impl AgentTranscriptStore {
         Self::check_raw_transcript_metadata(&selected)
     }
 
+    /// Opens the writer once for a reconciled span. A second open of an
+    /// existing file must match the retained reader before either row write.
+    fn open_reconciled_raw_writer(
+        &self,
+        conversation_id: &str,
+        original_path: &Path,
+        original: Option<&std_fs::File>,
+    ) -> Result<ReconciledRawTranscript> {
+        let mut options = OpenOptions::new();
+        options.read(true).append(true).mode(0o600);
+        let (path, file) = if let Some(original) = original {
+            self.check_selected_raw_transcript(conversation_id, original_path, original)?;
+            self.retire_stale_active_delete_journal(conversation_id)?;
+            self.open_row_origins_locked(conversation_id)?;
+            self.require_row_origins_for_raw_locked(conversation_id, original_path, original)?;
+            let path = self.transcript_path_for(conversation_id)?;
+            // Preparing placement can promote a legacy archive by rename.
+            Self::check_raw_transcript_at(&path, original)?;
+            let writer = Self::open_checked_raw_transcript(&path, &mut options)?;
+            let before = original.metadata()?;
+            let opened = writer.metadata()?;
+            if (before.dev(), before.ino()) != (opened.dev(), opened.ino()) {
+                return Err(TranscriptStoreError::conflict(
+                    "transcript raw file changed during reconciliation",
+                ));
+            }
+            (path, writer)
+        } else {
+            let path = self.transcript_path_for(conversation_id)?;
+            let legacy = self.legacy_transcript_path_for(conversation_id)?;
+            Self::check_raw_transcript_absent(&path)?;
+            Self::check_raw_transcript_absent(&legacy)?;
+            self.retire_stale_active_delete_journal(conversation_id)?;
+            self.open_row_origins_locked(conversation_id)?;
+            // An absence observation never authorizes promoting a raw file.
+            self.require_row_origins_with_promotion_locked(
+                conversation_id,
+                LegacyRawPromotion::Preserve,
+            )?;
+            Self::check_raw_transcript_absent(&legacy)?;
+            let writer = match Self::open_checked_raw_transcript(&path, options.create_new(true)) {
+                Err(error) if error.io_kind() == Some(std::io::ErrorKind::AlreadyExists) => {
+                    return Err(TranscriptStoreError::conflict(
+                        "transcript raw file appeared during reconciliation",
+                    ));
+                }
+                result => result?,
+            };
+            (path, writer)
+        };
+        Ok(ReconciledRawTranscript { path, file })
+    }
+
+    /// Checks both regular entries and dangling links without following them.
+    fn check_raw_transcript_absent(path: &Path) -> Result<()> {
+        match std_fs::symlink_metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+            Ok(_) => Err(TranscriptStoreError::conflict(
+                "transcript raw file appeared during reconciliation",
+            )),
+        }
+    }
+
+    fn prepare_transcript_append_locked(&self, conversation_id: &str) -> Result<PathBuf> {
+        self.retire_stale_active_delete_journal(conversation_id)?;
+        self.ensure_session_dir(conversation_id)?;
+        self.ensure_row_origins_locked(conversation_id)?;
+        self.transcript_path_for(conversation_id)
+    }
+
     /// Appends one validated transcript entry while its conversation lock is held.
     fn append_one_locked(&self, entry: &TranscriptEntry) -> Result<usize> {
-        self.retire_stale_active_delete_journal(&entry.conversation_id)?;
-        self.ensure_session_dir(&entry.conversation_id)?;
-        self.ensure_row_origins_locked(&entry.conversation_id)?;
-        let path = self.transcript_path_for(&entry.conversation_id)?;
-        let encoded = encode_transcript_entry(entry)?;
+        let path = self.prepare_transcript_append_locked(&entry.conversation_id)?;
         let mut file = Self::open_checked_raw_transcript(
             &path,
             OpenOptions::new().create(true).append(true).mode(0o600),
         )?;
+        self.write_transcript_row_locked(entry, &mut file)
+    }
+
+    /// Writes and syncs a row on the caller's checked append descriptor.
+    fn write_transcript_row_locked(
+        &self,
+        entry: &TranscriptEntry,
+        file: &mut std_fs::File,
+    ) -> Result<usize> {
+        let encoded = encode_transcript_entry(entry)?;
         file.write_all(encoded.as_bytes())?;
         file.write_all(b"\n")?;
         #[cfg(any(test, feature = "test-support"))]
@@ -3508,14 +3623,14 @@ impl AgentTranscriptStore {
         })
     }
 
-    /// Checks overlap on the file actually repaired, not a fresh path open.
-    pub(super) fn inspect_matched_receipt_overlap_locked(
+    /// Checks overlap on the file actually synced, not a fresh path open.
+    pub(super) fn inspect_reconciled_receipt_overlap_locked(
         &self,
         conversation_id: &str,
         entries: &[TranscriptEntry],
-        source: &MatchedRawTranscript,
+        source: &ReconciledRawTranscript,
     ) -> Result<(u64, bool)> {
-        self.check_matched_raw_source_locked(conversation_id, source)?;
+        self.check_reconciled_raw_source_locked(conversation_id, source)?;
         let mut file = &source.file;
         file.rewind()?;
         let first = entries.first().map(|row| row.sequence);
@@ -3532,10 +3647,10 @@ impl AgentTranscriptStore {
         Ok((count, matches))
     }
 
-    pub(super) fn check_matched_raw_source_locked(
+    pub(super) fn check_reconciled_raw_source_locked(
         &self,
         conversation_id: &str,
-        source: &MatchedRawTranscript,
+        source: &ReconciledRawTranscript,
     ) -> Result<()> {
         let selected = self.existing_transcript_path_for(conversation_id)?;
         // Publishing the row-origins marker can promote the flat archive by
@@ -6402,10 +6517,50 @@ impl AgentTranscriptStore {
 
     /// Marks a synced origin database required before its IDs are exposed.
     pub(super) fn require_row_origins_locked(&self, conversation_id: &str) -> Result<()> {
+        self.require_row_origins_with_promotion_locked(
+            conversation_id,
+            LegacyRawPromotion::Discover,
+        )
+    }
+
+    /// Publishes the placement marker without deriving promotion authority
+    /// from a fresh raw-file lookup after reconciliation.
+    pub(super) fn require_row_origins_for_reconciled_raw_locked(
+        &self,
+        conversation_id: &str,
+        source: &ReconciledRawTranscript,
+    ) -> Result<()> {
+        self.require_row_origins_for_raw_locked(conversation_id, &source.path, &source.file)
+    }
+
+    fn require_row_origins_for_raw_locked(
+        &self,
+        conversation_id: &str,
+        path: &Path,
+        file: &std_fs::File,
+    ) -> Result<()> {
+        self.check_selected_raw_transcript(conversation_id, path, file)?;
+        let promotion = if path != self.transcript_path_for(conversation_id)? {
+            LegacyRawPromotion::Checked(file)
+        } else {
+            LegacyRawPromotion::Preserve
+        };
+        self.require_row_origins_with_promotion_locked(conversation_id, promotion)
+    }
+
+    fn require_row_origins_with_promotion_locked(
+        &self,
+        conversation_id: &str,
+        promotion: LegacyRawPromotion<'_>,
+    ) -> Result<()> {
         let mut metadata = self.read_conversation_metadata_locked(conversation_id)?;
         if !metadata.row_origins_required {
             metadata.row_origins_required = true;
-            self.write_conversation_metadata_locked(conversation_id, &metadata)?;
+            self.write_conversation_metadata_with_promotion_locked(
+                conversation_id,
+                &metadata,
+                promotion,
+            )?;
         }
         Ok(())
     }
@@ -6463,8 +6618,32 @@ impl AgentTranscriptStore {
         conversation_id: &str,
         metadata: &ConversationMetadata,
     ) -> Result<()> {
+        self.write_conversation_metadata_with_promotion_locked(
+            conversation_id,
+            metadata,
+            LegacyRawPromotion::Discover,
+        )
+    }
+
+    /// Publishes metadata under the lease with the caller's promotion authority.
+    fn write_conversation_metadata_with_promotion_locked(
+        &self,
+        conversation_id: &str,
+        metadata: &ConversationMetadata,
+        authority: LegacyRawPromotion<'_>,
+    ) -> Result<()> {
         self.retire_stale_active_delete_journal(conversation_id)?;
-        let promotion = self.promote_legacy_transcript_locked(conversation_id)?;
+        let (promotion, checked) = match authority {
+            LegacyRawPromotion::Discover => (
+                self.promote_legacy_transcript_locked(conversation_id, None)?,
+                None,
+            ),
+            LegacyRawPromotion::Preserve => (None, None),
+            LegacyRawPromotion::Checked(file) => (
+                self.promote_legacy_transcript_locked(conversation_id, Some(file))?,
+                Some(file),
+            ),
+        };
         let session_dir = self.session_dir_for(conversation_id)?;
         let path = session_dir.join(SESSION_METADATA_FILE_NAME);
         let temp_path = session_dir.join(".metadata.json.tmp");
@@ -6473,6 +6652,17 @@ impl AgentTranscriptStore {
         let write_result = (|| {
             self.ensure_session_dir(conversation_id)?;
             if let Some(promotion) = promotion.as_ref() {
+                #[cfg(test)]
+                {
+                    let barrier = self.legacy_promotion_barrier.lock().unwrap().take();
+                    if let Some(barrier) = barrier {
+                        barrier.observed.send(()).unwrap();
+                        barrier
+                            .resume
+                            .recv_timeout(std::time::Duration::from_secs(10))
+                            .unwrap();
+                    }
+                }
                 #[cfg(any(test, feature = "test-support"))]
                 if self
                     .fail_legacy_promotion_permissions_after_rename
@@ -6482,7 +6672,12 @@ impl AgentTranscriptStore {
                         "injected legacy promotion permission failure after rename",
                     ));
                 }
-                set_private_file_permissions(&promotion.transcript_path)?;
+                if let Some(file) = checked {
+                    Self::check_raw_transcript_at(&promotion.transcript_path, file)?;
+                    file.set_permissions(std_fs::Permissions::from_mode(0o600))?;
+                } else {
+                    set_private_file_permissions(&promotion.transcript_path)?;
+                }
             }
             #[cfg(any(test, feature = "test-support"))]
             if self
@@ -6513,7 +6708,7 @@ impl AgentTranscriptStore {
         if let Err(error) = write_result {
             let _ = std_fs::remove_file(&temp_path);
             if let Some(promotion) = promotion {
-                self.rollback_legacy_transcript_promotion_locked(&promotion)?;
+                self.rollback_legacy_transcript_promotion_locked(&promotion, checked)?;
                 self.upsert_catalog_from_files(conversation_id, None)?;
                 self.remove_archive_recovery_journal(conversation_id)?;
             }
@@ -6560,9 +6755,10 @@ impl AgentTranscriptStore {
     fn promote_legacy_transcript_locked(
         &self,
         conversation_id: &str,
+        checked: Option<&std_fs::File>,
     ) -> Result<Option<LegacyTranscriptPromotion>> {
         let legacy_path = self.legacy_transcript_path_for(conversation_id)?;
-        if !legacy_path.is_file() {
+        if checked.is_none() && !legacy_path.is_file() {
             return Ok(None);
         }
         let session_dir = self.ensure_session_dir(conversation_id)?;
@@ -6577,7 +6773,12 @@ impl AgentTranscriptStore {
             ArchiveRecoveryOperation::PromoteLegacy,
             CatalogPayloadLayout::Directory,
         )?;
-        std_fs::rename(&legacy_path, &transcript_path)?;
+        if let Some(file) = checked {
+            Self::check_raw_transcript_at(&legacy_path, file)?;
+            Self::rename_qualified_raw_without_replacing(&legacy_path, &transcript_path)?;
+        } else {
+            std_fs::rename(&legacy_path, &transcript_path)?;
+        }
         Ok(Some(LegacyTranscriptPromotion {
             legacy_path,
             transcript_path,
@@ -6588,8 +6789,18 @@ impl AgentTranscriptStore {
     fn rollback_legacy_transcript_promotion_locked(
         &self,
         promotion: &LegacyTranscriptPromotion,
+        checked: Option<&std_fs::File>,
     ) -> Result<()> {
-        if promotion.transcript_path.is_file() && !promotion.legacy_path.exists() {
+        if let Some(file) = checked {
+            // Leave the journal and receipt intact on an observed replacement.
+            Self::check_raw_transcript_at(&promotion.transcript_path, file)?;
+            Self::rename_qualified_raw_without_replacing(
+                &promotion.transcript_path,
+                &promotion.legacy_path,
+            )?;
+            Self::check_raw_transcript_at(&promotion.legacy_path, file)?;
+            file.set_permissions(std_fs::Permissions::from_mode(0o600))?;
+        } else if promotion.transcript_path.is_file() && !promotion.legacy_path.exists() {
             std_fs::rename(&promotion.transcript_path, &promotion.legacy_path)?;
             set_private_file_permissions(&promotion.legacy_path)?;
         }
@@ -6602,6 +6813,20 @@ impl AgentTranscriptStore {
             std_fs::remove_dir(session_dir)?;
         }
         Ok(())
+    }
+
+    /// Protects the destination from clobbering. The preceding source check
+    /// is not an atomic compare-and-rename or a parent namespace lease.
+    fn rename_qualified_raw_without_replacing(from: &Path, to: &Path) -> Result<()> {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+
+        match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+            Ok(()) => Ok(()),
+            Err(rustix::io::Errno::EXIST) => Err(TranscriptStoreError::conflict(
+                "transcript raw destination appeared during promotion",
+            )),
+            Err(error) => Err(std::io::Error::from(error).into()),
+        }
     }
 
     fn presentation_path_for(&self, conversation_id: &str) -> Result<PathBuf> {

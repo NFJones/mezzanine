@@ -445,6 +445,213 @@ fn accounted_matched_settlement_preserves_receipt_when_raw_is_replaced() {
     assert!(remaining.unwrap().is_empty());
 }
 
+/// Extending an archive must not write into a substitute for the validated prefix.
+#[test]
+fn accounted_extension_refuses_replaced_raw_prefix() {
+    let root = temp_root("accounted-replaced-extension-prefix");
+    let store = AgentTranscriptStore::new(&root);
+    let conversation = "conversation-b";
+    let prefix = entry(conversation, 1, TranscriptRole::User);
+    let row = entry(conversation, 2, TranscriptRole::Assistant);
+    let first = crate::TranscriptAppendBatch::owned_rows(vec![prefix.clone()]).unwrap();
+    let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+    store.commit_accounted_transcript_batch(&first, 1).unwrap();
+    store.accept_transcript_append_receipt(&batch, 2).unwrap();
+
+    let path = store.transcript_path(conversation).unwrap();
+    let original = root.join("original");
+    let replacement = root.join("replacement");
+    let before = fs::read(&path).unwrap();
+    fs::write(&replacement, &before).unwrap();
+    let (observed, entered) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    *store.raw_extension_barrier.lock().unwrap() =
+        Some(crate::types::ArchiveRecoveryReadBarrier { observed, resume });
+    let writer = thread::spawn({
+        let store = store.clone();
+        let batch = batch.clone();
+        move || store.commit_accounted_transcript_batch(&batch, 2)
+    });
+    let reached = entered.recv_timeout(Duration::from_secs(5));
+    let swapped = reached.is_ok().then(|| {
+        fs::rename(&path, &original)?;
+        fs::rename(&replacement, &path)
+    });
+    let released = release.send(());
+    let refused = writer.join().unwrap();
+    reached.expect("commit did not reach the raw extension boundary");
+    swapped.unwrap().unwrap();
+    released.unwrap();
+
+    let replacement_bytes = fs::read(&path).unwrap();
+    let original_bytes = fs::read(&original).unwrap();
+    let held = store.pending_append_receipts();
+    fs::rename(&original, &path).unwrap();
+    let recovered = store.commit_accounted_transcript_batch(&batch, 2);
+    let final_bytes = fs::read(&path).unwrap();
+    let rows = store.inspect(conversation);
+    let remaining = store.pending_append_receipts();
+    fs::remove_dir_all(root).unwrap();
+
+    assert_eq!(replacement_bytes, before, "appended into the replacement");
+    assert_eq!(original_bytes, before);
+    assert_eq!(
+        refused.unwrap_err().kind(),
+        crate::TranscriptStoreErrorKind::Conflict
+    );
+    assert_eq!(held.unwrap(), vec![vec![row.clone()]]);
+    assert_eq!(recovered.unwrap(), final_bytes.len() - before.len());
+    assert!(final_bytes.starts_with(&before));
+    assert_eq!(rows.unwrap(), vec![prefix, row]);
+    assert!(remaining.unwrap().is_empty());
+}
+
+/// Writer setup must not promote or extend a raw file that appeared after
+/// reconciliation observed an empty destination.
+#[test]
+fn accounted_first_append_refuses_late_raw_file_without_mutation() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    for layout in ["legacy", "canonical"] {
+        let root = temp_root(&format!("accounted-late-first-raw-{layout}"));
+        let store = AgentTranscriptStore::new(&root);
+        let row = entry("conversation-b", 1, TranscriptRole::User);
+        let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+        let conversation = batch.conversation_id();
+        store.accept_transcript_append_receipt(&batch, 1).unwrap();
+        let path = store.transcript_path(conversation).unwrap();
+        let legacy = store.legacy_transcript_path_for(conversation).unwrap();
+        let late = if layout == "legacy" { &legacy } else { &path };
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        assert!(!path.exists() && !legacy.exists());
+
+        let (observed, entered) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        *store.raw_extension_barrier.lock().unwrap() =
+            Some(crate::types::ArchiveRecoveryReadBarrier { observed, resume });
+        let writer = thread::spawn({
+            let store = store.clone();
+            let batch = batch.clone();
+            move || store.commit_accounted_transcript_batch(&batch, 1)
+        });
+        let reached = entered.recv_timeout(Duration::from_secs(5));
+        let installed = reached.is_ok().then(|| {
+            fs::write(late, b"unqualified raw bytes")?;
+            fs::set_permissions(late, fs::Permissions::from_mode(0o640))?;
+            fs::metadata(late)
+        });
+        let released = release.send(());
+        let refused = writer.join().unwrap();
+        reached.expect("commit did not reach the raw extension boundary");
+        let installed = installed.unwrap().unwrap();
+        released.unwrap();
+
+        let selected = fs::metadata(late);
+        let late_bytes = fs::read(late);
+        let unexpected_name_exists = if layout == "legacy" {
+            path.exists()
+        } else {
+            legacy.exists()
+        };
+        let held = store.pending_append_receipts();
+        // Clean up both names even if the defective writer moved the fixture.
+        for candidate in [&legacy, &path] {
+            if candidate.exists() {
+                fs::remove_file(candidate).unwrap();
+            }
+        }
+        let recovered = store.commit_accounted_transcript_batch(&batch, 1);
+        let raw = fs::read(&path);
+        let rows = store.inspect(conversation);
+        let remaining = store.pending_append_receipts();
+        fs::remove_dir_all(root).unwrap();
+
+        let selected = selected.expect("refusal moved the late raw file");
+        assert_eq!(
+            (selected.dev(), selected.ino()),
+            (installed.dev(), installed.ino())
+        );
+        assert_eq!(selected.mode() & 0o777, 0o640);
+        assert_eq!(late_bytes.unwrap(), b"unqualified raw bytes");
+        assert!(!unexpected_name_exists);
+        assert_eq!(
+            refused.unwrap_err().kind(),
+            crate::TranscriptStoreErrorKind::Conflict
+        );
+        assert_eq!(held.unwrap(), vec![vec![row.clone()]]);
+        assert_eq!(recovered.unwrap(), raw.unwrap().len());
+        assert_eq!(rows.unwrap(), vec![row]);
+        assert!(remaining.unwrap().is_empty());
+    }
+}
+
+/// Legacy promotion must not chmod a file substituted for the renamed inode.
+#[test]
+fn accounted_legacy_extension_refuses_post_promotion_replacement() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = temp_root("accounted-promoted-prefix-replaced");
+    let store = AgentTranscriptStore::new(&root);
+    let conversation = "conversation-b";
+    let prefix = entry(conversation, 1, TranscriptRole::User);
+    let row = entry(conversation, 2, TranscriptRole::Assistant);
+    let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+    let legacy = store.legacy_transcript_path_for(conversation).unwrap();
+    let current = store.transcript_path(conversation).unwrap();
+    let original = root.join("original");
+    let bytes = format!(
+        "{}\n",
+        crate::encoding::encode_transcript_entry(&prefix).unwrap()
+    );
+    fs::create_dir_all(&root).unwrap();
+    fs::write(&legacy, &bytes).unwrap();
+    fs::set_permissions(&legacy, fs::Permissions::from_mode(0o644)).unwrap();
+    store.accept_transcript_append_receipt(&batch, 2).unwrap();
+
+    let (observed, entered) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    *store.legacy_promotion_barrier.lock().unwrap() =
+        Some(crate::types::ArchiveRecoveryReadBarrier { observed, resume });
+    let writer = thread::spawn({
+        let store = store.clone();
+        let batch = batch.clone();
+        move || store.commit_accounted_transcript_batch(&batch, 2)
+    });
+    let reached = entered.recv_timeout(Duration::from_secs(5));
+    let swapped = reached.is_ok().then(|| {
+        fs::rename(&current, &original)?;
+        fs::write(&current, &bytes)?;
+        fs::set_permissions(&current, fs::Permissions::from_mode(0o640))
+    });
+    let released = release.send(());
+    let refused = writer.join().unwrap();
+    reached.expect("commit did not reach the post-rename boundary");
+    swapped.unwrap().unwrap();
+    released.unwrap();
+
+    let substitute = fs::read(&current);
+    let substitute_mode = fs::metadata(&current).map(|metadata| metadata.permissions().mode());
+    let original_bytes = fs::read(&original);
+    let held = store.pending_append_receipts();
+    fs::rename(&original, &current).unwrap();
+    let recovered = store.commit_accounted_transcript_batch(&batch, 2);
+    let rows = store.inspect(conversation);
+    let remaining = store.pending_append_receipts();
+    fs::remove_dir_all(root).unwrap();
+
+    assert_eq!(substitute_mode.unwrap() & 0o777, 0o640);
+    assert_eq!(substitute.unwrap(), bytes.as_bytes());
+    assert_eq!(original_bytes.unwrap(), bytes.as_bytes());
+    assert_eq!(
+        refused.unwrap_err().kind(),
+        crate::TranscriptStoreErrorKind::Conflict
+    );
+    assert_eq!(held.unwrap(), vec![vec![row.clone()]]);
+    assert!(recovered.unwrap() > 0);
+    assert_eq!(rows.unwrap(), vec![prefix, row]);
+    assert!(remaining.unwrap().is_empty());
+}
+
 /// Publishing the placement marker may rename the original raw file.
 #[test]
 fn accounted_matched_settlement_accepts_legacy_promotion() {

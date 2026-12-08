@@ -220,17 +220,22 @@ impl AgentTranscriptStore {
         &self,
         batch: &TranscriptAppendBatch,
         lease: &File,
-    ) -> Result<Option<crate::store::MatchedRawTranscript>> {
+    ) -> Result<(usize, crate::store::ReconciledRawTranscript)> {
         let Some(accounting) = batch.row_accounting() else {
-            return Ok(None);
+            return Err(TranscriptStoreError::invalid_args(
+                "ordinary append is missing its occurrence proposal",
+            ));
         };
         self.ordinary_accounting_state_locked(batch)?;
         self.ensure_custody_receipts_settled_locked(batch.conversation_id())?;
         #[cfg(any(test, feature = "test-support"))]
         self.check_transcript_append_failure_for_tests()?;
         let rows = batch.entries().iter().collect::<Vec<_>>();
-        let (_, source) =
+        let (bytes, source) =
             self.reconcile_conversation_rows_locked(batch.conversation_id(), &rows, lease)?;
+        let source = source.ok_or_else(|| {
+            TranscriptStoreError::invalid_state("ordinary append has no reconciled raw source")
+        })?;
         let existing =
             self.transcript_row_records_locked(batch.conversation_id(), accounting.origins())?;
         let mut connection = self.open_row_origins_locked(batch.conversation_id())?;
@@ -256,7 +261,7 @@ impl AgentTranscriptStore {
         }
         self.publish_row_digests_in_transaction(&transaction, batch)?;
         transaction.commit()?;
-        self.require_row_origins_locked(batch.conversation_id())?;
+        self.require_row_origins_for_reconciled_raw_locked(batch.conversation_id(), &source)?;
         if batch.entries().iter().any(|entry| {
             entry.role == mez_agent::TranscriptRole::System
                 && entry
@@ -265,7 +270,7 @@ impl AgentTranscriptStore {
         }) {
             self.validate_terminal_compaction_handoffs_locked(batch.conversation_id())?;
         }
-        Ok(source)
+        Ok((bytes, source))
     }
 
     /// Requires original placement and available proposal costs before receipt
@@ -337,30 +342,10 @@ impl AgentTranscriptStore {
         }
         let receipt = AppendReceipt::from_batch(batch, generation)?;
         let _lease = self.acquire_ordinary_transcript_lock(batch.conversation_id())?;
-        let path = self.transcript_path(batch.conversation_id())?;
-        let before = match std::fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.is_file() => metadata.len(),
-            Ok(_) => {
-                return Err(TranscriptStoreError::invalid_state(
-                    "ordinary transcript path is not a regular file",
-                ));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
-            Err(error) => return Err(error.into()),
-        };
         self.accept_prepared_transcript_receipt_locked(batch, &receipt, &_lease)?;
-        let source = self.reconcile_ordinary_accounting_locked(batch, &_lease)?;
-        self.settle_prepared_transcript_receipt_locked(batch, &receipt, &_lease, source.as_ref())?;
-        if source.is_some() {
-            // Matched-only reconciliation wrote no raw rows, including when
-            // the checked payload is in the legacy layout.
-            return Ok(0);
-        }
-        let after = std::fs::metadata(path)?.len();
-        usize::try_from(after.checked_sub(before).ok_or_else(|| {
-            TranscriptStoreError::invalid_state("ordinary transcript append shortened its source")
-        })?)
-        .map_err(|_| TranscriptStoreError::invalid_state("ordinary transcript byte count overflow"))
+        let (bytes, source) = self.reconcile_ordinary_accounting_locked(batch, &_lease)?;
+        self.settle_prepared_transcript_receipt_locked(batch, &receipt, &_lease, Some(&source))?;
+        Ok(bytes)
     }
 
     /// Repairs this conversation's unfinished ordinary or typed-initial accounting before
@@ -431,12 +416,12 @@ impl AgentTranscriptStore {
                 self.settle_prepared_transcript_receipt_locked(&batch, &receipt, lease, None)?;
             } else if receipt.row_accounting.is_some() {
                 let batch = receipt.batch()?;
-                let source = self.reconcile_ordinary_accounting_locked(&batch, lease)?;
+                let (_, source) = self.reconcile_ordinary_accounting_locked(&batch, lease)?;
                 self.settle_prepared_transcript_receipt_locked(
                     &batch,
                     &receipt,
                     lease,
-                    source.as_ref(),
+                    Some(&source),
                 )?;
             }
         }

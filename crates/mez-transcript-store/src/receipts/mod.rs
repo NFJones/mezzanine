@@ -1160,7 +1160,7 @@ impl AgentTranscriptStore {
         batch: &TranscriptAppendBatch,
         receipt: &AppendReceipt,
         _lease: &fs::File,
-        source: Option<&crate::store::MatchedRawTranscript>,
+        source: Option<&crate::store::ReconciledRawTranscript>,
     ) -> Result<()> {
         let directory = self.append_receipt_directory();
         match fs::symlink_metadata(&directory) {
@@ -1231,18 +1231,18 @@ impl AgentTranscriptStore {
     }
 
     /// Checks the complete archive and placement before acknowledging or
-    /// removing the receipt. A matched source cannot fall back to a reopen.
+    /// removing the receipt. A reconciled source cannot fall back to a reopen.
     fn verify_settling_append_receipt(
         &self,
         batch: &TranscriptAppendBatch,
-        source: Option<&crate::store::MatchedRawTranscript>,
+        source: Option<&crate::store::ReconciledRawTranscript>,
         receipt_present: bool,
     ) -> Result<()> {
         let entries = batch.entries();
         let conversation_id = batch.conversation_id();
         let (count, exact_overlap) = match source {
             Some(source) => {
-                self.inspect_matched_receipt_overlap_locked(conversation_id, entries, source)?
+                self.inspect_reconciled_receipt_overlap_locked(conversation_id, entries, source)?
             }
             None => self.inspect_receipt_overlap_locked(conversation_id, entries)?,
         };
@@ -1256,7 +1256,7 @@ impl AgentTranscriptStore {
         self.verify_initial_projection_committed_locked(batch)?;
         self.verify_ordinary_accounting_committed_locked(batch)?;
         if let Some(source) = source {
-            self.check_matched_raw_source_locked(conversation_id, source)?;
+            self.check_reconciled_raw_source_locked(conversation_id, source)?;
         }
         Ok(())
     }
