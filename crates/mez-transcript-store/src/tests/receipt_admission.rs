@@ -587,6 +587,122 @@ fn accounted_publication_preserves_occupied_receipt() {
     assert!(!staging_remains);
 }
 
+/// A staged receipt belongs to the directory in which it was written and synced.
+#[test]
+fn accounted_publication_preserves_staging_when_directory_changes() {
+    let root = temp_root("accounted-publication-directory-changed");
+    let store = AgentTranscriptStore::new(&root);
+    let row = entry("conversation-b", 1, TranscriptRole::User);
+    let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+    let raw = store.transcript_path(batch.conversation_id()).unwrap();
+    let directory = root.join(".append-receipts");
+    let original = root.join("original-receipts");
+    let substitute = root.join("substitute-receipts");
+    fs::create_dir_all(&substitute).unwrap();
+
+    let (observed, entered) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    *store.receipt_publication_barrier.lock().unwrap() =
+        Some(crate::types::ArchiveRecoveryReadBarrier { observed, resume });
+    let writer = thread::spawn({
+        let store = store.clone();
+        let batch = batch.clone();
+        move || store.commit_accounted_transcript_batch(&batch, 1)
+    });
+    let reached = entered.recv_timeout(Duration::from_secs(5));
+    let swapped = reached.is_ok().then(|| -> std::io::Result<_> {
+        let name = fs::read_dir(&directory)?
+            .next()
+            .ok_or_else(|| std::io::Error::other("missing staged receipt"))??
+            .file_name();
+        let bytes = fs::read(directory.join(&name))?;
+        fs::write(substitute.join(&name), &bytes)?;
+        fs::rename(&directory, &original)?;
+        fs::rename(&substitute, &directory)?;
+        Ok((name, bytes))
+    });
+    let released = release.send(());
+    let refused = writer.join().unwrap();
+    reached.expect("commit did not reach receipt publication");
+    let (name, bytes) = swapped.unwrap().unwrap();
+    released.unwrap();
+
+    let held = fs::read(original.join(&name));
+    let untouched = fs::read(directory.join(&name));
+    let raw_exists = raw.exists();
+    fs::rename(&directory, &substitute).unwrap();
+    fs::rename(&original, &directory).unwrap();
+    let recovered = store.commit_accounted_transcript_batch(&batch, 1);
+    let rows = store.inspect(batch.conversation_id());
+    let remaining = store.pending_append_receipts();
+    let staging_remains = directory.join(&name).exists();
+    fs::remove_dir_all(root).unwrap();
+
+    assert_eq!(
+        untouched.expect("publication consumed substitute staging"),
+        bytes
+    );
+    assert_eq!(held.unwrap(), bytes);
+    assert!(!raw_exists);
+    assert_eq!(
+        refused.unwrap_err().kind(),
+        crate::TranscriptStoreErrorKind::Conflict
+    );
+    assert!(recovered.unwrap() > 0);
+    assert_eq!(rows.unwrap(), vec![row]);
+    assert!(remaining.unwrap().is_empty());
+    assert!(!staging_remains);
+}
+
+/// Run the permission check in a separate process: umask is process-wide.
+#[test]
+fn first_receipt_publication_repairs_directory_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    const ROOT: &str = "MEZ_TEST_RECEIPT_UMASK_ROOT";
+    if let Some(root) = std::env::var_os(ROOT) {
+        let root = std::path::PathBuf::from(root);
+        let store = AgentTranscriptStore::new(&root);
+        let row = entry("conversation-b", 1, TranscriptRole::User);
+        let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+        let directory = root.join(".append-receipts");
+        assert!(!directory.exists());
+        store.accept_transcript_append_receipt(&batch, 1).unwrap();
+        assert_eq!(
+            fs::metadata(directory).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(store.pending_append_receipts().unwrap(), vec![vec![row]]);
+        return;
+    }
+
+    let root = temp_root("receipt-restrictive-umask");
+    fs::create_dir(&root).unwrap();
+    let result = Command::new("sh")
+        .args(["-c", "umask 0400; exec \"$@\"", "receipt-umask"])
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "tests::receipt_admission::first_receipt_publication_repairs_directory_mode",
+        ])
+        .env(ROOT, &root)
+        .output();
+    // A failing child can leave the generated directory without read access.
+    let directory = root.join(".append-receipts");
+    if fs::symlink_metadata(&directory).is_ok_and(|metadata| metadata.is_dir()) {
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::remove_dir_all(root).unwrap();
+    let output = result.unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// Extending an archive must not write into a substitute for the validated prefix.
 #[test]
 fn accounted_extension_refuses_replaced_raw_prefix() {

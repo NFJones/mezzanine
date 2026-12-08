@@ -30,8 +30,8 @@ use std::path::{Path, PathBuf};
 
 use mez_agent::transcript::{TranscriptEntry, validate_conversation_id};
 use rustix::fs::{
-    AtFlags, CWD, FileType, Mode, OFlags, RenameFlags, fstat, openat, renameat_with, statat,
-    unlinkat,
+    AtFlags, FileType, Mode, OFlags, RenameFlags, chmodat, fstat, mkdirat, openat, renameat_with,
+    statat, unlinkat,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -485,7 +485,7 @@ fn receipt_conversation_id(path: &Path) -> Result<Option<&str>> {
 /// The descriptor binds I/O, but this check is not a namespace lease.
 fn check_receipt_directory_selection(path: &Path, directory: &fs::File) -> Result<()> {
     let changed =
-        || TranscriptStoreError::conflict("transcript receipt directory changed during settlement");
+        || TranscriptStoreError::conflict("transcript receipt directory selection changed");
     let selected = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(changed()),
@@ -959,31 +959,95 @@ impl AgentTranscriptStore {
             entries.iter().filter(|row| row.sequence > committed_count),
             pending.iter().flat_map(|(_, _, rows)| rows).chain(entries),
         )?;
-        let directory = self.append_receipt_directory();
-        fs::create_dir_all(&directory)?;
-        set_private_dir_permissions(&directory)?;
-        let path = directory.join(receipt.filename());
-        let temporary = path.with_extension("json.tmp");
-        match fs::symlink_metadata(&temporary) {
-            Ok(metadata) if metadata.file_type().is_file() => fs::remove_file(&temporary)?,
+        let directory_path = self.append_receipt_directory();
+        let root = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY)
+            .open(&self.root)?;
+        let directory_name = ".append-receipts";
+        let created = match mkdirat(&root, directory_name, Mode::from_raw_mode(0o700)) {
+            Ok(()) => true,
+            Err(rustix::io::Errno::EXIST) => false,
+            Err(error) => return Err(std::io::Error::from(error).into()),
+        };
+        // A restrictive umask can remove read permission before we can open
+        // the new directory. Preserve owner mode repair at provisioning time.
+        // This name-based step is not a lease; receipt I/O starts only after
+        // the no-follow open and identity checks below.
+        let created_identity = if created {
+            let stat = statat(&root, directory_name, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(std::io::Error::from)?;
+            if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+                return Err(TranscriptStoreError::invalid_state(
+                    "transcript receipt directory is not a real directory",
+                ));
+            }
+            if stat.st_mode & 0o700 != 0o700 {
+                chmodat(
+                    &root,
+                    directory_name,
+                    Mode::from_raw_mode(0o700),
+                    AtFlags::empty(),
+                )
+                .map_err(std::io::Error::from)?;
+            }
+            Some((stat.st_dev, stat.st_ino))
+        } else {
+            None
+        };
+        let directory = match openat(
+            &root,
+            directory_name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(directory) => fs::File::from(directory),
+            Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+                return Err(TranscriptStoreError::invalid_state(
+                    "transcript receipt directory is not a real directory",
+                ));
+            }
+            Err(error) => return Err(std::io::Error::from(error).into()),
+        };
+        if let Some(expected) = created_identity {
+            let opened = fstat(&directory).map_err(std::io::Error::from)?;
+            if (opened.st_dev, opened.st_ino) != expected {
+                return Err(TranscriptStoreError::conflict(
+                    "transcript receipt directory selection changed",
+                ));
+            }
+        }
+        check_receipt_directory_selection(&directory_path, &directory)?;
+        directory.set_permissions(fs::Permissions::from_mode(0o700))?;
+        let name = receipt.filename();
+        let temporary = format!("{name}.tmp");
+        match statat(&directory, temporary.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => {
+                unlinkat(&directory, temporary.as_str(), AtFlags::empty())
+                    .map_err(std::io::Error::from)?;
+            }
             Ok(_) => {
                 return Err(TranscriptStoreError::invalid_state(
                     "transcript receipt staging path is not a regular file",
                 ));
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(error) => return Err(std::io::Error::from(error).into()),
         }
         let bytes = serde_json::to_vec(&receipt).map_err(|error| {
             TranscriptStoreError::invalid_state(format!(
                 "transcript receipt encode failed: {error}"
             ))
         })?;
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let mut file = options.open(&temporary)?;
+        let mut file = fs::File::from(
+            openat(
+                &directory,
+                temporary.as_str(),
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600),
+            )
+            .map_err(std::io::Error::from)?,
+        );
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
         file.write_all(&bytes)?;
         file.sync_all()?;
@@ -998,9 +1062,24 @@ impl AgentTranscriptStore {
                     .unwrap();
             }
         }
-        // A fresh publication must not replace an existing receipt. Leave
-        // staging on conflict so the next attempt can use normal admission.
-        match renameat_with(CWD, &temporary, CWD, &path, RenameFlags::NOREPLACE) {
+        check_receipt_directory_selection(&directory_path, &directory)?;
+        // Recheck the staged entry before moving it. Source qualification and
+        // rename are distinct operations under the conversation lease.
+        let opened = fstat(&file).map_err(std::io::Error::from)?;
+        let staged = statat(&directory, temporary.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(std::io::Error::from)?;
+        if (opened.st_dev, opened.st_ino) != (staged.st_dev, staged.st_ino) {
+            return Err(TranscriptStoreError::conflict(
+                "transcript receipt staging file changed during publication",
+            ));
+        }
+        match renameat_with(
+            &directory,
+            temporary.as_str(),
+            &directory,
+            name.as_str(),
+            RenameFlags::NOREPLACE,
+        ) {
             Ok(()) => {}
             Err(rustix::io::Errno::EXIST) => {
                 return Err(TranscriptStoreError::conflict(
@@ -1009,9 +1088,9 @@ impl AgentTranscriptStore {
             }
             Err(error) => return Err(std::io::Error::from(error).into()),
         }
-        fs::File::open(&directory)?.sync_all()?;
-        fs::File::open(&self.root)?.sync_all()?;
-        Ok(())
+        directory.sync_all()?;
+        root.sync_all()?;
+        check_receipt_directory_selection(&directory_path, &directory)
     }
 
     /// Seeds a genuine historical selective intent through the original journal
