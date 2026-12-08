@@ -1017,6 +1017,74 @@ fn accounted_commit_preserves_late_placement_destination() {
     assert!(remaining.unwrap().is_empty());
 }
 
+/// A staging entry created after cleanup cannot be reused by the running commit.
+#[test]
+fn accounted_commit_preserves_late_placement_staging_entry() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let root = temp_root("accounted-late-placement-staging");
+    let store = AgentTranscriptStore::new(&root);
+    let row = entry("conversation-b", 1, TranscriptRole::User);
+    let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+    let conversation = batch.conversation_id();
+    store.accept_transcript_append_receipt(&batch, 1).unwrap();
+    let raw = store.transcript_path(conversation).unwrap();
+    let staging = raw.with_file_name(".row-origins.sqlite3.new");
+    let placement = raw.with_file_name("row-origins.sqlite3");
+
+    let (observed, entered) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    *store.row_origins_creation_barrier.lock().unwrap() =
+        Some(crate::types::ArchiveRecoveryReadBarrier { observed, resume });
+    let writer = thread::spawn({
+        let store = store.clone();
+        let batch = batch.clone();
+        move || store.commit_accounted_transcript_batch(&batch, 1)
+    });
+    let reached = entered.recv_timeout(Duration::from_secs(5));
+    let installed = reached.is_ok().then(|| {
+        fs::write(&staging, b"stale staging fixture")?;
+        fs::set_permissions(&staging, fs::Permissions::from_mode(0o640))?;
+        fs::metadata(&staging)
+    });
+    let released = release.send(());
+    let refused = writer.join().unwrap();
+
+    let after = fs::metadata(&staging);
+    let staged_bytes = fs::read(&staging);
+    let payload_exists = raw.exists() || placement.exists();
+    let held = store.pending_append_receipts();
+    // The next lease discards the regular interrupted staging entry as before.
+    let recovered = store.commit_accounted_transcript_batch(&batch, 1);
+    let mode = fs::metadata(&placement).map(|metadata| metadata.mode() & 0o777);
+    let staging_remains = staging.exists();
+    let rows = store.inspect(conversation);
+    let remaining = store.pending_append_receipts();
+    fs::remove_dir_all(root).unwrap();
+
+    reached.expect("commit did not reach staging creation");
+    let installed = installed.unwrap().unwrap();
+    released.unwrap();
+    let after = after.expect("commit displaced the staging entry");
+    assert_eq!(
+        (after.dev(), after.ino()),
+        (installed.dev(), installed.ino())
+    );
+    assert_eq!(after.mode() & 0o777, 0o640);
+    assert_eq!(staged_bytes.unwrap(), b"stale staging fixture");
+    assert!(!payload_exists);
+    assert_eq!(
+        refused.unwrap_err().kind(),
+        crate::TranscriptStoreErrorKind::Conflict
+    );
+    assert_eq!(held.unwrap(), vec![vec![row.clone()]]);
+    assert!(recovered.unwrap() > 0);
+    assert_eq!(mode.unwrap(), 0o600);
+    assert!(!staging_remains);
+    assert_eq!(rows.unwrap(), vec![row]);
+    assert!(remaining.unwrap().is_empty());
+}
+
 /// The ordinary accounted path must retire B's own receipt even while A's
 /// writer holds its conversation mutation lease inside the same store.
 #[test]

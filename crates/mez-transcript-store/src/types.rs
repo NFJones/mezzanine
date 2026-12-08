@@ -270,6 +270,9 @@ pub struct AgentTranscriptStore {
     /// One-shot pause after staging row origins, before publishing their name.
     #[cfg(test)]
     pub(super) row_origins_publication_barrier: Arc<Mutex<Option<ArchiveRecoveryReadBarrier>>>,
+    /// One-shot pause after staging cleanup, before exclusive creation.
+    #[cfg(test)]
+    pub(super) row_origins_creation_barrier: Arc<Mutex<Option<ArchiveRecoveryReadBarrier>>>,
     /// Test-only one-shot failure immediately before replacing session metadata.
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fail_agent_session_metadata_write: Arc<AtomicBool>,

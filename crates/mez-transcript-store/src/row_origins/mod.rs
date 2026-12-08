@@ -18,7 +18,7 @@ use mez_agent::{
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 #[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::{collections::BTreeMap, fs, io::Read, path::Path};
 
 mod costs;
@@ -38,6 +38,44 @@ const STAGING_FILE_NAME: &str = ".row-origins.sqlite3.new";
 
 mod content_edit;
 pub(super) use content_edit::ContentRowRevision;
+
+/// Discards an interrupted staging file under the conversation mutation lease.
+fn discard_interrupted_row_origins_staging(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if !metadata.is_file() || metadata.nlink() != 1 {
+                return Err(TranscriptStoreError::conflict(
+                    "transcript row origins staging requires a regular file with exactly one link",
+                ));
+            }
+            fs::remove_file(path)?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+/// Creates a private file without truncating an entry that appears after
+/// cleanup. SQLite still opens the name separately.
+fn create_row_origins_staging(path: &Path) -> Result<()> {
+    let file = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(TranscriptStoreError::conflict(
+                "transcript row origins staging appeared during initialization",
+            ));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
 
 /// Rejects pre-existing aliases before SQLite or its creation path opens them.
 /// Missing files are valid. The ordinary caller holds the conversation lease;
@@ -90,12 +128,23 @@ impl AgentTranscriptStore {
                 ));
             }
             let temporary = directory.join(STAGING_FILE_NAME);
-            if temporary.exists() {
-                fs::remove_file(&temporary)?;
+            discard_interrupted_row_origins_staging(&temporary)?;
+            #[cfg(test)]
+            {
+                let barrier = self.row_origins_creation_barrier.lock().unwrap().take();
+                if let Some(barrier) = barrier {
+                    barrier.observed.send(()).unwrap();
+                    barrier
+                        .resume
+                        .recv_timeout(std::time::Duration::from_secs(10))
+                        .unwrap();
+                }
             }
-            fs::File::create(&temporary)?;
-            crate::permissions::set_private_file_permissions(&temporary)?;
-            let connection = Connection::open(&temporary)?;
+            create_row_origins_staging(&temporary)?;
+            let connection = Connection::open_with_flags(
+                &temporary,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
             connection.execute_batch(
                 "PRAGMA synchronous=FULL;
                  BEGIN IMMEDIATE;

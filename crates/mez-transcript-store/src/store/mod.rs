@@ -813,6 +813,8 @@ impl AgentTranscriptStore {
             legacy_promotion_barrier: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             row_origins_publication_barrier: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            row_origins_creation_barrier: Arc::new(Mutex::new(None)),
             #[cfg(any(test, feature = "test-support"))]
             active_metadata_fault: Arc::new(AtomicU8::new(0)),
             #[cfg(any(test, feature = "test-support"))]
@@ -883,6 +885,8 @@ impl AgentTranscriptStore {
             legacy_promotion_barrier: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             row_origins_publication_barrier: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            row_origins_creation_barrier: Arc::new(Mutex::new(None)),
             replay_epoch_fault: Arc::new(Mutex::new(None)),
             active_metadata_fault: Arc::new(AtomicU8::new(0)),
             fail_compaction_epoch_before_rename: Arc::new(AtomicBool::new(false)),
