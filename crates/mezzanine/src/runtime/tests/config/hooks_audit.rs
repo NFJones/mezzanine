@@ -380,6 +380,83 @@ fn runtime_adapter_rejects_blocking_program_hook_without_continuation() {
     );
 }
 
+/// A deferred prompt with no blocking hook continuation must not start the
+/// guard, regardless of whether the required audit writer is enabled.
+#[test]
+fn deferred_prompt_without_hook_continuation_does_not_audit_a_start() {
+    use crate::error::MezErrorKind;
+
+    for enabled in [true, false] {
+        let root = temp_root("unissued-prompt-hook");
+        let audit_path = root.join("audit.jsonl");
+        let marker = root.join("guard-ran");
+        let mut service = test_runtime_service();
+        let primary = service
+            .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
+            .unwrap();
+        service
+            .agent_shell_store_mut()
+            .enter_or_resume("%1")
+            .unwrap();
+        service.set_pane_current_working_directory("%1", root.clone());
+        service.use_hook_effect_adapter();
+        service
+            .replace_config_layers(vec![ConfigLayer {
+                name: "primary".into(),
+                path: None,
+                format: ConfigFormat::Toml,
+                scope: ConfigScope::Primary,
+                trusted: true,
+                text: format!(
+                    "[agents]\nshell_mode='pane'\n\n[audit]\nenabled={enabled}\nrequired=true\npath={}\n\n[hooks.guard]\nevent='user_prompt_submit'\nprogram='/bin/sh'\nargs=['-c', 'printf ran > \"$1\"', 'hook', {}]\non_failure='block'\n",
+                    serde_json::to_string(&audit_path).unwrap(),
+                    serde_json::to_string(&marker).unwrap(),
+                ),
+            }])
+            .unwrap();
+
+        let error = service
+            .begin_agent_prompt_history_preparation(primary, "%1", "held at submit hook")
+            .unwrap_err();
+        let audit = match fs::read_to_string(&audit_path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => panic!("read fixture audit: {error}"),
+        };
+        let ran = marker.exists();
+        fs::remove_dir_all(root).unwrap();
+        if enabled {
+            assert_eq!(error.kind(), MezErrorKind::InvalidState);
+            assert!(
+                error
+                    .message()
+                    .contains("has no async continuation for event user_prompt_submit")
+            );
+        } else {
+            assert_eq!(error.kind(), MezErrorKind::Forbidden);
+            assert_eq!(error.message(), "audit logging is required but disabled");
+        }
+        assert!(!ran);
+        assert!(
+            service
+                .drain_program_hook_transition()
+                .side_effects
+                .is_empty()
+        );
+        assert!(service.take_pending_agent_history_preparations().is_empty());
+        assert!(!service.agent_command_is_active("%1"));
+        assert!(service.agent_turn_ledger().turns().is_empty());
+        assert!(
+            !audit.lines().any(|line| {
+                let row: serde_json::Value = serde_json::from_str(line).unwrap();
+                row["action"] == "runtime_lifecycle_program_hook_start"
+                    && row["metadata"]["hook_id"] == "guard"
+            }),
+            "unissued guard recorded a start"
+        );
+    }
+}
+
 /// Verifies that runtime configuration can initialize the audit writer from
 /// `[audit]` settings. The path is resolved under the configured Mezzanine
 /// config root when relative, and subsequent auditable runtime actions write

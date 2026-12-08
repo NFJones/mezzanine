@@ -558,6 +558,26 @@ impl RuntimeSessionService {
                     },
                 ));
             }
+            if event == HookEvent::UserPromptSubmit
+                && self.persistence.hook_uses_adapter()
+                && plan.on_failure == HookOnFailure::Block
+                && continuation.is_none()
+            {
+                // No prompt continuation can issue this plan. Preserve policy
+                // denial precedence without recording a start for it.
+                if let Some(error) = self
+                    .persistence
+                    .audit_log()
+                    .and_then(crate::security::audit::AuditLog::required_disabled_refusal)
+                {
+                    return Err(error);
+                }
+                return Err(MezError::invalid_state(format!(
+                    "blocking program hook `{}` has no async continuation for event {}",
+                    plan.hook_id,
+                    runtime_hook_event_name(plan.event)
+                )));
+            }
             self.append_program_hook_start_audit(&plan)?;
             if self.persistence.hook_uses_adapter() {
                 if plan.on_failure == HookOnFailure::Block
