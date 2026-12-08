@@ -283,6 +283,86 @@ fn accounted_matched_row_repair_refuses_late_raw_alias() {
     assert!(remaining.unwrap().is_empty());
 }
 
+/// Equal rows at the same pathname do not prove the validated file was synced.
+#[test]
+fn accounted_matched_row_repair_refuses_replaced_raw_file() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let root = temp_root("accounted-replaced-matched-file");
+    let store = AgentTranscriptStore::new(&root);
+    let row = entry("conversation-b", 1, TranscriptRole::User);
+    let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+    let conversation = batch.conversation_id();
+    store.fail_transcript_append_after_first();
+    let interrupted = store
+        .commit_accounted_transcript_batch(&batch, 1)
+        .unwrap_err();
+    assert!(interrupted.message().contains("after first commit"));
+    assert_eq!(
+        store.pending_append_receipts().unwrap(),
+        vec![vec![row.clone()]]
+    );
+    let path = store.transcript_path(conversation).unwrap();
+    let original = root.join("original-raw");
+    let replacement = root.join("replacement-raw");
+    let expected_bytes = fs::read(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&replacement, &expected_bytes).unwrap();
+    fs::set_permissions(&replacement, fs::Permissions::from_mode(0o640)).unwrap();
+    assert_ne!(
+        fs::metadata(&path).unwrap().ino(),
+        fs::metadata(&replacement).unwrap().ino()
+    );
+
+    let (observed, entered) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    *store.matched_raw_repair_barrier.lock().unwrap() =
+        Some(crate::types::ArchiveRecoveryReadBarrier { observed, resume });
+    let writer = thread::spawn({
+        let store = store.clone();
+        let batch = batch.clone();
+        move || store.commit_accounted_transcript_batch(&batch, 1)
+    });
+    let reached = entered.recv_timeout(Duration::from_secs(5));
+    let swapped = reached.is_ok().then(|| {
+        fs::rename(&path, &original)?;
+        fs::rename(&replacement, &path)
+    });
+    let released = release.send(());
+    let refused = writer.join().unwrap();
+    reached.expect("retry did not reach matched-row repair");
+    swapped.unwrap().unwrap();
+    released.unwrap();
+
+    let original_mode = fs::metadata(&original).unwrap().mode() & 0o777;
+    let replacement_mode = fs::metadata(&path).unwrap().mode() & 0o777;
+    let original_bytes = fs::read(&original).unwrap();
+    let replacement_bytes = fs::read(&path).unwrap();
+    let held = store.pending_append_receipts();
+    fs::rename(&original, &path).unwrap();
+    let recovered = store.commit_accounted_transcript_batch(&batch, 1);
+    let final_mode = fs::metadata(&path).unwrap().mode() & 0o777;
+    let final_bytes = fs::read(&path).unwrap();
+    let remaining = store.pending_append_receipts();
+    fs::remove_dir_all(root).unwrap();
+
+    assert_eq!(replacement_mode, 0o640, "repair chmodded the replacement");
+    assert_eq!(original_mode, 0o644);
+    assert_eq!(original_bytes, expected_bytes);
+    assert_eq!(replacement_bytes, expected_bytes);
+    let error = refused.unwrap_err();
+    assert_eq!(error.kind(), crate::TranscriptStoreErrorKind::Conflict);
+    assert_eq!(
+        error.message(),
+        "transcript raw file changed during reconciliation"
+    );
+    assert_eq!(held.unwrap(), vec![vec![row]]);
+    assert_eq!(recovered.unwrap(), 0);
+    assert_eq!(final_mode, 0o600);
+    assert_eq!(final_bytes, expected_bytes);
+    assert!(remaining.unwrap().is_empty());
+}
+
 /// The advisory lease must not use or chmod a pre-existing foreign lock entry.
 #[cfg(unix)]
 #[test]

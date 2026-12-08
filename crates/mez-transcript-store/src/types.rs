@@ -255,6 +255,9 @@ pub struct AgentTranscriptStore {
     #[cfg(any(test, feature = "test-support"))]
     pub(super) receipt_enumeration_barrier:
         Arc<Mutex<Option<super::receipts::ReceiptEnumerationBarrier>>>,
+    /// One-shot pause between raw reconciliation and matched-row durability repair.
+    #[cfg(test)]
+    pub(super) matched_raw_repair_barrier: Arc<Mutex<Option<ArchiveRecoveryReadBarrier>>>,
     /// Test-only one-shot failure immediately before replacing session metadata.
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fail_agent_session_metadata_write: Arc<AtomicBool>,
