@@ -44,6 +44,9 @@ pub(super) struct ProviderServiceState {
     pub(super) service_failure: Option<MezError>,
     /// Cleanup failures survive cancellation between sibling joins.
     pub(super) cleanup_failures: ProviderCleanupFailures,
+    /// A test that pre-seeds a worker can observe the driver reaping all work.
+    #[cfg(test)]
+    pub(super) seeded_workers_reaped: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 /// Work state passed into the actual driver without its own task handle. Keeping

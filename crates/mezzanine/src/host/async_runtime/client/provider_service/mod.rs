@@ -474,6 +474,8 @@ where
         budget_activity,
         service_failure,
         cleanup_failures,
+        #[cfg(test)]
+        seeded_workers_reaped,
     } = &mut *state;
     // Recovery does not depend on the publisher's notice or provider queue space.
     let activity_interval = Duration::from_millis(250);
@@ -498,6 +500,13 @@ where
             report.terminal_state = state;
             drain_completed_agent_provider_workers(workers, handle, &mut report, owners, drains)
                 .await?;
+            #[cfg(test)]
+            if workers.is_empty()
+                && owners.is_empty()
+                && let Some(reaped) = seeded_workers_reaped.take()
+            {
+                let _ = reaped.send(());
+            }
             if retirement.stopping() || should_stop(report.polls, state) {
                 return Ok(report);
             }
@@ -3313,8 +3322,8 @@ pub(in crate::host::async_runtime) use tests::budget_receipts::{
     queue_independent_title, settle_independent_title_in_fixture,
 };
 
-/// Runs the ordinary external worker and reaper between two requests on the
-/// same framed control connection, without starting another provider request.
+/// Runs the provider driver with one already-claimed ordinary external action.
+/// The same control socket must answer while the driver is live after the join.
 #[cfg(test)]
 pub(crate) async fn reap_ordinary_external_worker_for_tests(
     handle: &AsyncRuntimeSessionHandle,
@@ -3344,78 +3353,81 @@ pub(crate) async fn reap_ordinary_external_worker_for_tests(
                 "MCP refusal control initialization failed",
             ));
         }
-        reap_ordinary_external_worker(handle, dispatch).await?;
-        let after = try_round_trip(
-            &mut client,
-            r#"{"jsonrpc":"2.0","id":"after","method":"session/get","params":{}}"#,
-        )
-        .await?;
-        if after["id"] != "after" || after.get("error").is_some() {
+        assert!(dispatch.budget_custody.is_none());
+        let retirement = AgentProviderWorkRetirement::new(handle.clone());
+        let (reaped, observed) = tokio::sync::oneshot::channel();
+        {
+            let mut state = retirement.state.lock().await;
+            let ProviderServiceState {
+                workers,
+                owners,
+                seeded_workers_reaped,
+                ..
+            } = &mut *state;
+            worker_ownership::spawn_owned_external_agent_worker(
+                workers,
+                owners,
+                handle.clone(),
+                dispatch,
+            );
+            assert_eq!(workers.len(), 1);
+            *seeded_workers_reaped = Some(reaped);
+        }
+        let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
+        let driver = run_async_agent_provider_service_owned(
+            handle,
+            AsyncAgentProviderServiceConfig::new(1)?,
+            |_, _| {
+                !matches!(
+                    stopped.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                )
+            },
+            retirement,
+        );
+        let probe = async {
+            let result = tokio::time::timeout(Duration::from_secs(8), async {
+                observed.await.map_err(|_| {
+                    MezError::invalid_state("driver exited before successful external worker reap")
+                })?;
+                let after = try_round_trip(
+                    &mut client,
+                    r#"{"jsonrpc":"2.0","id":"after","method":"session/get","params":{}}"#,
+                )
+                .await?;
+                if after["id"] != "after" || after.get("error").is_some() {
+                    return Err(MezError::invalid_state(
+                        "MCP refusal control request failed after reap",
+                    ));
+                }
+                Ok(())
+            })
+            .await;
+            drop(stop);
+            result.map_err(|_| MezError::invalid_state("post-reap control probe timed out"))?
+        };
+        let (report, probe) = tokio::join!(driver, probe);
+        let report = report?;
+        probe?;
+        if report.executions != 0 || report.terminal_state != RuntimeLifecycleState::Running {
             return Err(MezError::invalid_state(
-                "MCP refusal control request failed after reap",
+                "unexpected provider work or lifecycle after external reap",
             ));
         }
         Ok(())
     };
-    let (result, served) = tokio::join!(exercise, serve);
+    // Both sides are polled here, not spawned. On timeout, dropping this
+    // exchange drops the driver and its fixture-owned worker JoinSet, even
+    // if a stalled request never lets the cooperative stop check run.
+    let (result, served) = tokio::time::timeout(Duration::from_secs(12), async {
+        tokio::join!(exercise, serve)
+    })
+    .await
+    .map_err(|_| MezError::invalid_state("external worker and control exchange timed out"))?;
     result?;
     if served? != 2 {
         return Err(MezError::invalid_state(
             "MCP refusal control requests were not both served",
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-async fn reap_ordinary_external_worker(
-    handle: &AsyncRuntimeSessionHandle,
-    dispatch: RuntimeApprovedExternalActionDispatch,
-) -> Result<()> {
-    assert!(dispatch.budget_custody.is_none());
-    let mut workers = JoinSet::new();
-    let mut owners = AgentProviderWorkerOwners::default();
-    let drains = ProviderObservationDrains::default();
-    worker_ownership::spawn_owned_external_agent_worker(
-        &mut workers,
-        &mut owners,
-        handle.clone(),
-        dispatch,
-    );
-    let joined =
-        match tokio::time::timeout(Duration::from_secs(8), workers.join_next_with_id()).await {
-            Ok(Some(joined)) => joined,
-            _ => {
-                workers.shutdown().await;
-                return Err(MezError::invalid_state(
-                    "ordinary external worker did not join",
-                ));
-            }
-        };
-    let finished_without_event = matches!(&joined, Ok((_, Ok(None))));
-    let mut report = AsyncAgentProviderPollReport {
-        polls: 0,
-        executions: 0,
-        idle_polls: 0,
-        terminal_state: *handle.lifecycle_state_watcher().borrow(),
-    };
-    worker_ownership::record_agent_provider_driver_join(
-        joined,
-        handle,
-        &mut report,
-        &mut owners,
-        &drains,
-        &mut workers,
-    )
-    .await?;
-    if !finished_without_event
-        || !workers.is_empty()
-        || !owners.is_empty()
-        || report.executions != 0
-    {
-        workers.shutdown().await;
-        return Err(MezError::invalid_state(
-            "ordinary external worker did not retire cleanly",
         ));
     }
     Ok(())
