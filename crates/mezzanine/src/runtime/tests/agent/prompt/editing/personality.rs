@@ -65,16 +65,16 @@ fn runtime_cold_prompt_reuses_original_stable_preference_records() {
             .unwrap();
         service.set_agent_transcript_store(store.clone());
         service.persistence.enable_transcript_adapter();
-        service
+        let primary = service
             .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
             .unwrap();
         service
             .agent_shell_store_mut()
             .enter_or_resume("%1")
             .unwrap();
-        service
+        (service, primary)
     };
-    let mut first = configure(text);
+    let (mut first, _) = configure(text);
     let turn = first.start_agent_prompt_turn("%1", "first prompt").unwrap();
     let conversation_id = first
         .agent_shell_store()
@@ -105,12 +105,35 @@ fn runtime_cold_prompt_reuses_original_stable_preference_records() {
         })
         .unwrap();
     assert_eq!(stable, Some(original.stable_block_records()));
-    let mut cold = configure(text);
+    let (mut cold, primary) = configure(text);
     cold.agent_shell_store_mut()
         .bind_conversation("%1", &conversation_id, rows.len() as u64)
         .unwrap();
-    let next = cold.start_agent_prompt_turn("%1", "next prompt").unwrap();
-    let restored = cold.agent_turn_contexts().get(&next.turn_id).unwrap();
+    cold.begin_agent_prompt_history_preparation(primary, "%1", "next prompt")
+        .unwrap();
+    let dispatch = cold
+        .take_pending_agent_prompt_history_for_tests()
+        .pop()
+        .unwrap();
+    assert!(cold.claim_agent_prompt_history_preparation(&dispatch));
+    let history = crate::runtime::control::execute_runtime_agent_prompt_history_work(
+        dispatch.history_work.clone(),
+    );
+    assert!(
+        cold.complete_agent_prompt_history_preparation(&dispatch, history)
+            .unwrap()
+    );
+    assert_eq!(cold.agent_turn_contexts().len(), 1);
+    let restored = cold.agent_turn_contexts().values().next().unwrap();
+    // Cold admission can regenerate the primary display name, but the live
+    // slots must still appear in the same producer order.
+    assert!(
+        restored
+            .stable_slots()
+            .iter()
+            .map(|slot| slot.slot_id())
+            .eq(original.stable_slots().iter().map(|slot| slot.slot_id()))
+    );
     assert_eq!(
         restored
             .chronology()
@@ -154,7 +177,7 @@ fn runtime_cold_prompt_reuses_original_stable_preference_records() {
     stop_and_commit(&mut cold);
     let changed_text = text.replace("preserve user work", "current trusted instructions 雪");
     fs::write(&path, &changed_text).unwrap();
-    let mut changed = configure(&changed_text);
+    let (mut changed, _) = configure(&changed_text);
     let count = store.inspect(&conversation_id).unwrap().len() as u64;
     changed
         .agent_shell_store_mut()
@@ -196,7 +219,7 @@ fn runtime_cold_prompt_reuses_original_stable_preference_records() {
     assert_eq!(fs::read(&archive).unwrap(), raw);
     stop_and_commit(&mut changed);
     fs::write(&path, "[agents]\n").unwrap();
-    let mut removed = configure("[agents]\n");
+    let (mut removed, _) = configure("[agents]\n");
     let count = store.inspect(&conversation_id).unwrap().len() as u64;
     removed
         .agent_shell_store_mut()

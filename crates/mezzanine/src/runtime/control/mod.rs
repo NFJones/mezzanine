@@ -501,12 +501,29 @@ impl RuntimeSessionService {
                 },
             );
         }
-        for (key, block) in self.agent_shell_preference_context_blocks(pane_id)? {
-            stable_sources.push((
-                mez_agent::context_placement_insertion_index(&blocks, block.placement),
-                key,
-            ));
-            insert_context_block_by_placement(&mut blocks, block);
+        let preferences = self.agent_shell_preference_context_blocks(pane_id)?;
+        if !preferences.is_empty() {
+            let placement = mez_agent::ContextPlacement::StablePrefix;
+            if preferences
+                .iter()
+                .any(|(_, block)| block.placement != placement)
+            {
+                return Err(MezError::invalid_state(
+                    "live preference is not a stable prefix block",
+                ));
+            }
+            let boundary = mez_agent::context_placement_insertion_index(&blocks, placement);
+            // Splice once rather than moving the prepared history for each slot.
+            blocks.splice(
+                boundary..boundary,
+                preferences
+                    .into_iter()
+                    .enumerate()
+                    .map(|(offset, (key, block))| {
+                        stable_sources.push((boundary + offset, key));
+                        block
+                    }),
+            );
         }
         let prompt_index = mez_agent::context_placement_insertion_index(
             &blocks,
