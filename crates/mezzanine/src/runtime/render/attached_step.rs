@@ -416,6 +416,32 @@ impl RuntimeSessionService {
         self.presentation.pending_deferred_agent_commands.remove(0);
     }
 
+    /// Retires only this pane's cancelled, unissued prompt preparation. Issued
+    /// work has already left the queue and retains its own capacity permit.
+    pub(crate) fn retire_cancelled_prompt_preparations(&mut self, pane_id: &str) {
+        use crate::runtime::RuntimeAgentHistoryPreparationDispatch::*;
+
+        let agent = &self.agent;
+        self.presentation
+            .pending_agent_prompt_history
+            .retain(|item| {
+                let (pane, conversation, generation) = match item {
+                    Prompt(dispatch) => (
+                        &dispatch.pane_id,
+                        &dispatch.conversation_id,
+                        dispatch.claim_generation,
+                    ),
+                    PromptOverlay(dispatch) => (
+                        &dispatch.pane_id,
+                        &dispatch.conversation_id,
+                        dispatch.claim_generation,
+                    ),
+                    LoopContinuation(_) => return true,
+                };
+                pane != pane_id || !agent.agent_command_is_cancelled(pane, conversation, generation)
+            });
+    }
+
     /// Drains interactive prompts whose immutable history needs worker preparation.
     pub(crate) fn take_pending_agent_history_preparations(
         &mut self,

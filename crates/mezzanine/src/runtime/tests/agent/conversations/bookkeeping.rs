@@ -9,7 +9,7 @@ mod receive_admission;
 mod snapshot_handoff;
 
 /// A cancelled prompt that never reached a worker releases its preparation
-/// slot on drain, even while its conversation's original bookkeeping is held.
+/// slot at Stop, before any drain and while original bookkeeping is held.
 #[test]
 fn runtime_cancelled_queued_prompt_releases_slot_before_bookkeeping_settles() {
     let (mut service, store, conversation) = stopped_candidate_fixture("queued-prompt-stop");
@@ -35,9 +35,12 @@ fn runtime_cancelled_queued_prompt_releases_slot_before_bookkeeping_settles() {
             .execute_agent_shell_command(&primary, "/stop")
             .unwrap();
         assert!(stopped.contains("command_cancelled=true"), "{stopped}");
-        assert!(service.take_pending_agent_history_preparations().is_empty());
         assert!(!service.agent_command_is_active("%1"));
-        assert!(service.reserve_agent_source_preparation().is_ok());
+        assert!(
+            service.reserve_agent_source_preparation().is_ok(),
+            "Stop must return the unissued slot without a history drain"
+        );
+        assert!(service.take_pending_agent_history_preparations().is_empty());
         assert!(service.persistence.bookkeeping_pending(&conversation));
         assert!(service.claim_bookkeeping_candidates().is_empty());
         assert_eq!(

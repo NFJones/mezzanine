@@ -857,6 +857,9 @@ impl RuntimeSessionService {
                 // A prepared resume must not adopt after Stop. Its worker
                 // retains read/cleanup custody until actual completion.
                 let command_cancelled = self.agent.cancel_agent_command(&pane_id);
+                if command_cancelled {
+                    self.retire_cancelled_prompt_preparations(&pane_id);
+                }
                 let remember_cancelled = self.fail_agent_remember_task(&pane_id);
                 if self.agent_is_compacting(&pane_id) {
                     let cancelled = self.cancel_current_agent_compaction_task(&pane_id);
