@@ -504,6 +504,89 @@ fn accounted_settlement_preserves_receipts_when_directory_changes() {
     assert!(remaining.unwrap().is_empty());
 }
 
+/// A publication conflict preserves the occupied name and leaves raw storage untouched.
+#[test]
+fn accounted_publication_preserves_occupied_receipt() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let root = temp_root("accounted-occupied-receipt-publication");
+    let store = AgentTranscriptStore::new(&root);
+    let row = entry("conversation-b", 1, TranscriptRole::User);
+    let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+    let raw = store.transcript_path(batch.conversation_id()).unwrap();
+    let directory = root.join(".append-receipts");
+    let (observed, entered) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    *store.receipt_publication_barrier.lock().unwrap() =
+        Some(crate::types::ArchiveRecoveryReadBarrier { observed, resume });
+    let writer = thread::spawn({
+        let store = store.clone();
+        let batch = batch.clone();
+        move || store.commit_accounted_transcript_batch(&batch, 1)
+    });
+    let reached = entered.recv_timeout(Duration::from_secs(5));
+    let install = || -> std::io::Result<_> {
+        let staging = fs::read_dir(&directory)?
+            .next()
+            .ok_or_else(|| std::io::Error::other("missing staged receipt"))??
+            .path();
+        assert_eq!(
+            staging.extension().and_then(|value| value.to_str()),
+            Some("tmp")
+        );
+        let destination = staging.with_extension("");
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&destination)?;
+        std::io::Write::write_all(&mut file, b"occupied receipt")?;
+        file.set_permissions(fs::Permissions::from_mode(0o640))?;
+        Ok((staging, destination, file.metadata()?))
+    };
+    let installed = reached.is_ok().then(install);
+    let released = release.send(());
+    let refused = writer.join().unwrap();
+    reached.expect("commit did not reach receipt publication");
+    let (staging, destination, original) = installed.unwrap().unwrap();
+    released.unwrap();
+
+    let selected = fs::metadata(&destination);
+    let contents = fs::read(&destination);
+    let staging_retained = staging.is_file();
+    let raw_exists = raw.exists();
+    let recovered = if contents
+        .as_deref()
+        .is_ok_and(|bytes| bytes == b"occupied receipt")
+    {
+        fs::remove_file(&destination).unwrap();
+        Some(store.commit_accounted_transcript_batch(&batch, 1))
+    } else {
+        None
+    };
+    let rows = store.inspect(batch.conversation_id());
+    let remaining = store.pending_append_receipts();
+    let staging_remains = staging.exists();
+    fs::remove_dir_all(root).unwrap();
+
+    let selected = selected.expect("publication displaced the occupied receipt");
+    assert_eq!(
+        (selected.dev(), selected.ino()),
+        (original.dev(), original.ino())
+    );
+    assert_eq!(selected.mode() & 0o777, 0o640);
+    assert_eq!(contents.unwrap(), b"occupied receipt");
+    assert!(staging_retained);
+    assert!(!raw_exists);
+    assert_eq!(
+        refused.unwrap_err().kind(),
+        crate::TranscriptStoreErrorKind::Conflict
+    );
+    assert!(recovered.unwrap().unwrap() > 0);
+    assert_eq!(rows.unwrap(), vec![row]);
+    assert!(remaining.unwrap().is_empty());
+    assert!(!staging_remains);
+}
+
 /// Extending an archive must not write into a substitute for the validated prefix.
 #[test]
 fn accounted_extension_refuses_replaced_raw_prefix() {

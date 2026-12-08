@@ -25,11 +25,14 @@
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use mez_agent::transcript::{TranscriptEntry, validate_conversation_id};
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, openat, statat, unlinkat};
+use rustix::fs::{
+    AtFlags, CWD, FileType, Mode, OFlags, RenameFlags, fstat, openat, renameat_with, statat,
+    unlinkat,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -981,10 +984,31 @@ impl AgentTranscriptStore {
         #[cfg(unix)]
         options.mode(0o600);
         let mut file = options.open(&temporary)?;
-        set_private_file_permissions(&temporary)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
         file.write_all(&bytes)?;
         file.sync_all()?;
-        fs::rename(&temporary, &path)?;
+        #[cfg(test)]
+        {
+            let barrier = self.receipt_publication_barrier.lock().unwrap().take();
+            if let Some(barrier) = barrier {
+                barrier.observed.send(()).unwrap();
+                barrier
+                    .resume
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap();
+            }
+        }
+        // A fresh publication must not replace an existing receipt. Leave
+        // staging on conflict so the next attempt can use normal admission.
+        match renameat_with(CWD, &temporary, CWD, &path, RenameFlags::NOREPLACE) {
+            Ok(()) => {}
+            Err(rustix::io::Errno::EXIST) => {
+                return Err(TranscriptStoreError::conflict(
+                    "transcript receipt destination appeared during publication",
+                ));
+            }
+            Err(error) => return Err(std::io::Error::from(error).into()),
+        }
         fs::File::open(&directory)?.sync_all()?;
         fs::File::open(&self.root)?.sync_all()?;
         Ok(())

@@ -261,6 +261,9 @@ pub struct AgentTranscriptStore {
     /// One-shot pause before the final receipt overlap scan.
     #[cfg(test)]
     pub(super) receipt_settlement_scan_barrier: Arc<Mutex<Option<ArchiveRecoveryReadBarrier>>>,
+    /// One-shot pause after syncing a staged ordinary receipt, before publication.
+    #[cfg(test)]
+    pub(super) receipt_publication_barrier: Arc<Mutex<Option<ArchiveRecoveryReadBarrier>>>,
     /// One-shot pause after validating raw history, before extending it.
     #[cfg(test)]
     pub(super) raw_extension_barrier: Arc<Mutex<Option<ArchiveRecoveryReadBarrier>>>,
