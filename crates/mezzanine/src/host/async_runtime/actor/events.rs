@@ -1878,7 +1878,7 @@ impl AsyncRuntimeSessionActor {
             } => (*outcome, Some(claim_id), attempt),
             event => (event, None, None),
         };
-        let persistence_event = match persistence_event {
+        let mut persistence_event = match persistence_event {
             PersistenceEvent::ReplayEpochCompleted { completion } => {
                 if claim_id.is_some() {
                     return Ok(RuntimeTransition::default());
@@ -1997,6 +1997,23 @@ impl AsyncRuntimeSessionActor {
                 .observe_transcript_attempt(id, attempt.as_ref())
         {
             return Ok(RuntimeTransition::default());
+        }
+        if let PersistenceEvent::TranscriptFailed {
+            batch,
+            path,
+            error,
+            retryable,
+            ..
+        } = &mut persistence_event
+            && *retryable
+            && let (Some(id), Some(_)) = (claim_id, attempt.as_ref())
+            && self.service.is_ordinary_mcp_archive_append(path, batch)
+            && self
+                .side_effect_routes
+                .ordinary_mcp_write_retry_exhausted(id)
+        {
+            *retryable = false;
+            *error = format!("ordinary MCP archive write retries exhausted: {error}");
         }
         match &persistence_event {
             PersistenceEvent::TranscriptFailed {

@@ -654,23 +654,29 @@ pub(super) async fn next_completion(actor: &mut AsyncRuntimeSessionActor) -> Asy
 /// A completed MCP exchange must not be repeated to recover its archive receipt.
 #[test]
 fn ordinary_mcp_completion_recovers_original_archive_receipt() {
-    run_mcp_receipt_case(false, false);
+    run_mcp_receipt_case(false, 0);
 }
 
 /// Recovery belongs to the original archive, not to the pane's current binding.
 #[test]
 fn ordinary_mcp_receipt_recovery_preserves_original_archive_after_rebind() {
-    run_mcp_receipt_case(true, false);
+    run_mcp_receipt_case(true, 0);
 }
 
 /// A synced receipt must still fence inference through a failed physical append.
 #[test]
 fn ordinary_mcp_receipt_recovery_retries_the_original_physical_append() {
-    run_mcp_receipt_case(false, true);
+    run_mcp_receipt_case(false, 2);
 }
 
-fn run_mcp_receipt_case(rebind: bool, fail_append: bool) {
-    let mut body = heap_pinned_mcp_receipt_case(rebind, fail_append);
+/// A persistent write fault must leave the original archive unavailable, not spin.
+#[test]
+fn ordinary_mcp_archive_stops_automatic_retries_after_exhaustion() {
+    run_mcp_receipt_case(false, u8::MAX);
+}
+
+fn run_mcp_receipt_case(rebind: bool, append_faults: u8) {
+    let mut body = heap_pinned_mcp_receipt_case(rebind, append_faults);
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -681,12 +687,12 @@ fn run_mcp_receipt_case(rebind: bool, fail_append: bool) {
 #[inline(never)]
 fn heap_pinned_mcp_receipt_case(
     rebind: bool,
-    fail_append: bool,
+    append_faults: u8,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> {
-    Box::pin(mcp_receipt_case(rebind, fail_append))
+    Box::pin(mcp_receipt_case(rebind, append_faults))
 }
 
-async fn mcp_receipt_case(rebind: bool, fail_append: bool) {
+async fn mcp_receipt_case(rebind: bool, append_faults: u8) {
     use crate::host::async_runtime::{
         AsyncRuntimeSideEffectServiceConfig, run_async_persistence_side_effect_service,
     };
@@ -930,20 +936,97 @@ async fn mcp_receipt_case(rebind: bool, fail_append: bool) {
     );
     assert!(actor.service.pending_agent_provider_tasks().is_empty());
 
+    let persistent_fault = append_faults == u8::MAX;
     let writer = async {
-        if fail_append {
+        if append_faults != 0 {
             // The writer tries the same receipt twice in one physical dispatch.
-            store.fail_transcript_append_attempts(2);
+            store.fail_transcript_append_attempts(append_faults);
             let refused = run_async_persistence_side_effect_service(
                 &handle,
                 AsyncRuntimeSideEffectServiceConfig {
-                    max_polls: 1,
+                    max_polls: if persistent_fault { 8 } else { 1 },
+                    idle_interval: Duration::from_millis(1),
                     ..Default::default()
                 },
                 |_, _| false,
             )
             .await
             .unwrap();
+            if persistent_fault {
+                let observe = async || {
+                    let (state, ownership) = handle
+                        .provider_turn_state_and_ownership_for_tests(&turn.turn_id)
+                        .await
+                        .unwrap();
+                    let held = handle
+                        .owns_transcript_claim_for_tests(batch.clone(), path.clone())
+                        .await
+                        .unwrap();
+                    let hidden = handle
+                        .pending_agent_provider_tasks()
+                        .await
+                        .unwrap()
+                        .is_empty();
+                    (state.is_some(), ownership, held, hidden)
+                };
+                let before = observe().await;
+                let sibling_store = crate::storage::transcript::AgentTranscriptStore::new(
+                    root.0.join("healthy-transcripts"),
+                );
+                let sibling = mez_agent::transcript::TranscriptEntry {
+                    conversation_id: "independent-after-exhaustion".into(),
+                    sequence: 1,
+                    created_at_unix_seconds: 1,
+                    role: TranscriptRole::User,
+                    turn_id: "independent-turn".into(),
+                    agent_id: "agent-%2".into(),
+                    pane_id: "%2".into(),
+                    content: "independent write after MCP archive exhaustion".into(),
+                };
+                let sibling_path = sibling_store
+                    .transcript_path(&sibling.conversation_id)
+                    .unwrap();
+                let queued = handle
+                    .queue_service_transcript_for_tests(
+                        RuntimeSideEffect::PersistTranscriptEntries {
+                            store: sibling_store.clone(),
+                            path: sibling_path,
+                            batch: crate::storage::transcript::TranscriptAppendBatch::owned_rows(
+                                vec![sibling.clone()],
+                            )
+                            .unwrap(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let replacement = run_async_persistence_side_effect_service(
+                    &handle,
+                    AsyncRuntimeSideEffectServiceConfig {
+                        max_polls: 2,
+                        idle_interval: Duration::from_millis(1),
+                        ..Default::default()
+                    },
+                    |_, _| false,
+                )
+                .await
+                .unwrap();
+                let after = observe().await;
+                let sibling_rows = sibling_store.inspect(&sibling.conversation_id);
+                let sibling_receipts = sibling_store.pending_append_receipts().unwrap();
+                handle.shutdown().await.unwrap();
+                assert_eq!(queued, 1);
+                assert_eq!(
+                    (
+                        replacement.drained,
+                        replacement.completed,
+                        replacement.failed
+                    ),
+                    (1, 1, 0)
+                );
+                assert_eq!(sibling_rows.unwrap(), vec![sibling]);
+                assert!(sibling_receipts.is_empty());
+                return Some((refused.failed, before, after));
+            }
             assert_eq!(refused.failed, 1);
             assert_eq!(refused.applied_events, 1);
             assert_eq!(fs::read(&path).unwrap(), prefix_bytes);
@@ -1020,8 +1103,9 @@ async fn mcp_receipt_case(rebind: bool, fail_append: bool) {
             );
         }
         handle.shutdown().await.unwrap();
+        None
     };
-    let ((), mut exit) = tokio::time::timeout(Duration::from_secs(8), async {
+    let (exhaustion, mut exit) = tokio::time::timeout(Duration::from_secs(8), async {
         tokio::join!(Box::pin(writer), Box::pin(actor.run()))
     })
     .await
@@ -1038,6 +1122,41 @@ async fn mcp_receipt_case(rebind: bool, fail_append: bool) {
         );
     }
     exit.service.terminate_all_pane_processes().unwrap();
+    if persistent_fault {
+        let fenced = (true, (true, false), true, true);
+        assert_eq!(exhaustion, Some((3, fenced, fenced)));
+        let failures: Vec<_> = exit
+            .service
+            .event_log()
+            .unwrap()
+            .replay_for(&EventAudience::AllPrimaries)
+            .into_iter()
+            .filter(|event| event.kind == EventKind::Diagnostic)
+            .filter_map(|event| serde_json::from_str::<serde_json::Value>(&event.payload).ok())
+            .filter(|payload| {
+                payload["target"] == "transcript"
+                    && payload["state"] == "failed"
+                    && payload["conversation_id"].as_str() == Some(cid.as_str())
+                    && payload["first_sequence"].as_u64() == Some(first)
+            })
+            .collect();
+        assert_eq!(failures.len(), 3);
+        assert_eq!(failures[0]["retryable"], true);
+        assert_eq!(failures[1]["retryable"], true);
+        assert_eq!(failures[2]["retryable"], false);
+        assert!(
+            failures[2]["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("ordinary MCP archive write retries exhausted: ")
+        );
+        assert!(ready.is_empty());
+        assert!(receipt.is_file());
+        assert_eq!(store.pending_append_receipts().unwrap(), vec![suffix]);
+        assert_eq!(fs::read(&path).unwrap(), prefix_bytes);
+        assert_eq!(calls(), 1);
+        return;
+    }
     drop(exit);
     assert_eq!(
         ready

@@ -446,6 +446,24 @@ impl RuntimePersistenceComponent {
         self.bookkeeping_candidates.push(candidate);
     }
 
+    pub(crate) fn is_ordinary_mcp_archive_append(
+        &self,
+        path: &Path,
+        batch: &TranscriptAppendBatch,
+    ) -> bool {
+        self.bookkeeping_candidates.iter().any(|candidate| {
+            candidate.ordinary_mcp_append
+                && candidate
+                    .terminal_append_proposal()
+                    .is_some_and(|(store, proposal)| {
+                        proposal == batch
+                            && store
+                                .transcript_path(batch.conversation_id())
+                                .is_ok_and(|owned| owned == path)
+                    })
+        })
+    }
+
     /// Retains a terminal append's nonretryable failure in its existing exact
     /// candidate owner. Partial effects stay fenced; this never reissues a write.
     pub(crate) fn fail_terminal_bookkeeping_append(

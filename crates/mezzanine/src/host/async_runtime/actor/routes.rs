@@ -72,6 +72,7 @@ struct ClaimedTranscript {
     effect: RuntimeSideEffect,
     blocked: bool,
     attempt: Option<TranscriptWriteAttemptState>,
+    ordinary_mcp_write_failures: u8,
 }
 
 #[derive(Debug)]
@@ -903,6 +904,7 @@ impl RuntimeSideEffectRouter {
                     effect: queued.effect.clone(),
                     blocked: false,
                     attempt: None,
+                    ordinary_mcp_write_failures: 0,
                 });
             }
         }
@@ -995,6 +997,19 @@ impl RuntimeSideEffectRouter {
     /// Retries one completed attempt without disturbing other physical workers.
     pub(super) fn retry_claimed_transcript_id(&mut self, id: u64) {
         self.requeue_claimed_transcripts(Some(id));
+    }
+
+    /// Called only after validating and consuming a physical failure witness
+    /// for the exact ordinary MCP archive. Requeue never resets this count.
+    pub(super) fn ordinary_mcp_write_retry_exhausted(&mut self, id: u64) -> bool {
+        const MAX_FAILED_DISPATCHES: u8 = 3;
+        let claim = self
+            .claimed_transcripts
+            .iter_mut()
+            .find(|claim| claim.id == id)
+            .expect("validated ordinary MCP write claim disappeared");
+        claim.ordinary_mcp_write_failures = claim.ordinary_mcp_write_failures.saturating_add(1);
+        claim.ordinary_mcp_write_failures >= MAX_FAILED_DISPATCHES
     }
 
     /// Resolves a legacy untagged failure to the same first owner as settlement.

@@ -167,6 +167,8 @@ pub(crate) struct RuntimeBookkeepingCandidate {
     /// Original typed terminal source needs physical append settlement before
     /// another prompt/peer can acquire this conversation's history.
     terminal_append_required: bool,
+    /// The exact ordinary MCP proposal uses a finite live-writer retry budget.
+    pub(crate) ordinary_mcp_append: bool,
     /// Post-Stop diagnostic evidence cannot impose a session-wide admission fence.
     detached_native_diagnostic: bool,
     /// Checked admission retains this same candidate as a receipt fence, not
@@ -207,6 +209,7 @@ impl RuntimeBookkeepingCandidate {
     pub(in crate::runtime::agent) fn require_ordinary_mcp_append(&mut self) {
         if self.read.budget_root().is_none() {
             self.terminal_append_required = true;
+            self.ordinary_mcp_append = true;
         }
     }
 
@@ -463,6 +466,15 @@ impl RuntimeSessionService {
             .joined_archive_requires_transcript_claim(path, batch)
     }
 
+    /// Identifies the original ordinary MCP append, not a matching turn or row.
+    pub(crate) fn is_ordinary_mcp_archive_append(
+        &self,
+        path: &std::path::Path,
+        batch: &crate::storage::transcript::TranscriptAppendBatch,
+    ) -> bool {
+        self.persistence.is_ordinary_mcp_archive_append(path, batch)
+    }
+
     /// Capture while the exact join still owns the child. Later read refresh
     /// must not relabel it after the result has been handed to the parent.
     fn qualify_joined_terminal_read(
@@ -648,6 +660,7 @@ impl RuntimeSessionService {
             && owner.entries == work.candidate.entries
             && owner.directory == work.candidate.directory
             && owner.terminal_append_required == work.candidate.terminal_append_required
+            && owner.ordinary_mcp_append == work.candidate.ordinary_mcp_append
             && owner.detached_native_diagnostic == work.candidate.detached_native_diagnostic
             && owner.checked_source == work.candidate.checked_source;
         let still_bound = !frozen
@@ -1283,6 +1296,7 @@ impl RuntimeSessionService {
             persistence_key: (turn.conversation_id.clone(), turn.turn_id.clone()),
             entries,
             append_proposal: None,
+            ordinary_mcp_append: false,
             terminal_append_required: source.requires_terminal_append(
                 &turn.conversation_id,
                 execution.final_turn
@@ -1357,6 +1371,7 @@ impl RuntimeSessionService {
                 .to_transcript_content()?,
         };
         Ok(RuntimeBookkeepingCandidate {
+            ordinary_mcp_append: false,
             generation: 0,
             checked_source: None,
             turn: turn.clone(),
@@ -1419,6 +1434,7 @@ impl RuntimeSessionService {
             content,
         };
         Ok(RuntimeBookkeepingCandidate {
+            ordinary_mcp_append: false,
             generation: 0,
             checked_source: None,
             turn: turn.clone(),
@@ -1479,6 +1495,7 @@ impl RuntimeSessionService {
                 content,
             }],
             append_proposal: None,
+            ordinary_mcp_append: false,
             terminal_append_required: true,
             detached_native_diagnostic: true,
             awaiting_terminal_append: false,
@@ -1653,6 +1670,7 @@ impl RuntimeSessionService {
                     persistence_key,
                     entries,
                     append_proposal: None,
+                    ordinary_mcp_append: false,
                     terminal_append_required: RuntimeTranscriptProjection::live(
                         self,
                         &turn.turn_id,
@@ -1736,6 +1754,7 @@ impl RuntimeSessionService {
                         persistence_key: persistence_key.clone(),
                         entries: entries.clone(),
                         append_proposal: Some(batch.clone()),
+                        ordinary_mcp_append: false,
                         terminal_append_required: true,
                         detached_native_diagnostic: false,
                         awaiting_terminal_append: true,
@@ -2002,6 +2021,7 @@ impl RuntimeSessionService {
                     persistence_key,
                     entries,
                     append_proposal: None,
+                    ordinary_mcp_append: false,
                     terminal_append_required: projection
                         .requires_terminal_append(&turn.conversation_id, true)?,
                     detached_native_diagnostic: false,
