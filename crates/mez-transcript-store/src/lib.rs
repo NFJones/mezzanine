@@ -21,6 +21,7 @@ pub mod fallback;
 mod history;
 mod identity;
 mod initial_accounting;
+mod legacy_replay_cache;
 mod permissions;
 #[cfg(any(test, feature = "test-support"))]
 mod prefix_projection;

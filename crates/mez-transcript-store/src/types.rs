@@ -203,6 +203,8 @@ pub struct AgentTranscriptStore {
     pub(super) saved_session_retention: SavedSessionRetentionPolicy,
     /// Cleartext presentation bytes retained before compaction.
     pub(super) presentation_compaction_threshold: u64,
+    /// Bounded decoded legacy prefix shared by clones of this store handle.
+    pub(super) legacy_replay_cache: super::legacy_replay_cache::LegacyReplayCache,
     /// Shared objective title mirror throttle and diagnostics for this handle.
     ///
     /// Store clones share this state so the unchanged-value throttle and its

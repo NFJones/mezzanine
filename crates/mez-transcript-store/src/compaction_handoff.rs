@@ -330,7 +330,7 @@ impl AgentTranscriptStore {
         if self.has_replay_manifest(conversation_id)? {
             return Ok(None);
         }
-        match self.inspect_validated_transcript(conversation_id) {
+        match self.read_cached_legacy_replay_rows(conversation_id) {
             Ok(entries) => {
                 self.validate_terminal_handoff_rows(conversation_id, &entries)?;
                 Ok(Some(entries))

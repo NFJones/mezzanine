@@ -776,6 +776,7 @@ impl AgentTranscriptStore {
             root: config_root.into().join("agent-sessions"),
             saved_session_retention: default_saved_session_retention_policy(),
             presentation_compaction_threshold: PRESENTATION_CLEAR_TAIL_COMPACT_BYTES,
+            legacy_replay_cache: Default::default(),
             session_objective_mirrors: Arc::new(Mutex::new(
                 SessionObjectiveMirrorHandleState::default(),
             )),
@@ -857,6 +858,7 @@ impl AgentTranscriptStore {
             root: root.into(),
             saved_session_retention: default_saved_session_retention_policy(),
             presentation_compaction_threshold: PRESENTATION_CLEAR_TAIL_COMPACT_BYTES,
+            legacy_replay_cache: Default::default(),
             session_objective_mirrors: Arc::new(Mutex::new(
                 SessionObjectiveMirrorHandleState::default(),
             )),
@@ -3717,10 +3719,19 @@ impl AgentTranscriptStore {
     pub(super) fn visit_validated_transcript(
         conversation_id: &str,
         file: impl Read,
+        observe: impl FnMut(TranscriptEntry),
+    ) -> Result<u64> {
+        Self::visit_validated_transcript_suffix(conversation_id, file, 0, observe)
+    }
+
+    /// Continues strict validation after an already qualified contiguous prefix.
+    pub(super) fn visit_validated_transcript_suffix(
+        conversation_id: &str,
+        file: impl Read,
+        mut count: u64,
         mut observe: impl FnMut(TranscriptEntry),
     ) -> Result<u64> {
         let mut reader = BufReader::new(file);
-        let mut count = 0u64;
         let mut line = String::new();
         while reader.read_line(&mut line)? != 0 {
             if !line.ends_with('\n') {
