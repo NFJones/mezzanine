@@ -1321,6 +1321,22 @@ impl RuntimeAgentComponent {
         true
     }
 
+    /// Reports whether an exact unissued command still owns its queue entry.
+    pub(crate) fn agent_command_is_queued(
+        &self,
+        pane_id: &str,
+        conversation_id: &str,
+        command_id: u64,
+    ) -> bool {
+        self.agent_command_lifecycles
+            .get(pane_id)
+            .is_some_and(|lifecycle| {
+                lifecycle.command_id == command_id
+                    && lifecycle.conversation_id == conversation_id
+                    && lifecycle.phase == RuntimeAgentCommandLifecyclePhase::Queued
+            })
+    }
+
     /// Reports whether one exact deferred command is currently worker-owned.
     pub(crate) fn agent_command_is_claimed(
         &self,
@@ -3557,8 +3573,8 @@ impl RuntimeSessionService {
             .insert(pane_id, task);
     }
 
-    /// Enables the shared finite pool for manual compaction and loop source
-    /// preparation. Registration preserves permits retained by physical reads;
+    /// Enables the shared finite pool for prompt, manual compaction and loop
+    /// source preparation. Registration preserves permits retained by physical reads;
     /// a replacement adapter cannot erase their occupancy. Direct synchronous
     /// callers retain their contract; this is not a user configuration.
     pub(crate) fn use_agent_source_preparation_adapter(&mut self) {

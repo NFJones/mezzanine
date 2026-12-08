@@ -430,6 +430,15 @@ impl RuntimeSessionService {
                 ready.push(item);
                 continue;
             };
+            if !self.agent.agent_command_is_queued(
+                &dispatch.pane_id,
+                &dispatch.conversation_id,
+                dispatch.claim_generation,
+            ) {
+                // A cancelled queued prompt cannot hold its slot behind an
+                // unrelated persistence wake. Issued work no longer lives here.
+                continue;
+            }
             if self
                 .persistence
                 .bookkeeping_pending(&dispatch.conversation_id)

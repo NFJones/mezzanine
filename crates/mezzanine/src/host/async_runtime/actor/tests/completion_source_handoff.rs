@@ -20,6 +20,89 @@ impl Drop for FixtureRoot {
     }
 }
 
+/// With only one slot free, the overlay must transfer it to prompt history.
+/// Stop cancels adoption, not custody of the running native worker's slot.
+#[tokio::test(flavor = "current_thread")]
+async fn prompt_history_native_worker_retains_capacity_after_stop() {
+    use futures_util::FutureExt;
+
+    let root = FixtureRoot(std::env::temp_dir().join(format!(
+        "mez-prompt-native-capacity-{:032x}",
+        rand::random::<u128>()
+    )));
+    std::fs::create_dir(&root.0).unwrap();
+    let mut service = crate::test_support::runtime::RuntimeServiceFixture::new().build();
+    service.set_pane_current_working_directory("%1", root.0.clone());
+    service.set_agent_transcript_store(crate::storage::transcript::AgentTranscriptStore::new(
+        root.0.join("transcripts"),
+    ));
+    let primary = service
+        .attach_primary("prompt-primary", true, Size::new(160, 24).unwrap(), 10)
+        .unwrap();
+    service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap();
+    let (_handle, mut actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+    let held = (0..7)
+        .map(|_| actor.service.reserve_agent_source_preparation().unwrap())
+        .collect::<Vec<_>>();
+    let workers = actor.retain_history_workers_for_tests();
+    let (started, release) = workers.hold_next_native_prompt();
+
+    let scenario = async {
+        let response = actor
+            .service
+            .execute_agent_shell_control_command(&primary, "held prompt")
+            .unwrap();
+        let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(response["command"], "prompt");
+        actor.dispatch_pending_agent_prompt_history();
+        let overlay = next_completion(&mut actor).await;
+        assert!(
+            matches!(&overlay, AsyncRuntimeRequest::CompleteAgentPromptOverlayPreparation { outcome, .. } if outcome.is_ok())
+        );
+        Box::pin(actor.handle_request(overlay)).await;
+        started.notified().await;
+
+        let stop = actor
+            .service
+            .execute_agent_shell_command(&primary, "/stop")
+            .unwrap();
+        assert!(stop.contains("command_cancelled=true"), "{stop}");
+        assert!(!actor.service.agent_command_is_active("%1"));
+        let still_occupied = actor.service.reserve_agent_source_preparation().is_err();
+        release.send(()).unwrap();
+
+        let history = next_completion(&mut actor).await;
+        assert!(
+            matches!(&history, AsyncRuntimeRequest::CompleteAgentPromptHistoryPreparation { history, worker_elapsed_ms: Some(_), .. } if history.is_ok())
+        );
+        // Capacity comes back when native work exits, not when the actor
+        // processes the callback (which is still held by this fixture).
+        assert!(actor.service.reserve_agent_source_preparation().is_ok());
+        Box::pin(actor.handle_request(history)).await;
+        assert!(actor.service.agent_turn_ledger().turns().is_empty());
+        assert!(actor.service.pending_agent_provider_tasks().is_empty());
+        assert!(
+            still_occupied,
+            "Stop released capacity before native history exited"
+        );
+    };
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(12),
+        std::panic::AssertUnwindSafe(scenario).catch_unwind(),
+    )
+    .await;
+    drop(actor);
+    drop(held);
+    let joined = tokio::time::timeout(std::time::Duration::from_secs(5), workers.join()).await;
+    if let Err(panic) = outcome.expect("native prompt capacity scenario timed out") {
+        std::panic::resume_unwind(panic);
+    }
+    assert_eq!(joined.unwrap().unwrap(), 2);
+}
+
 /// A disk edit which has not advanced the runtime configuration generation
 /// must still refuse the worker result before the prompt reaches history.
 #[tokio::test(flavor = "current_thread")]

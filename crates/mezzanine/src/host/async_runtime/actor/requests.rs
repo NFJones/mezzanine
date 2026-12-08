@@ -830,6 +830,11 @@ impl AsyncRuntimeSessionActor {
                 continue;
             }
             let sender = self.sender.clone();
+            #[cfg(test)]
+            let native_gate = self
+                .history_workers_for_tests
+                .as_ref()
+                .and_then(|owner| owner.take_native_prompt_gate());
             self.spawn_history_worker(async move {
                 #[cfg(test)]
                 if let (Some(started), Some(release)) = (
@@ -839,9 +844,17 @@ impl AsyncRuntimeSessionActor {
                     started.notify_one();
                     release.notified().await;
                 }
-                // Completion needs the claim metadata, not its worker input.
+                // Hold the slot inside the native task, even if the async
+                // waiter or the logical prompt owner is cancelled.
                 let history_work = std::mem::take(&mut dispatch.history_work);
+                let permit = dispatch.permit.take();
                 let prepared = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    #[cfg(test)]
+                    if let Some(gate) = native_gate {
+                        gate.started.notify_one();
+                        let _ = gate.release.blocking_recv();
+                    }
                     let started = std::time::Instant::now();
                     let history =
                         crate::runtime::execute_runtime_agent_prompt_history_work(history_work);

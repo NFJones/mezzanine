@@ -1937,6 +1937,7 @@ impl RuntimeSessionService {
                 pane,
                 &dispatch.prompt,
                 Vec::new(),
+                Some(dispatch.permit),
             )
         });
         if let Err(error) = &result {
@@ -1992,19 +1993,33 @@ impl RuntimeSessionService {
         if let Some(error) = self.deferred_prompt_trust_pending() {
             return Ok(DeferredPromptAdmission::HeldBeforeHooks(error));
         }
+        let permit = if self.agent_source_preparation_uses_adapter() {
+            match self.reserve_agent_source_preparation() {
+                Ok(permit) => Some(permit),
+                Err(error) => return Ok(DeferredPromptAdmission::HeldBeforeHooks(error)),
+            }
+        } else {
+            None
+        };
         if let Some(error) =
             self.deferred_prompt_block(pane_id, prompt, !steering_receipts.is_empty())?
         {
             return Ok(DeferredPromptAdmission::Blocked(error));
         }
-        self.queue_agent_prompt_history(primary_client_id, pane_id, prompt, steering_receipts)
-            .map(|queued| {
-                if queued {
-                    DeferredPromptAdmission::Queued
-                } else {
-                    DeferredPromptAdmission::Stale
-                }
-            })
+        self.queue_agent_prompt_history(
+            primary_client_id,
+            pane_id,
+            prompt,
+            steering_receipts,
+            permit,
+        )
+        .map(|queued| {
+            if queued {
+                DeferredPromptAdmission::Queued
+            } else {
+                DeferredPromptAdmission::Stale
+            }
+        })
     }
 
     fn check_deferred_prompt_preconditions(&self, pane_id: &str) -> Result<()> {
@@ -2071,6 +2086,7 @@ impl RuntimeSessionService {
         pane_id: &str,
         prompt: &str,
         steering_receipts: Vec<crate::runtime::agent::RuntimeSteeringReceipt>,
+        permit: Option<std::sync::Arc<tokio::sync::OwnedSemaphorePermit>>,
     ) -> Result<bool> {
         let session = self
             .agent_shell_store()
@@ -2120,6 +2136,7 @@ impl RuntimeSessionService {
                     // releases this exact conversation.
                     history_work: Default::default(),
                     history_admission: None,
+                    permit,
                     #[cfg(test)]
                     prompt_history_preparation_started,
                     #[cfg(test)]

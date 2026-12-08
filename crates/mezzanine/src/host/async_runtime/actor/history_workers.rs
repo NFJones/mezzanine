@@ -8,6 +8,7 @@ use super::AsyncRuntimeSessionActor;
 pub(crate) struct HistoryWorkerFixture {
     handles: std::sync::Arc<tokio::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     overlay_gate: std::sync::Arc<std::sync::Mutex<Option<OverlayWorkerGate>>>,
+    native_prompt_gate: std::sync::Arc<std::sync::Mutex<Option<NativePromptWorkerGate>>>,
 }
 
 /// One-shot gate for a real overlay worker launched by a test actor.
@@ -18,8 +19,43 @@ pub(super) struct OverlayWorkerGate {
     pub(super) release: std::sync::Arc<tokio::sync::Notify>,
 }
 
+/// Holds one prompt inside its blocking task. Dropping the release sender also
+/// unblocks the task so failed fixture assertions cannot strand the thread.
+#[cfg(test)]
+#[derive(Debug)]
+pub(super) struct NativePromptWorkerGate {
+    pub(super) started: std::sync::Arc<tokio::sync::Notify>,
+    pub(super) release: tokio::sync::oneshot::Receiver<()>,
+}
+
 #[cfg(test)]
 impl HistoryWorkerFixture {
+    pub(crate) fn hold_next_native_prompt(
+        &self,
+    ) -> (
+        std::sync::Arc<tokio::sync::Notify>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let (release, rx) = tokio::sync::oneshot::channel();
+        let gate = NativePromptWorkerGate {
+            started: started.clone(),
+            release: rx,
+        };
+        assert!(
+            self.native_prompt_gate
+                .lock()
+                .unwrap()
+                .replace(gate)
+                .is_none()
+        );
+        (started, release)
+    }
+
+    pub(super) fn take_native_prompt_gate(&self) -> Option<NativePromptWorkerGate> {
+        self.native_prompt_gate.lock().unwrap().take()
+    }
+
     pub(crate) fn hold_next_overlay(
         &self,
     ) -> (
