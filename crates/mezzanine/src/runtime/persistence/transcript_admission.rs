@@ -155,11 +155,9 @@ impl RuntimePersistenceComponent {
                 insert(&mut rows, batch.entries(), conversation_id)?;
             }
         }
-        insert(
-            &mut rows,
-            &self.pending_initial_transcript_entries_at_path(path, conversation_id)?,
-            conversation_id,
-        )?;
+        for batch in self.pending_initial_transcript_batches_at_path(path, conversation_id)? {
+            insert(&mut rows, batch.entries(), conversation_id)?;
+        }
         Ok(rows.into_values().collect())
     }
 

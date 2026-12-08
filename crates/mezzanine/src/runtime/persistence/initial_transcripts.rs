@@ -56,18 +56,18 @@ impl RuntimePersistenceComponent {
         rows
     }
 
-    /// Checks the original path and CID before exposing pending physical rows.
-    /// Metadata remains owned even when the returned row vector is empty.
-    pub(super) fn pending_initial_transcript_entries_at_path(
+    /// Checks the original path and CID before exposing borrowed initial batches.
+    /// Metadata-only owners are included even when they have no physical rows.
+    pub(super) fn pending_initial_transcript_batches_at_path(
         &self,
         path: &Path,
         cid: &str,
-    ) -> Result<Vec<TranscriptEntry>> {
-        let mut rows = Vec::new();
+    ) -> Result<Vec<&TranscriptAppendBatch>> {
+        let mut batches = Vec::new();
         if let Some(owners) = self.in_flight_initial_transcripts.get(cid) {
             for (owner_path, batch) in owners {
                 if owner_path == path {
-                    rows.extend_from_slice(batch.entries());
+                    batches.push(batch);
                 }
             }
         }
@@ -84,10 +84,10 @@ impl RuntimePersistenceComponent {
                         "initial transcript pending owner changed its original target",
                     ));
                 }
-                rows.extend_from_slice(batch.entries());
+                batches.push(batch);
             }
         }
-        Ok(rows)
+        Ok(batches)
     }
 
     /// Tests exact payload/path identity, including every initial epoch byte.
