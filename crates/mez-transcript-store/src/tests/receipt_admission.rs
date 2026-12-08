@@ -146,6 +146,85 @@ fn accounted_commit_preserves_receipt_when_raw_destination_is_hard_linked() {
     assert!(remaining.is_empty());
 }
 
+/// A valid placement database can belong to another conversation's lease.
+#[cfg(unix)]
+#[test]
+fn accounted_receipt_refuses_hard_linked_placement_database() {
+    let root = temp_root("accounted-placement-alias-admission");
+    let store = AgentTranscriptStore::new(&root);
+    let lease = store
+        .acquire_conversation_lock_without_recovery("conversation-a")
+        .unwrap();
+    drop(store.open_row_origins_locked("conversation-a").unwrap());
+    drop(lease);
+    let original = root.join("conversation-a/row-origins.sqlite3");
+    let original_bytes = fs::read(&original).unwrap();
+    let alias = root.join("conversation-b/row-origins.sqlite3");
+    fs::create_dir_all(alias.parent().unwrap()).unwrap();
+    fs::hard_link(&original, &alias).unwrap();
+    let batch = crate::TranscriptAppendBatch::owned_rows(vec![entry(
+        "conversation-b",
+        1,
+        TranscriptRole::User,
+    )])
+    .unwrap();
+
+    let admission = store.accept_transcript_append_receipt(&batch, 1);
+    fs::remove_file(alias).unwrap();
+    let receipts = store.pending_append_receipts().unwrap();
+    let foreign_bytes = fs::read(&original).unwrap();
+    fs::remove_dir_all(root).unwrap();
+
+    assert_eq!(
+        admission.unwrap_err().kind(),
+        crate::TranscriptStoreErrorKind::Conflict
+    );
+    assert!(receipts.is_empty());
+    assert_eq!(foreign_bytes, original_bytes);
+}
+
+/// A newly aliased SQLite companion must not advance the raw or receipt frontier.
+#[cfg(unix)]
+#[test]
+fn accounted_commit_preserves_receipt_when_placement_companion_is_aliased() {
+    let root = temp_root("accounted-placement-alias-commit");
+    let store = AgentTranscriptStore::new(&root);
+    let row = entry("conversation-b", 1, TranscriptRole::User);
+    let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+    store.accept_transcript_append_receipt(&batch, 1).unwrap();
+    let original = root.join("conversation-a/foreign-bytes");
+    let alias = root.join("conversation-b/row-origins.sqlite3-journal");
+    fs::create_dir_all(original.parent().unwrap()).unwrap();
+    fs::create_dir_all(alias.parent().unwrap()).unwrap();
+    fs::write(&original, b"foreign placement bytes").unwrap();
+    std::os::unix::fs::symlink(&original, &alias).unwrap();
+
+    let refused = store.commit_accounted_transcript_batch(&batch, 1);
+    let raw_exists = store
+        .transcript_path(batch.conversation_id())
+        .unwrap()
+        .exists();
+    let foreign_bytes = fs::read(&original).unwrap();
+    let unlink = fs::remove_file(alias);
+    let held = store.pending_append_receipts();
+    let recovered = store.commit_accounted_transcript_batch(&batch, 1);
+    let rows = store.inspect(&row.conversation_id);
+    let remaining = store.pending_append_receipts();
+    fs::remove_dir_all(root).unwrap();
+
+    assert_eq!(
+        refused.unwrap_err().kind(),
+        crate::TranscriptStoreErrorKind::Conflict
+    );
+    assert!(!raw_exists);
+    assert_eq!(foreign_bytes, b"foreign placement bytes");
+    unlink.unwrap();
+    assert_eq!(held.unwrap(), vec![vec![row.clone()]]);
+    assert!(recovered.unwrap() > 0);
+    assert_eq!(rows.unwrap(), vec![row]);
+    assert!(remaining.unwrap().is_empty());
+}
+
 /// The ordinary accounted path must retire B's own receipt even while A's
 /// writer holds its conversation mutation lease inside the same store.
 #[test]

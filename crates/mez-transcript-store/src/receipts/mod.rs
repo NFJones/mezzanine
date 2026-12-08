@@ -768,7 +768,7 @@ impl AgentTranscriptStore {
         self.accept_prepared_transcript_receipt_locked(batch, &receipt, &_lock)
     }
 
-    /// Checks the payload directory and raw file before recovery opens sidecars.
+    /// Checks raw and placement destinations before recovery opens either.
     fn acquire_ordinary_transcript_lock(&self, conversation_id: &str) -> Result<fs::File> {
         let lease = self.acquire_conversation_lock_without_recovery(conversation_id)?;
         self.check_ordinary_transcript_destination(conversation_id)?;
@@ -777,11 +777,12 @@ impl AgentTranscriptStore {
         Ok(lease)
     }
 
-    /// Rejects aliases already present in the payload directory or raw file.
-    /// A first append may have neither. This does not pin either pathname
-    /// against concurrent replacement or qualify the placement sidecars.
+    /// Rejects aliases already present in the payload directory, raw file or
+    /// row-origin database family. This does not pin paths against concurrent
+    /// replacement or establish physical ownership across conversations.
     fn check_ordinary_transcript_destination(&self, conversation_id: &str) -> Result<()> {
-        match fs::symlink_metadata(self.root.join(conversation_id)) {
+        let directory = self.root.join(conversation_id);
+        match fs::symlink_metadata(&directory) {
             Ok(metadata) if metadata.is_dir() => {}
             Ok(_) => {
                 return Err(TranscriptStoreError::conflict(
@@ -804,11 +805,11 @@ impl AgentTranscriptStore {
                         "ordinary transcript path is not a regular file",
                     ));
                 }
-                Ok(())
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error.into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
+        super::row_origins::check_ordinary_placement_destination(&directory)
     }
 
     /// Admits the receipt prepared from this same immutable batch while its

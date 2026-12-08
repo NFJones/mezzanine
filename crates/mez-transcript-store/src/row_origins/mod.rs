@@ -17,6 +17,8 @@ use mez_agent::{
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::{collections::BTreeMap, fs, io::Read, path::Path};
 
 mod costs;
@@ -32,9 +34,38 @@ pub type TranscriptRowOrigins = BTreeMap<u64, ContextBlockOccurrenceId>;
 
 /// Private, versioned conversation payload; archives must retain it with history.
 const FILE_NAME: &str = "row-origins.sqlite3";
+const STAGING_FILE_NAME: &str = ".row-origins.sqlite3.new";
 
 mod content_edit;
 pub(super) use content_edit::ContentRowRevision;
+
+/// Rejects pre-existing aliases before SQLite or its creation path opens them.
+/// Missing files are valid. The ordinary caller holds the conversation lease;
+/// this does not pin paths against out-of-band replacement.
+pub(super) fn check_ordinary_placement_destination(directory: &Path) -> Result<()> {
+    for name in [FILE_NAME, STAGING_FILE_NAME] {
+        for suffix in ["", "-journal", "-wal", "-shm"] {
+            let path = directory.join(format!("{name}{suffix}"));
+            let metadata = match fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if !metadata.is_file() {
+                return Err(TranscriptStoreError::conflict(
+                    "ordinary transcript placement path is not a regular file",
+                ));
+            }
+            #[cfg(unix)]
+            if metadata.nlink() != 1 {
+                return Err(TranscriptStoreError::conflict(
+                    "ordinary transcript placement file does not have exactly one link",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
 
 impl AgentTranscriptStore {
     /// Establishes the namespace before acknowledging a new raw producer. A
@@ -58,7 +89,7 @@ impl AgentTranscriptStore {
                     "required transcript row origins are missing",
                 ));
             }
-            let temporary = directory.join(".row-origins.sqlite3.new");
+            let temporary = directory.join(STAGING_FILE_NAME);
             if temporary.exists() {
                 fs::remove_file(&temporary)?;
             }
