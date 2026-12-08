@@ -264,6 +264,19 @@ impl AgentTranscriptStore {
         fs::create_dir_all(&self.root)?;
         set_private_dir_permissions(&self.root)?;
         let lock_directory = self.root.join(".conversation-locks");
+        // Refuse a pre-existing alias before the pathname-based mode repair.
+        // Keep repair possible for an owned directory without read access;
+        // this inspection does not pin the directory against replacement.
+        match fs::symlink_metadata(&lock_directory) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                return Err(TranscriptStoreError::conflict(
+                    "conversation lock directory is not a real directory",
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
         fs::create_dir_all(&lock_directory)?;
         set_private_dir_permissions(&lock_directory)?;
         let path = lock_directory.join(format!("{conversation_id}.lock"));

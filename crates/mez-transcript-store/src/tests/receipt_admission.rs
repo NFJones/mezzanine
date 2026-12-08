@@ -195,6 +195,42 @@ fn accounted_receipt_refuses_aliased_conversation_lock() {
     }
 }
 
+/// Refuse a pre-existing lock-directory alias before fixing private modes.
+#[cfg(unix)]
+#[test]
+fn accounted_receipt_refuses_aliased_conversation_lock_directory() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let root = temp_root("accounted-lock-directory-alias");
+    let foreign = root.join("foreign");
+    let locks = root.join(".conversation-locks");
+    fs::create_dir_all(&foreign).unwrap();
+    fs::set_permissions(&foreign, fs::Permissions::from_mode(0o755)).unwrap();
+    symlink(&foreign, &locks).unwrap();
+    let store = AgentTranscriptStore::new(&root);
+    let row = entry("conversation-b", 1, TranscriptRole::User);
+    let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+
+    let refused = store.accept_transcript_append_receipt(&batch, 1);
+    let foreign_mode = fs::metadata(&foreign).unwrap().permissions().mode() & 0o777;
+    let foreign_empty = fs::read_dir(&foreign).unwrap().next().is_none();
+    fs::remove_file(&locks).unwrap();
+    let pending = store.pending_append_receipts();
+    let recovered = store.commit_accounted_transcript_batch(&batch, 1);
+    let rows = store.inspect(&row.conversation_id);
+    fs::remove_dir_all(root).unwrap();
+
+    assert_eq!(foreign_mode, 0o755);
+    assert!(foreign_empty);
+    assert_eq!(
+        refused.unwrap_err().kind(),
+        crate::TranscriptStoreErrorKind::Conflict
+    );
+    assert!(pending.unwrap().is_empty());
+    assert!(recovered.unwrap() > 0);
+    assert_eq!(rows.unwrap(), vec![row]);
+}
+
 /// Opening the advisory lock must retain the owner's directory-mode repair.
 #[cfg(unix)]
 #[test]
