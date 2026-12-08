@@ -14779,6 +14779,9 @@ It MUST NOT enrol unrelated pending families, or let a stale/cancelled completio
 enrol replacement work. The initial preparing response is not inference or
 publication success; transfer failure is a bounded content-free diagnostic,
 not permission to repeat the command or request construction.
+Deferred prompt history preparation MUST use the effective working directory
+that admitted the prompt. A different observed directory at claim or completion
+MUST prevent that history result from admitting a turn.
 Accepted prompt-history and checked-bookkeeping completions MUST preserve
 service-owned deferred sources through fitting transfer, not a destructive
 strict drain. Only dispatch sources becoming ready across that serialized

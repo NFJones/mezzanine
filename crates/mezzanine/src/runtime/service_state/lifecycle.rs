@@ -645,6 +645,8 @@ pub(crate) struct RuntimeAgentPromptHistoryDispatch {
     pub conversation_id: String,
     /// Configuration and trust epoch that admitted the prompt.
     pub config_generation: u64,
+    /// Effective workspace whose configuration and submit hooks admitted the prompt.
+    pub working_directory: Option<std::path::PathBuf>,
     /// Compaction epoch that admitted the prompt-history worker.
     pub compaction_epoch: u64,
     /// Retained transcript count visible when history work was captured.

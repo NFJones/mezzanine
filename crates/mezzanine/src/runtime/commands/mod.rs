@@ -2127,6 +2127,7 @@ impl RuntimeSessionService {
                     pane_id: pane_id.to_string(),
                     conversation_id,
                     config_generation: self.session.config_generation,
+                    working_directory: self.agent_effective_working_directory(pane_id),
                     compaction_epoch: self.agent_compaction_epoch(pane_id),
                     transcript_entries,
                     claim_generation,
@@ -2242,6 +2243,8 @@ impl RuntimeSessionService {
         let current = current_conversation == Some(dispatch.conversation_id.as_str())
             && transcript_entries == Some(dispatch.transcript_entries)
             && self.session.config_generation == dispatch.config_generation
+            && self.agent_effective_working_directory(&dispatch.pane_id)
+                == dispatch.working_directory
             && self.agent_compaction_epoch(&dispatch.pane_id) == dispatch.compaction_epoch
             && !self.agent_is_compacting(&dispatch.pane_id)
             && self.deferred_steering_roots_are_current(
@@ -2283,6 +2286,8 @@ impl RuntimeSessionService {
         if current_conversation != Some(dispatch.conversation_id.as_str())
             || current_entries != Some(dispatch.transcript_entries)
             || self.session.config_generation != dispatch.config_generation
+            || self.agent_effective_working_directory(&dispatch.pane_id)
+                != dispatch.working_directory
             || self.agent_compaction_epoch(&dispatch.pane_id) != dispatch.compaction_epoch
             || self.agent_is_compacting(&dispatch.pane_id)
             || !self

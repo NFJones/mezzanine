@@ -4992,6 +4992,74 @@ fn runtime_prompt_history_preclaim_is_invalidated_by_compaction_epoch() {
     );
 }
 
+/// Prompt history can run only for the workspace that admitted the prompt.
+#[test]
+fn runtime_deferred_prompt_checks_effective_directory_at_claim_and_completion() {
+    for (change_before_claim, change_before_completion, expected_completion) in [
+        (false, false, Some(true)),
+        (true, false, None),
+        (false, true, Some(false)),
+    ] {
+        let root = temp_root("prompt-history-directory");
+        let original = root.join("original");
+        let replacement = root.join("replacement");
+        fs::create_dir_all(&original).unwrap();
+        fs::create_dir_all(&replacement).unwrap();
+        let mut service = test_runtime_service();
+        let primary = service
+            .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
+            .unwrap();
+        service.set_pane_current_working_directory("%1", original.clone());
+        service
+            .agent_shell_store_mut()
+            .enter_or_resume("%1")
+            .unwrap();
+        assert_eq!(
+            service.agent_effective_working_directory("%1"),
+            Some(original)
+        );
+        service
+            .begin_agent_prompt_history_preparation(primary, "%1", "prepared prompt")
+            .unwrap();
+        let dispatch = service
+            .take_pending_agent_prompt_history_for_tests()
+            .pop()
+            .unwrap();
+        assert!(service.agent_command_is_active("%1"));
+        if change_before_claim {
+            service.set_pane_current_working_directory("%1", replacement.clone());
+        }
+        let claimed = service.claim_agent_prompt_history_preparation(&dispatch);
+        let applied = claimed.then(|| {
+            let history = crate::runtime::control::execute_runtime_agent_prompt_history_work(
+                dispatch.history_work.clone(),
+            );
+            if change_before_completion {
+                service.set_pane_current_working_directory("%1", replacement);
+            }
+            service.complete_agent_prompt_history_preparation(&dispatch, history)
+        });
+        fs::remove_dir_all(root).unwrap();
+
+        assert_eq!(claimed, !change_before_claim);
+        assert_eq!(applied.transpose().unwrap(), expected_completion);
+        assert!(!service.agent_command_is_active("%1"));
+        let admitted = expected_completion == Some(true);
+        assert_eq!(
+            service.agent_turn_ledger().turns().len(),
+            usize::from(admitted)
+        );
+        if !admitted {
+            assert!(service.pending_agent_provider_tasks().is_empty());
+            assert!(
+                service
+                    .take_pending_agent_prompt_history_for_tests()
+                    .is_empty()
+            );
+        }
+    }
+}
+
 /// An observed overlay change must invalidate an already claimed prompt. An
 /// unchanged refresh is not a policy change and must leave the claim usable.
 #[test]
