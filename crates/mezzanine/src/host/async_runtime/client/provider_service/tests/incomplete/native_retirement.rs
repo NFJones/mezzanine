@@ -285,6 +285,16 @@ async fn native_shell_reaper_contains_post_hook_audit_reload_refusal() {
         counter.display()
     ))
     .await;
+    #[cfg(target_os = "linux")]
+    let (sibling, sibling_work, sibling_store, sibling_conversation) = {
+        let (sibling, work) = prepare_audited_sibling(&mut service, &root).await;
+        let RuntimeSideEffect::SettleAgentProviderPersistence { work: original } = &work else {
+            panic!("expected the original sibling bookkeeping offer");
+        };
+        let conversation = original.turn.conversation_id.clone();
+        let store = service.agent_turn_transcript_store(&sibling).unwrap();
+        (sibling, work, store, conversation)
+    };
     let mut layers = service.config_layers().to_vec();
     layers.push(ConfigLayer {
         name: "native-audit-fixture".into(),
@@ -344,13 +354,77 @@ async fn native_shell_reaper_contains_post_hook_audit_reload_refusal() {
     let recorded =
         record_owned_agent_provider_worker(joined, &handle, &mut report, &mut owners, &drains)
             .await;
+    #[cfg(target_os = "linux")]
+    let sibling_settlement = tokio::time::timeout(Duration::from_secs(10), async {
+        if !handle.agent_turn_is_running(&sibling).await? {
+            return Err(MezError::invalid_state(
+                "sibling settled before its offer was released",
+            ));
+        }
+        if handle
+            .queue_runtime_side_effects(vec![sibling_work])
+            .await?
+            != 1
+        {
+            return Err(MezError::invalid_state(
+                "original sibling offer was not admitted",
+            ));
+        }
+        // Release only the bookkeeping offer after reaping the native result.
+        // The sibling's provider result and required audit were accepted before reload.
+        let report = crate::host::async_runtime::run_async_persistence_side_effect_service(
+            &handle,
+            crate::host::async_runtime::AsyncRuntimeSideEffectServiceConfig {
+                max_polls: 64,
+                drain_limit: 64,
+                idle_interval: Duration::from_millis(1),
+            },
+            |_, _| false,
+        )
+        .await?;
+        if report.failed != 0 || handle.agent_turn_is_running(&sibling).await? {
+            return Err(MezError::invalid_state(
+                "sibling persistence did not settle",
+            ));
+        }
+        sibling_store
+            .inspect(&sibling_conversation)
+            .map_err(MezError::from)
+    })
+    .await;
     let ingress = handle.lifecycle_state().await;
     let (exit, cleanup) = close_native_fixture(&handle, actor).await;
+    #[cfg(target_os = "linux")]
+    let sibling_rows_after_cleanup = sibling_store.inspect(&sibling_conversation);
     let effects = std::fs::read(&counter);
     let hook_launched = hook_counter.exists();
     std::fs::remove_dir_all(root).unwrap();
 
     cleanup.unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        let live_rows = sibling_settlement.unwrap().unwrap();
+        let final_rows = sibling_rows_after_cleanup.unwrap();
+        for rows in [&live_rows, &final_rows] {
+            let assistant = rows
+                .iter()
+                .filter(|row| {
+                    row.turn_id == sibling
+                        && row.role == mez_agent::transcript::TranscriptRole::Assistant
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(assistant.len(), 1);
+            assert!(assistant[0].content.contains("healthy sibling completed"));
+        }
+        assert_eq!(
+            exit.service
+                .agent_turn_ledger()
+                .turn(&sibling)
+                .unwrap()
+                .state,
+            mez_agent::AgentTurnState::Completed
+        );
+    }
     let reload = reload.unwrap();
     let (body, _) = decode_control_frame(&reload.output, 4096).unwrap();
     assert!(
