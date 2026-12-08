@@ -199,6 +199,90 @@ fn accounted_commit_refuses_raw_alias_installed_during_receipt_scan() {
     assert!(remaining.unwrap().is_empty());
 }
 
+/// An already-written row still needs a checked descriptor before its receipt
+/// can retire. Add a second link after preflight, without replacing the row.
+#[cfg(unix)]
+#[test]
+fn accounted_matched_row_repair_refuses_late_raw_alias() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = temp_root("accounted-late-matched-row-alias");
+    let store = AgentTranscriptStore::new(&root);
+    let row = entry("conversation-b", 1, TranscriptRole::User);
+    let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+    let conversation = batch.conversation_id();
+    store.fail_transcript_append_after_first();
+    let interrupted = store
+        .commit_accounted_transcript_batch(&batch, 1)
+        .unwrap_err();
+    assert!(
+        interrupted.message().contains("after first commit"),
+        "{interrupted}"
+    );
+    assert_eq!(store.inspect(conversation).unwrap(), vec![row.clone()]);
+    assert_eq!(
+        store.pending_append_receipts().unwrap(),
+        vec![vec![row.clone()]]
+    );
+    let destination = store.transcript_path(conversation).unwrap();
+    let witness = root.join("second-link");
+    let expected_bytes = fs::read(&destination).unwrap();
+    fs::set_permissions(&destination, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let (observed, entered) = mpsc::channel();
+    let (release, held) = mpsc::channel();
+    store.gate_next_receipt_enumeration_for_tests(observed, held);
+    let writer = thread::spawn({
+        let store = store.clone();
+        let batch = batch.clone();
+        move || store.commit_accounted_transcript_batch(&batch, 1)
+    });
+    let reached = entered.recv_timeout(Duration::from_secs(5));
+    let linked = reached
+        .is_ok()
+        .then(|| fs::hard_link(&destination, &witness));
+    let released = release.send(());
+    let refused = writer.join().unwrap();
+    let mode_after_refusal = fs::metadata(&destination).unwrap().permissions().mode() & 0o777;
+    let bytes_after_refusal = fs::read(&destination).unwrap();
+    if matches!(linked, Some(Ok(()))) {
+        fs::remove_file(&witness).unwrap();
+    }
+    let receipts = store.pending_append_receipts();
+    let recovered = store.commit_accounted_transcript_batch(&batch, 1);
+    let final_mode = fs::metadata(&destination).unwrap().permissions().mode() & 0o777;
+    let final_bytes = fs::read(&destination).unwrap();
+    let rows = store.inspect(conversation);
+    let accounting = (|| {
+        let _lease = store.acquire_conversation_lock(conversation)?;
+        store.verify_ordinary_accounting_committed_locked(&batch)
+    })();
+    let remaining = store.pending_append_receipts();
+    fs::remove_dir_all(root).unwrap();
+
+    reached.expect("retry did not reach the receipt scan");
+    linked.unwrap().unwrap();
+    released.unwrap();
+    assert_eq!(
+        mode_after_refusal, 0o644,
+        "matched-row repair changed aliased mode"
+    );
+    assert_eq!(bytes_after_refusal, expected_bytes);
+    let error = refused.unwrap_err();
+    assert_eq!(error.kind(), crate::TranscriptStoreErrorKind::Conflict);
+    assert_eq!(
+        error.message(),
+        "transcript raw path requires a regular file with exactly one link"
+    );
+    assert_eq!(receipts.unwrap(), vec![vec![row.clone()]]);
+    assert_eq!(recovered.unwrap(), 0);
+    assert_eq!(final_mode, 0o600);
+    assert_eq!(final_bytes, expected_bytes);
+    assert_eq!(rows.unwrap(), vec![row]);
+    accounting.unwrap();
+    assert!(remaining.unwrap().is_empty());
+}
+
 /// The advisory lease must not use or chmod a pre-existing foreign lock entry.
 #[cfg(unix)]
 #[test]
