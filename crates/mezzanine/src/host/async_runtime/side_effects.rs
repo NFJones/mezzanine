@@ -1603,10 +1603,25 @@ where
                         .map(|entry| entry.conversation_id.clone())
                         .unwrap_or_default();
                     let entry_count = entries.len();
-                    match store
-                        .append_presentation_many_observed_async(&entries)
-                        .await
-                    {
+                    let result = if entries.is_empty() {
+                        Ok(0)
+                    } else {
+                        // A completion names the queued destination, so only
+                        // issue writes when the store resolves that same path.
+                        match store.presentation_path(&conversation_id) {
+                            Ok(expected) if expected == path => {
+                                store
+                                    .append_presentation_many_observed_async(&entries)
+                                    .await
+                            }
+                            Ok(_) => Err(mez_transcript_store::TranscriptStoreError::conflict(
+                                "ordinary presentation write target changed",
+                            )
+                            .into()),
+                            Err(error) => Err(error.into()),
+                        }
+                    };
+                    match result {
                         Ok(bytes) => {
                             report.completed = report.completed.saturating_add(1);
                             report.bytes_written = report.bytes_written.saturating_add(bytes);

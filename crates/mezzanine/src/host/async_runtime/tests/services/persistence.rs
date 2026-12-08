@@ -1261,15 +1261,37 @@ async fn async_persistence_side_effect_service_batches_adjacent_presentations() 
 /// failure so an older durable prefix cannot replace the accepted output.
 #[tokio::test(flavor = "current_thread")]
 async fn async_failed_presentation_batch_fences_live_resize() {
-    Box::pin(assert_failed_presentation_batch_fences_live_resize(false)).await;
+    Box::pin(assert_failed_presentation_batch_fences_live_resize(
+        PresentationWriteFault::BeforeWrite,
+    ))
+    .await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn async_uncertain_presentation_batch_fences_live_resize() {
-    Box::pin(assert_failed_presentation_batch_fences_live_resize(true)).await;
+    Box::pin(assert_failed_presentation_batch_fences_live_resize(
+        PresentationWriteFault::AfterWrite,
+    ))
+    .await;
 }
 
-async fn assert_failed_presentation_batch_fences_live_resize(after_write: bool) {
+#[tokio::test(flavor = "current_thread")]
+async fn async_presentation_batch_refuses_mismatched_destination() {
+    Box::pin(assert_failed_presentation_batch_fences_live_resize(
+        PresentationWriteFault::DifferentStore,
+    ))
+    .await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PresentationWriteFault {
+    BeforeWrite,
+    AfterWrite,
+    DifferentStore,
+}
+
+async fn assert_failed_presentation_batch_fences_live_resize(fault: PresentationWriteFault) {
+    let after_write = fault == PresentationWriteFault::AfterWrite;
     let root = std::env::temp_dir().join(format!(
         "mez-presentation-failure-{}",
         crate::storage::token_usage::new_token_usage_event_id()
@@ -1288,12 +1310,15 @@ async fn assert_failed_presentation_batch_fences_live_resize(after_write: bool) 
         .append_agent_assistant_text_to_terminal_buffer("%1", "DURABLEPREFIX")
         .unwrap();
     let path = store.presentation_path(&conversation).unwrap();
+    let prefix_bytes = std::fs::read(&path).unwrap();
+    let other_store = AgentTranscriptStore::new(root.join("other-store"));
+    let other_path = other_store.presentation_path(&conversation).unwrap();
     let backup = root.join("prefix-backup");
     // Obstruct index publication only after the rows have been written.
     let index_staging = path.with_file_name("presentation-index.tsv.pending");
     if after_write {
         std::fs::create_dir(&index_staging).unwrap();
-    } else {
+    } else if fault == PresentationWriteFault::BeforeWrite {
         std::fs::rename(&path, &backup).unwrap();
         std::fs::create_dir(&path).unwrap();
     }
@@ -1303,7 +1328,7 @@ async fn assert_failed_presentation_batch_fences_live_resize(after_write: bool) 
             .append_agent_assistant_text_to_terminal_buffer("%1", text)
             .unwrap();
     }
-    let effects = service
+    let mut effects = service
         .drain_transcript_persistence_transition()
         .side_effects;
     assert_eq!(
@@ -1317,6 +1342,21 @@ async fn assert_failed_presentation_batch_fences_live_resize(after_write: bool) 
             .count(),
         2
     );
+    if fault == PresentationWriteFault::DifferentStore {
+        // The service has already enrolled both original attempts. Change
+        // only the worker's store, not the named path, entries, or attempts.
+        for effect in &mut effects {
+            if let RuntimeSideEffect::PersistPresentationEntries {
+                store: destination,
+                path: queued_path,
+                ..
+            } = effect
+                && *queued_path == path
+            {
+                *destination = other_store.clone();
+            }
+        }
+    }
     let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
         .build()
         .unwrap();
@@ -1339,10 +1379,12 @@ async fn assert_failed_presentation_batch_fences_live_resize(after_write: bool) 
     let (report, mut exit) = tokio::join!(client, actor.run());
     if after_write {
         std::fs::remove_dir(&index_staging).unwrap();
-    } else {
+    } else if fault == PresentationWriteFault::BeforeWrite {
         std::fs::remove_dir(&path).unwrap();
         std::fs::rename(&backup, &path).unwrap();
     }
+    let original_bytes = std::fs::read(&path).unwrap();
+    let other_exists = other_path.try_exists().unwrap();
     let durable = store.inspect_presentation(&conversation).unwrap();
     let expected_stage = if after_write {
         "uncertain"
@@ -1364,13 +1406,7 @@ async fn assert_failed_presentation_batch_fences_live_resize(after_write: bool) 
                 && event["path"] == path.to_str().unwrap()
         })
         .collect();
-    assert_eq!(failures.len(), 1, "{failures:?}");
-    assert_eq!(failures[0]["append_stage"], expected_stage);
-    assert_eq!(failures[0]["entries"], 2);
-    assert!(
-        exit.service.ordinary_presentation_write_failed("%1"),
-        "the actor must accept the coalesced failure, not just leave writes pending"
-    );
+    let screen_fenced = exit.service.ordinary_presentation_write_failed("%1");
     exit.service
         .apply_pane_resize_completion_event("%1", Size::new(40, 24).unwrap())
         .unwrap();
@@ -1385,6 +1421,26 @@ async fn assert_failed_presentation_batch_fences_live_resize(after_write: bool) 
         .normal_content_lines()
         .join("\n");
     std::fs::remove_dir_all(root).unwrap();
+    assert!(
+        !other_exists,
+        "presentation was written to the mismatched store"
+    );
+    if !after_write {
+        assert_eq!(original_bytes, prefix_bytes);
+    }
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert_eq!(failures[0]["append_stage"], expected_stage);
+    assert_eq!(failures[0]["entries"], 2);
+    if fault == PresentationWriteFault::DifferentStore {
+        assert_eq!(
+            failures[0]["error"],
+            "ordinary presentation write target changed"
+        );
+    }
+    assert!(
+        screen_fenced,
+        "the actor must accept the coalesced failure, not just leave writes pending"
+    );
     assert_eq!(
         report.failed, 1,
         "the adjacent writes coalesced before failure"
