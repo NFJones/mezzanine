@@ -15,6 +15,7 @@ use super::context_records::RuntimeContextRecords;
 use crate::error::Result;
 use crate::storage::transcript::ConversationTranscriptRead;
 use mez_agent::{AGENT_LIST_MAX_CAPABILITIES, TranscriptContextEvent, agent_list_bounded_text};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Exact transcript projection plus non-model-visible execution ownership.
@@ -273,7 +274,7 @@ pub(crate) fn execute_runtime_agent_history_epoch_work(
             let mut history = runtime_agent_history_epoch_from_snapshot(
                 work.inputs.clone(),
                 snapshot.epoch.clone(),
-                snapshot.view.logical.clone(),
+                snapshot.view.logical.as_slice(),
                 Some(snapshot),
             );
             let records = history.records.committed_row_records(snapshot)?;
@@ -397,12 +398,14 @@ pub(super) fn project_typed_replay_arrivals(
 
 /// Builds canonical prefix/selective history from one already checked snapshot.
 /// This pure renderer performs no additional archive or epoch reads.
-pub(in crate::runtime) fn runtime_agent_history_epoch_from_snapshot(
+/// Typed replay borrows the rows; legacy filtering needs an owned window.
+pub(in crate::runtime) fn runtime_agent_history_epoch_from_snapshot<'a>(
     inputs: RuntimeAgentHistoryEpochInputs,
     epoch: Option<crate::storage::transcript::AgentCompactionEpoch>,
-    mut entries: Vec<TranscriptEntry>,
+    entries: impl Into<Cow<'a, [TranscriptEntry]>>,
     accounting: Option<&crate::storage::transcript::ConversationReplaySnapshot>,
 ) -> RuntimeAgentTranscriptContext {
+    let entries = entries.into();
     if let Some(accounting) = accounting
         && let Some(snapshot) = accounting.replay.as_ref()
     {
@@ -472,6 +475,7 @@ pub(in crate::runtime) fn runtime_agent_history_epoch_from_snapshot(
             }
         };
     }
+    let mut entries = entries.into_owned();
     if let Some(epoch) = epoch
         && inputs
             .ephemeral_source_entries
