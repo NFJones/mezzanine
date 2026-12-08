@@ -1073,17 +1073,31 @@ async fn async_message_listener_final_drain_actor_loss_is_critical() {
 /// cursor and retained acceptance record survive while a replacement says hello.
 #[tokio::test(flavor = "current_thread")]
 async fn async_message_listener_fanout_failure_reuses_exact_capacity() {
-    qualify_listener_fanout_failure(false).await;
+    qualify_listener_fanout_retirement(FanoutRetirement::WriteFailure).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn async_message_listener_fanout_deadline_reuses_exact_capacity() {
-    qualify_listener_fanout_failure(true).await;
+    qualify_listener_fanout_retirement(FanoutRetirement::WriteDeadline).await;
 }
 
-async fn qualify_listener_fanout_failure(stall: bool) {
+/// A complete frame followed by EOF without an ACK is still unconsumed.
+#[tokio::test(flavor = "current_thread")]
+async fn async_message_listener_disconnect_after_full_offer_without_ack() {
+    qualify_listener_fanout_retirement(FanoutRetirement::UnacknowledgedDisconnect).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FanoutRetirement {
+    WriteFailure,
+    WriteDeadline,
+    UnacknowledgedDisconnect,
+}
+
+async fn qualify_listener_fanout_retirement(retirement: FanoutRetirement) {
     use crate::protocol::message::encode_mmp_body;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let stall = retirement == FanoutRetirement::WriteDeadline;
     let path = std::env::temp_dir().join(format!(
         "mez-mmp-fanout-{:016x}.sock",
         rand::random::<u64>(),
@@ -1114,7 +1128,7 @@ async fn qualify_listener_fanout_failure(stall: bool) {
         let original_welcome: serde_json::Value =
             serde_json::from_str(&read_replacement_welcome(&mut peer).await).unwrap();
         let original_id = original_welcome["identity"]["agent_id"].as_str().unwrap();
-        if !stall {
+        if retirement == FanoutRetirement::WriteFailure {
             let duplicate = peer.into_std().unwrap();
             duplicate.shutdown(std::net::Shutdown::Read).unwrap();
             peer = UnixStream::from_std(duplicate).unwrap();
@@ -1145,6 +1159,19 @@ async fn qualify_listener_fanout_failure(stall: bool) {
                 .unwrap()
                 .contains(r#""status":"accepted""#)
         );
+        let unacknowledged = if retirement == FanoutRetirement::UnacknowledgedDisconnect {
+            let offer: serde_json::Value =
+                serde_json::from_str(&read_listener_response(&mut peer).await).unwrap();
+            assert_eq!(offer["type"], "deliver");
+            let messages = offer["messages"].as_array().unwrap();
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0]["envelope"]["id"], "listener-fanout");
+            assert_eq!(messages[0]["envelope"]["payload"], payload);
+            peer.shutdown().await.unwrap();
+            Some((messages[0]["sequence"].as_u64().unwrap(), original_id))
+        } else {
+            None
+        };
         if stall {
             // Establish actual frame progress, then leave the peer open
             // without reading. It cannot free the only slot by disconnecting.
@@ -1182,6 +1209,34 @@ async fn qualify_listener_fanout_failure(stall: bool) {
         assert_eq!(delivery["type"], "deliver");
         assert!(delivery["messages"].as_array().unwrap().is_empty());
         assert!(handle.metrics().await.is_ok());
+        if unacknowledged.is_some() {
+            // With one listener slot, the replacement welcome follows the
+            // original retirement. Maintenance, not socket cleanup, records
+            // the sender-visible outcome of that unacknowledged delivery.
+            let key = handle
+                .drain_timer_side_effects(64)
+                .await
+                .unwrap()
+                .into_iter()
+                .find_map(|effect| match effect {
+                    RuntimeSideEffect::ScheduleTimer { key, .. }
+                        if key.kind == crate::runtime::RuntimeTimerKind::PeerMessageDelivery =>
+                    {
+                        Some(key)
+                    }
+                    _ => None,
+                })
+                .expect("accepted mail must schedule delivery maintenance");
+            let mut batch = RuntimeEventBatch::new();
+            batch.push(RuntimeEvent::Timer(crate::runtime::TimerEvent {
+                key,
+                now_ms: 1_010,
+            }));
+            assert_eq!(
+                handle.submit_runtime_events(batch).await.unwrap().applied,
+                1
+            );
+        }
         replacement.shutdown().await.unwrap();
         if stall {
             let mut suffix = Vec::new();
@@ -1195,6 +1250,7 @@ async fn qualify_listener_fanout_failure(stall: bool) {
             );
         }
         drop(peer);
+        unacknowledged.map(|(sequence, recipient)| (sequence, recipient.to_owned()))
     };
     let server = async {
         assert_eq!(
@@ -1212,7 +1268,27 @@ async fn qualify_listener_fanout_failure(stall: bool) {
         );
         handle.shutdown().await.unwrap();
     };
-    let ((), (), exit) = tokio::join!(clients, server, actor.run());
+    let completed = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(clients, server, actor.run())
+    })
+    .await;
+    std::fs::remove_file(&path).unwrap();
+    let (unacknowledged, (), exit) = completed.expect("listener and actor must finish");
+    if let Some((sequence, recipient)) = unacknowledged {
+        let outcomes = exit
+            .service
+            .message_service()
+            .delivery_outcomes_for(&sender.agent_id, 10)
+            .unwrap();
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].message_id, "listener-fanout");
+        assert_eq!(outcomes[0].sequence, sequence);
+        assert_eq!(outcomes[0].recipient.recipient, recipient);
+        assert_eq!(
+            outcomes[0].reason,
+            mez_agent::messaging::DeliveryTerminalReason::RecipientRetired
+        );
+    }
     assert_eq!(
         exit.service.message_service().discover_agents(),
         vec![sender, sibling.clone()]
@@ -1241,7 +1317,6 @@ async fn qualify_listener_fanout_failure(stall: bool) {
             .len(),
         1
     );
-    let _ = std::fs::remove_file(&path);
 }
 
 /// Cancellation of the listener aborts its socket tasks, but the socket-local
