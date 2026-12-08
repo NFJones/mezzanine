@@ -220,16 +220,17 @@ impl AgentTranscriptStore {
         &self,
         batch: &TranscriptAppendBatch,
         lease: &File,
-    ) -> Result<()> {
+    ) -> Result<Option<crate::store::MatchedRawTranscript>> {
         let Some(accounting) = batch.row_accounting() else {
-            return Ok(());
+            return Ok(None);
         };
         self.ordinary_accounting_state_locked(batch)?;
         self.ensure_custody_receipts_settled_locked(batch.conversation_id())?;
         #[cfg(any(test, feature = "test-support"))]
         self.check_transcript_append_failure_for_tests()?;
         let rows = batch.entries().iter().collect::<Vec<_>>();
-        self.append_conversation_rows_locked(batch.conversation_id(), &rows, lease)?;
+        let (_, source) =
+            self.reconcile_conversation_rows_locked(batch.conversation_id(), &rows, lease)?;
         let existing =
             self.transcript_row_records_locked(batch.conversation_id(), accounting.origins())?;
         let mut connection = self.open_row_origins_locked(batch.conversation_id())?;
@@ -264,7 +265,7 @@ impl AgentTranscriptStore {
         }) {
             self.validate_terminal_compaction_handoffs_locked(batch.conversation_id())?;
         }
-        Ok(())
+        Ok(source)
     }
 
     /// Requires original placement and available proposal costs before receipt
@@ -348,8 +349,13 @@ impl AgentTranscriptStore {
             Err(error) => return Err(error.into()),
         };
         self.accept_prepared_transcript_receipt_locked(batch, &receipt, &_lease)?;
-        self.reconcile_ordinary_accounting_locked(batch, &_lease)?;
-        self.settle_prepared_transcript_receipt_locked(batch, &receipt, &_lease)?;
+        let source = self.reconcile_ordinary_accounting_locked(batch, &_lease)?;
+        self.settle_prepared_transcript_receipt_locked(batch, &receipt, &_lease, source.as_ref())?;
+        if source.is_some() {
+            // Matched-only reconciliation wrote no raw rows, including when
+            // the checked payload is in the legacy layout.
+            return Ok(0);
+        }
         let after = std::fs::metadata(path)?.len();
         usize::try_from(after.checked_sub(before).ok_or_else(|| {
             TranscriptStoreError::invalid_state("ordinary transcript append shortened its source")
@@ -422,11 +428,16 @@ impl AgentTranscriptStore {
             if receipt.initial_replay_epoch.is_some() {
                 let batch = receipt.batch()?;
                 self.reconcile_initial_projection_locked(&batch, lease)?;
-                self.settle_prepared_transcript_receipt_locked(&batch, &receipt, lease)?;
+                self.settle_prepared_transcript_receipt_locked(&batch, &receipt, lease, None)?;
             } else if receipt.row_accounting.is_some() {
                 let batch = receipt.batch()?;
-                self.reconcile_ordinary_accounting_locked(&batch, lease)?;
-                self.settle_prepared_transcript_receipt_locked(&batch, &receipt, lease)?;
+                let source = self.reconcile_ordinary_accounting_locked(&batch, lease)?;
+                self.settle_prepared_transcript_receipt_locked(
+                    &batch,
+                    &receipt,
+                    lease,
+                    source.as_ref(),
+                )?;
             }
         }
         Ok(true)

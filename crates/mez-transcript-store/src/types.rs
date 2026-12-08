@@ -258,6 +258,9 @@ pub struct AgentTranscriptStore {
     /// One-shot pause between raw reconciliation and matched-row durability repair.
     #[cfg(test)]
     pub(super) matched_raw_repair_barrier: Arc<Mutex<Option<ArchiveRecoveryReadBarrier>>>,
+    /// One-shot pause before the final receipt overlap scan.
+    #[cfg(test)]
+    pub(super) receipt_settlement_scan_barrier: Arc<Mutex<Option<ArchiveRecoveryReadBarrier>>>,
     /// Test-only one-shot failure immediately before replacing session metadata.
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fail_agent_session_metadata_write: Arc<AtomicBool>,

@@ -363,6 +363,128 @@ fn accounted_matched_row_repair_refuses_replaced_raw_file() {
     assert!(remaining.unwrap().is_empty());
 }
 
+/// A valid byte-for-byte substitute must not authorize deletion of the receipt
+/// for the archive that was actually repaired and synced.
+#[test]
+fn accounted_matched_settlement_preserves_receipt_when_raw_is_replaced() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let root = temp_root("accounted-replaced-before-settlement");
+    let store = AgentTranscriptStore::new(&root);
+    let row = entry("conversation-b", 1, TranscriptRole::User);
+    let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+    let conversation = batch.conversation_id();
+    store.fail_transcript_append_after_first();
+    let interrupted = store
+        .commit_accounted_transcript_batch(&batch, 1)
+        .unwrap_err();
+    assert!(interrupted.message().contains("after first commit"));
+
+    let path = store.transcript_path(conversation).unwrap();
+    let original = root.join("original");
+    let replacement = root.join("replacement");
+    let expected = fs::read(&path).unwrap();
+    fs::write(&replacement, &expected).unwrap();
+    fs::set_permissions(&replacement, fs::Permissions::from_mode(0o640)).unwrap();
+    assert_ne!(
+        fs::metadata(&path).unwrap().ino(),
+        fs::metadata(&replacement).unwrap().ino()
+    );
+    let receipt_directory = root.join(".append-receipts");
+    let receipt_paths = fs::read_dir(&receipt_directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    assert_eq!(receipt_paths.len(), 1);
+    let receipt = &receipt_paths[0];
+    let expected_receipt = fs::read(receipt).unwrap();
+
+    let (observed, entered) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    *store.receipt_settlement_scan_barrier.lock().unwrap() =
+        Some(crate::types::ArchiveRecoveryReadBarrier { observed, resume });
+    let writer = thread::spawn({
+        let store = store.clone();
+        let batch = batch.clone();
+        move || store.commit_accounted_transcript_batch(&batch, 1)
+    });
+    let reached = entered.recv_timeout(Duration::from_secs(5));
+    let swapped = reached.is_ok().then(|| {
+        fs::rename(&path, &original)?;
+        fs::rename(&replacement, &path)
+    });
+    let released = release.send(());
+    let refused = writer.join().unwrap();
+    reached.expect("retry did not reach receipt settlement");
+    swapped.unwrap().unwrap();
+    released.unwrap();
+
+    let held = fs::read(receipt);
+    let replacement_mode = fs::metadata(&path).unwrap().mode() & 0o777;
+    let replacement_bytes = fs::read(&path).unwrap();
+    fs::rename(&original, &path).unwrap();
+    let recovered = store.commit_accounted_transcript_batch(&batch, 1);
+    let final_bytes = fs::read(&path).unwrap();
+    let rows = store.inspect(conversation);
+    let remaining = store.pending_append_receipts();
+    fs::remove_dir_all(root).unwrap();
+
+    assert_eq!(
+        held.expect("settlement removed the original receipt"),
+        expected_receipt
+    );
+    assert_eq!(replacement_mode, 0o640);
+    assert_eq!(replacement_bytes, expected);
+    assert_eq!(
+        refused.unwrap_err().kind(),
+        crate::TranscriptStoreErrorKind::Conflict
+    );
+    assert_eq!(recovered.unwrap(), 0);
+    assert_eq!(final_bytes, expected);
+    assert_eq!(rows.unwrap(), vec![row]);
+    assert!(remaining.unwrap().is_empty());
+}
+
+/// Publishing the placement marker may rename the original raw file.
+#[test]
+fn accounted_matched_settlement_accepts_legacy_promotion() {
+    use std::os::unix::fs::MetadataExt;
+
+    let root = temp_root("accounted-matched-legacy-promotion");
+    let store = AgentTranscriptStore::new(&root);
+    let row = entry("conversation-b", 1, TranscriptRole::User);
+    let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+    let conversation = batch.conversation_id();
+    store.accept_transcript_append_receipt(&batch, 1).unwrap();
+    let legacy = store.legacy_transcript_path_for(conversation).unwrap();
+    let current = store.transcript_path(conversation).unwrap();
+    let bytes = format!(
+        "{}\n",
+        crate::encoding::encode_transcript_entry(&row).unwrap()
+    );
+    fs::write(&legacy, &bytes).unwrap();
+    let legacy_stat = fs::metadata(&legacy).unwrap();
+    assert!(!current.exists());
+    assert!(!store.row_origins_required_locked(conversation).unwrap());
+
+    let result = store.commit_accounted_transcript_batch(&batch, 1);
+    let legacy_remains = legacy.exists();
+    let stat = fs::metadata(&current);
+    let raw = fs::read(&current);
+    let receipts = store.pending_append_receipts();
+    fs::remove_dir_all(root).unwrap();
+
+    assert_eq!(result.unwrap(), 0);
+    assert!(!legacy_remains);
+    let stat = stat.unwrap();
+    assert_eq!(
+        (stat.dev(), stat.ino()),
+        (legacy_stat.dev(), legacy_stat.ino())
+    );
+    assert_eq!(raw.unwrap(), bytes.as_bytes());
+    assert!(receipts.unwrap().is_empty());
+}
+
 /// The advisory lease must not use or chmod a pre-existing foreign lock entry.
 #[cfg(unix)]
 #[test]

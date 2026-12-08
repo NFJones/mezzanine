@@ -1150,7 +1150,7 @@ impl AgentTranscriptStore {
     ) -> Result<()> {
         let receipt = AppendReceipt::from_batch(batch, generation)?;
         let _lock = self.acquire_conversation_lock(&receipt.conversation_id)?;
-        self.settle_prepared_transcript_receipt_locked(batch, &receipt, &_lock)
+        self.settle_prepared_transcript_receipt_locked(batch, &receipt, &_lock, None)
     }
 
     /// Retires the same prepared payload under an already-held source lease.
@@ -1160,8 +1160,8 @@ impl AgentTranscriptStore {
         batch: &TranscriptAppendBatch,
         receipt: &AppendReceipt,
         _lease: &fs::File,
+        source: Option<&crate::store::MatchedRawTranscript>,
     ) -> Result<()> {
-        let entries = batch.entries();
         let directory = self.append_receipt_directory();
         match fs::symlink_metadata(&directory) {
             Ok(metadata) if metadata.file_type().is_dir() => {}
@@ -1171,7 +1171,7 @@ impl AgentTranscriptStore {
                 ));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return self.verify_missing_append_receipt(batch);
+                return self.verify_settling_append_receipt(batch, source, false);
             }
             Err(error) => return Err(error.into()),
         }
@@ -1184,7 +1184,7 @@ impl AgentTranscriptStore {
                 ));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return self.verify_missing_append_receipt(batch);
+                return self.verify_settling_append_receipt(batch, source, false);
             }
             Err(error) => return Err(error.into()),
         }
@@ -1207,15 +1207,18 @@ impl AgentTranscriptStore {
         }
         // The receipt is the only recovery source until every row is proven
         // durable. A partial or damaged archive must leave it replayable.
-        let (count, exact_overlap) =
-            self.inspect_receipt_overlap_locked(&receipt.conversation_id, entries)?;
-        if !exact_overlap || entries.last().is_some_and(|entry| entry.sequence > count) {
-            return Err(TranscriptStoreError::invalid_state(
-                "transcript receipt has uncommitted or conflicting rows",
-            ));
+        #[cfg(test)]
+        {
+            let barrier = self.receipt_settlement_scan_barrier.lock().unwrap().take();
+            if let Some(barrier) = barrier {
+                barrier.observed.send(()).unwrap();
+                barrier
+                    .resume
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap();
+            }
         }
-        self.verify_initial_projection_committed_locked(batch)?;
-        self.verify_ordinary_accounting_committed_locked(batch)?;
+        self.verify_settling_append_receipt(batch, source, true)?;
         fs::remove_file(&path)?;
         fs::File::open(&directory)?.sync_all()?;
         Ok(())
@@ -1224,17 +1227,37 @@ impl AgentTranscriptStore {
     /// Treats an absent receipt as an idempotent late settlement only when the
     /// entire exact batch is already committed in a valid archive.
     fn verify_missing_append_receipt(&self, batch: &TranscriptAppendBatch) -> Result<()> {
+        self.verify_settling_append_receipt(batch, None, false)
+    }
+
+    /// Checks the complete archive and placement before acknowledging or
+    /// removing the receipt. A matched source cannot fall back to a reopen.
+    fn verify_settling_append_receipt(
+        &self,
+        batch: &TranscriptAppendBatch,
+        source: Option<&crate::store::MatchedRawTranscript>,
+        receipt_present: bool,
+    ) -> Result<()> {
         let entries = batch.entries();
         let conversation_id = batch.conversation_id();
-        let (count, exact_overlap) =
-            self.inspect_receipt_overlap_locked(conversation_id, entries)?;
+        let (count, exact_overlap) = match source {
+            Some(source) => {
+                self.inspect_matched_receipt_overlap_locked(conversation_id, entries, source)?
+            }
+            None => self.inspect_receipt_overlap_locked(conversation_id, entries)?,
+        };
         if !exact_overlap || entries.last().is_some_and(|entry| entry.sequence > count) {
-            return Err(TranscriptStoreError::invalid_state(
-                "missing transcript receipt has uncommitted or conflicting rows",
-            ));
+            return Err(TranscriptStoreError::invalid_state(if receipt_present {
+                "transcript receipt has uncommitted or conflicting rows"
+            } else {
+                "missing transcript receipt has uncommitted or conflicting rows"
+            }));
         }
         self.verify_initial_projection_committed_locked(batch)?;
         self.verify_ordinary_accounting_committed_locked(batch)?;
+        if let Some(source) = source {
+            self.check_matched_raw_source_locked(conversation_id, source)?;
+        }
         Ok(())
     }
 }

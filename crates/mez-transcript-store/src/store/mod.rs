@@ -30,6 +30,13 @@ use sha2::{Digest, Sha256};
 use crate::error::{Result, TranscriptStoreError, TranscriptStoreErrorKind};
 use mez_agent::transcript::{bound_session_title, is_display_format_character};
 
+/// Open raw source retained from matched-only repair through receipt retirement.
+/// The caller must hold the same conversation lease for the entire operation.
+pub(super) struct MatchedRawTranscript {
+    path: PathBuf,
+    file: std_fs::File,
+}
+
 /// Failure to append one presentation batch, relative to its first row write.
 #[derive(Debug, thiserror::Error)]
 pub enum PresentationAppendFailure {
@@ -790,6 +797,8 @@ impl AgentTranscriptStore {
             matched_raw_repair_barrier: Arc::new(Mutex::new(None)),
             #[cfg(any(test, feature = "test-support"))]
             fail_agent_session_metadata_write: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            receipt_settlement_scan_barrier: Arc::new(Mutex::new(None)),
             #[cfg(any(test, feature = "test-support"))]
             active_metadata_fault: Arc::new(AtomicU8::new(0)),
             #[cfg(any(test, feature = "test-support"))]
@@ -852,6 +861,8 @@ impl AgentTranscriptStore {
             matched_raw_repair_barrier: Arc::new(Mutex::new(None)),
             fail_agent_session_metadata_write: Arc::new(AtomicBool::new(false)),
             fail_compaction_epoch_write: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            receipt_settlement_scan_barrier: Arc::new(Mutex::new(None)),
             replay_epoch_fault: Arc::new(Mutex::new(None)),
             active_metadata_fault: Arc::new(AtomicU8::new(0)),
             fail_compaction_epoch_before_rename: Arc::new(AtomicBool::new(false)),
@@ -1420,8 +1431,20 @@ impl AgentTranscriptStore {
         entries: &[&TranscriptEntry],
         _lease: &std_fs::File,
     ) -> Result<usize> {
+        self.reconcile_conversation_rows_locked(conversation_id, entries, _lease)
+            .map(|(bytes, _)| bytes)
+    }
+
+    /// Carries the repaired source only when all rows already matched. An
+    /// extension still uses the existing write path and returns no witness.
+    pub(super) fn reconcile_conversation_rows_locked(
+        &self,
+        conversation_id: &str,
+        entries: &[&TranscriptEntry],
+        _lease: &std_fs::File,
+    ) -> Result<(usize, Option<MatchedRawTranscript>)> {
         if entries.is_empty() {
-            return Ok(0);
+            return Ok((0, None));
         }
         let mut bytes = 0usize;
         let path = self.existing_transcript_path_for(conversation_id)?;
@@ -1511,8 +1534,11 @@ impl AgentTranscriptStore {
             }
             self.upsert_catalog_from_files(conversation_id, None)?;
             self.check_selected_raw_transcript(conversation_id, &path, file)?;
+            if matched == entries.len() {
+                return Ok((0, source.map(|file| MatchedRawTranscript { path, file })));
+            }
         }
-        Ok(bytes)
+        Ok((bytes, None))
     }
 
     /// Reads the authoritative compaction summary and replay boundary, if one exists.
@@ -2895,10 +2921,20 @@ impl AgentTranscriptStore {
         path: &Path,
         file: &std_fs::File,
     ) -> Result<()> {
+        if self.existing_transcript_path_for(conversation_id)? != path {
+            return Err(TranscriptStoreError::conflict(
+                "transcript raw file changed during reconciliation",
+            ));
+        }
+        Self::check_raw_transcript_at(path, file)
+    }
+
+    /// Qualifies the selected name against the still-open original file.
+    fn check_raw_transcript_at(path: &Path, file: &std_fs::File) -> Result<()> {
         let changed =
             || TranscriptStoreError::conflict("transcript raw file changed during reconciliation");
         let pinned = file.metadata()?;
-        if pinned.nlink() == 0 || self.existing_transcript_path_for(conversation_id)? != path {
+        if pinned.nlink() == 0 {
             return Err(changed());
         }
         Self::check_raw_transcript_metadata(&pinned)?;
@@ -3470,6 +3506,49 @@ impl AgentTranscriptStore {
                 .and_then(|index| usize::try_from(index).ok())
                 .and_then(|index| entries.get(index))
         })
+    }
+
+    /// Checks overlap on the file actually repaired, not a fresh path open.
+    pub(super) fn inspect_matched_receipt_overlap_locked(
+        &self,
+        conversation_id: &str,
+        entries: &[TranscriptEntry],
+        source: &MatchedRawTranscript,
+    ) -> Result<(u64, bool)> {
+        self.check_matched_raw_source_locked(conversation_id, source)?;
+        let mut file = &source.file;
+        file.rewind()?;
+        let first = entries.first().map(|row| row.sequence);
+        let mut matches = true;
+        let count = Self::visit_validated_transcript(conversation_id, file, |row| {
+            if let Some(expected) = first
+                .and_then(|start| row.sequence.checked_sub(start))
+                .and_then(|offset| usize::try_from(offset).ok())
+                .and_then(|index| entries.get(index))
+            {
+                matches &= expected == &row;
+            }
+        })?;
+        Ok((count, matches))
+    }
+
+    pub(super) fn check_matched_raw_source_locked(
+        &self,
+        conversation_id: &str,
+        source: &MatchedRawTranscript,
+    ) -> Result<()> {
+        let selected = self.existing_transcript_path_for(conversation_id)?;
+        // Publishing the row-origins marker can promote the flat archive by
+        // rename. Only that direction is valid here, and only for the same inode.
+        if selected != source.path
+            && (source.path != self.legacy_transcript_path_for(conversation_id)?
+                || selected != self.transcript_path_for(conversation_id)?)
+        {
+            return Err(TranscriptStoreError::conflict(
+                "transcript raw file changed during reconciliation",
+            ));
+        }
+        Self::check_raw_transcript_at(&selected, &source.file)
     }
 
     /// Checks a sparse set of original row claims against the strict archive
