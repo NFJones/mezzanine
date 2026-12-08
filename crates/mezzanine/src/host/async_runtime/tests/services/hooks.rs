@@ -180,6 +180,109 @@ async fn assert_held_hook_revocation(drop_offer: bool) {
     }
 }
 
+/// The reload-start record belongs to the writer that admitted it, even if
+/// persistence runs only after the new policy has refused the final record.
+#[tokio::test(flavor = "current_thread")]
+async fn required_audit_reload_drains_start_record_to_original_destination() {
+    use crate::control::{decode_control_frame, encode_control_body};
+    use crate::host::async_runtime::run_async_persistence_side_effect_service;
+
+    let root = std::env::temp_dir().join(format!(
+        "mez-audit-writer-reload-{}",
+        String::from(mez_agent::ContextBlockOccurrenceId::allocate())
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("config.toml");
+    let original = root.join("original.jsonl");
+    let replacement = root.join("replacement.jsonl");
+    let layer_text = |enabled, destination: &std::path::Path| {
+        format!(
+            "[audit]\nenabled={enabled}\nrequired=true\npath={}\n",
+            serde_json::to_string(destination).unwrap(),
+        )
+    };
+    let initial = layer_text(true, &original);
+    let revoked = layer_text(false, &replacement);
+    std::fs::write(&path, &initial).unwrap();
+    let mut service = test_service_with_event_log();
+    service
+        .replace_config_layers(vec![ConfigLayer {
+            name: "primary".into(),
+            path: Some(path.clone()),
+            format: ConfigFormat::Toml,
+            scope: ConfigScope::Primary,
+            trusted: true,
+            text: initial,
+        }])
+        .unwrap();
+    let primary = service
+        .attach_primary("audit-writer-reload", true, Size::new(80, 24).unwrap(), 120)
+        .unwrap();
+    let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
+        .build()
+        .unwrap();
+    std::fs::write(&path, &revoked).unwrap();
+
+    let client = async {
+        let reload = handle
+            .handle_control_input_for_connection_with_snapshots(
+                encode_control_body(r#"{"jsonrpc":"2.0","id":"reload","method":"config/reload","params":{"idempotency_key":"audit-writer-reload"}}"#),
+                4096,
+                ControlConnectionState::trusted_existing_client(primary),
+                crate::storage::snapshot::SnapshotRepository::new(root.join("snapshots")),
+            )
+            .await
+            .unwrap();
+        let original_was_deferred = !original.exists();
+        let report = run_async_persistence_side_effect_service(
+            &handle,
+            AsyncRuntimeSideEffectServiceConfig {
+                max_polls: 4,
+                drain_limit: 64,
+                idle_interval: Duration::from_millis(1),
+            },
+            |_, _| false,
+        )
+        .await;
+        let lifecycle = handle.lifecycle_state().await;
+        handle.shutdown().await.unwrap();
+        (reload, original_was_deferred, report, lifecycle)
+    };
+    let completed = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(client, actor.run())
+    })
+    .await;
+    let bytes = std::fs::read_to_string(&original);
+    let replacement_exists = replacement.exists();
+    std::fs::remove_dir_all(root).unwrap();
+
+    let ((reload, original_was_deferred, report, lifecycle), exit) = completed.unwrap();
+    let (body, _) = decode_control_frame(&reload.output, 4096).unwrap();
+    assert!(
+        body.contains("audit logging is required but disabled"),
+        "{body}"
+    );
+    assert_eq!(exit.service.config_layers()[0].text, revoked);
+    assert!(original_was_deferred);
+    assert!(!replacement_exists);
+    assert_eq!(lifecycle.unwrap(), RuntimeLifecycleState::Running);
+    let report = report.unwrap();
+    assert_eq!(report.failed, 0);
+    assert_eq!(report.audit_batches, 1);
+    let bytes = bytes.unwrap();
+    let rows = bytes
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    let [record] = rows.as_slice() else {
+        panic!("expected exactly one audit record on the original writer");
+    };
+    assert_eq!(record["event_type"], "configuration");
+    assert_eq!(record["action"], "reload");
+    assert_eq!(record["metadata"]["key"], "config/reload");
+    assert_eq!(record["outcome"], "started");
+}
+
 /// Hold an admitted hook across a live reload of required audit policy.
 #[tokio::test(flavor = "current_thread")]
 async fn async_hook_worker_survives_required_audit_reload() {
