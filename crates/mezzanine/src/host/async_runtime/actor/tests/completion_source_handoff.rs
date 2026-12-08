@@ -657,6 +657,171 @@ fn ordinary_mcp_completion_recovers_original_archive_receipt() {
     run_mcp_receipt_case(false, McpAppendFault::None);
 }
 
+/// A receipt admitted in the external callback can belong to a different
+/// conversation. The callback must not report that failure as local MCP
+/// settlement; the original archive is enrolled by later checked bookkeeping.
+#[tokio::test(flavor = "current_thread")]
+async fn ordinary_mcp_reply_preserves_independent_receipt_failure() {
+    Box::pin(qualify_independent_receipt_failure()).await;
+}
+
+async fn qualify_independent_receipt_failure() {
+    use crate::runtime::{claim_counted_mcp_archive_fixture, execute_counted_fixture_call};
+    use crate::storage::transcript::{AgentTranscriptStore, TranscriptAppendBatch};
+    use mez_agent::transcript::{TranscriptEntry, TranscriptRole};
+    use std::fs;
+
+    let (root, service, dispatch) = Box::pin(claim_counted_mcp_archive_fixture()).await;
+    let root = FixtureRoot(root);
+    let original_store = service.agent_transcript_store().unwrap().clone();
+    let turn = dispatch.turn.clone();
+    let original_path = original_store
+        .transcript_path(&turn.conversation_id)
+        .unwrap();
+    let original_prefix = fs::read(&original_path).unwrap();
+    let (_, mut actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+    let workers = actor.retain_history_workers_for_tests();
+    let exercise = std::panic::AssertUnwindSafe(tokio::time::timeout(
+        std::time::Duration::from_secs(12),
+        Box::pin(async {
+            let outcome = execute_counted_fixture_call(dispatch).await;
+            let result = outcome.result.as_ref().unwrap().clone();
+            assert_eq!(result.status, mez_agent::ActionStatus::Succeeded);
+            let independent_root = root.0.join("independent-transcripts");
+            let store = AgentTranscriptStore::new(independent_root.clone());
+            let conversation_id = "independent-receipt";
+            let path = store.transcript_path(conversation_id).unwrap();
+            let batch = TranscriptAppendBatch::owned_rows(vec![TranscriptEntry {
+                conversation_id: conversation_id.into(),
+                sequence: 1,
+                created_at_unix_seconds: 1,
+                role: TranscriptRole::User,
+                turn_id: "independent-turn".into(),
+                agent_id: "agent-%2".into(),
+                pane_id: "%2".into(),
+                content: "independent accepted transcript source".into(),
+            }])
+            .unwrap();
+            actor
+                .service
+                .queue_transcript_for_tests(RuntimeSideEffect::PersistTranscriptEntries {
+                    path: path.clone(),
+                    store: store.clone(),
+                    batch: batch.clone(),
+                });
+
+            let (release, predecessor) = tokio::sync::oneshot::channel();
+            actor.transcript_receipt_predecessor = Some(predecessor);
+            let prior_id = actor.side_effect_routes.next_transcript_claim_id();
+            let (reply, mut completed) = tokio::sync::oneshot::channel();
+            Box::pin(
+                actor.handle_request(AsyncRuntimeRequest::CompleteApprovedExternalAction {
+                    outcome,
+                    reply,
+                }),
+            )
+            .await;
+            assert!(matches!(
+                completed.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+            let id = actor.side_effect_routes.next_transcript_claim_id();
+            assert!(id > prior_id);
+            assert_eq!(
+                actor
+                    .side_effect_routes
+                    .held_transcript_receipt_for_tests(id, &path),
+                Some((&batch, false))
+            );
+            let directory = independent_root.join(".append-receipts");
+            fs::create_dir_all(&directory).unwrap();
+            let staging = directory.join(format!("{conversation_id}-{:020}-{id:020}.json.tmp", 1));
+            fs::create_dir(&staging).unwrap();
+            release.send(()).unwrap();
+
+            // The checked bookkeeping worker and receipt worker can finish in either
+            // order. Do not apply bookkeeping until the original callback has replied.
+            let first = next_completion(&mut actor).await;
+            let (receipt, checked) = if matches!(
+                &first,
+                AsyncRuntimeRequest::CompleteBookkeepingCandidate { .. }
+            ) {
+                (next_completion(&mut actor).await, Some(first))
+            } else {
+                (first, None)
+            };
+            assert!(
+                matches!(&receipt, AsyncRuntimeRequest::CompleteTranscriptReceipts { results, reply: TranscriptReceiptReply::ExternalAction(..) }
+        if matches!(results.as_slice(), [(failed, Err(cause))] if *failed == id && cause.message() == "transcript receipt staging path is not a regular file"))
+            );
+            Box::pin(actor.handle_request(receipt)).await;
+            let Err(error) = completed
+                .try_recv()
+                .expect("the receipt handler must send its reply before bookkeeping")
+            else {
+                panic!("independent receipt failure must remain an error");
+            };
+            assert_eq!(error.kind(), crate::MezErrorKind::InvalidState);
+            assert_eq!(
+                error.message(),
+                "transcript receipt staging path is not a regular file"
+            );
+            assert_eq!(
+                actor
+                    .side_effect_routes
+                    .held_transcript_receipt_for_tests(id, &path),
+                Some((&batch, true))
+            );
+            assert!(!path.exists());
+            assert_eq!(fs::read(&original_path).unwrap(), original_prefix);
+            assert!(
+                actor.service.agent_turn_executions()[&turn.turn_id]
+                    .action_results
+                    .contains(&result)
+            );
+            assert!(!actor.service.completion_admission_is_inhibited());
+            let checked = match checked {
+                Some(checked) => checked,
+                None => next_completion(&mut actor).await,
+            };
+            assert!(
+                matches!(checked, AsyncRuntimeRequest::CompleteBookkeepingCandidate { work, history }
+        if work.candidate.turn.turn_id == turn.turn_id && history.is_ok())
+            );
+            assert_eq!(
+                fs::read_to_string(root.0.join("calls"))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                1
+            );
+        }),
+    ));
+    let primary = futures_util::FutureExt::catch_unwind(exercise).await;
+    let native = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        actor.service.terminate_all_pane_processes()
+    }));
+    drop(actor);
+    let joined = tokio::time::timeout(std::time::Duration::from_secs(5), workers.join()).await;
+    // Report the original failure after attempting both independent cleanups.
+    if !matches!(&primary, Ok(Ok(()))) {
+        assert!(
+            matches!(&native, Ok(Ok(_))),
+            "native fixture cleanup also failed"
+        );
+        assert!(
+            matches!(&joined, Ok(Ok(_))),
+            "history worker cleanup also failed"
+        );
+    }
+    match primary {
+        Ok(result) => result.expect("independent receipt exercise must finish"),
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+    native.unwrap().unwrap();
+    assert_eq!(joined.unwrap().unwrap(), 2);
+}
+
 /// Recovery belongs to the original archive, not to the pane's current binding.
 #[test]
 fn ordinary_mcp_receipt_recovery_preserves_original_archive_after_rebind() {
