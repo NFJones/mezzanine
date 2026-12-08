@@ -43,14 +43,14 @@ use super::{
     BlockedApprovalRequest, ClientRole, ClientState, ClientViewRole, CommandRule, CommandRuleScope,
     ConfigFormat, ConfigLayer, ConfigMutation, ConfigMutationOperation, ConfigScope, ContextBlock,
     ContextSourceKind, ControlConnectionState, DEFAULT_COMMAND_SHELL_CLASSIFICATION, Envelope,
-    EventKind, EventVisibility, HookEvent, MemoryRecord, MezError, PaneCaptureSource, PaneId,
-    PaneProcessStart, PaneReadinessState, Path, PathBuf, ProjectTrustStore, Recipient, Result,
-    RuleDecision, RuleMatch, RuntimeAutoSizingConfig, RuntimeLifecycleState,
-    RuntimeRegistryUpdatePlan, RuntimeSessionService, RuntimeSideEffect, RuntimeSubagentLineage,
-    RuntimeSubagentModelProfiles, RuntimeSubagentPlacement, SUBAGENT_HUMAN_NAMES, SenderIdentity,
-    SessionRecord, SnapshotCreationContext, SnapshotRepository, SplitDirection,
-    SubagentScopeDeclaration, SubagentSpawnRequest, TaskState, TaskStatusPayload,
-    TerminalClientLoopAction, TerminalClientLoopConfig, TrustDecision, agent_state_control_method,
+    EventKind, EventVisibility, HookEvent, MezError, PaneCaptureSource, PaneId, PaneProcessStart,
+    PaneReadinessState, Path, PathBuf, ProjectTrustStore, Recipient, Result, RuleDecision,
+    RuleMatch, RuntimeAutoSizingConfig, RuntimeLifecycleState, RuntimeRegistryUpdatePlan,
+    RuntimeSessionService, RuntimeSideEffect, RuntimeSubagentLineage, RuntimeSubagentModelProfiles,
+    RuntimeSubagentPlacement, SUBAGENT_HUMAN_NAMES, SenderIdentity, SessionRecord,
+    SnapshotCreationContext, SnapshotRepository, SplitDirection, SubagentScopeDeclaration,
+    SubagentSpawnRequest, TaskState, TaskStatusPayload, TerminalClientLoopAction,
+    TerminalClientLoopConfig, TrustDecision, agent_state_control_method,
     approval_decide_scope_persistence, compare_permission_preset_authority, current_unix_seconds,
     default_trust_database_path, destination_target_checked_resolved, discover_project_root,
     dispatch_control_request_cached, dispatch_control_request_for_client_with_agent_state,
@@ -116,7 +116,7 @@ pub(crate) use history_source::RuntimeAgentHistorySource;
 mod external_usage_requests;
 pub(crate) use external_usage_requests::ExternalUsageBeginWork;
 use mez_agent::{
-    SkillDocument, insert_context_block_by_placement, is_valid_skill_name, memory_context_blocks,
+    SkillDocument, insert_context_block_by_placement, is_valid_skill_name,
     parse_skill_prompt_invocation, project_guidance_context_block, skill_context_text,
 };
 use protocol::{
@@ -771,7 +771,7 @@ impl RuntimeSessionService {
         Ok(lines.join("\n"))
     }
 
-    /// Returns memory records that should automatically enter model context.
+    /// Captures only the selected conversation's compacted transcript summary.
     ///
     /// Default provider context already contains live transcript, project, and
     /// configuration state. To keep memory from becoming a repetitive token
@@ -781,16 +781,17 @@ impl RuntimeSessionService {
     /// # Parameters
     /// - `conversation`: The selected conversation, including a captured loop
     ///   parent that has not yet been rebound into its pane.
-    fn model_context_memory_records_for_conversation(
-        &self,
-        conversation: &str,
-    ) -> Vec<MemoryRecord> {
-        let compact_memory_id =
-            mez_agent::memory::canonical_memory_uuid(&format!("compact-{conversation}"));
-        self.memory_records()
-            .into_iter()
-            .filter(|record| record.id == compact_memory_id)
-            .collect()
+    fn compact_memory_block_for_conversation(&self, conversation: &str) -> Option<ContextBlock> {
+        let record = self
+            .integration
+            .session_memory()
+            .inspect(&format!("compact-{conversation}"))?;
+        let scope = mez_agent::MemoryContextScope::from(&record.scope);
+        Some(ContextBlock::reference_event(
+            ContextSourceKind::CompactionPrefix,
+            format!("memory {} ({})", record.id, scope.summary()),
+            record.content.clone(),
+        ))
     }
 
     /// Builds one frozen historical epoch shared by initial prompt restoration
@@ -864,24 +865,10 @@ impl RuntimeSessionService {
                 transcript_work: None,
             };
         }
-        let context_memory_records = session.map_or_else(Vec::new, |session| {
-            self.model_context_memory_records_for_conversation(&session.session_id)
-        });
-        let memory_blocks = memory_context_blocks(
-            &context_memory_records
-                .iter()
-                .map(mez_agent::MemoryContextRecord::from)
-                .collect::<Vec<_>>(),
-            1,
-        )
-        .into_iter()
-        .map(|mut block| {
-            // The selection above is restricted to this conversation's exact
-            // controller-owned compact-memory identity, not arbitrary memory.
-            block.source = ContextSourceKind::CompactionPrefix;
-            block
-        })
-        .collect();
+        let memory_blocks = session
+            .and_then(|session| self.compact_memory_block_for_conversation(&session.session_id))
+            .into_iter()
+            .collect();
 
         let Some(session) = session else {
             return RuntimeAgentPromptHistoryWork {

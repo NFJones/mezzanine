@@ -639,6 +639,41 @@ fn runtime_agent_context_injects_only_active_compact_memory() {
             .iter()
             .all(|block| !block.content.contains("other compaction"))
     );
+
+    let captured = service.prepare_runtime_agent_prompt_history_work("%1");
+    let updated = service
+        .session_memory()
+        .inspect("compact-as1")
+        .unwrap()
+        .with_content("replacement compact summary", 4);
+    service.upsert_session_memory(updated).unwrap();
+    let fresh = service.prepare_runtime_agent_prompt_history_work("%1");
+    assert!(service.delete_session_memory("compact-as1").unwrap());
+    let absent = service.prepare_runtime_agent_prompt_history_work("%1");
+
+    let expected_label = format!(
+        "memory {} (pane {}/%1)",
+        mez_agent::memory::canonical_memory_uuid("compact-as1"),
+        service.session().id,
+    );
+    for (work, content) in [
+        (captured, Some("active compact summary")),
+        (fresh, Some("replacement compact summary")),
+        (absent, None),
+    ] {
+        let history = crate::runtime::execute_runtime_agent_prompt_history_work(work).unwrap();
+        let expected: Vec<_> = content
+            .map(|content| {
+                mez_agent::ContextBlock::reference_event(
+                    ContextSourceKind::CompactionPrefix,
+                    &expected_label,
+                    content,
+                )
+            })
+            .into_iter()
+            .collect();
+        assert_eq!(history.blocks, expected);
+    }
 }
 
 /// Verifies that `/compact` is explicit when there is no transcript content to

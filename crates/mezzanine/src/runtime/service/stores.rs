@@ -908,11 +908,8 @@ impl RuntimeSessionService {
         self.integration.session_memory_mut()
     }
 
-    /// Runs the memory records operation for this subsystem.
-    ///
-    /// The function keeps parsing, state changes, and error propagation in
-    /// the owning module so callers receive typed results instead of relying
-    /// on duplicated control-flow logic.
+    /// Returns a full snapshot for tests that check session-memory contents.
+    #[cfg(test)]
     pub fn memory_records(&self) -> Vec<MemoryRecord> {
         self.integration.session_memory().export()
     }
