@@ -56,7 +56,7 @@ pub async fn execute_network_action_with_transport_async<T: AsyncProviderHttpTra
 /// Progress remains presentation-only: callers retain sole authority over its
 /// attempt fencing and final action-result settlement.
 pub async fn execute_network_action_with_transport_async_with_progress<
-    T: AsyncProviderHttpTransport,
+    T: AsyncProviderHttpTransport + ?Sized,
     F: FnMut(String) + Send,
 >(
     turn: &AgentTurnRecord,
@@ -94,7 +94,7 @@ pub async fn execute_network_action_with_transport_async_with_progress<
     }
 }
 
-async fn execute_fetch_url_action<T: AsyncProviderHttpTransport>(
+async fn execute_fetch_url_action<T: AsyncProviderHttpTransport + ?Sized>(
     turn: &AgentTurnRecord,
     action: &AgentAction,
     transport: &T,
@@ -184,7 +184,7 @@ async fn execute_fetch_url_action<T: AsyncProviderHttpTransport>(
     ))
 }
 
-async fn execute_web_search_action<T: AsyncProviderHttpTransport>(
+async fn execute_web_search_action<T: AsyncProviderHttpTransport + ?Sized>(
     turn: &AgentTurnRecord,
     action: &AgentAction,
     transport: &T,
@@ -293,7 +293,7 @@ fn runtime_http_url_support_error(url: &str) -> std::result::Result<(), String> 
 }
 
 /// Sends one bounded network request while forwarding retained body chunks.
-async fn send_network_get_with_body_chunks<T: AsyncProviderHttpTransport>(
+async fn send_network_get_with_body_chunks<T: AsyncProviderHttpTransport + ?Sized>(
     transport: &T,
     url: &str,
     max_response_bytes: usize,

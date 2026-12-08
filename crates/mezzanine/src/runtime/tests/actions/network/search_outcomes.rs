@@ -62,6 +62,124 @@ async fn issued_search_append_io_failure_remains_a_claim_error() {
     Box::pin(run_ddg_settlement_scenario(Some(AuditFault::AppendIo))).await;
 }
 
+/// The real provider driver must reap the issued search and keep the same
+/// initialized control connection live when the completion audit is refused.
+#[test]
+fn supervised_issued_search_audit_refusal_stays_local() {
+    let mut exercise = heap_pinned_supervised_search_refusal();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(exercise.as_mut());
+}
+
+#[inline(never)]
+fn heap_pinned_supervised_search_refusal()
+-> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> {
+    Box::pin(supervised_search_refusal())
+}
+
+async fn supervised_search_refusal() {
+    use crate::host::async_runtime::{
+        AsyncRuntimeSessionActor, reap_ordinary_external_worker_for_tests,
+    };
+    use crate::security::audit::{AuditConfig, AuditLog};
+    use std::{sync::Arc, time::Duration};
+
+    let mut service = test_runtime_service();
+    // This fixture exercises HTTP and the actor, not a pane process. Keep the
+    // actor timeout free of native children that would require a separate join.
+    let setup = AssertUnwindSafe(Box::pin(claim_ddg_search(&mut service, false)))
+        .catch_unwind()
+        .await;
+    let (turn, search, fetch, mut dispatch) = match setup {
+        Ok(setup) => setup,
+        Err(error) => finish_fixture(Err(error), cleanup_ddg_service(&mut service)),
+    };
+    let root = AuditRoot(temp_root("supervised-search-audit"));
+    let path = root.0.join("audit.jsonl");
+    let writer = AuditLog::new(AuditConfig {
+        enabled: false,
+        required: true,
+        path: path.clone(),
+        hash_chain: true,
+    });
+    let expected = writer.required_disabled_refusal().unwrap();
+    service.set_audit_log(writer);
+    let transport = Arc::new(PendingSearchResponse::default());
+    dispatch.http_transport_for_tests = Some(transport.clone());
+
+    let (handle, actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+    let client = async {
+        let reaped = AssertUnwindSafe(reap_ordinary_external_worker_for_tests(
+            &handle, dispatch, None,
+        ))
+        .catch_unwind()
+        .await;
+        let shutdown = handle.shutdown().await;
+        (reaped, shutdown)
+    };
+    let ((reaped, shutdown), mut exit) = tokio::time::timeout(Duration::from_secs(18), async {
+        tokio::join!(Box::pin(client), Box::pin(actor.run()))
+    })
+    .await
+    .expect("supervised search and actor shutdown must finish");
+
+    let checked = catch_unwind(AssertUnwindSafe(|| {
+        match reaped {
+            Ok(result) => result.expect("the provider driver must survive search refusal"),
+            Err(payload) => resume_unwind(payload),
+        }
+        shutdown.unwrap();
+        let service = &exit.service;
+        let failures = service.completion_required_failures_for_tests(&turn.turn_id);
+        let (stage, error) = failures.first().unwrap();
+        assert_eq!(*stage, "external_audit_policy_refused");
+        assert_eq!(
+            (error.kind(), error.message()),
+            (expected.kind(), expected.message())
+        );
+        let result = service.agent_turn_executions()[&turn.turn_id]
+            .action_results
+            .iter()
+            .find(|result| result.action_id == search.id)
+            .unwrap();
+        assert_eq!(result.status, ActionStatus::Failed);
+        assert_eq!(
+            result.error.as_ref().unwrap().code,
+            "network_search_unusable_response"
+        );
+        let label = format!("action result {}", search.id);
+        let blocks: Vec<_> = service.agent_turn_contexts()[&turn.turn_id]
+            .blocks()
+            .iter()
+            .filter(|block| block.source == ContextSourceKind::ActionResult && block.label == label)
+            .collect();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(
+            blocks[0].content,
+            mez_agent::action_result_context_content(result)
+        );
+        assert!(service.approved_external_action_is_unclaimed(&turn.turn_id, &fetch.id));
+        assert_eq!(
+            service.provider_ownership_for_tests(&turn.turn_id),
+            (false, false)
+        );
+        assert!(!path.exists());
+        assert_eq!(transport.0.load(Ordering::SeqCst), 1);
+    }));
+    finish_fixture(checked, cleanup_ddg_service(&mut exit.service));
+}
+
+struct AuditRoot(std::path::PathBuf);
+
+impl Drop for AuditRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AuditFault {
     Disabled,
@@ -84,16 +202,19 @@ async fn run_ddg_settlement_scenario(audit_fault: Option<AuditFault>) {
         Ok(None) => (service, Ok(())),
         Err(error) => (service, Err(error)),
     };
-    let cleanup = settle_fixture(
-        &mut service,
+    finish_fixture(primary, cleanup_ddg_service(&mut service));
+}
+
+fn cleanup_ddg_service(service: &mut RuntimeSessionService) -> Vec<FixtureCleanupFailure> {
+    settle_fixture(
+        service,
         |service| service.terminate_all_pane_processes().map(|_| ()),
         |service| service.clear_agent_prompt_inputs(),
         |service| {
             let owner = service.pane_processes().retirement_owner();
             (owner.outstanding(), owner.has_cleanup_failure())
         },
-    );
-    finish_fixture(primary, cleanup);
+    )
 }
 
 /// Exercise the worker-facing request with budget assembly enabled. This
@@ -133,16 +254,22 @@ async fn probe_budget_sibling_claim(
     (exit.service, checked)
 }
 
-/// Exercises only real producer/claim/progress/completion interfaces. The caller
-/// retains the original manager across every setup and assertion failure.
-async fn ddg_settlement_scenario(
+/// Seeds an actual execution and claims only its first external action.
+async fn claim_ddg_search(
     service: &mut RuntimeSessionService,
-    audit_fault: Option<AuditFault>,
-) -> Option<SiblingClaimProbe> {
+    start_pane_process: bool,
+) -> (
+    mez_agent::AgentTurnRecord,
+    mez_agent::AgentAction,
+    mez_agent::AgentAction,
+    crate::runtime::RuntimeApprovedExternalActionDispatch,
+) {
     service
         .attach_primary("primary", true, Size::new(100, 24).unwrap(), 120)
         .unwrap();
-    service.start_initial_pane_process(Some("cat")).unwrap();
+    if start_pane_process {
+        service.start_initial_pane_process(Some("cat")).unwrap();
+    }
     mark_test_pane_ready(service, "%1");
     service
         .agent_shell_store_mut()
@@ -226,6 +353,15 @@ async fn ddg_settlement_scenario(
             .unwrap()
             .is_none()
     );
+    (turn, search, fetch, search_dispatch)
+}
+
+/// Exercises only real producer/claim/progress/completion interfaces.
+async fn ddg_settlement_scenario(
+    service: &mut RuntimeSessionService,
+    audit_fault: Option<AuditFault>,
+) -> Option<SiblingClaimProbe> {
+    let (turn, search, fetch, search_dispatch) = Box::pin(claim_ddg_search(service, true)).await;
     let mut sources = vec![];
     let transport = PendingSearchResponse::default();
     let failed = crate::integrations::agent::network::execute_network_action_with_transport_async_with_progress(
@@ -241,12 +377,6 @@ async fn ddg_settlement_scenario(
     if let Some(audit_fault) = audit_fault {
         use crate::security::audit::{AuditConfig, AuditLog};
 
-        struct AuditRoot(std::path::PathBuf);
-        impl Drop for AuditRoot {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
         let root = AuditRoot(temp_root("search-completion-audit"));
         let path = root.0.join("search-completion-audit.jsonl");
         let append_io = audit_fault == AuditFault::AppendIo;

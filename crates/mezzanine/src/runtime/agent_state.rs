@@ -94,6 +94,10 @@ pub(crate) struct RuntimeApprovedExternalActionDispatch {
     pub budget_custody: Option<RuntimeExternalBudgetCustody>,
     /// Unique pre-enrollment guard, only for dispatches without a leased transport.
     pub(crate) unenrolled_http: Option<RuntimeUnenrolledBudgetHttp>,
+    /// Offline transport for this issued dispatch in integration tests only.
+    #[cfg(test)]
+    pub http_transport_for_tests:
+        Option<std::sync::Arc<dyn crate::integrations::http::AsyncProviderHttpTransport>>,
     /// Test barrier after a genuine result is produced but before actor handoff.
     #[cfg(test)]
     pub result_handoff_gate_for_tests:

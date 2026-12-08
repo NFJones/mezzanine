@@ -1685,6 +1685,8 @@ async fn produce_approved_external_outcome(
         attempt,
         mcp,
         budget_custody,
+        #[cfg(test)]
+        http_transport_for_tests,
         ..
     } = dispatch;
     let turn_id = turn.turn_id.clone();
@@ -1721,6 +1723,11 @@ async fn produce_approved_external_outcome(
         (result, Some((server_id, transport)))
     } else {
         let transport = ReqwestProviderHttpTransport;
+        #[cfg(test)]
+        let transport: &dyn crate::integrations::http::AsyncProviderHttpTransport =
+            http_transport_for_tests.as_deref().unwrap_or(&transport);
+        #[cfg(not(test))]
+        let transport = &transport;
         let (progress_sender, progress_receiver) = tokio::sync::watch::channel(None);
         let mut on_progress = move |source| {
             let _ = progress_sender.send(Some(source));
@@ -1728,7 +1735,7 @@ async fn produce_approved_external_outcome(
         let network_execution = execute_network_action_with_transport_async_with_progress(
             &turn,
             &action,
-            &transport,
+            transport,
             &mut on_progress,
         );
         // The concrete branch owns/pins transport work exactly once. The

@@ -925,6 +925,8 @@ impl RuntimeSessionService {
             budget_custody: None,
             unenrolled_http: None,
             #[cfg(test)]
+            http_transport_for_tests: None,
+            #[cfg(test)]
             result_handoff_gate_for_tests: None,
             #[cfg(test)]
             accepted_result_for_tests: None,

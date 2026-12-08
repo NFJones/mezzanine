@@ -51,7 +51,7 @@ pub(super) enum SearchExchangeError {
 
 /// Executes exactly one unauthenticated legacy DDG GET using ordinary HTTP
 /// completion, publishing only cumulative complete clean anchors.
-pub(super) async fn execute_legacy_ddg<T: AsyncProviderHttpTransport>(
+pub(super) async fn execute_legacy_ddg<T: AsyncProviderHttpTransport + ?Sized>(
     transport: &T,
     request: &SearchRequest,
     on_progress: &mut (impl FnMut(String) + Send),
