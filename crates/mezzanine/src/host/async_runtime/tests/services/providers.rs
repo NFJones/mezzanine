@@ -577,6 +577,23 @@ async fn qualify_prompt_history_worker_with_archive(
                 .is_empty(),
             "provider work must wait for history commit"
         );
+        let preparation_view = handle
+            .render_client_view(
+                ClientViewRole::Primary,
+                Size::new(100, 30).unwrap(),
+                TerminalClientLoopConfig::default(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            preparation_view
+                .lines
+                .iter()
+                .any(|line| line.contains("preparing conversation history")),
+            "{:?}",
+            preparation_view.lines
+        );
         if let Some((frame, replay)) = replay.as_ref() {
             // A framed read and a duplicate mutation must both complete while
             // the original history worker is held, without admitting a turn.
@@ -628,11 +645,24 @@ async fn qualify_prompt_history_worker_with_archive(
             .execute_terminal_command(primary.clone(), format!("select-pane -t {second_pane}"))
             .await
             .unwrap();
+        let draft = "sibling-draft-check";
+        let before_input = handle
+            .render_client_view(
+                ClientViewRole::Primary,
+                Size::new(100, 30).unwrap(),
+                TerminalClientLoopConfig::default(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!before_input.lines.iter().any(|line| line.contains(draft)));
         let other_pane = handle
             .apply_attached_terminal_step_plan(
                 primary.clone(),
                 AttachedTerminalClientStepPlan {
-                    actions: vec![TerminalClientLoopAction::ForwardToPane(b"x".to_vec())],
+                    actions: vec![TerminalClientLoopAction::ForwardToPane(
+                        draft.as_bytes().to_vec(),
+                    )],
                     output_lines: Vec::new(),
                     output_line_style_spans: Vec::new(),
                     input_hangup: false,
@@ -643,6 +673,28 @@ async fn qualify_prompt_history_worker_with_archive(
             .await
             .unwrap();
         assert_eq!(other_pane.agent_prompt_inputs_applied, 1);
+
+        let after_input = handle
+            .render_client_view(
+                ClientViewRole::Primary,
+                Size::new(100, 30).unwrap(),
+                TerminalClientLoopConfig::default(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            after_input.lines.iter().any(|line| line.contains(draft)),
+            "{:?}",
+            after_input.lines
+        );
+        assert!(
+            handle
+                .pending_agent_provider_tasks()
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
         let phases = [
             AsyncRuntimeLatencyPhase::PromptHistoryWorker,
