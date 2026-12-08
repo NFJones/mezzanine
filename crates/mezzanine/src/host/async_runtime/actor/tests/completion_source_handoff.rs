@@ -683,6 +683,7 @@ async fn mcp_receipt_case(rebind: bool) {
     use crate::host::async_runtime::{
         AsyncRuntimeSideEffectServiceConfig, run_async_persistence_side_effect_service,
     };
+    use crate::protocol::event::{EventAudience, EventKind};
     use crate::runtime::{claim_counted_mcp_archive_fixture, execute_counted_fixture_call};
     use crate::storage::transcript::AgentTranscriptStore;
     use mez_agent::transcript::{TranscriptContextEvent, TranscriptContextRecord, TranscriptRole};
@@ -774,7 +775,28 @@ async fn mcp_receipt_case(rebind: bool) {
         error.message(),
         "transcript receipt staging path is not a regular file"
     );
+    let receipt_diagnostics = |actor: &AsyncRuntimeSessionActor| {
+        actor
+            .service
+            .event_log()
+            .unwrap()
+            .replay_for(&EventAudience::AllPrimaries)
+            .into_iter()
+            .filter(|event| event.kind == EventKind::Diagnostic)
+            .map(|event| serde_json::from_str::<serde_json::Value>(&event.payload).unwrap())
+            .filter(|payload| payload["kind"] == "transcript_receipt_admission_failed")
+            .collect::<Vec<_>>()
+    };
+    let diagnostic = serde_json::json!({
+        "kind": "transcript_receipt_admission_failed",
+        "error_kind": "InvalidState",
+    });
+    assert!(receipt_diagnostics(&actor).is_empty());
+    let mut event_delivery = handle.event_delivery_watcher();
+    event_delivery.borrow_and_update();
     Box::pin(actor.handle_request(failed)).await;
+    assert!(event_delivery.has_changed().unwrap());
+    assert_eq!(receipt_diagnostics(&actor), vec![diagnostic.clone()]);
     assert_eq!(
         actor
             .side_effect_routes
@@ -820,7 +842,7 @@ async fn mcp_receipt_case(rebind: bool) {
 
     // Explicit recovery is one admission attempt, not a successful ACK or
     // permission to regenerate the outcome while the obstruction persists.
-    for _ in 0..2 {
+    for diagnostic_count in 2..=3 {
         let (reply, recovered) = tokio::sync::oneshot::channel();
         Box::pin(actor.handle_request(AsyncRuntimeRequest::RecoverClaimedTranscripts { reply }))
             .await;
@@ -831,8 +853,14 @@ async fn mcp_receipt_case(rebind: bool) {
                 && error.kind() == crate::error::MezErrorKind::InvalidState
                 && error.message() == "transcript receipt staging path is not a regular file"))
         );
+        event_delivery.borrow_and_update();
         Box::pin(actor.handle_request(refused)).await;
         assert_eq!(recovered.await.unwrap().unwrap(), 0);
+        assert!(event_delivery.has_changed().unwrap());
+        assert_eq!(
+            receipt_diagnostics(&actor),
+            vec![diagnostic.clone(); diagnostic_count]
+        );
         assert_eq!(
             actor
                 .side_effect_routes
@@ -884,8 +912,11 @@ async fn mcp_receipt_case(rebind: bool) {
         && row.pane_id == turn.pane_id));
     assert_eq!(suffix.iter().filter(|row| row.role == TranscriptRole::Tool && row.content.contains("hello from mcp")).count(), 1);
     assert_eq!(fs::read(&path).unwrap(), prefix_bytes);
+    event_delivery.borrow_and_update();
     Box::pin(actor.handle_request(synced)).await;
     assert_eq!(recovered.await.unwrap().unwrap(), 1);
+    assert!(!event_delivery.has_changed().unwrap());
+    assert_eq!(receipt_diagnostics(&actor), vec![diagnostic; 3]);
     assert!(
         actor
             .side_effect_routes

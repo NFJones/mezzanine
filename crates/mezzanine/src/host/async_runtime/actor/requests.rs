@@ -4894,6 +4894,17 @@ impl AsyncRuntimeSessionActor {
                 // A successful prefix may be ready even when a later receipt
                 // in the same producer submission was rejected.
                 self.notify_side_effect_delivery();
+                // These producers have no error-bearing reply. Report only the
+                // stage and kind; neither storage paths nor payloads belong here.
+                if matches!(reply, TranscriptReceiptReply::Startup | TranscriptReceiptReply::Recovery(..))
+                    && let Some(error) = &failure
+                    && self.service.append_runtime_diagnostic_event(format!(
+                        r#"{{"kind":"transcript_receipt_admission_failed","error_kind":"{:?}"}}"#,
+                        error.kind(),
+                    )).is_ok()
+                {
+                    self.notify_event_delivery();
+                }
                 match reply {
                     TranscriptReceiptReply::Startup => {}
                     TranscriptReceiptReply::Recovery(sender, already_recovered) => {
