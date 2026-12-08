@@ -1525,8 +1525,9 @@ impl AgentTranscriptStore {
             // A visible record need not have survived sync or its summary
             // and catalog writes. Repair these under the append lock before
             // acknowledging an identical uncertain batch.
-            std_fs::File::open(&path)?.sync_all()?;
-            set_private_file_permissions(&path)?;
+            let file = Self::open_checked_raw_transcript(&path, OpenOptions::new().read(true))?;
+            file.sync_all()?;
+            file.set_permissions(std_fs::Permissions::from_mode(0o600))?;
             if let Some(mut summary) = summarize_conversation(self.inspect(conversation_id)?) {
                 summary.project_root = saved_session_project_root(summary.directory.as_deref());
                 self.write_summary_sidecar(&summary)?;
@@ -2879,6 +2880,30 @@ impl AgentTranscriptStore {
         }
     }
 
+    /// Opens and checks the descriptor used for raw append or durability repair.
+    /// This does not pin parent paths or establish ownership across opens.
+    fn open_checked_raw_transcript(path: &Path, options: &mut OpenOptions) -> Result<std_fs::File> {
+        let file = match options
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(TranscriptStoreError::conflict(
+                    "transcript raw path is a symlink",
+                ));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            return Err(TranscriptStoreError::conflict(
+                "transcript raw path requires a regular file with exactly one link",
+            ));
+        }
+        Ok(file)
+    }
+
     /// Appends one validated transcript entry while its conversation lock is held.
     fn append_one_locked(&self, entry: &TranscriptEntry) -> Result<usize> {
         self.retire_stale_active_delete_journal(&entry.conversation_id)?;
@@ -2886,29 +2911,10 @@ impl AgentTranscriptStore {
         self.ensure_row_origins_locked(&entry.conversation_id)?;
         let path = self.transcript_path_for(&entry.conversation_id)?;
         let encoded = encode_transcript_entry(entry)?;
-        let mut file = match OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&path)
-        {
-            Ok(file) => file,
-            Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
-                return Err(TranscriptStoreError::conflict(
-                    "transcript append path is a symlink",
-                ));
-            }
-            Err(error) => return Err(error.into()),
-        };
-        // Receipt preflight does not pin this name. Check the actual append
-        // descriptor so a leaf alias installed since preflight receives no bytes.
-        let metadata = file.metadata()?;
-        if !metadata.is_file() || metadata.nlink() != 1 {
-            return Err(TranscriptStoreError::conflict(
-                "transcript append requires a regular file with exactly one link",
-            ));
-        }
+        let mut file = Self::open_checked_raw_transcript(
+            &path,
+            OpenOptions::new().create(true).append(true).mode(0o600),
+        )?;
         file.write_all(encoded.as_bytes())?;
         file.write_all(b"\n")?;
         #[cfg(any(test, feature = "test-support"))]
