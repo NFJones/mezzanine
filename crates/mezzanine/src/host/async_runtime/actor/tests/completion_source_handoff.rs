@@ -651,6 +651,231 @@ pub(super) async fn next_completion(actor: &mut AsyncRuntimeSessionActor) -> Asy
     .unwrap()
 }
 
+/// A completed MCP exchange must not be repeated to recover its archive receipt.
+#[test]
+fn ordinary_mcp_completion_recovers_original_archive_receipt() {
+    let mut body = heap_pinned_mcp_receipt_case();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(body.as_mut());
+}
+
+#[inline(never)]
+fn heap_pinned_mcp_receipt_case() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> {
+    Box::pin(mcp_receipt_case())
+}
+
+async fn mcp_receipt_case() {
+    use crate::host::async_runtime::{
+        AsyncRuntimeSideEffectServiceConfig, run_async_persistence_side_effect_service,
+    };
+    use crate::runtime::{claim_counted_mcp_archive_fixture, execute_counted_fixture_call};
+    use crate::storage::transcript::AgentTranscriptStore;
+    use mez_agent::transcript::{TranscriptContextEvent, TranscriptContextRecord, TranscriptRole};
+    use std::{fs, time::Duration};
+
+    let (root, service, dispatch) = Box::pin(claim_counted_mcp_archive_fixture()).await;
+    let root = FixtureRoot(root);
+    let store_root = root.0.join("transcripts");
+    let store = AgentTranscriptStore::new(store_root.clone());
+    let turn = dispatch.turn.clone();
+    let cid = &turn.conversation_id;
+    let path = store.transcript_path(cid).unwrap();
+    let prefix = store.inspect(cid).unwrap();
+    assert!(prefix.iter().any(|row| {
+        row.role == TranscriptRole::System
+            && row.turn_id == turn.turn_id
+            && TranscriptContextRecord::from_transcript_content(&row.content).unwrap().is_some_and(|record| {
+                matches!(record.event(), TranscriptContextEvent::TaskAdmission { content, .. } | TranscriptContextEvent::UserEvent { content, .. } if content == "call @fixture once")
+            })
+    }));
+    let prefix_bytes = fs::read(&path).unwrap();
+    let (policy, group) = service
+        .completion_source_group_for_tests(&turn.turn_id)
+        .unwrap();
+    assert_eq!(policy, "original");
+
+    let outcome = execute_counted_fixture_call(dispatch).await;
+    let original = outcome.result.as_ref().unwrap().clone();
+    let calls = || {
+        fs::read_to_string(root.0.join("calls"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    assert_eq!(calls(), 1);
+
+    let (handle, mut actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+    let (reply, completed) = tokio::sync::oneshot::channel();
+    Box::pin(
+        actor
+            .handle_request(AsyncRuntimeRequest::CompleteApprovedExternalAction { outcome, reply }),
+    )
+    .await;
+    assert!(matches!(
+        completed.await.unwrap().unwrap(),
+        super::super::super::actor_types::ExternalActionCompletion::Applied(true)
+    ));
+
+    let checked = next_completion(&mut actor).await;
+    assert!(matches!(
+        &checked,
+        AsyncRuntimeRequest::CompleteBookkeepingCandidate { work, history }
+            if history.is_ok() && work.candidate.turn.turn_id == turn.turn_id
+    ));
+    assert!(actor.transcript_receipt_predecessor.is_none());
+    let (release, predecessor) = tokio::sync::oneshot::channel();
+    actor.transcript_receipt_predecessor = Some(predecessor);
+    let prior_id = actor.side_effect_routes.next_transcript_claim_id();
+    Box::pin(actor.handle_request(checked)).await;
+    let id = actor.side_effect_routes.next_transcript_claim_id();
+    assert!(id > prior_id);
+    let (batch, false) = actor
+        .side_effect_routes
+        .held_transcript_receipt_for_tests(id, &path)
+        .unwrap()
+    else {
+        panic!("expected an unattempted service receipt for the original archive");
+    };
+    let batch = batch.clone();
+    let first = batch.entries().first().unwrap().sequence;
+    assert_eq!(first, prefix.last().unwrap().sequence + 1);
+    let receipts = store_root.join(".append-receipts");
+    fs::create_dir_all(&receipts).unwrap();
+    let receipt = receipts.join(format!("{cid}-{first:020}-{id:020}.json"));
+    let staging = receipt.with_extension("json.tmp");
+    fs::create_dir(&staging).unwrap();
+    release.send(()).unwrap();
+
+    let failed = next_completion(&mut actor).await;
+    let AsyncRuntimeRequest::CompleteTranscriptReceipts { results, .. } = &failed else {
+        panic!("expected checked bookkeeping receipt completion");
+    };
+    let [(failed_id, Err(error))] = results.as_slice() else {
+        panic!("expected one failed original receipt: {results:?}");
+    };
+    assert_eq!(*failed_id, id);
+    assert_eq!(error.kind(), crate::error::MezErrorKind::InvalidState);
+    assert_eq!(
+        error.message(),
+        "transcript receipt staging path is not a regular file"
+    );
+    Box::pin(actor.handle_request(failed)).await;
+    assert_eq!(
+        actor
+            .side_effect_routes
+            .held_transcript_receipt_for_tests(id, &path),
+        Some((&batch, true))
+    );
+    assert!(
+        actor
+            .drain_persistence_claims(64)
+            .unwrap()
+            .iter()
+            .all(|(_, id)| id.is_none())
+    );
+    assert_eq!(store.inspect(cid).unwrap(), prefix);
+    assert_eq!(fs::read(&path).unwrap(), prefix_bytes);
+    assert!(store.pending_append_receipts().unwrap().is_empty());
+    // The callback has transferred its raw slot into the canonical group;
+    // receipt admission is a separate, still outstanding persistence step.
+    let (execution, context, _) = actor
+        .service
+        .original_completion_source_for_tests(&turn.turn_id, &group)
+        .unwrap();
+    assert_eq!(
+        execution.action_results.as_slice(),
+        std::slice::from_ref(&original)
+    );
+    assert_eq!(
+        context
+            .chronology()
+            .iter()
+            .filter(|event| {
+                event
+                    .execution_group_id()
+                    .is_some_and(|owner| owner.as_str() == group)
+                    && event.block().source == mez_agent::ContextSourceKind::ActionResult
+                    && event.block().content == mez_agent::action_result_context_content(&original)
+            })
+            .count(),
+        1
+    );
+    assert!(actor.service.pending_agent_provider_tasks().is_empty());
+    assert_eq!(calls(), 1);
+
+    fs::remove_dir(&staging).unwrap();
+    let (reply, recovered) = tokio::sync::oneshot::channel();
+    Box::pin(actor.handle_request(AsyncRuntimeRequest::RecoverClaimedTranscripts { reply })).await;
+    assert_eq!(
+        actor
+            .side_effect_routes
+            .held_transcript_receipt_for_tests(id, &path),
+        Some((&batch, false))
+    );
+    let synced = next_completion(&mut actor).await;
+    assert!(
+        matches!(&synced, AsyncRuntimeRequest::CompleteTranscriptReceipts { results, .. }
+        if matches!(results.as_slice(), [(recovered_id, Ok(()))] if *recovered_id == id))
+    );
+    assert!(receipt.is_file());
+    let mut admitted = store.pending_append_receipts().unwrap();
+    assert_eq!(admitted.len(), 1);
+    let suffix = admitted.remove(0);
+    assert_eq!(suffix, batch.entries());
+    assert!(suffix.iter().all(|row| row.conversation_id == *cid
+        && row.turn_id == turn.turn_id
+        && row.pane_id == turn.pane_id));
+    assert_eq!(suffix.iter().filter(|row| row.role == TranscriptRole::Tool && row.content.contains("hello from mcp")).count(), 1);
+    assert_eq!(fs::read(&path).unwrap(), prefix_bytes);
+    Box::pin(actor.handle_request(synced)).await;
+    assert_eq!(recovered.await.unwrap().unwrap(), 1);
+    assert!(
+        actor
+            .side_effect_routes
+            .has_ready_transcript_append_for_tests(64, &|row| row == &suffix[0])
+    );
+    assert!(actor.service.pending_agent_provider_tasks().is_empty());
+
+    let writer = async {
+        let report = run_async_persistence_side_effect_service(
+            &handle,
+            AsyncRuntimeSideEffectServiceConfig::default(),
+            |_, _| true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.failed, 0);
+        assert!(
+            !handle
+                .owns_transcript_claim_for_tests(batch.clone(), path.clone())
+                .await
+                .unwrap()
+        );
+        handle.shutdown().await.unwrap();
+    };
+    let ((), mut exit) = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(Box::pin(writer), Box::pin(actor.run()))
+    })
+    .await
+    .expect("the original archive writer and actor must finish");
+    let ready = exit.service.pending_agent_provider_tasks();
+    exit.service.terminate_all_pane_processes().unwrap();
+    drop(exit);
+    assert_eq!(
+        ready
+            .iter()
+            .map(|task| task.turn_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![turn.turn_id.as_str()]
+    );
+    assert!(store.pending_append_receipts().unwrap().is_empty());
+    assert_eq!(store.inspect(cid).unwrap(), [prefix, suffix].concat());
+    assert_eq!(calls(), 1);
+}
+
 /// A real nonterminal bookkeeping producer temporarily hides an already owned
 /// provider task. Checked adoption must recover that SAME task when it becomes
 /// ready, not allocate a replacement turn or enrol the previously ready title.

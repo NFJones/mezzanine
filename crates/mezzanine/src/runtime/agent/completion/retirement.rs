@@ -1088,6 +1088,17 @@ impl RuntimeSessionService {
                 "completion handoff execution is unavailable",
             ));
         };
+        // A result can have reached canonical context before its receipt
+        // admits the original append. Keep that continuation fenced through
+        // the exact writer ACK, not just through checked history adoption.
+        if group.actions.iter().any(|(id, kind, _)| {
+            kind == "mcp_call"
+                && group.context_committed.iter().any(|key| {
+                    &key.0 == id && group.issued.contains(key) && group.observed.contains(key)
+                })
+        }) {
+            candidate.require_ordinary_mcp_append();
+        }
         let retained_record = existing
             .filter(|handoff| handoff.evidence == evidence)
             .map(|handoff| handoff.evidence_record);

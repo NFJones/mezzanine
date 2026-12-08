@@ -10,7 +10,7 @@ mod deferred_logs;
 mod failure_recovery;
 mod issues;
 mod mcp;
-mod mcp_cancellation;
+pub(in crate::runtime) mod mcp_cancellation;
 mod mcp_directory;
 mod memory;
 mod messaging;

@@ -11431,8 +11431,13 @@ claimed for another read while waiting. Peer receive and next-prompt history
 admission MUST remain fenced through partial append, failure and retry; stale,
 foreign-path or changed-proposal callbacks MUST NOT release that obligation.
 This uses the existing candidate and ordinary append owners, not another
-execution queue or journal. Before a first head, ordinary checked pending raw
-source retains its existing logical admission behavior.
+execution queue or journal. A saved ordinary MCP completion outside staged
+budget custody MUST likewise hold provider continuation until the exact
+original append is acknowledged. Neither a checked read nor a synced receipt
+is an append acknowledgment. An admission failure MUST retain the original
+append owner for explicit persistence recovery, not replay the MCP call.
+Other ordinary checked pending raw source before a first head retains its
+existing logical admission behavior.
 
 Active-turn publication MUST retain the original compaction trigger and bounded
 provider-retry attempt through inference, storage recovery and acknowledgment.

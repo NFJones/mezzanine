@@ -9,7 +9,7 @@ use crate::host::async_runtime::{
     AsyncRuntimeActorConfig, AsyncRuntimeSessionActor, execute_approved_external_action,
 };
 
-mod provider_refusal;
+pub(in crate::runtime) mod provider_refusal;
 
 /// Queues a single fixture MCP action through production actor settlement.
 async fn claim_fixture_call(
@@ -17,6 +17,7 @@ async fn claim_fixture_call(
     turn_id: &str,
     action_id: &str,
     message: &str,
+    persist_prefix: bool,
 ) -> crate::runtime::RuntimeApprovedExternalActionDispatch {
     super::mcp::grant_fixture_mcp_tool_for_turn(service, turn_id);
     service.remove_pending_agent_provider_task(turn_id);
@@ -55,6 +56,16 @@ async fn claim_fixture_call(
         final_turn: false,
         terminal_state: AgentTurnState::Running,
     };
+    if persist_prefix {
+        // Capture the admitted prompt using the ordinary projection before the
+        // external completion group becomes the exclusive archive owner.
+        assert!(
+            service
+                .persist_runtime_agent_turn_execution_transcript(&turn, &execution)
+                .unwrap()
+                > 0
+        );
+    }
     service
         .apply_agent_provider_completed_event(
             &AgentId::opaque(turn.agent_id.clone()).unwrap(),
@@ -119,7 +130,8 @@ async fn inflight_cancellation_case() {
     service
         .execute_agent_shell_command(&primary, "call @fixture once")
         .unwrap();
-    let dispatch = claim_fixture_call(&mut service, "turn-1", "cancelled-call", "stall").await;
+    let dispatch =
+        claim_fixture_call(&mut service, "turn-1", "cancelled-call", "stall", false).await;
     let (handle, actor) =
         AsyncRuntimeSessionActor::new(service, AsyncRuntimeActorConfig::default()).unwrap();
     let worker_handle = handle.clone();
@@ -172,7 +184,7 @@ async fn inflight_cancellation_case() {
             .iter()
             .any(|block| block.content.contains("action_interrupted_unknown_effects"))
     );
-    let dispatch = claim_fixture_call(&mut service, "turn-2", "new-call", "new-work").await;
+    let dispatch = claim_fixture_call(&mut service, "turn-2", "new-call", "new-work", false).await;
     let mcp = dispatch.mcp.unwrap();
     let mut transports = crate::runtime::RuntimeMcpTransportSet::default();
     transports.insert("fixture".to_string(), mcp.transport.unwrap());

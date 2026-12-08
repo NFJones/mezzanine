@@ -202,6 +202,14 @@ impl std::fmt::Debug for RuntimeBookkeepingCandidate {
 }
 
 impl RuntimeBookkeepingCandidate {
+    /// Uses the existing exact-append fence for an original ordinary MCP
+    /// result, without changing budgeted or detached settlement policy.
+    pub(in crate::runtime::agent) fn require_ordinary_mcp_append(&mut self) {
+        if self.read.budget_root().is_none() {
+            self.terminal_append_required = true;
+        }
+    }
+
     /// Exercises exact snapshot discrimination without supplying a new row.
     #[cfg(test)]
     pub(crate) fn require_terminal_append_for_tests(&mut self) {

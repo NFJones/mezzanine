@@ -788,6 +788,10 @@ pub(crate) use service_state::{
 mod tests;
 
 #[cfg(test)]
+pub(crate) use tests::actions::mcp_cancellation::provider_refusal::{
+    claim_counted_mcp_archive_fixture, execute_counted_fixture_call,
+};
+#[cfg(test)]
 pub(crate) use tests::effective_uid_for_tests;
 
 /// Exact filesystem actor/producer contracts used by host orchestration.

@@ -1599,7 +1599,7 @@ fn dispatch_protocol_test_shell_action(
     ("%1".to_string(), marker)
 }
 
-mod actions;
+pub(super) mod actions;
 mod agent;
 mod config;
 mod events;

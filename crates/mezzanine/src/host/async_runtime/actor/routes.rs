@@ -566,6 +566,31 @@ impl RuntimeSideEffectRouter {
         self.persistence.iter().any(|queued| queued.receipt_held)
     }
 
+    /// Observes one held ordinary receipt without mutating its queue or retry state.
+    #[cfg(test)]
+    pub(super) fn held_transcript_receipt_for_tests(
+        &self,
+        id: u64,
+        path: &std::path::Path,
+    ) -> Option<(&crate::storage::transcript::TranscriptAppendBatch, bool)> {
+        self.persistence.iter().find_map(|queued| {
+            if queued.claim_id == Some(id)
+                && queued.receipt_held
+                && !queued.direct_submission
+                && let RuntimeSideEffect::PersistTranscriptEntries {
+                    path: target,
+                    batch,
+                    ..
+                } = &queued.effect
+                && target == path
+            {
+                Some((batch, queued.receipt_failed))
+            } else {
+                None
+            }
+        })
+    }
+
     /// Holds an exact unclaimed append for the route-level admission regression.
     #[cfg(test)]
     pub(super) fn hold_transcript_receipt(&mut self, id: u64) -> bool {

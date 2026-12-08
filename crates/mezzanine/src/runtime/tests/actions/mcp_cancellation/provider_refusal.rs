@@ -448,6 +448,25 @@ async fn claim_counted_fixture_call() -> (
     RuntimeSessionService,
     crate::runtime::RuntimeApprovedExternalActionDispatch,
 ) {
+    claim_counted_fixture_call_with_archive(false).await
+}
+
+/// Installs the original transcript owner before the prompt captures it.
+pub(crate) async fn claim_counted_mcp_archive_fixture() -> (
+    std::path::PathBuf,
+    RuntimeSessionService,
+    crate::runtime::RuntimeApprovedExternalActionDispatch,
+) {
+    claim_counted_fixture_call_with_archive(true).await
+}
+
+async fn claim_counted_fixture_call_with_archive(
+    archive: bool,
+) -> (
+    std::path::PathBuf,
+    RuntimeSessionService,
+    crate::runtime::RuntimeApprovedExternalActionDispatch,
+) {
     let root = temp_root("mcp-provider-failure-refusal");
     fs::create_dir_all(&root).unwrap();
     let calls = root.join("calls");
@@ -464,6 +483,9 @@ async fn claim_counted_fixture_call() -> (
         scope: ConfigScope::Primary, trusted: true,
         text: format!("[mcp_servers.fixture]\ncommand=\"/bin/sh\"\nargs=[\"-c\", {}]\napproval=\"allow\"\ntool_timeout_ms=5000\n", toml_string(&script)),
     }]).await.unwrap();
+    if archive {
+        service.set_agent_transcript_store(AgentTranscriptStore::new(root.join("transcripts")));
+    }
     let primary = service
         .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
         .unwrap();
@@ -476,13 +498,19 @@ async fn claim_counted_fixture_call() -> (
     service
         .execute_agent_shell_command(&primary, "call @fixture once")
         .unwrap();
-    let dispatch =
-        claim_fixture_call(&mut service, "turn-1", "retained-call", "original-work").await;
+    let dispatch = claim_fixture_call(
+        &mut service,
+        "turn-1",
+        "retained-call",
+        "original-work",
+        archive,
+    )
+    .await;
     (root, service, dispatch)
 }
 
 /// Execute one real call and return its result and original lease for adoption.
-async fn execute_counted_fixture_call(
+pub(crate) async fn execute_counted_fixture_call(
     dispatch: crate::runtime::RuntimeApprovedExternalActionDispatch,
 ) -> crate::runtime::RuntimeApprovedExternalActionOutcome {
     let turn = dispatch.turn;
