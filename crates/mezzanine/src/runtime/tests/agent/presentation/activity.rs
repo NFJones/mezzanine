@@ -649,6 +649,67 @@ fn activity_disclosure_retains_source_and_replays_only_bounded_preview() {
     assert_eq!(store.inspect_presentation(&conversation).unwrap(), entries);
 }
 
+/// A deferred activity read must not install a browser for an incomplete
+/// record, even when the record body can be decoded without its delimiter.
+#[test]
+fn activity_command_refuses_unterminated_presentation_tail() {
+    let root = temp_root("activity-incomplete-tail");
+    let store = AgentTranscriptStore::new(root.clone());
+    let mut service = test_runtime_service();
+    let primary = service
+        .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
+        .unwrap();
+    service
+        .prepare_client_render(&primary, ClientViewRole::Primary)
+        .unwrap();
+    service.set_agent_transcript_store(store.clone());
+    let conversation = service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap()
+        .session_id
+        .clone();
+    service
+        .append_agent_assistant_text_to_terminal_buffer("%1", "retained live output")
+        .unwrap();
+    let screen_before = service
+        .agent_pane_screen("%1")
+        .unwrap()
+        .normal_content_lines();
+    let path = store.presentation_path(&conversation).unwrap();
+    let framed = std::fs::read(&path).unwrap();
+    let incomplete = framed.strip_suffix(b"\n").unwrap();
+    std::fs::write(&path, incomplete).unwrap();
+
+    let queued = service.execute_agent_shell_command(&primary, "/show-context activity");
+    let completed = service.run_pending_deferred_agent_command_for_tests();
+    let observed = std::fs::read(&path);
+    let has_overlay = service.primary_display_overlay().is_some();
+    let screen_after = service
+        .agent_pane_screen("%1")
+        .unwrap()
+        .normal_content_lines();
+    drop(service);
+    std::fs::remove_dir_all(&root).unwrap();
+
+    assert!(queued.unwrap().contains(r#""body":null"#));
+    let completed = completed
+        .unwrap()
+        .expect("deferred activity read completed");
+    assert!(
+        completed.contains("presentation tail has an unterminated row"),
+        "incomplete activity record must be refused: {completed}"
+    );
+    assert_eq!(observed.unwrap(), incomplete);
+    assert!(!has_overlay);
+    assert!(
+        screen_before
+            .iter()
+            .any(|line| line.contains("retained live output"))
+    );
+    assert_eq!(screen_after, screen_before);
+}
+
 /// Repeated action ids are separated by exact response identity rather than
 /// timestamps. Forking changes only conversation ownership of retained source.
 #[test]
