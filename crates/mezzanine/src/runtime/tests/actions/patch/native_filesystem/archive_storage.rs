@@ -58,6 +58,15 @@ pub(super) async fn persist(actor: &ActorFixture) {
 #[tokio::test(flavor = "current_thread")]
 async fn native_filesystem_physical_archive_requires_real_writer_and_root_join() {
     let mut fixture = Fixture::with_transcript_store("archive");
+    let store = fixture.service.agent_transcript_store().unwrap().clone();
+    let conversation = fixture.turn.conversation_id.clone();
+    let path = store.transcript_path(&conversation).unwrap();
+    let prefix_bytes = read_archive_bytes_if_present(&path);
+    let mut expected_rows = if prefix_bytes.is_some() {
+        store.inspect(&conversation).unwrap()
+    } else {
+        Vec::new()
+    };
     fixture.service.persistence.enable_transcript_adapter();
     let attempt = fixture.queue();
     let producer = NativeFilesystemProducer::new(attempt.clone());
@@ -81,7 +90,42 @@ async fn native_filesystem_physical_archive_requires_real_writer_and_root_join()
     let receipt = producer.register_archive_worker(&source).unwrap().unwrap();
     assert!(receipt.observe().await.unwrap().is_none());
     assert!(!receipt.observed().unwrap().unwrap());
+    let pending = store.pending_append_receipts().unwrap();
+    assert_eq!(
+        pending.len(),
+        1,
+        "the original archive append must be admitted"
+    );
+    expected_rows.extend(pending[0].iter().cloned());
+
+    // Both physical attempts in the first writer dispatch fail before adding
+    // rows. The original verifier must remain waiting, not accept storage.
+    store.fail_transcript_append_attempts(2);
+    let failed = run_async_persistence_side_effect_service(
+        &actor.handle,
+        AsyncRuntimeSideEffectServiceConfig {
+            max_polls: 1,
+            drain_limit: 64,
+            idle_interval: Duration::from_millis(1),
+        },
+        |_, _| false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(failed.failed, 1);
+    assert_eq!(read_archive_bytes_if_present(&path), prefix_bytes);
+    assert_eq!(store.pending_append_receipts().unwrap(), pending);
+    assert!(matches!(
+        observe_joined_filesystem_settlement(&actor.handle, &producer)
+            .await
+            .unwrap(),
+        crate::host::async_runtime::native_filesystem::JoinedFilesystemSettlement::Pending
+    ));
+    assert!(producer.transfer_acknowledgement().unwrap().is_none());
+
     persist(&actor).await;
+    assert_eq!(store.inspect(&conversation).unwrap(), expected_rows);
+    assert!(store.pending_append_receipts().unwrap().is_empty());
     let settled = seal_joined_native_filesystem_archive(&actor.handle, &producer)
         .await
         .unwrap()
@@ -119,6 +163,14 @@ async fn native_filesystem_physical_archive_requires_real_writer_and_root_join()
             .service
             .completion_provider_continuation_ready(&fixture.turn.turn_id)
     );
+}
+
+fn read_archive_bytes_if_present(path: &std::path::Path) -> Option<Vec<u8>> {
+    match fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => panic!("read fixture archive: {error}"),
+    }
 }
 
 /// Original no-save policy has an explicit storage destination and never starts
