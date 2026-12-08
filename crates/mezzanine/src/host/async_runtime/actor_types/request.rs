@@ -1191,7 +1191,7 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
     PrepareBudgetExternalClaim {
         turn_id: String,
         action_id: String,
-        reply: oneshot::Sender<crate::runtime::RuntimeBudgetNativeClaimPreparation>,
+        reply: oneshot::Sender<Result<crate::runtime::RuntimeBudgetNativeClaimPreparation>>,
     },
     FinishBudgetExternalClaim {
         claim: Box<crate::runtime::RuntimeBudgetNativeClaim>,

@@ -315,10 +315,12 @@ impl RuntimeSessionService {
             .pending_approved_external_actions
             .keys()
             .filter(|identity| {
-                !self
-                    .agent
-                    .pending_agent_provider_persistence
-                    .contains(&identity.0)
+                self.ensure_completion_required_gates_ready(&identity.0)
+                    .is_ok()
+                    && !self
+                        .agent
+                        .pending_agent_provider_persistence
+                        .contains(&identity.0)
                     && !self
                         .agent
                         .claimed_approved_external_actions
@@ -522,14 +524,27 @@ impl RuntimeSessionService {
         self.claim_approved_external_action_inner(turn_id, action_id, None)
     }
 
+    /// Qualifies an explicit external claim, not discovery or issued settlement.
+    /// Only a proven local refusal is ordinary unavailability.
+    fn external_claim_admission_open(&self, turn: &str) -> Result<bool> {
+        if self.agent_provider_failure_is_refused(turn)
+            || self.external_claim_has_local_refusal(turn)
+        {
+            return Ok(false);
+        }
+        self.ensure_completion_admission_open()?;
+        self.ensure_completion_required_gates_ready(turn)?;
+        Ok(true)
+    }
+
     /// Capture only the current unissued offer; do not run hooks, reserve a
     /// completion, or lease transport before native budget authorization.
     pub(in crate::runtime::agent) fn budget_external_candidate(
         &self,
         turn: &str,
         action: &str,
-    ) -> bool {
-        !self.agent_provider_failure_is_refused(turn)
+    ) -> Result<bool> {
+        Ok(self.external_claim_admission_open(turn)?
             && !self.agent_turn_is_human_paused(turn)
             && !self.agent.pending_agent_provider_persistence.contains(turn)
             && !self
@@ -541,7 +556,7 @@ impl RuntimeSessionService {
                 .agent
                 .pending_approved_external_actions
                 .contains_key(&(turn.into(), action.into()))
-            && self.approved_external_action_turn_is_current(turn, action)
+            && self.approved_external_action_turn_is_current(turn, action))
     }
 
     /// A writer-claimed original offer may survive a later numeric crossing,
@@ -555,7 +570,6 @@ impl RuntimeSessionService {
         budget_root: RootKey,
     ) -> Result<Option<RuntimeApprovedExternalActionDispatch>> {
         if !claim.transferred()
-            || !self.budget_external_candidate(turn, action)
             || self
                 .agent
                 .pending_approved_external_actions
@@ -567,6 +581,7 @@ impl RuntimeSessionService {
                             &std::sync::Arc::downgrade(&pending.identity),
                         )
                 })
+            || !self.budget_external_candidate(turn, action)?
         {
             return Ok(None);
         }
@@ -580,10 +595,11 @@ impl RuntimeSessionService {
         budget_root: Option<RootKey>,
     ) -> Result<Option<RuntimeApprovedExternalActionDispatch>> {
         let budget_claimed = budget_root.is_some();
-        if self.agent_provider_failure_is_refused(turn_id) {
+        // Already-issued settlement never calls this fence. An explicit claim
+        // must not hide a shared failure behind ordinary turn unavailability.
+        if !self.external_claim_admission_open(turn_id)? {
             return Ok(None);
         }
-        self.ensure_completion_admission_open()?;
         if self.agent_turn_is_human_paused(turn_id)
             || (!budget_claimed && self.budget_activity_inhibits_turn(turn_id))
             || budget_root

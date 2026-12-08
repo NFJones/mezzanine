@@ -11,9 +11,11 @@ use crate::integrations::http::AsyncProviderHttpTransport;
 use futures_util::FutureExt;
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Supplies one pending response with a complete-looking provisional anchor.
-struct PendingSearchResponse;
+#[derive(Default)]
+struct PendingSearchResponse(AtomicUsize);
 
 impl AsyncProviderHttpTransport for PendingSearchResponse {
     fn send_async<'a>(
@@ -28,6 +30,7 @@ impl AsyncProviderHttpTransport for PendingSearchResponse {
         >,
     > {
         Box::pin(async {
+            self.0.fetch_add(1, Ordering::SeqCst);
             Ok(mez_agent::ProviderHttpResponse {
                 status_code: 202,
                 headers: Default::default(),
@@ -43,10 +46,44 @@ impl AsyncProviderHttpTransport for PendingSearchResponse {
 /// containing both results without retrying either external action.
 #[tokio::test]
 async fn runtime_unusable_ddg_result_retires_progress_and_preserves_sibling_correction() {
+    Box::pin(run_ddg_settlement_scenario(None)).await;
+}
+
+/// The completed search owns its actual result even when audit denies append.
+#[tokio::test]
+async fn issued_search_required_disabled_audit_refusal_stays_local() {
+    Box::pin(run_ddg_settlement_scenario(Some(AuditFault::Disabled))).await;
+}
+
+/// Unlike pre-append policy refusal, an entered append may compromise the
+/// shared writer. An explicit sibling claim must return that retained error.
+#[tokio::test]
+async fn issued_search_append_io_failure_remains_a_claim_error() {
+    Box::pin(run_ddg_settlement_scenario(Some(AuditFault::AppendIo))).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AuditFault {
+    Disabled,
+    AppendIo,
+}
+
+struct SiblingClaimProbe {
+    turn: String,
+    action: String,
+    expected_error: Option<crate::MezError>,
+}
+
+async fn run_ddg_settlement_scenario(audit_fault: Option<AuditFault>) {
     let mut service = test_runtime_service();
-    let primary = AssertUnwindSafe(ddg_settlement_scenario(&mut service))
+    let primary = AssertUnwindSafe(Box::pin(ddg_settlement_scenario(&mut service, audit_fault)))
         .catch_unwind()
         .await;
+    let (mut service, primary) = match primary {
+        Ok(Some(probe)) => Box::pin(probe_budget_sibling_claim(service, probe)).await,
+        Ok(None) => (service, Ok(())),
+        Err(error) => (service, Err(error)),
+    };
     let cleanup = settle_fixture(
         &mut service,
         |service| service.terminate_all_pane_processes().map(|_| ()),
@@ -59,9 +96,49 @@ async fn runtime_unusable_ddg_result_retires_progress_and_preserves_sibling_corr
     finish_fixture(primary, cleanup);
 }
 
+/// Exercise the worker-facing request with budget assembly enabled. This
+/// claims only the still-unissued sibling; the completed search is not replayed.
+async fn probe_budget_sibling_claim(
+    mut service: RuntimeSessionService,
+    probe: SiblingClaimProbe,
+) -> (RuntimeSessionService, std::thread::Result<()>) {
+    use crate::host::async_runtime::AsyncRuntimeSessionActor;
+    use std::time::Duration;
+
+    service.enable_runtime_budget_membership_for_tests();
+    let (handle, actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+    let client = async {
+        let claim = handle
+            .claim_approved_external_action(probe.turn.clone(), probe.action.clone())
+            .await;
+        let shutdown = handle.shutdown().await;
+        (claim, shutdown)
+    };
+    let ((claim, shutdown), exit) = tokio::time::timeout(Duration::from_secs(12), async {
+        tokio::join!(client, actor.run())
+    })
+    .await
+    .expect("budget sibling claim and actor shutdown must finish");
+    let checked = catch_unwind(AssertUnwindSafe(|| {
+        shutdown.unwrap();
+        match (claim, probe.expected_error) {
+            (Ok(None), None) => {}
+            (Err(error), Some(expected)) => assert_eq!(
+                (error.kind(), error.message()),
+                (expected.kind(), expected.message())
+            ),
+            _ => panic!("budget claim changed the retained audit disposition"),
+        }
+    }));
+    (exit.service, checked)
+}
+
 /// Exercises only real producer/claim/progress/completion interfaces. The caller
 /// retains the original manager across every setup and assertion failure.
-async fn ddg_settlement_scenario(service: &mut RuntimeSessionService) {
+async fn ddg_settlement_scenario(
+    service: &mut RuntimeSessionService,
+    audit_fault: Option<AuditFault>,
+) -> Option<SiblingClaimProbe> {
     service
         .attach_primary("primary", true, Size::new(100, 24).unwrap(), 120)
         .unwrap();
@@ -150,8 +227,9 @@ async fn ddg_settlement_scenario(service: &mut RuntimeSessionService) {
             .is_none()
     );
     let mut sources = vec![];
+    let transport = PendingSearchResponse::default();
     let failed = crate::integrations::agent::network::execute_network_action_with_transport_async_with_progress(
-        &turn, &search, &PendingSearchResponse, &mut |source| sources.push(source),
+        &turn, &search, &transport, &mut |source| sources.push(source),
     ).await.unwrap();
     assert_eq!(failed.status, ActionStatus::Failed);
     assert_eq!(
@@ -159,6 +237,130 @@ async fn ddg_settlement_scenario(service: &mut RuntimeSessionService) {
         "network_search_unusable_response"
     );
     assert_eq!(sources.len(), 1);
+    assert_eq!(transport.0.load(Ordering::SeqCst), 1);
+    if let Some(audit_fault) = audit_fault {
+        use crate::security::audit::{AuditConfig, AuditLog};
+
+        struct AuditRoot(std::path::PathBuf);
+        impl Drop for AuditRoot {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = AuditRoot(temp_root("search-completion-audit"));
+        let path = root.0.join("search-completion-audit.jsonl");
+        let append_io = audit_fault == AuditFault::AppendIo;
+        if append_io {
+            // The synchronous append actually attempts to open this directory.
+            std::fs::create_dir(&path).unwrap();
+        }
+        let writer = AuditLog::new(AuditConfig {
+            enabled: append_io,
+            required: true,
+            path: path.clone(),
+            hash_chain: true,
+        });
+        let policy_refusal = writer.required_disabled_refusal();
+        service.set_audit_log(writer);
+        let outcome = || crate::runtime::RuntimeApprovedExternalActionOutcome {
+            turn_id: turn.turn_id.clone(),
+            action_id: search.id.clone(),
+            attempt: search_dispatch.attempt.clone(),
+            result: Ok(failed.clone()),
+            mcp_transport: None,
+        };
+        let result = service.complete_external_action_with_retained_refusal(outcome());
+        let (expected_stage, expected) = if let Some(expected) = policy_refusal {
+            let (applied, refusal) = result.unwrap();
+            assert!(!applied);
+            let refusal = refusal.expect("the original issued search must own the refusal");
+            assert_eq!(
+                (refusal.kind(), refusal.message()),
+                (expected.kind(), expected.message())
+            );
+            ("external_audit_policy_refused", expected)
+        } else {
+            let error = result.expect_err("an entered append failure must not become local");
+            assert_eq!(error.kind(), crate::MezErrorKind::Io);
+            ("external_audit_entered", error)
+        };
+        let failures = service.completion_required_failures_for_tests(&turn.turn_id);
+        let (stage, cause) = failures.first().unwrap();
+        assert_eq!(*stage, expected_stage);
+        assert_eq!(
+            (cause.kind(), cause.message()),
+            (expected.kind(), expected.message())
+        );
+        assert!(
+            service.agent_turn_executions()[&turn.turn_id]
+                .action_results
+                .contains(&failed)
+        );
+        let label = format!("action result {}", search.id);
+        let count_result = |service: &RuntimeSessionService| {
+            service.agent_turn_contexts()[&turn.turn_id]
+                .blocks()
+                .iter()
+                .filter(|block| {
+                    block.source == ContextSourceKind::ActionResult
+                        && block.label == label
+                        && block.content == mez_agent::action_result_context_content(&failed)
+                })
+                .count()
+        };
+        assert_eq!(count_result(service), 1);
+        match service.complete_external_action_with_retained_refusal(outcome()) {
+            Ok((false, None)) => {}
+            Err(error) => assert_eq!(
+                (error.kind(), error.message()),
+                (expected.kind(), expected.message())
+            ),
+            other => panic!("duplicate search acquired fresh authority: {other:?}"),
+        }
+        assert_eq!(count_result(service), 1);
+        assert_eq!(
+            service.provider_ownership_for_tests(&turn.turn_id),
+            (false, false)
+        );
+        assert!(service.approved_external_action_is_unclaimed(&turn.turn_id, &fetch.id));
+        assert!(
+            !service
+                .pending_approved_external_actions()
+                .contains(&(turn.turn_id.clone(), fetch.id.clone()))
+        );
+        let claim = service.claim_approved_external_action(&turn.turn_id, &fetch.id);
+        if append_io {
+            let Err(error) = claim else {
+                panic!("sibling claim masked the original append error");
+            };
+            assert_eq!(
+                (error.kind(), error.message()),
+                (expected.kind(), expected.message())
+            );
+        } else {
+            assert!(claim.unwrap().is_none());
+        }
+        assert!(service.approved_external_action_is_unclaimed(&turn.turn_id, &fetch.id));
+        let retained = service.completion_required_failures_for_tests(&turn.turn_id);
+        let signature = |errors: &[(&'static str, crate::MezError)]| -> Vec<_> {
+            errors
+                .iter()
+                .map(|(stage, cause)| (*stage, cause.kind(), cause.message().to_owned()))
+                .collect()
+        };
+        assert_eq!(signature(&failures), signature(&retained));
+        if append_io {
+            assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
+        } else {
+            assert!(!path.exists());
+        }
+        assert_eq!(transport.0.load(Ordering::SeqCst), 1);
+        return Some(SiblingClaimProbe {
+            turn: turn.turn_id,
+            action: fetch.id,
+            expected_error: append_io.then_some(expected),
+        });
+    }
     let mut progress = crate::runtime::RuntimeApprovedExternalActionProgress {
         presentation: mez_agent::ActionPresentationProgress::new(
             turn.turn_id.clone(),
@@ -291,6 +493,7 @@ async fn ddg_settlement_scenario(service: &mut RuntimeSessionService) {
             1
         );
     }
+    None
 }
 
 /// Retains actual secondary evidence without exposing arbitrary error/panic

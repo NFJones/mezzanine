@@ -184,7 +184,10 @@ pub(super) struct RuntimeCompletionSettlements {
     joined_sources:
         BTreeMap<(String, mez_agent::ContextExecutionGroupId), Box<RetainedJoinedExecution>>,
     /// First required failure, never an optional publication installation error.
-    critical_failure: Option<Box<MezError>>,
+    critical_failure: Option<std::sync::Arc<MezError>>,
+    /// An exact external refusal may make a sibling claim unavailable without
+    /// opening the shared admission fence. No other required failure may use it.
+    external_claim_refusal_owner: Option<std::sync::Weak<()>>,
     /// A nested lifecycle drain cannot enter the same publication pump twice.
     publication_pump_active: bool,
     /// Isolated lost-ack fault after the unchanged audit append returns.
@@ -257,10 +260,11 @@ impl RuntimeSessionService {
         &mut self,
         error: &MezError,
     ) {
-        self.agent
-            .completion_settlements
+        let settlements = &mut self.agent.completion_settlements;
+        settlements.external_claim_refusal_owner = None;
+        settlements
             .critical_failure
-            .get_or_insert_with(|| Box::new(error.clone()));
+            .get_or_insert_with(|| std::sync::Arc::new(error.clone()));
     }
 
     /// Captures authoritative current group/action metadata before worker release.
@@ -640,7 +644,7 @@ impl RuntimeSessionService {
 
     /// Only a newly retained refusal on the original group and attempt is local.
     fn classify_external_completion(
-        &self,
+        &mut self,
         key: &ExternalCompletionKey,
         original: Option<std::sync::Arc<()>>,
         result: Result<bool>,
@@ -665,6 +669,18 @@ impl RuntimeSessionService {
                 {
                     // Keep the bounded group and canonical backing in their
                     // existing slots; issued siblings still own their delivery.
+                    if self
+                        .agent
+                        .completion_settlements
+                        .critical_failure
+                        .as_ref()
+                        .is_some_and(|critical| std::sync::Arc::ptr_eq(critical, &first.error))
+                    {
+                        self.agent
+                            .completion_settlements
+                            .external_claim_refusal_owner =
+                            Some(std::sync::Arc::downgrade(&original));
+                    }
                     return Ok((false, Some((*first.error).clone())));
                 }
                 Err(error)
@@ -1215,6 +1231,19 @@ impl RuntimeSessionService {
             return Err(error.clone());
         }
         Ok(())
+    }
+
+    /// Only a qualified refusal that owns the first critical failure can
+    /// turn a fresh claim on its original execution into ordinary unavailability.
+    pub(super) fn external_claim_has_local_refusal(&self, turn_id: &str) -> bool {
+        let settlements = &self.agent.completion_settlements;
+        settlements
+            .external_claim_refusal_owner
+            .as_ref()
+            .zip(settlements.groups.get(turn_id))
+            .is_some_and(|(owner, group)| {
+                std::sync::Weak::ptr_eq(owner, &std::sync::Arc::downgrade(&group.identity))
+            })
     }
 
     /// A settled sibling cannot schedule another provider across an earlier

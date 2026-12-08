@@ -106,7 +106,7 @@ pub(super) struct CompletionRequiredFailure {
     pub(super) stage: &'static str,
     pub(super) action_id: Option<String>,
     pub(super) attempt: Option<String>,
-    pub(super) error: Box<MezError>,
+    pub(super) error: std::sync::Arc<MezError>,
 }
 
 /// Moved canonical backing of a failed group, not a cloned parallel timeline.
@@ -731,11 +731,12 @@ impl RuntimeSessionService {
         {
             return;
         }
+        let cause = std::sync::Arc::new(error.clone());
         let failure = CompletionRequiredFailure {
             stage,
             action_id: action_id.map(str::to_string),
             attempt: attempt.map(str::to_string),
-            error: Box::new(error.clone()),
+            error: cause.clone(),
         };
         if group.primary_failure.is_none() {
             group.primary_failure = Some(Box::new(failure));
@@ -745,10 +746,9 @@ impl RuntimeSessionService {
         if let Some(handoff) = group.handoff.as_mut() {
             handoff.witness = None;
         }
-        self.agent
-            .completion_settlements
-            .critical_failure
-            .get_or_insert_with(|| Box::new(error.clone()));
+        let settlements = &mut self.agent.completion_settlements;
+        settlements.external_claim_refusal_owner = None;
+        settlements.critical_failure.get_or_insert(cause);
     }
 
     /// Revokes only this exact group's paint eligibility. Raw outcomes, claims,

@@ -1752,7 +1752,7 @@ impl AsyncRuntimeSessionHandle {
             action_id,
             reply,
         })
-        .await
+        .await?
     }
 
     pub(crate) async fn finish_budget_external_claim(

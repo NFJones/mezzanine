@@ -1396,19 +1396,19 @@ impl RuntimeSessionService {
         &mut self,
         turn: &str,
         action: &str,
-    ) -> RuntimeBudgetNativeClaimPreparation {
+    ) -> Result<RuntimeBudgetNativeClaimPreparation> {
         if !self.agent.budget_memberships.enabled {
-            return RuntimeBudgetNativeClaimPreparation::Disabled;
+            return Ok(RuntimeBudgetNativeClaimPreparation::Disabled);
         }
-        if !self.budget_external_candidate(turn, action) {
-            return RuntimeBudgetNativeClaimPreparation::Refused;
+        if !self.budget_external_candidate(turn, action)? {
+            return Ok(RuntimeBudgetNativeClaimPreparation::Refused);
         }
         let Some(pending) = self
             .agent
             .pending_approved_external_actions
             .get_mut(&(turn.into(), action.into()))
         else {
-            return RuntimeBudgetNativeClaimPreparation::Refused;
+            return Ok(RuntimeBudgetNativeClaimPreparation::Refused);
         };
         let offer = Arc::downgrade(&pending.identity);
         let Some(reservation) = pending
@@ -1416,9 +1416,9 @@ impl RuntimeSessionService {
             .get_or_insert_with(RuntimeBudgetEffectClaim::new)
             .reserve()
         else {
-            return RuntimeBudgetNativeClaimPreparation::Refused;
+            return Ok(RuntimeBudgetNativeClaimPreparation::Refused);
         };
-        match self.prepare_budget_activity_claim(turn) {
+        Ok(match self.prepare_budget_activity_claim(turn) {
             RuntimeBudgetActivityPreparation::Read(work) => {
                 RuntimeBudgetNativeClaimPreparation::Work(Box::new(RuntimeBudgetNativeClaimWork {
                     work,
@@ -1430,7 +1430,7 @@ impl RuntimeSessionService {
                 }))
             }
             _ => RuntimeBudgetNativeClaimPreparation::Refused,
-        }
+        })
     }
 
     pub(crate) fn finish_budget_external_claim(
