@@ -1111,23 +1111,31 @@ impl AgentTranscriptStore {
     /// Canonical consumers call it under their existing mutation lease; public
     /// discovery may probe an atomic header without acquiring a recursive lock.
     pub(super) fn has_replay_manifest(&self, conversation_id: &str) -> Result<bool> {
+        match self.read_replay_manifest_bytes(conversation_id)? {
+            Some(bytes) => Self::is_replay_manifest(&bytes),
+            None => Ok(false),
+        }
+    }
+
+    fn read_replay_manifest_bytes(&self, conversation_id: &str) -> Result<Option<Vec<u8>>> {
         mez_agent::transcript::validate_conversation_id(conversation_id)?;
-        let bytes = match bounded_read(
+        match bounded_read(
             &self.root.join(conversation_id).join(MANIFEST_NAME),
             MANIFEST_LIMIT,
         ) {
-            Ok(bytes) => bytes,
-            Err(error) if error.io_kind() == Some(std::io::ErrorKind::NotFound) => {
-                return Ok(false);
-            }
-            Err(error) => return Err(error),
-        };
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.io_kind() == Some(std::io::ErrorKind::NotFound) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn is_replay_manifest(bytes: &[u8]) -> Result<bool> {
         #[derive(Deserialize)]
         struct Probe {
             manifest: Option<serde::de::IgnoredAny>,
         }
         let probe: Probe =
-            serde_json::from_slice(&bytes).map_err(|_| invalid("invalid epoch authority"))?;
+            serde_json::from_slice(bytes).map_err(|_| invalid("invalid epoch authority"))?;
         Ok(probe.manifest.is_some())
     }
 
@@ -1162,12 +1170,14 @@ impl AgentTranscriptStore {
         &self,
         conversation_id: &str,
     ) -> Result<Option<ReplayEpochSnapshot>> {
-        if !self.has_replay_manifest(conversation_id)? {
+        let Some(bytes) = self.read_replay_manifest_bytes(conversation_id)? else {
+            return Ok(None);
+        };
+        if !Self::is_replay_manifest(&bytes)? {
             return Ok(None);
         }
-        let envelope = self
-            .read_replay_envelope_locked(conversation_id)?
-            .ok_or_else(|| invalid("required replay authority disappeared"))?;
+        let envelope = Self::decode_replay_envelope(&bytes, conversation_id)?;
+        drop(bytes);
         let directory = self.root.join(conversation_id);
         envelope.verify_receipt(&directory)?;
         let owner = envelope.restore(AgentContext::empty(), |reference| {
@@ -1705,10 +1715,14 @@ impl AgentTranscriptStore {
             }
             Err(error) => return Err(error),
         };
-        let envelope: Envelope = serde_json::from_slice(&bytes)
+        Self::decode_replay_envelope(&bytes, conversation_id).map(Some)
+    }
+
+    fn decode_replay_envelope(bytes: &[u8], conversation_id: &str) -> Result<Envelope> {
+        let envelope: Envelope = serde_json::from_slice(bytes)
             .map_err(|_| invalid("invalid or legacy manifest; explicit migration required"))?;
         envelope.validate(conversation_id)?;
-        Ok(Some(envelope))
+        Ok(envelope)
     }
 }
 
