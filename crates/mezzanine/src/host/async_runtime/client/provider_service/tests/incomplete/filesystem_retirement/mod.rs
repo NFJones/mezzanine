@@ -500,14 +500,14 @@ async fn qualify_joined_filesystem_audit_failure(expect_containment: bool, cance
 
 /// Captures one already-audited response's original bookkeeping offer. Only
 /// this read/settlement phase is held while the other pane's audit fails.
-async fn prepare_audited_sibling(
+pub(crate) async fn prepare_audited_sibling(
     service: &mut RuntimeSessionService,
-    root: &Root,
+    root: &std::path::Path,
 ) -> (String, RuntimeSideEffect) {
     use super::super::request_validation::FinalProvider;
     use crate::security::audit::{AuditConfig, AuditLog};
 
-    let audit = root.0.join("sibling-audit/events.jsonl");
+    let audit = root.join("sibling-audit/events.jsonl");
     service.set_audit_log(AuditLog::new(AuditConfig {
         enabled: true,
         required: true,
@@ -613,7 +613,7 @@ async fn qualify_supervised_filesystem_failure(hook_refusal: bool) {
     let (root, mut service, mut offers, (sibling, sibling_work)) = Box::pin(fixture_with_setup(
         1,
         async move |service, root| {
-            let sibling = prepare_audited_sibling(service, root).await;
+            let sibling = prepare_audited_sibling(service, &root.0).await;
             if hook_refusal {
                 service.install_native_patch_hook_refusal_for_tests();
             } else {

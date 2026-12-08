@@ -58,6 +58,8 @@ pub(super) use saved_fork_retirement::SavedForkServiceRetirement;
 pub(in crate::host::async_runtime) use provider_service::classify_provider_monitor_liveness;
 #[cfg(test)]
 pub(crate) use provider_service::execute_approved_external_action;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use provider_service::prepare_audited_sibling;
 #[cfg(test)]
 pub(crate) use provider_service::reap_ordinary_external_worker_for_tests;
 #[cfg(test)]

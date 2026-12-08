@@ -3322,16 +3322,25 @@ pub(in crate::host::async_runtime) use tests::budget_receipts::{
     queue_independent_title, settle_independent_title_in_fixture,
 };
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use tests::incomplete::prepare_audited_sibling;
+
 /// Runs the provider driver with one already-claimed ordinary external action.
 /// The same control socket must answer while the driver is live after the join.
 #[cfg(test)]
 pub(crate) async fn reap_ordinary_external_worker_for_tests(
     handle: &AsyncRuntimeSessionHandle,
     dispatch: RuntimeApprovedExternalActionDispatch,
+    sibling: Option<(
+        RuntimeSideEffect,
+        crate::storage::transcript::AgentTranscriptStore,
+    )>,
 ) -> Result<()> {
     use crate::control::ControlConnectionState;
     use crate::host::async_runtime::{
-        AsyncRuntimeControlConnectionConfig, serve_async_runtime_control_connection_loop,
+        AsyncRuntimeControlConnectionConfig, AsyncRuntimeService, AsyncRuntimeServiceExit,
+        AsyncRuntimeSideEffectServiceConfig, build_async_persistence_side_effect_service,
+        serve_async_runtime_control_connection_loop, supervise_async_runtime_services,
     };
     use tests::request_validation::try_round_trip;
 
@@ -3354,10 +3363,11 @@ pub(crate) async fn reap_ordinary_external_worker_for_tests(
             ));
         }
         assert!(dispatch.budget_custody.is_none());
-        let retirement = AgentProviderWorkRetirement::new(handle.clone());
+        let retirement = AgentProviderServiceRetirement::new(handle.clone());
+        let work = retirement.work();
         let (reaped, observed) = tokio::sync::oneshot::channel();
         {
-            let mut state = retirement.state.lock().await;
+            let mut state = work.state.lock().await;
             let ProviderServiceState {
                 workers,
                 owners,
@@ -3373,23 +3383,55 @@ pub(crate) async fn reap_ordinary_external_worker_for_tests(
             assert_eq!(workers.len(), 1);
             *seeded_workers_reaped = Some(reaped);
         }
-        let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
-        let driver = run_async_agent_provider_service_owned(
-            handle,
-            AsyncAgentProviderServiceConfig::new(1)?,
-            |_, _| {
-                !matches!(
-                    stopped.try_recv(),
-                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-                )
-            },
-            retirement,
-        );
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let (exited, mut driver_exited) = tokio::sync::oneshot::channel();
+        let driver_handle = handle.clone();
+        let driver_retirement = retirement.clone();
+        let mut provider =
+            AsyncRuntimeService::new_auxiliary("external-refusal-provider", async move {
+                driver_retirement
+                    .start_driver(async move {
+                        let result = run_async_agent_provider_service_owned(
+                            &driver_handle,
+                            AsyncAgentProviderServiceConfig::new(1)?,
+                            |_, state| is_terminal_runtime_lifecycle_state(state),
+                            work,
+                        )
+                        .await;
+                        let _ = exited.send(());
+                        let report = result?;
+                        if report.executions != 0 {
+                            return Err(MezError::invalid_state(
+                                "unexpected provider execution after external refusal",
+                            ));
+                        }
+                        Ok(report)
+                    })
+                    .await?;
+                let report = driver_retirement.join_driver().await?;
+                Ok(AsyncRuntimeServiceExit::completed(report.executions))
+            });
+        provider.agent_provider_retirement = Some(retirement);
+        let writer = build_async_persistence_side_effect_service(
+            "external-refusal-writer",
+            handle.clone(),
+            AsyncRuntimeSideEffectServiceConfig::default(),
+        )?;
+        let primary = AsyncRuntimeService::new("external-refusal-primary", std::future::pending());
+        let supervision =
+            supervise_async_runtime_services(vec![provider, writer, primary], async {
+                let _ = stopped.await;
+            });
         let probe = async {
             let result = tokio::time::timeout(Duration::from_secs(8), async {
                 observed.await.map_err(|_| {
                     MezError::invalid_state("driver exited before successful external worker reap")
                 })?;
+                let archive = if let Some((effect, store)) = sibling {
+                    Some(settle_external_refusal_sibling_for_tests(handle, effect, store).await?)
+                } else {
+                    None
+                };
                 let after = try_round_trip(
                     &mut client,
                     r#"{"jsonrpc":"2.0","id":"after","method":"session/get","params":{}}"#,
@@ -3400,25 +3442,37 @@ pub(crate) async fn reap_ordinary_external_worker_for_tests(
                         "MCP refusal control request failed after reap",
                     ));
                 }
-                Ok(())
+                Ok(archive)
             })
             .await;
-            drop(stop);
             result.map_err(|_| MezError::invalid_state("post-reap control probe timed out"))?
         };
-        let (report, probe) = tokio::join!(driver, probe);
-        let report = report?;
-        probe?;
-        if report.executions != 0 || report.terminal_state != RuntimeLifecycleState::Running {
+        tokio::pin!(supervision, probe);
+        let result = tokio::select! {
+            biased;
+            report = &mut supervision => return report.and_then(|_| Err(MezError::invalid_state("supervision stopped before the post-reap probe"))),
+            _ = &mut driver_exited => Err(MezError::invalid_state("provider driver exited before the post-reap probe")),
+            result = &mut probe => result,
+        };
+        drop(stop);
+        let report = supervision.await?;
+        if let Some(archive) = result?
+            && !archive.has_original_response()?
+        {
+            return Err(MezError::invalid_state(
+                "original sibling response missing after writer retirement",
+            ));
+        }
+        if !report.shutdown_requested
+            || handle.lifecycle_state().await? != RuntimeLifecycleState::Running
+        {
             return Err(MezError::invalid_state(
                 "unexpected provider work or lifecycle after external reap",
             ));
         }
         Ok(())
     };
-    // Both sides are polled here, not spawned. On timeout, dropping this
-    // exchange drops the driver and its fixture-owned worker JoinSet, even
-    // if a stalled request never lets the cooperative stop check run.
+    // Bound even failure paths where supervised retirement cannot finish.
     let (result, served) = tokio::time::timeout(Duration::from_secs(12), async {
         tokio::join!(exercise, serve)
     })
@@ -3431,6 +3485,74 @@ pub(crate) async fn reap_ordinary_external_worker_for_tests(
         ));
     }
     Ok(())
+}
+
+/// Original destination and turn for the live and post-retirement checks.
+#[cfg(test)]
+struct ExternalRefusalSiblingArchive {
+    store: crate::storage::transcript::AgentTranscriptStore,
+    conversation: String,
+    turn: String,
+}
+
+#[cfg(test)]
+impl ExternalRefusalSiblingArchive {
+    fn has_original_response(&self) -> Result<bool> {
+        use mez_agent::transcript::TranscriptRole;
+        let rows = match self.store.inspect(&self.conversation) {
+            Ok(rows) => rows,
+            Err(error)
+                if error.kind() == mez_transcript_store::TranscriptStoreErrorKind::NotFound =>
+            {
+                return Ok(false);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let mut responses = rows
+            .iter()
+            .filter(|row| row.turn_id == self.turn && row.role == TranscriptRole::Assistant);
+        let Some(response) = responses.next() else {
+            return Ok(false);
+        };
+        if responses.next().is_some() || !response.content.contains("healthy sibling completed") {
+            return Err(MezError::invalid_state(
+                "unexpected durable sibling response rows",
+            ));
+        }
+        Ok(true)
+    }
+}
+
+/// Release the exact already-audited response and require its live durable append.
+#[cfg(test)]
+async fn settle_external_refusal_sibling_for_tests(
+    handle: &AsyncRuntimeSessionHandle,
+    effect: RuntimeSideEffect,
+    store: crate::storage::transcript::AgentTranscriptStore,
+) -> Result<ExternalRefusalSiblingArchive> {
+    let RuntimeSideEffect::SettleAgentProviderPersistence { work } = &effect else {
+        return Err(MezError::invalid_state(
+            "expected original sibling bookkeeping work",
+        ));
+    };
+    let archive = ExternalRefusalSiblingArchive {
+        store,
+        turn: work.turn.turn_id.clone(),
+        conversation: work.turn.conversation_id.clone(),
+    };
+    if !handle.agent_turn_is_running(&archive.turn).await?
+        || handle.queue_runtime_side_effects(vec![effect]).await? != 1
+    {
+        return Err(MezError::invalid_state(
+            "original sibling was not held for settlement",
+        ));
+    }
+    loop {
+        if archive.has_original_response()? && !handle.agent_turn_is_running(&archive.turn).await? {
+            return Ok(archive);
+        }
+        sleep(Duration::from_millis(5)).await;
+    }
 }
 
 #[cfg(test)]

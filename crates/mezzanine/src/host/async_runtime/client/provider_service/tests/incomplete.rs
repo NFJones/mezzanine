@@ -12,6 +12,8 @@ mod crash_qualification;
 /// Root filesystem registration, source transfer and recovery-handle custody.
 #[cfg(target_os = "linux")]
 mod filesystem_retirement;
+#[cfg(target_os = "linux")]
+pub(crate) use filesystem_retirement::prepare_audited_sibling;
 mod native_retirement;
 
 /// Records prepared requests and injects authoritative parser-produced errors.

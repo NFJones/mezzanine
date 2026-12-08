@@ -209,6 +209,8 @@ pub(crate) use client::attached_terminal_client_service_exit;
 pub use client::build_async_attached_terminal_client_service;
 #[cfg(test)]
 pub(crate) use client::execute_approved_external_action;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use client::prepare_audited_sibling;
 #[cfg(test)]
 pub(crate) use client::reap_ordinary_external_worker_for_tests;
 #[cfg(test)]

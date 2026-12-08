@@ -137,6 +137,29 @@ async fn completion_audit_refusal_case(case: CompletionAuditCase) {
     let action_id = dispatch.action.id.clone();
     let (_, group) = service.completion_source_group_for_tests(&turn_id).unwrap();
     let enabled = matches!(case, CompletionAuditCase::EnabledAppendFailure);
+    #[cfg(target_os = "linux")]
+    let sibling = if matches!(case, CompletionAuditCase::WorkerSurvival) {
+        let store = AgentTranscriptStore::new(root.join("transcripts"));
+        service.set_agent_transcript_store(store.clone());
+        service.set_auth_store(AuthStore::new(
+            crate::security::auth::AuthPaths::under_config_root(&root.join("auth")),
+        ));
+        let mut layers = service.config_layers().to_vec();
+        layers[0].text.push_str("\n[agents]\nrouting=false\ndefault_provider='local-chat'\ndefault_model_profile='default'\n[providers.local-chat]\nkind='openai-compatible'\nbase_url='http://127.0.0.1:1/v1'\nmodels=['test-model']\ndefault_model='test-model'\n[model_profiles.default]\nprovider='local-chat'\nmodel='test-model'\n");
+        service.replace_config_layers(layers).unwrap();
+        service.use_transcript_effect_adapter();
+        let (sibling, effect) = Box::pin(crate::host::async_runtime::prepare_audited_sibling(
+            &mut service,
+            &root,
+        ))
+        .await;
+        assert_ne!(sibling, turn_id);
+        Some((effect, store))
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let sibling = None;
     let audit_path = root.join("audit.jsonl");
     if enabled {
         // A directory cannot be opened for append, even under elevated test UIDs.
@@ -165,7 +188,7 @@ async fn completion_audit_refusal_case(case: CompletionAuditCase) {
         let client = async {
             let result = if matches!(case, CompletionAuditCase::WorkerSurvival) {
                 let reaped = crate::host::async_runtime::reap_ordinary_external_worker_for_tests(
-                    &handle, dispatch,
+                    &handle, dispatch, sibling,
                 )
                 .await;
                 let state = tokio::time::timeout(
