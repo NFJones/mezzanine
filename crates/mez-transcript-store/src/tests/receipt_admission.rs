@@ -944,6 +944,79 @@ fn accounted_commit_preserves_receipt_when_placement_companion_is_aliased() {
     assert!(remaining.unwrap().is_empty());
 }
 
+/// The final placement entry can become occupied while its database is staged.
+#[test]
+fn accounted_commit_preserves_late_placement_destination() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let root = temp_root("accounted-late-placement-destination");
+    let store = AgentTranscriptStore::new(&root);
+    let row = entry("conversation-b", 1, TranscriptRole::User);
+    let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+    let conversation = batch.conversation_id();
+    store.accept_transcript_append_receipt(&batch, 1).unwrap();
+    let raw = store.transcript_path(conversation).unwrap();
+    let placement = raw.with_file_name("row-origins.sqlite3");
+    let receipt_paths = fs::read_dir(root.join(".append-receipts"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    assert_eq!(receipt_paths.len(), 1);
+    let receipt = &receipt_paths[0];
+    let receipt_bytes = fs::read(receipt).unwrap();
+
+    let (observed, entered) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    *store.row_origins_publication_barrier.lock().unwrap() =
+        Some(crate::types::ArchiveRecoveryReadBarrier { observed, resume });
+    let writer = thread::spawn({
+        let store = store.clone();
+        let batch = batch.clone();
+        move || store.commit_accounted_transcript_batch(&batch, 1)
+    });
+    let reached = entered.recv_timeout(Duration::from_secs(5));
+    let installed = reached.is_ok().then(|| {
+        fs::write(&placement, b"occupied placement destination")?;
+        fs::set_permissions(&placement, fs::Permissions::from_mode(0o640))?;
+        fs::metadata(&placement)
+    });
+    let released = release.send(());
+    let refused = writer.join().unwrap();
+    reached.expect("commit did not reach placement publication");
+    let installed = installed.unwrap().unwrap();
+    released.unwrap();
+
+    let after = fs::metadata(&placement).unwrap();
+    let after_bytes = fs::read(&placement).unwrap();
+    let raw_exists = raw.exists();
+    let held = fs::read(receipt);
+    let recovered = if (after.dev(), after.ino()) == (installed.dev(), installed.ino()) {
+        fs::remove_file(&placement).unwrap();
+        Some(store.commit_accounted_transcript_batch(&batch, 1))
+    } else {
+        None
+    };
+    let rows = store.inspect(conversation);
+    let remaining = store.pending_append_receipts();
+    fs::remove_dir_all(root).unwrap();
+
+    assert_eq!(
+        (after.dev(), after.ino()),
+        (installed.dev(), installed.ino())
+    );
+    assert_eq!(after.mode() & 0o777, 0o640);
+    assert_eq!(after_bytes, b"occupied placement destination");
+    assert!(!raw_exists);
+    assert_eq!(held.unwrap(), receipt_bytes);
+    assert_eq!(
+        refused.unwrap_err().kind(),
+        crate::TranscriptStoreErrorKind::Conflict
+    );
+    assert!(recovered.unwrap().unwrap() > 0);
+    assert_eq!(rows.unwrap(), vec![row]);
+    assert!(remaining.unwrap().is_empty());
+}
+
 /// The ordinary accounted path must retire B's own receipt even while A's
 /// writer holds its conversation mutation lease inside the same store.
 #[test]

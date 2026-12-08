@@ -267,6 +267,9 @@ pub struct AgentTranscriptStore {
     /// One-shot pause after legacy raw rename, before repairing its mode.
     #[cfg(test)]
     pub(super) legacy_promotion_barrier: Arc<Mutex<Option<ArchiveRecoveryReadBarrier>>>,
+    /// One-shot pause after staging row origins, before publishing their name.
+    #[cfg(test)]
+    pub(super) row_origins_publication_barrier: Arc<Mutex<Option<ArchiveRecoveryReadBarrier>>>,
     /// Test-only one-shot failure immediately before replacing session metadata.
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fail_agent_session_metadata_write: Arc<AtomicBool>,

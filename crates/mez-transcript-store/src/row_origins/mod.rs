@@ -109,7 +109,35 @@ impl AgentTranscriptStore {
             connection.execute("INSERT INTO origin_meta VALUES (1, ?1)", [conversation])?;
             connection.execute_batch("COMMIT;")?;
             drop(connection);
-            fs::rename(&temporary, &path)?;
+            #[cfg(test)]
+            {
+                let barrier = self.row_origins_publication_barrier.lock().unwrap().take();
+                if let Some(barrier) = barrier {
+                    barrier.observed.send(()).unwrap();
+                    barrier
+                        .resume
+                        .recv_timeout(std::time::Duration::from_secs(10))
+                        .unwrap();
+                }
+            }
+            // The live name may have appeared while SQLite built the staging
+            // image. Keep that entry and leave staging for the existing retry
+            // path rather than silently replacing the live database.
+            match rustix::fs::renameat_with(
+                rustix::fs::CWD,
+                &temporary,
+                rustix::fs::CWD,
+                &path,
+                rustix::fs::RenameFlags::NOREPLACE,
+            ) {
+                Ok(()) => {}
+                Err(rustix::io::Errno::EXIST) => {
+                    return Err(TranscriptStoreError::conflict(
+                        "transcript row origins destination appeared during initialization",
+                    ));
+                }
+                Err(error) => return Err(std::io::Error::from(error).into()),
+            }
             fs::File::open(&directory)?.sync_all()?;
         }
         let connection = Connection::open_with_flags(
