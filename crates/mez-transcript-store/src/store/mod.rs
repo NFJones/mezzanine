@@ -2886,7 +2886,29 @@ impl AgentTranscriptStore {
         self.ensure_row_origins_locked(&entry.conversation_id)?;
         let path = self.transcript_path_for(&entry.conversation_id)?;
         let encoded = encode_transcript_entry(entry)?;
-        let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let mut file = match OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(TranscriptStoreError::conflict(
+                    "transcript append path is a symlink",
+                ));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        // Receipt preflight does not pin this name. Check the actual append
+        // descriptor so a leaf alias installed since preflight receives no bytes.
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            return Err(TranscriptStoreError::conflict(
+                "transcript append requires a regular file with exactly one link",
+            ));
+        }
         file.write_all(encoded.as_bytes())?;
         file.write_all(b"\n")?;
         #[cfg(any(test, feature = "test-support"))]
@@ -2900,7 +2922,7 @@ impl AgentTranscriptStore {
             )));
         }
         file.sync_all()?;
-        set_private_file_permissions(&path)?;
+        file.set_permissions(std_fs::Permissions::from_mode(0o600))?;
         #[cfg(any(test, feature = "test-support"))]
         if self
             .fail_transcript_append_before_summary

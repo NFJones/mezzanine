@@ -146,6 +146,59 @@ fn accounted_commit_preserves_receipt_when_raw_destination_is_hard_linked() {
     assert!(remaining.is_empty());
 }
 
+/// A leaf alias installed after preflight must not receive an ordinary append.
+#[cfg(unix)]
+#[test]
+fn accounted_commit_refuses_raw_alias_installed_during_receipt_scan() {
+    let root = temp_root("accounted-late-raw-alias");
+    let store = AgentTranscriptStore::new(&root);
+    let row = entry("conversation-b", 1, TranscriptRole::User);
+    let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+    store.accept_transcript_append_receipt(&batch, 1).unwrap();
+    let original = store.transcript_path("conversation-a").unwrap();
+    let destination = store.transcript_path(batch.conversation_id()).unwrap();
+    fs::create_dir_all(original.parent().unwrap()).unwrap();
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+    fs::write(&original, b"").unwrap();
+
+    let (observed, entered) = mpsc::channel();
+    let (release, held) = mpsc::channel();
+    store.gate_next_receipt_enumeration_for_tests(observed, held);
+    let writer = thread::spawn({
+        let store = store.clone();
+        let batch = batch.clone();
+        move || store.commit_accounted_transcript_batch(&batch, 1)
+    });
+    let reached = entered.recv_timeout(Duration::from_secs(5));
+    let linked = reached
+        .is_ok()
+        .then(|| fs::hard_link(&original, &destination));
+    let released = release.send(());
+    let refused = writer.join().unwrap();
+    let foreign_bytes = fs::read(&original).unwrap();
+    if matches!(linked, Some(Ok(()))) {
+        fs::remove_file(&destination).unwrap();
+    }
+    let receipts = store.pending_append_receipts();
+    let recovered = store.commit_accounted_transcript_batch(&batch, 1);
+    let rows = store.inspect(&row.conversation_id);
+    let remaining = store.pending_append_receipts();
+    fs::remove_dir_all(root).unwrap();
+
+    reached.expect("commit did not reach the receipt scan");
+    linked.unwrap().unwrap();
+    released.unwrap();
+    assert!(foreign_bytes.is_empty(), "late alias received the append");
+    assert_eq!(
+        refused.unwrap_err().kind(),
+        crate::TranscriptStoreErrorKind::Conflict
+    );
+    assert_eq!(receipts.unwrap(), vec![vec![row.clone()]]);
+    assert!(recovered.unwrap() > 0);
+    assert_eq!(rows.unwrap(), vec![row]);
+    assert!(remaining.unwrap().is_empty());
+}
+
 /// The advisory lease must not use or chmod a pre-existing foreign lock entry.
 #[cfg(unix)]
 #[test]
