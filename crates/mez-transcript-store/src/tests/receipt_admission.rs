@@ -146,6 +146,86 @@ fn accounted_commit_preserves_receipt_when_raw_destination_is_hard_linked() {
     assert!(remaining.is_empty());
 }
 
+/// The advisory lease must not use or chmod a pre-existing foreign lock entry.
+#[cfg(unix)]
+#[test]
+fn accounted_receipt_refuses_aliased_conversation_lock() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    for (alias_kind, mode) in [
+        ("symlink", 0o644),
+        ("hard-link", 0o644),
+        ("hard-link-read-only", 0o444),
+    ] {
+        let root = temp_root(&format!("accounted-lock-alias-{alias_kind}"));
+        let store = AgentTranscriptStore::new(&root);
+        let foreign = root.join("foreign");
+        let locks = root.join(".conversation-locks");
+        fs::create_dir_all(&foreign).unwrap();
+        let original = foreign.join("conversation-b.lock");
+        fs::write(&original, b"foreign lock bytes").unwrap();
+        fs::set_permissions(&original, fs::Permissions::from_mode(mode)).unwrap();
+        fs::create_dir(&locks).unwrap();
+        let alias = locks.join("conversation-b.lock");
+        if alias_kind.starts_with("hard-link") {
+            fs::hard_link(&original, &alias).unwrap();
+        } else {
+            symlink(&original, &alias).unwrap();
+        }
+        let row = entry("conversation-b", 1, TranscriptRole::User);
+        let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+        let refused = store.accept_transcript_append_receipt(&batch, 1);
+        let file_mode = fs::metadata(&original).unwrap().permissions().mode() & 0o777;
+        let bytes = fs::read(&original).unwrap();
+        fs::remove_file(alias).unwrap();
+        let pending = store.pending_append_receipts();
+        let recovered = store.commit_accounted_transcript_batch(&batch, 1);
+        let rows = store.inspect(&row.conversation_id);
+        fs::remove_dir_all(root).unwrap();
+
+        assert_eq!(file_mode, mode, "{alias_kind}");
+        assert_eq!(bytes, b"foreign lock bytes", "{alias_kind}");
+        assert_eq!(
+            refused.unwrap_err().kind(),
+            crate::TranscriptStoreErrorKind::Conflict
+        );
+        assert!(pending.unwrap().is_empty(), "{alias_kind}");
+        assert!(recovered.unwrap() > 0, "{alias_kind}");
+        assert_eq!(rows.unwrap(), vec![row], "{alias_kind}");
+    }
+}
+
+/// Opening the advisory lock must retain the owner's directory-mode repair.
+#[cfg(unix)]
+#[test]
+fn accounted_receipt_repairs_owned_conversation_lock_directories() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for mode in [0o300, 0o000] {
+        let root = temp_root("accounted-lock-directory-mode");
+        let locks = root.join(".conversation-locks");
+        fs::create_dir_all(&locks).unwrap();
+        fs::set_permissions(&locks, fs::Permissions::from_mode(mode)).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(mode)).unwrap();
+        let store = AgentTranscriptStore::new(&root);
+        let row = entry("conversation-b", 1, TranscriptRole::User);
+        let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+
+        let admission = store.accept_transcript_append_receipt(&batch, 1);
+        let root_mode = fs::metadata(&root).unwrap().permissions().mode() & 0o777;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let locks_mode = fs::metadata(&locks).unwrap().permissions().mode() & 0o777;
+        fs::set_permissions(&locks, fs::Permissions::from_mode(0o700)).unwrap();
+        let pending = store.pending_append_receipts();
+        fs::remove_dir_all(root).unwrap();
+
+        assert!(admission.is_ok(), "mode {mode:o}: {admission:?}");
+        assert_eq!(root_mode, 0o700);
+        assert_eq!(locks_mode, 0o700);
+        assert_eq!(pending.unwrap(), vec![vec![row]]);
+    }
+}
+
 /// The root-level fallback is a raw input even before a payload directory exists.
 #[cfg(unix)]
 #[test]

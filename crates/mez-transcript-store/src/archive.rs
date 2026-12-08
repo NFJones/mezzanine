@@ -12,6 +12,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use mez_agent::AgentConversationKind;
@@ -33,6 +34,16 @@ const ARCHIVE_RECOVERY_DIRECTORY_NAME: &str = ".archive-recovery";
 const ARCHIVE_RECOVERY_VERSION: u64 = 1;
 const MAX_ARCHIVE_ENTRIES: usize = 100_000;
 const MAX_ARCHIVE_UNCOMPRESSED_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// A lock leaf must be a regular file with no other directory entry.
+fn check_conversation_lock_file(metadata: &fs::Metadata) -> Result<()> {
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(TranscriptStoreError::conflict(
+            "conversation lock must be a regular file with exactly one link",
+        ));
+    }
+    Ok(())
+}
 
 /// Bounded metadata describing one installed archived session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -245,7 +256,9 @@ impl AgentTranscriptStore {
         }
     }
 
-    /// Opens the existing private lock identity without claiming ownership yet.
+    /// Opens the private lock without following a final symlink or accepting a
+    /// multiply linked file. Permission repair and flock use the same file.
+    /// This does not pin parent directories or prevent lock replacement.
     fn open_conversation_lock(&self, conversation_id: &str) -> Result<File> {
         validate_conversation_id(conversation_id)?;
         fs::create_dir_all(&self.root)?;
@@ -254,13 +267,32 @@ impl AgentTranscriptStore {
         fs::create_dir_all(&lock_directory)?;
         set_private_dir_permissions(&lock_directory)?;
         let path = lock_directory.join(format!("{conversation_id}.lock"));
-        let file = OpenOptions::new()
+        // Classify even aliases whose target is not writable. The opened
+        // descriptor is checked again before changing its permissions.
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) => check_conversation_lock_file(&metadata)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let file = match OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(&path)?;
-        set_private_file_permissions(&path)?;
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(error) if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::EISDIR)) => {
+                return Err(TranscriptStoreError::conflict(
+                    "conversation lock path is not a regular file",
+                ));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        check_conversation_lock_file(&file.metadata()?)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
         Ok(file)
     }
 
