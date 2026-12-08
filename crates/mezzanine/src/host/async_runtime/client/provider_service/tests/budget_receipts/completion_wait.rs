@@ -1087,9 +1087,14 @@ async fn budget_issued_mcp_required_audit_refusal_stays_local() {
     Box::pin(qualify(CompletionCase::McpRequiredAuditRefusal)).await;
 }
 
+#[tokio::test]
+async fn budget_issued_fetch_required_audit_refusal_stays_local() {
+    Box::pin(qualify(CompletionCase::FetchRequiredAuditRefusal)).await;
+}
+
 /// Stop can retire live backing; verify the original canonical occurrence
 /// and its causal evidence in the archive reached by the actual writer.
-fn assert_budget_mcp_audit_refusal_archive(
+fn assert_budget_external_audit_refusal_archive(
     (store, conversation, agent, pane): (
         crate::storage::transcript::AgentTranscriptStore,
         String,
@@ -1097,6 +1102,7 @@ fn assert_budget_mcp_audit_refusal_archive(
         String,
     ),
     (turn, action, attempt): &(String, String, String),
+    mcp: bool,
 ) {
     use mez_agent::ContextSourceKind;
     use mez_agent::transcript::{TranscriptContextEvent, TranscriptContextRecord};
@@ -1127,10 +1133,15 @@ fn assert_budget_mcp_audit_refusal_archive(
         })
         .collect::<Vec<_>>();
     let [(group, content)] = results.as_slice() else {
-        panic!("the original MCP action must have exactly one canonical result");
+        panic!("the original external action must have exactly one canonical result");
     };
-    assert!(content.starts_with(&format!("[action_result {action} mcp_call succeeded]\n")));
-    assert!(content.lines().any(|line| line == "original MCP result"));
+    let (kind, body) = if mcp {
+        ("mcp_call", "original MCP result")
+    } else {
+        ("fetch_url", "original")
+    };
+    assert!(content.starts_with(&format!("[action_result {action} {kind} succeeded]\n")));
+    assert!(content.lines().any(|line| line == body));
     let exact_attempt = serde_json::json!([action, attempt]);
     let mut refusal_records = 0;
     for record in &records {
@@ -1384,6 +1395,7 @@ enum CompletionCase {
     McpSchemaDrift,
     McpStop,
     McpRequiredAuditRefusal,
+    FetchRequiredAuditRefusal,
     McpStopBeforeHandoff,
     McpStopArchiveRefused,
     McpStopBeforeResponse,
@@ -2108,6 +2120,8 @@ fn budget_receipts_for_root(store: &TokenUsageStore, member: &BudgetMembership) 
 async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
     // Share the policy and real worker setup with the budget-only control.
     let refuse_mcp_audit = mode == CompletionCase::McpRequiredAuditRefusal;
+    let refuse_fetch_audit = mode == CompletionCase::FetchRequiredAuditRefusal;
+    let refuse_external_audit = refuse_mcp_audit || refuse_fetch_audit;
     let refuse_external_archive = mode == CompletionCase::McpStopArchiveRefused;
     let archive_before_stdio = mode == CompletionCase::McpStdioArchiveFirst;
     let stdio_signal_failure = mode == CompletionCase::McpStdioSignalFailure;
@@ -2123,6 +2137,8 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
         CompletionCase::NativeClaimBeforeRecross
     } else if stop_mcp_before_handoff || stop_mcp_before_response || refuse_mcp_audit {
         CompletionCase::McpBeforeRecross
+    } else if refuse_fetch_audit {
+        CompletionCase::ExternalBeforeRecross
     } else {
         mode
     };
@@ -2248,7 +2264,7 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
         stdio_mcp.then_some(stop_mcp_before_response),
     )
     .await;
-    let audit_reload = if refuse_mcp_audit {
+    let audit_reload = if refuse_external_audit {
         let fixture_root = root.0.as_ref().unwrap();
         let config = fixture_root.join("completion-audit.toml");
         let audit = fixture_root.join("completion-audit.jsonl");
@@ -2465,7 +2481,7 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
         .unwrap()
         .id
         .clone();
-    let (sibling, sibling_member) = if refuse_mcp_audit {
+    let (sibling, sibling_member) = if refuse_external_audit {
         let (effect, archive, sibling_member) = Box::pin(prepare_budget_audit_sibling(
             &mut service,
             &primary,
@@ -2478,14 +2494,14 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
     } else {
         (None, None)
     };
-    let mut independent_title = (!refuse_mcp_audit
+    let mut independent_title = (!refuse_external_audit
         && matches!(
             mode,
             CompletionCase::NativeClaimBeforeRecross | CompletionCase::McpBeforeRecross
         ))
     .then(|| queue_independent_title(&mut service, &primary));
     let turn = dispatch.turn.turn_id.clone();
-    let audit_refusal_archive = refuse_mcp_audit.then(|| {
+    let audit_refusal_archive = refuse_external_audit.then(|| {
         (
             service.agent_transcript_store().unwrap().clone(),
             dispatch.turn.conversation_id.clone(),
@@ -3439,7 +3455,7 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
                             assert!(handle.claim_approved_external_action(turn.clone(), action.clone()).await.unwrap().is_none());
                             return Ok(published);
                         }
-                        let handoff_gate = (stop_mcp_before_handoff || refuse_mcp_audit).then(|| Arc::new((
+                        let handoff_gate = (stop_mcp_before_handoff || refuse_external_audit).then(|| Arc::new((
                             tokio::sync::Notify::new(), tokio::sync::Notify::new(),
                         )));
                         dispatch.result_handoff_gate_for_tests = handoff_gate.clone();
@@ -3454,8 +3470,9 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
                         }
                         let late_key = (turn.clone(), action.clone(), dispatch.attempt.clone());
                         let custody = dispatch.budget_custody.clone();
-                        let seeded = if refuse_mcp_audit {
+                        let seeded = if refuse_external_audit {
                             assert!(custody.is_some());
+                            assert_eq!(dispatch.mcp.is_some(), refuse_mcp_audit);
                             Some(Box::pin(seed_external_worker_for_tests(&handle, dispatch)).await)
                         } else {
                             worker_ownership::spawn_owned_external_agent_worker(
@@ -3507,7 +3524,7 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
                         if let Some(gate) = handoff_gate {
                             Box::pin(async {
                                 tokio::time::timeout(Duration::from_secs(5), gate.0.notified())
-                                    .await.expect("physical MCP result did not reach handoff");
+                                    .await.expect("physical external result did not reach handoff");
                                 assert!(accepted_external_result.lock().unwrap().is_none());
                                 if let Some((path, revoked, snapshots)) = &audit_reload {
                                     std::fs::write(path, revoked).unwrap();
@@ -4052,9 +4069,9 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
         Ok(())
     };
     exit.service.terminate_all_pane_processes().unwrap();
-    if refuse_mcp_audit && matches!(&exercise, Ok(Ok(_))) {
+    if refuse_external_audit && matches!(&exercise, Ok(Ok(_))) {
         let key = late_external_key.as_ref().unwrap();
-        assert_budget_mcp_audit_refusal_archive(audit_refusal_archive.unwrap(), key);
+        assert_budget_external_audit_refusal_archive(audit_refusal_archive.unwrap(), key, mcp);
         assert!(!exit.service.agent_provider_task_is_pending(&key.0));
     }
     let known = store.budget_account(&member.root).unwrap().known;
