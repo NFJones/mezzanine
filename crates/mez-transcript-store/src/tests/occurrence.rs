@@ -474,6 +474,7 @@ fn presentation_replay_refuses_decodable_unterminated_row() {
     let second = presentation("history", 2);
     store.append_presentation(&first).unwrap();
     let complete = store.inspect_presentation("history").unwrap();
+    let recent_complete = store.inspect_recent_presentation("history", 10, 4096);
     store
         .tear_next_presentation_batch
         .store(true, Ordering::SeqCst);
@@ -483,10 +484,13 @@ fn presentation_replay_refuses_decodable_unterminated_row() {
     let reopened = AgentTranscriptStore::new(root.clone());
     let replay = reopened.inspect_presentation("history");
     let snapshot_refused = reopened.lock_presentation_snapshot("history").is_err();
+    let recent = reopened.inspect_recent_presentation("history", 10, 4096);
+    let recent_clipped = reopened.inspect_recent_presentation("history", 10, 1);
     let after = fs::read(&path).unwrap();
     fs::remove_dir_all(root).unwrap();
 
     assert_eq!(complete, vec![first]);
+    assert_eq!(recent_complete.unwrap(), complete);
     assert!(matches!(
         failure,
         Err(PresentationAppendFailure::Uncertain(_))
@@ -501,6 +505,12 @@ fn presentation_replay_refuses_decodable_unterminated_row() {
     assert_eq!(after, torn);
     assert!(replay.is_err(), "replay accepted a torn row: {replay:?}");
     assert!(snapshot_refused);
+    for result in [recent, recent_clipped] {
+        assert_eq!(
+            result.unwrap_err().kind(),
+            crate::TranscriptStoreErrorKind::InvalidState
+        );
+    }
 }
 
 /// A post-sync index failure leaves complete rows, not an unused sequence.

@@ -3163,6 +3163,13 @@ impl AgentTranscriptStore {
         }
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
+        // The window may start inside a row, but its final record must be
+        // framed before clipping or decoding can hide an incomplete suffix.
+        if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+            return Err(TranscriptStoreError::invalid_state(
+                "presentation tail has an unterminated row",
+            ));
+        }
         let tail_bytes = if start == 0 {
             bytes.as_slice()
         } else if bytes.first().is_some_and(|byte| *byte == b'\n') {
