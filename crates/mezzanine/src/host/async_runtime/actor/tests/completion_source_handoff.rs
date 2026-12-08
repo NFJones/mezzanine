@@ -654,29 +654,43 @@ pub(super) async fn next_completion(actor: &mut AsyncRuntimeSessionActor) -> Asy
 /// A completed MCP exchange must not be repeated to recover its archive receipt.
 #[test]
 fn ordinary_mcp_completion_recovers_original_archive_receipt() {
-    run_mcp_receipt_case(false, 0);
+    run_mcp_receipt_case(false, McpAppendFault::None);
 }
 
 /// Recovery belongs to the original archive, not to the pane's current binding.
 #[test]
 fn ordinary_mcp_receipt_recovery_preserves_original_archive_after_rebind() {
-    run_mcp_receipt_case(true, 0);
+    run_mcp_receipt_case(true, McpAppendFault::None);
 }
 
 /// A synced receipt must still fence inference through a failed physical append.
 #[test]
 fn ordinary_mcp_receipt_recovery_retries_the_original_physical_append() {
-    run_mcp_receipt_case(false, 2);
+    run_mcp_receipt_case(false, McpAppendFault::BeforeWrite);
+}
+
+/// A durable prefix from the same writer dispatch is reconciled, not appended again.
+#[test]
+fn ordinary_mcp_receipt_recovery_reconciles_a_durable_partial_append() {
+    run_mcp_receipt_case(false, McpAppendFault::AfterFirstRow);
 }
 
 /// A persistent write fault must leave the original archive unavailable, not spin.
 #[test]
 fn ordinary_mcp_archive_stops_automatic_retries_after_exhaustion() {
-    run_mcp_receipt_case(false, u8::MAX);
+    run_mcp_receipt_case(false, McpAppendFault::Persistent);
 }
 
-fn run_mcp_receipt_case(rebind: bool, append_faults: u8) {
-    let mut body = heap_pinned_mcp_receipt_case(rebind, append_faults);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum McpAppendFault {
+    None,
+    BeforeWrite,
+    AfterFirstRow,
+    Persistent,
+}
+
+fn run_mcp_receipt_case(rebind: bool, fault: McpAppendFault) {
+    let mut body = heap_pinned_mcp_receipt_case(rebind, fault);
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -687,12 +701,12 @@ fn run_mcp_receipt_case(rebind: bool, append_faults: u8) {
 #[inline(never)]
 fn heap_pinned_mcp_receipt_case(
     rebind: bool,
-    append_faults: u8,
+    fault: McpAppendFault,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> {
-    Box::pin(mcp_receipt_case(rebind, append_faults))
+    Box::pin(mcp_receipt_case(rebind, fault))
 }
 
-async fn mcp_receipt_case(rebind: bool, append_faults: u8) {
+async fn mcp_receipt_case(rebind: bool, fault: McpAppendFault) {
     use crate::host::async_runtime::{
         AsyncRuntimeSideEffectServiceConfig, run_async_persistence_side_effect_service,
     };
@@ -936,8 +950,13 @@ async fn mcp_receipt_case(rebind: bool, append_faults: u8) {
     );
     assert!(actor.service.pending_agent_provider_tasks().is_empty());
 
-    let persistent_fault = append_faults == u8::MAX;
+    let persistent_fault = fault == McpAppendFault::Persistent;
     let writer = async {
+        let append_faults = match fault {
+            McpAppendFault::BeforeWrite => 2,
+            McpAppendFault::Persistent => u8::MAX,
+            _ => 0,
+        };
         if append_faults != 0 {
             // The writer tries the same receipt twice in one physical dispatch.
             store.fail_transcript_append_attempts(append_faults);
@@ -1061,6 +1080,13 @@ async fn mcp_receipt_case(rebind: bool, append_faults: u8) {
             }));
             assert_eq!(calls(), 1);
         }
+        if fault == McpAppendFault::AfterFirstRow {
+            assert!(
+                suffix.len() > 1,
+                "the fixture must have a missing suffix to repair"
+            );
+            store.fail_transcript_append_after_first();
+        }
         let report = run_async_persistence_side_effect_service(
             &handle,
             AsyncRuntimeSideEffectServiceConfig::default(),
@@ -1069,6 +1095,15 @@ async fn mcp_receipt_case(rebind: bool, append_faults: u8) {
         .await
         .unwrap();
         assert_eq!(report.failed, 0);
+        if fault == McpAppendFault::AfterFirstRow {
+            let archive = fs::read(&path).unwrap();
+            let appended = archive.strip_prefix(prefix_bytes.as_slice()).unwrap();
+            let first_row_end = appended.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+            // The successful reconciliation reports only the bytes it appended.
+            // The first durable row came from the interrupted invocation.
+            assert_eq!(report.completed, 1);
+            assert_eq!(report.bytes_written, appended.len() - first_row_end);
+        }
         assert!(
             !handle
                 .owns_transcript_claim_for_tests(batch.clone(), path.clone())
