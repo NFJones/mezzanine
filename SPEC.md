@@ -13389,10 +13389,11 @@ result, and refused plan remain owned by the original completion; neither a
 duplicate result nor a later writer change authorizes replay or continuation.
 This retained refusal MUST NOT itself fail the shared service. An error after
 entering an append or losing the original completion owner is not this refusal.
-For a completed MCP exchange, a required-disabled audit refusal before the
-completion append MUST keep the original outcome and first error without
-authorizing provider continuation or another exchange. This includes joined
-budgeted delivery after the actor consumes the exact original worker custody.
+For a completed approved external exchange (MCP, fetch, or search), a
+required-disabled audit refusal before the completion append MUST keep the
+original outcome and first error without authorizing provider continuation or
+another exchange. This includes joined budgeted delivery after the actor
+consumes the exact original worker custody.
 The worker may retire on that typed local refusal, not on an unrelated storage
 error, a duplicate or foreign delivery, or loss of the shared actor reply.
 Readiness probes MUST NOT retire completion backing before an actual provider
