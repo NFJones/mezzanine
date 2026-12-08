@@ -8,6 +8,57 @@ use super::*;
 mod receive_admission;
 mod snapshot_handoff;
 
+/// A cancelled prompt that never reached a worker releases its preparation
+/// slot on drain, even while its conversation's original bookkeeping is held.
+#[test]
+fn runtime_cancelled_queued_prompt_releases_slot_before_bookkeeping_settles() {
+    let (mut service, store, conversation) = stopped_candidate_fixture("queued-prompt-stop");
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        service.use_agent_source_preparation_adapter();
+        let reserved = (0..7)
+            .map(|_| service.reserve_agent_source_preparation().unwrap())
+            .collect::<Vec<_>>();
+        let primary = service
+            .attach_primary("queued-prompt-stop", true, Size::new(80, 24).unwrap(), 121)
+            .unwrap();
+        let original = service.claim_bookkeeping_candidates().pop().unwrap();
+        let turns = service.agent_turn_ledger().turns().len();
+        assert!(service.persistence.bookkeeping_pending(&conversation));
+        service
+            .begin_agent_prompt_history_preparation(primary.clone(), "%1", "held prompt")
+            .unwrap();
+        assert!(service.take_pending_agent_history_preparations().is_empty());
+        assert!(service.agent_command_is_active("%1"));
+        assert!(service.reserve_agent_source_preparation().is_err());
+
+        let stopped = service
+            .execute_agent_shell_command(&primary, "/stop")
+            .unwrap();
+        assert!(stopped.contains("command_cancelled=true"), "{stopped}");
+        assert!(service.take_pending_agent_history_preparations().is_empty());
+        assert!(!service.agent_command_is_active("%1"));
+        assert!(service.reserve_agent_source_preparation().is_ok());
+        assert!(service.persistence.bookkeeping_pending(&conversation));
+        assert!(service.claim_bookkeeping_candidates().is_empty());
+        assert_eq!(
+            service
+                .persistence
+                .bookkeeping_candidate_conversation(original.candidate.generation),
+            Some(conversation.as_str())
+        );
+        assert_eq!(service.agent_turn_ledger().turns().len(), turns);
+        assert!(service.pending_agent_provider_tasks().is_empty());
+        drop(reserved);
+    }));
+    let retirement = service.terminate_all_pane_processes();
+    let cleanup = fs::remove_dir_all(store.root());
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    retirement.unwrap();
+    cleanup.unwrap();
+}
+
 /// Late original bookkeeping must fence a prepared prompt even when the
 /// conversation binding and its transcript counters have not changed.
 #[test]
