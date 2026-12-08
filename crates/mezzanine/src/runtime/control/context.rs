@@ -411,7 +411,7 @@ pub(in crate::runtime) fn runtime_agent_history_epoch_from_snapshot<'a>(
     {
         let projection = (|| -> Result<(RuntimeContextRecords, Vec<ContextBlock>)> {
             let rendered = project_typed_replay_arrivals(&inputs, &entries, accounting, snapshot)?;
-            let (mut records, _) = RuntimeContextRecords::from_replay_snapshot(
+            let mut records = RuntimeContextRecords::from_replay_snapshot(
                 &inputs.conversation_id,
                 snapshot.clone(),
             )?;

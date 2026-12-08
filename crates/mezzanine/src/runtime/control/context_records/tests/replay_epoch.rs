@@ -187,7 +187,7 @@ fn check_interruption_followup(legacy: bool, slot: FollowupSlot, source: Interru
                 let rendered =
                     project_typed_replay_arrivals(&read.inputs, entries, &captured, snapshot)
                         .unwrap();
-                let (mut records, _) =
+                let mut records =
                     RuntimeContextRecords::from_replay_snapshot(CONVERSATION, snapshot.clone())
                         .unwrap();
                 let blocks = records.try_append_replay_arrivals(

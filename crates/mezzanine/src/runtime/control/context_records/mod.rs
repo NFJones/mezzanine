@@ -103,15 +103,14 @@ impl RuntimeContextRecords {
         }))
     }
 
-    /// Validates a frozen one-head epoch and exposes its exact read-only flat
-    /// projection to existing prompt composition. An owned canonical body keeps
-    /// source sequences and any later qualified lifecycle transitions intact.
+    /// Validates a frozen one-head epoch without copying its flat blocks.
+    /// Prompt composition projects the canonical body after importing arrivals.
     pub(super) fn from_replay_snapshot(
         conversation_id: &str,
         snapshot: crate::storage::transcript::replay_epoch::ReplayEpochSnapshot,
-    ) -> Result<(Self, Vec<ContextBlock>)> {
+    ) -> Result<Self> {
         let conversation = mez_agent::ReplayConversationId::new(conversation_id)?;
-        Self::from_replay_checkpoint(
+        Self::records_from_replay_checkpoint(
             conversation,
             snapshot.checkpoint().clone(),
             Some(std::sync::Arc::new(snapshot)),
@@ -127,15 +126,25 @@ impl RuntimeContextRecords {
             std::sync::Arc<crate::storage::transcript::replay_epoch::ReplayEpochSnapshot>,
         >,
     ) -> Result<(Self, Vec<ContextBlock>)> {
+        Self::records_from_replay_checkpoint(conversation, checkpoint, snapshot)?.with_flat_replay()
+    }
+
+    fn records_from_replay_checkpoint(
+        conversation: mez_agent::ReplayConversationId,
+        checkpoint: mez_agent::ReplayEpochCheckpoint,
+        snapshot: Option<
+            std::sync::Arc<crate::storage::transcript::replay_epoch::ReplayEpochSnapshot>,
+        >,
+    ) -> Result<Self> {
         let stable_records = checkpoint.stable_records().to_vec();
         let owner = mez_agent::ReplayEpochContext::from_checkpoint(
             conversation.clone(),
             checkpoint,
             AgentContext::empty(),
         )?;
-        let (mut records, blocks) = Self::from_replay_owner(conversation, owner, snapshot)?;
+        let mut records = Self::records_from_replay_owner(conversation, owner, snapshot)?;
         records.replay.as_mut().ok_or_else(invalid)?.stable_records = stable_records;
-        Ok((records, blocks))
+        Ok(records)
     }
 
     /// Preserves actual in-memory lifecycle witnesses through history transport.
@@ -147,30 +156,50 @@ impl RuntimeContextRecords {
             std::sync::Arc<crate::storage::transcript::replay_epoch::ReplayEpochSnapshot>,
         >,
     ) -> Result<(Self, Vec<ContextBlock>)> {
+        Self::records_from_replay_owner(conversation, owner, snapshot)?.with_flat_replay()
+    }
+
+    fn records_from_replay_owner(
+        conversation: mez_agent::ReplayConversationId,
+        owner: mez_agent::ReplayEpochContext,
+        snapshot: Option<
+            std::sync::Arc<crate::storage::transcript::replay_epoch::ReplayEpochSnapshot>,
+        >,
+    ) -> Result<Self> {
         let stable_records = owner.context().stable_block_records();
         let owner = owner.with_replaced_stable_slots(Vec::new())?;
-        let blocks = owner.context().blocks().to_vec();
-        let records = blocks
+        let blocks = owner.context().blocks().len();
+        let records = owner
+            .context()
+            .chronology()
             .iter()
             .enumerate()
-            .zip(owner.context().chronology())
-            .map(|((index, _), event)| (index, event.record()))
+            .take(blocks)
+            .map(|(index, event)| (index, event.record()))
             .collect();
-        Ok((
-            Self {
-                records,
-                replay: Some(ReplayHistory {
-                    conversation,
-                    body: owner.into_owned_context(),
-                    stable_records,
-                    snapshot,
-                    memory: None,
-                    blocks: blocks.len(),
-                }),
-                ..Self::default()
-            },
-            blocks,
-        ))
+        Ok(Self {
+            records,
+            replay: Some(ReplayHistory {
+                conversation,
+                body: owner.into_owned_context(),
+                stable_records,
+                snapshot,
+                memory: None,
+                blocks,
+            }),
+            ..Self::default()
+        })
+    }
+
+    fn with_flat_replay(self) -> Result<(Self, Vec<ContextBlock>)> {
+        let blocks = self
+            .replay
+            .as_ref()
+            .ok_or_else(invalid)?
+            .body
+            .blocks()
+            .to_vec();
+        Ok((self, blocks))
     }
 
     /// Appends only new accounted rows to the original typed base. The renderer
