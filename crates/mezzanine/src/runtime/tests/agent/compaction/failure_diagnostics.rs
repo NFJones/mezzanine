@@ -333,6 +333,93 @@ fn retained_steering_keeps_its_owner_while_project_trust_is_pending() {
     assert_eq!(dispatch.steering_receipts, vec![receipt]);
 }
 
+/// Capacity refusal must preserve the original queue without entering submit
+/// hooks. An explicit later admission transfers the same ordered receipts.
+#[test]
+fn retained_steering_waits_for_history_capacity_before_submit_hooks() {
+    let (mut service, _, _) = queued_source(true);
+    let primary = service.session.layout_owner_client_id().unwrap().clone();
+    let mut layers = service.config_layers().to_vec();
+    layers[0].text.push_str("\n[hooks.capacity_observer]\nevent = 'user_prompt_submit'\nprogram = '/bin/true'\non_failure = 'warn'\n");
+    service.replace_config_layers(layers).unwrap();
+    service.use_hook_effect_adapter();
+    for prompt in ["first retained input", "second retained input"] {
+        let accepted = service
+            .execute_agent_shell_command(&primary, prompt)
+            .unwrap();
+        assert!(
+            accepted.contains("\"command\":\"compacting\""),
+            "{accepted}"
+        );
+    }
+    let original = service.take_agent_compaction_steering("%1");
+    assert_eq!(original.len(), 2);
+    let receipts: Vec<_> = original.iter().map(|entry| entry.receipt.clone()).collect();
+    service.restore_agent_compaction_steering("%1", original);
+    service.cancel_current_agent_compaction_task("%1");
+
+    service.use_agent_source_preparation_adapter();
+    let mut slots: Vec<_> = (0..8)
+        .map(|_| service.reserve_agent_source_preparation().unwrap())
+        .collect();
+
+    assert!(!service.resume_agent_compaction_steering("%1").unwrap());
+    let diagnostic = visible(&service).replace('│', "");
+    assert!(
+        diagnostic.contains("agentsourcepreparationcapacityunavailable"),
+        "{}",
+        diagnostic
+            .chars()
+            .rev()
+            .take(360)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<String>()
+    );
+    assert!(!service.agent_command_is_active("%1"));
+    assert!(
+        service
+            .take_pending_agent_prompt_history_for_tests()
+            .is_empty()
+    );
+    assert!(
+        service
+            .drain_program_hook_transition()
+            .side_effects
+            .is_empty()
+    );
+    let held = service.take_agent_compaction_steering("%1");
+    assert_eq!(
+        held.iter().map(|entry| &entry.receipt).collect::<Vec<_>>(),
+        receipts.iter().collect::<Vec<_>>()
+    );
+    service.restore_agent_compaction_steering("%1", held);
+
+    drop(slots.pop().unwrap());
+    assert!(
+        service
+            .take_pending_agent_prompt_history_for_tests()
+            .is_empty()
+    );
+    assert!(service.resume_agent_compaction_steering("%1").unwrap());
+    assert!(!service.resume_agent_compaction_steering("%1").unwrap());
+    let dispatches = service.take_pending_agent_prompt_history_for_tests();
+    let [dispatch] = dispatches.as_slice() else {
+        panic!("expected one history dispatch, got {}", dispatches.len());
+    };
+    assert_eq!(dispatch.steering_receipts, receipts);
+    assert_eq!(
+        dispatch.prompt,
+        "first retained input\n\nsecond retained input"
+    );
+    assert_eq!(
+        service.drain_program_hook_transition().side_effects.len(),
+        1
+    );
+    assert!(service.reserve_agent_source_preparation().is_err());
+}
+
 #[test]
 fn retained_steering_keeps_its_owner_when_project_overlay_is_refused() {
     let (mut service, store, _) = queued_source(true);
