@@ -400,31 +400,28 @@ impl RuntimeSessionService {
                 ),
             );
         }
-        let instruction_files = self
-            .pane_agent_instruction_files(pane_id)
-            .map(<[_]>::to_vec);
-        if let Some(instruction_files) = instruction_files.as_deref()
-            && instruction_files.iter().any(|file| file.truncated)
-        {
+        if let Some(instruction_files) = self.pane_agent_instruction_files(pane_id) {
             let truncated_paths: Vec<&str> = instruction_files
                 .iter()
                 .filter(|file| file.truncated)
                 .map(|file| file.path.as_str())
                 .collect();
-            let _ = self.append_lifecycle_event(
-                EventKind::Diagnostic,
+            let diagnostic = (!truncated_paths.is_empty()).then(|| {
                 format!(
                     r#"{{"pane_id":"{}","kind":"instruction_truncated","paths":{},"message":"project instruction content was truncated to the configured byte limit"}}"#,
                     json_escape(pane_id),
                     serde_json::to_string(&truncated_paths).unwrap_or_else(|_| "[]".to_string()),
-                ),
-            );
-        }
-        if let Some(instruction_files) = instruction_files.as_deref() {
+                )
+            });
             let block = project_guidance_context_block(
                 instruction_files,
                 self.agent_instruction_context_max_bytes(),
-            )?;
+            );
+            // Report discovery truncation even when rendering rejects the source.
+            if let Some(payload) = diagnostic {
+                let _ = self.append_lifecycle_event(EventKind::Diagnostic, payload);
+            }
+            let block = block?;
             if block.placement == mez_agent::ContextPlacement::StablePrefix {
                 stable_sources.push((
                     mez_agent::context_placement_insertion_index(&blocks, block.placement),

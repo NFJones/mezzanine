@@ -209,6 +209,93 @@ fn runtime_project_guidance_includes_every_discovered_scope() {
     }
 }
 
+/// A discovery truncation diagnostic belongs to the selected snapshot even
+/// when invalid scope metadata prevents the prepared prompt from being adopted.
+#[test]
+fn runtime_prepared_prompt_reports_instruction_truncation_before_refusal() {
+    use crate::protocol::event::EventAudience;
+
+    for invalid_scope in [false, true] {
+        let mut service = test_runtime_service();
+        let primary = service
+            .attach_primary("guidance-primary", true, Size::new(80, 24).unwrap(), 120)
+            .unwrap();
+        service
+            .agent_shell_store_mut()
+            .enter_or_resume("%1")
+            .unwrap();
+        let mut file = project_instruction("Keep this visible guidance.");
+        file.truncated = true;
+        file.bytes += 100;
+        if invalid_scope {
+            file.scope_root.clear();
+        }
+        service.set_pane_agent_instruction_files("%1", vec![file]);
+        service
+            .begin_agent_prompt_history_preparation(primary, "%1", "prepared guidance prompt")
+            .unwrap();
+        let mut dispatch = service
+            .take_pending_agent_prompt_history_for_tests()
+            .pop()
+            .unwrap();
+        assert!(service.claim_agent_prompt_history_preparation(&dispatch));
+        let history = crate::runtime::control::execute_runtime_agent_prompt_history_work(
+            std::mem::take(&mut dispatch.history_work),
+        )
+        .unwrap();
+        let result = service.complete_agent_prompt_history_preparation(&dispatch, Ok(history));
+        let diagnostics = service
+            .event_log()
+            .unwrap()
+            .replay_for(&EventAudience::AllPrimaries)
+            .into_iter()
+            .filter(|event| event.payload.contains(r#""kind":"instruction_truncated""#))
+            .map(|event| serde_json::from_str::<serde_json::Value>(&event.payload).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            diagnostics,
+            [serde_json::json!({
+                "kind": "instruction_truncated",
+                "pane_id": "%1",
+                "paths": ["/repo/AGENTS.md"],
+                "message": "project instruction content was truncated to the configured byte limit",
+            })]
+        );
+        if invalid_scope {
+            let error = result.unwrap_err();
+            assert!(
+                error.message().contains("project instruction scope"),
+                "{error}"
+            );
+            assert!(service.agent_turn_ledger().turns().is_empty());
+            assert!(service.pending_agent_provider_tasks().is_empty());
+        } else {
+            assert!(result.unwrap());
+            let context = service.agent_turn_contexts().values().next().unwrap();
+            let blocks = context.blocks();
+            let guidance = blocks
+                .iter()
+                .position(|block| block.source == ContextSourceKind::ProjectGuidance)
+                .unwrap();
+            let prompt = blocks
+                .iter()
+                .position(|block| block.content == "prepared guidance prompt")
+                .unwrap();
+            assert!(guidance < prompt);
+            assert!(
+                blocks[guidance]
+                    .content
+                    .contains("Keep this visible guidance.")
+            );
+            assert!(
+                blocks[guidance]
+                    .content
+                    .contains("Some instruction content is truncated or omitted")
+            );
+        }
+    }
+}
+
 /// Two alternative discoveries from one identical pre-request context must
 /// receive distinct cache identities. Looking for a removed stable system slot
 /// produces the same absent fingerprint for both and cannot qualify the data.
