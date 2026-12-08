@@ -430,7 +430,7 @@ async fn write_response(socket: &mut tokio::net::TcpStream) {
     ).as_bytes()).await.unwrap();
 }
 
-async fn read_request(socket: &mut tokio::net::TcpStream) {
+pub(super) async fn read_request(socket: &mut tokio::net::TcpStream) {
     let mut bytes = Vec::new();
     loop {
         let mut chunk = [0; 4096];

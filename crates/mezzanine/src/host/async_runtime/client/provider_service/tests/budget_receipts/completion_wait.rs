@@ -1934,6 +1934,177 @@ fn spawn_completion_actor(
     )
 }
 
+/// Issue a real accounted response under enabled audit, but leave its exact
+/// bookkeeping offer unissued until the other pane's worker has been reaped.
+async fn prepare_budget_audit_sibling(
+    service: &mut RuntimeSessionService,
+    primary: &mez_core::ids::ClientId,
+    member: &BudgetMembership,
+    usage: &TokenUsageStore,
+    audit: &std::path::Path,
+) -> (
+    RuntimeSideEffect,
+    crate::storage::transcript::AgentTranscriptStore,
+    BudgetMembership,
+) {
+    service.use_provider_settlement_effect_adapter();
+    let pane = service
+        .split_pane_with_process(
+            primary,
+            mez_mux::layout::SplitDirection::Vertical,
+            Some("cat >/dev/null"),
+        )
+        .unwrap()
+        .pane_id
+        .to_string();
+    let conversation = service
+        .agent_shell_store_mut()
+        .enter_or_resume(&pane)
+        .unwrap()
+        .session_id
+        .clone();
+    service
+        .execute_agent_shell_command(primary, "complete unaffected sibling")
+        .unwrap();
+    service.cancel_agent_session_title_task(&conversation);
+    service
+        .execute_terminal_command(primary, "select-pane -t %1")
+        .unwrap();
+    let task = service
+        .pending_agent_provider_tasks()
+        .into_iter()
+        .find(|task| task.pane_id == pane)
+        .unwrap();
+    let turn = task.turn_id;
+    let agent = AgentId::opaque(task.agent_id).unwrap();
+    let work = service.prepare_agent_provider_work(&turn).unwrap();
+    let prepared = RuntimeSessionService::execute_agent_provider_preparation(work).await;
+    service.apply_agent_provider_preparation(prepared).unwrap();
+    let mut dispatch = service
+        .claim_configured_agent_provider_task(&agent, &turn)
+        .unwrap()
+        .unwrap();
+    let sibling = dispatch.budget_owner.as_ref().unwrap().member.clone();
+    assert_eq!(sibling.namespace, member.namespace);
+    assert_ne!(sibling.root, member.root);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    dispatch.provider = crate::runtime::RuntimeAgentProviderDispatchProvider::OpenAiCompatible(
+        OpenAiCompatibleChatCompletionsProvider::without_auth(ReqwestProviderHttpTransport)
+            .unwrap()
+            .with_provider_id("local-chat")
+            .unwrap()
+            .with_streaming_options_for_test(false)
+            .unwrap()
+            .with_endpoint(format!("http://{}/v1", listener.local_addr().unwrap())),
+    );
+    service
+        .record_claimed_agent_provider_task(&dispatch, 7, 30_000)
+        .unwrap();
+    dispatch.claim_generation = 7;
+    service.record_transferred_provider_budget_root(
+        turn.clone(),
+        dispatch.claim_generation,
+        (
+            sibling.namespace.as_str().into(),
+            sibling.root.as_str().into(),
+        ),
+        None,
+    );
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
+    let pending = PendingProviderWireObservations::default();
+    let execute = execute_runtime_agent_provider_dispatch(dispatch, None, sender, pending.clone());
+    let serve = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        super::inference_stop::read_request(&mut socket).await;
+        let content = serde_json::json!({"rationale":"fixture", "actions":[{
+            "type":"say", "status":"final", "text":"healthy sibling completed", "content_type":"text/plain; charset=utf-8"
+        }]}).to_string();
+        let body = serde_json::json!({"id":"sibling-completion", "choices":[{"index":0,"message":{"role":"assistant","content":content},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}).to_string();
+        socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await?;
+        Ok::<(), MezError>(())
+    };
+    let observe = async {
+        let observation = receiver
+            .recv()
+            .await
+            .ok_or_else(|| MezError::invalid_state("sibling produced no wire observation"))?;
+        pending.checkpoint(&observation).await?;
+        let id = observation.request_id.clone();
+        service.apply_provider_wire_request_observation(observation)?;
+        pending.acknowledge(&id);
+        Ok::<(), MezError>(())
+    };
+    let (outcome, (), ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(Box::pin(execute), serve, observe)
+    })
+    .await
+    .expect("the original sibling request did not complete")
+    .expect("sibling exchange failed");
+    let RuntimeAgentProviderWorkerOutcome::Execution(execution) = outcome else {
+        panic!("expected one original sibling execution");
+    };
+    assert_eq!(
+        execution.terminal_state,
+        mez_agent::AgentTurnState::Completed
+    );
+    assert!(receiver.try_recv().is_err() && pending.snapshot().is_empty());
+    assert_eq!(
+        usage.budget_account(&sibling.root).unwrap().known,
+        UsageTotals {
+            input: 2,
+            output: 1
+        }
+    );
+    assert!(service.settle_provider_execution_usage(&agent, &turn, 7, &execution));
+    assert!(
+        service
+            .apply_accounted_provider_completed_event(&agent, &turn, *execution)
+            .await
+            .unwrap()
+    );
+    let records = std::fs::read_to_string(audit).unwrap();
+    assert_eq!(
+        records
+            .lines()
+            .filter(|line| line.contains("provider_request")
+                && line.contains(&turn)
+                && line.contains("succeeded"))
+            .count(),
+        1
+    );
+    let [effect]: [_; 1] = service
+        .drain_provider_settlement_transition()
+        .side_effects
+        .try_into()
+        .expect("only the original sibling persistence offer");
+    assert!(
+        matches!(&effect, RuntimeSideEffect::SettleAgentProviderPersistence { work } if work.turn.turn_id == turn && work.turn.conversation_id == conversation && work.bookkeeping_read.is_some())
+    );
+    let store = service.agent_transcript_store().unwrap().clone();
+    let held = ExternalRefusalSiblingArchive {
+        store: store.clone(),
+        conversation,
+        turn,
+    };
+    assert!(
+        !held.has_original_response().unwrap(),
+        "the held offer must not already be durable"
+    );
+    (effect, store, sibling)
+}
+
+fn budget_receipts_for_root(store: &TokenUsageStore, member: &BudgetMembership) -> i64 {
+    rusqlite::Connection::open(store.path())
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM budget_receipts r JOIN budget_attempts a ON a.id = r.attempt WHERE a.root = ?1",
+            [member.root.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
 async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
     // Share the policy and real worker setup with the budget-only control.
     let refuse_mcp_audit = mode == CompletionCase::McpRequiredAuditRefusal;
@@ -2294,10 +2465,24 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
         .unwrap()
         .id
         .clone();
-    let mut independent_title = matches!(
-        mode,
-        CompletionCase::NativeClaimBeforeRecross | CompletionCase::McpBeforeRecross
-    )
+    let (sibling, sibling_member) = if refuse_mcp_audit {
+        let (effect, archive, sibling_member) = Box::pin(prepare_budget_audit_sibling(
+            &mut service,
+            &primary,
+            &member,
+            &store,
+            &root.0.as_ref().unwrap().join("completion-audit.jsonl"),
+        ))
+        .await;
+        (Some((effect, archive)), Some(sibling_member))
+    } else {
+        (None, None)
+    };
+    let mut independent_title = (!refuse_mcp_audit
+        && matches!(
+            mode,
+            CompletionCase::NativeClaimBeforeRecross | CompletionCase::McpBeforeRecross
+        ))
     .then(|| queue_independent_title(&mut service, &primary));
     let turn = dispatch.turn.turn_id.clone();
     let audit_refusal_archive = refuse_mcp_audit.then(|| {
@@ -2506,7 +2691,14 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
             if store.budget_account(&member.root).unwrap().known != (UsageTotals { input: 11, output: 3 }) {
                 return Err("original expense not settled before completion hold".to_owned());
             }
-            if rows(&store, "budget_receipts") != 2 || !handle.agent_turn_is_running(&turn).await.unwrap() {
+            let expected_total = if let Some(sibling) = &sibling_member {
+                assert_eq!(budget_receipts_for_root(&store, &member), 2);
+                assert_eq!(budget_receipts_for_root(&store, sibling), 2);
+                4
+            } else {
+                2
+            };
+            if rows(&store, "budget_receipts") != expected_total || !handle.agent_turn_is_running(&turn).await.unwrap() {
                 return Err("original terminal receipt or claim missing".to_owned());
             }
             if let Some(operation) = pending_policy {
@@ -3262,9 +3454,15 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
                         }
                         let late_key = (turn.clone(), action.clone(), dispatch.attempt.clone());
                         let custody = dispatch.budget_custody.clone();
-                        worker_ownership::spawn_owned_external_agent_worker(
-                            &mut native_workers, &mut native_owners, handle.clone(), dispatch,
-                        );
+                        let seeded = if refuse_mcp_audit {
+                            assert!(custody.is_some());
+                            Some(Box::pin(seed_external_worker_for_tests(&handle, dispatch)).await)
+                        } else {
+                            worker_ownership::spawn_owned_external_agent_worker(
+                                &mut native_workers, &mut native_owners, handle.clone(), dispatch,
+                            );
+                            None
+                        };
                         if stdio_mcp && stop_mcp_before_response {
                             let calls = counter.with_file_name("stdio-calls");
                             Box::pin(async {
@@ -3297,7 +3495,9 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
                                         handle.execute_agent_shell_command(primary.clone(), "/stop".into()).await.unwrap();
                                     }
                                     handle.execute_terminal_command(primary.clone(), "list-panes".into()).await.unwrap();
-                                    Box::pin(settle_independent_title(&handle, &drains, &member, independent_title.take().unwrap())).await;
+                                    if let Some(title) = independent_title.take() {
+                                        Box::pin(settle_independent_title(&handle, &drains, &member, title)).await;
+                                    }
                                 }
                             }).await;
                             if !stop_mcp_before_response {
@@ -3346,6 +3546,20 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
                             }).await;
                             gate.1.notify_one();
                         }
+                        if let Some(seed) = seeded {
+                            Box::pin(reap_seeded_external_worker_for_tests(
+                                &handle, std::future::ready(seed), sibling,
+                            )).await.map_err(|error| error.to_string())?;
+                            assert!(accepted_external_result.lock().unwrap().is_none(), "refusal is not acceptance");
+                            let (state, ownership) = handle.provider_turn_state_and_ownership_for_tests(&turn).await.unwrap();
+                            assert!(state.is_some(), "the original turn must still be observable before Stop");
+                            assert_eq!(ownership, (false, false), "refusal must not queue or claim a continuation even under budget hold");
+                            assert!(!handle.complete_joined_budget_external_action(late_key.clone(), custody.unwrap()).await.unwrap(), "duplicate delivery cannot qualify again");
+                            assert!(handle.claim_approved_external_action(turn.clone(), action.clone()).await.unwrap().is_none());
+                            assert_eq!(handle.lifecycle_state().await.unwrap(), RuntimeLifecycleState::Running);
+                            late_external_key = Some(late_key);
+                            return Ok(published);
+                        }
                         let result = tokio::time::timeout(Duration::from_secs(8), native_workers.join_next_with_id()).await
                             .map_err(|_| "original external monitor did not finish".to_owned())?.unwrap();
                         if archive_before_stdio {
@@ -3384,18 +3598,6 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
                             assert_eq!(handle.detached_external_receipt_for_tests(late_key.clone(), root).await.unwrap(), None);
                         } else {
                             record_owned_agent_provider_worker(result, &handle, &mut report, &mut native_owners, &drains).await.map_err(|error| error.to_string())?;
-                        }
-                        if refuse_mcp_audit {
-                            assert!(native_owners.is_empty(), "refusal must not leave a delivery worker to retry");
-                            assert!(accepted_external_result.lock().unwrap().is_none(), "refusal is not acceptance");
-                            let (state, ownership) = handle.provider_turn_state_and_ownership_for_tests(&turn).await.unwrap();
-                            assert!(state.is_some(), "the original turn must still be observable before Stop");
-                            assert_eq!(ownership, (false, false), "refusal must not queue or claim a continuation even under budget hold");
-                            assert!(!handle.complete_joined_budget_external_action(late_key.clone(), custody.unwrap()).await.unwrap(), "duplicate delivery cannot qualify again");
-                            assert!(handle.claim_approved_external_action(turn.clone(), action.clone()).await.unwrap().is_none());
-                            assert_eq!(handle.lifecycle_state().await.unwrap(), RuntimeLifecycleState::Running);
-                            late_external_key = Some(late_key);
-                            return Ok(published);
                         }
                         if stdio_mcp && !archive_before_stdio {
                             let custody = custody.as_ref().unwrap();
@@ -3856,6 +4058,14 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
         assert!(!exit.service.agent_provider_task_is_pending(&key.0));
     }
     let known = store.budget_account(&member.root).unwrap().known;
+    let final_sibling_accounting = sibling_member.as_ref().map(|sibling| {
+        (
+            store.budget_account(&sibling.root).unwrap().known,
+            budget_receipts_for_root(&store, &member),
+            budget_receipts_for_root(&store, sibling),
+            rows(&store, "budget_receipts"),
+        )
+    });
     let effects = std::fs::read(&counter).unwrap_or_default();
     let stdio_calls =
         stdio_mcp.then(|| std::fs::read(root.0.as_ref().unwrap().join("stdio-calls")));
@@ -4027,6 +4237,21 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
             output: 3
         }
     );
+    if let Some((sibling_usage, original_receipts, sibling_receipts, total_receipts)) =
+        final_sibling_accounting
+    {
+        assert_eq!(
+            sibling_usage,
+            UsageTotals {
+                input: 2,
+                output: 1
+            }
+        );
+        assert_eq!(
+            (original_receipts, sibling_receipts, total_receipts),
+            (2, 2, 4)
+        );
+    }
     assert_eq!(outstanding, 0);
     if let Some(calls) = stdio_calls {
         assert_eq!(

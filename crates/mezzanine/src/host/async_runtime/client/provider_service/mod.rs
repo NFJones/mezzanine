@@ -3336,6 +3336,62 @@ pub(crate) async fn reap_ordinary_external_worker_for_tests(
         crate::storage::transcript::AgentTranscriptStore,
     )>,
 ) -> Result<()> {
+    assert!(dispatch.budget_custody.is_none());
+    reap_seeded_external_worker_for_tests(
+        handle,
+        seed_external_worker_for_tests(handle, dispatch),
+        sibling,
+    )
+    .await
+}
+
+/// Spawn once into the real driver's work state. A fixture may hold delivery
+/// before starting supervision, but must never join or move the worker out.
+#[cfg(test)]
+async fn seed_external_worker_for_tests(
+    handle: &AsyncRuntimeSessionHandle,
+    dispatch: RuntimeApprovedExternalActionDispatch,
+) -> (
+    AgentProviderServiceRetirement,
+    tokio::sync::oneshot::Receiver<()>,
+) {
+    let retirement = AgentProviderServiceRetirement::new(handle.clone());
+    let work = retirement.work();
+    let (reaped, observed) = tokio::sync::oneshot::channel();
+    {
+        let mut state = work.state.lock().await;
+        let ProviderServiceState {
+            workers,
+            owners,
+            seeded_workers_reaped,
+            ..
+        } = &mut *state;
+        worker_ownership::spawn_owned_external_agent_worker(
+            workers,
+            owners,
+            handle.clone(),
+            dispatch,
+        );
+        assert_eq!(workers.len(), 1);
+        *seeded_workers_reaped = Some(reaped);
+    }
+    (retirement, observed)
+}
+
+#[cfg(test)]
+async fn reap_seeded_external_worker_for_tests(
+    handle: &AsyncRuntimeSessionHandle,
+    seed: impl Future<
+        Output = (
+            AgentProviderServiceRetirement,
+            tokio::sync::oneshot::Receiver<()>,
+        ),
+    >,
+    sibling: Option<(
+        RuntimeSideEffect,
+        crate::storage::transcript::AgentTranscriptStore,
+    )>,
+) -> Result<()> {
     use crate::control::ControlConnectionState;
     use crate::host::async_runtime::{
         AsyncRuntimeControlConnectionConfig, AsyncRuntimeService, AsyncRuntimeServiceExit,
@@ -3362,27 +3418,10 @@ pub(crate) async fn reap_ordinary_external_worker_for_tests(
                 "MCP refusal control initialization failed",
             ));
         }
-        assert!(dispatch.budget_custody.is_none());
-        let retirement = AgentProviderServiceRetirement::new(handle.clone());
+        // Ordinary delivery can reach the actor without the driver's join.
+        // Poll its seed only after the control connection is established.
+        let (retirement, observed) = seed.await;
         let work = retirement.work();
-        let (reaped, observed) = tokio::sync::oneshot::channel();
-        {
-            let mut state = work.state.lock().await;
-            let ProviderServiceState {
-                workers,
-                owners,
-                seeded_workers_reaped,
-                ..
-            } = &mut *state;
-            worker_ownership::spawn_owned_external_agent_worker(
-                workers,
-                owners,
-                handle.clone(),
-                dispatch,
-            );
-            assert_eq!(workers.len(), 1);
-            *seeded_workers_reaped = Some(reaped);
-        }
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let (exited, mut driver_exited) = tokio::sync::oneshot::channel();
         let driver_handle = handle.clone();
