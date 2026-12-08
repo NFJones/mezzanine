@@ -265,17 +265,18 @@ pub(crate) fn execute_runtime_agent_history_epoch_work(
     work: RuntimeAgentHistoryEpochWork,
 ) -> Result<RuntimeAgentTranscriptContext> {
     work.validate_pending_capture()?;
-    let (snapshot, mut history) = work.store.conversation_replay_projection_with_frontier(
+    let (snapshot, mut history) = work.store.conversation_replay_projection_with_owner(
         &work.inputs.conversation_id,
         work.inputs.pending_entries.entries(),
         work.inputs.ephemeral_source_entries,
         |epoch| runtime_agent_history_read(&work.inputs, epoch),
-        |snapshot| {
-            let mut history = runtime_agent_history_epoch_from_snapshot(
+        |snapshot, owner| {
+            let mut history = runtime_agent_history_epoch_from_checked_source(
                 work.inputs.clone(),
                 snapshot.epoch.clone(),
-                snapshot.view.logical.as_slice(),
+                Cow::Borrowed(snapshot.view.logical.as_slice()),
                 Some(snapshot),
+                owner,
             );
             let records = history.records.committed_row_records(snapshot)?;
             work.freeze_pinned_prefix(snapshot, &mut history)?;
@@ -405,16 +406,33 @@ pub(in crate::runtime) fn runtime_agent_history_epoch_from_snapshot<'a>(
     entries: impl Into<Cow<'a, [TranscriptEntry]>>,
     accounting: Option<&crate::storage::transcript::ConversationReplaySnapshot>,
 ) -> RuntimeAgentTranscriptContext {
-    let entries = entries.into();
+    runtime_agent_history_epoch_from_checked_source(inputs, epoch, entries.into(), accounting, None)
+}
+
+fn runtime_agent_history_epoch_from_checked_source(
+    inputs: RuntimeAgentHistoryEpochInputs,
+    epoch: Option<crate::storage::transcript::AgentCompactionEpoch>,
+    entries: Cow<'_, [TranscriptEntry]>,
+    accounting: Option<&crate::storage::transcript::ConversationReplaySnapshot>,
+    owner: Option<mez_agent::ReplayEpochContext>,
+) -> RuntimeAgentTranscriptContext {
     if let Some(accounting) = accounting
         && let Some(snapshot) = accounting.replay.as_ref()
     {
         let projection = (|| -> Result<(RuntimeContextRecords, Vec<ContextBlock>)> {
             let rendered = project_typed_replay_arrivals(&inputs, &entries, accounting, snapshot)?;
-            let mut records = RuntimeContextRecords::from_replay_snapshot(
-                &inputs.conversation_id,
-                snapshot.clone(),
-            )?;
+            let mut records = if let Some(owner) = owner {
+                RuntimeContextRecords::from_restored_replay_snapshot(
+                    &inputs.conversation_id,
+                    snapshot.clone(),
+                    owner,
+                )?
+            } else {
+                RuntimeContextRecords::from_replay_snapshot(
+                    &inputs.conversation_id,
+                    snapshot.clone(),
+                )?
+            };
             let blocks = match records.try_append_replay_arrivals(
                 rendered.blocks,
                 &rendered.records,

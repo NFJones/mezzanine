@@ -117,6 +117,27 @@ impl RuntimeContextRecords {
         )
     }
 
+    /// Reuses the fresh canonical restore paired with this snapshot by the store.
+    pub(super) fn from_restored_replay_snapshot(
+        conversation_id: &str,
+        snapshot: crate::storage::transcript::replay_epoch::ReplayEpochSnapshot,
+        owner: mez_agent::ReplayEpochContext,
+    ) -> Result<Self> {
+        let conversation = mez_agent::ReplayConversationId::new(conversation_id)?;
+        if owner.conversation_id() != &conversation || snapshot.conversation_id() != conversation_id
+        {
+            return Err(invalid());
+        }
+        let stable_records = snapshot.checkpoint().stable_records().to_vec();
+        let mut records = Self::records_from_replay_owner(
+            conversation,
+            owner,
+            Some(std::sync::Arc::new(snapshot)),
+        )?;
+        records.replay.as_mut().ok_or_else(invalid)?.stable_records = stable_records;
+        Ok(records)
+    }
+
     /// Composes a checked pure checkpoint with optional original durable source.
     /// Descriptive NoStore state remains distinct from a publication receipt.
     pub(super) fn from_replay_checkpoint(

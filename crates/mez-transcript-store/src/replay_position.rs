@@ -162,6 +162,32 @@ impl AgentTranscriptStore {
     where
         E: From<TranscriptStoreError>,
     {
+        self.conversation_replay_projection_with_owner(
+            conversation_id,
+            pending,
+            frontier,
+            select,
+            |snapshot, _| project(snapshot),
+        )
+    }
+
+    /// Also moves the fresh typed restore from this read into the pure projection.
+    /// It carries no prior live owner, and is never retained by the snapshot.
+    pub fn conversation_replay_projection_with_owner<T, E>(
+        &self,
+        conversation_id: &str,
+        pending: &[mez_agent::TranscriptEntry],
+        frontier: Option<u64>,
+        select: impl FnOnce(Option<&AgentCompactionEpoch>) -> Option<(ConversationTranscriptRead, bool)>,
+        project: impl FnOnce(
+            &ConversationReplaySnapshot,
+            Option<mez_agent::ReplayEpochContext>,
+        )
+            -> std::result::Result<(T, Vec<(u64, mez_agent::ContextBlockRecord)>), E>,
+    ) -> std::result::Result<(ConversationReplaySnapshot, T), E>
+    where
+        E: From<TranscriptStoreError>,
+    {
         self.conversation_source_projection(
             conversation_id,
             pending,
@@ -171,7 +197,7 @@ impl AgentTranscriptStore {
                 fork: None,
             },
             select,
-            |snapshot, _| project(snapshot),
+            |snapshot, _, owner| project(snapshot, owner),
         )
     }
 
@@ -202,7 +228,7 @@ impl AgentTranscriptStore {
                 fork: None,
             },
             select,
-            |snapshot, _| project(snapshot),
+            |snapshot, _, _| project(snapshot),
         )
     }
 
@@ -234,7 +260,7 @@ impl AgentTranscriptStore {
                 fork: Some(legacy_frontier),
             },
             select,
-            project,
+            |snapshot, rows, _| project(snapshot, rows),
         )
     }
 
@@ -247,6 +273,7 @@ impl AgentTranscriptStore {
         project: impl FnOnce(
             &ConversationReplaySnapshot,
             &[mez_agent::TranscriptEntry],
+            Option<mez_agent::ReplayEpochContext>,
         )
             -> std::result::Result<(T, Vec<(u64, mez_agent::ContextBlockRecord)>), E>,
     ) -> std::result::Result<(ConversationReplaySnapshot, T), E>
@@ -261,7 +288,9 @@ impl AgentTranscriptStore {
         if self.recover_accounted_appends_for_replay_locked(conversation_id, &lease)? {
             checked_legacy = None;
         }
-        let mut replay = self.replay_epoch_snapshot_locked(conversation_id)?;
+        let (mut replay, owner) = self
+            .replay_epoch_snapshot_with_owner_locked(conversation_id)?
+            .unzip();
         let frontier = frontiers
             .frozen
             .or_else(|| replay.is_none().then_some(frontiers.legacy).flatten());
@@ -385,7 +414,7 @@ impl AgentTranscriptStore {
         } else {
             Vec::new()
         };
-        let (value, records) = project(&snapshot, &fork_rows)?;
+        let (value, records) = project(&snapshot, &fork_rows, owner)?;
         self.save_rendered_row_records_locked(conversation_id, &snapshot, &records)?;
         Ok((snapshot, value))
     }

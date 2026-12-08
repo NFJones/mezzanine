@@ -1170,6 +1170,16 @@ impl AgentTranscriptStore {
         &self,
         conversation_id: &str,
     ) -> Result<Option<ReplayEpochSnapshot>> {
+        Ok(self
+            .replay_epoch_snapshot_with_owner_locked(conversation_id)?
+            .map(|(snapshot, _)| snapshot))
+    }
+
+    /// Retains the fresh canonical restore for the projection of this same read.
+    pub(super) fn replay_epoch_snapshot_with_owner_locked(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Option<(ReplayEpochSnapshot, ReplayEpochContext)>> {
         let Some(bytes) = self.read_replay_manifest_bytes(conversation_id)? else {
             return Ok(None);
         };
@@ -1202,7 +1212,7 @@ impl AgentTranscriptStore {
             .map_err(context_error)?;
         self.require_compaction_epoch_locked(conversation_id)?;
         sync_directory(&directory)?;
-        Ok(Some(ReplayEpochSnapshot {
+        let snapshot = ReplayEpochSnapshot {
             root: self.root.clone(),
             conversation_id: conversation_id.to_owned(),
             identity: envelope.identity(),
@@ -1225,7 +1235,8 @@ impl AgentTranscriptStore {
             legacy_interruptions: envelope.manifest.legacy_interruptions.clone(),
             archive_cut: envelope.manifest.archive_cut.clone(),
             execution_sources: BTreeMap::new(),
-        }))
+        };
+        Ok(Some((snapshot, owner)))
     }
 
     /// Qualifies late original rows without selecting their covered source for
