@@ -654,7 +654,17 @@ pub(super) async fn next_completion(actor: &mut AsyncRuntimeSessionActor) -> Asy
 /// A completed MCP exchange must not be repeated to recover its archive receipt.
 #[test]
 fn ordinary_mcp_completion_recovers_original_archive_receipt() {
-    let mut body = heap_pinned_mcp_receipt_case();
+    run_mcp_receipt_case(false);
+}
+
+/// Recovery belongs to the original archive, not to the pane's current binding.
+#[test]
+fn ordinary_mcp_receipt_recovery_preserves_original_archive_after_rebind() {
+    run_mcp_receipt_case(true);
+}
+
+fn run_mcp_receipt_case(rebind: bool) {
+    let mut body = heap_pinned_mcp_receipt_case(rebind);
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -663,11 +673,13 @@ fn ordinary_mcp_completion_recovers_original_archive_receipt() {
 }
 
 #[inline(never)]
-fn heap_pinned_mcp_receipt_case() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> {
-    Box::pin(mcp_receipt_case())
+fn heap_pinned_mcp_receipt_case(
+    rebind: bool,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> {
+    Box::pin(mcp_receipt_case(rebind))
 }
 
-async fn mcp_receipt_case() {
+async fn mcp_receipt_case(rebind: bool) {
     use crate::host::async_runtime::{
         AsyncRuntimeSideEffectServiceConfig, run_async_persistence_side_effect_service,
     };
@@ -806,6 +818,21 @@ async fn mcp_receipt_case() {
     assert!(actor.service.pending_agent_provider_tasks().is_empty());
     assert_eq!(calls(), 1);
 
+    let replacement = "mcp-receipt-replacement";
+    assert_ne!(cid, replacement);
+    if rebind {
+        let (reply, rebound) = tokio::sync::oneshot::channel();
+        Box::pin(
+            actor.handle_request(AsyncRuntimeRequest::ReplacePersistenceBindingForTests {
+                pane: turn.pane_id.clone(),
+                conversation: replacement.into(),
+                reply,
+            }),
+        )
+        .await;
+        rebound.await.unwrap().unwrap();
+    }
+
     fs::remove_dir(&staging).unwrap();
     let (reply, recovered) = tokio::sync::oneshot::channel();
     Box::pin(actor.handle_request(AsyncRuntimeRequest::RecoverClaimedTranscripts { reply })).await;
@@ -854,6 +881,33 @@ async fn mcp_receipt_case() {
                 .await
                 .unwrap()
         );
+        if rebind {
+            let offers = handle
+                .drain_agent_provider_dispatch_side_effects(64)
+                .await
+                .unwrap();
+            let provider_offers = offers
+                .into_iter()
+                .filter_map(|effect| match effect {
+                    RuntimeSideEffect::DispatchAgentProvider { agent_id, turn_id } => {
+                        Some((agent_id, turn_id))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let [(agent_id, turn_id)] = provider_offers.as_slice() else {
+                panic!("writer ACK must offer exactly one stale turn for retirement");
+            };
+            assert_eq!(agent_id.as_str(), turn.agent_id);
+            assert_eq!(turn_id, &turn.turn_id);
+            assert!(
+                handle
+                    .claim_configured_agent_provider_task(agent_id.clone(), turn_id.clone())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
         handle.shutdown().await.unwrap();
     };
     let ((), mut exit) = tokio::time::timeout(Duration::from_secs(8), async {
@@ -862,6 +916,16 @@ async fn mcp_receipt_case() {
     .await
     .expect("the original archive writer and actor must finish");
     let ready = exit.service.pending_agent_provider_tasks();
+    if rebind {
+        let bound = exit.service.agent_shell_store().get(&turn.pane_id).unwrap();
+        assert_eq!(bound.session_id, replacement);
+        assert!(bound.running_turn_id.is_none());
+        assert!(!store.transcript_path(replacement).unwrap().exists());
+        assert_eq!(
+            exit.service.provider_ownership_for_tests(&turn.turn_id),
+            (false, false)
+        );
+    }
     exit.service.terminate_all_pane_processes().unwrap();
     drop(exit);
     assert_eq!(
@@ -869,7 +933,11 @@ async fn mcp_receipt_case() {
             .iter()
             .map(|task| task.turn_id.as_str())
             .collect::<Vec<_>>(),
-        vec![turn.turn_id.as_str()]
+        if rebind {
+            Vec::new()
+        } else {
+            vec![turn.turn_id.as_str()]
+        }
     );
     assert!(store.pending_append_receipts().unwrap().is_empty());
     assert_eq!(store.inspect(cid).unwrap(), [prefix, suffix].concat());

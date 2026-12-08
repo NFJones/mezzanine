@@ -2075,13 +2075,16 @@ impl RuntimeSessionService {
             .filter_map(|turn_id| self.runtime_agent_provider_task(turn_id))
             .filter(|task| !self.agent_is_compacting(&task.pane_id))
             .filter(|task| {
-                self.agent_shell_store()
-                    .get(&task.pane_id)
-                    .is_none_or(|session| {
+                // The continuation depends on its admitted history, not the
+                // pane's current binding. After settlement the claim gate can
+                // retire a stale turn without preparing a provider request.
+                self.agent_turn_ledger()
+                    .turn(&task.turn_id)
+                    .is_some_and(|turn| {
                         !self.persistence.bookkeeping_pending_at(
-                            &session.session_id,
+                            &turn.conversation_id,
                             self.agent_turn_transcript_store(&task.turn_id).as_ref(),
-                        ) && !self.canonical_message_pending_for_conversation(&session.session_id)
+                        ) && !self.canonical_message_pending_for_conversation(&turn.conversation_id)
                     })
             })
             .filter(|task| {
