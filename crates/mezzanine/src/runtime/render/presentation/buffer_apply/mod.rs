@@ -1166,6 +1166,26 @@ impl RuntimeSessionService {
         ),
         text: &str,
     ) -> Result<()> {
+        if let Some((store, entry)) =
+            self.prepare_activity_rationale_projection(pane_id, execution, rows, text)?
+        {
+            self.persist_prepared_presentation(store, entry);
+        }
+        Ok(())
+    }
+
+    fn prepare_activity_rationale_projection(
+        &mut self,
+        pane_id: &str,
+        execution: &mez_agent::AgentTurnExecution,
+        rows: (
+            String,
+            Vec<String>,
+            Vec<String>,
+            Option<mez_core::presentation::PresentationEntry>,
+        ),
+        text: &str,
+    ) -> Result<Option<(AgentTranscriptStore, AgentPresentationEntry)>> {
         let encoded = self
             .activity_rationale_source(pane_id, execution, text)?
             .and_then(|source| source.encode().ok());
@@ -1178,13 +1198,12 @@ impl RuntimeSessionService {
                         crate::storage::transcript::activity::ACTIVITY_CONTENT_TYPE,
                     )
                 });
-        self.persist_streamed_presentation(
+        Ok(self.prepare_streamed_presentation(
             pane_id,
             rows.3,
             (vec![rows.0; rows.1.len()], rows.1, rows.2),
             Some(source),
-        );
-        Ok(())
+        ))
     }
 
     /// Persists accepted action components without repainting promoted rows.
@@ -1205,6 +1224,30 @@ impl RuntimeSessionService {
         ),
         source: (&str, &str),
     ) -> Result<()> {
+        if let Some((store, entry)) =
+            self.prepare_activity_action_projection(pane_id, execution, owner, rows, source)?
+        {
+            self.persist_prepared_presentation(store, entry);
+        }
+        Ok(())
+    }
+
+    fn prepare_activity_action_projection(
+        &mut self,
+        pane_id: &str,
+        execution: &mez_agent::AgentTurnExecution,
+        owner: (
+            usize,
+            crate::storage::transcript::activity::ActivityComponentKind,
+        ),
+        rows: (
+            String,
+            Vec<String>,
+            Vec<String>,
+            Option<mez_core::presentation::PresentationEntry>,
+        ),
+        source: (&str, &str),
+    ) -> Result<Option<(AgentTranscriptStore, AgentPresentationEntry)>> {
         let encoded = self
             .activity_action_source(pane_id, execution, owner.0, owner.1, source)?
             .and_then(|activity| activity.encode().ok());
@@ -1214,13 +1257,12 @@ impl RuntimeSessionService {
                 crate::storage::transcript::activity::ACTIVITY_CONTENT_TYPE,
             )
         });
-        self.persist_streamed_presentation(
+        Ok(self.prepare_streamed_presentation(
             pane_id,
             rows.3,
             (vec![rows.0; rows.1.len()], rows.1, rows.2),
             Some(source),
-        );
-        Ok(())
+        ))
     }
 
     /// Persists one durable user-visible agent presentation entry.

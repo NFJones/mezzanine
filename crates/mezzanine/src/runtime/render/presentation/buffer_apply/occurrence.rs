@@ -41,11 +41,32 @@ impl RuntimeSessionService {
         rows: (Vec<String>, Vec<String>, Vec<String>),
         source: Option<(&str, &str)>,
     ) {
+        if let Some((store, row)) = self.prepare_streamed_presentation(pane, entry, rows, source) {
+            self.persist_prepared_presentation(store, row);
+        }
+    }
+
+    /// Captures the original occurrence and row image without issuing a write.
+    pub(super) fn prepare_streamed_presentation(
+        &mut self,
+        pane: &str,
+        entry: Option<PresentationEntry>,
+        rows: (Vec<String>, Vec<String>, Vec<String>),
+        source: Option<(&str, &str)>,
+    ) -> Option<(AgentTranscriptStore, AgentPresentationEntry)> {
         let previous = self.presentation.occurrence_override.take();
         self.presentation.occurrence_override =
             entry.map(|entry| Box::new((pane.to_string(), entry)));
-        self.persist_agent_presentation_entry(pane, rows.0, rows.1, rows.2, String::new(), source);
+        let prepared = self.prepare_agent_presentation_entry(
+            pane,
+            rows.0,
+            rows.1,
+            rows.2,
+            String::new(),
+            source,
+        );
         self.presentation.occurrence_override = previous;
+        prepared
     }
 
     /// Feeds producer-delimited byte ranges without changing bytes or sampling.

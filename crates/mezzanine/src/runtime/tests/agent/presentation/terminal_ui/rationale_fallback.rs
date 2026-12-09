@@ -175,15 +175,37 @@ fn runtime_streaming_rationale_and_command_fallback_retains_only_rationale() {
 fn runtime_streaming_command_fallback_retains_matching_progress() {
     for rationale in [false, true] {
         for thinking in [false, true] {
-            streaming_command_fallback_progress_case(rationale, thinking);
+            streaming_command_fallback_progress_case(rationale, thinking, FallbackStorage::Healthy);
         }
     }
 }
 
+#[test]
+fn runtime_streaming_command_fallback_reserves_the_entire_prefix() {
+    streaming_command_fallback_progress_case(true, true, FallbackStorage::OneSlot);
+}
+
+#[test]
+fn runtime_streaming_command_fallback_retains_failed_prefix_rows() {
+    streaming_command_fallback_progress_case(true, true, FallbackStorage::AppendFailure);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FallbackStorage {
+    Healthy,
+    OneSlot,
+    AppendFailure,
+}
+
 /// Exercises the exact progress predecessor with and without visible thinking.
-fn streaming_command_fallback_progress_case(rationale: bool, thinking: bool) {
+fn streaming_command_fallback_progress_case(
+    rationale: bool,
+    thinking: bool,
+    storage: FallbackStorage,
+) {
     let mut service = test_runtime_service();
-    let store = AgentTranscriptStore::new(temp_root("streaming-command-progress-fallback"));
+    let root = temp_root("streaming-command-progress-fallback");
+    let store = AgentTranscriptStore::new(root.clone());
     service.set_agent_transcript_store(store.clone());
     let conversation_id = service
         .agent_shell_store_mut()
@@ -263,6 +285,14 @@ fn streaming_command_fallback_progress_case(rationale: bool, thinking: bool) {
     service
         .apply_agent_streaming_say_projection_result(projection)
         .unwrap();
+    let occurrence = service
+        .agent_pane_screen("%1")
+        .unwrap()
+        .normal_styled_content_lines()
+        .iter()
+        .find(|row| row.text.contains("matching progress"))
+        .and_then(|row| row.presentation.clone())
+        .expect("the provisional progress row carries its original occurrence");
     let execution = mez_agent::AgentTurnExecution {
         request: runtime_model_request_fixture("turn-1"),
         response: mez_agent::ModelResponse {
@@ -300,6 +330,14 @@ fn streaming_command_fallback_progress_case(rationale: bool, thinking: bool) {
         final_turn: false,
         terminal_state: AgentTurnState::Running,
     };
+    let path = store.presentation_path(&conversation_id).unwrap();
+    match storage {
+        FallbackStorage::Healthy => {}
+        FallbackStorage::OneSlot => service
+            .persistence
+            .limit_static_presentation_rows_for_tests(1),
+        FallbackStorage::AppendFailure => std::fs::create_dir_all(&path).unwrap(),
+    }
     service
         .reconcile_agent_streaming_say_completion("%1", "turn-1", &execution)
         .unwrap();
@@ -308,12 +346,29 @@ fn streaming_command_fallback_progress_case(rationale: bool, thinking: bool) {
         .unwrap()
         .normal_content_lines()
         .join("\n");
+    let promoted = storage != FallbackStorage::OneSlot;
     assert_eq!(
         reconciled.matches("matching progress").count(),
-        1,
+        usize::from(promoted),
         "{reconciled}"
     );
-    assert!(service.agent_streaming_say_action_is_promoted("%1", "turn-1", 0));
+    assert_eq!(
+        service.agent_streaming_say_action_is_promoted("%1", "turn-1", 0),
+        promoted
+    );
+    if storage == FallbackStorage::OneSlot {
+        assert!(!reconciled.contains("matching rationale"), "{reconciled}");
+        assert!(
+            store
+                .inspect_presentation(&conversation_id)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!service.ordinary_presentation_write_failed("%1"));
+        service
+            .persistence
+            .limit_static_presentation_rows_for_tests(2);
+    }
     service
         .present_agent_response_actions_to_terminal_buffer("%1", &execution)
         .unwrap();
@@ -324,6 +379,40 @@ fn streaming_command_fallback_progress_case(rationale: bool, thinking: bool) {
         .join("\n");
     assert_eq!(rows.matches("matching progress").count(), 1, "{rows}");
     assert!(!rows.contains("printf fallback"), "{rows}");
+    if storage == FallbackStorage::AppendFailure {
+        assert!(service.ordinary_presentation_write_failed("%1"));
+        let failed: Vec<_> = service
+            .persistence
+            .failed_static_presentation_rows_for_tests()
+            .collect();
+        assert_eq!(failed.len(), 2);
+        let [
+            (rationale_row, rationale_path, rationale_stage),
+            (progress, progress_path, progress_stage),
+        ] = failed.as_slice()
+        else {
+            unreachable!("expected the ordered rationale and progress rows");
+        };
+        assert_eq!(
+            rationale_row.source_content_type.as_deref(),
+            Some(crate::storage::transcript::activity::ACTIVITY_CONTENT_TYPE)
+        );
+        assert_eq!(progress.presentation.as_ref(), Some(&occurrence));
+        assert_eq!(progress.source_text.as_deref(), Some("matching progress"));
+        assert_eq!(*rationale_path, path);
+        assert_eq!(*progress_path, path);
+        assert_eq!(
+            *rationale_stage,
+            crate::runtime::PresentationAppendFailureStage::NotIssued
+        );
+        assert_eq!(
+            *progress_stage,
+            crate::runtime::PresentationAppendFailureStage::NotIssued
+        );
+        assert!(path.is_dir());
+        std::fs::remove_dir_all(root).unwrap();
+        return;
+    }
     let entries = store.inspect_presentation(&conversation_id).unwrap();
     assert_eq!(
         entries
@@ -333,6 +422,16 @@ fn streaming_command_fallback_progress_case(rationale: bool, thinking: bool) {
         1,
         "{entries:?}"
     );
+    assert_eq!(
+        entries
+            .iter()
+            .find(|entry| entry.source_text.as_deref() == Some("matching progress"))
+            .unwrap()
+            .presentation
+            .as_ref(),
+        Some(&occurrence)
+    );
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Verifies a sibling fallback cannot restore or promote streamed rationale

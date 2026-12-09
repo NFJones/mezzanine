@@ -441,14 +441,11 @@ impl RuntimeSessionService {
         if projection.projected_rationale.is_none() && projection.projected_actions.is_empty() {
             return Ok(false);
         }
-        self.update_agent_streaming_screen(
-            pane_id,
-            &presentation.conversation_id,
-            projection.screen,
-        )?;
         let mut promoted = std::collections::BTreeSet::new();
+        let mut prepared = Vec::new();
+        let mut components = Vec::new();
         if let (Some(rationale), Some(row)) = (rationale, projection.projected_rationale) {
-            self.persist_activity_rationale_projection(
+            prepared.extend(self.prepare_activity_rationale_projection(
                 pane_id,
                 execution,
                 (
@@ -458,11 +455,9 @@ impl RuntimeSessionService {
                     rationale.entry.clone(),
                 ),
                 &rationale.text,
-            )?;
+            )?);
             promoted.insert(STREAMED_RATIONALE_PRESENTED_MARKER);
-            self.integration
-                .runtime_metrics_mut()
-                .record_agent_streaming_settled_component("rationale");
+            components.push("rationale");
         }
         for projected in projection.projected_actions {
             let (source, content_type, component) = match projected.kind {
@@ -489,12 +484,12 @@ impl RuntimeSessionService {
                             &summary.text,
                             context.frame_width,
                         );
-                        self.persist_activity_action_projection(
+                        prepared.extend(self.prepare_activity_action_projection(
                             pane_id, execution,
                             (projected.action_index, crate::storage::transcript::activity::ActivityComponentKind::Summary),
                             (AgentTerminalPresentationStyle::Status.persistence_name().to_string(), lines, Vec::new(), summary.entry.clone()),
                             (&summary.text, AGENT_PRESENTATION_THINKING_CONTENT_TYPE),
-                        )?;
+                        )?);
                     }
                     (
                         source.text.as_str(),
@@ -505,40 +500,98 @@ impl RuntimeSessionService {
                 _ => continue,
             };
             if component == "command" {
-                self.persist_activity_action_projection(
-                    pane_id,
-                    execution,
-                    (
-                        projected.action_index,
-                        crate::storage::transcript::activity::ActivityComponentKind::Command,
-                    ),
-                    (
-                        projected.style.clone(),
-                        projected.rendered_lines,
-                        projected.copy_lines,
+                prepared.extend(
+                    self.prepare_activity_action_projection(
+                        pane_id,
+                        execution,
+                        (
+                            projected.action_index,
+                            crate::storage::transcript::activity::ActivityComponentKind::Command,
+                        ),
+                        (
+                            projected.style.clone(),
+                            projected.rendered_lines,
+                            projected.copy_lines,
+                            presentation
+                                .shell_commands
+                                .get(&projected.action_index)
+                                .and_then(|source| source.entry.clone()),
+                        ),
+                        (source, content_type),
+                    )?,
+                );
+            } else {
+                prepared.extend(
+                    self.prepare_streamed_presentation(
+                        pane_id,
                         presentation
-                            .shell_commands
+                            .actions
                             .get(&projected.action_index)
                             .and_then(|source| source.entry.clone()),
+                        (
+                            vec![projected.style.clone(); projected.rendered_lines.len()],
+                            projected.rendered_lines,
+                            projected.copy_lines,
+                        ),
+                        Some((source, content_type)),
                     ),
-                    (source, content_type),
-                )?;
-            } else {
-                self.persist_streamed_presentation(
-                    pane_id,
-                    presentation
-                        .actions
-                        .get(&projected.action_index)
-                        .and_then(|source| source.entry.clone()),
-                    (
-                        vec![projected.style.clone(); projected.rendered_lines.len()],
-                        projected.rendered_lines,
-                        projected.copy_lines,
-                    ),
-                    Some((source, content_type)),
                 );
             }
             promoted.insert(projected.action_index);
+            components.push(component);
+        }
+        use crate::runtime::render::RuntimePendingFinalSayWrite;
+
+        // An unpublished reservation expires with this group on refusal or
+        // installation failure. No component is dispatched on either path.
+        let reservation_owner = std::sync::Arc::new(());
+        let owner = self.ordinary_presentation_screen_owner(pane_id, &presentation.conversation_id);
+        let mut writes = Vec::new();
+        for (store, entry) in prepared {
+            if Self::is_special_presentation(&entry) {
+                writes.push(RuntimePendingFinalSayWrite::Special(Box::new((
+                    store, entry,
+                ))));
+                continue;
+            }
+            let Some(owner) = owner else {
+                return Ok(false);
+            };
+            let Some(attempt) = self.persistence.reserve_preview_presentation(
+                store,
+                owner,
+                entry,
+                &reservation_owner,
+            )?
+            else {
+                return Ok(false);
+            };
+            writes.push(RuntimePendingFinalSayWrite::Ordinary(attempt));
+        }
+        self.update_agent_streaming_screen(
+            pane_id,
+            &presentation.conversation_id,
+            projection.screen,
+        )?;
+        for write in writes {
+            match write {
+                RuntimePendingFinalSayWrite::Ordinary(attempt) => {
+                    if self
+                        .persistence
+                        .publish_preview_presentation(&reservation_owner, attempt)
+                        .is_err()
+                    {
+                        self.report_failed_presentation_write();
+                    }
+                }
+                RuntimePendingFinalSayWrite::Special(prepared) => {
+                    let (store, entry) = *prepared;
+                    self.persist_prepared_presentation(store, entry);
+                }
+                RuntimePendingFinalSayWrite::NoWrite => {}
+            }
+        }
+        for component in components {
             self.integration
                 .runtime_metrics_mut()
                 .record_agent_streaming_settled_component(component);
