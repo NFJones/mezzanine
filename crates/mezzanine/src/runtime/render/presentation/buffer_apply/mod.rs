@@ -1152,28 +1152,8 @@ impl RuntimeSessionService {
         )
     }
 
-    /// Persists accepted rationale without repainting its promoted rows. Static
-    /// and streamed producers share the exact response-bound semantic envelope.
-    fn persist_activity_rationale_projection(
-        &mut self,
-        pane_id: &str,
-        execution: &mez_agent::AgentTurnExecution,
-        rows: (
-            String,
-            Vec<String>,
-            Vec<String>,
-            Option<mez_core::presentation::PresentationEntry>,
-        ),
-        text: &str,
-    ) -> Result<()> {
-        if let Some((store, entry)) =
-            self.prepare_activity_rationale_projection(pane_id, execution, rows, text)?
-        {
-            self.persist_prepared_presentation(store, entry);
-        }
-        Ok(())
-    }
-
+    /// Prepares accepted rationale using the response-bound semantic envelope,
+    /// without repainting its projected rows.
     fn prepare_activity_rationale_projection(
         &mut self,
         pane_id: &str,
@@ -1206,32 +1186,8 @@ impl RuntimeSessionService {
         ))
     }
 
-    /// Persists accepted action components without repainting promoted rows.
+    /// Prepares accepted action components without repainting projected rows.
     /// Original media types and bounded source remain the replay authority.
-    fn persist_activity_action_projection(
-        &mut self,
-        pane_id: &str,
-        execution: &mez_agent::AgentTurnExecution,
-        owner: (
-            usize,
-            crate::storage::transcript::activity::ActivityComponentKind,
-        ),
-        rows: (
-            String,
-            Vec<String>,
-            Vec<String>,
-            Option<mez_core::presentation::PresentationEntry>,
-        ),
-        source: (&str, &str),
-    ) -> Result<()> {
-        if let Some((store, entry)) =
-            self.prepare_activity_action_projection(pane_id, execution, owner, rows, source)?
-        {
-            self.persist_prepared_presentation(store, entry);
-        }
-        Ok(())
-    }
-
     fn prepare_activity_action_projection(
         &mut self,
         pane_id: &str,

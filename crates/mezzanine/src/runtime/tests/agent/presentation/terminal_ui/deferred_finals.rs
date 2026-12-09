@@ -460,6 +460,19 @@ async fn runtime_streaming_settled_header_declines_when_only_final_fits() {
     .await;
 }
 
+#[tokio::test]
+async fn runtime_streaming_replacement_header_declines_when_only_final_fits() {
+    streaming_progress_and_header_case_with_outcome(
+        true,
+        mez_agent::SayStatus::Final,
+        false,
+        true,
+        true,
+        true,
+    )
+    .await;
+}
+
 /// Exercises the pending variant without treating a visible final say as durable.
 async fn streaming_progress_and_header_case_with_outcome(
     header_first: bool,

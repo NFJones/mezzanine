@@ -202,7 +202,7 @@ impl RuntimeSessionService {
                 .then(|| Self::build_ordered_pending_final_screen(work.clone(), &pending_indices))
                 .transpose()?;
                 let replacement = Self::build_agent_streaming_say_projection(work)?;
-                let pending_final_preview = if let Some(screen) = without_final_screen {
+                let mut pending_final_preview = if let Some(screen) = without_final_screen {
                     let finals = pending_indices
                         .iter()
                         .map(|&index| {
@@ -231,20 +231,14 @@ impl RuntimeSessionService {
                 } else {
                     None
                 };
-                let installed_lineage = self.update_agent_streaming_screen(
-                    pane_id,
-                    &presentation.conversation_id,
-                    ordered_screen.unwrap_or(replacement.screen),
-                )?;
-                self.integration
-                    .runtime_metrics_mut()
-                    .record_agent_streaming_settlement_screen_change(true);
+                let mut prepared = Vec::new();
+                let mut components = Vec::new();
                 let mut promoted = std::collections::BTreeSet::new();
                 if let (Some(source), Some(row)) = (
                     presentation.rationale.as_ref(),
                     replacement.projected_rationale.as_ref(),
                 ) {
-                    self.persist_activity_rationale_projection(
+                    prepared.extend(self.prepare_activity_rationale_projection(
                         pane_id,
                         execution,
                         (
@@ -254,21 +248,9 @@ impl RuntimeSessionService {
                             source.entry.clone(),
                         ),
                         &source.text,
-                    )?;
+                    )?);
                     promoted.insert(STREAMED_RATIONALE_PRESENTED_MARKER);
-                    self.integration
-                        .runtime_metrics_mut()
-                        .record_agent_streaming_settled_component("rationale");
-                }
-                if !rejected_header {
-                    self.presentation.agent_accepted_streaming_headers.insert(
-                        (
-                            pane_id.to_string(),
-                            turn_id.to_string(),
-                            accepted_action.id.clone(),
-                        ),
-                        accepted_header.clone(),
-                    );
+                    components.push("rationale");
                 }
                 let rendered_lines = wrap_rich_text_line_to_width_with_source_ranges_hard(
                     agent_action_execution_rendered_line(
@@ -283,15 +265,13 @@ impl RuntimeSessionService {
                 for index in 0..batch.actions.len() {
                     if index == header_index {
                         if !rejected_header {
-                            self.persist_activity_action_projection(
+                            prepared.extend(self.prepare_activity_action_projection(
                                 pane_id, execution,
                                 (index, crate::storage::transcript::activity::ActivityComponentKind::Header),
                                 (AgentTerminalPresentationStyle::Status.persistence_name().to_string(), rendered_lines.clone(), Vec::new(), presentation.action_headers.get(&index).and_then(|source| source.entry.clone())),
                                 (&accepted_header, AGENT_PRESENTATION_ACTION_HEADER_CONTENT_TYPE),
-                            )?;
-                            self.integration
-                                .runtime_metrics_mut()
-                                .record_agent_streaming_settled_component("header");
+                            )?);
+                            components.push("header");
                         }
                     } else if let (Some(source), Some(row)) = (
                         presentation.actions.get(&index),
@@ -303,7 +283,7 @@ impl RuntimeSessionService {
                         if pending_indices.contains(&index) {
                             continue;
                         }
-                        self.persist_streamed_presentation(
+                        prepared.extend(self.prepare_streamed_presentation(
                             pane_id,
                             source.entry.clone(),
                             (
@@ -312,18 +292,51 @@ impl RuntimeSessionService {
                                 row.copy_lines.clone(),
                             ),
                             Some((source.text.as_str(), source.content_type.as_str())),
-                        );
+                        ));
                         promoted.insert(index);
-                        self.integration
-                            .runtime_metrics_mut()
-                            .record_agent_streaming_settled_component("say");
+                        components.push("say");
                     }
+                }
+                if !self.install_streamed_presentation_group(
+                    pane_id,
+                    &presentation.conversation_id,
+                    prepared,
+                    |service| {
+                        let installed_lineage = service.update_agent_streaming_screen(
+                            pane_id,
+                            &presentation.conversation_id,
+                            ordered_screen.unwrap_or(replacement.screen),
+                        )?;
+                        if let Some(preview) = pending_final_preview.as_mut() {
+                            preview.installed_lineage = installed_lineage;
+                        }
+                        Ok(())
+                    },
+                )? {
+                    return self.decline_pending_final_say_preview(pane_id, &presentation);
+                }
+                self.integration
+                    .runtime_metrics_mut()
+                    .record_agent_streaming_settlement_screen_change(true);
+                if !rejected_header {
+                    self.presentation.agent_accepted_streaming_headers.insert(
+                        (
+                            pane_id.to_string(),
+                            turn_id.to_string(),
+                            accepted_action.id.clone(),
+                        ),
+                        accepted_header,
+                    );
+                }
+                for component in components {
+                    self.integration
+                        .runtime_metrics_mut()
+                        .record_agent_streaming_settled_component(component);
                 }
                 self.presentation
                     .agent_promoted_streaming_say_actions
                     .insert((pane_id.to_string(), turn_id.to_string()), promoted.clone());
-                if let Some(mut preview) = pending_final_preview {
-                    preview.installed_lineage = installed_lineage;
+                if let Some(preview) = pending_final_preview {
                     self.presentation
                         .agent_pending_final_say_previews
                         .insert(pane_id.to_string(), preview);
