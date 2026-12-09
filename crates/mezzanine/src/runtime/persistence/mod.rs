@@ -41,6 +41,7 @@ mod initial_transcripts;
 mod objective_mirrors;
 pub use objective_mirrors::RuntimeObjectiveMirrorStatus;
 pub(crate) use objective_mirrors::RuntimeObjectiveMirrorWork;
+mod static_presentation;
 /// Exact settled-occurrence persistence ownership, separate from screen state.
 mod steering;
 mod stores;
@@ -126,6 +127,7 @@ pub(crate) struct RuntimePersistenceComponent {
     pending_presentation_writes: BTreeMap<String, usize>,
     in_flight_presentation_writes: BTreeMap<u64, InFlightPresentationWrite>,
     next_presentation_write_attempt: u64,
+    static_presentation_writes: static_presentation::StaticPresentationWrites,
     /// Immutable steering writes retained until exact acknowledgement or retry exhaustion.
     steering_presentation_writes: BTreeMap<(String, String), RuntimeSideEffect>,
     /// Monotonic persistence attempt identity for stale-result rejection.

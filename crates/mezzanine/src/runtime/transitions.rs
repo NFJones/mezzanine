@@ -689,6 +689,25 @@ pub enum PresentationAppendFailureStage {
     },
 }
 
+impl From<&mez_transcript_store::store::PresentationAppendFailure>
+    for PresentationAppendFailureStage
+{
+    fn from(failure: &mez_transcript_store::store::PresentationAppendFailure) -> Self {
+        use mez_transcript_store::store::PresentationAppendFailure;
+        match failure {
+            PresentationAppendFailure::NotIssued(_) => Self::NotIssued,
+            PresentationAppendFailure::Uncertain {
+                assigned: Some(range),
+                ..
+            } => Self::UncertainWithAssignment {
+                first: *range.start(),
+                last: *range.end(),
+            },
+            PresentationAppendFailure::Uncertain { assigned: None, .. } => Self::Uncertain,
+        }
+    }
+}
+
 impl PresentationAppendFailureStage {
     /// Stable diagnostic spelling, independent of the error message.
     pub(crate) fn as_str(self) -> &'static str {

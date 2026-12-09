@@ -565,6 +565,12 @@ impl RuntimePersistenceComponent {
         screen_owner: Option<u64>,
         entry: crate::storage::transcript::AgentPresentationEntry,
     ) -> crate::error::Result<()> {
+        let attempt = self.allocate_presentation_write_attempt()?;
+        self.enqueue_presentation_write(store, path, attempt, screen_owner, entry);
+        Ok(())
+    }
+
+    pub(super) fn allocate_presentation_write_attempt(&mut self) -> crate::error::Result<u64> {
         let attempt = self
             .next_presentation_write_attempt
             .checked_add(1)
@@ -574,6 +580,17 @@ impl RuntimePersistenceComponent {
                 )
             })?;
         self.next_presentation_write_attempt = attempt;
+        Ok(attempt)
+    }
+
+    pub(super) fn enqueue_presentation_write(
+        &mut self,
+        store: crate::storage::transcript::AgentTranscriptStore,
+        path: std::path::PathBuf,
+        attempt: u64,
+        screen_owner: Option<u64>,
+        entry: crate::storage::transcript::AgentPresentationEntry,
+    ) {
         *self
             .pending_presentation_writes
             .entry(entry.conversation_id.clone())
@@ -586,7 +603,6 @@ impl RuntimePersistenceComponent {
                 screen_owner,
                 entries: vec![entry],
             });
-        Ok(())
     }
 
     /// Reports whether one conversation has presentation entries awaiting settlement.
@@ -613,6 +629,7 @@ impl RuntimePersistenceComponent {
         path: &std::path::Path,
         attempts: &[u64],
         entries: usize,
+        failure: Option<crate::runtime::PresentationAppendFailureStage>,
     ) -> Option<(bool, Vec<u64>)> {
         let pending = self.pending_presentation_writes.get_mut(conversation_id)?;
         if attempts.is_empty() || attempts.len() > *pending {
@@ -637,6 +654,7 @@ impl RuntimePersistenceComponent {
         }
         for attempt in attempts {
             self.in_flight_presentation_writes.remove(attempt);
+            self.static_presentation_writes.settle(*attempt, failure);
         }
         *pending -= attempts.len();
         let clear = *pending == 0;

@@ -1431,6 +1431,27 @@ async fn assert_failed_presentation_batch_fences_live_resize(fault: Presentation
     assert_eq!(failures.len(), 1, "{failures:?}");
     assert_eq!(failures[0]["append_stage"], expected_stage);
     assert_eq!(failures[0]["entries"], 2);
+    let expected_failure = if after_write {
+        crate::runtime::PresentationAppendFailureStage::UncertainWithAssignment {
+            first: 2,
+            last: 3,
+        }
+    } else {
+        crate::runtime::PresentationAppendFailureStage::NotIssued
+    };
+    let retained: Vec<_> = exit
+        .service
+        .failed_static_presentation_rows_for_tests()
+        .collect();
+    assert_eq!(retained.len(), 2);
+    for ((row, destination, failure), source) in
+        retained.into_iter().zip(["FIRSTTAIL", "SECONDTAIL"])
+    {
+        assert_eq!(row.source_text.as_deref(), Some(source));
+        assert_eq!(row.conversation_id, conversation);
+        assert_eq!(destination, path);
+        assert_eq!(failure, expected_failure);
+    }
     assert_eq!(
         failures[0]["assigned_sequences"],
         if after_write {

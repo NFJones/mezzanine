@@ -926,6 +926,17 @@ fn runtime_agent_resize_keeps_visible_output_after_synchronous_append_failure() 
     service
         .append_agent_assistant_text_to_terminal_buffer("%1", "VISIBLETAIL")
         .unwrap();
+    let retained: Vec<_> = service
+        .persistence
+        .failed_static_presentation_rows_for_tests()
+        .collect();
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0].0.source_text.as_deref(), Some("VISIBLETAIL"));
+    assert_eq!(retained[0].1, path);
+    assert_eq!(
+        retained[0].2,
+        crate::runtime::PresentationAppendFailureStage::NotIssued
+    );
     fs::remove_dir(&path).unwrap();
     fs::rename(&backup, &path).unwrap();
     service
@@ -954,6 +965,71 @@ fn runtime_agent_resize_keeps_visible_output_after_synchronous_append_failure() 
     );
     assert_eq!(text.matches("VISIBLETAIL").count(), 1, "{text}");
     assert!(text.contains("LATERDURABLE"), "{text}");
+}
+
+/// A refused reservation must not install output. A failed install must return
+/// its reservation so the next accepted row can still be persisted.
+#[test]
+fn runtime_static_presentation_reservation_precedes_install() {
+    let root = temp_root("static-presentation-reservation");
+    let store = AgentTranscriptStore::new(root.clone());
+    let mut service = test_runtime_service();
+    service.set_agent_transcript_store(store.clone());
+    let conversation = service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap()
+        .session_id
+        .clone();
+    service
+        .append_agent_assistant_text_to_terminal_buffer("%1", "PREFIX")
+        .unwrap();
+    service
+        .persistence
+        .limit_static_presentation_rows_for_tests(0);
+    let refusal = service
+        .append_agent_assistant_text_to_terminal_buffer("%1", "NO_CAPACITY")
+        .unwrap_err();
+    assert!(
+        refusal
+            .to_string()
+            .contains("persistence capacity exhausted")
+    );
+
+    service
+        .persistence
+        .limit_static_presentation_rows_for_tests(1);
+    service.fail_agent_presentation_install_for_tests(0);
+    let refused_install = service
+        .append_agent_assistant_text_to_terminal_buffer("%1", "NO_INSTALL")
+        .unwrap_err();
+    assert!(refused_install.to_string().contains("injected pre-install"));
+    for text in ["ACCEPTED", "NEXT"] {
+        service
+            .append_agent_assistant_text_to_terminal_buffer("%1", text)
+            .unwrap();
+    }
+    let visible = service
+        .agent_pane_screen("%1")
+        .unwrap()
+        .normal_content_lines()
+        .join("\n");
+    let rows = store.inspect_presentation(&conversation).unwrap();
+    fs::remove_dir_all(root).unwrap();
+    assert!(
+        !visible.contains("NO_CAPACITY") && !visible.contains("NO_INSTALL"),
+        "{visible}"
+    );
+    assert!(
+        visible.contains("ACCEPTED") && visible.contains("NEXT"),
+        "{visible}"
+    );
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.source_text.as_deref())
+            .collect::<Vec<_>>(),
+        [Some("PREFIX"), Some("ACCEPTED"), Some("NEXT")]
+    );
 }
 
 /// Verifies width snapshots obey fixed entry and memory bounds, evict the

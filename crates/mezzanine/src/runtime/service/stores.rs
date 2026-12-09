@@ -13,6 +13,19 @@ use mez_agent::permissions::{
 };
 
 impl RuntimeSessionService {
+    #[cfg(test)]
+    pub(crate) fn failed_static_presentation_rows_for_tests(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            &crate::storage::transcript::AgentPresentationEntry,
+            &std::path::Path,
+            crate::runtime::PresentationAppendFailureStage,
+        ),
+    > {
+        self.persistence.failed_static_presentation_rows_for_tests()
+    }
+
     /// Queues one duplicate-suppressed active saved-session retention pass.
     pub(crate) fn queue_saved_session_retention_operation(
         &mut self,
@@ -372,6 +385,7 @@ impl RuntimeSessionService {
                     &path,
                     &attempts,
                     entries,
+                    None,
                 ) else {
                     return Ok(crate::runtime::RuntimeTransition::default());
                 };
@@ -412,9 +426,14 @@ impl RuntimeSessionService {
                 stage,
                 error,
             } => {
-                let Some((conversation_clear, screen_owners)) = self
-                    .persistence
-                    .finish_presentation_write(&conversation_id, &path, &attempts, entries)
+                let Some((conversation_clear, screen_owners)) =
+                    self.persistence.finish_presentation_write(
+                        &conversation_id,
+                        &path,
+                        &attempts,
+                        entries,
+                        Some(stage),
+                    )
                 else {
                     return Ok(crate::runtime::RuntimeTransition::default());
                 };

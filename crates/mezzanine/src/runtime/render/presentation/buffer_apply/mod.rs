@@ -61,6 +61,7 @@ use crate::runtime::{
     runtime_effective_config_value, runtime_peer_message_presentation_is_markdown,
     runtime_peer_message_presentation_is_visible,
 };
+use crate::storage::transcript::AgentTranscriptStore;
 use crate::ui::readline::AGENT_PROMPT_TEXT_PREFIX;
 use mez_agent::{
     AGENT_OUTPUT_TEXT_PLAIN_CONTENT_TYPE, AgentActionPayload, AgentShellVisibility,
@@ -1241,6 +1242,27 @@ impl RuntimeSessionService {
         ansi_text: String,
         source: Option<(&str, &str)>,
     ) {
+        if let Some((store, entry)) = self.prepare_agent_presentation_entry(
+            pane_id,
+            style_names,
+            display_lines,
+            copy_lines,
+            ansi_text,
+            source,
+        ) {
+            self.persist_prepared_presentation(store, entry);
+        }
+    }
+
+    fn prepare_agent_presentation_entry(
+        &mut self,
+        pane_id: &str,
+        style_names: Vec<String>,
+        display_lines: Vec<String>,
+        copy_lines: Vec<String>,
+        ansi_text: String,
+        source: Option<(&str, &str)>,
+    ) -> Option<(AgentTranscriptStore, AgentPresentationEntry)> {
         if self
             .presentation
             .agent_presentation_replay_panes
@@ -1248,33 +1270,21 @@ impl RuntimeSessionService {
             || display_lines.is_empty()
             || style_names.len() != display_lines.len()
         {
-            return;
+            return None;
         }
         self.presentation
             .agent_presentation_projection_cache
             .remove(pane_id);
-        let Some((conversation_id, running_turn_id, ephemeral)) =
-            self.agent_shell_store().get(pane_id).map(|session| {
-                (
-                    session.session_id.clone(),
-                    session.running_turn_id.clone(),
-                    session.ephemeral,
-                )
-            })
-        else {
-            return;
-        };
-        if ephemeral {
-            return;
+        let session = self.agent_shell_store().get(pane_id)?;
+        if session.ephemeral {
+            return None;
         }
+        let conversation_id = session.session_id.clone();
+        let running_turn_id = session.running_turn_id.clone();
         self.presentation
             .invalidate_agent_presentation_replay_cache(&conversation_id);
-        let Some(store) = self.persistence.cloned_transcript_store() else {
-            return;
-        };
-        let Some(terminal_width) = self.agent_presentation_terminal_width(pane_id) else {
-            return;
-        };
+        let store = self.persistence.cloned_transcript_store()?;
+        let terminal_width = self.agent_presentation_terminal_width(pane_id)?;
         let mut entry = AgentPresentationEntry {
             conversation_id,
             sequence: 0,
@@ -1299,14 +1309,67 @@ impl RuntimeSessionService {
         if entry.source_content_type.as_deref()
             == Some(crate::storage::transcript::activity::ACTIVITY_CONTENT_TYPE)
         {
-            if let Ok(activity) = crate::storage::transcript::activity::ActivitySource::decode(
+            let activity = crate::storage::transcript::activity::ActivitySource::decode(
                 entry.source_text.as_deref().unwrap_or_default(),
-            ) {
-                entry.turn_id = Some(activity.turn_id);
-            } else {
-                return;
-            }
+            )
+            .ok()?;
+            entry.turn_id = Some(activity.turn_id);
         }
+        Some((store, entry))
+    }
+
+    /// Reserves the ordinary row before the fallible install; writes start only
+    /// after installation. Special receipt owners still publish separately.
+    fn install_static_presentation(
+        &mut self,
+        prepared: Option<(AgentTranscriptStore, AgentPresentationEntry)>,
+        install: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        let Some((store, entry)) = prepared else {
+            return install(self);
+        };
+        if entry.source_content_type.as_deref()
+            == Some(crate::storage::transcript::steering::CONTENT_TYPE)
+            || Self::is_received_peer_presentation(&entry)
+        {
+            install(self)?;
+            self.persist_prepared_presentation(store, entry);
+            return Ok(());
+        }
+        let conversation_id = entry.conversation_id.clone();
+        let owner = self
+            .ordinary_presentation_screen_owner(&entry.pane_id, &conversation_id)
+            .ok_or_else(|| MezError::invalid_state("ordinary presentation screen owner changed"))?;
+        let attempt = self
+            .persistence
+            .reserve_static_presentation(store, owner, entry)?;
+        if let Err(error) = install(self) {
+            self.persistence.cancel_static_presentation(attempt);
+            return Err(error);
+        }
+        if self
+            .persistence
+            .publish_static_presentation(attempt)
+            .is_err()
+        {
+            self.fence_failed_presentation_write(&conversation_id, owner);
+        }
+        Ok(())
+    }
+
+    fn is_received_peer_presentation(entry: &AgentPresentationEntry) -> bool {
+        peer_message_presentation_receive_identity(
+            entry.source_content_type.as_deref().unwrap_or_default(),
+            entry.source_text.as_deref().unwrap_or_default(),
+        )
+        .is_some()
+    }
+
+    fn persist_prepared_presentation(
+        &mut self,
+        store: AgentTranscriptStore,
+        mut entry: AgentPresentationEntry,
+    ) {
         if entry.source_content_type.as_deref()
             == Some(crate::storage::transcript::steering::CONTENT_TYPE)
         {
@@ -1324,13 +1387,8 @@ impl RuntimeSessionService {
             }
             return;
         }
-        let screen_owner = if peer_message_presentation_receive_identity(
-            entry.source_content_type.as_deref().unwrap_or_default(),
-            entry.source_text.as_deref().unwrap_or_default(),
-        )
-        .is_none()
-        {
-            self.ordinary_presentation_screen_owner(pane_id, &entry.conversation_id)
+        let screen_owner = if !Self::is_received_peer_presentation(&entry) {
+            self.ordinary_presentation_screen_owner(&entry.pane_id, &entry.conversation_id)
         } else {
             None
         };
@@ -1352,12 +1410,16 @@ impl RuntimeSessionService {
         if result.is_err()
             && let Some(owner) = screen_owner
         {
-            self.mark_ordinary_presentation_write_failed(&conversation_id, &[owner]);
-            let _ = self.append_lifecycle_event(
-                crate::runtime::EventKind::Diagnostic,
-                r#"{"diagnostic":"ordinary presentation persistence unavailable; keeping live screen on resize"}"#.to_string(),
-            );
+            self.fence_failed_presentation_write(&conversation_id, owner);
         }
+    }
+
+    fn fence_failed_presentation_write(&mut self, conversation_id: &str, owner: u64) {
+        self.mark_ordinary_presentation_write_failed(conversation_id, &[owner]);
+        let _ = self.append_lifecycle_event(
+            crate::runtime::EventKind::Diagnostic,
+            r#"{"diagnostic":"ordinary presentation persistence unavailable; keeping live screen on resize"}"#.to_string(),
+        );
     }
 
     /// Runs the append agent status text to terminal buffer operation for this subsystem.
@@ -1972,13 +2034,7 @@ impl RuntimeSessionService {
             screen.set_recent_normal_copy_texts(&wrapped_copy_lines, AGENT_COPY_SKIP_LINE);
             bytes
         };
-        self.install_agent_shell_preview_write(
-            pane_id,
-            &conversation_id,
-            screen,
-            preview_presentation,
-        )?;
-        self.persist_agent_presentation_entry(
+        let prepared = self.prepare_agent_presentation_entry(
             pane_id,
             wrapped_styled_lines
                 .iter()
@@ -2000,7 +2056,14 @@ impl RuntimeSessionService {
             .as_deref()
             .map(|source| (source, AGENT_PRESENTATION_STYLED_LINES_CONTENT_TYPE))),
         );
-        Ok(())
+        self.install_static_presentation(prepared, |service| {
+            service.install_agent_shell_preview_write(
+                pane_id,
+                &conversation_id,
+                screen,
+                preview_presentation,
+            )
+        })
     }
 
     /// Appends cap-aware rich pane-log rows while retaining style spans.
@@ -2180,13 +2243,7 @@ impl RuntimeSessionService {
             }
             bytes
         };
-        self.install_agent_shell_preview_write(
-            pane_id,
-            &conversation_id,
-            screen,
-            preview_presentation,
-        )?;
-        self.persist_agent_presentation_entry(
+        let prepared = self.prepare_agent_presentation_entry(
             pane_id,
             vec![style.persistence_name().to_string(); rendered_lines.len()],
             rendered_lines
@@ -2197,7 +2254,14 @@ impl RuntimeSessionService {
             ansi_text,
             source,
         );
-        Ok(())
+        self.install_static_presentation(prepared, |service| {
+            service.install_agent_shell_preview_write(
+                pane_id,
+                &conversation_id,
+                screen,
+                preview_presentation,
+            )
+        })
     }
 
     /// Returns the overlay-free provider base for a new stream.
