@@ -205,25 +205,33 @@ impl RuntimeSessionService {
                 rows,
             )
         }));
-        let candidate = detached::build_candidate(
-            &work.baseline_screen,
-            rationale_projection.as_ref().map(|rows| {
-                (
-                    rows.rendered_lines.as_slice(),
-                    work.rationale
-                        .as_ref()
-                        .and_then(|source| source.entry.as_ref()),
-                )
-            }),
-            components,
-            &work.ui_theme,
-            mez_terminal::terminal_emoji_width(),
-            work.revision,
-        )
-        .map_err(|error| match error {
-            CandidateError::Copy(error) => MezError::from(error),
-            CandidateError::Feed(error) => MezError::from(error),
-        })?;
+        let candidate = if components.is_empty() && rationale_projection.is_none() {
+            detached::Candidate {
+                screen: work.baseline_screen.as_ref().clone(),
+                actions: Vec::new(),
+                rationale: None,
+            }
+        } else {
+            detached::build_candidate(
+                &work.baseline_screen,
+                rationale_projection.as_ref().map(|rows| {
+                    (
+                        rows.rendered_lines.as_slice(),
+                        work.rationale
+                            .as_ref()
+                            .and_then(|source| source.entry.as_ref()),
+                    )
+                }),
+                components,
+                &work.ui_theme,
+                mez_terminal::terminal_emoji_width(),
+                work.revision,
+            )
+            .map_err(|error| match error {
+                CandidateError::Copy(error) => MezError::from(error),
+                CandidateError::Feed(error) => MezError::from(error),
+            })?
+        };
         Ok(crate::runtime::RuntimeStreamingSayProjectionResult {
             pane_id: work.pane_id,
             turn_id: work.turn_id,
@@ -264,7 +272,7 @@ impl RuntimeSessionService {
             || !presentation.shell_commands.is_empty()
             || !presentation.shell_summaries.is_empty()
             || !presentation.action_headers.is_empty();
-        if !has_source {
+        if !has_source && !presentation.outbound_layout_pending {
             return Ok(None);
         }
         if self.agent_pane_screen_lineage(pane_id, &presentation.conversation_id)
@@ -353,6 +361,23 @@ impl RuntimeSessionService {
                 .is_none_or(|source| source.complete)
                 && visible(index)
         };
+        let mut outbound_messages: std::collections::BTreeMap<_, _> = presentation
+            .outbound_messages
+            .iter()
+            .filter(|(index, _)| visible(index))
+            .map(|(index, source)| (*index, source.clone()))
+            .collect();
+        let baseline_screen = if has_source && let Some(layout) = &presentation.admitted_outbound {
+            outbound_messages.extend(
+                layout
+                    .sources
+                    .iter()
+                    .map(|(index, source)| (*index, source.clone())),
+            );
+            layout.prefix.clone()
+        } else {
+            presentation.baseline_screen.clone()
+        };
         Ok(Some(crate::runtime::RuntimeStreamingSayProjectionWork {
             pane_id: pane_id.to_string(),
             turn_id: turn_id.to_string(),
@@ -360,7 +385,7 @@ impl RuntimeSessionService {
             conversation_id: presentation.conversation_id.clone(),
             revision: presentation.revision,
             installed_lineage: presentation.installed_lineage,
-            baseline_screen: presentation.baseline_screen.clone(),
+            baseline_screen,
             rationale: presentation.rationale.clone(),
             actions: presentation
                 .actions
@@ -368,12 +393,7 @@ impl RuntimeSessionService {
                 .filter(|(index, _)| visible(index))
                 .map(|(index, source)| (*index, source.clone()))
                 .collect(),
-            outbound_messages: presentation
-                .outbound_messages
-                .iter()
-                .filter(|(index, _)| visible(index))
-                .map(|(index, source)| (*index, source.clone()))
-                .collect(),
+            outbound_messages,
             shell_commands: presentation
                 .shell_commands
                 .iter()

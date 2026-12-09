@@ -11,13 +11,20 @@ use super::*;
 fn runtime_promoted_say_survives_pending_message_and_durable_append() {
     for resize in [false, true] {
         for accepted in [None, Some(false), Some(true)] {
-            promoted_say_pending_message_case(resize, accepted);
+            promoted_say_pending_message_case(resize, accepted, false);
         }
     }
 }
 
+#[test]
+fn runtime_sender_preview_capacity_refusal_preserves_settled_sibling() {
+    for resize in [false, true] {
+        promoted_say_pending_message_case(resize, Some(true), true);
+    }
+}
+
 /// Checks the pending-message baseline both with and without a resize replay.
-fn promoted_say_pending_message_case(resize: bool, accepted: Option<bool>) {
+fn promoted_say_pending_message_case(resize: bool, accepted: Option<bool>, refuse_echo: bool) {
     let mut service = test_runtime_service();
     service.set_agent_transcript_store(AgentTranscriptStore::new(temp_root(
         "promoted-say-pending-message",
@@ -197,9 +204,37 @@ fn promoted_say_pending_message_case(resize: bool, accepted: Option<bool>) {
             AgentTurnState::Failed
         };
         if accepted {
-            service
-                .settle_accepted_outbound_message_preview("%1", &turn.turn_id, 1, &batch.actions[1])
-                .unwrap();
+            if refuse_echo {
+                service
+                    .persistence
+                    .limit_static_presentation_rows_for_tests(0);
+            }
+            let presentation = service.settle_accepted_outbound_message_preview(
+                "%1",
+                &turn.turn_id,
+                1,
+                &batch.actions[1],
+            );
+            if refuse_echo {
+                assert!(
+                    presentation
+                        .unwrap_err()
+                        .message()
+                        .contains("capacity exhausted")
+                );
+                let after = service
+                    .agent_pane_screen("%1")
+                    .unwrap()
+                    .normal_content_lines()
+                    .join("\n");
+                assert_eq!(after.matches("permanent sibling").count(), 1, "{after}");
+                assert!(!after.contains("pending payload"), "{after}");
+                service
+                    .persistence
+                    .limit_static_presentation_rows_for_tests(1);
+            } else {
+                presentation.unwrap();
+            }
         }
         service
             .finalize_settled_outbound_message_previews("%1", &turn.turn_id, &settled)
@@ -219,7 +254,7 @@ fn promoted_say_pending_message_case(resize: bool, accepted: Option<bool>) {
         );
         assert_eq!(
             settled_text.contains("pending payload"),
-            accepted,
+            accepted && !refuse_echo,
             "{settled_text}"
         );
         assert_eq!(
@@ -227,7 +262,7 @@ fn promoted_say_pending_message_case(resize: bool, accepted: Option<bool>) {
             usize::from(accepted),
             "{settled_text}"
         );
-        if accepted {
+        if accepted && !refuse_echo {
             assert!(
                 settled_text.find("pending payload").unwrap()
                     < settled_text.find("unpromoted trailing say").unwrap(),

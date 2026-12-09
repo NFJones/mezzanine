@@ -20,15 +20,6 @@ impl RuntimeSessionService {
             return Ok(());
         };
         if !presentation.layout_retired {
-            presentation.layout_retired = true;
-            presentation.projected_revision = None;
-            presentation.projected_context = None;
-            presentation.projected_actions = None;
-            presentation.projected_rationale = None;
-            presentation.projected_lineage = None;
-            self.presentation
-                .agent_promoted_streaming_say_actions
-                .remove(&(pane_id.to_string(), presentation.turn_id.clone()));
             if self
                 .agent_shell_store()
                 .get(pane_id)
@@ -48,6 +39,19 @@ impl RuntimeSessionService {
                     return Err(error);
                 }
             }
+            if presentation.admitted_outbound.is_some() {
+                self.presentation
+                    .redispatch_pending_agent_presentation_resize(pane_id);
+            }
+            presentation.layout_retired = true;
+            presentation.projected_revision = None;
+            presentation.projected_context = None;
+            presentation.projected_actions = None;
+            presentation.projected_rationale = None;
+            presentation.projected_lineage = None;
+            self.presentation
+                .agent_promoted_streaming_say_actions
+                .remove(&(pane_id.to_string(), presentation.turn_id.clone()));
         }
         self.presentation
             .agent_streaming_say_presentations
@@ -84,6 +88,10 @@ impl RuntimeSessionService {
         if presentation.layout_retired {
             // Removing inert evidence is not a live-layout rollback.
             return Ok(false);
+        }
+        if presentation.admitted_outbound.is_some() && !presentation.outbound_messages.is_empty() {
+            self.presentation
+                .redispatch_pending_agent_presentation_resize(pane_id);
         }
         if self
             .agent_shell_store()
@@ -129,6 +137,13 @@ impl RuntimeSessionService {
         self.presentation
             .agent_promoted_streaming_say_actions
             .remove(&(pane_id.to_string(), presentation.turn_id));
+        if !presentation.layout_retired
+            && presentation.admitted_outbound.is_some()
+            && !presentation.outbound_messages.is_empty()
+        {
+            self.presentation
+                .redispatch_pending_agent_presentation_resize(pane_id);
+        }
         Ok(true)
     }
 

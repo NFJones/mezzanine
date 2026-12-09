@@ -1006,6 +1006,12 @@ pub(crate) struct RuntimeStreamingSayPresentation {
     actions: std::collections::BTreeMap<usize, RuntimeStreamingSayAction>,
     /// Established outbound-message source keyed by MAAP action index.
     outbound_messages: std::collections::BTreeMap<usize, RuntimeStreamingMessageSource>,
+    /// Original prefix and admitted echoes for the current live layout epoch.
+    /// Keep these separate from the rollback image so callback order cannot
+    /// become display order. Canonical replay starts a new layout epoch.
+    admitted_outbound: Option<RuntimeAdmittedOutboundLayout>,
+    /// Sender settlement still needs to project the baseline, even if no provisional sources remain.
+    outbound_layout_pending: bool,
     /// Established shell-command source keyed by MAAP action index.
     shell_commands: std::collections::BTreeMap<usize, RuntimeStreamingTextSource>,
     /// Established shell-summary source keyed by MAAP action index.
@@ -1026,6 +1032,12 @@ pub(crate) struct RuntimeStreamingSayPresentation {
     projected_rationale: Option<RuntimeStreamingSayProjectedRationale>,
     /// Installed screen lineage associated with retained projection metadata.
     projected_lineage: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+struct RuntimeAdmittedOutboundLayout {
+    prefix: std::sync::Arc<TerminalScreen>,
+    sources: std::collections::BTreeMap<usize, RuntimeStreamingMessageSource>,
 }
 
 /// One final say still visible as provisional output while runtime work settles.
@@ -2633,6 +2645,12 @@ impl RuntimePresentationComponent {
             let mut baseline = streaming.baseline_screen.as_ref().clone();
             baseline.set_log_frame_settings(policy.clone(), rendition);
             baseline.resize(size)?;
+            if let Some(layout) = streaming.admitted_outbound.as_mut() {
+                let mut prefix = layout.prefix.as_ref().clone();
+                prefix.set_log_frame_settings(policy.clone(), rendition);
+                prefix.resize(size)?;
+                layout.prefix = std::sync::Arc::new(prefix);
+            }
             let mut provider = streaming.provider_screen.as_ref().clone();
             provider.set_log_frame_settings(policy, rendition);
             provider.resize(size)?;

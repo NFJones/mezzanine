@@ -91,6 +91,117 @@ fn streamed_outbound_noop_case(
     failure_boundary: Option<bool>,
     tracked: bool,
 ) {
+    streamed_outbound_noop_case_with_storage(
+        (content_type, verbose, payload, cap, timestamps),
+        failure_boundary,
+        tracked,
+        false,
+        None,
+    );
+}
+
+#[test]
+fn runtime_streamed_outbound_index_failure_retains_sender_row() {
+    streamed_outbound_noop_case_with_storage(
+        (
+            "text/plain; charset=utf-8",
+            false,
+            "accepted sender output",
+            80,
+            false,
+        ),
+        None,
+        false,
+        true,
+        None,
+    );
+}
+
+#[test]
+fn runtime_streamed_outbound_refusal_preserves_admitted_echo() {
+    for fail_withdrawal in [false, true] {
+        streamed_outbound_noop_case_with_storage(
+            (
+                "text/plain; charset=utf-8",
+                false,
+                "first accepted echo",
+                80,
+                false,
+            ),
+            None,
+            false,
+            true,
+            Some(SecondEcho::Refuse { fail_withdrawal }),
+        );
+    }
+}
+
+#[test]
+fn runtime_streamed_outbound_reverse_settlement_preserves_action_order() {
+    for (replay, retire_between) in [(false, false), (true, false), (true, true)] {
+        streamed_outbound_noop_case_with_storage(
+            (
+                "text/plain; charset=utf-8",
+                false,
+                "first accepted echo",
+                80,
+                false,
+            ),
+            None,
+            false,
+            false,
+            Some(SecondEcho::Reverse {
+                replay,
+                retire_between,
+                terminal_cleanup: None,
+            }),
+        );
+    }
+}
+
+#[test]
+fn runtime_streamed_outbound_terminal_cleanup_rearms_resize() {
+    for discard in [false, true] {
+        streamed_outbound_noop_case_with_storage(
+            (
+                "text/plain; charset=utf-8",
+                false,
+                "first accepted echo",
+                80,
+                false,
+            ),
+            None,
+            false,
+            false,
+            Some(SecondEcho::Reverse {
+                replay: false,
+                retire_between: false,
+                terminal_cleanup: Some(discard),
+            }),
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SecondEcho {
+    Refuse {
+        fail_withdrawal: bool,
+    },
+    Reverse {
+        replay: bool,
+        retire_between: bool,
+        terminal_cleanup: Option<bool>,
+    },
+}
+
+fn streamed_outbound_noop_case_with_storage(
+    display: (&str, bool, &str, usize, bool),
+    failure_boundary: Option<bool>,
+    tracked: bool,
+    fail_sender_index: bool,
+    second_echo: Option<SecondEcho>,
+) {
+    let (content_type, verbose, payload, cap, timestamps) = display;
     let mut service = test_runtime_service();
     super::timestamp_settings::replace_timestamp_settings(
         &mut service,
@@ -200,6 +311,13 @@ fn streamed_outbound_noop_case(
         mez_agent::StreamingSayEvent::MessagePayloadComplete { action_index: 0 },
         mez_agent::StreamingSayEvent::ActionComplete { action_index: 0 },
     ] {
+        // The two-send fixture observes complete payloads before the action
+        // receipt gates the visible prefix at the first ordinal.
+        if second_echo.is_some()
+            && matches!(event, mez_agent::StreamingSayEvent::ActionComplete { .. })
+        {
+            continue;
+        }
         service
             .apply_agent_streaming_say_event_to_terminal_buffer("%1", &turn.turn_id, &event)
             .unwrap();
@@ -208,13 +326,57 @@ fn streamed_outbound_noop_case(
         id: "accepted-noop-message".into(),
         payload: mez_agent::AgentActionPayload::SendMessage {
             expect_reply: tracked,
-            recipient,
+            recipient: recipient.clone(),
             scope: Some("session".into()),
             content_type: content_type.into(),
             payload: payload.into(),
             correlation_id: Some("noop-correlation".into()),
         },
     };
+    let mut actions = vec![action.clone()];
+    if second_echo.is_some() {
+        let second_payload = "second accepted echo";
+        for event in [
+            mez_agent::StreamingSayEvent::MessageStarted {
+                action_index: 1,
+                recipient: recipient.clone(),
+                content_type: content_type.into(),
+            },
+            mez_agent::StreamingSayEvent::MessagePayloadDelta {
+                action_index: 1,
+                text: second_payload.into(),
+            },
+            mez_agent::StreamingSayEvent::MessagePayloadComplete { action_index: 1 },
+        ] {
+            service
+                .apply_agent_streaming_say_event_to_terminal_buffer("%1", &turn.turn_id, &event)
+                .unwrap();
+        }
+        actions.push(mez_agent::AgentAction {
+            id: "second-message".into(),
+            payload: mez_agent::AgentActionPayload::SendMessage {
+                expect_reply: false,
+                recipient,
+                scope: Some("session".into()),
+                content_type: content_type.into(),
+                payload: second_payload.into(),
+                correlation_id: None,
+            },
+        });
+        let work = service
+            .take_agent_streaming_say_projection_work("%1", &turn.turn_id)
+            .unwrap()
+            .unwrap();
+        service
+            .apply_agent_streaming_say_projection_result(
+                RuntimeSessionService::build_agent_streaming_say_projection(work).unwrap(),
+            )
+            .unwrap();
+    }
+    let action_results = actions
+        .iter()
+        .map(|action| mez_agent::ActionResult::running(&turn, action, Vec::new(), None))
+        .collect();
     let mut execution = mez_agent::AgentTurnExecution {
         request: runtime_model_request_fixture(&turn.turn_id),
         response: mez_agent::ModelResponse {
@@ -226,18 +388,13 @@ fn streamed_outbound_noop_case(
             quota_usage: Default::default(),
             action_batch: Some(mez_agent::MaapBatch {
                 rationale: String::new(),
-                actions: vec![action.clone()],
+                actions,
             }),
             provider_transcript_events: Vec::new(),
         },
         latest_response_usage: Default::default(),
         routing_token_usage_by_model: Default::default(),
-        action_results: vec![mez_agent::ActionResult::running(
-            &turn,
-            &action,
-            Vec::new(),
-            None,
-        )],
+        action_results,
         final_turn: false,
         terminal_state: AgentTurnState::Running,
     };
@@ -380,9 +537,246 @@ fn streamed_outbound_noop_case(
         );
         return;
     }
+    if let Some(SecondEcho::Reverse {
+        replay,
+        retire_between,
+        terminal_cleanup,
+    }) = second_echo
+    {
+        let messages = service.message_service().snapshot_state().unwrap();
+        let batch = execution.response.action_batch.as_ref().unwrap();
+        let second = "second accepted echo";
+        let before = displayed.normal_content_lines().join("\n");
+        assert!(before.find(payload).unwrap() < before.find(second).unwrap());
+        // Model two already accepted stored callbacks arriving out of order.
+        // This drives only sender presentation, not transport.
+        for index in [1, 0] {
+            let action = &batch.actions[index];
+            service
+                .settle_accepted_outbound_message_preview("%1", &turn.turn_id, index, action)
+                .unwrap();
+            execution.action_results[index] =
+                mez_agent::ActionResult::succeeded(&turn, action, Vec::new(), None);
+            if index == 1 {
+                assert!(
+                    service
+                        .apply_pane_resize_completion_event("%1", Size::new(79, 26).unwrap())
+                        .unwrap()
+                );
+                let dispatches = service
+                    .presentation
+                    .take_agent_presentation_resize_dispatch_effects_up_to(1);
+                assert!(
+                    matches!(dispatches.as_slice(), [crate::runtime::RuntimeSideEffect::DispatchAgentPresentationResize { pane_id, .. }] if pane_id == "%1")
+                );
+                assert!(
+                    service
+                        .take_agent_presentation_resize_work("%1")
+                        .unwrap()
+                        .is_none(),
+                    "canonical resize must not split the active sender layout"
+                );
+                if let Some(discard) = terminal_cleanup {
+                    if discard {
+                        assert!(
+                            service
+                                .discard_agent_streaming_say_presentation("%1", Some(&turn.turn_id))
+                                .unwrap()
+                        );
+                    } else {
+                        assert!(
+                            service
+                                .finalize_agent_streaming_say_presentation(
+                                    "%1",
+                                    Some(&turn.turn_id)
+                                )
+                                .unwrap()
+                        );
+                    }
+                    let dispatches = service
+                        .presentation
+                        .take_agent_presentation_resize_dispatch_effects_up_to(1);
+                    assert!(
+                        matches!(dispatches.as_slice(), [crate::runtime::RuntimeSideEffect::DispatchAgentPresentationResize { pane_id, .. }] if pane_id == "%1")
+                    );
+                    let work = service
+                        .take_agent_presentation_resize_work("%1")
+                        .unwrap()
+                        .expect("terminal cleanup must wake the held resize");
+                    let result = RuntimeSessionService::build_agent_presentation_resize(work)
+                        .unwrap()
+                        .unwrap();
+                    assert!(
+                        service
+                            .apply_agent_presentation_resize_result(result)
+                            .unwrap()
+                    );
+                    let screen = service
+                        .agent_pane_screen("%1")
+                        .unwrap()
+                        .normal_content_lines()
+                        .join("\n");
+                    assert_eq!(screen.matches(second).count(), 1, "{screen}");
+                    assert!(!screen.contains(payload), "{screen}");
+                    assert_eq!(
+                        service.message_service().snapshot_state().unwrap(),
+                        messages
+                    );
+                    service.terminate_all_pane_processes().unwrap();
+                    return;
+                }
+                if retire_between {
+                    service
+                        .append_agent_status_text_to_terminal_buffer("%1", "BETWEEN_CALLBACKS")
+                        .unwrap();
+                }
+            }
+        }
+        if replay {
+            let dispatches = service
+                .presentation
+                .take_agent_presentation_resize_dispatch_effects_up_to(1);
+            assert!(
+                matches!(dispatches.as_slice(), [crate::runtime::RuntimeSideEffect::DispatchAgentPresentationResize { pane_id, .. }] if pane_id == "%1")
+            );
+            let work = service
+                .take_agent_presentation_resize_work("%1")
+                .unwrap()
+                .expect("the requested resize remains pending after both callbacks");
+            let projection = RuntimeSessionService::build_agent_presentation_resize(work)
+                .unwrap()
+                .expect("the admitted sender rows support semantic replay");
+            assert!(
+                service
+                    .apply_agent_presentation_resize_result(projection)
+                    .unwrap()
+            );
+            service
+                .append_agent_status_text_to_terminal_buffer("%1", "AFTER_SETTLEMENT")
+                .unwrap();
+        }
+        service
+            .finalize_settled_outbound_message_previews("%1", &turn.turn_id, &execution)
+            .unwrap();
+        let screen = service
+            .agent_pane_screen("%1")
+            .unwrap()
+            .normal_content_lines()
+            .join("\n");
+        assert_eq!(
+            service.agent_pane_screen("%1").unwrap().size(),
+            Size::new(79, 26).unwrap()
+        );
+        assert_eq!(screen.matches(payload).count(), 1, "{screen}");
+        assert_eq!(screen.matches(second).count(), 1, "{screen}");
+        assert!(
+            screen.find(payload).unwrap() < screen.find(second).unwrap(),
+            "{screen}"
+        );
+        if retire_between {
+            let between = screen.find("BETWEEN_CALLBACKS").unwrap();
+            assert!(
+                screen.find(payload).unwrap() < between && between < screen.find(second).unwrap(),
+                "{screen}"
+            );
+        }
+        assert_eq!(
+            service.message_service().snapshot_state().unwrap(),
+            messages
+        );
+        service.terminate_all_pane_processes().unwrap();
+        return;
+    }
     // Inspect committed delivery even if presentation fails, and clean up the
     // test processes before the expected baseline panic. Never retry the send.
+    let tail = store.presentation_path(&conversation).unwrap();
+    let staging = tail.with_file_name("presentation-index.tsv.pending");
+    if fail_sender_index {
+        std::fs::create_dir(&staging).unwrap();
+    }
+    if let Some(SecondEcho::Refuse { fail_withdrawal }) = second_echo {
+        assert!(
+            displayed
+                .normal_content_lines()
+                .iter()
+                .any(|row| row.contains("second accepted echo"))
+        );
+        service
+            .persistence
+            .limit_static_presentation_rows_for_tests(1);
+        service.presentation.reject_next_streaming_composite_install = fail_withdrawal;
+    }
     let executed = service.execute_running_message_actions_for_turn(&turn, &mut execution);
+    if fail_sender_index {
+        std::fs::remove_dir(&staging).unwrap();
+    }
+    if let Some(SecondEcho::Refuse { fail_withdrawal }) = second_echo {
+        let accepted = service.message_service().snapshot_state().unwrap();
+        assert_eq!(accepted.next_sequence, sequence + 2);
+        assert_eq!(accepted.accepted_messages.len(), 2);
+        assert!(
+            execution
+                .action_results
+                .iter()
+                .all(|result| { result.status == mez_agent::ActionStatus::Succeeded })
+        );
+        let error = executed.unwrap_err();
+        assert!(error.message().contains("capacity exhausted"), "{error}");
+        assert!(!service.presentation.reject_next_streaming_composite_install);
+        let before_cleanup = service
+            .agent_pane_screen("%1")
+            .unwrap()
+            .normal_content_lines();
+        assert_eq!(
+            before_cleanup
+                .iter()
+                .any(|row| row.contains("second accepted echo")),
+            fail_withdrawal,
+        );
+        if fail_withdrawal {
+            service
+                .finalize_settled_outbound_message_previews("%1", &turn.turn_id, &execution)
+                .unwrap();
+            let screen = service
+                .agent_pane_screen("%1")
+                .unwrap()
+                .normal_content_lines()
+                .join("\n");
+            assert_eq!(screen.matches(payload).count(), 1, "{screen}");
+            assert!(!screen.contains("second accepted echo"), "{screen}");
+        }
+        service
+            .persistence
+            .limit_static_presentation_rows_for_tests(2);
+        service
+            .append_agent_status_text_to_terminal_buffer("%1", "AFTER_REFUSAL")
+            .unwrap();
+        service
+            .finalize_settled_outbound_message_previews("%1", &turn.turn_id, &execution)
+            .unwrap();
+        let screen = service
+            .agent_pane_screen("%1")
+            .unwrap()
+            .normal_content_lines()
+            .join("\n");
+        assert_eq!(screen.matches(payload).count(), 1, "{screen}");
+        assert!(!screen.contains("second accepted echo"), "{screen}");
+        assert!(screen.contains("AFTER_REFUSAL"), "{screen}");
+        let entries = store.inspect_presentation(&conversation).unwrap();
+        let sent = entries
+            .iter()
+            .filter_map(|row| row.source_text.as_deref())
+            .filter(|source| source.contains("\"direction\":\"sent\""))
+            .collect::<Vec<_>>();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains(payload));
+        assert_eq!(
+            service.message_service().snapshot_state().unwrap(),
+            accepted
+        );
+        service.terminate_all_pane_processes().unwrap();
+        return;
+    }
     let message_id = format!("{}:{}", turn.turn_id, action.id);
     assert_eq!(
         execution.action_results[0].status,
@@ -601,6 +995,27 @@ fn streamed_outbound_noop_case(
         "presentation finalization cannot alter messages or cursors"
     );
     assert_eq!(store.inspect_presentation(&conversation).unwrap(), entries);
+    if fail_sender_index {
+        let retained: Vec<_> = service
+            .persistence
+            .failed_static_presentation_rows_for_tests()
+            .filter(|(_, path, _)| *path == tail)
+            .collect();
+        assert_eq!(retained.len(), 1);
+        let (entry, _, stage) = retained[0];
+        let written = sent[0];
+        assert_eq!(entry.presentation, written.presentation);
+        assert_eq!(entry.source_text, written.source_text);
+        assert_eq!(entry.source_content_type, written.source_content_type);
+        assert_eq!(entry.display_lines, written.display_lines);
+        assert_eq!(entry.copy_lines, written.copy_lines);
+        assert_eq!(entry.style_names, written.style_names);
+        assert!(matches!(
+            stage,
+            crate::runtime::PresentationAppendFailureStage::UncertainWithAssignment { .. }
+        ));
+        assert!(service.ordinary_presentation_write_failed("%1"));
+    }
     assert_eq!(
         service.snapshot_unsettled_received_peer_message_presentations(),
         receipts,

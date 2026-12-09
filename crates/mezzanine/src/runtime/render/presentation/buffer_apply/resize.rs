@@ -128,7 +128,10 @@ impl RuntimeSessionService {
                 .remove(pane_id);
             return Ok(None);
         }
-        if self.ordinary_presentation_write_failed(pane_id)
+        // The provisional resize already applies the new geometry. A durable
+        // rebase here would split this response's sender ordering baseline.
+        if self.sender_layout_holds_resize(pane_id, &conversation_id)
+            || self.ordinary_presentation_write_failed(pane_id)
             || self
                 .persistence
                 .presentation_reconstruction_pending(&conversation_id)
@@ -413,6 +416,7 @@ impl RuntimeSessionService {
                 })
             && self.agent_pane_screen_lineage(&result.pane_id, &result.conversation_id)
                 == Some(result.captured_lineage)
+            && !self.sender_layout_holds_resize(&result.pane_id, &result.conversation_id)
             && !self.ordinary_presentation_write_failed(&result.pane_id)
             && self
                 .agent_pane_screen(&result.pane_id)

@@ -21,6 +21,7 @@ impl RuntimeSessionService {
         pane_id: &str,
         action_identity: &str,
         source: &RuntimeStreamingMessageSource,
+        order: Option<StreamedSenderOrder>,
     ) -> Result<()> {
         let projection = streaming_outbound_message_projection_with_theme(
             source,
@@ -34,6 +35,7 @@ impl RuntimeSessionService {
             source.text.as_str(),
             source.content_type.as_str(),
             source.direct_parent,
+            order,
         );
         let entry = source.entry.clone().unwrap_or_else(|| {
             self.presentation_entry(
@@ -68,6 +70,7 @@ impl RuntimeSessionService {
         pane_id: &str,
         action_identity: &str,
         source: &RuntimeStreamingMessageSource,
+        order: StreamedSenderOrder,
     ) -> Result<()> {
         let projection = streaming_outbound_message_projection_with_theme(
             source,
@@ -81,8 +84,9 @@ impl RuntimeSessionService {
             source.text.as_str(),
             source.content_type.as_str(),
             source.direct_parent,
+            Some(order),
         );
-        self.persist_streamed_presentation(
+        let prepared = self.prepare_streamed_presentation(
             pane_id,
             source.entry.clone(),
             (
@@ -102,15 +106,17 @@ impl RuntimeSessionService {
                 AGENT_PRESENTATION_PEER_MESSAGE_CONTENT_TYPE,
             )),
         );
-        Ok(())
+        // The streamed projection is already installed. Admit its exact row
+        // before the caller records settlement; never send the message here.
+        self.install_static_presentation(prepared, |_| Ok(()))
     }
 
     /// Settles one accepted model-authored outbound message presentation.
     ///
     /// Message-service acceptance is the sole authority for this sender row.
     /// An exact streamed source keeps its installed screen in place; an
-    /// accepted non-streaming action appends the same live-only rendition.
-    /// Neither path persists a sender source or changes receiver receipts.
+    /// accepted non-streaming action appends the same rendition. Sender
+    /// persistence uses ordinary custody and never changes receiver receipts.
     pub(crate) fn settle_accepted_outbound_message_preview(
         &mut self,
         pane_id: &str,
@@ -175,10 +181,11 @@ impl RuntimeSessionService {
             })
             .cloned();
         if let Some(source) = streamed_source {
-            // Completion verified the complete provider source. Keep the
-            // cumulative owner until every outbound action from this response
-            // settles, so a later rejected sibling can still restore the
-            // shared baseline instead of leaving a partial sender transcript.
+            let order = StreamedSenderOrder {
+                response_index: self.presentation.agent_streaming_say_presentations[pane_id]
+                    .response_index,
+                action_index,
+            };
             if self
                 .presentation
                 .agent_streaming_say_presentations
@@ -189,13 +196,51 @@ impl RuntimeSessionService {
                     pane_id,
                     action.id.as_str(),
                     &source,
+                    Some(order),
                 )?;
             } else {
-                self.persist_accepted_outbound_message_presentation(
-                    pane_id,
-                    action.id.as_str(),
-                    &source,
-                )?;
+                let result = self
+                    .prepare_admitted_outbound_baseline(pane_id, action_index, &source)
+                    .and_then(|baseline| {
+                        self.persist_accepted_outbound_message_presentation(
+                            pane_id,
+                            action.id.as_str(),
+                            &source,
+                            order,
+                        )?;
+                        Ok(baseline)
+                    });
+                match result {
+                    Ok((layout, baseline)) => {
+                        let presentation = self
+                            .presentation
+                            .agent_streaming_say_presentations
+                            .get_mut(pane_id)
+                            .expect("sender admission does not replace the streaming owner");
+                        presentation.baseline_screen = std::sync::Arc::new(baseline);
+                        presentation.admitted_outbound = Some(layout);
+                        presentation.outbound_messages.remove(&action_index);
+                        presentation.outbound_layout_pending = true;
+                        presentation.revision = presentation.revision.wrapping_add(1);
+                        presentation.projected_revision = None;
+                        if presentation.outbound_messages.is_empty() {
+                            self.presentation
+                                .redispatch_pending_agent_presentation_resize(pane_id);
+                        }
+                    }
+                    Err(error) => {
+                        if self
+                            .withdraw_unadmitted_outbound_preview(pane_id, turn_id, action_index)
+                            .is_err()
+                        {
+                            let _ = self.append_lifecycle_event(
+                                crate::runtime::EventKind::Diagnostic,
+                                r#"{"diagnostic":"unadmitted sender preview withdrawal could not install; layout remains pending"}"#.to_string(),
+                            );
+                        }
+                        return Err(error);
+                    }
+                }
             }
             self.presentation
                 .agent_settled_outbound_message_actions
@@ -237,10 +282,144 @@ impl RuntimeSessionService {
             text: payload.clone(),
             complete: true,
         };
-        self.append_accepted_outbound_message_presentation(pane_id, action.id.as_str(), &source)?;
+        self.append_accepted_outbound_message_presentation(
+            pane_id,
+            action.id.as_str(),
+            &source,
+            None,
+        )?;
         self.presentation
             .agent_settled_outbound_message_actions
             .insert(identity);
+        Ok(())
+    }
+
+    /// Prepares the rollback image before admitting the row: retirement can then
+    /// keep the admitted echo without projecting it again over durable replay.
+    fn prepare_admitted_outbound_baseline(
+        &self,
+        pane_id: &str,
+        action_index: usize,
+        source: &RuntimeStreamingMessageSource,
+    ) -> Result<(
+        crate::runtime::render::RuntimeAdmittedOutboundLayout,
+        TerminalScreen,
+    )> {
+        let owner = &self.presentation.agent_streaming_say_presentations[pane_id];
+        if self.agent_pane_screen_lineage(pane_id, &owner.conversation_id)
+            != Some(owner.installed_lineage)
+            || self
+                .agent_shell_store()
+                .get(pane_id)
+                .is_none_or(|session| session.session_id != owner.conversation_id)
+        {
+            return Err(MezError::invalid_state(
+                "sender presentation screen owner changed",
+            ));
+        }
+        let context = self.agent_streaming_say_projection_context(pane_id)?;
+        let mut layout = owner.admitted_outbound.clone().unwrap_or_else(|| {
+            crate::runtime::render::RuntimeAdmittedOutboundLayout {
+                prefix: owner.baseline_screen.clone(),
+                sources: Default::default(),
+            }
+        });
+        layout.sources.insert(action_index, source.clone());
+        let screen = Self::build_agent_streaming_say_projection(
+            crate::runtime::RuntimeStreamingSayProjectionWork {
+                pane_id: pane_id.to_string(),
+                turn_id: owner.turn_id.clone(),
+                response_index: owner.response_index,
+                conversation_id: owner.conversation_id.clone(),
+                revision: owner.revision,
+                installed_lineage: owner.installed_lineage,
+                baseline_screen: layout.prefix.clone(),
+                rationale: None,
+                actions: Default::default(),
+                outbound_messages: layout.sources.clone(),
+                shell_commands: Default::default(),
+                shell_summaries: Default::default(),
+                action_headers: Default::default(),
+                thinking_enabled: context.thinking_enabled,
+                shell_classification: context.shell_classification,
+                presentation_columns: context.presentation_columns,
+                frame_width: context.frame_width,
+                table_width: context.table_width,
+                ui_theme: context.ui_theme,
+                screen_size: context.screen_size,
+            },
+        )?
+        .screen;
+        Ok((layout, screen))
+    }
+
+    pub(super) fn sender_layout_holds_resize(&self, pane_id: &str, conversation_id: &str) -> bool {
+        self.presentation
+            .agent_streaming_say_presentations
+            .get(pane_id)
+            .is_some_and(|owner| {
+                !owner.layout_retired
+                    && owner.conversation_id == conversation_id
+                    && owner.admitted_outbound.is_some()
+                    && !owner.outbound_messages.is_empty()
+                    && self.agent_pane_screen_lineage(pane_id, conversation_id)
+                        == Some(owner.installed_lineage)
+            })
+    }
+
+    /// Withdraws only a sender row that was not admitted for presentation.
+    /// Transport remains accepted; already-settled siblings stay in the baseline
+    /// or the remaining projection, and stale screen generations are not replaced.
+    fn withdraw_unadmitted_outbound_preview(
+        &mut self,
+        pane_id: &str,
+        turn_id: &str,
+        action_index: usize,
+    ) -> Result<()> {
+        let Some(presentation) = self
+            .presentation
+            .agent_streaming_say_presentations
+            .get_mut(pane_id)
+            .filter(|presentation| presentation.turn_id == turn_id && !presentation.layout_retired)
+        else {
+            return Ok(());
+        };
+        if presentation
+            .outbound_messages
+            .remove(&action_index)
+            .is_none()
+        {
+            return Ok(());
+        }
+        presentation.revision = presentation.revision.wrapping_add(1);
+        presentation.projected_revision = None;
+        presentation.outbound_layout_pending = true;
+        let conversation_id = presentation.conversation_id.clone();
+        let lineage = presentation.installed_lineage;
+        if presentation.outbound_messages.is_empty() && presentation.admitted_outbound.is_some() {
+            self.presentation
+                .redispatch_pending_agent_presentation_resize(pane_id);
+        }
+        if let Some(indices) = self
+            .presentation
+            .agent_promoted_streaming_say_actions
+            .get_mut(&(pane_id.to_string(), turn_id.to_string()))
+        {
+            indices.remove(&action_index);
+        }
+        if self.agent_pane_screen_lineage(pane_id, &conversation_id) != Some(lineage)
+            || self
+                .agent_shell_store()
+                .get(pane_id)
+                .is_none_or(|session| session.session_id != conversation_id)
+        {
+            return Ok(());
+        }
+        if let Some(work) = self.take_agent_streaming_say_projection_work(pane_id, turn_id)? {
+            let result = Self::build_agent_streaming_say_projection(work)?;
+            self.apply_agent_streaming_say_projection_outcome(result)?
+                .require_accepted("unadmitted outbound preview withdrawal was rejected")?;
+        }
         Ok(())
     }
 
@@ -265,7 +444,7 @@ impl RuntimeSessionService {
         else {
             return Ok(());
         };
-        if presentation.outbound_messages.is_empty() {
+        if presentation.outbound_messages.is_empty() && !presentation.outbound_layout_pending {
             return Ok(());
         }
         let settled = execution
@@ -324,7 +503,8 @@ impl RuntimeSessionService {
             .agent_streaming_say_presentations
             .get(pane_id)
             .is_some_and(|presentation| {
-                presentation.rationale.is_some()
+                presentation.outbound_layout_pending
+                    || presentation.rationale.is_some()
                     || !presentation.actions.is_empty()
                     || !presentation.outbound_messages.is_empty()
                     || !presentation.shell_commands.is_empty()
@@ -358,6 +538,8 @@ impl RuntimeSessionService {
                 .require_accepted("settled outbound preview projection was rejected")?;
         }
         self.finalize_agent_streaming_say_presentation(pane_id, Some(turn_id))?;
+        self.presentation
+            .redispatch_pending_agent_presentation_resize(pane_id);
         Ok(())
     }
 }

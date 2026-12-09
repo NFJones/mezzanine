@@ -6,6 +6,53 @@
 
 use super::*;
 
+/// Order streamed sender echoes within the slots occupied by their exact
+/// response. Legacy rows, receiver receipts and intervening entries keep their
+/// sequence positions. Conflicting ordinals leave the whole group unchanged.
+fn order_streamed_sender_echoes(entries: &mut [&AgentPresentationEntry]) {
+    let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for (position, &entry) in entries.iter().enumerate() {
+        if entry.source_content_type.as_deref()
+            != Some(AGENT_PRESENTATION_PEER_MESSAGE_CONTENT_TYPE)
+        {
+            continue;
+        }
+        let Some(turn_id) = entry.turn_id.as_deref() else {
+            continue;
+        };
+        if let Some(source) = entry
+            .source_text
+            .as_deref()
+            .and_then(decoded_peer_message_presentation_source)
+            && source.direction == "sent"
+            && let Some(order) = source.sender_order
+        {
+            groups
+                .entry((
+                    entry.conversation_id.as_str(),
+                    entry.pane_id.as_str(),
+                    turn_id,
+                    order.response_index,
+                ))
+                .or_default()
+                .push((position, order.action_index, entry));
+        }
+    }
+    for mut group in groups.into_values().filter(|group| group.len() > 1) {
+        let positions = group
+            .iter()
+            .map(|(position, _, _)| *position)
+            .collect::<Vec<_>>();
+        group.sort_unstable_by_key(|(_, ordinal, _)| *ordinal);
+        if group.windows(2).any(|pair| pair[0].1 == pair[1].1) {
+            continue;
+        }
+        for (position, (_, _, entry)) in positions.into_iter().zip(group) {
+            entries[position] = entry;
+        }
+    }
+}
+
 impl RuntimeSessionService {
     /// Replays persisted presentation entries into the pane terminal buffer.
     pub(crate) fn replay_agent_presentation_entries_to_terminal_buffer(
@@ -37,6 +84,7 @@ impl RuntimeSessionService {
         let result = (|| -> Result<bool> {
             let mut sorted_entries = entries.iter().collect::<Vec<_>>();
             sorted_entries.sort_by_key(|entry| entry.sequence);
+            order_streamed_sender_echoes(&mut sorted_entries);
             for entry in sorted_entries {
                 if entry.source_content_type.as_deref()
                     == Some(crate::storage::transcript::fallback::CONTENT_TYPE)
@@ -159,6 +207,7 @@ impl RuntimeSessionService {
                                     pane_id,
                                     encoded.action_identity.as_deref().unwrap_or_default(),
                                     &source,
+                                    encoded.sender_order,
                                 )?;
                             } else {
                                 if encoded.direction == "received"
@@ -533,6 +582,8 @@ impl RuntimeSessionService {
                 streaming.installed_lineage = durable_lineage;
                 streaming.baseline_screen = std::sync::Arc::new(durable_screen.clone());
                 streaming.provider_screen = std::sync::Arc::new(durable_screen.clone());
+                // The durable baseline now includes the admitted sender rows.
+                streaming.admitted_outbound = None;
                 streaming.projected_revision = None;
                 streaming.projected_context = None;
                 streaming.projected_actions = None;

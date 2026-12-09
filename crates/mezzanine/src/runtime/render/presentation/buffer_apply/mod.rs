@@ -166,6 +166,9 @@ struct PeerMessagePresentationSource {
     /// Stable sender action identity used only to distinguish durable sent rows.
     #[serde(default)]
     action_identity: Option<String>,
+    /// Validated streamed response and action ordinal, absent on older rows.
+    #[serde(default)]
+    sender_order: Option<StreamedSenderOrder>,
     peer: String,
     payload: String,
     /// Envelope media type the live echo gated on; absent on legacy records.
@@ -486,8 +489,9 @@ fn sent_peer_message_presentation_source(
     payload: &str,
     content_type: &str,
     direct_parent: bool,
+    sender_order: Option<StreamedSenderOrder>,
 ) -> String {
-    serde_json::json!({
+    let mut source = serde_json::json!({
         "direction": "sent",
         "action_identity": action_identity,
         "peer": recipient_label,
@@ -495,8 +499,17 @@ fn sent_peer_message_presentation_source(
         "content_type": content_type,
         "direct_parent": direct_parent,
         "presentation_eligible": true,
-    })
-    .to_string()
+    });
+    if let Some(order) = sender_order {
+        source["sender_order"] = serde_json::json!(order);
+    }
+    source.to_string()
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+struct StreamedSenderOrder {
+    response_index: usize,
+    action_index: usize,
 }
 
 /// Decodes one persisted peer-message source for geometry-aware replay.
