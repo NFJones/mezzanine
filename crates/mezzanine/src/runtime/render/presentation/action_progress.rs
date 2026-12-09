@@ -1197,54 +1197,9 @@ impl RuntimeSessionService {
             &remaining,
             self.ui_theme(),
         )?;
-        #[cfg(test)]
-        if self.agent_presentation_install_held_for_tests(pane_id) {
-            return Err(MezError::invalid_state(
-                "injected held pre-install presentation failure",
-            ));
-        }
-        let installed_lineage = self
-            .update_agent_pane_screen_preserving_interaction(
-                pane_id,
-                &presentation.conversation_id,
-                candidate,
-            )
-            .ok_or_else(|| {
-                MezError::invalid_state("executor progress promotion conversation changed")
-            })?;
-        if let Some(baseline) = streaming_baseline
-            && let Some(streaming) = self
-                .presentation
-                .agent_streaming_say_presentations
-                .get_mut(pane_id)
-        {
-            streaming.baseline_screen = baseline;
-            streaming.provider_screen = std::sync::Arc::new(durable_base.clone());
-        }
-        if let Some(rows) = new_preview_rows
-            && let Some(preview) = self
-                .presentation
-                .agent_shell_output_previews
-                .get_mut(pane_id)
-                .filter(|preview| {
-                    preview.conversation_id == presentation.conversation_id
-                        && preview.installed_lineage == old_lineage
-                })
-        {
-            preview.baseline_screen = std::sync::Arc::new(durable_base);
-            preview.transient_rows = rows;
-        }
-        self.synchronize_action_progress_companion_lineage(
-            pane_id,
-            &presentation.conversation_id,
-            old_lineage,
-            installed_lineage,
-        );
-        presentation.installed_lineage = installed_lineage;
-        presentation.transient_rows = transient_rows;
-        self.presentation
-            .commit_action_progress(pane_id, Some(presentation));
-        if !target_sections.is_empty() {
+        let prepared = if target_sections.is_empty() {
+            None
+        } else {
             let flattened = target_sections
                 .iter()
                 .flat_map(|(style, lines, _)| lines.iter().map(move |line| (*style, line)))
@@ -1286,7 +1241,7 @@ impl RuntimeSessionService {
                 )
             };
             // Confirmation is per mutation component, not whole-action success.
-            // Promotion has already checked exact execution/source/lineage fences.
+            // The exact execution/source/lineage fences were checked above.
             let activity = {
                 if let Some(execution) = self.agent_turn_executions().get(&key.turn_id)
                     && let Some(ordinal) =
@@ -1347,7 +1302,7 @@ impl RuntimeSessionService {
                 .map(|section| section.2.clone())
                 .unwrap_or_else(|| component.entry.clone());
             self.with_presentation_entry(pane_id, entry, |service| {
-                service.persist_agent_presentation_entry(
+                Ok(service.prepare_agent_presentation_entry(
                     pane_id,
                     flattened
                         .iter()
@@ -1371,11 +1326,66 @@ impl RuntimeSessionService {
                             )
                         },
                     )),
+                ))
+            })?
+        };
+        let conversation_id = presentation.conversation_id.clone();
+        self.install_streamed_presentation_group(
+            pane_id,
+            &conversation_id,
+            prepared.into_iter().collect(),
+            |service| {
+                #[cfg(test)]
+                if service.agent_presentation_install_held_for_tests(pane_id) {
+                    return Err(MezError::invalid_state(
+                        "injected held pre-install presentation failure",
+                    ));
+                }
+                let installed_lineage = service
+                    .update_agent_pane_screen_preserving_interaction(
+                        pane_id,
+                        &conversation_id,
+                        candidate,
+                    )
+                    .ok_or_else(|| {
+                        MezError::invalid_state("executor progress promotion conversation changed")
+                    })?;
+                if let Some(baseline) = streaming_baseline
+                    && let Some(streaming) = service
+                        .presentation
+                        .agent_streaming_say_presentations
+                        .get_mut(pane_id)
+                {
+                    streaming.baseline_screen = baseline;
+                    streaming.provider_screen = std::sync::Arc::new(durable_base.clone());
+                }
+                if let Some(rows) = new_preview_rows
+                    && let Some(preview) = service
+                        .presentation
+                        .agent_shell_output_previews
+                        .get_mut(pane_id)
+                        .filter(|preview| {
+                            preview.conversation_id == conversation_id
+                                && preview.installed_lineage == old_lineage
+                        })
+                {
+                    preview.baseline_screen = std::sync::Arc::new(durable_base);
+                    preview.transient_rows = rows;
+                }
+                service.synchronize_action_progress_companion_lineage(
+                    pane_id,
+                    &conversation_id,
+                    old_lineage,
+                    installed_lineage,
                 );
+                presentation.installed_lineage = installed_lineage;
+                presentation.transient_rows = transient_rows;
+                service
+                    .presentation
+                    .commit_action_progress(pane_id, Some(presentation));
                 Ok(())
-            })?;
-        }
-        Ok(true)
+            },
+        )
     }
 
     fn render_one_action_progress_component(

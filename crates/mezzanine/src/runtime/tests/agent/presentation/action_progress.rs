@@ -1255,6 +1255,134 @@ fn runtime_action_progress_confirmed_diff_survives_failure_without_duplicates() 
     );
 }
 
+#[test]
+fn runtime_action_progress_promotion_reserves_and_retains_failed_publication() {
+    let action = patch_action();
+    let (mut service, turn) = running_action_progress_fixture(
+        action.clone(),
+        "custody-marker",
+        "# __MEZ_APPLY_PATCH_WRITE_PHASE__",
+    );
+    let root = temp_root("action-progress-promotion-custody");
+    let store = AgentTranscriptStore::new(root.clone());
+    service.set_agent_transcript_store(store.clone());
+    service.presentation.occurrence_clock_millis = Some(Some(1234));
+    let diff = "--- a/note.txt\n+++ b/note.txt\n@@ -1 +1 @@\n-old\n+confirmed-custody\n";
+    let progress = transaction_progress(
+        &turn.turn_id,
+        &action.id,
+        "custody-marker",
+        1,
+        ActionPresentationComponentIdentity::confirmed_mutation(0, "note.txt"),
+        diff,
+    );
+    assert!(
+        service
+            .apply_action_presentation_progress(progress.clone())
+            .unwrap()
+    );
+    let occurrence = service.action_presentation_progress_entries_for_tests("%1");
+    assert_eq!(occurrence.len(), 1);
+    assert_eq!(occurrence[0].occurrence.unix_millis, Some(1234));
+    let lineage = service.agent_pane_screen_lineage("%1", &turn.conversation_id);
+    let screen = service
+        .agent_pane_screen("%1")
+        .unwrap()
+        .normal_content_lines();
+    let path = store.presentation_path(&turn.conversation_id).unwrap();
+
+    service
+        .persistence
+        .limit_static_presentation_rows_for_tests(0);
+    assert!(
+        !service
+            .promote_confirmed_action_presentation_progress(&progress)
+            .unwrap()
+    );
+    service
+        .persistence
+        .limit_static_presentation_rows_for_tests(1);
+    service.hold_agent_presentation_installs_for_tests(true);
+    let error = service
+        .promote_confirmed_action_presentation_progress(&progress)
+        .unwrap_err();
+    service.hold_agent_presentation_installs_for_tests(false);
+    assert!(error.message().contains("held pre-install"), "{error}");
+    assert_eq!(
+        service.action_presentation_progress_counts_for_tests("%1"),
+        (1, 0)
+    );
+    assert_eq!(
+        service.action_presentation_progress_entries_for_tests("%1"),
+        occurrence
+    );
+    assert_eq!(
+        service.agent_pane_screen_lineage("%1", &turn.conversation_id),
+        lineage
+    );
+    assert_eq!(
+        service
+            .agent_pane_screen("%1")
+            .unwrap()
+            .normal_content_lines(),
+        screen
+    );
+    assert!(!path.exists());
+
+    std::fs::create_dir_all(path.with_file_name("presentation-index.tsv.pending")).unwrap();
+    service.presentation.occurrence_clock_millis = Some(Some(9000));
+    assert!(
+        service
+            .promote_confirmed_action_presentation_progress(&progress)
+            .unwrap()
+    );
+    assert!(
+        !service
+            .promote_confirmed_action_presentation_progress(&progress)
+            .unwrap()
+    );
+    assert!(service.ordinary_presentation_write_failed("%1"));
+    assert_eq!(
+        service.action_presentation_progress_counts_for_tests("%1"),
+        (0, 1)
+    );
+    let rows = store.inspect_presentation(&turn.conversation_id).unwrap();
+    assert_eq!(rows.len(), 1);
+    {
+        let mut retained = service
+            .persistence
+            .failed_static_presentation_rows_for_tests();
+        let (row, destination, stage) = retained.next().unwrap();
+        assert!(retained.next().is_none());
+        assert_eq!(destination, path);
+        assert_eq!(row.presentation.as_ref(), Some(&occurrence[0]));
+        assert_eq!(row.source_text, rows[0].source_text);
+        assert_eq!(row.display_lines, rows[0].display_lines);
+        assert_eq!(row.copy_lines, rows[0].copy_lines);
+        assert_eq!(row.style_names, rows[0].style_names);
+        assert_eq!(row.ansi_text, rows[0].ansi_text);
+        assert!(matches!(
+            stage,
+            crate::runtime::PresentationAppendFailureStage::UncertainWithAssignment {
+                first: 1,
+                last: 1,
+                ..
+            }
+        ));
+        let source = crate::storage::transcript::activity::ActivitySource::decode(
+            row.source_text.as_deref().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(source.source, diff);
+        assert_eq!(
+            source.transaction.as_deref(),
+            Some("transaction:custody-marker")
+        );
+    }
+    drop(service);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Multiple positively confirmed endpoints share an exact transaction group,
 /// but retain separate section evidence. Explicit detail from another pane and
 /// source-backed replay must preserve both sections without new durable rows.

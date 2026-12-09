@@ -1234,29 +1234,7 @@ impl RuntimeSessionService {
         ))
     }
 
-    /// Persists one durable user-visible agent presentation entry.
-    pub(super) fn persist_agent_presentation_entry(
-        &mut self,
-        pane_id: &str,
-        style_names: Vec<String>,
-        display_lines: Vec<String>,
-        copy_lines: Vec<String>,
-        ansi_text: String,
-        source: Option<(&str, &str)>,
-    ) {
-        if let Some((store, entry)) = self.prepare_agent_presentation_entry(
-            pane_id,
-            style_names,
-            display_lines,
-            copy_lines,
-            ansi_text,
-            source,
-        ) {
-            self.persist_prepared_presentation(store, entry);
-        }
-    }
-
-    fn prepare_agent_presentation_entry(
+    pub(super) fn prepare_agent_presentation_entry(
         &mut self,
         pane_id: &str,
         style_names: Vec<String>,

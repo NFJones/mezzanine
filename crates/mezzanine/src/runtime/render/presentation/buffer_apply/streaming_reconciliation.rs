@@ -571,7 +571,7 @@ impl RuntimeSessionService {
 
     /// Reserves every ordinary row before making the group's screen permanent.
     /// Special rows retain their publication path and are not dispatched on refusal.
-    pub(super) fn install_streamed_presentation_group(
+    pub(in crate::runtime::render::presentation) fn install_streamed_presentation_group(
         &mut self,
         pane_id: &str,
         conversation_id: &str,
