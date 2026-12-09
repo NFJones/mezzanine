@@ -1329,7 +1329,7 @@ impl RuntimeSessionService {
             .publish_static_presentation(attempt)
             .is_err()
         {
-            self.report_failed_presentation_write();
+            self.report_failed_retained_presentation_write(attempt);
         }
         Ok(())
     }
@@ -1399,6 +1399,37 @@ impl RuntimeSessionService {
 
     fn fence_failed_presentation_write(&mut self, conversation_id: &str, owner: u64) {
         self.mark_ordinary_presentation_write_failed(conversation_id, &[owner]);
+        self.report_failed_presentation_write();
+    }
+
+    /// Rearms existing resize work after a synchronous index publication failure.
+    /// Dispatch offers metadata settlement, not another append or an early replay.
+    fn report_failed_retained_presentation_write(&mut self, attempt: u64) {
+        if let Some((conversation_id, path)) = self
+            .persistence
+            .synchronous_presentation_recovery_target(attempt)
+            && self
+                .persistence
+                .transcript_store()
+                .and_then(|store| store.presentation_path(conversation_id).ok())
+                .as_deref()
+                == Some(path)
+        {
+            let panes: Vec<_> = self
+                .agent_shell_store()
+                .sessions()
+                .filter(|session| {
+                    session.session_id == conversation_id
+                        && !session.ephemeral
+                        && session.visibility == AgentShellVisibility::Visible
+                })
+                .map(|session| session.pane_id.clone())
+                .collect();
+            for pane in panes {
+                self.presentation
+                    .redispatch_pending_agent_presentation_resize(&pane);
+            }
+        }
         self.report_failed_presentation_write();
     }
 

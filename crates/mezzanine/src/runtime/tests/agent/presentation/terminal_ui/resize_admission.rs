@@ -1366,7 +1366,15 @@ fn runtime_static_presentation_retains_synchronous_post_sync_placement() {
     let path = store.presentation_path(&conversation).unwrap();
     let prefix = fs::read(&path).unwrap();
     let original = fs::metadata(&path).unwrap();
-    fs::create_dir(path.with_file_name("presentation-index.tsv.pending")).unwrap();
+    service
+        .apply_pane_resize_completion_event("%1", Size::new(40, 18).unwrap())
+        .unwrap();
+    assert!(matches!(
+        service.presentation.take_agent_presentation_resize_dispatch_effects().as_slice(),
+        [RuntimeSideEffect::DispatchAgentPresentationResize { pane_id, .. }] if pane_id == "%1"
+    ));
+    let obstruction = path.with_file_name("presentation-index.tsv.pending");
+    fs::create_dir(&obstruction).unwrap();
     service
         .append_agent_assistant_text_to_terminal_buffer("%1", "SYNCEDTAIL")
         .unwrap();
@@ -1390,6 +1398,48 @@ fn runtime_static_presentation_retains_synchronous_post_sync_placement() {
             .failed_static_presentation_index_for_tests(attempt)
             .is_some()
     );
+    assert!(matches!(
+        service.presentation.take_agent_presentation_resize_dispatch_effects().as_slice(),
+        [RuntimeSideEffect::DispatchAgentPresentationResize { pane_id, .. }] if pane_id == "%1"
+    ));
+    assert!(
+        service
+            .take_agent_presentation_resize_work("%1")
+            .unwrap()
+            .is_none()
+    );
+    fs::remove_dir(&obstruction).unwrap();
+    let Some(crate::runtime::PresentationIndexRecoveryClaim::Ready(work)) =
+        service.claim_resize_presentation_index_recovery("%1")
+    else {
+        panic!("the retained batch should own the one-shot recovery");
+    };
+    assert!(service.adopt_resize_presentation_index_recovery(work.execute().unwrap()));
+    assert!(!service.ordinary_presentation_write_failed("%1"));
+    assert!(
+        service
+            .claim_resize_presentation_index_recovery("%1")
+            .is_none()
+    );
+    let work = service
+        .take_agent_presentation_resize_work("%1")
+        .unwrap()
+        .unwrap();
+    let result = RuntimeSessionService::build_agent_presentation_resize(work)
+        .unwrap()
+        .unwrap();
+    assert!(
+        service
+            .apply_agent_presentation_resize_result(result)
+            .unwrap()
+    );
+    let screen = service
+        .agent_pane_screen("%1")
+        .unwrap()
+        .normal_content_lines()
+        .join("\n");
+    assert_eq!(screen.matches("SYNCEDTAIL").count(), 1, "{screen}");
+    assert_eq!(fs::read(&path).unwrap(), bytes);
     drop(service);
     fs::remove_dir_all(root).unwrap();
 

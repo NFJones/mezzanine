@@ -615,7 +615,7 @@ impl RuntimeSessionService {
                         .publish_preview_presentation(&reservation_owner, attempt)
                         .is_err()
                     {
-                        self.report_failed_presentation_write();
+                        self.report_failed_retained_presentation_write(attempt);
                     }
                 }
                 RuntimePendingFinalSayWrite::Special(prepared) => {

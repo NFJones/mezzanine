@@ -155,6 +155,22 @@ impl StaticPresentationWrites {
 }
 
 impl RuntimePersistenceComponent {
+    /// Identifies a newly failed synchronous write eligible for index recovery.
+    pub(crate) fn synchronous_presentation_recovery_target(
+        &self,
+        attempt: u64,
+    ) -> Option<(&str, &std::path::Path)> {
+        let write = self.static_presentation_writes.rows.get(&attempt)?;
+        if write.index_recovery_issued
+            || write.failed_batch.as_deref() != Some(&[attempt])
+            || self.presentation_reconstruction_pending(&write.row.conversation_id)
+        {
+            return None;
+        }
+        write.pending_index.as_ref()?;
+        Some((&write.row.conversation_id, &write.path))
+    }
+
     /// Captures at most one batch and one bounded copy of its rows. A refused or
     /// lost worker never retries this batch and never changes existing fences.
     pub(crate) fn claim_presentation_index_recovery(

@@ -492,7 +492,7 @@ impl RuntimeSessionService {
                     .publish_preview_presentation(&owner, attempt)
                     .is_err()
                 {
-                    service.report_failed_presentation_write();
+                    service.report_failed_retained_presentation_write(attempt);
                     return false;
                 }
                 synchronous
