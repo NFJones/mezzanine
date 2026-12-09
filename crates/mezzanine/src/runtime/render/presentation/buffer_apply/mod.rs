@@ -137,16 +137,7 @@ fn release_later_streaming_action(
 /// Content type for structured macro lifecycle rows rendered at replay geometry.
 const AGENT_PRESENTATION_MACRO_LIFECYCLE_CONTENT_TYPE: &str =
     "application/vnd.mezzanine.agent-presentation.macro-lifecycle+json; charset=utf-8";
-/// Content type for one logged interagent peer message rendered at replay geometry.
-///
-/// The source is a JSON record holding the peer name and payload exactly as the
-/// echo received them, rather than plain text, because the peer name must
-/// survive replay: a rebuilt line has to show the same origin as the live line,
-/// and the plain-text user-prompt content type cannot carry it. The record keeps
-/// the unbounded values so replay can hand the renderer the same input the live
-/// writer had and rebuild a byte-identical line.
-pub(crate) const AGENT_PRESENTATION_PEER_MESSAGE_CONTENT_TYPE: &str =
-    "application/vnd.mezzanine.agent-presentation.peer-message+json; charset=utf-8";
+pub(crate) use mez_transcript_store::PEER_PRESENTATION_CONTENT_TYPE as AGENT_PRESENTATION_PEER_MESSAGE_CONTENT_TYPE;
 /// Maximum byte length of one persisted peer-message source accepted at replay.
 ///
 /// The writer stores the peer name and payload it was given, so a record larger

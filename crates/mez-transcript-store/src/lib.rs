@@ -88,6 +88,12 @@ pub use wrap::{
     wrap_agent_log_text,
 };
 
+/// Content type of a persisted peer-message presentation source. Its JSON
+/// preserves the peer label and payload for replay separately from transcript
+/// history. Ordinary index settlement leaves peer publication to its owner.
+pub const PEER_PRESENTATION_CONTENT_TYPE: &str =
+    "application/vnd.mezzanine.agent-presentation.peer-message+json; charset=utf-8";
+
 #[cfg(any(test, feature = "test-support"))]
 pub use encoding::transcript_decode_count;
 #[cfg(any(test, feature = "test-support"))]

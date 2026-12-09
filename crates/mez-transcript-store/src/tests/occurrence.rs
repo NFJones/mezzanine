@@ -650,6 +650,13 @@ fn presentation_appends_preserve_a_torn_tail_with_an_index() {
         .store(true, Ordering::SeqCst);
     let inputs = [presentation("history", 200), presentation("history", 300)];
     let failed = store.append_presentation_many_observed(&inputs);
+    assert!(
+        failed
+            .as_ref()
+            .unwrap_err()
+            .pending_index_publication()
+            .is_none()
+    );
     let Err(PresentationAppendFailure::Uncertain {
         assigned: Some(range),
         placement: Some(placement),
@@ -855,6 +862,139 @@ fn presentation_sequence_accounts_for_complete_rows_beyond_stale_index() {
     assert_eq!(snapshot, vec![first.clone(), second.clone()]);
     assert_eq!(sequence, 2);
     assert_eq!(rows, vec![first, second, third]);
+}
+
+/// Settle the original synced rows by publishing metadata, not by appending.
+#[test]
+fn presentation_settles_pending_index_without_reappending() {
+    let root = temp_root("presentation-settle-index");
+    let store = AgentTranscriptStore::new(root.clone());
+    let first = presentation("history", 1);
+    let mut batch = [presentation("history", 2), presentation("history", 3)];
+    batch[1].pane_id = "pane-settled".into();
+    store.append_presentation(&first).unwrap();
+    let tail = store.presentation_path("history").unwrap();
+    let index = tail.with_file_name("presentation-index.tsv");
+    let staging = index.with_extension("tsv.pending");
+    let stale = fs::read(&index).unwrap();
+    fs::create_dir(&staging).unwrap();
+    let failure = store.append_presentation_many_observed(&batch).unwrap_err();
+    let pending = failure.pending_index_publication().unwrap();
+    let bytes = fs::read(&tail).unwrap();
+
+    assert!(store.settle_presentation_index(pending, &batch).is_err());
+    assert_eq!(fs::read(&index).unwrap(), stale);
+    assert_eq!(fs::read(&tail).unwrap(), bytes);
+    fs::remove_dir(&staging).unwrap();
+
+    let other_payload = root.join("other-payload");
+    fs::write(&other_payload, b"unchanged payload").unwrap();
+    fs::hard_link(&other_payload, &staging).unwrap();
+    let refused = store.settle_presentation_index(pending, &batch);
+    assert_eq!(fs::read(&other_payload).unwrap(), b"unchanged payload");
+    assert_eq!(fs::read(&staging).unwrap(), b"unchanged payload");
+    assert_eq!(fs::read(&index).unwrap(), stale);
+    assert!(refused.is_err());
+    fs::remove_file(&staging).unwrap();
+
+    let moved = root.join("moved-tail");
+    fs::rename(&tail, &moved).unwrap();
+    assert!(!store.settle_presentation_index(pending, &batch).unwrap());
+    fs::write(&tail, &bytes).unwrap();
+    assert!(!store.settle_presentation_index(pending, &batch).unwrap());
+    fs::rename(&moved, &tail).unwrap();
+    assert!(
+        !store
+            .settle_presentation_index(pending, &batch[..1])
+            .unwrap()
+    );
+    let mut reversed = batch.clone();
+    reversed.reverse();
+    assert!(!store.settle_presentation_index(pending, &reversed).unwrap());
+
+    for modified in [
+        bytes[..bytes.len() - 1].to_vec(),
+        [bytes.as_slice(), b"\n"].concat(),
+        [bytes[..bytes.len() - 2].as_ref(), b"!\n"].concat(),
+    ] {
+        fs::write(&tail, &modified).unwrap();
+        assert!(!store.settle_presentation_index(pending, &batch).unwrap());
+        assert_eq!(fs::read(&tail).unwrap(), modified);
+    }
+    fs::write(&tail, &bytes).unwrap();
+    let advanced = b"mez-presentation-frontier/1\t4\n";
+    fs::write(&index, advanced).unwrap();
+    assert!(!store.settle_presentation_index(pending, &batch).unwrap());
+    assert_eq!(fs::read(&index).unwrap(), advanced);
+    fs::write(&index, &stale).unwrap();
+
+    let compressed = store.presentation_compressed_path("history").unwrap();
+    fs::write(&compressed, b"retained compressed history").unwrap();
+    assert!(!store.settle_presentation_index(pending, &batch).unwrap());
+    assert_eq!(
+        fs::read(&compressed).unwrap(),
+        b"retained compressed history"
+    );
+    fs::remove_file(compressed).unwrap();
+
+    store.begin_fork_publication("history").unwrap();
+    assert!(!store.settle_presentation_index(pending, &batch).unwrap());
+    assert!(store.active_delete_pending("history").unwrap());
+    store.complete_fork_publication("history").unwrap();
+    assert_eq!(fs::read(&index).unwrap(), stale);
+    assert!(!staging.exists());
+    assert_eq!(
+        store
+            .saved_session("history")
+            .unwrap()
+            .unwrap()
+            .summary
+            .pane_id,
+        first.pane_id
+    );
+
+    assert!(store.settle_presentation_index(pending, &batch).unwrap());
+    assert!(store.settle_presentation_index(pending, &batch).unwrap());
+    assert_eq!(fs::read(&tail).unwrap(), bytes);
+    assert_eq!(
+        fs::read(&index).unwrap(),
+        b"mez-presentation-frontier/1\t3\n"
+    );
+    let reopened = AgentTranscriptStore::new(root.clone());
+    assert_eq!(
+        reopened
+            .saved_session("history")
+            .unwrap()
+            .unwrap()
+            .summary
+            .pane_id,
+        batch[1].pane_id
+    );
+    assert_eq!(
+        reopened.inspect_presentation("history").unwrap(),
+        [first.clone(), batch[0].clone(), batch[1].clone()]
+    );
+
+    // Recreate the same conversation and byte image without republishing its
+    // index. The old evidence must not settle this new generation.
+    assert!(reopened.delete("history").unwrap());
+    reopened.append_presentation(&first).unwrap();
+    fs::create_dir(&staging).unwrap();
+    let replacement = reopened
+        .append_presentation_many_observed(&batch)
+        .unwrap_err();
+    let replacement_pending = replacement.pending_index_publication().unwrap();
+    fs::remove_dir(&staging).unwrap();
+    assert_eq!(fs::read(&tail).unwrap(), bytes);
+    assert!(!reopened.settle_presentation_index(pending, &batch).unwrap());
+    assert_eq!(fs::read(&index).unwrap(), stale);
+    assert!(
+        reopened
+            .settle_presentation_index(replacement_pending, &batch)
+            .unwrap()
+    );
+    assert_eq!(fs::read(&tail).unwrap(), bytes);
+    fs::remove_dir_all(root).unwrap();
 }
 
 /// Old explicit writers could put a smaller sequence at the end of the tail.

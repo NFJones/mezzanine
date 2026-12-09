@@ -65,6 +65,26 @@ pub struct PresentationAppendPlacement {
     pub encoded_sha256: [u8; 32],
 }
 
+/// In-process evidence that an assigned ordinary batch reached tail sync but
+/// failed during index publication, before compaction or catalog publication.
+/// Not a durable acknowledgment, and not authority to append the rows again.
+pub struct PendingPresentationIndex {
+    path: PathBuf,
+    assigned: std::ops::RangeInclusive<u64>,
+    placement: PresentationAppendPlacement,
+    // Keep the original inode alive, even after unlink. A later conversation
+    // at the same path cannot acquire its identity while the evidence exists.
+    tail: std_fs::File,
+}
+
+impl std::fmt::Debug for PendingPresentationIndex {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PendingPresentationIndex")
+            .finish_non_exhaustive()
+    }
+}
+
 /// Failure to append one presentation batch, relative to its first row write.
 #[derive(Debug, thiserror::Error)]
 pub enum PresentationAppendFailure {
@@ -81,12 +101,22 @@ pub enum PresentationAppendFailure {
         assigned: Option<std::ops::RangeInclusive<u64>>,
         /// Original tail and batch image observation, absent on worker loss.
         placement: Option<Box<PresentationAppendPlacement>>,
+        /// Evidence for metadata-only settlement, absent at other failure stages.
+        pending_index: Option<Box<PendingPresentationIndex>>,
         #[source]
         error: TranscriptStoreError,
     },
 }
 
 impl PresentationAppendFailure {
+    /// Returns original index-stage evidence, not inferred from the error text.
+    pub fn pending_index_publication(&self) -> Option<&PendingPresentationIndex> {
+        match self {
+            Self::NotIssued(_) => None,
+            Self::Uncertain { pending_index, .. } => pending_index.as_deref(),
+        }
+    }
+
     /// Preserves the original diagnostic for callers that do not recover writes.
     pub fn into_error(self) -> TranscriptStoreError {
         match self {
@@ -2667,6 +2697,7 @@ impl AgentTranscriptStore {
         let path = self.presentation_path_for(&first.conversation_id)?;
         let mut file = Self::open_presentation_tail_for_append(&path)?;
         let original = file.metadata().map_err(TranscriptStoreError::from)?;
+        let mut index_failed = false;
         (|| -> Result<usize> {
             #[cfg(test)]
             if self
@@ -2683,21 +2714,40 @@ impl AgentTranscriptStore {
             }
             file.write_all(encoded.as_bytes())?;
             file.sync_all()?;
-            self.write_presentation_index(&latest.conversation_id, latest.sequence)?;
+            if let Err(error) =
+                self.write_presentation_index(&latest.conversation_id, latest.sequence)
+            {
+                index_failed = true;
+                return Err(error);
+            }
             self.compact_presentation_tail_if_needed(&first.conversation_id, &path, &mut file)?;
             self.upsert_catalog_after_presentation(latest)?;
             Ok(encoded.len())
         })()
-        .map_err(|error| PresentationAppendFailure::Uncertain {
-            assigned: Some(assigned),
-            placement: Some(Box::new(PresentationAppendPlacement {
+        .map_err(|error| {
+            let placement = PresentationAppendPlacement {
                 device: original.dev(),
                 inode: original.ino(),
                 tail_offset: original.len(),
                 encoded_bytes: encoded.len(),
                 encoded_sha256: Sha256::digest(encoded.as_bytes()).into(),
-            })),
-            error,
+            };
+            let pending_index = (index_failed
+                && entries.iter().all(Self::ordinary_index_settlement_row))
+            .then(|| {
+                Box::new(PendingPresentationIndex {
+                    path,
+                    assigned: assigned.clone(),
+                    placement,
+                    tail: file,
+                })
+            });
+            PresentationAppendFailure::Uncertain {
+                assigned: Some(assigned),
+                placement: Some(Box::new(placement)),
+                pending_index,
+                error,
+            }
         })
     }
 
@@ -2723,6 +2773,7 @@ impl AgentTranscriptStore {
             .map_err(|error| PresentationAppendFailure::Uncertain {
                 assigned: None,
                 placement: None,
+                pending_index: None,
                 error: TranscriptStoreError::invalid_state(format!(
                     "presentation persistence worker join failed: {error}"
                 )),
@@ -2740,43 +2791,57 @@ impl AgentTranscriptStore {
         placement: &PresentationAppendPlacement,
     ) -> Result<bool> {
         let path = self.presentation_path_for(conversation_id)?;
-        let Ok(length) = u64::try_from(placement.encoded_bytes) else {
-            return Ok(false);
-        };
-        let Some(end) = placement.tail_offset.checked_add(length) else {
-            return Ok(false);
-        };
-        if length == 0 {
+        if Self::presentation_append_suffix_end(placement).is_none() {
             return Ok(false);
         }
         let _lease = self.acquire_conversation_lock_without_recovery(conversation_id)?;
-        let mut file =
-            match Self::open_checked_presentation_tail(&path, OpenOptions::new().read(true)) {
-                Ok(file) => file,
-                Err(error) if error.io_kind() == Some(std::io::ErrorKind::NotFound) => {
-                    return Ok(false);
-                }
-                Err(error) => return Err(error),
-            };
+        Ok(Self::open_matching_presentation_suffix(&path, placement, false)?.is_some())
+    }
+
+    fn presentation_append_suffix_end(placement: &PresentationAppendPlacement) -> Option<u64> {
+        let length = u64::try_from(placement.encoded_bytes).ok()?;
+        (length != 0).then_some(())?;
+        placement.tail_offset.checked_add(length)
+    }
+
+    /// Caller holds the conversation lease; a match returns that same descriptor.
+    fn open_matching_presentation_suffix(
+        path: &Path,
+        placement: &PresentationAppendPlacement,
+        writable: bool,
+    ) -> Result<Option<(std_fs::File, u64)>> {
+        let Some(end) = Self::presentation_append_suffix_end(placement) else {
+            return Ok(None);
+        };
+        let mut file = match Self::open_checked_presentation_tail(
+            path,
+            OpenOptions::new().read(true).write(writable),
+        ) {
+            Ok(file) => file,
+            Err(error) if error.io_kind() == Some(std::io::ErrorKind::NotFound) => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
         let original = file.metadata()?;
         if (original.dev(), original.ino(), original.len())
             != (placement.device, placement.inode, end)
         {
-            return Ok(false);
+            return Ok(None);
         }
         let mut delimiter = [0];
         if let Some(previous) = placement.tail_offset.checked_sub(1) {
             file.read_exact_at(&mut delimiter, previous)?;
             if delimiter[0] != b'\n' {
-                return Ok(false);
+                return Ok(None);
             }
         }
         file.read_exact_at(&mut delimiter, end - 1)?;
         if delimiter[0] != b'\n' {
-            return Ok(false);
+            return Ok(None);
         }
         file.seek(SeekFrom::Start(placement.tail_offset))?;
-        let mut suffix = (&mut file).take(length);
+        let mut suffix = (&mut file).take(end - placement.tail_offset);
         let mut digest = Sha256::new();
         let mut buffer = [0; 8192];
         loop {
@@ -2787,8 +2852,122 @@ impl AgentTranscriptStore {
             digest.update(&buffer[..count]);
         }
         if suffix.limit() != 0 || <[u8; 32]>::from(digest.finalize()) != placement.encoded_sha256 {
+            return Ok(None);
+        }
+        Self::check_selected_presentation_tail(path, &file)?;
+        Ok((file.metadata()?.len() == end).then_some((file, end)))
+    }
+
+    fn ordinary_index_settlement_row(entry: &AgentPresentationEntry) -> bool {
+        // Conservatively exclude all peer echo rows, including sent echoes.
+        !entry
+            .source_content_type
+            .as_deref()
+            .is_some_and(|content_type| {
+                content_type == super::steering::CONTENT_TYPE
+                    || content_type == super::PEER_PRESENTATION_CONTENT_TYPE
+            })
+    }
+
+    /// Publishes the index and catalog for the original retained ordinary batch
+    /// without appending or compacting. Success is specific to this batch; it
+    /// does not acknowledge unrelated transcript or presentation history.
+    ///
+    /// `Ok(false)` refuses mismatched evidence or another lifecycle owner.
+    /// An I/O error may follow partial metadata publication; neither result
+    /// authorizes re-appending or dropping the retained source. This checkpoint
+    /// handles only active cleartext histories, not compressed history recovery.
+    pub fn settle_presentation_index(
+        &self,
+        pending: &PendingPresentationIndex,
+        entries: &[AgentPresentationEntry],
+    ) -> Result<bool> {
+        let Some(first) = entries.first() else {
+            return Ok(false);
+        };
+        let cid = &first.conversation_id;
+        let path = self.presentation_path_for(cid)?;
+        let mut range = pending.assigned.clone();
+        if path != pending.path || range.size_hint() != (entries.len(), Some(entries.len())) {
             return Ok(false);
         }
+        let mut digest = Sha256::new();
+        let mut bytes = 0usize;
+        let mut latest = None;
+        for (entry, sequence) in entries.iter().zip(&mut range) {
+            if &entry.conversation_id != cid || !Self::ordinary_index_settlement_row(entry) {
+                return Ok(false);
+            }
+            let mut entry = entry.normalized_for_agent_log_wrap();
+            entry.sequence = sequence;
+            let encoded = entry.encode()?;
+            let Some(next) = bytes
+                .checked_add(encoded.len())
+                .and_then(|n| n.checked_add(1))
+            else {
+                return Ok(false);
+            };
+            bytes = next;
+            digest.update(encoded.as_bytes());
+            digest.update(b"\n");
+            latest = Some(entry);
+        }
+        let Some(latest) = latest else {
+            return Ok(false);
+        };
+        if bytes != pending.placement.encoded_bytes
+            || <[u8; 32]>::from(digest.finalize()) != pending.placement.encoded_sha256
+        {
+            return Ok(false);
+        }
+
+        let _lease = self.acquire_conversation_lock_without_recovery(cid)?;
+        if self.fork_target_recovery_artifacts_exist(cid)? {
+            return Ok(false);
+        }
+        for artifact in [
+            self.presentation_compressed_path_for(cid)?,
+            self.presentation_compaction_witness_path_for(cid)?,
+            self.presentation_retiring_path_for(cid)?,
+        ] {
+            match std_fs::symlink_metadata(artifact) {
+                Ok(_) => return Ok(false),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let Some((mut file, end)) =
+            Self::open_matching_presentation_suffix(&path, &pending.placement, true)?
+        else {
+            return Ok(false);
+        };
+        // The match above uses placement sampled from this still-live
+        // descriptor. Recheck selection explicitly, including its link count.
+        Self::check_selected_presentation_tail(&path, &pending.tail)?;
+        file.seek(SeekFrom::Start(0))?;
+        let prefix = (&mut file).take(pending.placement.tail_offset);
+        if Self::read_presentation_tail_frontier(BufReader::new(prefix), cid)?
+            >= *pending.assigned.start()
+            || self
+                .read_presentation_index(cid)?
+                .is_some_and(|(sequence, _)| sequence > latest.sequence)
+        {
+            return Ok(false);
+        }
+        let existing = catalog::record_for_mutation(self, cid)?;
+        if existing
+            .as_ref()
+            .is_some_and(|record| record.session.archived_at_unix_seconds.is_some())
+        {
+            return Ok(false);
+        }
+        file.sync_all()?;
+        Self::check_selected_presentation_tail(&path, &file)?;
+        if file.metadata()?.len() != end {
+            return Ok(false);
+        }
+        self.write_presentation_index(cid, latest.sequence)?;
+        self.publish_presentation_catalog(&latest, existing)?;
         Self::check_selected_presentation_tail(&path, &file)?;
         Ok(file.metadata()?.len() == end)
     }
@@ -2799,6 +2978,14 @@ impl AgentTranscriptStore {
             return Ok(());
         }
         let existing = catalog::record_for_mutation(self, &entry.conversation_id)?;
+        self.publish_presentation_catalog(entry, existing)
+    }
+
+    fn publish_presentation_catalog(
+        &self,
+        entry: &AgentPresentationEntry,
+        existing: Option<catalog::CatalogRecord>,
+    ) -> Result<()> {
         let named = if existing.is_none() {
             self.read_named_sessions_index()?
                 .remove(&entry.conversation_id)
@@ -3054,7 +3241,13 @@ impl AgentTranscriptStore {
             Err(error) if error.io_kind() == Some(std::io::ErrorKind::NotFound) => return Ok(0),
             Err(error) => return Err(error),
         };
-        let mut reader = BufReader::new(file);
+        Self::read_presentation_tail_frontier(BufReader::new(file), conversation_id)
+    }
+
+    fn read_presentation_tail_frontier(
+        mut reader: impl BufRead,
+        conversation_id: &str,
+    ) -> Result<u64> {
         let mut line = String::new();
         let mut latest = 0;
         loop {
@@ -6344,18 +6537,26 @@ impl AgentTranscriptStore {
     fn write_presentation_index(&self, conversation_id: &str, sequence: u64) -> Result<()> {
         let session_dir = self.ensure_session_dir(conversation_id)?;
         let path = session_dir.join(SESSION_PRESENTATION_INDEX_FILE_NAME);
-        let temporary = path.with_extension("tsv.pending");
-        let mut file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&temporary)?;
-        file.set_permissions(std_fs::Permissions::from_mode(0o600))?;
-        writeln!(file, "{PRESENTATION_INDEX_VERSION}\t{sequence}")?;
-        file.sync_all()?;
-        std_fs::rename(&temporary, &path)?;
+        // Never open or remove legacy scratch. An ordinary stale file is inert;
+        // a link or non-file at the reserved name requires operator attention.
+        match std_fs::symlink_metadata(path.with_extension("tsv.pending")) {
+            Ok(metadata) if metadata.is_file() && metadata.nlink() == 1 => {}
+            Ok(_) => {
+                return Err(TranscriptStoreError::conflict(
+                    "presentation index staging is not a private regular file",
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let mut stage = super::active_metadata::Stage::create(&session_dir)?;
+        stage
+            .file
+            .set_permissions(std_fs::Permissions::from_mode(0o600))?;
+        writeln!(stage.file, "{PRESENTATION_INDEX_VERSION}\t{sequence}")?;
+        stage.file.sync_all()?;
+        Self::check_selected_presentation_tail(&stage.path, &stage.file)?;
+        std_fs::rename(&stage.path, &path)?;
         self.sync_presentation_session_dir(conversation_id)
     }
 

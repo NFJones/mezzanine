@@ -445,14 +445,14 @@ fn read_checkpoint(path: &Path, id: &str) -> Result<Option<Checkpoint>> {
 }
 
 /// Transaction-owned staging inode, removed on prepublication error only.
-struct Stage {
-    path: PathBuf,
-    file: File,
+pub(super) struct Stage {
+    pub(super) path: PathBuf,
+    pub(super) file: File,
 }
 
 impl Stage {
     /// Allocates a private exclusive inode; existing names are never truncated.
-    fn create(directory: &Path) -> Result<Self> {
+    pub(super) fn create(directory: &Path) -> Result<Self> {
         for _ in 0..32 {
             let sequence = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
             let nanos = SystemTime::now()
