@@ -288,6 +288,7 @@ async fn required_audit_reload_drains_start_record_to_original_destination() {
 async fn async_hook_worker_survives_required_audit_reload() {
     use crate::control::{decode_control_frame, encode_control_body};
     use crate::host::async_runtime::build_async_persistence_side_effect_service;
+    use crate::host::async_runtime::side_effects::run_async_hook_worker_with_event_observer_for_tests;
     use crate::protocol::event::EventKind;
     use crate::storage::transcript::TranscriptAppendBatch;
     use mez_agent::transcript::{TranscriptEntry, TranscriptRole};
@@ -353,16 +354,17 @@ async fn async_hook_worker_survives_required_audit_reload() {
         assert_eq!(handle.queue_runtime_side_effects(offers).await.unwrap(), 1);
         let worker_handle = handle.clone();
         let (hook_report, observed) = tokio::sync::oneshot::channel();
+        let (hook_event, original_event) = tokio::sync::oneshot::channel();
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let hook = AsyncRuntimeService::new_auxiliary("hook-reload", async move {
-            let report = run_async_hook_side_effect_service(
+            let report = run_async_hook_worker_with_event_observer_for_tests(
                 &worker_handle,
                 AsyncRuntimeSideEffectServiceConfig {
                     max_polls: 2,
                     drain_limit: 1,
                     idle_interval: Duration::from_millis(1),
                 },
-                |_, _| false,
+                hook_event,
             )
             .await?;
             let units = report.completed;
@@ -420,6 +422,21 @@ async fn async_hook_worker_survives_required_audit_reload() {
                 report = observed => report.expect("hook worker did not return a report"),
             }
         }).await.unwrap();
+        let original = original_event.await.unwrap();
+        let AsyncHookEvent::ProgramCompleted { receipt, .. } = &original else {
+            panic!("expected the original hook completion: {original:?}");
+        };
+        assert!(!receipt.is_adopted());
+        // Duplicate callback delivery is not authority to rerun the hook or
+        // attempt its required audit again.
+        for _ in 0..2 {
+            let mut batch = RuntimeEventBatch::new();
+            batch.push(RuntimeEvent::Hook(original.clone()));
+            let ingress = handle.submit_runtime_events(batch).await.unwrap();
+            assert_eq!(ingress.accepted, 1);
+            assert_eq!(ingress.applied, 0);
+            assert!(!receipt.is_adopted());
+        }
         // Submit a separate conversation's storage work only after the hook
         // result was delivered. No new audit obligation is delegated here.
         let transcript_path = store.transcript_path(&row.conversation_id).unwrap();
@@ -534,14 +551,14 @@ async fn async_hook_worker_survives_required_audit_reload() {
             .unwrap()
             .unwrap()
             .unwrap();
-        (report, revoked)
+        (report, revoked, receipt.clone())
     };
-    let ((report, revoked), mut exit) = tokio::join!(client, actor.run());
+    let ((report, revoked, original_receipt), mut exit) = tokio::join!(client, actor.run());
     assert_eq!(exit.service.config_layers()[0].text, revoked);
     assert!(matches!(
         exit.service.refused_program_hook_for_test(),
         Some(AsyncHookEvent::ProgramCompleted { receipt, plan, result, .. })
-            if !receipt.is_adopted() && plan.hook_id == "held"
+            if *receipt == original_receipt && !receipt.is_adopted() && plan.hook_id == "held"
                 && result.hook_id == "held" && result.exit_code == Some(7)
     ));
     assert!(
@@ -552,13 +569,15 @@ async fn async_hook_worker_survives_required_audit_reload() {
             .iter()
             .any(|event| event.kind == EventKind::ConfigChanged)
     );
-    assert!(
+    assert_eq!(
         exit.service
             .event_log()
             .unwrap()
             .replay_for(&EventAudience::SessionView)
             .iter()
-            .any(|event| event.payload == r#"{"hook_audit_refused":true}"#)
+            .filter(|event| event.payload == r#"{"hook_audit_refused":true}"#)
+            .count(),
+        1,
     );
     assert_eq!(std::fs::read(&started).unwrap(), b"xy");
     let records: Vec<_> = std::fs::read_to_string(&audit)

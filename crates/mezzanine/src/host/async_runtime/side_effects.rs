@@ -472,6 +472,8 @@ where
         should_stop,
         #[cfg(test)]
         None,
+        #[cfg(test)]
+        None,
     )
     .await
 }
@@ -491,8 +493,20 @@ pub(super) async fn run_async_hook_worker_with_held_offer_for_tests(
         },
         |_, _| false,
         Some((held, release)),
+        None,
     )
     .await
+}
+
+/// Copies the original worker event to the fixture only after actor ingress.
+#[cfg(test)]
+pub(super) async fn run_async_hook_worker_with_event_observer_for_tests(
+    handle: &AsyncRuntimeSessionHandle,
+    config: AsyncRuntimeSideEffectServiceConfig,
+    observer: tokio::sync::oneshot::Sender<AsyncHookEvent>,
+) -> Result<AsyncHookSideEffectServiceReport> {
+    run_async_hook_side_effect_service_inner(handle, config, |_, _| false, None, Some(observer))
+        .await
 }
 
 async fn run_async_hook_side_effect_service_inner<S>(
@@ -503,6 +517,7 @@ async fn run_async_hook_side_effect_service_inner<S>(
         tokio::sync::oneshot::Sender<()>,
         tokio::sync::oneshot::Receiver<()>,
     )>,
+    #[cfg(test)] mut event_observer: Option<tokio::sync::oneshot::Sender<AsyncHookEvent>>,
 ) -> Result<AsyncHookSideEffectServiceReport>
 where
     S: FnMut(u64, RuntimeLifecycleState) -> bool,
@@ -597,9 +612,19 @@ where
                     }
                 }
             };
+        #[cfg(test)]
+        let observation = event_observer
+            .take()
+            .map(|observer| (observer, event.clone()));
         let mut batch = RuntimeEventBatch::new();
         batch.push(RuntimeEvent::Hook(event));
         let ingress = super::pane_io::submit_pane_runtime_events_bounded(handle, batch).await?;
+        #[cfg(test)]
+        if let Some((observer, event)) = observation {
+            observer
+                .send(event)
+                .expect("fixture still observing hook ingress");
+        }
         report.submitted_events = report.submitted_events.saturating_add(ingress.accepted);
         report.applied_events = report.applied_events.saturating_add(ingress.applied);
     }
