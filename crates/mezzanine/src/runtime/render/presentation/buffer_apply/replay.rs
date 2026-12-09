@@ -378,6 +378,24 @@ impl RuntimeSessionService {
         display_lines: Vec<(String, Option<mez_core::presentation::PresentationEntry>)>,
         persist: bool,
     ) -> Result<()> {
+        if let Some(publish) =
+            self.prepare_agent_transcript_fallback_presentation(pane_id, display_lines, persist)?
+        {
+            let _ = publish(self);
+        }
+        Ok(())
+    }
+
+    /// Reserves the optional write before rendering the fallback. Dropping the
+    /// handoff abandons the unpublished reservation without issuing a write.
+    /// Transactional callers invoke the handoff only after the pane binding commits.
+    /// It returns true only on synchronous durable acknowledgement, not enqueue.
+    pub(crate) fn prepare_agent_transcript_fallback_presentation(
+        &mut self,
+        pane_id: &str,
+        display_lines: Vec<(String, Option<mez_core::presentation::PresentationEntry>)>,
+        persist: bool,
+    ) -> Result<Option<impl FnOnce(&mut Self) -> bool + use<>>> {
         let plain_lines = display_lines
             .iter()
             .map(|(line, _)| line.clone())
@@ -392,11 +410,44 @@ impl RuntimeSessionService {
         let visible = style == AgentTerminalPresentationStyle::Error
             || self.agent_verbose_enabled(pane_id)
             || !crate::runtime::render::presentation::text::agent_display_lines_are_low_level_status(&plain_lines);
-        let source = if persist && visible && !display_lines.is_empty() {
-            Some(
+        let reservation = if persist && visible && !display_lines.is_empty() {
+            let source =
                 crate::storage::transcript::fallback::Source::from_rows(display_lines.clone())
-                    .encode()?,
-            )
+                    .encode()?;
+            // Outer metadata is intentionally absent: the encoded rows carry
+            // every proven boundary, including explicitly untagged chrome.
+            let untagged = mez_core::presentation::PresentationEntry {
+                id: String::new(),
+                occurrence: Default::default(),
+                first_row: false,
+            };
+            let prepared = self.prepare_streamed_presentation(
+                pane_id,
+                Some(untagged),
+                (
+                    vec![style.persistence_name().to_string(); plain_lines.len()],
+                    plain_lines,
+                    Vec::new(),
+                ),
+                Some((&source, crate::storage::transcript::fallback::CONTENT_TYPE)),
+            );
+            if let Some((store, row)) = prepared {
+                // A manual resume may not have a prior screen or process surface.
+                // Initialize the same blank screen the first fallback line would use.
+                self.ensure_current_agent_presentation_screen(pane_id)?;
+                let owner = self
+                    .ordinary_presentation_screen_owner(pane_id, &row.conversation_id)
+                    .ok_or_else(|| {
+                        MezError::invalid_state("fallback presentation screen owner changed")
+                    })?;
+                let reservation_owner = std::sync::Arc::new(());
+                let attempt = self.persistence
+                    .reserve_preview_presentation(store, owner, row, &reservation_owner)?
+                    .ok_or_else(|| MezError::invalid_state("ordinary presentation persistence capacity exhausted before fallback installation"))?;
+                Some((reservation_owner, attempt))
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -407,7 +458,7 @@ impl RuntimeSessionService {
             .presentation
             .agent_presentation_replay_panes
             .insert(pane_id.to_string());
-        let result = (|| {
+        let result: Result<()> = (|| {
             for (line, entry) in display_lines.into_iter().filter(|_| visible) {
                 let entry = entry.unwrap_or(mez_core::presentation::PresentationEntry {
                     id: String::new(),
@@ -432,29 +483,21 @@ impl RuntimeSessionService {
                 .agent_presentation_replay_panes
                 .remove(pane_id);
         }
-        if result.is_ok()
-            && let Some(source) = source
-        {
-            // Outer metadata is intentionally absent: the source carries every
-            // proven boundary plus explicit chrome. Never sample a group stamp.
-            let untagged = mez_core::presentation::PresentationEntry {
-                id: String::new(),
-                occurrence: Default::default(),
-                first_row: false,
-            };
-            self.with_presentation_entry(pane_id, untagged, |service| {
-                service.persist_agent_presentation_entry(
-                    pane_id,
-                    vec![style.persistence_name().to_string(); plain_lines.len()],
-                    plain_lines,
-                    Vec::new(),
-                    String::new(),
-                    Some((&source, crate::storage::transcript::fallback::CONTENT_TYPE)),
-                );
-                Ok(())
-            })?;
-        }
-        result
+        result?;
+        Ok(reservation.map(move |(owner, attempt)| {
+            move |service: &mut Self| {
+                let synchronous = !service.persistence.transcript_uses_adapter();
+                if service
+                    .persistence
+                    .publish_preview_presentation(&owner, attempt)
+                    .is_err()
+                {
+                    service.report_failed_presentation_write();
+                    return false;
+                }
+                synchronous
+            }
+        }))
     }
 
     /// Rebuilds a resized agent pane from complete durable presentation source.

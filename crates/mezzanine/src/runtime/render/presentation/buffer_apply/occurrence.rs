@@ -32,20 +32,6 @@ impl RuntimeSessionService {
         )?)
     }
 
-    /// Publishes already-installed streamed rows with their original source owner.
-    /// Missing metadata stays unknown; publication never captures another clock.
-    pub(super) fn persist_streamed_presentation(
-        &mut self,
-        pane: &str,
-        entry: Option<PresentationEntry>,
-        rows: (Vec<String>, Vec<String>, Vec<String>),
-        source: Option<(&str, &str)>,
-    ) {
-        if let Some((store, row)) = self.prepare_streamed_presentation(pane, entry, rows, source) {
-            self.persist_prepared_presentation(store, row);
-        }
-    }
-
     /// Captures the original occurrence and row image without issuing a write.
     pub(super) fn prepare_streamed_presentation(
         &mut self,

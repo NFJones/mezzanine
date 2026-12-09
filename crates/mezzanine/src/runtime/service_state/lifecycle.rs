@@ -483,6 +483,8 @@ pub(crate) struct RuntimeDirectResumeRead {
     pub(crate) subagent_lineage: Option<mez_agent::SubagentSessionLineage>,
     /// Bounded transcript fallback used only when no presentation log exists.
     pub(crate) entries: Vec<mez_agent::transcript::TranscriptEntry>,
+    /// Whether the checked snapshot already contains durable presentation rows.
+    pub(crate) has_durable_presentation: bool,
     /// Complete durable presentation log retained only by the inline fallback.
     ///
     /// Deferred worker projection consumes and drops these rows before actor

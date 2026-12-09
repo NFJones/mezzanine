@@ -239,19 +239,26 @@ fn peer_overlay_repair_waits_for_idle_recipient_resume() {
 /// The old retry must not admit mail to a new conversation at the same pane.
 #[test]
 fn peer_overlay_repair_does_not_admit_into_new_conversation() {
-    qualify_peer_overlay_conversation_replacement(None);
+    qualify_peer_overlay_conversation_replacement(None, false);
 }
 
 /// Saved-session adoption replaces the owner just as a fresh reset does.
 #[test]
 fn peer_overlay_repair_does_not_admit_into_resumed_conversation() {
-    qualify_peer_overlay_conversation_replacement(Some(false));
+    qualify_peer_overlay_conversation_replacement(Some(false), false);
 }
 
 /// A refused rollover must not supersede an earlier queued source checkpoint.
 #[test]
 fn peer_overlay_resumed_conversation_adapter_publishes_only_on_success() {
-    qualify_peer_overlay_conversation_replacement(Some(true));
+    qualify_peer_overlay_conversation_replacement(Some(true), false);
+}
+
+#[test]
+fn peer_overlay_direct_resume_publishes_fallback_before_directory_warning() {
+    for adapter in [false, true] {
+        qualify_peer_overlay_conversation_replacement(Some(adapter), true);
+    }
 }
 
 fn apply_resume_fixture_checkpoint(
@@ -259,7 +266,8 @@ fn apply_resume_fixture_checkpoint(
     session: &str,
     expected_generation: u64,
     conversation: &str,
-) {
+) -> Vec<crate::storage::transcript::AgentPresentationEntry> {
+    let mut presentation = Vec::new();
     let mut checkpoints = service
         .drain_transcript_persistence_transition()
         .side_effects
@@ -272,6 +280,10 @@ fn apply_resume_fixture_checkpoint(
                 records,
                 ..
             } => Some((store, mezzanine_session_id, generation, records)),
+            RuntimeSideEffect::PersistPresentationEntries { entries, .. } => {
+                presentation.extend(entries);
+                None
+            }
             _ => None,
         });
     let (store, session_id, generation, records) =
@@ -284,9 +296,14 @@ fn apply_resume_fixture_checkpoint(
     store
         .save_agent_session_metadata_checkpoint(&session_id, &records)
         .unwrap();
+    drop(checkpoints);
+    presentation
 }
 
-fn qualify_peer_overlay_conversation_replacement(resume_with_adapter: Option<bool>) {
+fn qualify_peer_overlay_conversation_replacement(
+    resume_with_adapter: Option<bool>,
+    unavailable_directory: bool,
+) {
     use crate::security::project::{ProjectTrustStore, TrustDecision};
 
     let root = PeerFixtureRoot(std::env::temp_dir().join(format!(
@@ -360,6 +377,20 @@ fn qualify_peer_overlay_conversation_replacement(resume_with_adapter: Option<boo
                 content: "saved target".into(),
             })
             .unwrap();
+        if unavailable_directory {
+            store
+                .append(&mez_agent::transcript::TranscriptEntry {
+                    conversation_id: "peer-resume-target".into(),
+                    sequence: 2,
+                    created_at_unix_seconds: 1,
+                    role: mez_agent::transcript::TranscriptRole::System,
+                    turn_id: "target-turn".into(),
+                    agent_id: "agent-%1".into(),
+                    pane_id: "%1".into(),
+                    content: format!("cwd={}", root.0.join("missing-directory").display()),
+                })
+                .unwrap();
+        }
         assert!(
             store
                 .save_user_objective("peer-resume-target", Some("Resume the saved objective"))
@@ -395,8 +426,19 @@ fn qualify_peer_overlay_conversation_replacement(resume_with_adapter: Option<boo
             service.message_service().subscription(&recipient),
             Some(&cursor)
         );
+        assert!(
+            store
+                .inspect_presentation("peer-resume-target")
+                .unwrap()
+                .is_empty(),
+            "refused resume published target presentation"
+        );
         if adapter {
-            apply_resume_fixture_checkpoint(&mut service, &session, 1, &previous);
+            let rows = apply_resume_fixture_checkpoint(&mut service, &session, 1, &previous);
+            assert!(
+                rows.iter()
+                    .all(|row| row.conversation_id != "peer-resume-target")
+            );
         }
         assert!(
             store.load_agent_session_metadata(&session).unwrap() == checkpoint,
@@ -409,17 +451,55 @@ fn qualify_peer_overlay_conversation_replacement(resume_with_adapter: Option<boo
         assert_eq!(unread.messages.len(), 1);
         assert_eq!(unread.messages[0].sequence, original.sequence);
         assert_eq!(unread.messages[0].envelope.id, original.message_id);
-        let outcome = service
-            .execute_agent_shell_command(&primary, "/resume peer-resume-target")
-            .unwrap();
-        let outcome = service
-            .run_pending_deferred_agent_command_for_tests()
-            .unwrap()
-            .unwrap_or(outcome);
-        assert!(outcome.contains("resumed=true"), "{outcome}");
-        if adapter {
+        if unavailable_directory {
+            service
+                .execute_agent_shell_resume_command("%1", "/resume peer-resume-target")
+                .unwrap();
+        } else {
+            let outcome = service
+                .execute_agent_shell_command(&primary, "/resume peer-resume-target")
+                .unwrap();
+            let outcome = service
+                .run_pending_deferred_agent_command_for_tests()
+                .unwrap()
+                .unwrap_or(outcome);
+            assert!(outcome.contains("resumed=true"), "{outcome}");
+        }
+        let rows = if adapter {
             assert!(store.load_agent_session_metadata(&session).unwrap() == checkpoint);
-            apply_resume_fixture_checkpoint(&mut service, &session, 2, "peer-resume-target");
+            apply_resume_fixture_checkpoint(&mut service, &session, 2, "peer-resume-target")
+        } else {
+            store.inspect_presentation("peer-resume-target").unwrap()
+        };
+        if unavailable_directory {
+            let rows: Vec<_> = rows
+                .iter()
+                .filter(|row| row.conversation_id == "peer-resume-target")
+                .collect();
+            assert_eq!(rows.len(), if adapter { 1 } else { 2 });
+            assert_eq!(
+                rows[0].source_content_type.as_deref(),
+                Some(crate::storage::transcript::fallback::CONTENT_TYPE)
+            );
+            assert!(rows[0].display_lines.join("").contains("saved target"));
+            if !adapter {
+                assert!(
+                    rows[1]
+                        .display_lines
+                        .join("")
+                        .contains("resume directory unavailable")
+                );
+            }
+            let visible = service
+                .agent_pane_screen("%1")
+                .unwrap()
+                .normal_content_lines()
+                .join("\n");
+            assert!(
+                visible.find("saved target").unwrap()
+                    < visible.find("resume directory unavailable").unwrap(),
+                "{visible}"
+            );
         }
         let committed = store.load_agent_session_metadata(&session).unwrap();
         assert_eq!(committed.len(), 1);

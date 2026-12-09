@@ -704,6 +704,337 @@ fn runtime_resume_rollback_preserves_inflight_ordinary_presentation_owner() {
     assert_resume_rollback_preserves_presentation_failure(false);
 }
 
+const FALLBACK_RESUME_TARGET: &str = "transcript-only-resume-target";
+const FALLBACK_RESUME_TEXT: &str = "TRANSCRIPT_ONLY_ROW";
+
+fn transcript_only_resume_fixture() -> (RuntimeSessionService, AgentTranscriptStore, PathBuf) {
+    let root = temp_root("resume-transcript-fallback-custody");
+    let store = AgentTranscriptStore::new(root.clone());
+    store
+        .append(&mez_agent::transcript::TranscriptEntry {
+            conversation_id: FALLBACK_RESUME_TARGET.into(),
+            sequence: 1,
+            created_at_unix_seconds: 10,
+            role: mez_agent::transcript::TranscriptRole::User,
+            turn_id: "turn-resume-target".into(),
+            agent_id: "agent-%9".into(),
+            pane_id: "%9".into(),
+            content: FALLBACK_RESUME_TEXT.into(),
+        })
+        .unwrap();
+    let mut service = test_runtime_service();
+    service.set_agent_transcript_store(store.clone());
+    service
+        .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
+        .unwrap();
+    service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap();
+    service
+        .append_agent_assistant_text_to_terminal_buffer("%1", "PREVIOUS_SCREEN")
+        .unwrap();
+    (service, store, root)
+}
+
+#[test]
+fn runtime_resume_transcript_fallback_reserves_before_install_and_publishes_after_commit() {
+    let (mut service, store, root) = transcript_only_resume_fixture();
+    let original = service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap()
+        .session_id
+        .clone();
+    let original_screen = service
+        .agent_pane_screen("%1")
+        .unwrap()
+        .normal_content_lines();
+    let path = store.presentation_path(FALLBACK_RESUME_TARGET).unwrap();
+    let command = format!("/resume {FALLBACK_RESUME_TARGET}");
+
+    for (slots, injected_error, expected_error) in [
+        (0, false, "capacity exhausted before fallback installation"),
+        (1, true, "post-authority restoration"),
+    ] {
+        service
+            .persistence
+            .limit_static_presentation_rows_for_tests(slots);
+        if injected_error {
+            service.fail_next_agent_resume_after_authority_restore_for_tests();
+        }
+        let error = service
+            .execute_agent_shell_resume_command("%1", &command)
+            .unwrap_err();
+        assert!(error.message().contains(expected_error), "{error}");
+        assert_eq!(
+            service
+                .agent_shell_store_mut()
+                .enter_or_resume("%1")
+                .unwrap()
+                .session_id,
+            original
+        );
+        assert_eq!(
+            service
+                .agent_pane_screen("%1")
+                .unwrap()
+                .normal_content_lines(),
+            original_screen
+        );
+        assert!(
+            !path.exists(),
+            "rolled-back resume must not publish a fallback"
+        );
+    }
+
+    // The single slot must be available again without settling a write from
+    // the failed transaction. Only this explicit, successful resume publishes.
+    service
+        .execute_agent_shell_resume_command("%1", &command)
+        .unwrap();
+    let rows = store.inspect_presentation(FALLBACK_RESUME_TARGET).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].source_content_type.as_deref(),
+        Some(crate::storage::transcript::fallback::CONTENT_TYPE)
+    );
+    assert!(
+        rows[0]
+            .display_lines
+            .iter()
+            .any(|line| line.contains(FALLBACK_RESUME_TEXT))
+    );
+    assert_eq!(
+        service
+            .persistence
+            .failed_static_presentation_rows_for_tests()
+            .count(),
+        0
+    );
+    drop(service);
+    fs::remove_dir_all(root).unwrap();
+}
+
+const FALLBACK_RESUME_WARNING: &str = "resume directory unavailable";
+
+fn set_unavailable_fallback_resume_directory(store: &AgentTranscriptStore, root: &std::path::Path) {
+    store
+        .append(&mez_agent::transcript::TranscriptEntry {
+            conversation_id: FALLBACK_RESUME_TARGET.into(),
+            sequence: 2,
+            created_at_unix_seconds: 11,
+            role: mez_agent::transcript::TranscriptRole::System,
+            turn_id: "turn-resume-target".into(),
+            agent_id: "agent-%9".into(),
+            pane_id: "%9".into(),
+            content: format!("cwd={}", root.join("missing-directory").display()),
+        })
+        .unwrap();
+}
+
+#[test]
+fn runtime_resume_transcript_fallback_precedes_directory_warning() {
+    let (mut service, store, root) = transcript_only_resume_fixture();
+    set_unavailable_fallback_resume_directory(&store, &root);
+    let warning = FALLBACK_RESUME_WARNING;
+    let command = format!("/resume {FALLBACK_RESUME_TARGET}");
+    service.fail_next_agent_resume_after_authority_restore_for_tests();
+    let error = service
+        .execute_agent_shell_resume_command("%1", &command)
+        .unwrap_err();
+    assert!(
+        error.message().contains("post-authority restoration"),
+        "{error}"
+    );
+    assert!(
+        store
+            .inspect_presentation(FALLBACK_RESUME_TARGET)
+            .unwrap()
+            .is_empty()
+    );
+
+    service
+        .execute_agent_shell_resume_command("%1", &command)
+        .unwrap();
+    let rows = store.inspect_presentation(FALLBACK_RESUME_TARGET).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows[0]
+            .display_lines
+            .join("")
+            .contains(FALLBACK_RESUME_TEXT)
+    );
+    assert!(rows[1].display_lines.join("").contains(warning));
+    let assert_visible_order = |service: &RuntimeSessionService| {
+        let text = service
+            .agent_pane_screen("%1")
+            .unwrap()
+            .normal_content_lines()
+            .join("\n");
+        assert_eq!(text.matches(FALLBACK_RESUME_TEXT).count(), 1, "{text}");
+        assert_eq!(text.matches(warning).count(), 1, "{text}");
+        assert!(
+            text.find(FALLBACK_RESUME_TEXT).unwrap() < text.find(warning).unwrap(),
+            "{text}"
+        );
+    };
+    assert_visible_order(&service);
+    // Remove the live image, then reconstruct only the committed rows. Do
+    // not rerun resume or issue another warning to make the replay pass.
+    service.set_agent_pane_screen(
+        "%1",
+        FALLBACK_RESUME_TARGET,
+        mez_terminal::TerminalScreen::new(Size::new(80, 24).unwrap(), 120).unwrap(),
+    );
+    assert!(
+        service
+            .replay_agent_presentation_entries_to_terminal_buffer("%1", &rows)
+            .unwrap()
+    );
+    assert_visible_order(&service);
+    assert_eq!(
+        store
+            .inspect_presentation(FALLBACK_RESUME_TARGET)
+            .unwrap()
+            .len(),
+        2
+    );
+    drop(service);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn runtime_resume_transcript_fallback_adapter_keeps_warning_display_only() {
+    let (mut service, store, root) = transcript_only_resume_fixture();
+    set_unavailable_fallback_resume_directory(&store, &root);
+    service.persistence.enable_transcript_adapter();
+    service
+        .execute_agent_shell_resume_command("%1", &format!("/resume {FALLBACK_RESUME_TARGET}"))
+        .unwrap();
+
+    let rows: Vec<_> = service
+        .drain_transcript_persistence_transition()
+        .side_effects
+        .into_iter()
+        .filter_map(|effect| match effect {
+            RuntimeSideEffect::PersistPresentationEntries { entries, .. } => Some(entries),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].conversation_id, FALLBACK_RESUME_TARGET);
+    assert_eq!(
+        rows[0].source_content_type.as_deref(),
+        Some(crate::storage::transcript::fallback::CONTENT_TYPE)
+    );
+    assert!(
+        store
+            .inspect_presentation(FALLBACK_RESUME_TARGET)
+            .unwrap()
+            .is_empty()
+    );
+    let screen = service
+        .agent_pane_screen("%1")
+        .unwrap()
+        .normal_content_lines()
+        .join("\n");
+    assert_eq!(screen.matches(FALLBACK_RESUME_TEXT).count(), 1, "{screen}");
+    assert_eq!(
+        screen.matches(FALLBACK_RESUME_WARNING).count(),
+        1,
+        "{screen}"
+    );
+    drop(service);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn runtime_resume_transcript_fallback_retains_exact_row_after_index_failure() {
+    use crate::runtime::PresentationAppendFailureStage;
+    use crate::storage::transcript::fallback::{CONTENT_TYPE, Content, Source};
+
+    let (mut service, store, root) = transcript_only_resume_fixture();
+    set_unavailable_fallback_resume_directory(&store, &root);
+    let path = store.presentation_path(FALLBACK_RESUME_TARGET).unwrap();
+    fs::create_dir_all(path.with_file_name("presentation-index.tsv.pending")).unwrap();
+    service
+        .execute_agent_shell_resume_command("%1", &format!("/resume {FALLBACK_RESUME_TARGET}"))
+        .unwrap();
+    assert_eq!(
+        service
+            .agent_shell_store_mut()
+            .enter_or_resume("%1")
+            .unwrap()
+            .session_id,
+        FALLBACK_RESUME_TARGET
+    );
+    assert!(service.ordinary_presentation_write_failed("%1"));
+    let bytes = fs::read(&path).unwrap();
+    let durable = store.inspect_presentation(FALLBACK_RESUME_TARGET).unwrap();
+    let mut retained = service
+        .persistence
+        .failed_static_presentation_rows_for_tests();
+    let (row, destination, stage) = retained.next().unwrap();
+    assert_eq!(destination, path);
+    assert_eq!(row.conversation_id, FALLBACK_RESUME_TARGET);
+    assert_eq!(row.pane_id, "%1");
+    assert!(row.presentation.is_none());
+    assert_eq!(row.source_content_type.as_deref(), Some(CONTENT_TYPE));
+    let Content::Rows { lines } = Source::decode(row.source_text.as_deref().unwrap())
+        .unwrap()
+        .content
+    else {
+        panic!("expected typed visible fallback rows");
+    };
+    let (_, occurrence) = lines
+        .iter()
+        .find(|(text, _)| text.contains(FALLBACK_RESUME_TEXT))
+        .unwrap();
+    assert!(occurrence.as_ref().is_some_and(|entry| entry.first_row));
+    assert!(lines.iter().any(|(_, entry)| entry.is_none()));
+    assert_eq!(durable.len(), 1);
+    assert_eq!(row.source_text, durable[0].source_text);
+    assert_eq!(row.display_lines, durable[0].display_lines);
+    assert_eq!(row.copy_lines, durable[0].copy_lines);
+    assert_eq!(row.style_names, durable[0].style_names);
+    assert!(matches!(
+        stage,
+        PresentationAppendFailureStage::UncertainWithAssignment {
+            first: 1,
+            last: 1,
+            ..
+        }
+    ));
+    assert!(retained.next().is_none());
+    drop(retained);
+
+    service
+        .apply_pane_resize_completion_event("%1", Size::new(40, 18).unwrap())
+        .unwrap();
+    assert!(
+        service
+            .take_agent_presentation_resize_work("%1")
+            .unwrap()
+            .is_none()
+    );
+    let screen = service
+        .agent_pane_screen("%1")
+        .unwrap()
+        .normal_content_lines()
+        .join("\n");
+    assert_eq!(screen.matches(FALLBACK_RESUME_TEXT).count(), 1, "{screen}");
+    assert_eq!(
+        screen.matches(FALLBACK_RESUME_WARNING).count(),
+        1,
+        "{screen}"
+    );
+    assert_eq!(fs::read(path).unwrap(), bytes);
+    drop(service);
+    fs::remove_dir_all(root).unwrap();
+}
+
 fn assert_resume_rollback_preserves_presentation_failure(fail_before_resume: bool) {
     let mut service = test_runtime_service();
     let store = AgentTranscriptStore::new(temp_root("resume-ordinary-presentation-rollback"));

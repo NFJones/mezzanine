@@ -311,7 +311,9 @@ fn runtime_agent_prompt_resume_completion_uses_cached_saved_sessions() {
 #[test]
 fn runtime_agent_prompt_resume_displays_saved_transcript_context() {
     let mut service = test_runtime_service();
-    let transcript_store = AgentTranscriptStore::new(temp_root("runtime-agent-resume-display"));
+    let root = temp_root("runtime-agent-resume-display");
+    let transcript_store = AgentTranscriptStore::new(root.clone());
+    let cwd = format!("cwd={}", root.join("missing-directory").display());
     let conversation_id = "018f6b3a-1b2c-7000-9000-cafebabefeed";
     for (sequence, role, content) in [
         (1, mez_agent::transcript::TranscriptRole::User, "aGVsbG8K"),
@@ -324,6 +326,11 @@ fn runtime_agent_prompt_resume_displays_saved_transcript_context() {
             3,
             mez_agent::transcript::TranscriptRole::Tool,
             r#"action_id=action-1 action_type=say status=succeeded content: ignored structured_content: {"kind":"say","status":"final","content_type":"text/plain; charset=utf-8","text":"Implemented the change"}"#,
+        ),
+        (
+            4,
+            mez_agent::transcript::TranscriptRole::System,
+            cwd.as_str(),
         ),
     ] {
         transcript_store
@@ -342,7 +349,7 @@ fn runtime_agent_prompt_resume_displays_saved_transcript_context() {
     transcript_store
         .save_compaction_epoch(conversation_id, 1, "CROSS_PANE_DURABLE_SUMMARY")
         .unwrap();
-    service.set_agent_transcript_store(transcript_store);
+    service.set_agent_transcript_store(transcript_store.clone());
     let primary = service
         .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
         .unwrap();
@@ -395,7 +402,7 @@ fn runtime_agent_prompt_resume_displays_saved_transcript_context() {
         pane_text.contains(&format!("Conversation ID: {conversation_id}")),
         "{pane_text}"
     );
-    assert!(pane_text.contains("Entries: 3"), "{pane_text}");
+    assert!(pane_text.contains("Entries: 4"), "{pane_text}");
     assert!(pane_text.contains("Resumed:\n│ yes"), "{pane_text}");
     assert!(pane_text.contains("user> hello"), "{pane_text}");
     assert!(
@@ -409,6 +416,19 @@ fn runtime_agent_prompt_resume_displays_saved_transcript_context() {
     assert!(!pane_text.contains("aGVsbG8K"), "{pane_text}");
     assert!(!pane_text.contains("structured_content"), "{pane_text}");
     assert!(!pane_text.contains("[1 turn=turn-1]"), "{pane_text}");
+    assert!(
+        pane_text.contains("resume directory unavailable"),
+        "{pane_text}"
+    );
+    assert!(
+        transcript_store
+            .inspect_presentation(conversation_id)
+            .unwrap()
+            .is_empty(),
+        "worker projection must not publish a fallback or standalone warning row"
+    );
+    drop(service);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Verifies the direct-resume worker lease keeps a concurrent durable

@@ -148,6 +148,7 @@ pub(crate) fn read_direct_resume(
             )
         })
         .transpose()?;
+    let has_durable_presentation = !presentation_entries.is_empty();
     let presentation_entries = projection.is_none().then_some(presentation_entries);
     Ok(crate::runtime::RuntimeDirectResumeRead {
         budget,
@@ -155,6 +156,7 @@ pub(crate) fn read_direct_resume(
         prepared_objective: store.effective_persisted_objective(&conversation_id)?,
         restored_model_identity: store.conversation_model_identity(&conversation_id)?,
         primary_display_name: store.conversation_primary_display_name(&conversation_id)?,
+        has_durable_presentation,
         presentation_entries,
         presentation_lock,
         conversation_id,
@@ -649,6 +651,7 @@ impl RuntimeSessionService {
             saved,
             subagent_lineage,
             entries,
+            has_durable_presentation,
             presentation_entries,
             presentation_lock,
             prepared_objective,
@@ -758,6 +761,8 @@ impl RuntimeSessionService {
                 })
         };
 
+        let mut fallback_publication = None;
+        let mut directory_warning = None;
         let resume_result = (|| -> Result<(String, u64, mez_agent::AgentShellVisibility)> {
             let (session_id, transcript_entries, visibility) = {
                 let session = if conversation_kind == mez_agent::AgentConversationKind::Subagent {
@@ -846,7 +851,7 @@ impl RuntimeSessionService {
                     presentation_entries.as_deref().unwrap_or_default(),
                 )?
             {
-                self.replay_agent_transcript_fallback_to_terminal_buffer(
+                fallback_publication = self.prepare_agent_transcript_fallback_presentation(
                     pane_id,
                     Self::runtime_resume_transcript_presentation(
                         &summary.conversation_id,
@@ -856,7 +861,7 @@ impl RuntimeSessionService {
                     true,
                 )?;
             }
-            self.restore_agent_resume_directory(
+            directory_warning = self.restore_agent_resume_directory(
                 pane_id,
                 resume_directory.as_deref(),
                 has_projection.then_some(resume_directory_available),
@@ -1064,6 +1069,7 @@ impl RuntimeSessionService {
                 return Err(error);
             }
         };
+        let fallback_committed = fallback_publication.is_some_and(|publish| publish(self));
         if conversation_replaced {
             self.retire_runtime_budget_departure(
                 pane_id,
@@ -1073,6 +1079,19 @@ impl RuntimeSessionService {
         }
         self.commit_agent_resume_progress_replacement(pane_id, &previous_presentation);
         self.install_composer_saved_title(&composer_title_metadata);
+        if let Some(warning) = directory_warning {
+            // The binding is already committed. A diagnostic rendering failure
+            // must not turn it into a failed resume that the caller might retry.
+            if has_durable_presentation || fallback_committed {
+                let _ = self.append_agent_status_text_to_terminal_buffer(pane_id, &warning);
+            } else {
+                // A standalone warning must not replace the transcript fallback
+                // on the next reconstruction. Enqueue is not acknowledgement.
+                let _ = self.with_agent_presentation_persistence_suppressed(pane_id, |service| {
+                    service.append_agent_status_text_to_terminal_buffer(pane_id, &warning)
+                });
+            }
+        }
         self.request_steering_presentation(pane_id);
         Ok(AgentShellCommandOutcome::Mutated {
             command: "resume".to_string(),
@@ -1084,8 +1103,8 @@ impl RuntimeSessionService {
         })
     }
 
-    /// Restores the pane to a saved session directory when that directory is
-    /// still available.
+    /// Restores the saved directory and returns a warning to render only after
+    /// the resume commits. Warnings never enter presentation persistence on rollback.
     ///
     /// # Parameters
     /// - `pane_id`: The pane being rebound to the saved conversation.
@@ -1095,21 +1114,17 @@ impl RuntimeSessionService {
         pane_id: &str,
         resume_directory: Option<&str>,
         prepared_available: Option<bool>,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         let Some(resume_directory) = resume_directory.filter(|value| !value.trim().is_empty())
         else {
-            return Ok(());
+            return Ok(None);
         };
         let path = PathBuf::from(resume_directory);
         if !prepared_available.unwrap_or_else(|| path.is_dir()) {
-            self.append_agent_status_text_to_terminal_buffer(
-                pane_id,
-                &format!(
-                    "agent: resume directory unavailable; staying in current directory: {}",
-                    runtime_fit_status_line(resume_directory, 160)
-                ),
-            )?;
-            return Ok(());
+            return Ok(Some(format!(
+                "agent: resume directory unavailable; staying in current directory: {}",
+                runtime_fit_status_line(resume_directory, 160)
+            )));
         }
         self.set_pane_current_working_directory(pane_id, path.clone());
         if self.primary_pid_for_live_pane_process(pane_id).is_some() {
@@ -1117,16 +1132,13 @@ impl RuntimeSessionService {
                 shell_command_from_argv(&["cd".to_string(), path.to_string_lossy().into_owned()])?;
             command.push('\n');
             if let Err(error) = self.write_runtime_pane_input(pane_id, command.as_bytes()) {
-                self.append_agent_status_text_to_terminal_buffer(
-                    pane_id,
-                    &format!(
-                        "agent: resume directory recorded but shell cd failed: {}",
-                        runtime_fit_status_line(error.message(), 160)
-                    ),
-                )?;
+                return Ok(Some(format!(
+                    "agent: resume directory recorded but shell cd failed: {}",
+                    runtime_fit_status_line(error.message(), 160)
+                )));
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Opens the retained table browser used to select or delete saved sessions.
