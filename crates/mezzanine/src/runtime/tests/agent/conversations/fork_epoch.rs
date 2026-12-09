@@ -272,6 +272,94 @@ fn publish_saved_fork(
     read
 }
 
+/// Refuse both a known gap at capture and one reported after worker publication.
+/// In the latter case only the original worker may compensate the target.
+#[test]
+fn runtime_saved_fork_refuses_incomplete_presentation_at_capture_and_adoption() {
+    use crate::runtime::{PersistenceEvent, PresentationAppendFailureStage, RuntimeSideEffect};
+
+    let mut observed = Vec::new();
+    for late in [false, true] {
+        let (mut service, primary, store, root) =
+            fork_transaction_fixture("fork-incomplete-presentation");
+        service
+            .append_agent_assistant_text_to_terminal_buffer("%1", "DURABLEPREFIX")
+            .unwrap();
+        let publication = late.then(|| {
+            let work = claim_saved_fork(&mut service, &primary);
+            let read = publish_saved_fork(&work);
+            (work, read)
+        });
+        service.use_transcript_effect_adapter();
+        service
+            .append_agent_assistant_text_to_terminal_buffer("%1", "VISIBLETAIL")
+            .unwrap();
+        let (path, attempt, entries) = service
+            .drain_transcript_persistence_transition()
+            .side_effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                RuntimeSideEffect::PersistPresentationEntries {
+                    path,
+                    attempt,
+                    entries,
+                    ..
+                } => Some((path, attempt, entries.len())),
+                _ => None,
+            })
+            .expect("ordinary presentation must reach its worker boundary");
+        service
+            .apply_persistence_transition(PersistenceEvent::PresentationFailed {
+                conversation_id: "fork-source".into(),
+                path,
+                attempts: vec![attempt],
+                entries,
+                stage: PresentationAppendFailureStage::NotIssued,
+                error: "fixture: append failed before publication".into(),
+            })
+            .unwrap();
+        let (refused, diagnostic) = if let Some((work, read)) = publication {
+            let reply = service.adopt_saved_fork_command(&work, &read);
+            let refused = matches!(&reply, Ok(false));
+            let outcome = RuntimeSessionService::finish_saved_fork_worker(&read, reply);
+            let diagnostic = match outcome {
+                crate::runtime::RuntimeAgentCommandAsyncOutcome::Failed { message, .. } => message,
+                other => format!("{other:?}"),
+            };
+            (refused, diagnostic)
+        } else {
+            match service.prepare_saved_fork_work(&primary, "%1", "/fork fork-target") {
+                Ok(_) => (false, String::new()),
+                Err(error) => (true, error.message().to_owned()),
+            }
+        };
+        let retained_target = store.saved_session("fork-target").unwrap().is_some();
+        let source_rows = store.inspect_presentation("fork-source").unwrap();
+        let bound_target = service
+            .agent_shell_store()
+            .sessions()
+            .any(|session| session.session_id == "fork-target");
+        fixture_cleanup::settle_and_remove(&mut service, &root, |_| Ok(())).unwrap();
+        observed.push((
+            late,
+            refused,
+            diagnostic,
+            retained_target,
+            bound_target,
+            source_rows,
+        ));
+    }
+    for (late, refused, diagnostic, retained_target, bound_target, source_rows) in observed {
+        assert!(
+            refused && diagnostic.contains("incomplete presentation"),
+            "late={late}: {diagnostic}"
+        );
+        assert!(!retained_target && !bound_target, "late={late}");
+        assert_eq!(source_rows.len(), 1, "late={late}");
+        assert_eq!(source_rows[0].source_text.as_deref(), Some("DURABLEPREFIX"));
+    }
+}
+
 /// Saved MCP retrievals remain inert evidence. Their durable invalidation epoch
 /// survives compaction/fork/reopen; it cannot resurrect stale manifests, execute
 /// tools or transfer source usage/permissions into the new conversation identity.

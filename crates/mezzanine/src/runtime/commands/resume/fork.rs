@@ -16,6 +16,8 @@ pub(crate) struct SavedForkWork {
     primary_client_id: mez_core::ids::ClientId,
     /// Conversation whose exact active projection is inherited.
     source: String,
+    /// Presentation destination resolved from the original store at capture.
+    source_presentation_path: PathBuf,
     /// Minimum physical audit coverage for a durable source. Frozen NoStore
     /// source carries its own exact canonical selection instead of this count.
     source_entries: u64,
@@ -168,6 +170,12 @@ impl RuntimeSessionService {
                 "conversation persistence must settle before saved fork capture",
             ));
         }
+        let store = self
+            .persistence
+            .cloned_transcript_store()
+            .ok_or_else(|| MezError::invalid_state("saved-session store unavailable"))?;
+        let source_presentation_path = store.presentation_path(&source)?;
+        self.validate_saved_fork_presentation(&source, &source_presentation_path)?;
         let target = invocation
             .args
             .split_whitespace()
@@ -175,10 +183,7 @@ impl RuntimeSessionService {
             .map(ToOwned::to_owned)
             .unwrap_or_else(Self::runtime_new_agent_conversation_id);
         Ok(SavedForkWork {
-            store: self
-                .persistence
-                .cloned_transcript_store()
-                .ok_or_else(|| MezError::invalid_state("saved-session store unavailable"))?,
+            store,
             primary_client_id: primary_client_id.clone(),
             source_entries: self
                 .agent_shell_store()
@@ -188,12 +193,25 @@ impl RuntimeSessionService {
             frozen: crate::runtime::control::RuntimeFrozenReplayCopySource::capture(self, pane_id)?
                 .map(std::sync::Arc::new),
             source,
+            source_presentation_path,
             target,
             input: input.to_owned(),
             created_at: current_unix_seconds().max(1),
             cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             supervisor_cancelled: None,
         })
+    }
+
+    /// Refuses an unresolved source before the saved prefix can become authoritative.
+    fn validate_saved_fork_presentation(&self, source: &str, path: &std::path::Path) -> Result<()> {
+        if self.persistence.presentation_write_pending(source)
+            || self.persistence.has_failed_static_presentation_at(path)
+        {
+            return Err(MezError::conflict(
+                "cannot fork conversation with incomplete presentation history",
+            ));
+        }
+        Ok(())
     }
 
     /// Applies the first actor round trip without settling the command claim.
@@ -255,6 +273,13 @@ impl RuntimeSessionService {
         // No pane operation has run yet. The installer revokes this proof just
         // before its first mutating split and re-establishes it only on rollback.
         adoption.cleanup_safe = true;
+        if let Err(error) = self.validate_saved_fork_presentation(
+            &read.work.source,
+            &read.work.source_presentation_path,
+        ) {
+            adoption.result = Some(Err(error));
+            return Ok(false);
+        }
         let outcome = self.install_saved_fork_command(&work.pane_id, read, &mut adoption);
         adoption.result = Some(outcome.map(|outcome| {
             super::super::runtime_agent_shell_command_response_json(
