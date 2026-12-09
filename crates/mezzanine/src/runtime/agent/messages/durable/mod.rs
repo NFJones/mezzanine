@@ -486,6 +486,19 @@ impl RuntimeSessionService {
             .collect()
     }
 
+    pub(in crate::runtime::agent) fn native_input_writing_for_conversation(
+        &self,
+        cid: &str,
+    ) -> bool {
+        self.agent
+            .received_peer_message_presentations
+            .values()
+            .any(|receipt| {
+                matches!(&receipt.durable_input, Some(NativeReceipt::Writing(work))
+                if work.turn.conversation_id == cid)
+            })
+    }
+
     /// Borrows the existing bounded receipt owner; no second mailbox is built.
     pub(crate) fn pending_native_input_work(
         &self,

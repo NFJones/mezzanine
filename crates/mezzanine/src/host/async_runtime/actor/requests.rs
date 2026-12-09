@@ -5073,8 +5073,38 @@ impl AsyncRuntimeSessionActor {
                 let _ = reply.send(self.drain_persistence_claims(limit));
                 false
             }
-            AsyncRuntimeRequest::DrainPersistenceAttempts { limit, reply } => {
-                let _ = reply.send(self.drain_persistence_attempts(limit));
+            AsyncRuntimeRequest::DrainPersistenceAttempts {
+                limit,
+                separate_bookkeeping,
+                reply,
+            } => {
+                let _ = reply.send(self.drain_persistence_attempts(limit, separate_bookkeeping));
+                false
+            }
+            AsyncRuntimeRequest::TakeProviderBookkeeping { reply } => {
+                if !reply.is_closed() {
+                    // A cancelled request must not discard unissued work.
+                    let work = self
+                        .side_effect_routes
+                        .take_provider_bookkeeping(&self.service);
+                    let owner = work
+                        .as_ref()
+                        .map(|work| (work.turn.conversation_id.clone(), work.issuance.clone()));
+                    match (reply.send(work), owner) {
+                        (Ok(()), Some((conversation, issuance))) => {
+                            let witness =
+                                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                            issuance.bind_independent_read(witness.clone());
+                            self.side_effect_routes
+                                .note_independent_read(conversation, &witness);
+                            self.record_provider_bookkeeping_drain();
+                        }
+                        (Err(Some(work)), _) => {
+                            self.side_effect_routes.restore_provider_bookkeeping(work);
+                        }
+                        _ => {}
+                    }
+                }
                 false
             }
             AsyncRuntimeRequest::PollObjectiveMirror { allow_claim, reply } => {

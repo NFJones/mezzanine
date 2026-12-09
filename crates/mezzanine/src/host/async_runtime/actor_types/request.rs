@@ -1850,7 +1850,12 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
     /// Production drain carrying one fresh physical witness per transcript attempt.
     DrainPersistenceAttempts {
         limit: usize,
+        separate_bookkeeping: bool,
         reply: oneshot::Sender<Result<Vec<super::super::actor::routes::PersistenceAttempt>>>,
+    },
+    /// Takes one dependency-free terminal read for the supervised reader.
+    TakeProviderBookkeeping {
+        reply: oneshot::Sender<Option<Box<crate::runtime::RuntimeAgentProviderPersistenceWork>>>,
     },
     /// Collects an exact optional cache receipt and reserves at most one
     /// physical mirror job, independently of essential persistence effects.
@@ -2189,6 +2194,7 @@ impl AsyncRuntimeRequest {
             | Self::DrainTimerSideEffects { .. }
             | Self::DrainPersistenceSideEffects { .. }
             | Self::DrainPersistenceAttempts { .. }
+            | Self::TakeProviderBookkeeping { .. }
             | Self::PollObjectiveMirror { .. }
             | Self::RecoverClaimedTranscripts { .. }
             | Self::OfferProgramHook { .. }

@@ -985,9 +985,33 @@ impl RuntimeAgentProviderPersistenceOwner {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RuntimeProviderPersistenceIssuance(
     std::sync::Arc<std::sync::atomic::AtomicU8>,
+    std::sync::Arc<ProviderPersistenceTiming>,
     #[cfg(test)]
     std::sync::Arc<std::sync::Mutex<Option<crate::storage::memory::MemoryContentionGate>>>,
 );
+
+#[derive(Debug)]
+struct ProviderPersistenceTiming {
+    queued: std::time::Instant,
+    started: std::sync::OnceLock<std::time::Instant>,
+    returned: std::sync::OnceLock<std::time::Instant>,
+    retired: std::sync::atomic::AtomicBool,
+    reader_stop: std::sync::OnceLock<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    independent_read: std::sync::OnceLock<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl Default for ProviderPersistenceTiming {
+    fn default() -> Self {
+        Self {
+            queued: std::time::Instant::now(),
+            started: Default::default(),
+            returned: Default::default(),
+            retired: Default::default(),
+            reader_stop: Default::default(),
+            independent_read: Default::default(),
+        }
+    }
+}
 
 impl RuntimeProviderPersistenceIssuance {
     #[cfg(test)]
@@ -995,7 +1019,7 @@ impl RuntimeProviderPersistenceIssuance {
         &self,
         gate: crate::storage::memory::MemoryContentionGate,
     ) {
-        let mut slot = self.1.lock().unwrap();
+        let mut slot = self.2.lock().unwrap();
         assert!(slot.is_none() && self.unclaimed());
         *slot = Some(gate);
     }
@@ -1004,29 +1028,106 @@ impl RuntimeProviderPersistenceIssuance {
     pub(crate) fn take_memory_contention_gate_for_tests(
         &self,
     ) -> Option<crate::storage::memory::MemoryContentionGate> {
-        self.1.lock().unwrap().take()
+        self.2.lock().unwrap().take()
     }
 
     pub(crate) fn claim(&self) -> bool {
-        self.0
+        let claimed = self
+            .0
             .compare_exchange(
                 0,
                 1,
                 std::sync::atomic::Ordering::AcqRel,
                 std::sync::atomic::Ordering::Acquire,
             )
-            .is_ok()
+            .is_ok();
+        if claimed {
+            self.1.started.get_or_init(std::time::Instant::now);
+        }
+        claimed
+    }
+
+    /// Observes exit of the original executor, not acceptance or durability.
+    /// The caller must already own the single-use claim.
+    pub(crate) fn observe_worker_return(&self) -> impl Drop + use<> {
+        struct ReturnObservation(std::sync::Arc<ProviderPersistenceTiming>);
+        impl Drop for ReturnObservation {
+            fn drop(&mut self) {
+                self.0.returned.get_or_init(std::time::Instant::now);
+            }
+        }
+        ReturnObservation(self.1.clone())
+    }
+
+    /// Wall-clock observations are diagnostic only; the actor owns expiry.
+    pub(crate) fn timeout_progress(&self) -> String {
+        let now = std::time::Instant::now();
+        let returned = self.1.returned.get().copied();
+        let started = self.1.started.get().copied();
+        if let Some(started) = started {
+            let queue_ms = started.saturating_duration_since(self.1.queued).as_millis();
+            if let Some(returned) = returned {
+                let worker_ms = returned.saturating_duration_since(started).as_millis();
+                let delivery_ms = now.saturating_duration_since(returned).as_millis();
+                format!(
+                    "stage=awaiting_actor queue_ms={queue_ms} worker_ms={worker_ms} delivery_ms={delivery_ms}"
+                )
+            } else {
+                let worker_ms = now.saturating_duration_since(started).as_millis();
+                format!("stage=worker_running queue_ms={queue_ms} worker_ms={worker_ms}")
+            }
+        } else {
+            let queue_ms = now.saturating_duration_since(self.1.queued).as_millis();
+            format!("stage=awaiting_worker queue_ms={queue_ms}")
+        }
     }
 
     /// Orders withdrawal against the original worker's single claim. An issued
     /// phase (1) remains issued; no failure/Stop can make it claimable again.
     pub(crate) fn withdraw(&self) {
+        self.1
+            .retired
+            .store(true, std::sync::atomic::Ordering::Release);
         let _ = self.0.compare_exchange(
             0,
             2,
             std::sync::atomic::Ordering::AcqRel,
             std::sync::atomic::Ordering::Acquire,
         );
+    }
+
+    /// Extends cancellation only to a bookkeeping lock wait, not to issued
+    /// mutations, recovery under the acquired lease, or result delivery.
+    pub(crate) fn bind_bookkeeping_stop(
+        &self,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let _ = self.1.reader_stop.set(stop);
+    }
+
+    pub(crate) fn bookkeeping_lock_cancelled(&self) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        self.1.retired.load(Acquire)
+            || self
+                .1
+                .reader_stop
+                .get()
+                .is_some_and(|stop| stop.load(Acquire))
+    }
+
+    /// Attaches a deny-only actor fence to this exact lateral read offer.
+    pub(crate) fn bind_independent_read(
+        &self,
+        changed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let _ = self.1.independent_read.set(changed);
+    }
+
+    pub(crate) fn independent_read_invalidated(&self) -> Option<bool> {
+        self.1
+            .independent_read
+            .get()
+            .map(|changed| changed.load(std::sync::atomic::Ordering::Acquire))
     }
 
     pub(crate) fn withdrawn(&self) -> bool {

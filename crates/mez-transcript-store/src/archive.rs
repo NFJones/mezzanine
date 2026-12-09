@@ -219,15 +219,32 @@ impl AgentTranscriptStore {
         conversation_id: &str,
         cancelled: &[&std::sync::atomic::AtomicBool],
     ) -> Result<File> {
+        self.acquire_cancellable_conversation_lock(
+            conversation_id,
+            || {
+                cancelled
+                    .iter()
+                    .any(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+            },
+            "saved fork worker cancelled before publication",
+            false,
+        )
+    }
+
+    /// Interruptible acquisition only; once held, recovery and the checked
+    /// read run under the original lease without interruption.
+    pub(super) fn acquire_cancellable_conversation_lock(
+        &self,
+        conversation_id: &str,
+        cancelled: impl Fn() -> bool,
+        cancellation_message: &'static str,
+        allow_uncontended_on_stop: bool,
+    ) -> Result<File> {
         let file = self.open_conversation_lock(conversation_id)?;
+        let mut waiting = false;
         loop {
-            if cancelled
-                .iter()
-                .any(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
-            {
-                return Err(TranscriptStoreError::invalid_state(
-                    "saved fork worker cancelled before publication",
-                ));
+            if (!allow_uncontended_on_stop || waiting) && cancelled() {
+                return Err(TranscriptStoreError::invalid_state(cancellation_message));
             }
             match flock(&file, FlockOperation::NonBlockingLockExclusive)
                 .map_err(std::io::Error::from)
@@ -238,6 +255,7 @@ impl AgentTranscriptStore {
                     return Ok(file);
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    waiting = true;
                     #[cfg(any(test, feature = "test-support"))]
                     {
                         let mut observation = self.fork_lock_contention.lock().unwrap();

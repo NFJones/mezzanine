@@ -725,7 +725,14 @@ async fn async_actor_maap_fork_history_lock_preserves_phase_order() {
 /// rows be admitted and terminal state settled. Duplicate outcomes are inert.
 #[tokio::test(flavor = "current_thread")]
 async fn async_actor_terminal_bookkeeping_lock_preserves_ownership() {
-    run_terminal_bookkeeping_lock(false).await;
+    run_terminal_bookkeeping_lock(false, None, false).await;
+}
+
+/// A direct append need not change the live shell's transcript count. Its
+/// route admission alone must invalidate an already returned lateral read.
+#[tokio::test(flavor = "current_thread")]
+async fn async_actor_terminal_bookkeeping_rejects_late_mutation() {
+    run_terminal_bookkeeping_lock(false, None, true).await;
 }
 
 /// Expiring a bookkeeping lease while its archive stays locked must not send
@@ -733,11 +740,272 @@ async fn async_actor_terminal_bookkeeping_lock_preserves_ownership() {
 /// The failed turn's chronology remains queued and late old outcomes are inert.
 #[tokio::test(flavor = "current_thread")]
 async fn async_actor_terminal_bookkeeping_timeout_does_not_read_archive() {
-    run_terminal_bookkeeping_lock(true).await;
+    run_terminal_bookkeeping_lock(true, None, false).await;
+}
+
+/// Stop must wake the ordered fallback even without a running timer service.
+#[tokio::test(flavor = "current_thread")]
+async fn supervised_terminal_bookkeeping_ordered_stop_interrupts_lock_wait() {
+    run_terminal_bookkeeping_lock(false, Some(false), false).await;
+}
+
+/// Stop cancels the independent reader's lock wait even while a publisher
+/// still keeps admission and the ordered writer alive.
+#[tokio::test(flavor = "current_thread")]
+async fn supervised_terminal_bookkeeping_reader_stop_interrupts_lock_wait() {
+    run_terminal_bookkeeping_lock(false, Some(true), false).await;
+}
+
+/// The production reader bypasses a foreign write, but not the turn's own
+/// transcript dependency. Both cases hold a real writer after receipt admission.
+#[tokio::test(flavor = "current_thread")]
+async fn supervised_terminal_bookkeeping_isolates_unrelated_transcript_write() {
+    for dependent in [false, true] {
+        supervised_terminal_bookkeeping_with_held_write(dependent, false).await;
+    }
+}
+
+/// Losing the lateral publication must not replay its retained outcome or
+/// disable the ordered writer for work the reader has never taken.
+#[tokio::test(flavor = "current_thread")]
+async fn terminal_bookkeeping_publication_failure_preserves_ordered_writer() {
+    supervised_terminal_bookkeeping_with_held_write(false, true).await;
+}
+
+async fn supervised_terminal_bookkeeping_with_held_write(dependent: bool, fail_publication: bool) {
+    use crate::host::async_runtime::build_async_persistence_side_effect_service;
+    use crate::storage::transcript::TranscriptAppendBatch;
+
+    let root = std::env::temp_dir().join(format!(
+        "mez-bookkeeping-isolation-{:032x}",
+        rand::random::<u128>()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let store = AgentTranscriptStore::new(&root);
+    let mut service = test_service();
+    service.set_agent_transcript_store(store.clone());
+    let primary = service
+        .attach_primary("primary", true, Size::new(100, 30).unwrap(), 120)
+        .unwrap();
+    service
+        .start_initial_pane_process(Some("cat >/dev/null"))
+        .unwrap();
+    let conversation = service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap()
+        .session_id
+        .clone();
+    service
+        .execute_agent_shell_command(&primary, "finish with an answer")
+        .unwrap();
+    if !dependent {
+        let sibling = service
+            .split_pane_with_process(&primary, SplitDirection::Vertical, Some("cat >/dev/null"))
+            .unwrap()
+            .pane_id;
+        service
+            .agent_shell_store_mut()
+            .enter_or_resume(&sibling)
+            .unwrap();
+        service
+            .execute_agent_shell_command(&primary, "finish the sibling turn")
+            .unwrap();
+    }
+    let tasks = service.pending_agent_provider_tasks();
+    assert_eq!(tasks.len(), if dependent { 1 } else { 2 });
+    let turns = tasks
+        .iter()
+        .map(|task| {
+            service
+                .agent_turn_ledger()
+                .turn(&task.turn_id)
+                .unwrap()
+                .clone()
+        })
+        .collect::<Vec<_>>();
+    let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
+        .build()
+        .unwrap();
+    let client = async {
+        let cid = if dependent {
+            &conversation
+        } else {
+            "unrelated-writer"
+        };
+        let row = mez_agent::TranscriptEntry {
+            conversation_id: cid.to_string(),
+            sequence: 1,
+            created_at_unix_seconds: 1,
+            role: mez_agent::TranscriptRole::User,
+            turn_id: "prior-turn".into(),
+            agent_id: "agent-%1".into(),
+            pane_id: "%1".into(),
+            content: "held transcript write".into(),
+        };
+        // The fence is per conversation on disk, but the test gate is per
+        // store instance. Settlement's own receipts must not consume it.
+        let writer_store = AgentTranscriptStore::new(&root);
+        handle
+            .queue_runtime_side_effects(vec![RuntimeSideEffect::PersistTranscriptEntries {
+                store: writer_store.clone(),
+                path: writer_store.transcript_path(cid).unwrap(),
+                batch: TranscriptAppendBatch::owned_rows(vec![row]).unwrap(),
+            }])
+            .await
+            .unwrap();
+        if !dependent {
+            // The writer takes at most 64 effects before entering the held
+            // append. Leave more than one reader scan window ahead of the
+            // completions even after that first writer drain.
+            handle
+                .queue_runtime_side_effects(
+                    (0..128)
+                        .map(|_| RuntimeSideEffect::Persist {
+                            target: crate::runtime::PersistenceTarget::AuditLog,
+                            path: root.join("unrelated-audit"),
+                            bytes: vec![b'\n'],
+                            mode: crate::runtime::PersistenceWriteMode::Append,
+                        })
+                        .collect(),
+                )
+                .await
+                .unwrap();
+        }
+        let mut batch = RuntimeEventBatch::new();
+        for (task, turn) in tasks.iter().zip(&turns) {
+            handle
+                .record_claimed_agent_provider_task_for_tests(task.turn_id.clone(), 1)
+                .await
+                .unwrap();
+            batch.push(RuntimeEvent::AgentProvider(AgentProviderEvent::Completed {
+                agent_id: AgentId::opaque(task.agent_id.clone()).unwrap(),
+                turn_id: task.turn_id.clone(),
+                claim_generation: 1,
+                execution: Box::new(terminal_bookkeeping_execution(task, turn)),
+            }));
+        }
+        let applied = handle.submit_runtime_events(batch).await.unwrap().applied;
+        // Both completions are already queued when the writer takes its batch.
+        let (observed, entered) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        writer_store.gate_next_receipt_enumeration_for_tests(observed, held);
+        let writer = build_async_persistence_side_effect_service(
+            "bookkeeping-test",
+            handle.clone(),
+            Default::default(),
+        )
+        .unwrap();
+        let owner = writer.persistence_retirement.as_ref().unwrap();
+        let publisher = owner.dependency().unwrap();
+        let start_reader = owner.hold_bookkeeping_start_for_tests();
+        if fail_publication {
+            owner.fail_next_bookkeeping_publication_for_tests();
+        }
+        owner.start().unwrap();
+        let writer_entered =
+            tokio::task::spawn_blocking(move || entered.recv_timeout(Duration::from_secs(5)))
+                .await
+                .unwrap();
+        // The writer has already drained its batch, so the reader can't win
+        // the race by taking either descriptor before the writer sees it.
+        owner.request_stop();
+        start_reader.send(()).unwrap();
+        writer_entered.unwrap();
+        if fail_publication {
+            let failed = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Some(turn) = owner.failed_bookkeeping_turn_for_tests() {
+                        break turn;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await;
+            release.send(()).unwrap();
+            let healthy = tokio::time::timeout(Duration::from_secs(5), async {
+                let failed = failed
+                    .as_ref()
+                    .expect("reader failure must be visible while writer is held");
+                let sibling = tasks.iter().find(|task| &task.turn_id != failed).unwrap();
+                while handle
+                    .agent_turn_is_running(&sibling.turn_id)
+                    .await
+                    .unwrap()
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                handle.agent_turn_is_running(failed).await.unwrap()
+            })
+            .await;
+            drop(publisher);
+            let retired = tokio::time::timeout(Duration::from_secs(5), owner.retire()).await;
+            handle.shutdown().await.unwrap();
+            assert_eq!(applied, tasks.len());
+            assert!(healthy.unwrap(), "the original result must not be replayed");
+            assert!(
+                retired
+                    .unwrap()
+                    .unwrap_err()
+                    .message()
+                    .contains("injected bookkeeping publication failure")
+            );
+            assert_eq!(owner.independent_bookkeeping_count_for_tests(), 0);
+            return;
+        }
+        let wait_for_turn = || async {
+            for task in &tasks {
+                while handle.agent_turn_is_running(&task.turn_id).await.unwrap() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        };
+        let settled_while_held = tokio::time::timeout(Duration::from_secs(2), wait_for_turn())
+            .await
+            .is_ok();
+        release.send(()).unwrap();
+        let settled_after_release =
+            tokio::time::timeout(Duration::from_secs(5), wait_for_turn()).await;
+        drop(publisher);
+        let report = tokio::time::timeout(Duration::from_secs(5), owner.retire()).await;
+        handle.shutdown().await.unwrap();
+        assert_eq!(applied, tasks.len());
+        assert_eq!(settled_while_held, !dependent);
+        settled_after_release.unwrap();
+        let report = report.unwrap().unwrap();
+        assert_eq!(report.failed, 0);
+        if !dependent {
+            assert_eq!(owner.independent_bookkeeping_count_for_tests(), 2);
+            // Two reads, their two physical appends, and the foreign append.
+            assert!(
+                report.completed >= 5,
+                "retirement must include reader work: {report:?}"
+            );
+        }
+        for turn in &turns {
+            assert!(
+                store
+                    .inspect(&turn.conversation_id)
+                    .unwrap()
+                    .iter()
+                    .any(|row| {
+                        row.role == mez_agent::TranscriptRole::Assistant
+                            && row.content.contains("Checked terminal answer.")
+                    })
+            );
+        }
+    };
+    let ((), mut exit) = tokio::join!(client, actor.run());
+    exit.service.terminate_all_pane_processes().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Exercises normal acceptance and deadline containment against one held lock.
-async fn run_terminal_bookkeeping_lock(expire: bool) {
+async fn run_terminal_bookkeeping_lock(
+    expire: bool,
+    stop_reader: Option<bool>,
+    late_mutation: bool,
+) {
     let root = std::env::temp_dir().join(format!(
         "mez-bookkeeping-lock-{}-{:?}",
         std::process::id(),
@@ -784,24 +1052,7 @@ async fn run_terminal_bookkeeping_lock(expire: bool) {
         .turn(&task.turn_id)
         .unwrap()
         .clone();
-    let mut execution = fork_issue_execution(&task, &turn);
-    let action = mez_agent::AgentAction {
-        id: "answer".to_string(),
-        payload: mez_agent::AgentActionPayload::Say {
-            status: mez_agent::SayStatus::Final,
-            text: "Checked terminal answer.".to_string(),
-            content_type: mez_agent::AGENT_OUTPUT_TEXT_PLAIN_CONTENT_TYPE.to_string(),
-        },
-    };
-    execution.response.action_batch.as_mut().unwrap().actions = vec![action.clone()];
-    execution.action_results = vec![mez_agent::ActionResult::succeeded(
-        &turn,
-        &action,
-        vec!["Checked terminal answer.".to_string()],
-        None,
-    )];
-    execution.final_turn = true;
-    execution.terminal_state = mez_agent::AgentTurnState::Completed;
+    let execution = terminal_bookkeeping_execution(&task, &turn);
     let lock = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -837,26 +1088,100 @@ async fn run_terminal_bookkeeping_lock(expire: bool) {
             1
         );
         assert!(handle.agent_turn_is_running(&task.turn_id).await.unwrap());
-        let effects = handle.drain_persistence_side_effects(64).await.unwrap();
-        assert!(
-            !effects
-                .iter()
-                .any(|effect| matches!(effect, RuntimeSideEffect::PersistTranscriptEntries { .. }))
-        );
-        let work = effects
-            .into_iter()
-            .find_map(|effect| match effect {
+        if let Some(independent) = stop_reader {
+            // Startup metadata also takes the archive lock. Give this fixture
+            // only the exact original settlement descriptor so the production
+            // service reaches the bookkeeping wait, not a checkpoint write.
+            let work = handle
+                .drain_persistence_side_effects(64)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|effect| matches!(effect, RuntimeSideEffect::SettleAgentProviderPersistence { work } if work.bookkeeping_read.is_some()))
+                .expect("terminal completion must queue checked bookkeeping");
+            handle.queue_runtime_side_effects(vec![work]).await.unwrap();
+            let contention = store.observe_fork_lock_contention_for_tests(&conversation);
+            let writer = crate::host::async_runtime::build_async_persistence_side_effect_service(
+                "ordered-bookkeeping-stop",
+                handle.clone(),
+                Default::default(),
+            )
+            .unwrap();
+            let owner = writer.persistence_retirement.as_ref().unwrap();
+            let publisher = independent.then(|| owner.dependency().unwrap());
+            if independent {
+                owner.start().unwrap();
+            } else {
+                owner.start_ordered_only_for_tests().unwrap();
+            }
+            let observed = tokio::task::spawn_blocking(move || {
+                contention.recv_timeout(Duration::from_secs(5))
+            })
+            .await
+            .unwrap();
+            owner.request_stop();
+            // The phase must report cancellation with the lock still held.
+            // The final drain can legitimately need this lock to persist the
+            // failure and its updated active-session metadata.
+            let settled = tokio::time::timeout(Duration::from_secs(3), async {
+                while handle.agent_turn_is_running(&task.turn_id).await.unwrap() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await;
+            drop(lock);
+            drop(publisher);
+            let joined = tokio::time::timeout(Duration::from_secs(5), owner.retire()).await;
+            handle.shutdown().await.unwrap();
+            observed.expect("the worker must actually contend for the lock");
+            settled.expect("the read must report cancellation while the lock is held");
+            let report = joined
+                .expect("the writer must finish draining after the lock is released")
+                .unwrap();
+            assert!(
+                report.failed >= 1,
+                "the cancelled read must not be applied as success"
+            );
+            return;
+        }
+        let work = if late_mutation {
+            handle.take_provider_bookkeeping().await.unwrap()
+        } else {
+            let effects = handle.drain_persistence_side_effects(64).await.unwrap();
+            assert!(!effects.iter().any(|effect| matches!(
+                effect,
+                RuntimeSideEffect::PersistTranscriptEntries { .. }
+            )));
+            effects.into_iter().find_map(|effect| match effect {
                 RuntimeSideEffect::SettleAgentProviderPersistence { work } => Some(work),
                 _ => None,
             })
-            .expect("terminal completion must queue checked bookkeeping");
+        }
+        .expect("terminal completion must queue checked bookkeeping");
         assert!(work.bookkeeping_read.is_some());
-        let (started, worker_started) = tokio::sync::oneshot::channel();
+        let generation = work.generation;
+        let issuance = work.issuance.clone();
+        assert!(
+            issuance
+                .timeout_progress()
+                .starts_with("stage=awaiting_worker ")
+        );
+        let duplicate = (*work).clone();
+        let contention = store.observe_fork_lock_contention_for_tests(&conversation);
         let worker = tokio::task::spawn_blocking(move || {
-            started.send(()).unwrap();
             crate::runtime::execute_agent_provider_persistence_work(*work)
         });
-        worker_started.await.unwrap();
+        tokio::task::spawn_blocking(move || contention.recv_timeout(Duration::from_secs(5)))
+            .await
+            .unwrap()
+            .expect("the executor must have claimed the work and reached the lock wait");
+        let duplicate = crate::runtime::execute_agent_provider_persistence_work(duplicate).unwrap();
+        assert!(duplicate.duplicate_delivery);
+        assert!(
+            issuance
+                .timeout_progress()
+                .starts_with("stage=worker_running ")
+        );
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(2), handle.lifecycle_state())
                 .await
@@ -904,24 +1229,22 @@ async fn run_terminal_bookkeeping_lock(expire: bool) {
             );
             tokio::time::resume();
         }
-        drop(lock);
-        let outcome = tokio::time::timeout(Duration::from_secs(5), worker)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        let mut batch = RuntimeEventBatch::new();
-        batch.push(RuntimeEvent::AgentProvider(
-            AgentProviderEvent::PersistenceSettled {
-                outcome: Box::new(outcome.clone()),
-            },
-        ));
-        assert_eq!(
-            handle.submit_runtime_events(batch).await.unwrap().applied,
-            usize::from(!expire)
-        );
-        assert!(!handle.agent_turn_is_running(&task.turn_id).await.unwrap());
+        let mut worker = worker;
         if expire {
+            let joined = tokio::time::timeout(Duration::from_secs(5), &mut worker).await;
+            drop(lock);
+            if joined.is_err() {
+                let _ = worker.await;
+            }
+            let error = joined
+                .expect("retired bookkeeping must exit with the lock held")
+                .unwrap()
+                .unwrap_err();
+            assert!(
+                error
+                    .message()
+                    .contains("cancelled while waiting for the transcript lock")
+            );
             let rows = tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
                     let rows = handle
@@ -948,17 +1271,67 @@ async fn run_terminal_bookkeeping_lock(expire: bool) {
             assert!(rows.iter().any(|row| {
                 row.content
                     .contains("persistence worker result was not delivered")
+                    && row.content.contains("stage=worker_running")
             }));
             let mut late = RuntimeEventBatch::new();
             late.push(RuntimeEvent::AgentProvider(
-                AgentProviderEvent::PersistenceSettled {
-                    outcome: Box::new(outcome),
+                AgentProviderEvent::PersistenceFailed {
+                    turn_id: task.turn_id.clone(),
+                    generation,
+                    provider_id: "fixture".to_string(),
+                    kind: "persistence".to_string(),
+                    message: error.message().to_string(),
                 },
             ));
             assert_eq!(handle.submit_runtime_events(late).await.unwrap().applied, 0);
             handle.shutdown().await.unwrap();
             return;
         }
+        drop(lock);
+        let outcome = tokio::time::timeout(Duration::from_secs(5), worker)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            issuance
+                .timeout_progress()
+                .starts_with("stage=awaiting_actor ")
+        );
+        if late_mutation {
+            let batch = crate::storage::transcript::TranscriptAppendBatch::owned_rows(vec![
+                mez_agent::TranscriptEntry {
+                    conversation_id: conversation.clone(),
+                    sequence: 2,
+                    created_at_unix_seconds: 2,
+                    role: mez_agent::TranscriptRole::User,
+                    turn_id: "competing-turn".into(),
+                    agent_id: turn.agent_id.clone(),
+                    pane_id: turn.pane_id.clone(),
+                    content: "competing append".into(),
+                },
+            ])
+            .unwrap();
+            handle
+                .queue_runtime_side_effects(vec![RuntimeSideEffect::PersistTranscriptEntries {
+                    store: store.clone(),
+                    path: store.transcript_path(&conversation).unwrap(),
+                    batch,
+                }])
+                .await
+                .unwrap();
+        }
+        let mut batch = RuntimeEventBatch::new();
+        batch.push(RuntimeEvent::AgentProvider(
+            AgentProviderEvent::PersistenceSettled {
+                outcome: Box::new(outcome.clone()),
+            },
+        ));
+        assert_eq!(
+            handle.submit_runtime_events(batch).await.unwrap().applied,
+            1
+        );
+        assert!(!handle.agent_turn_is_running(&task.turn_id).await.unwrap());
         let rows = handle
             .drain_persistence_side_effects(64)
             .await
@@ -974,6 +1347,9 @@ async fn run_terminal_bookkeeping_lock(expire: bool) {
             .collect::<Vec<_>>();
         assert!(!rows.is_empty());
         assert_eq!(rows.first().unwrap().sequence, 2);
+        if late_mutation {
+            assert_eq!(rows[0].content, "competing append");
+        }
         assert_eq!(
             rows.iter()
                 .filter(|row| row.role == mez_agent::TranscriptRole::Assistant
@@ -982,7 +1358,7 @@ async fn run_terminal_bookkeeping_lock(expire: bool) {
                         .lines()
                         .any(|line| line == "Checked terminal answer."))
                 .count(),
-            1
+            usize::from(!late_mutation)
         );
         let mut late = RuntimeEventBatch::new();
         late.push(RuntimeEvent::AgentProvider(
@@ -1001,6 +1377,16 @@ async fn run_terminal_bookkeeping_lock(expire: bool) {
         handle.shutdown().await.unwrap();
     };
     let ((), mut exit) = tokio::join!(client, actor.run());
+    if late_mutation {
+        assert_eq!(
+            exit.service
+                .agent_turn_ledger()
+                .turn(&task.turn_id)
+                .unwrap()
+                .state,
+            mez_agent::AgentTurnState::Failed,
+        );
+    }
     exit.service.terminate_all_pane_processes().unwrap();
     let _ = std::fs::remove_dir_all(root);
 }
@@ -1695,6 +2081,32 @@ async fn async_actor_persistence_validates_complete_action_frame_before_writes()
 }
 
 /// Builds a provider execution with a fork before a durable issue action.
+fn terminal_bookkeeping_execution(
+    task: &crate::runtime::RuntimeAgentProviderTask,
+    turn: &mez_agent::AgentTurnRecord,
+) -> mez_agent::AgentTurnExecution {
+    let mut execution = fork_issue_execution(task, turn);
+    let text = "Checked terminal answer.".to_string();
+    let action = mez_agent::AgentAction {
+        id: "answer".into(),
+        payload: mez_agent::AgentActionPayload::Say {
+            status: mez_agent::SayStatus::Final,
+            text: text.clone(),
+            content_type: mez_agent::AGENT_OUTPUT_TEXT_PLAIN_CONTENT_TYPE.into(),
+        },
+    };
+    execution.response.action_batch.as_mut().unwrap().actions = vec![action.clone()];
+    execution.action_results = vec![mez_agent::ActionResult::succeeded(
+        turn,
+        &action,
+        vec![text],
+        None,
+    )];
+    execution.final_turn = true;
+    execution.terminal_state = mez_agent::AgentTurnState::Completed;
+    execution
+}
+
 pub(super) fn fork_issue_execution(
     task: &crate::runtime::RuntimeAgentProviderTask,
     turn: &mez_agent::AgentTurnRecord,

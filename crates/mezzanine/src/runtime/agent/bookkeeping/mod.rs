@@ -139,6 +139,34 @@ impl RuntimeBookkeepingTranscriptReadWork {
     /// Reads the store sequence on the same worker that checks turn chronology.
     pub(crate) fn next_sequence(&self) -> Result<u64> {
         let committed = next_transcript_sequence(&self.store, &self.conversation_id)?;
+        self.next_with_pending(committed)
+    }
+
+    /// Provider finalization checks both history and sequence under one lease.
+    pub(crate) fn execute_provider_read(
+        &self,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<(Vec<TranscriptEntry>, u64)> {
+        let (view, next) = self
+            .store
+            .conversation_transcript_view_and_next_cancellable(
+                &self.conversation_id,
+                if self.frozen_completion {
+                    ConversationTranscriptRead::All
+                } else {
+                    ConversationTranscriptRead::ForTurnAndOccurrences(
+                        &self.turn_id,
+                        &self.occurrences,
+                    )
+                },
+                self.committed_prefix_required,
+                &self.pending,
+                cancelled,
+            )?;
+        Ok((view.logical, self.next_with_pending(next)?))
+    }
+
+    fn next_with_pending(&self, committed: u64) -> Result<u64> {
         self.pending.iter().try_fold(committed, |next, entry| {
             entry
                 .sequence
@@ -532,6 +560,83 @@ impl RuntimeSessionService {
                     MezError::invalid_state("original transcript pending sequence is exhausted")
                 })
         })
+    }
+
+    /// Provider terminal reads may bypass unrelated writes only when their live
+    /// transcript has no outstanding mutation owner. Publication still rechecks
+    /// the captured conversation, chronology frontier and compaction epoch.
+    pub(crate) fn provider_bookkeeping_can_read_independently(
+        &self,
+        work: &crate::runtime::RuntimeAgentProviderPersistenceWork,
+    ) -> bool {
+        let Some(read) = &work.bookkeeping_read else {
+            return false;
+        };
+        !work.is_actor_phase()
+            && work.budget_claim.is_none()
+            && work.fork_read.is_none()
+            && work.issuance.unclaimed()
+            && self
+                .agent
+                .agent_provider_persistence_generations
+                .get(&work.turn.turn_id)
+                .is_some_and(|owner| {
+                    owner.generation == work.generation
+                        && owner.issuance == work.issuance
+                        && owner.matches_turn(&work.turn)
+                })
+            && self.provider_bookkeeping_read_is_clear(&work.turn, read)
+    }
+
+    fn provider_bookkeeping_read_is_clear(
+        &self,
+        turn: &AgentTurnRecord,
+        read: &RuntimeBookkeepingTranscriptReadWork,
+    ) -> bool {
+        let conversation = turn.conversation_id.as_str();
+        let pane = &turn.pane_id;
+        read.check_owner(self).is_ok()
+            && !self.persistence.has_transcript_mutation(conversation)
+            && !self
+                .persistence
+                .bookkeeping_pending_at(conversation, Some(&read.store))
+            && self.terminal_handoff_writing_conversation() != Some(conversation)
+            && !self.native_input_writing_for_conversation(conversation)
+            && self
+                .agent
+                .replay_epoch_publications
+                .range((pane.clone(), 0)..=(pane.clone(), u64::MAX))
+                .next()
+                .is_none()
+    }
+
+    /// Validate the original lateral offer before it can finalize a turn or
+    /// propose an append. This is rejection only, never a retry grant.
+    pub(crate) fn independent_provider_bookkeeping_conflicted(
+        &self,
+        outcome: &crate::runtime::RuntimeAgentProviderPersistenceOutcome,
+    ) -> bool {
+        !outcome.duplicate_delivery
+            && !outcome.withdrawn_delivery
+            && outcome.issuance.claimed()
+            && self
+                .agent
+                .agent_provider_persistence_generations
+                .get(&outcome.turn.turn_id)
+                .is_some_and(|owner| {
+                    owner.generation == outcome.generation
+                        && owner.issuance == outcome.issuance
+                        && owner.matches_turn(&outcome.turn)
+                })
+            && outcome
+                .issuance
+                .independent_read_invalidated()
+                .is_some_and(|changed| {
+                    changed
+                        || outcome.bookkeeping_read.as_ref().is_none_or(|read| {
+                            !self.provider_bookkeeping_read_is_clear(&outcome.turn, read)
+                        })
+                })
     }
 
     /// Claims ordered chronology candidates using current accepted pending rows.

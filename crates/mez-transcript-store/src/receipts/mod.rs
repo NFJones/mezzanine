@@ -691,19 +691,32 @@ impl AgentTranscriptStore {
         &self,
         conversation_id: &str,
     ) -> Result<()> {
+        self.read_append_admission_receipts_locked(conversation_id)
+            .map(|_| ())
+    }
+
+    /// Qualifies native custody and ordinary pending receipts from one inventory
+    /// while the caller owns this conversation's mutation lease.
+    fn read_append_admission_receipts_locked(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Vec<(PathBuf, AppendReceipt, Vec<TranscriptEntry>)>> {
         let paths = self.append_receipt_paths()?;
-        if self.has_custody_staging_paths(conversation_id, None, &paths)?
-            || self
-                .read_locked_append_receipts_at(&[conversation_id], paths)?
-                .iter()
-                .any(|(_, receipt, _)| receipt.custody_plan().is_some())
-        {
-            return Err(TranscriptStoreError::conflict(
-                "canonical native input append remains unsettled",
-            )
-            .mark_local_transcript_precommit_retryable());
+        let unsettled = || {
+            TranscriptStoreError::conflict("canonical native input append remains unsettled")
+                .mark_local_transcript_precommit_retryable()
+        };
+        if self.has_custody_staging_paths(conversation_id, None, &paths)? {
+            return Err(unsettled());
         }
-        Ok(())
+        let pending = self.read_locked_append_receipts_at(&[conversation_id], paths)?;
+        if pending
+            .iter()
+            .any(|(_, receipt, _)| receipt.custody_plan().is_some())
+        {
+            return Err(unsettled());
+        }
+        Ok(pending)
     }
 
     /// Reports retained append ownership under the exact conversation lease.
@@ -870,7 +883,7 @@ impl AgentTranscriptStore {
             self.check_ordinary_transcript_destination(&receipt.conversation_id)?;
         }
         let entries = batch.entries();
-        self.ensure_custody_receipts_settled_locked(&receipt.conversation_id)?;
+        let pending = self.read_append_admission_receipts_locked(&receipt.conversation_id)?;
         // Admission must not leave a replayable receipt for a sequence that
         // already belongs to different durable content. Check the complete
         // archive off-actor so an older batch cannot hide behind a long tail.
@@ -885,7 +898,6 @@ impl AgentTranscriptStore {
                 Err(error) if error.kind() == TranscriptStoreErrorKind::NotFound => 0,
                 Err(error) => return Err(error),
             };
-        let pending = self.read_locked_append_receipts(&[&receipt.conversation_id])?;
         self.check_initial_projection_admission_locked(batch, &pending, committed_count)?;
         self.check_ordinary_accounting_admission_locked(batch, &pending, committed_count)?;
         let mut next_sequence = committed_count.checked_add(1).ok_or_else(|| {

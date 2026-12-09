@@ -4864,6 +4864,13 @@ serialized runtime actor. Unchecked chronology candidates MUST NOT be exposed as
 accepted transcript rows or used to authorize durable history publication. Later
 history admission MUST wait for checked append acceptance; a failed archive check
 MUST report an error and fail closed rather than admit incomplete chronology.
+Provider terminal bookkeeping MAY use a bounded reader independent of the ordered
+writer when no known transcript mutation for its conversation is pending. It MUST
+check history and sequence under one transcript lease and revalidate the live
+owner before applying the result. Retirement MAY interrupt the lock wait, but
+MUST NOT replay an action or treat worker return as actor or storage acceptance.
+Worker settlement timeout diagnostics MUST distinguish observed queue, executor,
+and result-delivery stages without exposing transcript contents.
 Idle peer-message and exact-owned child-failure receive admission MUST defer
 while the currently bound conversation has queued, claimed or blocked chronology
 bookkeeping, or an unsettled terminal-compaction handoff append receipt. Deferral

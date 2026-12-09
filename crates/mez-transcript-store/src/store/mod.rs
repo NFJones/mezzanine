@@ -3993,6 +3993,38 @@ impl AgentTranscriptStore {
         )
     }
 
+    /// Reads checked history with an interruptible wait for the append lease.
+    /// The frontier comes from the same lease as the history; the caller must
+    /// still validate its live owner before using either observation.
+    pub fn conversation_transcript_view_and_next_cancellable(
+        &self,
+        conversation_id: &str,
+        read: ConversationTranscriptRead,
+        committed_prefix_required: bool,
+        pending: &[TranscriptEntry],
+        cancelled: impl Fn() -> bool,
+    ) -> Result<(ConversationTranscriptView, u64)> {
+        validate_conversation_id(conversation_id)?;
+        let lease = self.acquire_cancellable_conversation_lock(
+            conversation_id,
+            cancelled,
+            "provider bookkeeping cancelled while waiting for the transcript lock",
+            true,
+        )?;
+        let view = self.conversation_transcript_view_locked(
+            conversation_id,
+            read,
+            committed_prefix_required,
+            pending,
+            &lease,
+        )?;
+        let next = match self.next_sequence(conversation_id) {
+            Err(error) if error.kind() == TranscriptStoreErrorKind::NotFound => 1,
+            result => result?,
+        };
+        Ok((view, next))
+    }
+
     /// Reads the checked view while the caller retains this conversation's
     /// mutation lease. Only transcript-owned snapshot readers may use this
     /// boundary; acquiring another descriptor here would recursively deadlock.

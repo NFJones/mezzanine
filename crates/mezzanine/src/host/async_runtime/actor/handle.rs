@@ -2675,12 +2675,32 @@ impl AsyncRuntimeSessionHandle {
     }
 
     /// Claims production writer effects with an exact in-memory dispatch witness.
+    #[cfg(test)]
     pub(in crate::host::async_runtime) async fn drain_persistence_attempts(
         &self,
         limit: usize,
     ) -> Result<Vec<super::routes::PersistenceAttempt>> {
-        self.request(|reply| AsyncRuntimeRequest::DrainPersistenceAttempts { limit, reply })
-            .await?
+        self.drain_ordered_persistence_attempts(limit, false).await
+    }
+
+    pub(in crate::host::async_runtime) async fn drain_ordered_persistence_attempts(
+        &self,
+        limit: usize,
+        separate_bookkeeping: bool,
+    ) -> Result<Vec<super::routes::PersistenceAttempt>> {
+        self.request(|reply| AsyncRuntimeRequest::DrainPersistenceAttempts {
+            limit,
+            separate_bookkeeping,
+            reply,
+        })
+        .await?
+    }
+
+    pub(in crate::host::async_runtime) async fn take_provider_bookkeeping(
+        &self,
+    ) -> Result<Option<Box<crate::runtime::RuntimeAgentProviderPersistenceWork>>> {
+        self.request(|reply| AsyncRuntimeRequest::TakeProviderBookkeeping { reply })
+            .await
     }
 
     /// Restores transcript writes claimed by a previous stopped persistence worker.

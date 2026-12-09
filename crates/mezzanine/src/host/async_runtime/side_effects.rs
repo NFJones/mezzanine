@@ -1146,18 +1146,20 @@ where
             drop(tokio::task::spawn_blocking(move || work.execute()));
         }
 
+        let separate_bookkeeping =
+            provider_phase.is_some_and(|phase| phase.has_bookkeeping_reader());
+        // Sample the publisher barrier before draining. A reader can publish
+        // follow-up writes and retire while this actor request is in flight.
+        let final_drain = stopping && !separate_bookkeeping && can_finish();
         let effects = handle
-            .drain_persistence_attempts(config.drain_limit)
+            .drain_ordered_persistence_attempts(config.drain_limit, separate_bookkeeping)
             .await?;
         if effects.is_empty() {
-            if stopping && can_finish() {
+            if final_drain {
                 return Ok(report);
             }
             report.polls = report.polls.saturating_add(1);
             if report.polls >= config.max_polls {
-                return Ok(report);
-            }
-            if should_stop(report.polls, state) && can_finish() {
                 return Ok(report);
             }
             wait_for_side_effects_or_bounded_idle(
@@ -1686,35 +1688,44 @@ where
                     store,
                     conversation_id,
                     operation,
-                } => match persist_session_archive_operation(
-                    store,
-                    conversation_id.clone(),
-                    operation,
-                )
-                .await
-                {
-                    Ok(bytes) => {
-                        report.completed = report.completed.saturating_add(1);
-                        report.bytes_written = report.bytes_written.saturating_add(bytes);
-                        batch.push(RuntimeEvent::Persistence(
+                } => {
+                    let attempt = attempt.ok_or_else(|| {
+                        MezError::invalid_state("archive worker received an unclaimed operation")
+                    })?;
+                    let result = persist_session_archive_operation(
+                        store,
+                        conversation_id.clone(),
+                        operation,
+                        attempt.physical,
+                    )
+                    .await;
+                    let outcome = match result {
+                        Ok(bytes) => {
+                            report.completed = report.completed.saturating_add(1);
+                            report.bytes_written = report.bytes_written.saturating_add(bytes);
                             PersistenceEvent::SessionArchiveCompleted {
                                 conversation_id,
                                 operation,
                                 bytes,
-                            },
-                        ));
-                    }
-                    Err(error) => {
-                        report.failed = report.failed.saturating_add(1);
-                        batch.push(RuntimeEvent::Persistence(
+                            }
+                        }
+                        Err(error) => {
+                            report.failed = report.failed.saturating_add(1);
                             PersistenceEvent::SessionArchiveFailed {
                                 conversation_id,
                                 operation,
                                 error: error.message().to_string(),
-                            },
-                        ));
-                    }
-                },
+                            }
+                        }
+                    };
+                    batch.push(RuntimeEvent::Persistence(
+                        PersistenceEvent::TranscriptClaim {
+                            claim_id: attempt.claim_id,
+                            attempt: Some(attempt.occurrence),
+                            outcome: Box::new(outcome),
+                        },
+                    ));
+                }
                 RuntimeSideEffect::PersistSavedSessionRetention {
                     store,
                     now_unix_seconds,
@@ -2762,24 +2773,28 @@ async fn persist_session_archive_operation(
     store: AgentTranscriptStore,
     conversation_id: String,
     operation: SessionArchiveOperation,
+    physical: std::sync::Arc<()>,
 ) -> Result<usize> {
-    tokio::task::spawn_blocking(move || match operation {
-        SessionArchiveOperation::Archive {
-            archived_at_unix_seconds,
-        } => store
-            .archive_session(&conversation_id, archived_at_unix_seconds)
-            .and_then(|info| {
-                usize::try_from(info.compressed_bytes).map_err(|_| {
-                    mez_transcript_store::TranscriptStoreError::invalid_state(
-                        "session archive size exceeds this platform",
-                    )
-                })
-            }),
-        SessionArchiveOperation::Restore => {
-            store.restore_archived_session(&conversation_id).map(|_| 0)
-        }
-        SessionArchiveOperation::Delete => {
-            store.delete_archived_session(&conversation_id).map(|_| 0)
+    tokio::task::spawn_blocking(move || {
+        let _physical = physical;
+        match operation {
+            SessionArchiveOperation::Archive {
+                archived_at_unix_seconds,
+            } => store
+                .archive_session(&conversation_id, archived_at_unix_seconds)
+                .and_then(|info| {
+                    usize::try_from(info.compressed_bytes).map_err(|_| {
+                        mez_transcript_store::TranscriptStoreError::invalid_state(
+                            "session archive size exceeds this platform",
+                        )
+                    })
+                }),
+            SessionArchiveOperation::Restore => {
+                store.restore_archived_session(&conversation_id).map(|_| 0)
+            }
+            SessionArchiveOperation::Delete => {
+                store.delete_archived_session(&conversation_id).map(|_| 0)
+            }
         }
     })
     .await

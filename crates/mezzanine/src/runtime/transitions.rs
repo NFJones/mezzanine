@@ -710,13 +710,13 @@ pub enum PersistenceEvent {
         /// Original source and exact actor admission; no caller-supplied result.
         work: crate::runtime::ExternalSourceRenewalWork,
     },
-    /// Worker outcome for one exact actor-owned transcript append claim.
+    /// Worker outcome for one exact actor-owned transcript or archive claim.
     TranscriptClaim {
-        /// Nonzero identity assigned when the append entered the actor queue.
+        /// Nonzero identity assigned by the actor to this claim.
         claim_id: u64,
         /// Opaque in-memory dispatch witness; compatibility drains do not mint one.
         attempt: Option<std::sync::Arc<()>>,
-        /// Completed or failed transcript append outcome for that claim.
+        /// Completed or failed outcome for that claim; archives are not replayed.
         outcome: Box<PersistenceEvent>,
     },
     /// One ordered transcript append completed and can leave the in-flight view.

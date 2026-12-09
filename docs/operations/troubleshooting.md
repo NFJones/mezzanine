@@ -130,6 +130,24 @@ provenance unavailable” means the counts/disposition are unknown, not that the
 correction budget was exhausted. Preserve the original diagnostic before
 upgrading, and avoid sharing private transcripts or message payloads.
 
+## Provider persistence settlement timed out
+
+`persistence_timeout` is a local Mezzanine failure, not a provider selection or
+network timeout. Check the last observed stage on the affected turn:
+
+- `awaiting_worker`: no executor start was observed. `queue_ms` includes any
+  admission or ordering wait, not just time sitting in a queue.
+- `worker_running`: the executor started but had not returned. `worker_ms`
+  includes any local lock or storage wait.
+- `awaiting_actor`: the executor returned but settlement had not been accepted.
+  `delivery_ms` is time since executor return, not proof of a committed write.
+- `before_continuation_admission`: the original deadline expired before a
+  subsequent phase was dispatched. Earlier phases may have committed effects.
+
+Do not replay the failed action batch. Earlier effects may have committed. If
+investigating a recurrence, preserve the diagnostic and compare session-local
+`show-metrics` snapshots without sharing private transcripts.
+
 ## Project behavior is missing or blocked
 
 Check `mez sandbox trust list` and inspect the project's `.mezzanine` overlay

@@ -94,6 +94,9 @@ pub(crate) fn execute_agent_provider_persistence_work(
             settled_action_results_before_persistence,
         });
     }
+    // Only the successful single-use claimant reports executor exit, including
+    // an error or unwind. Cloned or withdrawn deliveries cannot advance timing.
+    let _return_observation = issuance.observe_worker_return();
     if let Some(read) = fork_read {
         #[cfg(test)]
         read.signal_worker_started();
@@ -122,8 +125,8 @@ pub(crate) fn execute_agent_provider_persistence_work(
         });
     }
     if let Some(read) = bookkeeping_read {
-        let history = read.execute()?;
-        let sequence = read.next_sequence()?;
+        let (history, sequence) =
+            read.execute_provider_read(|| issuance.bookkeeping_lock_cancelled())?;
         return Ok(RuntimeAgentProviderPersistenceOutcome {
             issuance,
             duplicate_delivery: false,

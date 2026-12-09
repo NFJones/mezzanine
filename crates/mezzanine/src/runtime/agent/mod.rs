@@ -4553,6 +4553,19 @@ impl RuntimeSessionService {
             .map(|owner| owner.generation)
     }
 
+    /// Reports diagnostic-only progress for the exact phase being expired.
+    pub(crate) fn agent_provider_persistence_timeout_progress(
+        &self,
+        turn_id: &str,
+        generation: u64,
+    ) -> Option<String> {
+        self.agent
+            .agent_provider_persistence_generations
+            .get(turn_id)
+            .filter(|owner| owner.generation == generation)
+            .map(|owner| owner.issuance.timeout_progress())
+    }
+
     /// Clears only the pending worker generation that produced this result.
     pub(crate) fn clear_agent_provider_persistence_generation(
         &mut self,

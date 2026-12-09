@@ -1080,6 +1080,13 @@ impl AsyncRuntimeSessionActor {
                     });
                 }
                 self.timers.provider_persistence.remove(&timer.key.owner_id);
+                let progress = self
+                    .service
+                    .agent_provider_persistence_timeout_progress(
+                        &timer.key.owner_id,
+                        timer.key.generation,
+                    )
+                    .unwrap_or_else(|| "stage=unknown".to_string());
                 self.service
                     .retire_queued_provider_settlement(&timer.key.owner_id, timer.key.generation);
                 self.side_effect_routes
@@ -1089,7 +1096,7 @@ impl AsyncRuntimeSessionActor {
                     timer.key.generation,
                     "persistence_timeout",
                     "persistence_timeout",
-                    "persistence worker result was not delivered before its deadline; writes may have committed and must not be replayed",
+                    &format!("persistence worker result was not delivered before its deadline ({progress}); writes may have committed and must not be replayed"),
                 )?;
                 if transition.applied {
                     transition
@@ -1870,7 +1877,7 @@ impl AsyncRuntimeSessionActor {
         &mut self,
         persistence_event: PersistenceEvent,
     ) -> Result<RuntimeTransition> {
-        let (persistence_event, claim_id, attempt) = match persistence_event {
+        let (persistence_event, mut claim_id, attempt) = match persistence_event {
             PersistenceEvent::TranscriptClaim {
                 claim_id,
                 attempt,
@@ -1878,6 +1885,29 @@ impl AsyncRuntimeSessionActor {
             } => (*outcome, Some(claim_id), attempt),
             event => (event, None, None),
         };
+        if let PersistenceEvent::SessionArchiveCompleted {
+            conversation_id,
+            operation,
+            ..
+        }
+        | PersistenceEvent::SessionArchiveFailed {
+            conversation_id,
+            operation,
+            ..
+        } = &persistence_event
+        {
+            let Some((id, token)) = claim_id.take().zip(attempt.as_ref()) else {
+                return Ok(RuntimeTransition::default());
+            };
+            if !self.side_effect_routes.settle_archive_attempt(
+                id,
+                token,
+                conversation_id,
+                *operation,
+            ) {
+                return Ok(RuntimeTransition::default());
+            }
+        }
         let mut persistence_event = match persistence_event {
             PersistenceEvent::ReplayEpochCompleted { completion } => {
                 if claim_id.is_some() {
@@ -2436,10 +2466,19 @@ impl AsyncRuntimeSessionActor {
                 // custody. They may not cancel/rearm a replacement's timers.
                 let was_current = self.service.agent_provider_persistence_generation(&turn_id)
                     == Some(generation);
-                let mut transition = self
+                let mut transition = if self
                     .service
-                    .apply_agent_provider_persistence_settled_transition(*outcome)
-                    .await?;
+                    .independent_provider_bookkeeping_conflicted(&outcome)
+                {
+                    self.service.apply_agent_provider_persistence_failed_transition(
+                        &turn_id, generation, &outcome.provider_id, "bookkeeping_conflict",
+                        "transcript ownership changed during the independent read; result discarded without replay",
+                    )?
+                } else {
+                    self.service
+                        .apply_agent_provider_persistence_settled_transition(*outcome)
+                        .await?
+                };
                 if was_current
                     && self.service.agent_provider_persistence_generation(&turn_id)
                         != Some(generation)
@@ -2583,7 +2622,7 @@ impl AsyncRuntimeSessionActor {
             });
             let failure = self.service.apply_agent_provider_persistence_failed_transition(
                 turn_id, generation, "persistence_timeout", "persistence_timeout",
-                "original persistence deadline elapsed before continuation admission; earlier writes may have committed and must not be replayed",
+                "original persistence deadline elapsed (stage=before_continuation_admission); earlier writes may have committed and must not be replayed",
             )?;
             transition.applied |= failure.applied;
             transition.side_effects.extend(failure.side_effects);

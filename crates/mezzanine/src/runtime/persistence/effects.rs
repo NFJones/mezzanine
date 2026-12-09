@@ -426,6 +426,25 @@ impl RuntimePersistenceComponent {
             .remove(conversation_id);
     }
 
+    /// Includes mutation owners even after the ordered writer dequeues them.
+    pub(crate) fn has_transcript_mutation(&self, conversation: &str) -> bool {
+        self.pending_session_archive_conversation_ids
+            .contains(conversation)
+            || self
+                .in_flight_initial_transcripts
+                .contains_key(conversation)
+            || self
+                .in_flight_transcript_entries
+                .range((conversation.to_owned(), 0)..=(conversation.to_owned(), u64::MAX))
+                .next()
+                .is_some()
+            || self.queued_transcript_effects.iter().any(|effect| {
+                matches!(effect, RuntimeSideEffect::PersistTranscriptEntries { batch, .. }
+                    | RuntimeSideEffect::PersistInitialTranscript { batch, .. }
+                    if batch.conversation_id() == conversation)
+            })
+    }
+
     /// Retains the primary client and pane that should resume after one restore.
     pub(crate) fn set_session_archive_resume(
         &mut self,

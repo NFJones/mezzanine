@@ -11,6 +11,9 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+/// Bounds selection checks, not just the number of work items returned.
+const BOOKKEEPING_SCAN_LIMIT: usize = 64;
+
 /// One unstarted worker offer. Dropping it before `begin` proves no child
 /// was issued. After `begin` only a matching completion/reap can retire it.
 #[derive(Debug)]
@@ -60,7 +63,6 @@ struct QueuedPersistence {
     recovered_claim: Option<u64>,
     claim_id: Option<u64>,
     receipt_held: bool,
-    receipt_scheduled: bool,
     receipt_failed: bool,
     direct_submission: bool,
 }
@@ -80,6 +82,14 @@ struct TranscriptWriteAttemptState {
     occurrence: std::sync::Arc<()>,
     physical: std::sync::Weak<()>,
     observed: bool,
+}
+
+#[derive(Debug)]
+struct ClaimedArchive {
+    conversation: String,
+    operation: crate::runtime::SessionArchiveOperation,
+    occurrence: Arc<()>,
+    physical: std::sync::Weak<()>,
 }
 
 /// An in-memory witness for one physical dispatch, not a receipt generation.
@@ -114,7 +124,23 @@ pub(crate) struct RuntimeSideEffectRouter {
     persistence: VecDeque<QueuedPersistence>,
     /// Ordered transcript effects claimed by a worker but not yet acknowledged.
     claimed_transcripts: VecDeque<ClaimedTranscript>,
+    /// One count per queued mutation or original claim. A recovered queue
+    /// entry borrows its original claim's fence rather than adding another.
+    transcript_fences: HashMap<String, usize>,
+    /// Only the single supervised reader can own a lateral offer. Do not
+    /// retain it after its issuance and returned evidence have been dropped.
+    independent_read: Option<(String, std::sync::Weak<AtomicBool>)>,
+    bookkeeping_reader_cursor: usize,
+    /// Continue only across a prefix already examined by the ordered writer.
+    bookkeeping_writer_cursor: usize,
     next_transcript_claim_id: u64,
+    /// Dispatched archive operations retain their fence but are never replayed.
+    claimed_archives: HashMap<u64, ClaimedArchive>,
+    /// Process-local archive occurrences never allocate durable receipt IDs.
+    next_archive_claim_id: u64,
+    /// Fresh or explicitly retried receipts awaiting off-actor enrollment.
+    /// The queued descriptor remains held until the exact receipt settles.
+    unscheduled_transcript_receipts: BTreeMap<u64, RuntimeSideEffect>,
     commands: VecDeque<RuntimeSideEffect>,
     provider: VecDeque<RuntimeSideEffect>,
     status: VecDeque<RuntimeSideEffect>,
@@ -521,7 +547,7 @@ impl RuntimeSideEffectRouter {
             if queued_generation >= *generation {
                 return;
             }
-            self.persistence.remove(position);
+            self.remove_queued_persistence(position);
         }
         let claim_id = if matches!(
             effect,
@@ -540,12 +566,28 @@ impl RuntimeSideEffectRouter {
         } else {
             None
         };
+        if let Some(conversation) = Self::transcript_mutation_conversation(&effect) {
+            self.bookkeeping_writer_cursor = 0;
+            if let Some((target, witness)) = &self.independent_read
+                && target == conversation
+                && let Some(witness) = witness.upgrade()
+            {
+                witness.store(true, Ordering::Release);
+            }
+            *self
+                .transcript_fences
+                .entry(conversation.to_owned())
+                .or_default() += 1;
+        }
+        if let Some(id) = claim_id {
+            self.unscheduled_transcript_receipts
+                .insert(id, effect.clone());
+        }
         self.persistence.push_back(QueuedPersistence {
             effect,
             recovered_claim: None,
             claim_id,
             receipt_held: claim_id.is_some(),
-            receipt_scheduled: false,
             receipt_failed: false,
             direct_submission: false,
         });
@@ -603,6 +645,7 @@ impl RuntimeSideEffectRouter {
             return false;
         };
         queued.receipt_held = true;
+        self.bookkeeping_writer_cursor = 0;
         true
     }
 
@@ -616,10 +659,14 @@ impl RuntimeSideEffectRouter {
         else {
             return false;
         };
+        self.unscheduled_transcript_receipts.remove(&id);
         if accepted {
             self.persistence[position].receipt_held = false;
         } else if self.persistence[position].direct_submission {
-            self.persistence.remove(position);
+            let queued = self
+                .remove_queued_persistence(position)
+                .expect("located receipt owner");
+            self.release_transcript_fence(&queued.effect);
         } else {
             self.persistence[position].receipt_failed = true;
         }
@@ -631,9 +678,12 @@ impl RuntimeSideEffectRouter {
     pub(super) fn retry_failed_transcript_receipts(&mut self) -> usize {
         let mut count = 0;
         for queued in &mut self.persistence {
-            if queued.receipt_failed {
+            if queued.receipt_failed
+                && let Some(id) = queued.claim_id
+            {
                 queued.receipt_failed = false;
-                queued.receipt_scheduled = false;
+                self.unscheduled_transcript_receipts
+                    .insert(id, queued.effect.clone());
                 count += 1;
             }
         }
@@ -646,23 +696,19 @@ impl RuntimeSideEffectRouter {
         &mut self,
         previous_id: u64,
     ) -> Vec<(u64, RuntimeSideEffect)> {
-        self.persistence
-            .iter_mut()
-            .filter_map(|queued| {
-                let id = queued
-                    .claim_id
-                    .filter(|id| *id > previous_id && !queued.receipt_scheduled)?;
-                if !matches!(
-                    &queued.effect,
-                    RuntimeSideEffect::PersistTranscriptEntries { .. }
-                        | RuntimeSideEffect::PersistInitialTranscript { .. }
-                ) {
-                    return None;
-                }
-                queued.receipt_held = true;
-                queued.receipt_scheduled = true;
-                Some((id, queued.effect.clone()))
-            })
+        let Some(first) = previous_id.checked_add(1) else {
+            return Vec::new();
+        };
+        if self
+            .unscheduled_transcript_receipts
+            .last_key_value()
+            .is_none_or(|(id, _)| *id < first)
+        {
+            return Vec::new();
+        }
+        self.unscheduled_transcript_receipts
+            .split_off(&first)
+            .into_iter()
             .collect()
     }
 
@@ -845,6 +891,102 @@ impl RuntimeSideEffectRouter {
             .count()
     }
 
+    fn transcript_mutation_conversation(effect: &RuntimeSideEffect) -> Option<&str> {
+        match effect {
+            RuntimeSideEffect::PersistTranscriptEntries { batch, .. }
+            | RuntimeSideEffect::PersistInitialTranscript { batch, .. } => {
+                Some(batch.conversation_id())
+            }
+            RuntimeSideEffect::PersistSessionArchive {
+                conversation_id, ..
+            } => Some(conversation_id.as_str()),
+            _ => None,
+        }
+    }
+
+    fn release_transcript_fence(&mut self, effect: &RuntimeSideEffect) {
+        if let Some(conversation) = Self::transcript_mutation_conversation(effect) {
+            self.release_conversation_fence(conversation);
+        }
+    }
+
+    fn release_conversation_fence(&mut self, conversation: &str) {
+        let count = self
+            .transcript_fences
+            .get_mut(conversation)
+            .expect("original mutation fence");
+        *count -= 1;
+        if *count == 0 {
+            self.transcript_fences.remove(conversation);
+        }
+    }
+
+    fn independent_bookkeeping(
+        &self,
+        effect: &RuntimeSideEffect,
+        service: &crate::runtime::RuntimeSessionService,
+    ) -> bool {
+        let RuntimeSideEffect::SettleAgentProviderPersistence { work } = effect else {
+            return false;
+        };
+        !self
+            .transcript_fences
+            .contains_key(&work.turn.conversation_id)
+            && service.provider_bookkeeping_can_read_independently(work)
+    }
+
+    /// Only the supervised reader uses this lateral extraction. Held unrelated
+    /// write receipts remain in place, as do all same-conversation dependencies.
+    pub(super) fn take_provider_bookkeeping(
+        &mut self,
+        service: &crate::runtime::RuntimeSessionService,
+    ) -> Option<Box<crate::runtime::RuntimeAgentProviderPersistenceWork>> {
+        let len = self.persistence.len();
+        if self.bookkeeping_reader_cursor >= len {
+            self.bookkeeping_reader_cursor = 0;
+        }
+        let start = self.bookkeeping_reader_cursor;
+        let end = start.saturating_add(BOOKKEEPING_SCAN_LIMIT).min(len);
+        let index = self
+            .persistence
+            .range(start..end)
+            .position(|queued| self.independent_bookkeeping(&queued.effect, service))
+            .map(|offset| start + offset);
+        self.bookkeeping_reader_cursor = index.unwrap_or(end);
+        let index = index?;
+        let queued = self.remove_queued_persistence(index)?;
+        match queued.effect {
+            RuntimeSideEffect::SettleAgentProviderPersistence { work } => Some(work),
+            _ => unreachable!("bookkeeping selection checked its effect kind"),
+        }
+    }
+
+    fn remove_queued_persistence(&mut self, index: usize) -> Option<QueuedPersistence> {
+        let queued = self.persistence.remove(index)?;
+        self.bookkeeping_reader_cursor -= usize::from(index < self.bookkeeping_reader_cursor);
+        self.bookkeeping_writer_cursor -= usize::from(index < self.bookkeeping_writer_cursor);
+        Some(queued)
+    }
+
+    /// Install only after successful delivery. Actor serialization prevents
+    /// the receiver's settlement from overtaking this registration.
+    pub(super) fn note_independent_read(
+        &mut self,
+        conversation: String,
+        witness: &Arc<AtomicBool>,
+    ) {
+        self.independent_read = Some((conversation, Arc::downgrade(witness)));
+    }
+
+    /// Failed reply delivery proves no worker received this descriptor. It has
+    /// no writer claim and eligibility will be checked again before dispatch.
+    pub(super) fn restore_provider_bookkeeping(
+        &mut self,
+        work: Box<crate::runtime::RuntimeAgentProviderPersistenceWork>,
+    ) {
+        self.push_persistence(RuntimeSideEffect::SettleAgentProviderPersistence { work });
+    }
+
     /// Reads only the prefix the writer can drain, not held or claimed work.
     #[cfg(test)]
     pub(super) fn has_ready_transcript_append_for_tests(
@@ -869,24 +1011,32 @@ impl RuntimeSideEffectRouter {
         &mut self,
         limit: usize,
     ) -> Vec<(RuntimeSideEffect, Option<u64>)> {
-        self.drain_persistence_claims_inner(limit, false)
+        self.drain_persistence_claims_inner(limit, false, None)
     }
 
     fn drain_persistence_claims_inner(
         &mut self,
         limit: usize,
         witnessed: bool,
+        reader: Option<&crate::runtime::RuntimeSessionService>,
     ) -> Vec<(RuntimeSideEffect, Option<u64>)> {
-        let mut ready = self.ready_persistence_count(limit);
+        let mut ready = if reader.is_none() {
+            self.ready_persistence_count(limit)
+        } else {
+            0
+        };
         if !witnessed {
-            // Keep the ordered prefix intact. A retry that already used the
-            // witnessed path cannot be handed out without a new witness.
+            // Keep the ordered prefix intact. Archives and retries that
+            // already used the witnessed path need an exact acknowledgement.
             ready = self
                 .persistence
                 .iter()
                 .take(ready)
                 .take_while(|queued| {
-                    !queued.recovered_claim.is_some_and(|id| {
+                    !matches!(
+                        queued.effect,
+                        RuntimeSideEffect::PersistSessionArchive { .. }
+                    ) && !queued.recovered_claim.is_some_and(|id| {
                         self.claimed_transcripts
                             .iter()
                             .any(|claim| claim.id == id && claim.attempt.is_some())
@@ -894,7 +1044,46 @@ impl RuntimeSideEffectRouter {
                 })
                 .count();
         }
-        let effects = self.persistence.drain(..ready).collect::<Vec<_>>();
+        let effects = if let Some(service) = reader {
+            // Keep eligible reads actor-visible, even when several arrive in
+            // the same drain. A writer blocked on its first effect cannot
+            // return later descriptors from its private batch to the reader.
+            let len = self.persistence.len();
+            let start = self.bookkeeping_writer_cursor.min(len);
+            let end = start.saturating_add(BOOKKEEPING_SCAN_LIMIT).min(len);
+            let mut indices = Vec::new();
+            // A held receipt or the end closes this pass. A full window of
+            // eligible reads must not strand an unrelated later write while
+            // the single reader is contended.
+            self.bookkeeping_writer_cursor = 0;
+            let mut reached_end = true;
+            for (offset, queued) in self.persistence.range(start..end).enumerate() {
+                if queued.receipt_held {
+                    reached_end = false;
+                    break;
+                }
+                if !self.independent_bookkeeping(&queued.effect, service) {
+                    indices.push(start + offset);
+                    if indices.len() == limit {
+                        break;
+                    }
+                }
+            }
+            if indices.is_empty() && reached_end && end < len {
+                self.bookkeeping_writer_cursor = end;
+            }
+            let mut effects = indices
+                .into_iter()
+                .rev()
+                .filter_map(|index| self.remove_queued_persistence(index))
+                .collect::<Vec<_>>();
+            effects.reverse();
+            effects
+        } else {
+            self.bookkeeping_writer_cursor = 0;
+            self.bookkeeping_reader_cursor = self.bookkeeping_reader_cursor.saturating_sub(ready);
+            self.persistence.drain(..ready).collect::<Vec<_>>()
+        };
         for queued in &effects {
             if let Some(id) = queued.claim_id
                 && queued.recovered_claim.is_none()
@@ -915,30 +1104,83 @@ impl RuntimeSideEffectRouter {
     }
 
     /// Drains ordered persistence work with a fresh in-memory writer witness.
-    pub(super) fn drain_persistence_attempts(&mut self, limit: usize) -> Vec<PersistenceAttempt> {
-        self.drain_persistence_claims_inner(limit, true)
+    pub(super) fn drain_persistence_attempts(
+        &mut self,
+        limit: usize,
+        reader: Option<&crate::runtime::RuntimeSessionService>,
+    ) -> Vec<PersistenceAttempt> {
+        self.drain_persistence_claims_inner(limit, true, reader)
             .into_iter()
             .map(|(effect, id)| {
-                let attempt = id.map(|claim_id| {
+                let attempt = if let RuntimeSideEffect::PersistSessionArchive {
+                    conversation_id,
+                    operation,
+                    ..
+                } = &effect
+                {
+                    self.next_archive_claim_id = self
+                        .next_archive_claim_id
+                        .checked_add(1)
+                        .expect("archive claim id exhausted");
+                    let claim_id = self.next_archive_claim_id;
                     let token = TranscriptWriteAttempt {
                         claim_id,
-                        occurrence: std::sync::Arc::new(()),
-                        physical: std::sync::Arc::new(()),
+                        occurrence: Arc::new(()),
+                        physical: Arc::new(()),
                     };
-                    self.claimed_transcripts
-                        .iter_mut()
-                        .find(|claim| claim.id == claim_id)
-                        .expect("drained transcript claim has an original owner")
-                        .attempt = Some(TranscriptWriteAttemptState {
-                        occurrence: token.occurrence.clone(),
-                        physical: std::sync::Arc::downgrade(&token.physical),
-                        observed: false,
-                    });
-                    token
-                });
+                    self.claimed_archives.insert(
+                        claim_id,
+                        ClaimedArchive {
+                            conversation: conversation_id.clone(),
+                            operation: *operation,
+                            occurrence: token.occurrence.clone(),
+                            physical: Arc::downgrade(&token.physical),
+                        },
+                    );
+                    Some(token)
+                } else {
+                    id.map(|claim_id| {
+                        let token = TranscriptWriteAttempt {
+                            claim_id,
+                            occurrence: std::sync::Arc::new(()),
+                            physical: std::sync::Arc::new(()),
+                        };
+                        self.claimed_transcripts
+                            .iter_mut()
+                            .find(|claim| claim.id == claim_id)
+                            .expect("drained transcript claim has an original owner")
+                            .attempt = Some(TranscriptWriteAttemptState {
+                            occurrence: token.occurrence.clone(),
+                            physical: std::sync::Arc::downgrade(&token.physical),
+                            observed: false,
+                        });
+                        token
+                    })
+                };
                 (effect, attempt)
             })
             .collect()
+    }
+
+    /// Release only the physically returned, exact archive occurrence.
+    pub(super) fn settle_archive_attempt(
+        &mut self,
+        id: u64,
+        occurrence: &Arc<()>,
+        conversation: &str,
+        operation: crate::runtime::SessionArchiveOperation,
+    ) -> bool {
+        if !self.claimed_archives.get(&id).is_some_and(|claim| {
+            claim.conversation == conversation
+                && claim.operation == operation
+                && Arc::ptr_eq(&claim.occurrence, occurrence)
+                && claim.physical.strong_count() == 0
+        }) {
+            return false;
+        }
+        self.claimed_archives.remove(&id);
+        self.release_conversation_fence(conversation);
+        true
     }
 
     /// Accepts only the current physical writer, or an exact compatibility claim.
@@ -1053,11 +1295,12 @@ impl RuntimeSideEffectRouter {
                         recovered_claim: Some(claim.id),
                         claim_id: Some(claim.id),
                         receipt_held: false,
-                        receipt_scheduled: true,
                         receipt_failed: false,
                         direct_submission: false,
                     },
                 );
+                self.bookkeeping_writer_cursor = 0;
+                self.bookkeeping_reader_cursor = 0;
                 count += 1;
             }
         }
@@ -1078,7 +1321,7 @@ impl RuntimeSideEffectRouter {
         }) {
             claim.blocked = true;
             if let Some(position) = self.persistence.iter().position(|queued| queued.recovered_claim == Some(claim.id)) {
-                self.persistence.remove(position);
+                self.remove_queued_persistence(position);
             }
         }
     }
@@ -1095,12 +1338,13 @@ impl RuntimeSideEffectRouter {
         let Some(claim) = self.claimed_transcripts.remove(position) else {
             return false;
         };
+        self.release_transcript_fence(&claim.effect);
         if let Some(position) = self
             .persistence
             .iter()
             .position(|queued| queued.recovered_claim == Some(claim.id))
         {
-            self.persistence.remove(position);
+            self.remove_queued_persistence(position);
         }
         true
     }
@@ -1134,8 +1378,7 @@ impl RuntimeSideEffectRouter {
         {
             claim.blocked = true;
         }
-        self.persistence
-            .retain(|queued| queued.recovered_claim != Some(id));
+        self.remove_recovered_persistence(id);
     }
 
     /// Retires only the exact claimed append named by a worker completion.
@@ -1148,9 +1391,17 @@ impl RuntimeSideEffectRouter {
         if !self.owns_claimed_transcript_id(id, entries, path) {
             return false;
         }
-        self.claimed_transcripts.retain(|claim| claim.id != id);
-        self.persistence
-            .retain(|queued| queued.recovered_claim != Some(id));
+        let position = self
+            .claimed_transcripts
+            .iter()
+            .position(|claim| claim.id == id)
+            .expect("validated claim owner");
+        let claim = self
+            .claimed_transcripts
+            .remove(position)
+            .expect("located claim owner");
+        self.release_transcript_fence(&claim.effect);
+        self.remove_recovered_persistence(id);
         true
     }
 
@@ -1216,8 +1467,8 @@ impl RuntimeSideEffectRouter {
         let Some(claim) = self.claimed_transcripts.remove(position) else {
             return false;
         };
-        self.persistence
-            .retain(|queued| queued.recovered_claim != Some(claim.id));
+        self.release_transcript_fence(&claim.effect);
+        self.remove_recovered_persistence(claim.id);
         true
     }
 
@@ -1236,16 +1487,31 @@ impl RuntimeSideEffectRouter {
             && matches!(&claim.effect, RuntimeSideEffect::PersistInitialTranscript {batch: owned,path: owned_path,..} if owned == batch && owned_path == path)) {
             claim.blocked = true;
             let id = claim.id;
-            self.persistence.retain(|queued| queued.recovered_claim != Some(id));
+            self.remove_recovered_persistence(id);
+        }
+    }
+
+    fn remove_recovered_persistence(&mut self, id: u64) {
+        if let Some(position) = self
+            .persistence
+            .iter()
+            .position(|queued| queued.recovered_claim == Some(id))
+        {
+            self.remove_queued_persistence(position);
         }
     }
 
     /// Retires exact persistence work that no worker has claimed yet.
     pub(super) fn retire_queued_provider_settlement(&mut self, turn_id: &str, generation: u64) {
+        let len = self.persistence.len();
         self.persistence.retain(|queued| {
             !matches!(&queued.effect, RuntimeSideEffect::SettleAgentProviderPersistence { work }
                 if work.turn.turn_id == turn_id && work.generation == generation)
         });
+        if self.persistence.len() != len {
+            self.bookkeeping_writer_cursor = 0;
+            self.bookkeeping_reader_cursor = 0;
+        }
     }
 
     /// Drains deferred interactive commands without inspecting provider work.
@@ -1365,11 +1631,26 @@ impl RuntimeSideEffectRouter {
             drained.extend(lane.drain(..remaining.min(lane.len())));
         }
         let remaining = limit.saturating_sub(drained.len());
-        drained.extend(
-            self.persistence
-                .drain(..remaining.min(self.persistence.len()))
-                .map(|queued| queued.effect),
-        );
+        for _ in 0..remaining.min(self.persistence.len()) {
+            if self.persistence.front().is_some_and(|queued| {
+                matches!(
+                    queued.effect,
+                    RuntimeSideEffect::PersistSessionArchive { .. }
+                )
+            }) {
+                break;
+            }
+            let queued = self
+                .remove_queued_persistence(0)
+                .expect("bounded compatibility drain");
+            if queued.recovered_claim.is_none() {
+                if let Some(id) = queued.claim_id {
+                    self.unscheduled_transcript_receipts.remove(&id);
+                }
+                self.release_transcript_fence(&queued.effect);
+            }
+            drained.push(queued.effect);
+        }
         for lane in [
             &mut self.commands,
             &mut self.provider,
@@ -1398,6 +1679,49 @@ impl RuntimeSideEffectRouter {
 mod transcript_claim_tests {
     use super::*;
     use mez_agent::transcript::{TranscriptEntry, TranscriptRole};
+
+    /// Dequeue is not archive settlement. Even physical return cannot release
+    /// the fence until the actor observes the matching operation and occurrence.
+    #[test]
+    fn archive_fence_survives_dispatch_and_requires_exact_acknowledgement() {
+        let mut route = RuntimeSideEffectRouter::default();
+        let conversation = "archive-fence";
+        let operation = crate::runtime::SessionArchiveOperation::Restore;
+        route.push_persistence(RuntimeSideEffect::PersistSessionArchive {
+            store: crate::storage::transcript::AgentTranscriptStore::new(std::env::temp_dir()),
+            conversation_id: conversation.into(),
+            operation,
+        });
+        route.push_persistence(RuntimeSideEffect::Persist {
+            target: crate::runtime::PersistenceTarget::AuditLog,
+            path: std::env::temp_dir().join("unexecuted-after-archive"),
+            bytes: Vec::new(),
+            mode: crate::runtime::PersistenceWriteMode::Append,
+        });
+        assert!(route.drain_persistence(2).is_empty());
+        assert!(route.drain_compat(2).is_empty());
+        let (_, attempt) = route.drain_persistence_attempts(1, None).pop().unwrap();
+        // A later first append must still initialize its durable generation.
+        assert_eq!(route.next_transcript_claim_id(), 0);
+        assert!(matches!(
+            route.drain_persistence(1).as_slice(),
+            [RuntimeSideEffect::Persist { .. }]
+        ));
+        let TranscriptWriteAttempt {
+            claim_id,
+            occurrence,
+            physical,
+        } = attempt.unwrap();
+        assert_eq!(route.transcript_fences.get(conversation), Some(&1));
+        assert!(!route.settle_archive_attempt(claim_id, &occurrence, conversation, operation));
+        drop(physical);
+        assert_eq!(route.recover_claimed_transcripts(), 0);
+        assert!(!route.settle_archive_attempt(claim_id, &Arc::new(()), conversation, operation));
+        assert_eq!(route.transcript_fences.get(conversation), Some(&1));
+        assert!(route.settle_archive_attempt(claim_id, &occurrence, conversation, operation));
+        assert!(!route.settle_archive_attempt(claim_id, &occurrence, conversation, operation));
+        assert!(!route.transcript_fences.contains_key(conversation));
+    }
 
     /// Two equal appends must receive independent enqueue-time identities, and
     /// replay must retain those identities instead of minting fresh claims.
@@ -1428,6 +1752,7 @@ mod transcript_claim_tests {
         let mut route = RuntimeSideEffectRouter::default();
         route.push_persistence(effect.clone());
         route.push_persistence(effect);
+        assert_eq!(route.transcript_fences.get("route-claim-ids"), Some(&2));
         let ids = route
             .persistence
             .iter()
@@ -1444,6 +1769,7 @@ mod transcript_claim_tests {
             ids
         );
         assert_eq!(route.recover_claimed_transcripts(), 2);
+        assert_eq!(route.transcript_fences.get("route-claim-ids"), Some(&2));
         assert_eq!(
             route
                 .persistence
@@ -1483,6 +1809,15 @@ mod transcript_claim_tests {
                 .collect::<Vec<_>>(),
             ids
         );
+        let RuntimeSideEffect::PersistTranscriptEntries { batch, path, .. } = &first_dispatch[0].0
+        else {
+            unreachable!();
+        };
+        assert!(route.settle_claimed_transcript_id(ids[0].unwrap(), batch, path));
+        assert_eq!(route.transcript_fences.get("route-claim-ids"), Some(&1));
+        route.block_claimed_transcript_id(ids[1].unwrap(), batch, path);
+        assert!(!route.settle_claimed_transcript_id(ids[1].unwrap(), batch, path));
+        assert_eq!(route.transcript_fences.get("route-claim-ids"), Some(&1));
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1626,6 +1961,10 @@ mod transcript_claim_tests {
         store.accept_transcript_append_receipt(&batch, id).unwrap();
         assert!(route.finish_transcript_receipt(id, true));
         assert_eq!(route.drain_persistence_claims(1).len(), 1);
+        assert_eq!(
+            route.transcript_fences.get(batch.conversation_id()),
+            Some(&1)
+        );
         assert!(route.owns_claimed_initial_transcript(id, &batch, &path));
         assert!(!route.owns_claimed_initial_transcript(id + 1, &batch, &path));
         assert!(!route.owns_claimed_initial_transcript(id, &batch, &path.with_extension("other")));
@@ -1646,6 +1985,11 @@ mod transcript_claim_tests {
         store.settle_transcript_append_receipt(&batch, id).unwrap();
         assert!(route.settle_claimed_initial_transcript(id, &batch, &path));
         assert!(!route.settle_claimed_initial_transcript(id, &batch, &path));
+        assert!(
+            !route
+                .transcript_fences
+                .contains_key(batch.conversation_id())
+        );
         assert_eq!(route.recover_claimed_transcripts(), 0);
         std::fs::remove_dir_all(root).unwrap();
     }

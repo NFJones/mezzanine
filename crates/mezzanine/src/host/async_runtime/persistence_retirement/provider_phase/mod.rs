@@ -69,9 +69,15 @@ impl Phase {
 #[derive(Default)]
 pub(in crate::host::async_runtime) struct ProviderPhaseCustody(
     Mutex<Option<Arc<Phase>>>,
+    BookkeepingReaderState,
     #[cfg(test)] Mutex<Option<PhaseOffers>>,
     #[cfg(test)] Mutex<Option<SavedSqliteProbe>>,
+    #[cfg(test)] AtomicBool,
 );
+
+/// Eligible reads stay actor-visible for the lifetime of the independent reader.
+#[derive(Default)]
+struct BookkeepingReaderState(AtomicBool, std::sync::OnceLock<Arc<AtomicBool>>);
 
 #[cfg(test)]
 struct SavedSqliteProbe {
@@ -89,14 +95,35 @@ struct PhaseOffers {
 }
 
 impl ProviderPhaseCustody {
+    pub(super) fn bind_bookkeeping_stop(&self, stop: Arc<AtomicBool>) {
+        let _ = self.1.1.set(stop);
+    }
+
+    pub(super) fn enable_bookkeeping_reader(&self) {
+        self.1.0.store(true, Ordering::Release);
+    }
+
+    pub(super) fn disable_bookkeeping_reader(&self) {
+        self.1.0.store(false, Ordering::Release);
+    }
+
+    pub(in crate::host::async_runtime) fn has_bookkeeping_reader(&self) -> bool {
+        self.1.0.load(Ordering::Acquire)
+    }
+
     pub(in crate::host::async_runtime) async fn execute(
         &self,
         handle: &AsyncRuntimeSessionHandle,
         work: Box<RuntimeAgentProviderPersistenceWork>,
     ) -> Result<PhaseReport> {
+        if work.bookkeeping_read.is_some()
+            && let Some(stop) = self.1.1.get()
+        {
+            work.issuance.bind_bookkeeping_stop(stop.clone());
+        }
         // Observe descriptors before admission can refuse them without an event.
         #[cfg(test)]
-        if let Some(offers) = self.1.lock().unwrap().as_mut()
+        if let Some(offers) = self.2.lock().unwrap().as_mut()
             && offers.turn == work.turn.turn_id
         {
             offers.first_generation.get_or_insert(work.generation);
@@ -120,8 +147,19 @@ impl ProviderPhaseCustody {
             let worker = executor.clone();
             let reader = Arc::new(ReaderCustody::default());
             let observer = reader.clone();
+            #[cfg(test)]
+            let fail_publication = self.4.swap(false, Ordering::AcqRel);
             let task = tokio::spawn(async move {
-                execute_and_publish(handle, work, retained, worker, observer).await
+                execute_and_publish(
+                    handle,
+                    work,
+                    retained,
+                    worker,
+                    observer,
+                    #[cfg(test)]
+                    fail_publication,
+                )
+                .await
             });
             let phase = Arc::new(Phase {
                 _source: source,
@@ -137,7 +175,7 @@ impl ProviderPhaseCustody {
         };
         let report = phase.join().await?;
         #[cfg(test)]
-        if let Some(probe) = self.2.lock().unwrap().as_mut()
+        if let Some(probe) = self.3.lock().unwrap().as_mut()
             && probe.turn == phase._source.turn.turn_id
         {
             let evidence = phase._evidence.lock().unwrap();
@@ -181,8 +219,13 @@ impl ProviderPhaseCustody {
     }
 
     #[cfg(test)]
+    pub(super) fn fail_next_publication_for_tests(&self) {
+        self.4.store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
     pub(super) fn watch_offers_for_tests(&self, turn: String) {
-        let mut offers = self.1.lock().unwrap();
+        let mut offers = self.2.lock().unwrap();
         assert!(offers.is_none());
         *offers = Some(PhaseOffers {
             turn,
@@ -193,7 +236,7 @@ impl ProviderPhaseCustody {
 
     #[cfg(test)]
     pub(super) fn offers_for_tests(&self) -> (Option<u64>, usize) {
-        let offers = self.1.lock().unwrap();
+        let offers = self.2.lock().unwrap();
         let offers = offers.as_ref().expect("phase offer watcher not installed");
         (offers.first_generation, offers.count)
     }
@@ -210,7 +253,7 @@ impl ProviderPhaseCustody {
     ) {
         let (committed, observed) = tokio::sync::oneshot::channel();
         let (resume, release) = tokio::sync::oneshot::channel();
-        let mut probe = self.2.lock().unwrap();
+        let mut probe = self.3.lock().unwrap();
         assert!(probe.is_none());
         *probe = Some(SavedSqliteProbe {
             turn,
@@ -233,7 +276,7 @@ impl ProviderPhaseCustody {
             let PersistenceEvent::TranscriptCompleted { batch, .. } = outcome.as_ref() else {
                 return None;
             };
-            let mut probe = self.2.lock().unwrap();
+            let mut probe = self.3.lock().unwrap();
             let probe = probe.as_mut()?;
             if !batch.entries().iter().any(|row| {
                 row.turn_id == probe.turn
@@ -256,7 +299,7 @@ impl ProviderPhaseCustody {
     pub(super) fn saved_sqlite_outcome_for_tests(
         &self,
     ) -> Option<RuntimeAgentProviderPersistenceOutcome> {
-        self.2.lock().unwrap().as_ref()?.outcome.clone()
+        self.3.lock().unwrap().as_ref()?.outcome.clone()
     }
 
     #[cfg(test)]
@@ -312,6 +355,7 @@ async fn execute_and_publish(
     retained: Arc<Mutex<Option<RuntimeEvent>>>,
     executor: Arc<ExecutorCustody>,
     reader: Arc<ReaderCustody>,
+    #[cfg(test)] fail_publication: bool,
 ) -> Result<PhaseReport> {
     let turn_id = work.turn.turn_id.clone();
     let generation = work.generation;
@@ -351,6 +395,12 @@ async fn execute_and_publish(
             .lock()
             .map_err(|_| MezError::invalid_state("persistence phase evidence poisoned"))? =
             Some(event.clone());
+        #[cfg(test)]
+        if fail_publication {
+            return Err(MezError::invalid_state(
+                "injected bookkeeping publication failure",
+            ));
+        }
         let mut batch = RuntimeEventBatch::new();
         batch.push(event);
         let ingress =

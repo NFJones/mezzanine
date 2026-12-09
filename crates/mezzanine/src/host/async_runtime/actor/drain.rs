@@ -327,17 +327,31 @@ impl AsyncRuntimeSessionActor {
         Ok(drained)
     }
 
+    /// Accounts for one successfully delivered independent read offer.
+    pub(super) fn record_provider_bookkeeping_drain(&mut self) {
+        // Delivery has already succeeded; a refill error cannot revoke it.
+        if let Err(error) = self.record_side_effect_drain(1) {
+            eprintln!(
+                "mez: provider bookkeeping drain refill failed ({:?})",
+                error.kind()
+            );
+        }
+    }
+
     /// Drains ordered production work and binds each transcript to one attempt.
     pub(super) fn drain_persistence_attempts(
         &mut self,
         limit: usize,
+        separate_bookkeeping: bool,
     ) -> Result<Vec<super::routes::PersistenceAttempt>> {
         if limit == 0 {
             return Err(MezError::invalid_args(
                 "async runtime persistence side-effect drain limit must be greater than zero",
             ));
         }
-        let drained = self.side_effect_routes.drain_persistence_attempts(limit);
+        let drained = self
+            .side_effect_routes
+            .drain_persistence_attempts(limit, separate_bookkeeping.then_some(&self.service));
         self.record_side_effect_drain(drained.len())?;
         Ok(drained)
     }
