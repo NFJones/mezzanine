@@ -837,11 +837,17 @@ impl RuntimeSessionService {
         };
         let batch = batch
             .ok_or_else(|| MezError::invalid_state("validated streaming batch disappeared"))?;
+        if !screen_is_owned {
+            return Ok(Default::default());
+        }
+        let mut prepared = Vec::new();
+        let mut components = Vec::new();
+        let mut headers = Vec::new();
         if let (Some(rationale), Some(projection)) = (
             presentation.rationale.as_ref(),
             presentation.projected_rationale.as_ref(),
         ) {
-            self.persist_activity_rationale_projection(
+            prepared.extend(self.prepare_activity_rationale_projection(
                 pane_id,
                 execution,
                 (
@@ -851,10 +857,8 @@ impl RuntimeSessionService {
                     rationale.entry.clone(),
                 ),
                 &rationale.text,
-            )?;
-            self.integration
-                .runtime_metrics_mut()
-                .record_agent_streaming_settled_component("rationale");
+            )?);
+            components.push("rationale");
         }
         let mut promoted = std::collections::BTreeSet::new();
         for index in 0..batch.actions.len() {
@@ -874,33 +878,30 @@ impl RuntimeSessionService {
                 .into_iter()
                 .map(|wrapped| wrapped.line.display)
                 .collect::<Vec<_>>();
-                self.persist_activity_action_projection(
-                    pane_id,
-                    execution,
-                    (
-                        index,
-                        crate::storage::transcript::activity::ActivityComponentKind::Header,
-                    ),
-                    (
-                        AgentTerminalPresentationStyle::Status
-                            .persistence_name()
-                            .to_string(),
-                        rendered_lines,
-                        Vec::new(),
-                        presentation
-                            .action_headers
-                            .get(&index)
-                            .and_then(|source| source.entry.clone()),
-                    ),
-                    (&header, AGENT_PRESENTATION_ACTION_HEADER_CONTENT_TYPE),
-                )?;
-                self.presentation.agent_accepted_streaming_headers.insert(
-                    (pane_id.to_string(), turn_id.to_string(), action.id.clone()),
-                    header,
+                prepared.extend(
+                    self.prepare_activity_action_projection(
+                        pane_id,
+                        execution,
+                        (
+                            index,
+                            crate::storage::transcript::activity::ActivityComponentKind::Header,
+                        ),
+                        (
+                            AgentTerminalPresentationStyle::Status
+                                .persistence_name()
+                                .to_string(),
+                            rendered_lines,
+                            Vec::new(),
+                            presentation
+                                .action_headers
+                                .get(&index)
+                                .and_then(|source| source.entry.clone()),
+                        ),
+                        (&header, AGENT_PRESENTATION_ACTION_HEADER_CONTENT_TYPE),
+                    )?,
                 );
-                self.integration
-                    .runtime_metrics_mut()
-                    .record_agent_streaming_settled_component("header");
+                headers.push((action.id.clone(), header));
+                components.push("header");
                 continue;
             }
             let Some(projection) = projected_actions
@@ -927,23 +928,25 @@ impl RuntimeSessionService {
                     .unwrap_or_default();
                 let rendered_lines =
                     agent_thinking_display_lines_for_width(&source.text, frame_width);
-                self.persist_activity_action_projection(
-                    pane_id,
-                    execution,
-                    (
-                        projection.action_index,
-                        crate::storage::transcript::activity::ActivityComponentKind::Summary,
-                    ),
-                    (
-                        AgentTerminalPresentationStyle::Status
-                            .persistence_name()
-                            .to_string(),
-                        rendered_lines,
-                        Vec::new(),
-                        source.entry.clone(),
-                    ),
-                    (&source.text, AGENT_PRESENTATION_THINKING_CONTENT_TYPE),
-                )?;
+                prepared.extend(
+                    self.prepare_activity_action_projection(
+                        pane_id,
+                        execution,
+                        (
+                            projection.action_index,
+                            crate::storage::transcript::activity::ActivityComponentKind::Summary,
+                        ),
+                        (
+                            AgentTerminalPresentationStyle::Status
+                                .persistence_name()
+                                .to_string(),
+                            rendered_lines,
+                            Vec::new(),
+                            source.entry.clone(),
+                        ),
+                        (&source.text, AGENT_PRESENTATION_THINKING_CONTENT_TYPE),
+                    )?,
+                );
             }
             let source = match projection.kind {
                 crate::runtime::render::RuntimeStreamingSayProjectedActionKind::Say => {
@@ -974,42 +977,44 @@ impl RuntimeSessionService {
                 crate::runtime::render::RuntimeStreamingSayProjectedActionKind::ShellCommand { .. }
             ) && let Some(source) = source
             {
-                self.persist_activity_action_projection(
-                    pane_id,
-                    execution,
-                    (
-                        projection.action_index,
-                        crate::storage::transcript::activity::ActivityComponentKind::Command,
-                    ),
-                    (
-                        projection.style.clone(),
-                        projection.rendered_lines.clone(),
-                        projection.copy_lines.clone(),
+                prepared.extend(
+                    self.prepare_activity_action_projection(
+                        pane_id,
+                        execution,
+                        (
+                            projection.action_index,
+                            crate::storage::transcript::activity::ActivityComponentKind::Command,
+                        ),
+                        (
+                            projection.style.clone(),
+                            projection.rendered_lines.clone(),
+                            projection.copy_lines.clone(),
+                            presentation
+                                .shell_commands
+                                .get(&projection.action_index)
+                                .and_then(|source| source.entry.clone()),
+                        ),
+                        source,
+                    )?,
+                );
+            } else {
+                prepared.extend(
+                    self.prepare_streamed_presentation(
+                        pane_id,
                         presentation
-                            .shell_commands
+                            .actions
                             .get(&projection.action_index)
                             .and_then(|source| source.entry.clone()),
+                        (
+                            vec![projection.style.clone(); projection.rendered_lines.len()],
+                            projection.rendered_lines.clone(),
+                            projection.copy_lines.clone(),
+                        ),
+                        source,
                     ),
-                    source,
-                )?;
-            } else {
-                self.persist_streamed_presentation(
-                    pane_id,
-                    presentation
-                        .actions
-                        .get(&projection.action_index)
-                        .and_then(|source| source.entry.clone()),
-                    (
-                        vec![projection.style.clone(); projection.rendered_lines.len()],
-                        projection.rendered_lines.clone(),
-                        projection.copy_lines.clone(),
-                    ),
-                    source,
                 );
             }
-            self.integration
-                .runtime_metrics_mut()
-                .record_agent_streaming_settled_component(match projection.kind {
+            components.push(match projection.kind {
                 crate::runtime::render::RuntimeStreamingSayProjectedActionKind::Say => "say",
                 crate::runtime::render::RuntimeStreamingSayProjectedActionKind::ShellCommand {
                     ..
@@ -1017,20 +1022,9 @@ impl RuntimeSessionService {
             });
             promoted.insert(projection.action_index);
         }
-        self.presentation
-            .agent_promoted_streaming_say_actions
-            .insert((pane_id.to_string(), turn_id.to_string()), promoted.clone());
-        let mut presentation_indices = promoted.clone();
-        presentation_indices.extend(presentation.outbound_messages.keys().copied());
-        self.presentation
-            .agent_promoted_streaming_say_actions
-            .insert(
-                (pane_id.to_string(), turn_id.to_string()),
-                presentation_indices,
-            );
-        if !presentation.outbound_messages.is_empty() {
-            // The message remains provisional, but the already persisted
-            // rationale and action rows are now the immutable prefix. Keep
+        let outbound_baseline = if !presentation.outbound_messages.is_empty() {
+            // Prepare the rollback baseline before making any row permanent.
+            // The message stays provisional; rationale and actions form its prefix. Keep
             // them in the rollback baseline, not in the mutable source maps:
             // resizing or rejecting a message must neither erase nor replay
             // the settled siblings.
@@ -1082,8 +1076,45 @@ impl RuntimeSessionService {
                     screen_size: context.screen_size,
                 },
             )?;
+            Some(prefix.screen)
+        } else {
+            None
+        };
+        // The exact projection is already installed provisionally. Only a
+        // complete reservation can make it permanent without repainting.
+        if !self.install_streamed_presentation_group(
+            pane_id,
+            &presentation.conversation_id,
+            prepared,
+            |_| Ok(()),
+        )? {
+            self.presentation
+                .agent_promoted_streaming_say_actions
+                .remove(&(pane_id.to_string(), turn_id.to_string()));
+            return self.decline_pending_final_say_preview(pane_id, &presentation);
+        }
+        for (action_id, header) in headers {
+            self.presentation.agent_accepted_streaming_headers.insert(
+                (pane_id.to_string(), turn_id.to_string(), action_id),
+                header,
+            );
+        }
+        for component in components {
+            self.integration
+                .runtime_metrics_mut()
+                .record_agent_streaming_settled_component(component);
+        }
+        let mut presentation_indices = promoted.clone();
+        presentation_indices.extend(presentation.outbound_messages.keys().copied());
+        self.presentation
+            .agent_promoted_streaming_say_actions
+            .insert(
+                (pane_id.to_string(), turn_id.to_string()),
+                presentation_indices,
+            );
+        if let Some(prefix) = outbound_baseline {
             let mut presentation = presentation;
-            presentation.baseline_screen = std::sync::Arc::new(prefix.screen);
+            presentation.baseline_screen = std::sync::Arc::new(prefix);
             presentation.rationale = None;
             presentation.actions.clear();
             presentation.shell_commands.clear();

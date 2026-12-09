@@ -540,12 +540,50 @@ impl RuntimeSessionService {
             promoted.insert(projected.action_index);
             components.push(component);
         }
+        if !self.install_streamed_presentation_group(
+            pane_id,
+            &presentation.conversation_id,
+            prepared,
+            |service| {
+                service.update_agent_streaming_screen(
+                    pane_id,
+                    &presentation.conversation_id,
+                    projection.screen,
+                )?;
+                Ok(())
+            },
+        )? {
+            return Ok(false);
+        }
+        for component in components {
+            self.integration
+                .runtime_metrics_mut()
+                .record_agent_streaming_settled_component(component);
+        }
+        self.presentation
+            .agent_promoted_streaming_say_actions
+            .insert((pane_id.to_string(), turn_id.to_string()), promoted);
+        self.integration
+            .runtime_metrics_mut()
+            .record_agent_streaming_settlement_screen_change(true);
+        Ok(true)
+    }
+
+    /// Reserves every ordinary row before making the group's screen permanent.
+    /// Special rows retain their publication path and are not dispatched on refusal.
+    pub(super) fn install_streamed_presentation_group(
+        &mut self,
+        pane_id: &str,
+        conversation_id: &str,
+        prepared: Vec<(AgentTranscriptStore, AgentPresentationEntry)>,
+        install: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<bool> {
         use crate::runtime::render::RuntimePendingFinalSayWrite;
 
         // An unpublished reservation expires with this group on refusal or
         // installation failure. No component is dispatched on either path.
         let reservation_owner = std::sync::Arc::new(());
-        let owner = self.ordinary_presentation_screen_owner(pane_id, &presentation.conversation_id);
+        let owner = self.ordinary_presentation_screen_owner(pane_id, conversation_id);
         let mut writes = Vec::new();
         for (store, entry) in prepared {
             if Self::is_special_presentation(&entry) {
@@ -568,11 +606,7 @@ impl RuntimeSessionService {
             };
             writes.push(RuntimePendingFinalSayWrite::Ordinary(attempt));
         }
-        self.update_agent_streaming_screen(
-            pane_id,
-            &presentation.conversation_id,
-            projection.screen,
-        )?;
+        install(self)?;
         for write in writes {
             match write {
                 RuntimePendingFinalSayWrite::Ordinary(attempt) => {
@@ -591,17 +625,6 @@ impl RuntimeSessionService {
                 RuntimePendingFinalSayWrite::NoWrite => {}
             }
         }
-        for component in components {
-            self.integration
-                .runtime_metrics_mut()
-                .record_agent_streaming_settled_component(component);
-        }
-        self.presentation
-            .agent_promoted_streaming_say_actions
-            .insert((pane_id.to_string(), turn_id.to_string()), promoted);
-        self.integration
-            .runtime_metrics_mut()
-            .record_agent_streaming_settlement_screen_change(true);
         Ok(true)
     }
 }

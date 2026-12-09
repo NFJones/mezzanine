@@ -245,10 +245,20 @@ fn runtime_streaming_say_prefixes_match_static_rich_renderers() {
 /// append a duplicate assistant block.
 #[test]
 fn runtime_streaming_say_promotes_rich_output_without_replay() {
+    streaming_say_rich_output_case(false);
+}
+
+#[test]
+fn runtime_streaming_say_declines_promotion_without_custody() {
+    streaming_say_rich_output_case(true);
+}
+
+fn streaming_say_rich_output_case(require_fallback: bool) {
     let mut service = test_runtime_service();
     // First local observation must survive a much later accepted/persisted row.
     service.presentation.occurrence_clock_millis = Some(Some(1_000));
-    let transcript_store = AgentTranscriptStore::new(temp_root("streaming-say-promotion"));
+    let root = temp_root("streaming-say-promotion");
+    let transcript_store = AgentTranscriptStore::new(root.clone());
     service
         .attach_primary("primary", true, Size::new(40, 12).unwrap(), 120)
         .unwrap();
@@ -376,12 +386,41 @@ fn runtime_streaming_say_promotes_rich_output_without_replay() {
     };
 
     service.presentation.occurrence_clock_millis = Some(Some(9_000));
+    if require_fallback {
+        service
+            .persistence
+            .limit_static_presentation_rows_for_tests(0);
+    }
     assert_eq!(
         service
             .reconcile_agent_streaming_say_completion("%1", "turn-1", &execution)
             .unwrap(),
-        std::collections::BTreeSet::from([0])
+        if require_fallback {
+            Default::default()
+        } else {
+            std::collections::BTreeSet::from([0])
+        }
     );
+    if require_fallback {
+        assert!(!service.agent_streaming_say_action_is_promoted("%1", "turn-1", 0));
+        assert!(
+            transcript_store
+                .inspect_presentation(&conversation_id)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !service
+                .agent_pane_screen("%1")
+                .unwrap()
+                .normal_content_lines()
+                .join("\n")
+                .contains("streamed output")
+        );
+        service
+            .persistence
+            .limit_static_presentation_rows_for_tests(1);
+    }
     service
         .present_agent_response_actions_to_terminal_buffer("%1", &execution)
         .unwrap();
@@ -449,6 +488,7 @@ fn runtime_streaming_say_promotes_rich_output_without_replay() {
             .any(|line| line.text.contains("later durable row")),
         "{after_append:?}"
     );
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Verifies a newer cumulative source generation that renders identically does
