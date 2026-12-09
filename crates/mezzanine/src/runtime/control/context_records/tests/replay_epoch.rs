@@ -508,7 +508,9 @@ fn replay_epoch_no_store_arrivals_preserve_stable_accounting_without_snapshot() 
 fn replay_epoch_history_worker_preserves_exact_canonical_source() {
     let fixture = Fixture::new();
     for pane in ["original-pane", "different-pane"] {
+        let before = REPLAY_ARRIVAL_IMPORTS.with(|count| count.get());
         let history = execute_runtime_agent_history_epoch_work(work(&fixture, pane)).unwrap();
+        assert_eq!(REPLAY_ARRIVAL_IMPORTS.with(|count| count.get()), before);
         assert_eq!(history.blocks.len(), 3);
         assert!(history.execution_events.is_empty());
         assert_eq!(

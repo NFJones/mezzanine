@@ -31,6 +31,11 @@ mod raw_history;
 mod replay_arrivals;
 pub(super) use replay_arrivals::AppendError;
 
+#[cfg(test)]
+thread_local! {
+    static REPLAY_ARRIVAL_IMPORTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Non-model-visible records for the exact projected history prefix.
 #[derive(Debug, Clone, Default)]
 pub(in crate::runtime) struct RuntimeContextRecords {
@@ -247,34 +252,50 @@ impl RuntimeContextRecords {
     ) -> std::result::Result<Vec<ContextBlock>, AppendError> {
         arrivals.ensure_valid()?;
         let replay = self.replay.as_ref().ok_or_else(invalid)?;
-        let owner = mez_agent::ReplayEpochContext::from_owned_context(
-            replay.conversation.clone(),
-            replay.body.clone(),
-        )?;
-        let owner = replay_arrivals::append(
-            owner,
-            replay.conversation.clone(),
-            blocks,
-            arrivals,
-            execution,
-        )?;
-        let blocks = owner.context().blocks().to_vec();
-        self.records = owner
-            .context()
-            .chronology()
-            .iter()
-            .enumerate()
-            .map(|(index, event)| (index, event.record()))
-            .collect();
+        // Some rows emit no model block but still update lifecycle state. Only
+        // an empty import can reuse the checked body and its original records.
+        let blocks = if blocks.is_empty()
+            && arrivals.records.is_empty()
+            && arrivals.task_admissions.is_empty()
+            && arrivals.control_sequences.is_empty()
+            && arrivals.execution_controls.is_empty()
+            && arrivals.peer_controls.is_empty()
+            && execution.is_empty()
+        {
+            replay.body.blocks().to_vec()
+        } else {
+            #[cfg(test)]
+            REPLAY_ARRIVAL_IMPORTS.with(|count| count.set(count.get() + 1));
+            let owner = mez_agent::ReplayEpochContext::from_owned_context(
+                replay.conversation.clone(),
+                replay.body.clone(),
+            )?;
+            let owner = replay_arrivals::append(
+                owner,
+                replay.conversation.clone(),
+                blocks,
+                arrivals,
+                execution,
+            )?;
+            let blocks = owner.context().blocks().to_vec();
+            self.records = owner
+                .context()
+                .chronology()
+                .iter()
+                .enumerate()
+                .map(|(index, event)| (index, event.record()))
+                .collect();
+            let replay = self.replay.as_mut().ok_or_else(invalid)?;
+            replay.body = owner.into_owned_context();
+            replay.blocks = blocks.len();
+            blocks
+        };
         self.stable = arrivals.stable.clone();
         self.stable_sequence = arrivals.stable_sequence;
         self.row_origins = arrivals.row_origins.clone();
         self.row_cache = arrivals.row_cache.clone();
         self.rendered_rows = arrivals.rendered_rows.clone();
         self.source_sequences = arrivals.source_sequences.clone();
-        let replay = self.replay.as_mut().ok_or_else(invalid)?;
-        replay.body = owner.into_owned_context();
-        replay.blocks = blocks.len();
         Ok(blocks)
     }
 
