@@ -416,6 +416,40 @@ fn presentation_appends_refuse_linked_cleartext_destinations() {
     }
 }
 
+/// Bounded replay must not substitute linked content or treat a dangling
+/// alias as the absence of history.
+#[test]
+fn presentation_recent_replay_refuses_cleartext_aliases() {
+    let root = temp_root("presentation-recent-linked-tail");
+    let store = AgentTranscriptStore::new(root.clone());
+    let path = store.presentation_path("history").unwrap();
+    let read = || store.inspect_recent_presentation("history", 1, 4096);
+    let absent = read();
+    let first = presentation("history", 1);
+    store.append_presentation(&first).unwrap();
+    let regular = read();
+    let original = root.join("original-tail.tsv");
+    fs::rename(&path, &original).unwrap();
+    fs::hard_link(&original, &path).unwrap();
+    let hard_link = read();
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&original, &path).unwrap();
+    let symlink = read();
+    fs::remove_file(&original).unwrap();
+    let dangling = read();
+    fs::remove_file(&path).unwrap();
+    fs::File::create(&path).unwrap();
+    let empty = read();
+    fs::remove_dir_all(root).unwrap();
+
+    assert!(absent.unwrap().is_empty());
+    assert_eq!(regular.unwrap(), vec![first]);
+    assert!(empty.unwrap().is_empty());
+    assert!(hard_link.is_err(), "{hard_link:?}");
+    assert!(symlink.is_err(), "{symlink:?}");
+    assert!(dangling.is_err(), "{dangling:?}");
+}
+
 /// Steering checks for existing receipts before choosing a sequence. Its
 /// pre-read must refuse an alias, rather than decoding the aliased bytes.
 #[test]

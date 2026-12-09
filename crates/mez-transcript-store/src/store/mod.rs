@@ -3166,6 +3166,7 @@ impl AgentTranscriptStore {
     /// Resume replay only needs a bounded visible tail. When the cleartext tail
     /// is empty because all historical rows were compacted, callers receive an
     /// empty vector and can fall back to transcript metadata or recent text.
+    /// Like full replay, this rejects aliases and nonregular cleartext files.
     pub fn inspect_recent_presentation(
         &self,
         conversation_id: &str,
@@ -3181,10 +3182,14 @@ impl AgentTranscriptStore {
             ));
         }
         let path = self.presentation_path_for(conversation_id)?;
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
-        let mut file = std_fs::File::open(path)?;
+        let mut file =
+            match Self::open_checked_presentation_tail(&path, OpenOptions::new().read(true)) {
+                Ok(file) => file,
+                Err(error) if error.io_kind() == Some(std::io::ErrorKind::NotFound) => {
+                    return Ok(Vec::new());
+                }
+                Err(error) => return Err(error),
+            };
         let length = file.metadata()?.len();
         let start = length.saturating_sub(max_bytes);
         let seek_start = if start > 0 {
