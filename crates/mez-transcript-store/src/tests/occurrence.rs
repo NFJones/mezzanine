@@ -450,6 +450,111 @@ fn presentation_recent_replay_refuses_cleartext_aliases() {
     assert!(dangling.is_err(), "{dangling:?}");
 }
 
+/// A replacement installed after the original append sync must not become the
+/// frame source or be truncated by the original write's compaction.
+#[test]
+fn presentation_compaction_refuses_replaced_append_tail() {
+    use crate::store::{BEFORE_PRESENTATION_COMPACTION, PresentationAppendFailure};
+
+    for batch in [false, true] {
+        let root = temp_root("presentation-replaced-compaction-tail");
+        let store = AgentTranscriptStore::new(root.clone())
+            .with_presentation_compaction_threshold(1)
+            .unwrap();
+        let row = presentation("history", 1);
+        let original = root.join("original-tail.tsv");
+        let moved = original.clone();
+        let replacement = b"replacement bytes\n";
+        BEFORE_PRESENTATION_COMPACTION.with(|probe| {
+            assert!(
+                probe
+                    .replace(Some(Box::new(move |path| {
+                        fs::rename(path, moved).unwrap();
+                        fs::write(path, replacement).unwrap();
+                    })))
+                    .is_none()
+            );
+        });
+        let result = if batch {
+            store.append_presentation_many_observed(std::slice::from_ref(&row))
+        } else {
+            store
+                .append_presentation(&row)
+                .map(|()| 0)
+                .map_err(PresentationAppendFailure::Uncertain)
+        };
+        let path = store.presentation_path("history").unwrap();
+        let replacement_after = fs::read(&path).unwrap();
+        let frame_published = store
+            .presentation_compressed_path("history")
+            .unwrap()
+            .exists();
+        fs::rename(original, path).unwrap();
+        let restored = store.inspect_presentation("history");
+        fs::remove_dir_all(root).unwrap();
+
+        assert!(
+            matches!(result, Err(PresentationAppendFailure::Uncertain(_))),
+            "batch={batch}: {result:?}"
+        );
+        assert_eq!(replacement_after, replacement);
+        assert!(!frame_published);
+        assert_eq!(restored.unwrap(), vec![row]);
+    }
+}
+
+/// Once the frame is durable, even a late name change cannot redirect
+/// retirement. The witness survives and the restored source replays once.
+#[test]
+fn presentation_compaction_late_conflict_retains_frame_and_witness() {
+    use crate::store::{BEFORE_PRESENTATION_TAIL_RETIREMENT, PresentationAppendFailure};
+
+    let root = temp_root("presentation-late-compaction-conflict");
+    let store = AgentTranscriptStore::new(root.clone())
+        .with_presentation_compaction_threshold(1)
+        .unwrap();
+    let row = presentation("history", 1);
+    let next = presentation("history", 2);
+    let original = root.join("original-tail.tsv");
+    let moved = original.clone();
+    let replacement = b"replacement bytes\n";
+    BEFORE_PRESENTATION_TAIL_RETIREMENT.with(|probe| {
+        assert!(
+            probe
+                .replace(Some(Box::new(move |path| {
+                    fs::rename(path, moved).unwrap();
+                    fs::write(path, replacement).unwrap();
+                })))
+                .is_none()
+        );
+    });
+    let result = store.append_presentation_many_observed(std::slice::from_ref(&row));
+    let path = store.presentation_path("history").unwrap();
+    let replacement_after = fs::read(&path).unwrap();
+    let original_after = fs::read(&original).unwrap();
+    let witness = path.with_file_name("presentation-compaction.witness");
+    let had_witness = witness.is_file();
+    fs::rename(original, path).unwrap();
+    let restored = store.inspect_presentation("history");
+    let resumed = store.append_presentation(&next);
+    let final_rows = store.inspect_presentation("history");
+    let witness_remains = witness.exists();
+    fs::remove_dir_all(root).unwrap();
+
+    assert!(
+        matches!(&result, Err(PresentationAppendFailure::Uncertain(error))
+        if error.kind() == crate::TranscriptStoreErrorKind::Conflict),
+        "{result:?}"
+    );
+    assert_eq!(replacement_after, replacement);
+    assert!(original_after.is_empty());
+    assert!(had_witness);
+    assert_eq!(restored.unwrap(), vec![row.clone()]);
+    resumed.unwrap();
+    assert_eq!(final_rows.unwrap(), vec![row, next]);
+    assert!(!witness_remains);
+}
+
 /// Steering checks for existing receipts before choosing a sequence. Its
 /// pre-read must refuse an alias, rather than decoding the aliased bytes.
 #[test]

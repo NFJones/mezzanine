@@ -30,6 +30,17 @@ use sha2::{Digest, Sha256};
 use crate::error::{Result, TranscriptStoreError, TranscriptStoreErrorKind};
 use mez_agent::transcript::{bound_session_title, is_display_format_character};
 
+#[cfg(test)]
+type BeforePresentationCompaction = Box<dyn FnOnce(&Path)>;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static BEFORE_PRESENTATION_COMPACTION: std::cell::RefCell<Option<BeforePresentationCompaction>> =
+        const { std::cell::RefCell::new(None) };
+    pub(super) static BEFORE_PRESENTATION_TAIL_RETIREMENT: std::cell::RefCell<Option<BeforePresentationCompaction>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Open raw source retained from reconciliation through receipt retirement.
 /// The caller must hold the same conversation lease for the entire operation.
 pub(super) struct ReconciledRawTranscript {
@@ -2450,7 +2461,7 @@ impl AgentTranscriptStore {
         file.write_all(b"\n")?;
         file.sync_all()?;
         self.write_presentation_index(&entry.conversation_id, latest_sequence)?;
-        self.compact_presentation_tail_if_needed(&entry.conversation_id)?;
+        self.compact_presentation_tail_if_needed(&entry.conversation_id, &path, &mut file)?;
         self.upsert_catalog_after_presentation(&entry)?;
         Ok(())
     }
@@ -2648,7 +2659,7 @@ impl AgentTranscriptStore {
                 TranscriptStoreError::invalid_state("presentation batch disappeared")
             })?;
             self.write_presentation_index(&latest.conversation_id, latest.sequence)?;
-            self.compact_presentation_tail_if_needed(&first.conversation_id)?;
+            self.compact_presentation_tail_if_needed(&first.conversation_id, &path, &mut file)?;
             self.upsert_catalog_after_presentation(latest)?;
             Ok(encoded.len())
         })()
@@ -3235,21 +3246,25 @@ impl AgentTranscriptStore {
     ///
     /// The compressed history is an append-only zstd stream made from
     /// concatenated frames, so replay can decode the full historical prefix and
-    /// then append the active cleartext tail.
-    fn compact_presentation_tail_if_needed(&self, conversation_id: &str) -> Result<()> {
-        let path = self.presentation_path_for(conversation_id)?;
-        if !path.exists() {
+    /// then append the active cleartext tail. The caller already recovered any
+    /// inherited publication under this same lease before opening `tail`.
+    fn compact_presentation_tail_if_needed(
+        &self,
+        conversation_id: &str,
+        path: &Path,
+        tail: &mut std_fs::File,
+    ) -> Result<()> {
+        #[cfg(test)]
+        if let Some(replace) = BEFORE_PRESENTATION_COMPACTION.with(|probe| probe.take()) {
+            replace(path);
+        }
+        Self::check_selected_presentation_tail(path, tail)?;
+        if tail.metadata()?.len() < self.presentation_compaction_threshold {
             return Ok(());
         }
-        let metadata = std_fs::metadata(&path)?;
-        if metadata.len() < self.presentation_compaction_threshold {
-            return Ok(());
-        }
-        // Finish or discard any publication this process inherited before
-        // reading the tail, so a frame is never published on top of an
-        // uncommitted suffix.
-        self.recover_presentation_compaction(conversation_id)?;
-        let data = std_fs::read(&path)?;
+        let mut data = Vec::new();
+        tail.seek(SeekFrom::Start(0))?;
+        tail.read_to_end(&mut data)?;
         if data.is_empty() {
             return Ok(());
         }
@@ -3260,6 +3275,7 @@ impl AgentTranscriptStore {
         let frame_offset = std_fs::metadata(&compressed_path)
             .map(|metadata| metadata.len())
             .unwrap_or(0);
+        Self::check_selected_presentation_tail(path, tail)?;
         // Publish the exact frame range and the digest of the source it consumes
         // before the frame exists, so an interrupted publication is
         // distinguishable from corruption when this store is reopened.
@@ -3288,12 +3304,41 @@ impl AgentTranscriptStore {
         // source is retired.
         self.sync_presentation_session_dir(conversation_id)?;
 
-        let tail = OpenOptions::new().write(true).truncate(true).open(&path)?;
+        Self::check_selected_presentation_tail(path, tail)?;
+        // Once the frame is durable, retirement affects only the original
+        // descriptor. If its name changes here, the old cleartext file may
+        // already be empty when we detect the conflict. Keep the witness and
+        // the durable frame for recovery; never truncate the replacement.
+        #[cfg(test)]
+        if let Some(replace) = BEFORE_PRESENTATION_TAIL_RETIREMENT.with(|probe| probe.take()) {
+            replace(path);
+        }
+        tail.set_len(0)?;
         tail.sync_all()?;
-        set_private_file_permissions(&path)?;
+        Self::check_selected_presentation_tail(path, tail)?;
         // The cleartext source is retired, so the publication is complete and
         // needs no recovery evidence.
         self.clear_presentation_compaction_witness(conversation_id)?;
+        Ok(())
+    }
+
+    /// Refuses observed replacement without reopening the file for mutation.
+    /// The lease orders store writers, not changes to the parent namespace.
+    fn check_selected_presentation_tail(path: &Path, tail: &std_fs::File) -> Result<()> {
+        let changed = || TranscriptStoreError::conflict("presentation append tail changed");
+        let original = tail.metadata()?;
+        let selected = match std_fs::symlink_metadata(path) {
+            Ok(selected) => selected,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(changed()),
+            Err(error) => return Err(error.into()),
+        };
+        if !selected.is_file()
+            || original.nlink() != 1
+            || selected.nlink() != 1
+            || (original.dev(), original.ino()) != (selected.dev(), selected.ino())
+        {
+            return Err(changed());
+        }
         Ok(())
     }
 
