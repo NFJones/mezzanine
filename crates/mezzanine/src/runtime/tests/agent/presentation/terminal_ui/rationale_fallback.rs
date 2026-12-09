@@ -541,8 +541,30 @@ fn runtime_streaming_rationale_fallback_preserves_stale_lineage_write() {
 /// completion instead of briefly returning to the pre-stream baseline.
 #[tokio::test]
 async fn runtime_streaming_rationale_only_keeps_visible_generation() {
+    streaming_rationale_only_completion(RationaleOnlyCase::Healthy).await;
+}
+
+/// An index-publication failure keeps the exact promoted rationale in custody.
+#[tokio::test]
+async fn runtime_streaming_rationale_only_retains_failed_presentation() {
+    streaming_rationale_only_completion(RationaleOnlyCase::IndexFailure).await;
+}
+
+#[tokio::test]
+async fn runtime_streaming_rationale_only_declines_promotion_without_custody() {
+    streaming_rationale_only_completion(RationaleOnlyCase::CapacityRefusal).await;
+}
+
+enum RationaleOnlyCase {
+    Healthy,
+    IndexFailure,
+    CapacityRefusal,
+}
+
+async fn streaming_rationale_only_completion(case: RationaleOnlyCase) {
     let mut service = test_runtime_service();
-    let transcript_store = AgentTranscriptStore::new(temp_root("streaming-rationale-complete"));
+    let root = temp_root("streaming-rationale-complete");
+    let transcript_store = AgentTranscriptStore::new(root.clone());
     service.set_agent_transcript_store(transcript_store.clone());
     service
         .attach_primary("primary", true, Size::new(48, 12).unwrap(), 120)
@@ -570,6 +592,14 @@ async fn runtime_streaming_rationale_only_keeps_visible_generation() {
         "%1",
         TerminalScreen::new(Size::new(48, 12).unwrap(), 120).unwrap(),
     );
+    let baseline = service
+        .agent_pane_screen("%1")
+        .unwrap()
+        .normal_content_lines();
+    let durable_baseline = transcript_store
+        .inspect_presentation(&conversation_id)
+        .unwrap();
+    service.presentation.occurrence_clock_millis = Some(Some(1_000));
     for event in [
         mez_agent::StreamingSayEvent::RationaleStarted,
         mez_agent::StreamingSayEvent::RationaleTextDelta {
@@ -629,15 +659,53 @@ async fn runtime_streaming_rationale_only_keeps_visible_generation() {
         final_turn: true,
         terminal_state: AgentTurnState::Completed,
     };
-    let transition = service
-        .apply_agent_provider_completed_transition(
-            &AgentId::opaque(turn.agent_id.clone()).unwrap(),
-            &turn.turn_id,
-            execution,
-        )
-        .await
+    let tail = transcript_store
+        .presentation_path(&conversation_id)
         .unwrap();
-    assert!(transition.applied);
+    let staging = tail.with_file_name("presentation-index.tsv.pending");
+    let fail_index = matches!(case, RationaleOnlyCase::IndexFailure);
+    if fail_index {
+        std::fs::create_dir_all(&staging).unwrap();
+    }
+    service.presentation.occurrence_clock_millis = Some(Some(9_000));
+    if matches!(case, RationaleOnlyCase::CapacityRefusal) {
+        service
+            .persistence
+            .limit_static_presentation_rows_for_tests(0);
+        service
+            .reconcile_agent_streaming_say_completion("%1", &turn.turn_id, &execution)
+            .unwrap();
+        assert!(!service.agent_streaming_rationale_is_promoted("%1", &turn.turn_id));
+        assert_eq!(
+            service
+                .agent_pane_screen("%1")
+                .unwrap()
+                .normal_content_lines(),
+            baseline
+        );
+        assert_eq!(
+            transcript_store
+                .inspect_presentation(&conversation_id)
+                .unwrap(),
+            durable_baseline
+        );
+        service
+            .persistence
+            .limit_static_presentation_rows_for_tests(1);
+        service
+            .present_agent_response_actions_to_terminal_buffer("%1", &execution)
+            .unwrap();
+    } else {
+        let transition = service
+            .apply_agent_provider_completed_transition(
+                &AgentId::opaque(turn.agent_id.clone()).unwrap(),
+                &turn.turn_id,
+                execution,
+            )
+            .await
+            .unwrap();
+        assert!(transition.applied);
+    }
     let rows = service
         .agent_pane_screen("%1")
         .unwrap()
@@ -669,6 +737,39 @@ async fn runtime_streaming_rationale_only_keeps_visible_generation() {
             .join("\n")
             .contains("Inspect validated output")
     );
+    let occurrence = visible
+        .normal_styled_content_lines()
+        .into_iter()
+        .find(|row| row.text.contains("Inspect validated output"))
+        .and_then(|row| row.presentation)
+        .expect("the streamed row carries its original occurrence");
+    assert_eq!(occurrence.occurrence.unix_millis, Some(1_000));
+    assert_eq!(
+        entries
+            .iter()
+            .find(|entry| presentation_semantic_source(entry).as_deref()
+                == Some("Inspect validated output"))
+            .and_then(|entry| entry.presentation.as_ref()),
+        Some(&occurrence),
+    );
+    let retained: Vec<_> = service
+        .persistence
+        .failed_static_presentation_rows_for_tests()
+        .filter(|(entry, _, _)| {
+            presentation_semantic_source(entry).as_deref() == Some("Inspect validated output")
+        })
+        .collect();
+    assert_eq!(retained.len(), usize::from(fail_index));
+    if let Some((entry, path, stage)) = retained.first() {
+        assert_eq!(entry.presentation.as_ref(), Some(&occurrence));
+        assert_eq!(*path, tail);
+        assert!(matches!(
+            stage,
+            crate::runtime::PresentationAppendFailureStage::UncertainWithAssignment { .. }
+        ));
+        assert!(service.ordinary_presentation_write_failed("%1"));
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Verifies a mismatched completed rationale is not retained or marked as an

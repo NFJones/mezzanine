@@ -482,7 +482,7 @@ impl RuntimeSessionService {
                 presentation.projected_rationale.as_ref(),
             )
         {
-            self.persist_activity_rationale_projection(
+            let prepared = self.prepare_activity_rationale_projection(
                 pane_id,
                 execution,
                 (
@@ -493,6 +493,17 @@ impl RuntimeSessionService {
                 ),
                 &rationale.text,
             )?;
+            if !self.install_streamed_presentation_group(
+                pane_id,
+                &presentation.conversation_id,
+                prepared.into_iter().collect(),
+                |_| Ok(()),
+            )? {
+                self.presentation
+                    .agent_promoted_streaming_say_actions
+                    .remove(&(pane_id.to_string(), turn_id.to_string()));
+                return self.decline_pending_final_say_preview(pane_id, &presentation);
+            }
             self.presentation
                 .agent_promoted_streaming_say_actions
                 .insert(
