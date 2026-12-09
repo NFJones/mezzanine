@@ -348,11 +348,10 @@ fn presentation_batch_classifies_failure_at_first_row_write() {
     let batch = std::slice::from_ref(&row);
     let path = store.presentation_path("history").unwrap();
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    // Sequence discovery sees no tail, but opening it for append cannot
-    // create the symlink target because its parent does not exist.
+    // A dangling alias is not an absent tail and cannot allocate a sequence.
     std::os::unix::fs::symlink(root.join("missing/tail"), &path).unwrap();
     let index = path.with_file_name("presentation-index.tsv");
-    assert_eq!(store.next_presentation_sequence("history").unwrap(), 1);
+    assert!(store.next_presentation_sequence("history").is_err());
     let unissued = store.append_presentation_many_observed(batch);
     assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
     fs::remove_file(&path).unwrap();
@@ -372,6 +371,77 @@ fn presentation_batch_classifies_failure_at_first_row_write() {
         Err(PresentationAppendFailure::Uncertain(_))
     ));
     assert_eq!(written, vec![row.normalized_for_agent_log_wrap()]);
+}
+
+/// A well-formed row in a linked tail is not an owned append destination.
+/// Both ordinary writer entry points must leave its original bytes alone.
+#[test]
+fn presentation_appends_refuse_linked_cleartext_destinations() {
+    use crate::store::PresentationAppendFailure;
+
+    for symlink in [false, true] {
+        let root = temp_root("presentation-linked-tail");
+        let store = AgentTranscriptStore::new(root.clone());
+        let first = presentation("history", 1);
+        let next = presentation("history", 2);
+        store.append_presentation(&first).unwrap();
+        let path = store.presentation_path("history").unwrap();
+        let original = root.join("original-tail.tsv");
+        fs::rename(&path, &original).unwrap();
+        let before = fs::read(&original).unwrap();
+        if symlink {
+            std::os::unix::fs::symlink(&original, &path).unwrap();
+        } else {
+            fs::hard_link(&original, &path).unwrap();
+        }
+        let batch = store.append_presentation_many_observed(std::slice::from_ref(&next));
+        let single = store.append_presentation(&next);
+        let after = fs::read(&original).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::rename(&original, &path).unwrap();
+        let restored = store.inspect_presentation("history");
+        let resumed = store.append_presentation(&next);
+        let final_rows = store.inspect_presentation("history");
+        fs::remove_dir_all(root).unwrap();
+
+        assert!(
+            matches!(batch, Err(PresentationAppendFailure::NotIssued(_))),
+            "symlink={symlink}: {batch:?}"
+        );
+        assert!(single.is_err(), "symlink={symlink}: {single:?}");
+        assert_eq!(after, before);
+        assert_eq!(restored.unwrap(), vec![first.clone()]);
+        resumed.unwrap();
+        assert_eq!(final_rows.unwrap(), vec![first, next]);
+    }
+}
+
+/// Steering checks for existing receipts before choosing a sequence. Its
+/// pre-read must refuse an alias, rather than decoding the aliased bytes.
+#[test]
+fn presentation_steering_append_refuses_link_before_decoding() {
+    use crate::store::PresentationAppendFailure;
+
+    let root = temp_root("steering-linked-tail");
+    let store = AgentTranscriptStore::new(root.clone());
+    let path = store.presentation_path("history").unwrap();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let original = root.join("original-tail.tsv");
+    let bytes = b"not a valid presentation record\n";
+    fs::write(&original, bytes).unwrap();
+    fs::hard_link(&original, &path).unwrap();
+    let mut row = presentation("history", 1);
+    row.source_content_type = Some(crate::steering::CONTENT_TYPE.into());
+    let result = store.append_presentation_many_observed(&[row]);
+    let unchanged = fs::read(&original).unwrap();
+    fs::remove_dir_all(root).unwrap();
+
+    assert!(
+        matches!(&result, Err(PresentationAppendFailure::NotIssued(error))
+        if error.kind() == crate::TranscriptStoreErrorKind::Conflict),
+        "{result:?}"
+    );
+    assert_eq!(unchanged, bytes);
 }
 
 /// A failed write can leave both a readable prefix and an undecodable row.

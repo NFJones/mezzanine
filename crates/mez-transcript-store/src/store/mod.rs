@@ -2449,7 +2449,6 @@ impl AgentTranscriptStore {
         file.write_all(encoded.as_bytes())?;
         file.write_all(b"\n")?;
         file.sync_all()?;
-        set_private_file_permissions(&path)?;
         self.write_presentation_index(&entry.conversation_id, latest_sequence)?;
         self.compact_presentation_tail_if_needed(&entry.conversation_id)?;
         self.upsert_catalog_after_presentation(&entry)?;
@@ -2460,11 +2459,14 @@ impl AgentTranscriptStore {
     /// descriptor that will receive the append. A sequence index cannot prove
     /// framing, and a torn suffix cannot be completed without exact evidence.
     fn open_presentation_tail_for_append(path: &Path) -> Result<std_fs::File> {
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .open(path)?;
+        let file = Self::open_checked_presentation_tail(
+            path,
+            OpenOptions::new()
+                .create(true)
+                .read(true)
+                .append(true)
+                .mode(0o600),
+        )?;
         if let Some(last_offset) = file.metadata()?.len().checked_sub(1) {
             let mut last = [0];
             file.read_exact_at(&mut last, last_offset)?;
@@ -2474,7 +2476,39 @@ impl AgentTranscriptStore {
                 ));
             }
         }
+        file.set_permissions(std_fs::Permissions::from_mode(0o600))?;
         Ok(file)
+    }
+
+    /// Rejects aliased and special cleartext files before reading or writing
+    /// rows. The conversation lease orders cooperating writers; it does not
+    /// pin the parent namespace or prevent later external replacement.
+    fn open_checked_presentation_tail(
+        path: &Path,
+        options: &mut OpenOptions,
+    ) -> Result<std_fs::File> {
+        let file = options
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            return Err(TranscriptStoreError::conflict(
+                "presentation tail requires a regular file with exactly one link",
+            ));
+        }
+        Ok(file)
+    }
+
+    /// Reads the same checked kind of cleartext tail the append lanes accept.
+    /// Absence is distinct from an existing empty file or a dangling link.
+    fn read_checked_presentation_tail(path: &Path) -> Result<Option<Vec<u8>>> {
+        let mut tail = Vec::new();
+        match Self::open_checked_presentation_tail(path, OpenOptions::new().read(true)) {
+            Ok(mut file) => file.read_to_end(&mut tail)?,
+            Err(error) if error.io_kind() == Some(std::io::ErrorKind::NotFound) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        Ok(Some(tail))
     }
 
     /// Assigns contiguous sequences and appends one immutable presentation batch.
@@ -2610,7 +2644,6 @@ impl AgentTranscriptStore {
             }
             file.write_all(encoded.as_bytes())?;
             file.sync_all()?;
-            set_private_file_permissions(&path)?;
             let latest = normalized.last().ok_or_else(|| {
                 TranscriptStoreError::invalid_state("presentation batch disappeared")
             })?;
@@ -2815,9 +2848,7 @@ impl AgentTranscriptStore {
             })?);
         }
         let path = self.presentation_path_for(conversation_id)?;
-        if path.exists() {
-            let mut tail = Vec::new();
-            std_fs::File::open(&path)?.read_to_end(&mut tail)?;
+        if let Some(tail) = Self::read_checked_presentation_tail(&path)? {
             // A committed frame whose source tail was never truncated is the same
             // source twice. Retire exactly the proven consumed prefix and keep any
             // rows appended after the interruption.
@@ -2905,10 +2936,11 @@ impl AgentTranscriptStore {
     /// out of order, so the final row alone is not a sequence frontier.
     fn presentation_tail_sequence(&self, conversation_id: &str) -> Result<u64> {
         let path = self.presentation_path_for(conversation_id)?;
-        let file = match std_fs::File::open(path) {
+        let file = match Self::open_checked_presentation_tail(&path, OpenOptions::new().read(true))
+        {
             Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-            Err(error) => return Err(error.into()),
+            Err(error) if error.io_kind() == Some(std::io::ErrorKind::NotFound) => return Ok(0),
+            Err(error) => return Err(error),
         };
         let mut reader = BufReader::new(file);
         let mut line = String::new();
@@ -3331,11 +3363,7 @@ impl AgentTranscriptStore {
             .unwrap_or(0);
         let path = self.presentation_path_for(conversation_id)?;
         let retiring_path = self.presentation_retiring_path_for(conversation_id)?;
-        let tail = if path.exists() {
-            std_fs::read(&path)?
-        } else {
-            Vec::new()
-        };
+        let tail = Self::read_checked_presentation_tail(&path)?.unwrap_or_default();
         // Evidence without any compressed history means the first publication
         // died before the file existed: nothing was ever published, and the
         // intact cleartext tail is still the only copy.
