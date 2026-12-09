@@ -1335,6 +1335,17 @@ async fn assert_failed_presentation_batch_fences_live_resize(fault: Presentation
     let mut effects = service
         .drain_transcript_persistence_transition()
         .side_effects;
+    let ordered_attempts: Vec<_> = effects
+        .iter()
+        .filter_map(|effect| match effect {
+            RuntimeSideEffect::PersistPresentationEntries {
+                path: destination,
+                attempt,
+                ..
+            } if destination == &path => Some(*attempt),
+            _ => None,
+        })
+        .collect();
     assert_eq!(
         effects
             .iter()
@@ -1465,6 +1476,15 @@ async fn assert_failed_presentation_batch_fences_live_resize(fault: Presentation
         assert_eq!(row.conversation_id, conversation);
         assert_eq!(destination, path);
         assert_eq!(failure, expected_failure);
+    }
+    let batches: Vec<_> = exit
+        .service
+        .failed_static_presentation_batches_for_tests()
+        .collect();
+    assert_eq!(batches.len(), ordered_attempts.len());
+    for (attempt, membership) in batches {
+        assert!(ordered_attempts.contains(&attempt));
+        assert_eq!(membership, Some(ordered_attempts.as_slice()));
     }
     assert_eq!(
         failures[0]["assigned_sequences"],

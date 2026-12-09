@@ -26,6 +26,14 @@ impl RuntimeSessionService {
         self.persistence.failed_static_presentation_rows_for_tests()
     }
 
+    #[cfg(test)]
+    pub(crate) fn failed_static_presentation_batches_for_tests(
+        &self,
+    ) -> impl Iterator<Item = (u64, Option<&[u64]>)> {
+        self.persistence
+            .failed_static_presentation_batches_for_tests()
+    }
+
     /// Queues one duplicate-suppressed active saved-session retention pass.
     pub(crate) fn queue_saved_session_retention_operation(
         &mut self,

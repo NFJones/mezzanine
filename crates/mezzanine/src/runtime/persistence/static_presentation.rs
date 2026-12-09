@@ -24,6 +24,8 @@ struct RetainedWrite {
     row: AgentPresentationEntry,
     bytes: usize,
     failure: Option<PresentationAppendFailureStage>,
+    /// Shared physical order, absent if any member has a separate owner.
+    failed_batch: Option<Arc<[u64]>>,
     /// Only unpublished preview reservations expire with the preview owner.
     preview: Option<Weak<()>>,
 }
@@ -52,13 +54,31 @@ impl StaticPresentationWrites {
         });
     }
 
-    pub(super) fn settle(&mut self, attempt: u64, failure: Option<PresentationAppendFailureStage>) {
+    /// Called only after the caller validates all attempt IDs and counts.
+    pub(super) fn settle(
+        &mut self,
+        attempts: &[u64],
+        failure: Option<PresentationAppendFailureStage>,
+    ) {
         if let Some(stage) = failure {
-            if let Some(write) = self.rows.get_mut(&attempt) {
-                write.failure = Some(stage);
+            // Each admitted row belongs to one physical attempt. Share the
+            // list so total membership storage stays linear in retained rows.
+            let batch: Option<Arc<[u64]>> = attempts
+                .iter()
+                .all(|attempt| self.rows.contains_key(attempt))
+                .then(|| Arc::from(attempts));
+            for attempt in attempts {
+                if let Some(write) = self.rows.get_mut(attempt) {
+                    write.failure = Some(stage);
+                    write.failed_batch = batch.clone();
+                }
             }
-        } else if let Some(write) = self.rows.remove(&attempt) {
-            self.bytes -= write.bytes;
+        } else {
+            for attempt in attempts {
+                if let Some(write) = self.rows.remove(attempt) {
+                    self.bytes -= write.bytes;
+                }
+            }
         }
     }
 }
@@ -128,6 +148,7 @@ impl RuntimePersistenceComponent {
                 row,
                 bytes,
                 failure: None,
+                failed_batch: None,
                 preview,
             },
         );
@@ -136,7 +157,7 @@ impl RuntimePersistenceComponent {
 
     /// Releases an unpublished reservation when the corresponding install fails.
     pub(crate) fn cancel_static_presentation(&mut self, attempt: u64) {
-        self.static_presentation_writes.settle(attempt, None);
+        self.static_presentation_writes.settle(&[attempt], None);
     }
 
     /// Transfers an exact reservation once from preview lifetime to ordinary
@@ -181,7 +202,7 @@ impl RuntimePersistenceComponent {
             .store
             .append_presentation_many_observed(std::slice::from_ref(&write.row));
         self.static_presentation_writes.settle(
-            attempt,
+            &[attempt],
             result
                 .as_ref()
                 .err()
@@ -209,6 +230,20 @@ impl RuntimePersistenceComponent {
             .rows
             .values()
             .filter_map(|write| Some((&write.row, write.path.as_path(), write.failure?)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn failed_static_presentation_batches_for_tests(
+        &self,
+    ) -> impl Iterator<Item = (u64, Option<&[u64]>)> {
+        self.static_presentation_writes
+            .rows
+            .iter()
+            .filter_map(|(&attempt, write)| {
+                write
+                    .failure
+                    .map(|_| (attempt, write.failed_batch.as_deref()))
+            })
     }
 }
 

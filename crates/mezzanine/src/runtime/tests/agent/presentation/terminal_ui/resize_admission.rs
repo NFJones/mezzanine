@@ -1043,6 +1043,13 @@ fn runtime_static_presentation_retains_synchronous_post_sync_placement() {
         .failed_static_presentation_rows_for_tests()
         .map(|(row, path, stage)| (row.clone(), path.to_path_buf(), stage))
         .collect();
+    let membership: Vec<_> = service
+        .persistence
+        .failed_static_presentation_batches_for_tests()
+        .collect();
+    assert_eq!(membership.len(), 1);
+    let (attempt, batch) = membership[0];
+    assert_eq!(batch, Some(&[attempt][..]));
     drop(service);
     fs::remove_dir_all(root).unwrap();
 

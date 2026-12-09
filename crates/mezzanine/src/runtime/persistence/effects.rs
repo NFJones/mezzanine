@@ -654,8 +654,8 @@ impl RuntimePersistenceComponent {
         }
         for attempt in attempts {
             self.in_flight_presentation_writes.remove(attempt);
-            self.static_presentation_writes.settle(*attempt, failure);
         }
+        self.static_presentation_writes.settle(attempts, failure);
         *pending -= attempts.len();
         let clear = *pending == 0;
         if clear {
@@ -838,6 +838,84 @@ impl RuntimePersistenceComponent {
 mod tests {
     use super::super::test_support::drain_batches;
     use super::*;
+
+    /// Settlement preserves physical order, not attempt-ID order. A batch
+    /// containing a row owned elsewhere must not look complete.
+    #[test]
+    fn failed_presentation_batch_retains_order_only_with_complete_custody() {
+        use crate::runtime::PresentationAppendFailureStage;
+        use crate::storage::transcript::{AgentPresentationEntry, AgentTranscriptStore};
+
+        for mixed in [false, true] {
+            let store = AgentTranscriptStore::new(
+                std::env::temp_dir().join("mez-presentation-order-unused"),
+            );
+            let path = store.presentation_path("conversation").unwrap();
+            let mut component = RuntimePersistenceComponent::default();
+            component.enable_transcript_adapter();
+            let row = AgentPresentationEntry {
+                conversation_id: "conversation".into(),
+                sequence: 0,
+                created_at_unix_seconds: 1,
+                presentation: None,
+                pane_id: "%1".into(),
+                turn_id: None,
+                terminal_width: 40,
+                style_names: vec!["assistant".into()],
+                display_lines: vec!["original".into()],
+                copy_lines: Vec::new(),
+                ansi_text: None,
+                source_text: None,
+                source_content_type: None,
+            };
+            let first = component
+                .reserve_static_presentation(store.clone(), 1, row.clone())
+                .unwrap();
+            let second = if mixed {
+                let attempt = component.allocate_presentation_write_attempt().unwrap();
+                component.enqueue_presentation_write(store, path.clone(), attempt, None, row);
+                attempt
+            } else {
+                let attempt = component
+                    .reserve_static_presentation(store, 1, row)
+                    .unwrap();
+                component.publish_static_presentation(attempt).unwrap();
+                attempt
+            };
+            component.publish_static_presentation(first).unwrap();
+            assert_eq!(component.take_transcript_effects().len(), 2);
+            let physical_order = [second, first];
+            assert_eq!(
+                component.finish_presentation_write(
+                    "conversation",
+                    &path,
+                    &physical_order,
+                    2,
+                    Some(PresentationAppendFailureStage::Uncertain),
+                ),
+                Some((true, vec![1]))
+            );
+            assert!(
+                component
+                    .finish_presentation_write("conversation", &path, &physical_order, 2, None)
+                    .is_none()
+            );
+            let retained: Vec<_> = component
+                .failed_static_presentation_batches_for_tests()
+                .collect();
+            if mixed {
+                assert_eq!(retained, [(first, None)]);
+            } else {
+                assert_eq!(
+                    retained,
+                    [
+                        (first, Some(physical_order.as_slice())),
+                        (second, Some(physical_order.as_slice()))
+                    ]
+                );
+            }
+        }
+    }
 
     /// A terminal handoff fences only its own conversation while queued or
     /// in flight. Identical marker text in a user row is not a handoff.
