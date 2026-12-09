@@ -533,9 +533,10 @@ fn runtime_agent_resize_keeps_visible_output_after_presentation_write_failure() 
     assert_resize_after_presentation_write_failure(false);
 }
 
-/// A delayed failure must not fence a replacement screen with the same CID.
+/// The replacement screen does not inherit the old screen's failure flag,
+/// but its reconstruction still depends on the same incomplete history.
 #[test]
-fn runtime_agent_resize_ignores_failed_write_from_replaced_screen() {
+fn runtime_agent_resize_refuses_incomplete_history_after_screen_replacement() {
     assert_resize_after_presentation_write_failure(true);
 }
 
@@ -874,7 +875,7 @@ fn assert_resize_after_presentation_write_failure(replace_screen: bool) {
     }
     service
         .apply_persistence_transition(crate::runtime::PersistenceEvent::PresentationFailed {
-            conversation_id,
+            conversation_id: conversation_id.clone(),
             path,
             attempts: vec![attempt],
             entries,
@@ -883,24 +884,37 @@ fn assert_resize_after_presentation_write_failure(replace_screen: bool) {
         })
         .unwrap();
     let work = service.take_agent_presentation_resize_work("%1").unwrap();
-    let replayed = work.is_some_and(|work| {
-        let result = RuntimeSessionService::build_agent_presentation_resize(work)
-            .unwrap()
-            .expect("the durable prefix should build a resize candidate");
-        service
-            .apply_agent_presentation_resize_result(result)
-            .unwrap()
-    });
+    let screen_fenced = service.ordinary_presentation_write_failed("%1");
     let text = service
         .agent_pane_screen("%1")
         .unwrap()
         .normal_content_lines()
         .join("\n");
+    let other_projection_applied = if replace_screen {
+        let other = AgentTranscriptStore::new(root.join("other-store"));
+        let rows = store.inspect_presentation(&conversation_id).unwrap();
+        assert_eq!(rows.len(), 1);
+        other.append_presentation(&rows[0]).unwrap();
+        service.set_agent_transcript_store(other);
+        let work = service.take_agent_presentation_resize_work("%1").unwrap();
+        work.is_some_and(|work| {
+            let result = RuntimeSessionService::build_agent_presentation_resize(work)
+                .unwrap()
+                .expect("the independent store should build a resize candidate");
+            service
+                .apply_agent_presentation_resize_result(result)
+                .unwrap()
+        })
+    } else {
+        false
+    };
     drop(service);
     fs::remove_dir_all(root).unwrap();
-    assert!(text.contains("DURABLEPREFIX"), "{text}");
-    assert_eq!(replayed, replace_screen);
+    assert!(work.is_none(), "an incomplete prefix must not be projected");
+    assert_eq!(screen_fenced, !replace_screen);
+    assert_eq!(text.contains("DURABLEPREFIX"), !replace_screen, "{text}");
     assert_eq!(text.contains("VISIBLETAIL"), !replace_screen, "{text}");
+    assert_eq!(other_projection_applied, replace_screen);
 }
 
 /// A later successful write cannot acknowledge an earlier failed occurrence.

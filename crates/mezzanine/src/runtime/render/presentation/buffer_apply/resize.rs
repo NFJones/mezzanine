@@ -59,6 +59,9 @@ impl RuntimeSessionService {
         if self
             .persistence
             .presentation_reconstruction_pending(&conversation_id)
+            || self.persistence.has_failed_static_presentation_at(
+                &transcript_store.presentation_path(&conversation_id)?,
+            )
         {
             return Ok(None);
         }
@@ -317,17 +320,24 @@ impl RuntimeSessionService {
         &mut self,
         mut result: crate::runtime::RuntimeAgentPresentationResizeResult,
     ) -> Result<bool> {
+        let destination_complete = match self.persistence.transcript_store() {
+            Some(store) => !self.persistence.has_failed_static_presentation_at(
+                &store.presentation_path(&result.conversation_id)?,
+            ),
+            None => false,
+        };
         let current_source_revision = self
             .presentation
             .agent_presentation_source_revision(&result.conversation_id);
-        let current = self
-            .agent_shell_store()
-            .get(&result.pane_id)
-            .is_some_and(|session| {
-                session.session_id == result.conversation_id
-                    && session.visibility == AgentShellVisibility::Visible
-                    && !session.ephemeral
-            })
+        let current = destination_complete
+            && self
+                .agent_shell_store()
+                .get(&result.pane_id)
+                .is_some_and(|session| {
+                    session.session_id == result.conversation_id
+                        && session.visibility == AgentShellVisibility::Visible
+                        && !session.ephemeral
+                })
             && self.agent_pane_screen_lineage(&result.pane_id, &result.conversation_id)
                 == Some(result.captured_lineage)
             && !self.ordinary_presentation_write_failed(&result.pane_id)

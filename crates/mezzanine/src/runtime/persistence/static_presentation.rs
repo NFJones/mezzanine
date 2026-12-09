@@ -46,6 +46,16 @@ impl StaticPresentationWrites {
 }
 
 impl RuntimePersistenceComponent {
+    /// A failed static row makes its original log incomplete even if the
+    /// screen that accepted it no longer exists. Compare the resolved path,
+    /// not the store's configurable retention or compaction settings.
+    pub(crate) fn has_failed_static_presentation_at(&self, path: &std::path::Path) -> bool {
+        self.static_presentation_writes
+            .rows
+            .values()
+            .any(|write| write.failure.is_some() && write.path == path)
+    }
+
     /// Reserves capacity before visible installation; no I/O or dispatch yet.
     pub(crate) fn reserve_static_presentation(
         &mut self,
