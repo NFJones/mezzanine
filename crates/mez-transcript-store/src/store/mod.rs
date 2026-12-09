@@ -48,6 +48,23 @@ pub(super) struct ReconciledRawTranscript {
     file: std_fs::File,
 }
 
+/// Placement observed on the original append descriptor immediately before writing.
+/// This is not proof of durability, file identity across reopen, or retry safety.
+/// Compaction may have moved the bytes by the time a failure is reported.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresentationAppendPlacement {
+    /// Device number of the original descriptor.
+    pub device: u64,
+    /// Inode number of the original descriptor.
+    pub inode: u64,
+    /// Observed tail length before the first write attempt.
+    pub tail_offset: u64,
+    /// Length of the complete encoded batch, including row delimiters.
+    pub encoded_bytes: usize,
+    /// SHA-256 of the complete encoded batch, not the bytes known to have landed.
+    pub encoded_sha256: [u8; 32],
+}
+
 /// Failure to append one presentation batch, relative to its first row write.
 #[derive(Debug, thiserror::Error)]
 pub enum PresentationAppendFailure {
@@ -62,6 +79,8 @@ pub enum PresentationAppendFailure {
         /// Inclusive range assigned to the encoded rows, absent if the worker
         /// was lost without reporting its assignment.
         assigned: Option<std::ops::RangeInclusive<u64>>,
+        /// Original tail and batch image observation, absent on worker loss.
+        placement: Option<Box<PresentationAppendPlacement>>,
         #[source]
         error: TranscriptStoreError,
     },
@@ -2647,6 +2666,7 @@ impl AgentTranscriptStore {
         self.ensure_session_dir(&first.conversation_id)?;
         let path = self.presentation_path_for(&first.conversation_id)?;
         let mut file = Self::open_presentation_tail_for_append(&path)?;
+        let original = file.metadata().map_err(TranscriptStoreError::from)?;
         (|| -> Result<usize> {
             #[cfg(test)]
             if self
@@ -2670,6 +2690,13 @@ impl AgentTranscriptStore {
         })()
         .map_err(|error| PresentationAppendFailure::Uncertain {
             assigned: Some(assigned),
+            placement: Some(Box::new(PresentationAppendPlacement {
+                device: original.dev(),
+                inode: original.ino(),
+                tail_offset: original.len(),
+                encoded_bytes: encoded.len(),
+                encoded_sha256: Sha256::digest(encoded.as_bytes()).into(),
+            })),
             error,
         })
     }
@@ -2695,6 +2722,7 @@ impl AgentTranscriptStore {
             .await
             .map_err(|error| PresentationAppendFailure::Uncertain {
                 assigned: None,
+                placement: None,
                 error: TranscriptStoreError::invalid_state(format!(
                     "presentation persistence worker join failed: {error}"
                 )),

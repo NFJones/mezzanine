@@ -482,6 +482,7 @@ fn presentation_compaction_refuses_replaced_append_tail() {
                     PresentationAppendFailure::Uncertain {
                         assigned: Some(range),
                         error,
+                        ..
                     } if range == (1..=1) => error,
                     other => panic!("expected uncertain batch with assigned sequence: {other:?}"),
                 })
@@ -547,7 +548,7 @@ fn presentation_compaction_late_conflict_retains_frame_and_witness() {
     fs::remove_dir_all(root).unwrap();
 
     assert!(
-        matches!(&result, Err(PresentationAppendFailure::Uncertain { assigned: Some(range), error })
+        matches!(&result, Err(PresentationAppendFailure::Uncertain { assigned: Some(range), error, .. })
         if *range == (1..=1) && error.kind() == crate::TranscriptStoreErrorKind::Conflict),
         "{result:?}"
     );
@@ -633,6 +634,8 @@ fn presentation_torn_batch_is_uncertain_without_erasing_the_written_prefix() {
 #[test]
 fn presentation_appends_preserve_a_torn_tail_with_an_index() {
     use crate::store::PresentationAppendFailure;
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::MetadataExt;
     use std::sync::atomic::Ordering;
 
     let root = temp_root("presentation-torn-indexed-tail");
@@ -640,20 +643,43 @@ fn presentation_appends_preserve_a_torn_tail_with_an_index() {
     store
         .append_presentation(&presentation("history", 1))
         .unwrap();
+    let path = store.presentation_path("history").unwrap();
+    let before = fs::metadata(&path).unwrap();
     store
         .tear_next_presentation_batch
         .store(true, Ordering::SeqCst);
-    let failed = store.append_presentation_many_observed(&[
-        presentation("history", 200),
-        presentation("history", 300),
-    ]);
-    assert!(matches!(
-        failed,
-        Err(PresentationAppendFailure::Uncertain { assigned: Some(range), .. }) if range == (2..=3)
-    ));
-    let path = store.presentation_path("history").unwrap();
+    let inputs = [presentation("history", 200), presentation("history", 300)];
+    let failed = store.append_presentation_many_observed(&inputs);
+    let Err(PresentationAppendFailure::Uncertain {
+        assigned: Some(range),
+        placement: Some(placement),
+        ..
+    }) = failed
+    else {
+        panic!("expected the original placement on a torn write: {failed:?}");
+    };
+    let encoded = inputs
+        .into_iter()
+        .zip(2..=3)
+        .map(|(input, sequence)| {
+            let mut row = input.normalized_for_agent_log_wrap();
+            row.sequence = sequence;
+            row.encode().unwrap() + "\n"
+        })
+        .collect::<String>();
+    assert_eq!(range, 2..=3);
+    assert_eq!(placement.device, before.dev());
+    assert_eq!(placement.inode, before.ino());
+    assert_eq!(placement.tail_offset, before.len());
+    assert_eq!(placement.encoded_bytes, encoded.len());
+    assert_eq!(
+        placement.encoded_sha256,
+        <[u8; 32]>::from(Sha256::digest(encoded.as_bytes()))
+    );
     let index = path.with_file_name("presentation-index.tsv");
     let tail_before = fs::read(&path).unwrap();
+    let written = &tail_before[usize::try_from(placement.tail_offset).unwrap()..];
+    assert!(written.len() < encoded.len() && encoded.as_bytes().starts_with(written));
     let index_before = fs::read(&index).unwrap();
     assert!(!tail_before.ends_with(b"\n"));
     assert_eq!(index_before, b"mez-presentation-frontier/1\t1\n");
@@ -731,6 +757,8 @@ fn presentation_replay_refuses_decodable_unterminated_row() {
 #[test]
 fn presentation_sequence_accounts_for_complete_rows_beyond_stale_index() {
     use crate::store::PresentationAppendFailure;
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::MetadataExt;
 
     let root = temp_root("presentation-stale-index");
     let store = AgentTranscriptStore::new(root.clone());
@@ -738,18 +766,34 @@ fn presentation_sequence_accounts_for_complete_rows_beyond_stale_index() {
     let second = presentation("history", 2);
     let third = presentation("history", 3);
     store.append_presentation(&first).unwrap();
-    let index = store
-        .presentation_path("history")
-        .unwrap()
-        .with_file_name("presentation-index.tsv");
+    let tail = store.presentation_path("history").unwrap();
+    let before = fs::metadata(&tail).unwrap();
+    let index = tail.with_file_name("presentation-index.tsv");
     let stale = fs::read(&index).unwrap();
     let staging = index.with_extension("tsv.pending");
     fs::create_dir(&staging).unwrap();
     let failed = store.append_presentation_many_observed(std::slice::from_ref(&second));
-    assert!(matches!(
-        failed,
-        Err(PresentationAppendFailure::Uncertain { assigned: Some(range), .. }) if range == (2..=2)
-    ));
+    let Err(PresentationAppendFailure::Uncertain {
+        assigned: Some(range),
+        placement: Some(placement),
+        ..
+    }) = failed
+    else {
+        panic!("expected original placement after the index write failed: {failed:?}");
+    };
+    let bytes = fs::read(&tail).unwrap();
+    let appended = &bytes[usize::try_from(before.len()).unwrap()..];
+    let expected = second.normalized_for_agent_log_wrap().encode().unwrap() + "\n";
+    assert_eq!(range, 2..=2);
+    assert_eq!(placement.device, before.dev());
+    assert_eq!(placement.inode, before.ino());
+    assert_eq!(placement.tail_offset, before.len());
+    assert_eq!(appended, expected.as_bytes());
+    assert_eq!(placement.encoded_bytes, appended.len());
+    assert_eq!(
+        placement.encoded_sha256,
+        <[u8; 32]>::from(Sha256::digest(appended))
+    );
     assert_eq!(
         store.inspect_presentation("history").unwrap(),
         vec![first.clone(), second.clone()]
