@@ -630,6 +630,7 @@ impl RuntimePersistenceComponent {
         attempts: &[u64],
         entries: usize,
         failure: Option<crate::runtime::PresentationAppendFailureStage>,
+        pending_index: Option<mez_transcript_store::store::PendingPresentationIndex>,
     ) -> Option<(bool, Vec<u64>)> {
         let pending = self.pending_presentation_writes.get_mut(conversation_id)?;
         if attempts.is_empty() || attempts.len() > *pending {
@@ -655,7 +656,15 @@ impl RuntimePersistenceComponent {
         for attempt in attempts {
             self.in_flight_presentation_writes.remove(attempt);
         }
-        self.static_presentation_writes.settle(attempts, failure);
+        self.static_presentation_writes.settle(
+            attempts,
+            failure.map(
+                |stage| super::static_presentation::StaticPresentationFailure {
+                    stage,
+                    pending_index,
+                },
+            ),
+        );
         *pending -= attempts.len();
         let clear = *pending == 0;
         if clear {
@@ -892,12 +901,20 @@ mod tests {
                     &physical_order,
                     2,
                     Some(PresentationAppendFailureStage::Uncertain),
+                    None,
                 ),
                 Some((true, vec![1]))
             );
             assert!(
                 component
-                    .finish_presentation_write("conversation", &path, &physical_order, 2, None)
+                    .finish_presentation_write(
+                        "conversation",
+                        &path,
+                        &physical_order,
+                        2,
+                        None,
+                        None
+                    )
                     .is_none()
             );
             let retained: Vec<_> = component

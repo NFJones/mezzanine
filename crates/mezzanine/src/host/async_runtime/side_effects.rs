@@ -1673,6 +1673,7 @@ where
                                     stage: crate::runtime::PresentationAppendFailureStage::from(
                                         &error,
                                     ),
+                                    pending_index: error.pending_index_publication().cloned(),
                                     error: error.into_error().message().to_string(),
                                 },
                             ));

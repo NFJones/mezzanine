@@ -315,6 +315,7 @@ fn runtime_saved_fork_refuses_incomplete_presentation_at_capture_and_adoption() 
                 attempts: vec![attempt],
                 entries,
                 stage: PresentationAppendFailureStage::NotIssued,
+                pending_index: None,
                 error: "fixture: append failed before publication".into(),
             })
             .unwrap();

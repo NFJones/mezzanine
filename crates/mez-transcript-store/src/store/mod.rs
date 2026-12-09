@@ -68,7 +68,10 @@ pub struct PresentationAppendPlacement {
 /// In-process evidence that an assigned ordinary batch reached tail sync but
 /// failed during index publication, before compaction or catalog publication.
 /// Not a durable acknowledgment, and not authority to append the rows again.
-pub struct PendingPresentationIndex {
+#[derive(Clone)]
+pub struct PendingPresentationIndex(Arc<PendingPresentationIndexInner>);
+
+struct PendingPresentationIndexInner {
     path: PathBuf,
     assigned: std::ops::RangeInclusive<u64>,
     placement: PresentationAppendPlacement,
@@ -76,6 +79,14 @@ pub struct PendingPresentationIndex {
     // at the same path cannot acquire its identity while the evidence exists.
     tail: std_fs::File,
 }
+
+impl PartialEq for PendingPresentationIndex {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for PendingPresentationIndex {}
 
 impl std::fmt::Debug for PendingPresentationIndex {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -102,7 +113,7 @@ pub enum PresentationAppendFailure {
         /// Original tail and batch image observation, absent on worker loss.
         placement: Option<Box<PresentationAppendPlacement>>,
         /// Evidence for metadata-only settlement, absent at other failure stages.
-        pending_index: Option<Box<PendingPresentationIndex>>,
+        pending_index: Option<PendingPresentationIndex>,
         #[source]
         error: TranscriptStoreError,
     },
@@ -113,7 +124,7 @@ impl PresentationAppendFailure {
     pub fn pending_index_publication(&self) -> Option<&PendingPresentationIndex> {
         match self {
             Self::NotIssued(_) => None,
-            Self::Uncertain { pending_index, .. } => pending_index.as_deref(),
+            Self::Uncertain { pending_index, .. } => pending_index.as_ref(),
         }
     }
 
@@ -2735,12 +2746,12 @@ impl AgentTranscriptStore {
             let pending_index = (index_failed
                 && entries.iter().all(Self::ordinary_index_settlement_row))
             .then(|| {
-                Box::new(PendingPresentationIndex {
+                PendingPresentationIndex(Arc::new(PendingPresentationIndexInner {
                     path,
                     assigned: assigned.clone(),
                     placement,
                     tail: file,
-                })
+                }))
             });
             PresentationAppendFailure::Uncertain {
                 assigned: Some(assigned),
@@ -2882,6 +2893,7 @@ impl AgentTranscriptStore {
         pending: &PendingPresentationIndex,
         entries: &[AgentPresentationEntry],
     ) -> Result<bool> {
+        let pending = &pending.0;
         let Some(first) = entries.first() else {
             return Ok(false);
         };

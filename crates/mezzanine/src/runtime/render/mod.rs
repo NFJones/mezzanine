@@ -1050,8 +1050,10 @@ struct RuntimePendingFinalSayPreview {
 enum RuntimePendingFinalSayWrite {
     Ordinary(u64),
     Special(
-        crate::storage::transcript::AgentTranscriptStore,
-        Box<crate::storage::transcript::AgentPresentationEntry>,
+        Box<(
+            crate::storage::transcript::AgentTranscriptStore,
+            crate::storage::transcript::AgentPresentationEntry,
+        )>,
     ),
     NoWrite,
 }

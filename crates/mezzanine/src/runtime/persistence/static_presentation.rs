@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 
-use mez_transcript_store::store::PresentationAppendFailure;
+use mez_transcript_store::store::{PendingPresentationIndex, PresentationAppendFailure};
 
 use super::RuntimePersistenceComponent;
 use crate::error::{MezError, Result};
@@ -26,8 +26,15 @@ struct RetainedWrite {
     failure: Option<PresentationAppendFailureStage>,
     /// Shared physical order, absent if any member has a separate owner.
     failed_batch: Option<Arc<[u64]>>,
+    /// Shared by all retained members of an index-stage failure only.
+    pending_index: Option<PendingPresentationIndex>,
     /// Only unpublished preview reservations expire with the preview owner.
     preview: Option<Weak<()>>,
+}
+
+pub(super) struct StaticPresentationFailure {
+    pub stage: PresentationAppendFailureStage,
+    pub pending_index: Option<PendingPresentationIndex>,
 }
 
 #[derive(Debug, Default)]
@@ -55,12 +62,8 @@ impl StaticPresentationWrites {
     }
 
     /// Called only after the caller validates all attempt IDs and counts.
-    pub(super) fn settle(
-        &mut self,
-        attempts: &[u64],
-        failure: Option<PresentationAppendFailureStage>,
-    ) {
-        if let Some(stage) = failure {
+    pub(super) fn settle(&mut self, attempts: &[u64], failure: Option<StaticPresentationFailure>) {
+        if let Some(failure) = failure {
             // Each admitted row belongs to one physical attempt. Share the
             // list so total membership storage stays linear in retained rows.
             let batch: Option<Arc<[u64]>> = attempts
@@ -69,7 +72,9 @@ impl StaticPresentationWrites {
                 .then(|| Arc::from(attempts));
             for attempt in attempts {
                 if let Some(write) = self.rows.get_mut(attempt) {
-                    write.failure = Some(stage);
+                    write.failure = Some(failure.stage);
+                    write.pending_index =
+                        batch.as_ref().and(failure.pending_index.as_ref()).cloned();
                     write.failed_batch = batch.clone();
                 }
             }
@@ -149,6 +154,7 @@ impl RuntimePersistenceComponent {
                 bytes,
                 failure: None,
                 failed_batch: None,
+                pending_index: None,
                 preview,
             },
         );
@@ -206,7 +212,10 @@ impl RuntimePersistenceComponent {
             result
                 .as_ref()
                 .err()
-                .map(PresentationAppendFailureStage::from),
+                .map(|failure| StaticPresentationFailure {
+                    stage: PresentationAppendFailureStage::from(failure),
+                    pending_index: failure.pending_index_publication().cloned(),
+                }),
         );
         result.map(|_| ())
     }
@@ -230,6 +239,18 @@ impl RuntimePersistenceComponent {
             .rows
             .values()
             .filter_map(|write| Some((&write.row, write.path.as_path(), write.failure?)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn failed_static_presentation_index_for_tests(
+        &self,
+        attempt: u64,
+    ) -> Option<&PendingPresentationIndex> {
+        self.static_presentation_writes
+            .rows
+            .get(&attempt)?
+            .pending_index
+            .as_ref()
     }
 
     #[cfg(test)]

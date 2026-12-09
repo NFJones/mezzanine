@@ -1482,9 +1482,18 @@ async fn assert_failed_presentation_batch_fences_live_resize(fault: Presentation
         .failed_static_presentation_batches_for_tests()
         .collect();
     assert_eq!(batches.len(), ordered_attempts.len());
+    let index = exit
+        .service
+        .failed_static_presentation_index_for_tests(ordered_attempts[0]);
+    assert_eq!(index.is_some(), after_write);
     for (attempt, membership) in batches {
         assert!(ordered_attempts.contains(&attempt));
         assert_eq!(membership, Some(ordered_attempts.as_slice()));
+        assert_eq!(
+            exit.service
+                .failed_static_presentation_index_for_tests(attempt),
+            index
+        );
     }
     assert_eq!(
         failures[0]["assigned_sequences"],

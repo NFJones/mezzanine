@@ -249,7 +249,7 @@ impl RuntimeSessionService {
             self.presentation.occurrence_override = previous;
             let write = match prepared {
                 Some((store, entry)) if Self::is_special_presentation(&entry) => {
-                    RuntimePendingFinalSayWrite::Special(store, Box::new(entry))
+                    RuntimePendingFinalSayWrite::Special(Box::new((store, entry)))
                 }
                 Some((store, entry)) => {
                     let owner = owner.ok_or_else(|| {
@@ -352,8 +352,9 @@ impl RuntimeSessionService {
                             self.fence_failed_presentation_write(&preview.conversation_id, owner);
                         }
                     }
-                    RuntimePendingFinalSayWrite::Special(store, entry) => {
-                        self.persist_prepared_presentation(store, *entry)
+                    RuntimePendingFinalSayWrite::Special(prepared) => {
+                        let (store, entry) = *prepared;
+                        self.persist_prepared_presentation(store, entry);
                     }
                     RuntimePendingFinalSayWrite::NoWrite => {}
                 }

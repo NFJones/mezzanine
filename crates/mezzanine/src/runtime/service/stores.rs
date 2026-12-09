@@ -27,6 +27,15 @@ impl RuntimeSessionService {
     }
 
     #[cfg(test)]
+    pub(crate) fn failed_static_presentation_index_for_tests(
+        &self,
+        attempt: u64,
+    ) -> Option<&mez_transcript_store::store::PendingPresentationIndex> {
+        self.persistence
+            .failed_static_presentation_index_for_tests(attempt)
+    }
+
+    #[cfg(test)]
     pub(crate) fn failed_static_presentation_batches_for_tests(
         &self,
     ) -> impl Iterator<Item = (u64, Option<&[u64]>)> {
@@ -394,6 +403,7 @@ impl RuntimeSessionService {
                     &attempts,
                     entries,
                     None,
+                    None,
                 ) else {
                     return Ok(crate::runtime::RuntimeTransition::default());
                 };
@@ -432,6 +442,7 @@ impl RuntimeSessionService {
                 attempts,
                 entries,
                 stage,
+                pending_index,
                 error,
             } => {
                 let Some((conversation_clear, screen_owners)) =
@@ -441,6 +452,7 @@ impl RuntimeSessionService {
                         &attempts,
                         entries,
                         Some(stage),
+                        pending_index,
                     )
                 else {
                     return Ok(crate::runtime::RuntimeTransition::default());

@@ -881,6 +881,8 @@ pub enum PersistenceEvent {
         entries: usize,
         /// Whether the current attempt could have written rows.
         stage: PresentationAppendFailureStage,
+        /// Original metadata-publication evidence, if the store reported it.
+        pending_index: Option<mez_transcript_store::store::PendingPresentationIndex>,
         /// Human-readable write failure.
         error: String,
     },

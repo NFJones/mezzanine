@@ -462,6 +462,7 @@ fn runtime_agent_resize_ignores_duplicate_presentation_completion() {
         attempts,
         entries,
         stage: crate::runtime::PresentationAppendFailureStage::Uncertain,
+        pending_index: None,
         error: "fixture: unmatched write failure".into(),
     };
     for event in [
@@ -636,6 +637,7 @@ fn assert_resume_refuses_incomplete_ordinary_presentation(other_pane: bool, repl
                         attempts: vec![attempt],
                         entries,
                         stage: crate::runtime::PresentationAppendFailureStage::NotIssued,
+                        pending_index: None,
                         error: "fixture: append failed before publication".into(),
                     },
                 )
@@ -778,6 +780,7 @@ fn assert_resume_rollback_preserves_presentation_failure(fail_before_resume: boo
                 attempts: vec![attempt],
                 entries,
                 stage: crate::runtime::PresentationAppendFailureStage::NotIssued,
+                pending_index: None,
                 error: "fixture: append failed before publication".into(),
             })
             .unwrap();
@@ -905,6 +908,7 @@ fn assert_resize_after_presentation_write_failure(replace_screen: bool) {
             attempts: vec![attempt],
             entries,
             stage: crate::runtime::PresentationAppendFailureStage::NotIssued,
+            pending_index: None,
             error: "fixture: append failed before publication".into(),
         })
         .unwrap();
@@ -1050,6 +1054,11 @@ fn runtime_static_presentation_retains_synchronous_post_sync_placement() {
     assert_eq!(membership.len(), 1);
     let (attempt, batch) = membership[0];
     assert_eq!(batch, Some(&[attempt][..]));
+    assert!(
+        service
+            .failed_static_presentation_index_for_tests(attempt)
+            .is_some()
+    );
     drop(service);
     fs::remove_dir_all(root).unwrap();
 
