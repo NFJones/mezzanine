@@ -212,6 +212,93 @@ impl RuntimeSessionService {
             .retain(|_, preview| preview.turn_id != turn_id);
     }
 
+    /// Reserves all ordinary writes before the matching preview is adopted.
+    /// A failed preparation drops the owner token without dispatching any row.
+    pub(super) fn prepare_pending_final_say_preview<'a>(
+        &mut self,
+        pane_id: &str,
+        turn_id: &str,
+        presentation: &RuntimeStreamingSayPresentation,
+        without_final_screen: TerminalScreen,
+        finals: impl IntoIterator<
+            Item = (
+                usize,
+                &'a RuntimeStreamingSayAction,
+                &'a crate::runtime::render::RuntimeStreamingSayProjectedAction,
+            ),
+        >,
+    ) -> Result<Option<crate::runtime::render::RuntimePendingFinalSayPreview>> {
+        use crate::runtime::render::{RuntimePendingFinalSayPreview, RuntimePendingFinalSayWrite};
+        let reservation_owner = std::sync::Arc::new(());
+        let owner = self.ordinary_presentation_screen_owner(pane_id, &presentation.conversation_id);
+        let mut writes = Vec::new();
+        for (index, source, row) in finals {
+            let previous = self.presentation.occurrence_override.take();
+            self.presentation.occurrence_override = source
+                .entry
+                .clone()
+                .map(|entry| Box::new((pane_id.to_string(), entry)));
+            let prepared = self.prepare_agent_presentation_entry(
+                pane_id,
+                vec![row.style.clone(); row.rendered_lines.len()],
+                row.rendered_lines.clone(),
+                row.copy_lines.clone(),
+                String::new(),
+                Some((source.text.as_str(), source.content_type.as_str())),
+            );
+            self.presentation.occurrence_override = previous;
+            let write = match prepared {
+                Some((store, entry)) if Self::is_special_presentation(&entry) => {
+                    RuntimePendingFinalSayWrite::Special(store, Box::new(entry))
+                }
+                Some((store, entry)) => {
+                    let owner = owner.ok_or_else(|| {
+                        MezError::invalid_state("ordinary presentation screen owner changed")
+                    })?;
+                    let Some(attempt) = self.persistence.reserve_preview_presentation(
+                        store,
+                        owner,
+                        entry,
+                        &reservation_owner,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    RuntimePendingFinalSayWrite::Ordinary(attempt)
+                }
+                None => RuntimePendingFinalSayWrite::NoWrite,
+            };
+            writes.push((index, write));
+        }
+        Ok(Some(RuntimePendingFinalSayPreview {
+            turn_id: turn_id.to_string(),
+            conversation_id: presentation.conversation_id.clone(),
+            reservation_owner,
+            published: Default::default(),
+            finals: writes,
+            installed_lineage: presentation.installed_lineage,
+            without_final_screen: std::sync::Arc::new(without_final_screen),
+        }))
+    }
+
+    /// No final was accepted through the preview. Restore the pre-stream screen
+    /// so the validated execution can proceed through its ordinary presenter.
+    pub(super) fn decline_pending_final_say_preview(
+        &mut self,
+        pane_id: &str,
+        presentation: &RuntimeStreamingSayPresentation,
+    ) -> Result<crate::runtime::render::RuntimeStreamingSayCompletionReconciliation> {
+        self.update_agent_streaming_screen(
+            pane_id,
+            &presentation.conversation_id,
+            presentation.baseline_screen.as_ref().clone(),
+        )?;
+        self.integration
+            .runtime_metrics_mut()
+            .record_agent_streaming_settlement_screen_change(false);
+        Ok(Default::default())
+    }
+
     /// Settles a still-owned final say only after runtime-visible work completes.
     /// An intervening pane write retires the preview and lets the ordinary
     /// deferred presenter append the final output at its normal boundary.
@@ -228,7 +315,8 @@ impl RuntimeSessionService {
         else {
             return Ok(false);
         };
-        if preview.turn_id != turn_id
+        if preview.is_published()
+            || preview.turn_id != turn_id
             || self.agent_shell_store().get(pane_id).is_none_or(|session| {
                 session.session_id != preview.conversation_id
                     || session.running_turn_id.as_deref() != Some(turn_id)
@@ -239,22 +327,41 @@ impl RuntimeSessionService {
             return Ok(false);
         }
         if completed {
-            for (action_index, source, row) in &preview.finals {
-                self.persist_streamed_presentation(
-                    pane_id,
-                    source.entry.clone(),
-                    (
-                        vec![row.style.clone(); row.rendered_lines.len()],
-                        row.rendered_lines.clone(),
-                        row.copy_lines.clone(),
-                    ),
-                    Some((source.text.as_str(), source.content_type.as_str())),
-                );
+            use crate::runtime::render::RuntimePendingFinalSayWrite;
+            if preview
+                .published
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                return Ok(false);
+            }
+            self.presentation
+                .agent_presentation_projection_cache
+                .remove(pane_id);
+            self.presentation
+                .invalidate_agent_presentation_replay_cache(&preview.conversation_id);
+            let owner = self.ordinary_presentation_screen_owner(pane_id, &preview.conversation_id);
+            for (action_index, write) in preview.finals {
+                match write {
+                    RuntimePendingFinalSayWrite::Ordinary(attempt) => {
+                        if self
+                            .persistence
+                            .publish_preview_presentation(&preview.reservation_owner, attempt)
+                            .is_err()
+                            && let Some(owner) = owner
+                        {
+                            self.fence_failed_presentation_write(&preview.conversation_id, owner);
+                        }
+                    }
+                    RuntimePendingFinalSayWrite::Special(store, entry) => {
+                        self.persist_prepared_presentation(store, *entry)
+                    }
+                    RuntimePendingFinalSayWrite::NoWrite => {}
+                }
                 self.presentation
                     .agent_promoted_streaming_say_actions
                     .entry((pane_id.to_string(), turn_id.to_string()))
                     .or_default()
-                    .insert(*action_index);
+                    .insert(action_index);
                 self.integration
                     .runtime_metrics_mut()
                     .record_agent_streaming_settled_component("say");

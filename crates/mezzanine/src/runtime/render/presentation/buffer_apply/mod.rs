@@ -1328,10 +1328,7 @@ impl RuntimeSessionService {
         let Some((store, entry)) = prepared else {
             return install(self);
         };
-        if entry.source_content_type.as_deref()
-            == Some(crate::storage::transcript::steering::CONTENT_TYPE)
-            || Self::is_received_peer_presentation(&entry)
-        {
+        if Self::is_special_presentation(&entry) {
             install(self)?;
             self.persist_prepared_presentation(store, entry);
             return Ok(());
@@ -1355,6 +1352,12 @@ impl RuntimeSessionService {
             self.fence_failed_presentation_write(&conversation_id, owner);
         }
         Ok(())
+    }
+
+    fn is_special_presentation(entry: &AgentPresentationEntry) -> bool {
+        entry.source_content_type.as_deref()
+            == Some(crate::storage::transcript::steering::CONTENT_TYPE)
+            || Self::is_received_peer_presentation(entry)
     }
 
     fn is_received_peer_presentation(entry: &AgentPresentationEntry) -> bool {
@@ -1905,6 +1908,7 @@ impl RuntimeSessionService {
             .presentation
             .agent_pending_final_say_previews
             .remove(pane_id)
+            && !preview.is_published()
             && self.agent_pane_screen_lineage(pane_id, &preview.conversation_id)
                 == Some(preview.installed_lineage)
         {

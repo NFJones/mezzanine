@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Weak};
 
 use mez_transcript_store::store::PresentationAppendFailure;
 
@@ -23,6 +24,8 @@ struct RetainedWrite {
     row: AgentPresentationEntry,
     bytes: usize,
     failure: Option<PresentationAppendFailureStage>,
+    /// Only unpublished preview reservations expire with the preview owner.
+    preview: Option<Weak<()>>,
 }
 
 #[derive(Debug, Default)]
@@ -34,6 +37,21 @@ pub(super) struct StaticPresentationWrites {
 }
 
 impl StaticPresentationWrites {
+    fn reclaim_abandoned_previews(&mut self) {
+        self.rows.retain(|_, write| {
+            if write
+                .preview
+                .as_ref()
+                .is_some_and(|owner| owner.strong_count() == 0)
+            {
+                self.bytes -= write.bytes;
+                false
+            } else {
+                true
+            }
+        });
+    }
+
     pub(super) fn settle(&mut self, attempt: u64, failure: Option<PresentationAppendFailureStage>) {
         if let Some(stage) = failure {
             if let Some(write) = self.rows.get_mut(&attempt) {
@@ -63,16 +81,41 @@ impl RuntimePersistenceComponent {
         screen_owner: u64,
         row: AgentPresentationEntry,
     ) -> Result<u64> {
+        self.reserve_presentation(store, screen_owner, row, None)?
+            .ok_or_else(|| {
+                MezError::invalid_state(
+                    "ordinary presentation persistence capacity exhausted before installation",
+                )
+            })
+    }
+
+    /// Reserves an unpublished row for one exact provisional preview group.
+    pub(crate) fn reserve_preview_presentation(
+        &mut self,
+        store: AgentTranscriptStore,
+        screen_owner: u64,
+        row: AgentPresentationEntry,
+        preview: &Arc<()>,
+    ) -> Result<Option<u64>> {
+        self.reserve_presentation(store, screen_owner, row, Some(Arc::downgrade(preview)))
+    }
+
+    fn reserve_presentation(
+        &mut self,
+        store: AgentTranscriptStore,
+        screen_owner: u64,
+        row: AgentPresentationEntry,
+        preview: Option<Weak<()>>,
+    ) -> Result<Option<u64>> {
         let path = store.presentation_path(&row.conversation_id)?;
         let bytes = payload_bytes(&row).saturating_add(path.capacity());
+        self.static_presentation_writes.reclaim_abandoned_previews();
         let retained = &self.static_presentation_writes;
         let row_limit = MAX_ROWS;
         #[cfg(test)]
         let row_limit = retained.row_limit.unwrap_or(row_limit);
         if retained.rows.len() >= row_limit || bytes > MAX_PAYLOAD_BYTES - retained.bytes {
-            return Err(MezError::invalid_state(
-                "ordinary presentation persistence capacity exhausted before installation",
-            ));
+            return Ok(None);
         }
         let attempt = self.allocate_presentation_write_attempt()?;
         self.static_presentation_writes.bytes += bytes;
@@ -85,14 +128,36 @@ impl RuntimePersistenceComponent {
                 row,
                 bytes,
                 failure: None,
+                preview,
             },
         );
-        Ok(attempt)
+        Ok(Some(attempt))
     }
 
     /// Releases an unpublished reservation when the corresponding install fails.
     pub(crate) fn cancel_static_presentation(&mut self, attempt: u64) {
         self.static_presentation_writes.settle(attempt, None);
+    }
+
+    /// Transfers an exact reservation once from preview lifetime to ordinary
+    /// settlement lifetime. A restored snapshot cannot redispatch the row.
+    pub(crate) fn publish_preview_presentation(
+        &mut self,
+        preview: &Arc<()>,
+        attempt: u64,
+    ) -> std::result::Result<(), PresentationAppendFailure> {
+        let Some(write) = self.static_presentation_writes.rows.get_mut(&attempt) else {
+            return Ok(());
+        };
+        if !write
+            .preview
+            .as_ref()
+            .is_some_and(|owner| owner.ptr_eq(&Arc::downgrade(preview)))
+        {
+            return Ok(());
+        }
+        write.preview = None;
+        self.publish_static_presentation(attempt)
     }
 
     /// Starts physical persistence only after the matching screen was installed.

@@ -1034,16 +1034,33 @@ struct RuntimePendingFinalSayPreview {
     /// Turn and conversation that own the projected final component.
     turn_id: String,
     conversation_id: String,
-    /// Every validated final component retained until settlement in action order.
-    finals: Vec<(
-        usize,
-        RuntimeStreamingSayAction,
-        RuntimeStreamingSayProjectedAction,
-    )>,
+    /// Keeps unpublished ordinary reservations live across screen snapshots.
+    reservation_owner: std::sync::Arc<()>,
+    /// Snapshot clones share the one-shot transfer of this preview's writes.
+    published: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Validated final components and their publication ownership in action order.
+    finals: Vec<(usize, RuntimePendingFinalSayWrite)>,
     /// Exact pane generation containing the provisional final component.
     installed_lineage: u64,
     /// Complete screen without the final component, ready for an atomic handoff.
     without_final_screen: std::sync::Arc<TerminalScreen>,
+}
+
+#[derive(Debug, Clone)]
+enum RuntimePendingFinalSayWrite {
+    Ordinary(u64),
+    Special(
+        crate::storage::transcript::AgentTranscriptStore,
+        Box<crate::storage::transcript::AgentPresentationEntry>,
+    ),
+    NoWrite,
+}
+
+impl RuntimePendingFinalSayPreview {
+    /// Publication consumes both the write and the ability to rewind its rows.
+    fn is_published(&self) -> bool {
+        self.published.load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
 /// Non-source inputs that determine one streaming projection generation.
@@ -3012,13 +3029,39 @@ impl RuntimeSessionService {
                     current_conversation.as_deref() == Some(streaming.conversation_id.as_str())
                         && current_lineage == Some(streaming.installed_lineage)
                 });
-        snapshot.pending_final_say_preview =
-            snapshot.pending_final_say_preview.take().filter(|preview| {
-                current_conversation.as_deref() == Some(preview.conversation_id.as_str())
-                    && current_lineage == Some(preview.installed_lineage)
-            });
+        let matching_final_preview = snapshot.pending_final_say_preview.take().filter(|preview| {
+            current_conversation.as_deref() == Some(preview.conversation_id.as_str())
+                && current_lineage == Some(preview.installed_lineage)
+        });
         if snapshot.streaming_say_presentation.is_none() {
             snapshot.promoted_streaming_say_actions.clear();
+        }
+        if let Some(preview) = matching_final_preview {
+            if preview.is_published() {
+                // Promotion need not change screen lineage. Keep the live
+                // receipts for these finals rather than restoring the older
+                // snapshot's provisional owner or losing duplicate suppression.
+                let key = (pane_id.to_owned(), preview.turn_id.clone());
+                if let Some(live) = self
+                    .presentation
+                    .agent_promoted_streaming_say_actions
+                    .get(&key)
+                {
+                    let indices = snapshot
+                        .promoted_streaming_say_actions
+                        .entry(key)
+                        .or_default();
+                    indices.extend(
+                        preview
+                            .finals
+                            .iter()
+                            .map(|(index, _)| *index)
+                            .filter(|index| live.contains(index)),
+                    );
+                }
+            } else {
+                snapshot.pending_final_say_preview = Some(preview);
+            }
         }
         self.presentation.pending_steering_suffixes.remove(pane_id);
         self.presentation

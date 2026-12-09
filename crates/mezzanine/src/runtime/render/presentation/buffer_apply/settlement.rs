@@ -202,6 +202,35 @@ impl RuntimeSessionService {
                 .then(|| Self::build_ordered_pending_final_screen(work.clone(), &pending_indices))
                 .transpose()?;
                 let replacement = Self::build_agent_streaming_say_projection(work)?;
+                let pending_final_preview = if let Some(screen) = without_final_screen {
+                    let finals = pending_indices
+                        .iter()
+                        .map(|&index| {
+                            let source = presentation.actions.get(&index)?;
+                            let row = replacement
+                                .projected_actions
+                                .iter()
+                                .find(|row| row.action_index == index)?;
+                            Some((index, source, row))
+                        })
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or_else(|| {
+                            MezError::invalid_state("pending final projection is unavailable")
+                        })?;
+                    let Some(preview) = self.prepare_pending_final_say_preview(
+                        pane_id,
+                        turn_id,
+                        &presentation,
+                        screen,
+                        finals,
+                    )?
+                    else {
+                        return self.decline_pending_final_say_preview(pane_id, &presentation);
+                    };
+                    Some(preview)
+                } else {
+                    None
+                };
                 let installed_lineage = self.update_agent_streaming_screen(
                     pane_id,
                     &presentation.conversation_id,
@@ -293,28 +322,11 @@ impl RuntimeSessionService {
                 self.presentation
                     .agent_promoted_streaming_say_actions
                     .insert((pane_id.to_string(), turn_id.to_string()), promoted.clone());
-                if let Some(without_final_screen) = without_final_screen {
-                    let finals = pending_indices
-                        .iter()
-                        .filter_map(|index| {
-                            let source = presentation.actions.get(index)?;
-                            let row = replacement
-                                .projected_actions
-                                .iter()
-                                .find(|row| row.action_index == *index)?;
-                            Some((*index, source.clone(), row.clone()))
-                        })
-                        .collect();
-                    self.presentation.agent_pending_final_say_previews.insert(
-                        pane_id.to_string(),
-                        crate::runtime::render::RuntimePendingFinalSayPreview {
-                            turn_id: turn_id.to_string(),
-                            conversation_id: presentation.conversation_id.clone(),
-                            finals,
-                            installed_lineage,
-                            without_final_screen: std::sync::Arc::new(without_final_screen),
-                        },
-                    );
+                if let Some(mut preview) = pending_final_preview {
+                    preview.installed_lineage = installed_lineage;
+                    self.presentation
+                        .agent_pending_final_say_previews
+                        .insert(pane_id.to_string(), preview);
                 }
                 return Ok(
                     crate::runtime::render::RuntimeStreamingSayCompletionReconciliation {
@@ -564,7 +576,7 @@ impl RuntimeSessionService {
                         .ok_or_else(|| {
                             MezError::invalid_state("pending final projection is unavailable")
                         })?;
-                    Ok((index, source.clone(), projected.clone()))
+                    Ok((index, source, projected))
                 })
                 .collect::<Result<Vec<_>>>()?;
             let pending_final_preview = if !pending_finals.is_empty() {
@@ -615,22 +627,24 @@ impl RuntimeSessionService {
                     None
                 };
                 let without_final_screen = Self::build_agent_streaming_say_projection(work)?.screen;
-                let installed_lineage = if let Some(screen) = ordered_screen {
-                    self.update_agent_streaming_screen(
+                let Some(mut preview) = self.prepare_pending_final_say_preview(
+                    pane_id,
+                    turn_id,
+                    &presentation,
+                    without_final_screen,
+                    pending_finals,
+                )?
+                else {
+                    return self.decline_pending_final_say_preview(pane_id, &presentation);
+                };
+                if let Some(screen) = ordered_screen {
+                    preview.installed_lineage = self.update_agent_streaming_screen(
                         pane_id,
                         &presentation.conversation_id,
                         screen,
-                    )?
-                } else {
-                    presentation.installed_lineage
-                };
-                Some(crate::runtime::render::RuntimePendingFinalSayPreview {
-                    turn_id: turn_id.to_string(),
-                    conversation_id: presentation.conversation_id.clone(),
-                    finals: pending_finals,
-                    installed_lineage,
-                    without_final_screen: std::sync::Arc::new(without_final_screen),
-                })
+                    )?;
+                }
+                Some(preview)
             } else {
                 None
             };
@@ -715,7 +729,7 @@ impl RuntimeSessionService {
                         preview
                             .finals
                             .iter()
-                            .any(|(candidate, _, _)| *candidate == index)
+                            .any(|(candidate, _)| *candidate == index)
                     }) {
                         continue;
                     }

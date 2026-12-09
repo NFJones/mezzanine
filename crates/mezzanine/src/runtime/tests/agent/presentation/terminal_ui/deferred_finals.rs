@@ -48,9 +48,11 @@ async fn runtime_streaming_header_then_final_say_waits_for_runtime_settlement() 
         false,
     )
     .await;
-    streaming_progress_and_header_case_with_finals(true, true, false).await;
-    streaming_progress_and_header_case_with_finals(true, false, false).await;
-    streaming_progress_and_header_case_with_finals(false, true, true).await;
+    streaming_progress_and_header_case_with_finals(true, true, false, false).await;
+    streaming_progress_and_header_case_with_finals(true, false, false, false).await;
+    streaming_progress_and_header_case_with_finals(false, true, true, false).await;
+    streaming_progress_and_header_case_with_finals(true, true, false, true).await;
+    streaming_progress_and_header_case_with_finals(false, true, true, true).await;
 }
 
 /// Two final says after pending work remain provisional together and either
@@ -59,6 +61,7 @@ async fn streaming_progress_and_header_case_with_finals(
     changed: bool,
     completed: bool,
     trailing: bool,
+    refuse_preview: bool,
 ) {
     let mut service = test_runtime_service();
     let store = AgentTranscriptStore::new(temp_root("streaming-multiple-finals"));
@@ -229,6 +232,11 @@ async fn streaming_progress_and_header_case_with_finals(
         final_turn: false,
         terminal_state: AgentTurnState::Running,
     };
+    if refuse_preview {
+        service
+            .persistence
+            .limit_static_presentation_rows_for_tests(1);
+    }
     let transition = service
         .apply_agent_provider_completed_transition(
             &AgentId::opaque(turn.agent_id.clone()).unwrap(),
@@ -244,7 +252,11 @@ async fn streaming_progress_and_header_case_with_finals(
             .agent_pane_screen("%1")
             .unwrap()
             .normal_content_lines();
-        assert!(rows.iter().any(|row| row.contains(text)), "{rows:?}");
+        assert_eq!(
+            rows.iter().any(|row| row.contains(text)),
+            !refuse_preview,
+            "{rows:?}"
+        );
         assert_eq!(
             entries
                 .iter()
@@ -253,12 +265,82 @@ async fn streaming_progress_and_header_case_with_finals(
             0
         );
     }
+    if refuse_preview {
+        assert!(
+            !service
+                .settle_pending_final_say_preview("%1", &turn.turn_id, true)
+                .unwrap()
+        );
+        assert_eq!(
+            store.inspect_presentation(&conversation_id).unwrap(),
+            entries
+        );
+        for index in [1, 2] {
+            assert!(!service.agent_streaming_say_action_is_promoted("%1", &turn.turn_id, index));
+        }
+        // The declined group's partial reservation must not consume the only
+        // slot, and later work must not publish any of the declined preview.
+        service
+            .append_agent_assistant_text_to_terminal_buffer("%1", "INDEPENDENT_WRITE")
+            .unwrap();
+        let mut settled = service.agent_turn_executions()[&turn.turn_id].clone();
+        settled.terminal_state = AgentTurnState::Completed;
+        for _ in 0..2 {
+            service
+                .present_deferred_agent_say_actions_to_terminal_buffer("%1", &settled)
+                .unwrap();
+        }
+        let rows = store.inspect_presentation(&conversation_id).unwrap();
+        let visible = service
+            .agent_pane_screen("%1")
+            .unwrap()
+            .normal_content_lines()
+            .join("\n");
+        for text in ["INDEPENDENT_WRITE", "first final", "second final"] {
+            assert_eq!(
+                rows.iter()
+                    .filter(|row| row.source_text.as_deref() == Some(text))
+                    .count(),
+                1,
+                "{text}"
+            );
+            assert_eq!(visible.matches(text).count(), 1, "{visible}");
+        }
+        return;
+    }
+    if completed {
+        // All rows were reserved at admission; promotion needs no fresh slot.
+        service
+            .persistence
+            .limit_static_presentation_rows_for_tests(0);
+    }
+    let snapshot = completed.then(|| service.snapshot_agent_resume_presentation("%1"));
     assert_eq!(
         service
             .settle_pending_final_say_preview("%1", &turn.turn_id, completed)
             .unwrap(),
         completed
     );
+    if let Some(snapshot) = snapshot {
+        service.restore_agent_resume_presentation("%1", snapshot);
+        service
+            .persistence
+            .limit_static_presentation_rows_for_tests(1);
+        service
+            .append_agent_assistant_text_to_terminal_buffer("%1", "AFTER_RESTORE")
+            .unwrap();
+        let visible = service
+            .agent_pane_screen("%1")
+            .unwrap()
+            .normal_content_lines()
+            .join("\n");
+        for text in ["first final", "second final", "AFTER_RESTORE"] {
+            assert_eq!(visible.matches(text).count(), 1, "{visible}");
+        }
+        for index in [1, 2] {
+            assert!(service.agent_streaming_say_action_is_promoted("%1", &turn.turn_id, index));
+        }
+    }
     let entries = store.inspect_presentation(&conversation_id).unwrap();
     for text in ["first final", "second final"] {
         assert_eq!(
