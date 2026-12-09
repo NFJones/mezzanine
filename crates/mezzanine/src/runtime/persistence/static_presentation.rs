@@ -46,6 +46,10 @@ pub(super) struct StaticPresentationWrites {
 }
 
 impl StaticPresentationWrites {
+    pub(super) fn retains_attempt(&self, attempt: u64) -> bool {
+        self.rows.contains_key(&attempt)
+    }
+
     fn reclaim_abandoned_previews(&mut self) {
         self.rows.retain(|_, write| {
             if write
@@ -97,6 +101,20 @@ impl RuntimePersistenceComponent {
             .rows
             .values()
             .any(|write| write.failure.is_some() && write.path == path)
+    }
+
+    /// A retained failure fences precisely the screen incarnation that accepted
+    /// it, independent of the store currently configured for that screen.
+    pub(crate) fn has_failed_static_presentation_for_screen(
+        &self,
+        conversation_id: &str,
+        screen_owner: u64,
+    ) -> bool {
+        self.static_presentation_writes.rows.values().any(|write| {
+            write.failure.is_some()
+                && write.screen_owner == screen_owner
+                && write.row.conversation_id == conversation_id
+        })
     }
 
     /// Reserves capacity before visible installation; no I/O or dispatch yet.

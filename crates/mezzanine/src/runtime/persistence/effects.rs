@@ -648,7 +648,9 @@ impl RuntimePersistenceComponent {
                 return None;
             }
             expected_entries = expected_entries.checked_add(owner.entries)?;
-            screen_owners.extend(owner.screen_owner);
+            if failure.is_some() && !self.static_presentation_writes.retains_attempt(*attempt) {
+                screen_owners.extend(owner.screen_owner);
+            }
         }
         if expected_entries != entries {
             return None;
@@ -882,7 +884,7 @@ mod tests {
                 .unwrap();
             let second = if mixed {
                 let attempt = component.allocate_presentation_write_attempt().unwrap();
-                component.enqueue_presentation_write(store, path.clone(), attempt, None, row);
+                component.enqueue_presentation_write(store, path.clone(), attempt, Some(2), row);
                 attempt
             } else {
                 let attempt = component
@@ -903,7 +905,7 @@ mod tests {
                     Some(PresentationAppendFailureStage::Uncertain),
                     None,
                 ),
-                Some((true, vec![1]))
+                Some((true, if mixed { vec![2] } else { vec![] }))
             );
             assert!(
                 component

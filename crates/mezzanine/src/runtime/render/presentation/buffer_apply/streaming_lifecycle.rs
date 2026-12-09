@@ -339,7 +339,6 @@ impl RuntimeSessionService {
                 .remove(pane_id);
             self.presentation
                 .invalidate_agent_presentation_replay_cache(&preview.conversation_id);
-            let owner = self.ordinary_presentation_screen_owner(pane_id, &preview.conversation_id);
             for (action_index, write) in preview.finals {
                 match write {
                     RuntimePendingFinalSayWrite::Ordinary(attempt) => {
@@ -347,9 +346,8 @@ impl RuntimeSessionService {
                             .persistence
                             .publish_preview_presentation(&preview.reservation_owner, attempt)
                             .is_err()
-                            && let Some(owner) = owner
                         {
-                            self.fence_failed_presentation_write(&preview.conversation_id, owner);
+                            self.report_failed_presentation_write();
                         }
                     }
                     RuntimePendingFinalSayWrite::Special(prepared) => {

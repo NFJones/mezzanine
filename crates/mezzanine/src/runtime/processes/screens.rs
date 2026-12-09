@@ -97,14 +97,23 @@ impl RuntimeSessionService {
 
     pub(crate) fn ordinary_presentation_write_failed(&self, pane_id: &str) -> bool {
         self.agent_pane_screen_state(pane_id)
-            .is_some_and(|state| state.ordinary_presentation_write_failed)
+            .is_some_and(|state| self.screen_has_failed_presentation_write(state))
     }
 
     /// Reports a known presentation gap on a live screen for this conversation.
     pub(crate) fn conversation_has_failed_presentation_write(&self, conversation_id: &str) -> bool {
         self.process.agent_pane_screens.values().any(|state| {
-            state.conversation_id() == conversation_id && state.ordinary_presentation_write_failed
+            state.conversation_id() == conversation_id
+                && self.screen_has_failed_presentation_write(state)
         })
+    }
+
+    fn screen_has_failed_presentation_write(&self, state: &AgentPaneScreen) -> bool {
+        state.ordinary_presentation_write_failed
+            || self.persistence.has_failed_static_presentation_for_screen(
+                state.conversation_id(),
+                state.incarnation,
+            )
     }
 
     /// Returns the retained agent terminal screen for one pane.

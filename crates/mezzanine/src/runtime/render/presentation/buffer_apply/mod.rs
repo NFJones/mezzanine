@@ -1340,7 +1340,7 @@ impl RuntimeSessionService {
             .publish_static_presentation(attempt)
             .is_err()
         {
-            self.fence_failed_presentation_write(&conversation_id, owner);
+            self.report_failed_presentation_write();
         }
         Ok(())
     }
@@ -1410,6 +1410,10 @@ impl RuntimeSessionService {
 
     fn fence_failed_presentation_write(&mut self, conversation_id: &str, owner: u64) {
         self.mark_ordinary_presentation_write_failed(conversation_id, &[owner]);
+        self.report_failed_presentation_write();
+    }
+
+    fn report_failed_presentation_write(&mut self) {
         let _ = self.append_lifecycle_event(
             crate::runtime::EventKind::Diagnostic,
             r#"{"diagnostic":"ordinary presentation persistence unavailable; keeping live screen on resize"}"#.to_string(),
