@@ -683,6 +683,11 @@ fn presentation_appends_preserve_a_torn_tail_with_an_index() {
     let index_before = fs::read(&index).unwrap();
     assert!(!tail_before.ends_with(b"\n"));
     assert_eq!(index_before, b"mez-presentation-frontier/1\t1\n");
+    assert!(
+        !store
+            .observes_presentation_append_suffix("history", &placement)
+            .unwrap()
+    );
 
     let later = presentation("history", 4);
     let batch_result = store.append_presentation_many_observed(std::slice::from_ref(&later));
@@ -794,6 +799,38 @@ fn presentation_sequence_accounts_for_complete_rows_beyond_stale_index() {
         placement.encoded_sha256,
         <[u8; 32]>::from(Sha256::digest(appended))
     );
+    assert!(
+        store
+            .observes_presentation_append_suffix("history", &placement)
+            .unwrap()
+    );
+    let mut wrong_digest = *placement;
+    wrong_digest.encoded_sha256[0] ^= 1;
+    assert!(
+        !store
+            .observes_presentation_append_suffix("history", &wrong_digest)
+            .unwrap()
+    );
+    let original = root.join("original-presentation-tail");
+    fs::rename(&tail, &original).unwrap();
+    assert!(
+        !store
+            .observes_presentation_append_suffix("history", &placement)
+            .unwrap()
+    );
+    fs::write(&tail, &bytes).unwrap();
+    assert!(
+        !store
+            .observes_presentation_append_suffix("history", &placement)
+            .unwrap()
+    );
+    fs::rename(&original, &tail).unwrap();
+    assert!(
+        store
+            .observes_presentation_append_suffix("history", &placement)
+            .unwrap()
+    );
+    assert_eq!(fs::read(&tail).unwrap(), bytes);
     assert_eq!(
         store.inspect_presentation("history").unwrap(),
         vec![first.clone(), second.clone()]
@@ -806,6 +843,11 @@ fn presentation_sequence_accounts_for_complete_rows_beyond_stale_index() {
     store
         .append_presentation_many(std::slice::from_ref(&third))
         .unwrap();
+    assert!(
+        !store
+            .observes_presentation_append_suffix("history", &placement)
+            .unwrap()
+    );
     let rows = store.inspect_presentation("history").unwrap();
     fs::remove_dir_all(root).unwrap();
 

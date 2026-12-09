@@ -2729,6 +2729,70 @@ impl AgentTranscriptStore {
             })?
     }
 
+    /// Observes whether the checked cleartext tail ends with the complete batch
+    /// recorded by `placement`. The conversation lease excludes cooperating
+    /// writers for this check only. A match is not a durability receipt, does
+    /// not validate earlier rows or compressed history, and authorizes no repair.
+    /// Missing, moved, shortened, extended, or different bytes do not match.
+    pub fn observes_presentation_append_suffix(
+        &self,
+        conversation_id: &str,
+        placement: &PresentationAppendPlacement,
+    ) -> Result<bool> {
+        let path = self.presentation_path_for(conversation_id)?;
+        let Ok(length) = u64::try_from(placement.encoded_bytes) else {
+            return Ok(false);
+        };
+        let Some(end) = placement.tail_offset.checked_add(length) else {
+            return Ok(false);
+        };
+        if length == 0 {
+            return Ok(false);
+        }
+        let _lease = self.acquire_conversation_lock_without_recovery(conversation_id)?;
+        let mut file =
+            match Self::open_checked_presentation_tail(&path, OpenOptions::new().read(true)) {
+                Ok(file) => file,
+                Err(error) if error.io_kind() == Some(std::io::ErrorKind::NotFound) => {
+                    return Ok(false);
+                }
+                Err(error) => return Err(error),
+            };
+        let original = file.metadata()?;
+        if (original.dev(), original.ino(), original.len())
+            != (placement.device, placement.inode, end)
+        {
+            return Ok(false);
+        }
+        let mut delimiter = [0];
+        if let Some(previous) = placement.tail_offset.checked_sub(1) {
+            file.read_exact_at(&mut delimiter, previous)?;
+            if delimiter[0] != b'\n' {
+                return Ok(false);
+            }
+        }
+        file.read_exact_at(&mut delimiter, end - 1)?;
+        if delimiter[0] != b'\n' {
+            return Ok(false);
+        }
+        file.seek(SeekFrom::Start(placement.tail_offset))?;
+        let mut suffix = (&mut file).take(length);
+        let mut digest = Sha256::new();
+        let mut buffer = [0; 8192];
+        loop {
+            let count = suffix.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            digest.update(&buffer[..count]);
+        }
+        if suffix.limit() != 0 || <[u8; 32]>::from(digest.finalize()) != placement.encoded_sha256 {
+            return Ok(false);
+        }
+        Self::check_selected_presentation_tail(&path, &file)?;
+        Ok(file.metadata()?.len() == end)
+    }
+
     /// Updates one catalog row after a presentation append without replaying history.
     fn upsert_catalog_after_presentation(&self, entry: &AgentPresentationEntry) -> Result<()> {
         if self.active_delete_pending(&entry.conversation_id)? {

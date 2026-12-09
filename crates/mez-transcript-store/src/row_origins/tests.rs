@@ -67,6 +67,69 @@ fn interrupted_resequence_recovers_old_or_new_exact_image() {
     }
 }
 
+/// Observing a missing presentation suffix must not consume a real pending
+/// transcript rewrite. A normal mutation lease still recovers it afterward.
+#[test]
+fn presentation_suffix_observation_does_not_recover_pending_origins() {
+    use crate::store::PresentationAppendPlacement;
+
+    let (store, rows) = fixture("presentation-observation");
+    let lease = store.acquire_conversation_lock("source").unwrap();
+    let original = store
+        .transcript_row_origins_locked("source", &rows)
+        .unwrap();
+    let raw = store.existing_transcript_path_for("source").unwrap();
+    store
+        .prepare_row_origins_rewrite_locked("source", &raw, &[], &BTreeMap::new())
+        .unwrap();
+    drop(lease);
+
+    let origins = store.root().join("source").join(FILE_NAME);
+    let pending_intents = || {
+        let connection = rusqlite::Connection::open_with_flags(
+            &origins,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        connection
+            .query_row("SELECT count(*) FROM rewrite_intent", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    let original_raw = fs::read(&raw).unwrap();
+    let original_db = fs::read(&origins).unwrap();
+    assert_eq!(pending_intents(), 1);
+    let placement = PresentationAppendPlacement {
+        device: 0,
+        inode: 0,
+        tail_offset: 0,
+        encoded_bytes: 1,
+        encoded_sha256: [0; 32],
+    };
+    let observation = store.observes_presentation_append_suffix("source", &placement);
+    let pending_after_observation = pending_intents();
+    let raw_after_observation = fs::read(&raw).unwrap();
+    let db_after_observation = fs::read(&origins).unwrap();
+    let lease = store.acquire_conversation_lock("source").unwrap();
+    let recovered = store
+        .transcript_row_origins_locked("source", &rows)
+        .unwrap();
+    drop(lease);
+    let pending_after_recovery = pending_intents();
+    fs::remove_dir_all(store.root()).unwrap();
+
+    assert!(!observation.unwrap());
+    assert_eq!(pending_after_observation, 1);
+    assert_eq!(raw_after_observation, original_raw);
+    assert!(
+        db_after_observation == original_db,
+        "observation changed the origins database"
+    );
+    assert_eq!(pending_after_recovery, 0);
+    assert_eq!(recovered, original);
+}
+
 /// Missing or corrupt identity state is never repaired by assigning replacement
 /// IDs. Failure stays local: another conversation can still append and replay.
 #[test]
