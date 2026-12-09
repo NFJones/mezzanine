@@ -108,6 +108,30 @@ fn proposal(
         .unwrap()
 }
 
+/// One read reuses its checked header, but a later read checks changed bytes.
+#[test]
+fn replay_snapshot_validates_each_fresh_header_once() {
+    let fixture = Fixture::new();
+    let prepared = proposal(&fixture, &source(), None, "head");
+    fixture.store.publish_replay_epoch(&prepared).unwrap();
+    let read = || {
+        fixture
+            .store
+            .conversation_replay_snapshot("conversation-a", &[], |_| {
+                unreachable!("typed replay must use its own checkpoint")
+            })
+    };
+    let before = HEADER_VALIDATIONS.with(|count| count.get());
+    assert!(read().unwrap().replay.is_some());
+    assert_eq!(HEADER_VALIDATIONS.with(|count| count.get()) - before, 1);
+
+    let path = fixture.root.join("conversation-a").join(MANIFEST_NAME);
+    let mut corrupt = prepared.envelope.clone();
+    corrupt.sha256 = "0".repeat(64);
+    fs::write(path, encode(&corrupt).unwrap()).unwrap();
+    assert!(matches!(read(), Err(error) if error.to_string().contains("manifest integrity")));
+}
+
 /// Discovery describes the genuine archive count, independent of typed raw
 /// membership. It checks the exact header/receipt without adopting a new owner.
 /// A damaged authority must not fall through the legacy decoder or disappear.

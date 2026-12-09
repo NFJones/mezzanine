@@ -81,6 +81,11 @@ use payload::{Payload, bounded_read, digest, sync_directory};
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+thread_local! {
+    static HEADER_VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Uses the existing authority filename and its required-state metadata.
 const MANIFEST_NAME: &str = "compaction-epoch.json";
 /// Bounds metadata independently from referenced payload bytes.
@@ -1190,7 +1195,7 @@ impl AgentTranscriptStore {
         drop(bytes);
         let directory = self.root.join(conversation_id);
         envelope.verify_receipt(&directory)?;
-        let owner = envelope.restore(AgentContext::empty(), |reference| {
+        let owner = envelope.restore_from_validated_header(AgentContext::empty(), |reference| {
             payload::read(&directory, &reference)
         })?;
         let current = owner
@@ -1811,6 +1816,8 @@ impl Envelope {
 
     /// Verifies complete header integrity and expected-parent revision shape.
     fn validate(&self, conversation_id: &str) -> Result<()> {
+        #[cfg(test)]
+        HEADER_VALIDATIONS.with(|count| count.set(count.get() + 1));
         let manifest = &self.manifest;
         if let Some(origin) = &manifest.copy_origin {
             origin.validate(manifest)?;
@@ -1960,9 +1967,19 @@ impl Envelope {
     fn restore(
         &self,
         prefix: AgentContext,
-        mut resolve: impl FnMut(Payload) -> Result<String>,
+        resolve: impl FnMut(Payload) -> Result<String>,
     ) -> Result<ReplayEpochContext> {
         self.validate(&self.manifest.conversation_id)?;
+        self.restore_from_validated_header(prefix, resolve)
+    }
+
+    /// Resolves payloads and checks canonical replay against an unchanged
+    /// envelope whose complete header was validated in this operation.
+    fn restore_from_validated_header(
+        &self,
+        prefix: AgentContext,
+        mut resolve: impl FnMut(Payload) -> Result<String>,
+    ) -> Result<ReplayEpochContext> {
         let mut bytes = 0usize;
         let checkpoint = self
             .manifest
