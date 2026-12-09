@@ -358,6 +358,27 @@ fn saved_copy_preserves_archived_source_only_task_boundary() {
         .unwrap();
     let (snapshot, expected) = publish_partial_task_source(&fixture, &owner);
     assert_eq!(snapshot.covered_archive_frontier(), 3);
+    let content = "covered original task boundary";
+    let boundary = digest(content.as_bytes());
+    let read = || {
+        fixture
+            .store
+            .conversation_replay_snapshot("conversation-a", &[], |_| {
+                unreachable!("typed replay must use its own checkpoint")
+            })
+    };
+    let (snapshot, reads) = payload::count_reads(&boundary, read);
+    let snapshot = snapshot.unwrap().replay.unwrap();
+    assert_eq!(snapshot.copy_backing[&boundary], content);
+    assert_eq!(reads, 1, "source-only dependency should be read once");
+
+    let path = fixture
+        .root
+        .join("conversation-a/epoch-payloads")
+        .join(&boundary);
+    fs::write(&path, vec![b'x'; content.len()]).unwrap();
+    assert!(matches!(read(), Err(error) if error.to_string().contains("payload integrity")));
+    fs::write(&path, content).unwrap();
     fixture
         .store
         .fork("conversation-a", "archived-boundary-child", 123)

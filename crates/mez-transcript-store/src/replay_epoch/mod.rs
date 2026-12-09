@@ -1193,7 +1193,14 @@ impl AgentTranscriptStore {
         let owner = envelope.restore(AgentContext::empty(), |reference| {
             payload::read(&directory, &reference)
         })?;
-        envelope.verify_escrow_payloads(&directory)?;
+        let current = owner
+            .context()
+            .chronology()
+            .iter()
+            .skip(usize::from(owner.head().is_some()))
+            .map(|event| event.record().occurrence_id())
+            .collect();
+        let copy_backing = envelope.read_escrow_payloads(&directory, &current, true)?;
         if let Some(cut) = &envelope.manifest.archive_cut {
             cut.verify_archived(
                 self,
@@ -1219,15 +1226,7 @@ impl AgentTranscriptStore {
             pending_initial: false,
             checkpoint,
             escrow: envelope.manifest.source_escrow.clone(),
-            copy_backing: escrow::copy_backing(
-                envelope
-                    .manifest
-                    .source_escrow
-                    .as_deref()
-                    .unwrap_or_default(),
-                &owner,
-                |reference| payload::read(&directory, reference),
-            )?,
+            copy_backing,
             qualified_rows: BTreeSet::new(),
             arrivals: Vec::new(),
             committed_legacy_interruptions: BTreeSet::new(),
@@ -1738,11 +1737,16 @@ impl AgentTranscriptStore {
 }
 
 impl Envelope {
-    /// Unsettled audit references remain required until actual settlement can
-    /// retire them. Validate unique payloads without decoding old model history.
+    /// Verify escrow for callers that do not retain snapshot copy backing.
     fn verify_escrow_payloads(&self, directory: &std::path::Path) -> Result<()> {
-        let mut checked = BTreeSet::new();
-        let items = self.manifest.source_escrow.as_deref().unwrap_or_default();
+        if self
+            .manifest
+            .source_escrow
+            .as_ref()
+            .is_none_or(Vec::is_empty)
+        {
+            return Ok(());
+        }
         let mut current = BTreeSet::new();
         self.manifest
             .checkpoint
@@ -1753,24 +1757,48 @@ impl Envelope {
                 }
                 Ok::<_, TranscriptStoreError>(payload)
             })?;
-        let dependencies = if items.is_empty() {
-            Vec::new()
-        } else {
-            escrow::copy_selection(items, &current)?
-        };
+        self.read_escrow_payloads(directory, &current, false)?;
+        Ok(())
+    }
+
+    /// Unsettled audit references remain required until actual settlement can
+    /// retire them. A snapshot also keeps checked copy-only dependencies from
+    /// this read, without resolving them again or adding them to model history.
+    fn read_escrow_payloads(
+        &self,
+        directory: &std::path::Path,
+        current: &BTreeSet<ContextBlockOccurrenceId>,
+        capture_copy_backing: bool,
+    ) -> Result<BTreeMap<String, String>> {
+        let items = self.manifest.source_escrow.as_deref().unwrap_or_default();
+        let mut backing = BTreeMap::new();
+        if items.is_empty() {
+            return Ok(backing);
+        }
+        let dependencies = escrow::copy_selection(items, current)?;
         let required = dependencies
             .iter()
             .map(|item| item.occurrence_id())
             .collect::<BTreeSet<_>>();
+        let keep = dependencies
+            .iter()
+            .filter(|item| capture_copy_backing && !current.contains(&item.occurrence_id()))
+            .map(|item| item.payload().sha256.as_str())
+            .collect::<BTreeSet<_>>();
+        let mut checked = BTreeSet::new();
         for item in items
             .iter()
             .filter(|item| !item.is_archived() || required.contains(&item.occurrence_id()))
         {
-            if checked.insert(&item.payload().sha256) {
-                payload::read(directory, item.payload())?;
+            let reference = item.payload();
+            if checked.insert((&reference.sha256, reference.bytes)) {
+                let content = payload::read(directory, reference)?;
+                if keep.contains(reference.sha256.as_str()) {
+                    backing.insert(reference.sha256.clone(), content);
+                }
             }
         }
-        Ok(())
+        Ok(backing)
     }
 
     /// Checks the exact immutable source/proposal receipt without resolving

@@ -85,6 +85,14 @@ pub(super) fn bounded_read(path: &Path, limit: u64) -> Result<Vec<u8>> {
 /// Resolves a single checked reference, never a lifetime archive scan.
 pub(super) fn read(directory: &Path, reference: &Payload) -> Result<String> {
     reference.validate_format()?;
+    #[cfg(test)]
+    READ_PROBE.with(|probe| {
+        if let Some((hash, reads)) = probe.borrow_mut().as_mut()
+            && *hash == reference.sha256
+        {
+            *reads += 1;
+        }
+    });
     let bytes = bounded_read(
         &directory.join("epoch-payloads").join(&reference.sha256),
         reference.bytes as u64,
@@ -92,6 +100,21 @@ pub(super) fn read(directory: &Path, reference: &Payload) -> Result<String> {
     .map_err(|error| error.with_context("required replay epoch payload unavailable"))?;
     reference.validate(&bytes)?;
     String::from_utf8(bytes).map_err(|_| invalid("required payload is not UTF-8"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static READ_PROBE: std::cell::RefCell<Option<(String, usize)>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+#[cfg(test)]
+pub(super) fn count_reads<T>(hash: &str, read: impl FnOnce() -> T) -> (T, usize) {
+    READ_PROBE.with(|probe| assert!(probe.replace(Some((hash.to_owned(), 0))).is_none()));
+    let result = read();
+    let (_, count) = READ_PROBE.with(|probe| probe.take().unwrap());
+    (result, count)
 }
 
 /// Publishes/reuses exact bytes then syncs both file and directory. A retry of a
