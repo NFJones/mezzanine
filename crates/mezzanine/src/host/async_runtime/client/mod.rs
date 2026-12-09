@@ -63,6 +63,8 @@ pub(crate) use provider_service::prepare_audited_sibling;
 #[cfg(test)]
 pub(crate) use provider_service::reap_ordinary_external_worker_for_tests;
 #[cfg(test)]
+pub(super) use provider_service::run_agent_presentation_resize_worker;
+#[cfg(test)]
 pub use provider_service::run_async_agent_command_service;
 #[cfg(test)]
 pub use provider_service::run_async_agent_provider_service;

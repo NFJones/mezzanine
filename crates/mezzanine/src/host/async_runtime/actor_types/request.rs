@@ -1647,6 +1647,16 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
         /// Returns immutable worker input without reading presentation history.
         reply: oneshot::Sender<Result<Option<crate::runtime::RuntimeAgentPresentationResizeWork>>>,
     },
+    /// Takes at most one original metadata-only recovery for a pending resize.
+    ClaimResizePresentationIndexRecovery {
+        pane_id: String,
+        reply: oneshot::Sender<Option<crate::runtime::PresentationIndexRecoveryClaim>>,
+    },
+    /// Adopts a positive result only against its original retained batch.
+    AdoptResizePresentationIndexRecovery {
+        completion: crate::runtime::PresentationIndexRecoveryCompletion,
+        reply: oneshot::Sender<bool>,
+    },
     /// Atomically installs one worker-rendered streaming generation.
     ApplyStreamingSayProjection {
         /// Generation-stamped atomic candidate returned by the worker.
@@ -2150,6 +2160,8 @@ impl AsyncRuntimeRequest {
             | Self::ClaimAgentSessionTitleTask { .. }
             | Self::TakeStreamingSayProjectionWork { .. }
             | Self::TakeAgentPresentationResizeWork { .. }
+            | Self::ClaimResizePresentationIndexRecovery { .. }
+            | Self::AdoptResizePresentationIndexRecovery { .. }
             | Self::ApplyStreamingSayProjection { .. }
             | Self::ApplyAgentPresentationResize { .. } => Family::Provider,
             #[cfg(test)]

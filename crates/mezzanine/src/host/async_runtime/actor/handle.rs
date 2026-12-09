@@ -2372,6 +2372,26 @@ impl AsyncRuntimeSessionHandle {
         .await?
     }
 
+    pub(in crate::host::async_runtime) async fn claim_resize_presentation_index_recovery(
+        &self,
+        pane_id: String,
+    ) -> Result<Option<crate::runtime::PresentationIndexRecoveryClaim>> {
+        self.request(
+            |reply| AsyncRuntimeRequest::ClaimResizePresentationIndexRecovery { pane_id, reply },
+        )
+        .await
+    }
+
+    pub(in crate::host::async_runtime) async fn adopt_resize_presentation_index_recovery(
+        &self,
+        completion: crate::runtime::PresentationIndexRecoveryCompletion,
+    ) -> Result<bool> {
+        self.request(
+            |reply| AsyncRuntimeRequest::AdoptResizePresentationIndexRecovery { completion, reply },
+        )
+        .await
+    }
+
     /// Applies a projection only while its captured generation is current.
     /// Returns screen-change/redraw intent, not acceptance: accepted unchanged
     /// candidates and rejected candidates both return false.

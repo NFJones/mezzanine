@@ -4789,6 +4789,25 @@ impl AsyncRuntimeSessionActor {
                 let _ = reply.send(result);
                 false
             }
+            AsyncRuntimeRequest::ClaimResizePresentationIndexRecovery { pane_id, reply } => {
+                let _ = reply.send(
+                    self.service
+                        .claim_resize_presentation_index_recovery(&pane_id),
+                );
+                false
+            }
+            AsyncRuntimeRequest::AdoptResizePresentationIndexRecovery { completion, reply } => {
+                let adopted = self
+                    .service
+                    .adopt_resize_presentation_index_recovery(completion);
+                if adopted {
+                    // The settlement is final even if the bounded route cannot
+                    // take all resize dispatches yet. Keep those at their source.
+                    let _ = self.queue_fitting_deferred_service_side_effects();
+                }
+                let _ = reply.send(adopted);
+                false
+            }
             AsyncRuntimeRequest::ApplyStreamingSayProjection { result, reply } => {
                 let applied = self
                     .service

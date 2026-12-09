@@ -1446,18 +1446,13 @@ async fn dispatch_agent_provider_side_effects(
                 let handle = handle.clone();
                 spawn_owned_agent_provider_worker(workers, owners, None, async move {
                     sleep(Duration::from_millis(debounce_ms.max(1))).await;
-                    let Ok(Some(work)) = handle.take_agent_presentation_resize_work(pane_id).await
-                    else {
-                        return Ok(None);
-                    };
-                    let Ok(Ok(Some(result))) = tokio::task::spawn_blocking(move || {
-                        crate::runtime::RuntimeSessionService::build_agent_presentation_resize(work)
-                    })
-                    .await
-                    else {
-                        return Ok(None);
-                    };
-                    let _ = handle.apply_agent_presentation_resize(result).await;
+                    run_agent_presentation_resize_worker(
+                        &handle,
+                        pane_id,
+                        #[cfg(test)]
+                        None,
+                    )
+                    .await;
                     Ok(None)
                 });
             }
@@ -1465,6 +1460,52 @@ async fn dispatch_agent_provider_side_effects(
         }
     }
     Ok(())
+}
+
+/// Settles any qualified original batch before asking the actor for a fresh
+/// projection. The actor still checks every fence before capture and adoption.
+pub(in crate::host::async_runtime) async fn run_agent_presentation_resize_worker(
+    handle: &AsyncRuntimeSessionHandle,
+    pane_id: String,
+    #[cfg(test)] mut waiting: Option<tokio::sync::oneshot::Sender<()>>,
+) {
+    use crate::runtime::PresentationIndexRecoveryClaim;
+
+    while let Ok(Some(claim)) = handle
+        .claim_resize_presentation_index_recovery(pane_id.clone())
+        .await
+    {
+        match claim {
+            PresentationIndexRecoveryClaim::Busy(waiter) => {
+                #[cfg(test)]
+                if let Some(waiting) = waiting.take() {
+                    let _ = waiting.send(());
+                }
+                waiter.wait_for_release().await;
+            }
+            PresentationIndexRecoveryClaim::Ready(recovery) => {
+                if let Ok(Some(completion)) =
+                    tokio::task::spawn_blocking(move || recovery.execute()).await
+                {
+                    let _ = handle
+                        .adopt_resize_presentation_index_recovery(completion)
+                        .await;
+                }
+                break;
+            }
+        }
+    }
+    let Ok(Some(work)) = handle.take_agent_presentation_resize_work(pane_id).await else {
+        return;
+    };
+    let Ok(Ok(Some(result))) = tokio::task::spawn_blocking(move || {
+        crate::runtime::RuntimeSessionService::build_agent_presentation_resize(work)
+    })
+    .await
+    else {
+        return;
+    };
+    let _ = handle.apply_agent_presentation_resize(result).await;
 }
 
 /// Maps timeout and join failures into the command's ordinary terminal result.

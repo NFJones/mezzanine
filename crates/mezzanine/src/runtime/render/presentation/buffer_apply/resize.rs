@@ -8,6 +8,79 @@
 use super::*;
 
 impl RuntimeSessionService {
+    /// Claims metadata-only recovery for the original destination of a pending
+    /// visible resize. Capturing the work does not authorize reconstruction.
+    pub(crate) fn claim_resize_presentation_index_recovery(
+        &mut self,
+        pane_id: &str,
+    ) -> Option<crate::runtime::PresentationIndexRecoveryClaim> {
+        if self.presentation.mouse_resize_drag_active()
+            || !self
+                .presentation
+                .pending_agent_presentation_resize_sizes
+                .contains_key(pane_id)
+        {
+            return None;
+        }
+        let session = self.agent_shell_store().get(pane_id)?;
+        if session.ephemeral || session.visibility != AgentShellVisibility::Visible {
+            return None;
+        }
+        let conversation_id = session.session_id.clone();
+        let path = self
+            .persistence
+            .transcript_store()?
+            .presentation_path(&conversation_id)
+            .ok()?;
+        self.persistence
+            .claim_presentation_index_recovery(&conversation_id, &path)
+    }
+
+    /// Accepts only the original owner's positive settlement. Invalidates the
+    /// live projection cache only if the currently configured source matches.
+    pub(crate) fn adopt_resize_presentation_index_recovery(
+        &mut self,
+        completion: crate::runtime::PresentationIndexRecoveryCompletion,
+    ) -> bool {
+        let Some((conversation_id, path)) = self
+            .persistence
+            .adopt_presentation_index_recovery(completion)
+        else {
+            return false;
+        };
+        if self
+            .persistence
+            .transcript_store()
+            .and_then(|store| store.presentation_path(&conversation_id).ok())
+            .as_ref()
+            == Some(&path)
+        {
+            self.presentation
+                .invalidate_agent_presentation_replay_cache(&conversation_id);
+            if !self.persistence.has_failed_static_presentation_at(&path)
+                && !self
+                    .persistence
+                    .presentation_reconstruction_pending(&conversation_id)
+            {
+                let panes: Vec<_> = self
+                    .agent_shell_store()
+                    .sessions()
+                    .filter(|session| {
+                        session.session_id == conversation_id
+                            && !session.ephemeral
+                            && session.visibility == AgentShellVisibility::Visible
+                    })
+                    .map(|session| session.pane_id.clone())
+                    .collect();
+                for pane in panes {
+                    self.presentation
+                        .redispatch_pending_agent_presentation_resize(&pane);
+                }
+            }
+        }
+        true
+    }
+
     /// Captures the newest eligible resize generation without reading durable history.
     pub(crate) fn take_agent_presentation_resize_work(
         &mut self,
@@ -33,7 +106,6 @@ impl RuntimeSessionService {
         let conversation_id = agent_session.session_id.clone();
         let eligible = agent_session.visibility == AgentShellVisibility::Visible
             && !agent_session.ephemeral
-            && !self.ordinary_presentation_write_failed(pane_id)
             && self.agent_pane_screen(pane_id).is_some_and(|screen| {
                 screen.size() == size && !screen.normal_viewport_detached_from_history()
             })
@@ -56,9 +128,10 @@ impl RuntimeSessionService {
                 .remove(pane_id);
             return Ok(None);
         }
-        if self
-            .persistence
-            .presentation_reconstruction_pending(&conversation_id)
+        if self.ordinary_presentation_write_failed(pane_id)
+            || self
+                .persistence
+                .presentation_reconstruction_pending(&conversation_id)
             || self.persistence.has_failed_static_presentation_at(
                 &transcript_store.presentation_path(&conversation_id)?,
             )

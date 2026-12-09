@@ -432,7 +432,10 @@ mod unix_writer;
 pub(crate) use unix_writer::{UnixOriginStream, enable_unix_writer_credentials};
 mod persistence;
 pub use persistence::RuntimeObjectiveMirrorStatus;
-pub(crate) use persistence::{RuntimeObjectiveMirrorWork, RuntimePersistenceComponent};
+pub(crate) use persistence::{
+    PresentationIndexRecoveryClaim, PresentationIndexRecoveryCompletion,
+    RuntimeObjectiveMirrorWork, RuntimePersistenceComponent,
+};
 /// Exposes the processes module boundary.
 ///
 /// The nested module keeps its implementation details isolated while this

@@ -1533,6 +1533,379 @@ async fn assert_failed_presentation_batch_fences_live_resize(fault: Presentation
     }
 }
 
+/// Join the real resize worker against the actor. Refusal must keep custody,
+/// and merely calling the worker again must not retry an exhausted batch.
+#[tokio::test(flavor = "current_thread")]
+async fn async_presentation_batch_resize_settles_index_without_reappend() {
+    use crate::host::async_runtime::client::run_agent_presentation_resize_worker;
+
+    for repaired in [false, true] {
+        let root = std::env::temp_dir().join(format!(
+            "mez-resize-settle-{}",
+            crate::storage::token_usage::new_token_usage_event_id()
+        ));
+        let store = AgentTranscriptStore::new(root.clone());
+        let mut service = test_service_with_event_log();
+        service.set_agent_transcript_store(store.clone());
+        let conversation = service
+            .agent_shell_store_mut()
+            .enter_or_resume("%1")
+            .unwrap()
+            .session_id
+            .clone();
+        service
+            .append_agent_assistant_text_to_terminal_buffer("%1", "PREFIX")
+            .unwrap();
+        let tail = store.presentation_path(&conversation).unwrap();
+        let index = tail.with_file_name("presentation-index.tsv");
+        let obstruction = index.with_extension("tsv.pending");
+        let stale = std::fs::read(&index).unwrap();
+        std::fs::create_dir(&obstruction).unwrap();
+        service
+            .append_agent_assistant_text_to_terminal_buffer("%1", "RECOVEREDTAIL")
+            .unwrap();
+        let original = std::fs::read(&tail).unwrap();
+        assert!(service.ordinary_presentation_write_failed("%1"));
+        assert!(
+            service
+                .apply_pane_resize_completion_event("%1", Size::new(40, 24).unwrap())
+                .unwrap()
+        );
+        assert!(
+            service
+                .take_agent_presentation_resize_work("%1")
+                .unwrap()
+                .is_none()
+        );
+        let resized_lineage = service
+            .agent_pane_screen_lineage("%1", &conversation)
+            .unwrap();
+
+        let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
+            .build()
+            .unwrap();
+        let client = async {
+            if repaired {
+                std::fs::remove_dir(&obstruction).unwrap();
+            }
+            run_agent_presentation_resize_worker(&handle, "%1".into(), None).await;
+            if !repaired {
+                assert_eq!(std::fs::read(&index).unwrap(), stale);
+                std::fs::remove_dir(&obstruction).unwrap();
+            }
+            run_agent_presentation_resize_worker(&handle, "%1".into(), None).await;
+            handle.shutdown().await.unwrap();
+        };
+        let ((), mut exit) = tokio::join!(client, actor.run());
+        let actual = std::fs::read(&tail).unwrap();
+        let frontier = std::fs::read(&index).unwrap();
+        let durable = store.inspect_presentation(&conversation).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(actual, original);
+        assert_eq!(
+            frontier,
+            if repaired {
+                b"mez-presentation-frontier/1\t2\n".as_slice()
+            } else {
+                &stale
+            }
+        );
+        assert_eq!(
+            exit.service.ordinary_presentation_write_failed("%1"),
+            !repaired
+        );
+        assert_eq!(
+            exit.service
+                .failed_static_presentation_rows_for_tests()
+                .count(),
+            usize::from(!repaired)
+        );
+        let final_lineage = exit
+            .service
+            .agent_pane_screen_lineage("%1", &conversation)
+            .unwrap();
+        assert_eq!(final_lineage > resized_lineage, repaired);
+        assert_eq!(
+            durable
+                .iter()
+                .map(|row| row.source_text.as_deref())
+                .collect::<Vec<_>>(),
+            [Some("PREFIX"), Some("RECOVEREDTAIL")]
+        );
+        let visible = exit
+            .service
+            .agent_pane_screen("%1")
+            .unwrap()
+            .normal_content_lines()
+            .join("\n");
+        assert_eq!(visible.matches("RECOVEREDTAIL").count(), 1, "{visible}");
+        assert!(
+            exit.service
+                .take_agent_presentation_resize_work("%1")
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+/// A consumed resize dispatch waits for actual slot retirement, including
+/// when the preceding recovery is dropped without a durable result.
+#[tokio::test(flavor = "current_thread")]
+async fn async_presentation_batch_resize_waits_for_recovery_slot() {
+    use crate::host::async_runtime::client::run_agent_presentation_resize_worker;
+    use crate::runtime::PresentationIndexRecoveryClaim;
+
+    for complete_first in [false, true] {
+        let root = std::env::temp_dir().join(format!(
+            "mez-resize-contended-{}",
+            crate::storage::token_usage::new_token_usage_event_id()
+        ));
+        let store = AgentTranscriptStore::new(root.clone());
+        let mut service = test_service_with_event_log();
+        let primary = service
+            .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
+            .unwrap();
+        let second = service
+            .session_mut_for_tests()
+            .split_active_pane(&primary, SplitDirection::Vertical)
+            .unwrap();
+        service.set_agent_transcript_store(store.clone());
+        let panes = ["%1", second.as_str()];
+        let histories = panes.map(|pane| {
+            let conversation = service
+                .agent_shell_store_mut()
+                .enter_or_resume(pane)
+                .unwrap()
+                .session_id
+                .clone();
+            service
+                .append_agent_assistant_text_to_terminal_buffer(pane, "PREFIX")
+                .unwrap();
+            let tail = store.presentation_path(&conversation).unwrap();
+            let index = tail.with_file_name("presentation-index.tsv");
+            let obstruction = index.with_extension("tsv.pending");
+            std::fs::create_dir(&obstruction).unwrap();
+            service
+                .append_agent_assistant_text_to_terminal_buffer(pane, "RETAINEDTAIL")
+                .unwrap();
+            assert!(service.ordinary_presentation_write_failed(pane));
+            assert!(
+                service
+                    .apply_pane_resize_completion_event(pane, Size::new(32, 24).unwrap())
+                    .unwrap()
+            );
+            std::fs::remove_dir(&obstruction).unwrap();
+            let bytes = std::fs::read(&tail).unwrap();
+            let lineage = service
+                .agent_pane_screen_lineage(pane, &conversation)
+                .unwrap();
+            (conversation, tail, index, bytes, lineage)
+        });
+        let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
+            .build()
+            .unwrap();
+        let client = async {
+            let Some(PresentationIndexRecoveryClaim::Ready(first)) = handle
+                .claim_resize_presentation_index_recovery(panes[0].into())
+                .await
+                .unwrap()
+            else {
+                panic!("first pane did not reserve the recovery slot");
+            };
+            let (waiting, reached_slot) = tokio::sync::oneshot::channel();
+            let worker =
+                run_agent_presentation_resize_worker(&handle, panes[1].into(), Some(waiting));
+            let release = async {
+                reached_slot
+                    .await
+                    .expect("second pane must wait on the occupied slot");
+                assert_eq!(
+                    std::fs::read(&histories[1].2).unwrap(),
+                    b"mez-presentation-frontier/1\t1\n"
+                );
+                if complete_first {
+                    let completion = tokio::task::spawn_blocking(move || first.execute())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert!(
+                        handle
+                            .adopt_resize_presentation_index_recovery(completion)
+                            .await
+                            .unwrap()
+                    );
+                } else {
+                    drop(first);
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(worker, release);
+            })
+            .await
+            .unwrap();
+            // Running A's worker cannot repeat its already-issued attempt.
+            run_agent_presentation_resize_worker(&handle, panes[0].into(), None).await;
+            handle.shutdown().await.unwrap();
+        };
+        let ((), exit) = tokio::join!(client, actor.run());
+        for (i, (conversation, tail, index, bytes, lineage)) in histories.into_iter().enumerate() {
+            let settled = i == 1 || complete_first;
+            assert_eq!(std::fs::read(tail).unwrap(), bytes);
+            assert_eq!(
+                std::fs::read_to_string(index).unwrap(),
+                format!(
+                    "mez-presentation-frontier/1\t{}\n",
+                    if settled { 2 } else { 1 }
+                )
+            );
+            assert_eq!(
+                exit.service.ordinary_presentation_write_failed(panes[i]),
+                !settled
+            );
+            assert_eq!(
+                exit.service
+                    .agent_pane_screen_lineage(panes[i], &conversation)
+                    .unwrap()
+                    > lineage,
+                settled
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// Two pending resizes can share the same failed physical batch. Once one
+/// claim settles it, both panes need fresh projection work, not another write.
+#[tokio::test(flavor = "current_thread")]
+async fn async_presentation_batch_resize_wakes_shared_destination() {
+    use crate::host::async_runtime::client::run_agent_presentation_resize_worker;
+    use crate::runtime::PresentationIndexRecoveryClaim;
+
+    let root = std::env::temp_dir().join(format!(
+        "mez-resize-shared-{}",
+        crate::storage::token_usage::new_token_usage_event_id()
+    ));
+    let store = AgentTranscriptStore::new(root.clone());
+    let mut service = test_service_with_event_log();
+    let primary = service
+        .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
+        .unwrap();
+    let second = service
+        .session_mut_for_tests()
+        .split_active_pane(&primary, SplitDirection::Vertical)
+        .unwrap();
+    service.set_agent_transcript_store(store.clone());
+    let conversation = service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap()
+        .session_id
+        .clone();
+    service
+        .agent_shell_store_mut()
+        .enter_or_resume(second.as_str())
+        .unwrap();
+    service
+        .agent_shell_store_mut()
+        .bind_conversation(second.as_str(), &conversation, 0)
+        .unwrap();
+    service
+        .append_agent_assistant_text_to_terminal_buffer("%1", "PREFIX")
+        .unwrap();
+    let tail = store.presentation_path(&conversation).unwrap();
+    let index = tail.with_file_name("presentation-index.tsv");
+    let obstruction = index.with_extension("tsv.pending");
+    std::fs::create_dir(&obstruction).unwrap();
+    service
+        .append_agent_assistant_text_to_terminal_buffer("%1", "RETAINEDTAIL")
+        .unwrap();
+    std::fs::remove_dir(&obstruction).unwrap();
+    // Both live panes see the same history; only the first owns the failed row.
+    let screen = service.agent_pane_screen("%1").unwrap().clone();
+    service.set_agent_pane_screen(second.as_str(), &conversation, screen);
+    let panes = ["%1", second.as_str()];
+    let lineages = panes.map(|pane| {
+        assert!(
+            service
+                .apply_pane_resize_completion_event(pane, Size::new(32, 24).unwrap())
+                .unwrap()
+        );
+        service
+            .agent_pane_screen_lineage(pane, &conversation)
+            .unwrap()
+    });
+    let bytes = std::fs::read(&tail).unwrap();
+
+    let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
+        .build()
+        .unwrap();
+    let client = async {
+        let Some(PresentationIndexRecoveryClaim::Ready(first)) = handle
+            .claim_resize_presentation_index_recovery(panes[0].into())
+            .await
+            .unwrap()
+        else {
+            panic!("first pane did not reserve the recovery slot");
+        };
+        // Drain pre-existing dispatches so only adoption can queue the next ones.
+        handle
+            .drain_agent_provider_dispatch_side_effects(64)
+            .await
+            .unwrap();
+        run_agent_presentation_resize_worker(&handle, panes[1].into(), None).await;
+        assert_eq!(
+            std::fs::read(&index).unwrap(),
+            b"mez-presentation-frontier/1\t1\n"
+        );
+        let completion = tokio::task::spawn_blocking(move || first.execute())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            handle
+                .adopt_resize_presentation_index_recovery(completion)
+                .await
+                .unwrap()
+        );
+        let dispatches = handle
+            .drain_agent_provider_dispatch_side_effects(64)
+            .await
+            .unwrap();
+        let mut awakened = Vec::new();
+        for dispatch in dispatches {
+            if let RuntimeSideEffect::DispatchAgentPresentationResize { pane_id, .. } = dispatch {
+                run_agent_presentation_resize_worker(&handle, pane_id.clone(), None).await;
+                awakened.push(pane_id);
+            }
+        }
+        handle.shutdown().await.unwrap();
+        awakened
+    };
+    let (awakened, exit) = tokio::join!(client, actor.run());
+    let actual = std::fs::read(&tail).unwrap();
+    let frontier = std::fs::read(&index).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(awakened, panes);
+    assert_eq!(actual, bytes);
+    assert_eq!(frontier, b"mez-presentation-frontier/1\t2\n");
+    for (pane, lineage) in panes.into_iter().zip(lineages) {
+        assert!(
+            exit.service
+                .agent_pane_screen_lineage(pane, &conversation)
+                .unwrap()
+                > lineage
+        );
+        let text = exit
+            .service
+            .agent_pane_screen(pane)
+            .unwrap()
+            .normal_content_lines()
+            .join("\n");
+        assert_eq!(text.matches("RETAINEDTAIL").count(), 1, "{text}");
+    }
+}
+
 /// Verifies saved-session archival executes on the blocking persistence worker
 /// and returns a typed lifecycle completion through the actor event boundary.
 #[tokio::test(flavor = "current_thread")]

@@ -42,6 +42,9 @@ mod objective_mirrors;
 pub use objective_mirrors::RuntimeObjectiveMirrorStatus;
 pub(crate) use objective_mirrors::RuntimeObjectiveMirrorWork;
 mod static_presentation;
+pub(crate) use static_presentation::{
+    PresentationIndexRecoveryClaim, PresentationIndexRecoveryCompletion,
+};
 /// Exact settled-occurrence persistence ownership, separate from screen state.
 mod steering;
 mod stores;

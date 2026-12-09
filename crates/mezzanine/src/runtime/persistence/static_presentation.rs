@@ -28,8 +28,69 @@ struct RetainedWrite {
     failed_batch: Option<Arc<[u64]>>,
     /// Shared by all retained members of an index-stage failure only.
     pending_index: Option<PendingPresentationIndex>,
+    /// Only the first physical member can claim recovery, at most once.
+    index_recovery_issued: bool,
+    /// At most one resize worker waits for this batch's first attempt.
+    index_recovery_waiter: Weak<()>,
     /// Only unpublished preview reservations expire with the preview owner.
     preview: Option<Weak<()>>,
+}
+
+type RecoverySlot = tokio::sync::watch::Sender<()>;
+
+/// One eligible batch either owns the slot or waits for its current owner to drop.
+pub(crate) enum PresentationIndexRecoveryClaim {
+    Ready(Box<PresentationIndexRecovery>),
+    Busy(PresentationIndexRecoveryWait),
+}
+
+pub(crate) struct PresentationIndexRecoveryWait {
+    slot: tokio::sync::watch::Receiver<()>,
+    _registration: Arc<()>,
+}
+
+impl PresentationIndexRecoveryWait {
+    /// No values are sent; closing the channel signals actual slot retirement.
+    pub(crate) async fn wait_for_release(mut self) {
+        let _ = self.slot.changed().await;
+    }
+}
+
+/// Exact metadata-only work captured from the retained physical batch. Keeping
+/// the ticket alive also reserves the sole recovery slot, even during blocking I/O.
+pub(crate) struct PresentationIndexRecovery {
+    ticket: Arc<RecoverySlot>,
+    store: AgentTranscriptStore,
+    path: PathBuf,
+    attempts: Arc<[u64]>,
+    pending_index: PendingPresentationIndex,
+    entries: Vec<AgentPresentationEntry>,
+}
+
+/// Only the worker can construct a positive result after store settlement.
+pub(crate) struct PresentationIndexRecoveryCompletion {
+    ticket: Arc<RecoverySlot>,
+    path: PathBuf,
+    attempts: Arc<[u64]>,
+    pending_index: PendingPresentationIndex,
+}
+
+impl PresentationIndexRecovery {
+    pub(crate) fn execute(self) -> Option<PresentationIndexRecoveryCompletion> {
+        if !matches!(
+            self.store
+                .settle_presentation_index(&self.pending_index, &self.entries),
+            Ok(true)
+        ) {
+            return None;
+        }
+        Some(PresentationIndexRecoveryCompletion {
+            ticket: self.ticket,
+            path: self.path,
+            attempts: self.attempts,
+            pending_index: self.pending_index,
+        })
+    }
 }
 
 pub(super) struct StaticPresentationFailure {
@@ -41,6 +102,7 @@ pub(super) struct StaticPresentationFailure {
 pub(super) struct StaticPresentationWrites {
     rows: BTreeMap<u64, RetainedWrite>,
     bytes: usize,
+    index_recovery_ticket: Weak<RecoverySlot>,
     #[cfg(test)]
     row_limit: Option<usize>,
 }
@@ -93,6 +155,106 @@ impl StaticPresentationWrites {
 }
 
 impl RuntimePersistenceComponent {
+    /// Captures at most one batch and one bounded copy of its rows. A refused or
+    /// lost worker never retries this batch and never changes existing fences.
+    pub(crate) fn claim_presentation_index_recovery(
+        &mut self,
+        conversation_id: &str,
+        path: &std::path::Path,
+    ) -> Option<PresentationIndexRecoveryClaim> {
+        if self.presentation_reconstruction_pending(conversation_id) {
+            return None;
+        }
+        let retained = &mut self.static_presentation_writes;
+        let (&leader, write) = retained.rows.iter().find(|&(attempt, write)| {
+            !write.index_recovery_issued
+                && write.row.conversation_id == conversation_id
+                && write.path == path
+                && write.pending_index.is_some()
+                && write
+                    .failed_batch
+                    .as_deref()
+                    .and_then(|batch| batch.first())
+                    == Some(attempt)
+        })?;
+        if let Some(owner) = retained.index_recovery_ticket.upgrade() {
+            let leader = retained.rows.get_mut(&leader)?;
+            if leader.index_recovery_waiter.strong_count() != 0 {
+                return None;
+            }
+            let registration = Arc::new(());
+            leader.index_recovery_waiter = Arc::downgrade(&registration);
+            return Some(PresentationIndexRecoveryClaim::Busy(
+                PresentationIndexRecoveryWait {
+                    slot: owner.subscribe(),
+                    _registration: registration,
+                },
+            ));
+        }
+        let attempts = write.failed_batch.clone()?;
+        let pending_index = write.pending_index.clone()?;
+        let entries = attempts
+            .iter()
+            .map(|attempt| {
+                let member = retained.rows.get(attempt)?;
+                (member
+                    .failed_batch
+                    .as_ref()
+                    .is_some_and(|batch| Arc::ptr_eq(batch, &attempts))
+                    && member.pending_index.as_ref() == Some(&pending_index)
+                    && member.path == path
+                    && member.row.conversation_id == conversation_id)
+                    .then(|| member.row.clone())
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let ticket = Arc::new(tokio::sync::watch::channel(()).0);
+        let work = PresentationIndexRecovery {
+            ticket: ticket.clone(),
+            store: write.store.clone(),
+            path: path.to_path_buf(),
+            attempts,
+            pending_index,
+            entries,
+        };
+        retained.rows.get_mut(&leader)?.index_recovery_issued = true;
+        retained.index_recovery_ticket = Arc::downgrade(&ticket);
+        Some(PresentationIndexRecoveryClaim::Ready(Box::new(work)))
+    }
+
+    /// Retires only the original batch after the worker has published metadata.
+    /// Never clears the separate sticky screen flag or a peer/steering owner.
+    pub(crate) fn adopt_presentation_index_recovery(
+        &mut self,
+        completion: PresentationIndexRecoveryCompletion,
+    ) -> Option<(String, PathBuf)> {
+        let retained = &mut self.static_presentation_writes;
+        if !retained
+            .index_recovery_ticket
+            .ptr_eq(&Arc::downgrade(&completion.ticket))
+        {
+            return None;
+        }
+        let leader = retained.rows.get(completion.attempts.first()?)?;
+        if !leader.index_recovery_issued
+            || !completion.attempts.iter().all(|attempt| {
+                retained.rows.get(attempt).is_some_and(|write| {
+                    write
+                        .failed_batch
+                        .as_ref()
+                        .is_some_and(|batch| Arc::ptr_eq(batch, &completion.attempts))
+                        && write.pending_index.as_ref() == Some(&completion.pending_index)
+                        && write.path == completion.path
+                        && write.row.conversation_id == leader.row.conversation_id
+                })
+            })
+        {
+            return None;
+        }
+        let conversation_id = leader.row.conversation_id.clone();
+        retained.settle(&completion.attempts, None);
+        Some((conversation_id, completion.path))
+    }
+
     /// A failed static row makes its original log incomplete even if the
     /// screen that accepted it no longer exists. Compare the resolved path,
     /// not the store's configurable retention or compaction settings.
@@ -173,6 +335,8 @@ impl RuntimePersistenceComponent {
                 failure: None,
                 failed_batch: None,
                 pending_index: None,
+                index_recovery_issued: false,
+                index_recovery_waiter: Weak::new(),
                 preview,
             },
         );
