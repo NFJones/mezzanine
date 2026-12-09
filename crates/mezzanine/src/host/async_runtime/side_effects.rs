@@ -1672,7 +1672,11 @@ where
                                     entries: entry_count,
                                     stage: match &error {
                                         mez_transcript_store::store::PresentationAppendFailure::NotIssued(_) => crate::runtime::PresentationAppendFailureStage::NotIssued,
-                                        mez_transcript_store::store::PresentationAppendFailure::Uncertain(_) => crate::runtime::PresentationAppendFailureStage::Uncertain,
+                                        mez_transcript_store::store::PresentationAppendFailure::Uncertain { assigned: Some(range), .. } => crate::runtime::PresentationAppendFailureStage::UncertainWithAssignment {
+                                            first: *range.start(),
+                                            last: *range.end(),
+                                        },
+                                        mez_transcript_store::store::PresentationAppendFailure::Uncertain { assigned: None, .. } => crate::runtime::PresentationAppendFailureStage::Uncertain,
                                     },
                                     error: error.into_error().message().to_string(),
                                 },

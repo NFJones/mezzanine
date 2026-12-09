@@ -368,7 +368,7 @@ fn presentation_batch_classifies_failure_at_first_row_write() {
     ));
     assert!(matches!(
         uncertain,
-        Err(PresentationAppendFailure::Uncertain(_))
+        Err(PresentationAppendFailure::Uncertain { assigned: Some(range), .. }) if range == (1..=1)
     ));
     assert_eq!(written, vec![row.normalized_for_agent_log_wrap()]);
 }
@@ -476,12 +476,17 @@ fn presentation_compaction_refuses_replaced_append_tail() {
             );
         });
         let result = if batch {
-            store.append_presentation_many_observed(std::slice::from_ref(&row))
-        } else {
             store
-                .append_presentation(&row)
-                .map(|()| 0)
-                .map_err(PresentationAppendFailure::Uncertain)
+                .append_presentation_many_observed(std::slice::from_ref(&row))
+                .map_err(|failure| match failure {
+                    PresentationAppendFailure::Uncertain {
+                        assigned: Some(range),
+                        error,
+                    } if range == (1..=1) => error,
+                    other => panic!("expected uncertain batch with assigned sequence: {other:?}"),
+                })
+        } else {
+            store.append_presentation(&row).map(|()| 0)
         };
         let path = store.presentation_path("history").unwrap();
         let replacement_after = fs::read(&path).unwrap();
@@ -494,7 +499,7 @@ fn presentation_compaction_refuses_replaced_append_tail() {
         fs::remove_dir_all(root).unwrap();
 
         assert!(
-            matches!(result, Err(PresentationAppendFailure::Uncertain(_))),
+            matches!(&result, Err(error) if error.kind() == crate::TranscriptStoreErrorKind::Conflict),
             "batch={batch}: {result:?}"
         );
         assert_eq!(replacement_after, replacement);
@@ -542,8 +547,8 @@ fn presentation_compaction_late_conflict_retains_frame_and_witness() {
     fs::remove_dir_all(root).unwrap();
 
     assert!(
-        matches!(&result, Err(PresentationAppendFailure::Uncertain(error))
-        if error.kind() == crate::TranscriptStoreErrorKind::Conflict),
+        matches!(&result, Err(PresentationAppendFailure::Uncertain { assigned: Some(range), error })
+        if *range == (1..=1) && error.kind() == crate::TranscriptStoreErrorKind::Conflict),
         "{result:?}"
     );
     assert_eq!(replacement_after, replacement);
@@ -605,7 +610,7 @@ fn presentation_torn_batch_is_uncertain_without_erasing_the_written_prefix() {
 
     assert!(matches!(
         outcome,
-        Err(PresentationAppendFailure::Uncertain(_))
+        Err(PresentationAppendFailure::Uncertain { assigned: Some(range), .. }) if range == (1..=2)
     ));
     let mut expected = first
         .normalized_for_agent_log_wrap()
@@ -639,12 +644,12 @@ fn presentation_appends_preserve_a_torn_tail_with_an_index() {
         .tear_next_presentation_batch
         .store(true, Ordering::SeqCst);
     let failed = store.append_presentation_many_observed(&[
-        presentation("history", 2),
-        presentation("history", 3),
+        presentation("history", 200),
+        presentation("history", 300),
     ]);
     assert!(matches!(
         failed,
-        Err(PresentationAppendFailure::Uncertain(_))
+        Err(PresentationAppendFailure::Uncertain { assigned: Some(range), .. }) if range == (2..=3)
     ));
     let path = store.presentation_path("history").unwrap();
     let index = path.with_file_name("presentation-index.tsv");
@@ -702,7 +707,7 @@ fn presentation_replay_refuses_decodable_unterminated_row() {
     assert_eq!(recent_complete.unwrap(), complete);
     assert!(matches!(
         failure,
-        Err(PresentationAppendFailure::Uncertain(_))
+        Err(PresentationAppendFailure::Uncertain { assigned: Some(range), .. }) if range == (2..=2)
     ));
     assert!(!torn.ends_with(b"\n"));
     let body_start = torn.iter().rposition(|byte| *byte == b'\n').unwrap() + 1;
@@ -743,7 +748,7 @@ fn presentation_sequence_accounts_for_complete_rows_beyond_stale_index() {
     let failed = store.append_presentation_many_observed(std::slice::from_ref(&second));
     assert!(matches!(
         failed,
-        Err(PresentationAppendFailure::Uncertain(_))
+        Err(PresentationAppendFailure::Uncertain { assigned: Some(range), .. }) if range == (2..=2)
     ));
     assert_eq!(
         store.inspect_presentation("history").unwrap(),

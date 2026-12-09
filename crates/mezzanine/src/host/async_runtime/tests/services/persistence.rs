@@ -1431,6 +1431,14 @@ async fn assert_failed_presentation_batch_fences_live_resize(fault: Presentation
     assert_eq!(failures.len(), 1, "{failures:?}");
     assert_eq!(failures[0]["append_stage"], expected_stage);
     assert_eq!(failures[0]["entries"], 2);
+    assert_eq!(
+        failures[0]["assigned_sequences"],
+        if after_write {
+            serde_json::json!([2, 3])
+        } else {
+            serde_json::Value::Null
+        }
+    );
     if fault == PresentationWriteFault::DifferentStore {
         assert_eq!(
             failures[0]["error"],

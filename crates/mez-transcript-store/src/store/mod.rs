@@ -55,16 +55,23 @@ pub enum PresentationAppendFailure {
     /// prove that a previous attempt was unissued or that retry is appropriate.
     #[error("presentation batch not issued: {0}")]
     NotIssued(#[source] TranscriptStoreError),
-    /// Some or all bytes may be present. Do not retry without exact evidence.
-    #[error("presentation batch outcome uncertain: {0}")]
-    Uncertain(#[source] TranscriptStoreError),
+    /// Some or all bytes may be present. The range is evidence of assignment,
+    /// not of commit or authority to retry.
+    #[error("presentation batch outcome uncertain: {error}")]
+    Uncertain {
+        /// Inclusive range assigned to the encoded rows, absent if the worker
+        /// was lost without reporting its assignment.
+        assigned: Option<std::ops::RangeInclusive<u64>>,
+        #[source]
+        error: TranscriptStoreError,
+    },
 }
 
 impl PresentationAppendFailure {
     /// Preserves the original diagnostic for callers that do not recover writes.
     pub fn into_error(self) -> TranscriptStoreError {
         match self {
-            Self::NotIssued(error) | Self::Uncertain(error) => error,
+            Self::NotIssued(error) | Self::Uncertain { error, .. } => error,
         }
     }
 }
@@ -2633,9 +2640,10 @@ impl AgentTranscriptStore {
             sequence = entry.sequence.checked_add(1);
             normalized.push(entry);
         }
-        if normalized.is_empty() {
+        let (Some(first_normalized), Some(latest)) = (normalized.first(), normalized.last()) else {
             return Ok(0);
-        }
+        };
+        let assigned = first_normalized.sequence..=latest.sequence;
         self.ensure_session_dir(&first.conversation_id)?;
         let path = self.presentation_path_for(&first.conversation_id)?;
         let mut file = Self::open_presentation_tail_for_append(&path)?;
@@ -2655,15 +2663,15 @@ impl AgentTranscriptStore {
             }
             file.write_all(encoded.as_bytes())?;
             file.sync_all()?;
-            let latest = normalized.last().ok_or_else(|| {
-                TranscriptStoreError::invalid_state("presentation batch disappeared")
-            })?;
             self.write_presentation_index(&latest.conversation_id, latest.sequence)?;
             self.compact_presentation_tail_if_needed(&first.conversation_id, &path, &mut file)?;
             self.upsert_catalog_after_presentation(latest)?;
             Ok(encoded.len())
         })()
-        .map_err(PresentationAppendFailure::Uncertain)
+        .map_err(|error| PresentationAppendFailure::Uncertain {
+            assigned: Some(assigned),
+            error,
+        })
     }
 
     /// Appends a presentation batch on Tokio's blocking pool.
@@ -2685,10 +2693,11 @@ impl AgentTranscriptStore {
         let entries = entries.to_vec();
         tokio::task::spawn_blocking(move || store.append_presentation_many_observed(&entries))
             .await
-            .map_err(|error| {
-                PresentationAppendFailure::Uncertain(TranscriptStoreError::invalid_state(format!(
+            .map_err(|error| PresentationAppendFailure::Uncertain {
+                assigned: None,
+                error: TranscriptStoreError::invalid_state(format!(
                     "presentation persistence worker join failed: {error}"
-                )))
+                )),
             })?
     }
 

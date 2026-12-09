@@ -678,8 +678,15 @@ pub enum AsyncHookEvent {
 pub enum PresentationAppendFailureStage {
     /// No row write was attempted by this invocation.
     NotIssued,
-    /// The attempt may have changed durable storage.
+    /// The attempt may have changed durable storage, but no assignment was reported.
     Uncertain,
+    /// The attempt may have changed durable storage at this assigned range.
+    UncertainWithAssignment {
+        /// First assigned sequence, inclusive.
+        first: u64,
+        /// Last assigned sequence, inclusive.
+        last: u64,
+    },
 }
 
 impl PresentationAppendFailureStage {
@@ -687,7 +694,15 @@ impl PresentationAppendFailureStage {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::NotIssued => "not_issued",
-            Self::Uncertain => "uncertain",
+            Self::Uncertain | Self::UncertainWithAssignment { .. } => "uncertain",
+        }
+    }
+
+    /// Returns an assignment, not proof that any row was committed.
+    pub(crate) fn assigned_sequences(self) -> Option<[u64; 2]> {
+        match self {
+            Self::UncertainWithAssignment { first, last } => Some([first, last]),
+            Self::NotIssued | Self::Uncertain => None,
         }
     }
 }

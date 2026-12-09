@@ -446,6 +446,7 @@ impl RuntimeSessionService {
                     "state": "failed",
                     "entries": entries,
                     "append_stage": stage.as_str(),
+                    "assigned_sequences": stage.assigned_sequences(),
                     "error": error,
                 })
                 .to_string()
