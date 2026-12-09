@@ -686,6 +686,8 @@ pub enum PresentationAppendFailureStage {
         first: u64,
         /// Last assigned sequence, inclusive.
         last: u64,
+        /// Original store observation for the physical batch, not an individual row receipt.
+        placement: Option<mez_transcript_store::store::PresentationAppendPlacement>,
     },
 }
 
@@ -698,10 +700,12 @@ impl From<&mez_transcript_store::store::PresentationAppendFailure>
             PresentationAppendFailure::NotIssued(_) => Self::NotIssued,
             PresentationAppendFailure::Uncertain {
                 assigned: Some(range),
+                placement,
                 ..
             } => Self::UncertainWithAssignment {
                 first: *range.start(),
                 last: *range.end(),
+                placement: placement.as_deref().copied(),
             },
             PresentationAppendFailure::Uncertain { assigned: None, .. } => Self::Uncertain,
         }
@@ -720,7 +724,7 @@ impl PresentationAppendFailureStage {
     /// Returns an assignment, not proof that any row was committed.
     pub(crate) fn assigned_sequences(self) -> Option<[u64; 2]> {
         match self {
-            Self::UncertainWithAssignment { first, last } => Some([first, last]),
+            Self::UncertainWithAssignment { first, last, .. } => Some([first, last]),
             Self::NotIssued | Self::Uncertain => None,
         }
     }

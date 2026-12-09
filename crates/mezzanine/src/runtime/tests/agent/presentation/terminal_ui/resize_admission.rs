@@ -1006,6 +1006,68 @@ fn runtime_agent_resize_keeps_visible_output_after_synchronous_append_failure() 
     assert!(text.contains("LATERDURABLE"), "{text}");
 }
 
+/// The synchronous lane keeps the original write observation even when the
+/// row reached storage but the index could not be published.
+#[test]
+fn runtime_static_presentation_retains_synchronous_post_sync_placement() {
+    use crate::runtime::PresentationAppendFailureStage;
+    use mez_transcript_store::store::PresentationAppendPlacement;
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::MetadataExt;
+
+    let root = temp_root("static-presentation-post-sync");
+    let store = AgentTranscriptStore::new(root.clone());
+    let mut service = test_runtime_service();
+    service.set_agent_transcript_store(store.clone());
+    let conversation = service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap()
+        .session_id
+        .clone();
+    service
+        .append_agent_assistant_text_to_terminal_buffer("%1", "PREFIX")
+        .unwrap();
+    let path = store.presentation_path(&conversation).unwrap();
+    let prefix = fs::read(&path).unwrap();
+    let original = fs::metadata(&path).unwrap();
+    fs::create_dir(path.with_file_name("presentation-index.tsv.pending")).unwrap();
+    service
+        .append_agent_assistant_text_to_terminal_buffer("%1", "SYNCEDTAIL")
+        .unwrap();
+    let durable = store.inspect_presentation(&conversation).unwrap();
+    let bytes = fs::read(&path).unwrap();
+    let appended = bytes.strip_prefix(prefix.as_slice()).unwrap();
+    let retained: Vec<_> = service
+        .persistence
+        .failed_static_presentation_rows_for_tests()
+        .map(|(row, path, stage)| (row.clone(), path.to_path_buf(), stage))
+        .collect();
+    drop(service);
+    fs::remove_dir_all(root).unwrap();
+
+    assert_eq!(durable.len(), 2);
+    assert_eq!(durable[1].source_text.as_deref(), Some("SYNCEDTAIL"));
+    assert_eq!(retained.len(), 1);
+    let (row, destination, stage) = &retained[0];
+    assert_eq!(row.source_text.as_deref(), Some("SYNCEDTAIL"));
+    assert_eq!(destination, &path);
+    assert_eq!(
+        *stage,
+        PresentationAppendFailureStage::UncertainWithAssignment {
+            first: 2,
+            last: 2,
+            placement: Some(PresentationAppendPlacement {
+                device: original.dev(),
+                inode: original.ino(),
+                tail_offset: original.len(),
+                encoded_bytes: appended.len(),
+                encoded_sha256: Sha256::digest(appended).into(),
+            }),
+        },
+    );
+}
+
 /// A refused reservation must not install output. A failed install must return
 /// its reservation so the next accepted row can still be persisted.
 #[test]

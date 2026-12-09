@@ -51,7 +51,7 @@ pub(super) struct ReconciledRawTranscript {
 /// Placement observed on the original append descriptor immediately before writing.
 /// This is not proof of durability, file identity across reopen, or retry safety.
 /// Compaction may have moved the bytes by the time a failure is reported.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PresentationAppendPlacement {
     /// Device number of the original descriptor.
     pub device: u64,

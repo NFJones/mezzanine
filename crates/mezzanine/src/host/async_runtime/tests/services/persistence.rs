@@ -1291,6 +1291,9 @@ enum PresentationWriteFault {
 }
 
 async fn assert_failed_presentation_batch_fences_live_resize(fault: PresentationWriteFault) {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::MetadataExt;
+
     let after_write = fault == PresentationWriteFault::AfterWrite;
     let root = std::env::temp_dir().join(format!(
         "mez-presentation-failure-{}",
@@ -1311,6 +1314,7 @@ async fn assert_failed_presentation_batch_fences_live_resize(fault: Presentation
         .unwrap();
     let path = store.presentation_path(&conversation).unwrap();
     let prefix_bytes = std::fs::read(&path).unwrap();
+    let original_metadata = std::fs::metadata(&path).unwrap();
     let other_store = AgentTranscriptStore::new(root.join("other-store"));
     let other_path = other_store.presentation_path(&conversation).unwrap();
     let backup = root.join("prefix-backup");
@@ -1432,9 +1436,19 @@ async fn assert_failed_presentation_batch_fences_live_resize(fault: Presentation
     assert_eq!(failures[0]["append_stage"], expected_stage);
     assert_eq!(failures[0]["entries"], 2);
     let expected_failure = if after_write {
+        let appended = original_bytes
+            .strip_prefix(prefix_bytes.as_slice())
+            .unwrap();
         crate::runtime::PresentationAppendFailureStage::UncertainWithAssignment {
             first: 2,
             last: 3,
+            placement: Some(mez_transcript_store::store::PresentationAppendPlacement {
+                device: original_metadata.dev(),
+                inode: original_metadata.ino(),
+                tail_offset: original_metadata.len(),
+                encoded_bytes: appended.len(),
+                encoded_sha256: Sha256::digest(appended).into(),
+            }),
         }
     } else {
         crate::runtime::PresentationAppendFailureStage::NotIssued
