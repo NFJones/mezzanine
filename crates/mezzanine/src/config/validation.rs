@@ -145,12 +145,23 @@ pub async fn persist_config_mutation_async(
 /// the owning module so callers receive typed results instead of relying
 /// on duplicated control-flow logic.
 pub fn compose_effective_config(layers: &[ConfigLayer]) -> Result<EffectiveConfig> {
+    compose_effective_config_with_validation(layers, |_, layer| {
+        validate_config_text(layer.format, &layer.text, layer.scope)
+    })
+}
+
+/// Builds the flat view, letting a caller retain validation artifacts for the
+/// same trusted layers. Pending-trust layers never enter this callback.
+pub(crate) fn compose_effective_config_with_validation(
+    layers: &[ConfigLayer],
+    mut validate: impl FnMut(usize, &ConfigLayer) -> ConfigValidation,
+) -> Result<EffectiveConfig> {
     let mut values = BTreeMap::new();
     let mut diagnostics = Vec::new();
     let mut applied_layers = Vec::new();
     let mut skipped_layers = Vec::new();
 
-    for layer in layers {
+    for (index, layer) in layers.iter().enumerate() {
         if layer.scope == ConfigScope::ProjectOverlay && !layer.trusted {
             diagnostics.push(ConfigDiagnostic {
                 path: layer
@@ -164,7 +175,7 @@ pub fn compose_effective_config(layers: &[ConfigLayer]) -> Result<EffectiveConfi
             continue;
         }
 
-        let validation = validate_config_text(layer.format, &layer.text, layer.scope);
+        let validation = validate(index, layer);
         if !validation.valid {
             return Err(MezError::config(format!(
                 "configuration layer `{}` is invalid: {}",

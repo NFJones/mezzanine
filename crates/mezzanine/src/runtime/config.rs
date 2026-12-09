@@ -63,6 +63,7 @@ pub(crate) use audit::runtime_audit_log_from_config;
 pub(super) use audit::{
     AuditOptionField, runtime_audit_config_present, runtime_validate_audit_options,
 };
+pub(super) use effective::prepare_overlay_config_views;
 pub use effective::runtime_effective_config_value;
 pub(crate) use external_editor::{
     EXTERNAL_EDITOR_MAX_CANDIDATES, RuntimeExternalEditorConfig,

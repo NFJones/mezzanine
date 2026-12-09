@@ -39,9 +39,10 @@ use super::{
 };
 use crate::runtime::config::{
     AuditOptionField, HookConfigStage, McpTransportFailure, PaneSpawnPolicy,
-    instruction_context_max_bytes_from_config, runtime_pane_spawn_directory_policy_from_config,
-    runtime_pane_spawn_view_policy_from_config, runtime_subagent_name_mode_from_config,
-    runtime_validate_audit_options, runtime_validate_mcp_transport,
+    instruction_context_max_bytes_from_config, prepare_overlay_config_views,
+    runtime_pane_spawn_directory_policy_from_config, runtime_pane_spawn_view_policy_from_config,
+    runtime_subagent_name_mode_from_config, runtime_validate_audit_options,
+    runtime_validate_mcp_transport,
 };
 use crate::runtime::{
     RuntimeAgentPersonalityProfile, RuntimeConfigAffectedSubsystems, RuntimePreparedConfigReload,
@@ -689,8 +690,7 @@ impl RuntimeSessionService {
         }
         // Prepare both views before publishing: the structured view also
         // validates pending-trust overlays that composition skips.
-        let effective = compose_effective_config(&layers)?;
-        let structured = runtime_effective_config_value(&layers)?;
+        let (effective, structured) = prepare_overlay_config_views(&layers)?;
         Ok(Some(PreparedProjectOverlay {
             layers,
             effective,

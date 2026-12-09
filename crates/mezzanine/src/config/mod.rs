@@ -118,7 +118,10 @@ pub(crate) use provider_models::{
     ProviderModelSyncUpdate, plan_provider_model_sync, plan_provider_model_sync_for_target,
     provider_model_reference_paths, unique_model_entry_key,
 };
-pub(crate) use validation::{validate_config_text_with_document, validate_current_config_file};
+pub(crate) use validation::{
+    compose_effective_config_with_validation, validate_config_text_with_document,
+    validate_current_config_file,
+};
 
 /// Reads the Tokio worker count from the migrated primary user configuration.
 ///
