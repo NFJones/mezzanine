@@ -30,6 +30,7 @@ async fn runtime_streaming_header_then_final_say_waits_for_runtime_settlement() 
         false,
         false,
         true,
+        false,
     )
     .await;
     streaming_progress_and_header_case_with_outcome(
@@ -38,6 +39,7 @@ async fn runtime_streaming_header_then_final_say_waits_for_runtime_settlement() 
         false,
         true,
         true,
+        false,
     )
     .await;
     streaming_progress_and_header_case_with_outcome(
@@ -45,6 +47,7 @@ async fn runtime_streaming_header_then_final_say_waits_for_runtime_settlement() 
         mez_agent::SayStatus::Final,
         true,
         true,
+        false,
         false,
     )
     .await;
@@ -415,8 +418,15 @@ async fn runtime_streaming_blocked_header_keeps_matching_siblings() {
 
 /// Exercises both action orders so persisted replay matches the live projection.
 async fn streaming_progress_and_header_case(header_first: bool, status: mez_agent::SayStatus) {
-    streaming_progress_and_header_case_with_outcome(header_first, status, false, false, false)
-        .await;
+    streaming_progress_and_header_case_with_outcome(
+        header_first,
+        status,
+        false,
+        false,
+        false,
+        false,
+    )
+    .await;
 }
 
 /// Exercises the blocked variant without changing the successful replay oracle.
@@ -426,8 +436,28 @@ async fn streaming_progress_and_header_case_with_blocked(
     blocked: bool,
     changed: bool,
 ) {
-    streaming_progress_and_header_case_with_outcome(header_first, status, blocked, changed, false)
-        .await;
+    streaming_progress_and_header_case_with_outcome(
+        header_first,
+        status,
+        blocked,
+        changed,
+        false,
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn runtime_streaming_settled_header_declines_when_only_final_fits() {
+    streaming_progress_and_header_case_with_outcome(
+        true,
+        mez_agent::SayStatus::Final,
+        false,
+        false,
+        true,
+        true,
+    )
+    .await;
 }
 
 /// Exercises the pending variant without treating a visible final say as durable.
@@ -437,6 +467,7 @@ async fn streaming_progress_and_header_case_with_outcome(
     blocked: bool,
     changed: bool,
     pending: bool,
+    refuse_group: bool,
 ) {
     let say_index = usize::from(header_first);
     let header_index = usize::from(!header_first);
@@ -465,6 +496,8 @@ async fn streaming_progress_and_header_case_with_outcome(
         "%1",
         TerminalScreen::new(Size::new(48, 12).unwrap(), 120).unwrap(),
     );
+    let baseline = service.agent_pane_screen("%1").unwrap().clone();
+    let durable_baseline = store.inspect_presentation(&conversation_id).unwrap();
     let say = mez_agent::AgentAction {
         id: "progress".to_string(),
         payload: mez_agent::AgentActionPayload::Say {
@@ -591,6 +624,83 @@ async fn streaming_progress_and_header_case_with_outcome(
             AgentTurnState::Completed
         },
     };
+    if refuse_group {
+        let original_final = service
+            .agent_pane_screen("%1")
+            .unwrap()
+            .normal_styled_content_lines()
+            .into_iter()
+            .find(|row| row.text.contains("searching now"))
+            .and_then(|row| row.presentation)
+            .expect("the preview carries the original final occurrence");
+        service
+            .persistence
+            .limit_static_presentation_rows_for_tests(1);
+        service
+            .reconcile_agent_streaming_say_completion("%1", &turn.turn_id, &execution)
+            .unwrap();
+        assert_eq!(
+            store.inspect_presentation(&conversation_id).unwrap(),
+            durable_baseline
+        );
+        assert_eq!(service.agent_pane_screen("%1").unwrap(), &baseline);
+        assert!(!service.agent_streaming_rationale_is_promoted("%1", &turn.turn_id));
+        assert!(!service.agent_streaming_say_action_is_promoted("%1", &turn.turn_id, say_index));
+        assert!(
+            !service
+                .settle_pending_final_say_preview("%1", &turn.turn_id, true)
+                .unwrap()
+        );
+        // Keep the one-slot limit. Each ordinary write must be able to use it.
+        service
+            .present_agent_response_actions_to_terminal_buffer("%1", &execution)
+            .unwrap();
+        assert!(
+            service
+                .append_agent_action_execution_text_to_terminal_buffer("%1", &search)
+                .unwrap()
+        );
+        let mut settled = execution;
+        settled.terminal_state = AgentTurnState::Completed;
+        assert_eq!(
+            service
+                .present_deferred_agent_say_actions_to_terminal_buffer("%1", &settled)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            service
+                .present_deferred_agent_say_actions_to_terminal_buffer("%1", &settled)
+                .unwrap(),
+            0
+        );
+        let entries = store.inspect_presentation(&conversation_id).unwrap();
+        let expected = [
+            "Look up matching query",
+            "web search: matching query",
+            "searching now",
+        ];
+        let sources = entries
+            .iter()
+            .filter_map(presentation_semantic_source)
+            .filter(|source| expected.contains(&source.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(sources, expected);
+        let final_entry = entries
+            .iter()
+            .find(|entry| entry.source_text.as_deref() == Some("searching now"))
+            .unwrap();
+        assert_eq!(final_entry.presentation.as_ref(), Some(&original_final));
+        let screen = service
+            .agent_pane_screen("%1")
+            .unwrap()
+            .normal_content_lines()
+            .join("\n");
+        for text in expected {
+            assert_eq!(screen.matches(text).count(), 1, "{screen}");
+        }
+        return;
+    }
     let transition = service
         .apply_agent_provider_completed_transition(
             &AgentId::opaque(turn.agent_id.clone()).unwrap(),

@@ -590,7 +590,7 @@ impl RuntimeSessionService {
                     Ok((index, source, projected))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let pending_final_preview = if !pending_finals.is_empty() {
+            let (mut pending_final_preview, ordered_screen) = if !pending_finals.is_empty() {
                 let context = presentation.projected_context.as_ref().ok_or_else(|| {
                     MezError::invalid_state("pending final render context is unavailable")
                 })?;
@@ -638,7 +638,7 @@ impl RuntimeSessionService {
                     None
                 };
                 let without_final_screen = Self::build_agent_streaming_say_projection(work)?.screen;
-                let Some(mut preview) = self.prepare_pending_final_say_preview(
+                let Some(preview) = self.prepare_pending_final_say_preview(
                     pane_id,
                     turn_id,
                     &presentation,
@@ -648,22 +648,18 @@ impl RuntimeSessionService {
                 else {
                     return self.decline_pending_final_say_preview(pane_id, &presentation);
                 };
-                if let Some(screen) = ordered_screen {
-                    preview.installed_lineage = self.update_agent_streaming_screen(
-                        pane_id,
-                        &presentation.conversation_id,
-                        screen,
-                    )?;
-                }
-                Some(preview)
+                (Some(preview), ordered_screen)
             } else {
-                None
+                (None, None)
             };
+            let mut prepared = Vec::new();
+            let mut components = Vec::new();
+            let mut headers = Vec::new();
             if let (Some(rationale), Some(projection)) = (
                 presentation.rationale.as_ref(),
                 presentation.projected_rationale.as_ref(),
             ) {
-                self.persist_activity_rationale_projection(
+                prepared.extend(self.prepare_activity_rationale_projection(
                     pane_id,
                     execution,
                     (
@@ -673,14 +669,12 @@ impl RuntimeSessionService {
                         rationale.entry.clone(),
                     ),
                     &rationale.text,
-                )?;
+                )?);
             }
             let mut promoted = std::collections::BTreeSet::new();
             if presentation.projected_rationale.is_some() {
                 promoted.insert(STREAMED_RATIONALE_PRESENTED_MARKER);
-                self.integration
-                    .runtime_metrics_mut()
-                    .record_agent_streaming_settled_component("rationale");
+                components.push("rationale");
             }
             // Persist in the projector's action-index order, not grouped by
             // component kind; replay must reproduce the installed screen.
@@ -702,36 +696,33 @@ impl RuntimeSessionService {
                     .into_iter()
                     .map(|wrapped| wrapped.line.display)
                     .collect::<Vec<_>>();
-                    self.persist_activity_action_projection(
-                        pane_id,
-                        execution,
-                        (
-                            index,
-                            crate::storage::transcript::activity::ActivityComponentKind::Header,
-                        ),
-                        (
-                            AgentTerminalPresentationStyle::Status
-                                .persistence_name()
-                                .to_string(),
-                            rendered_lines.clone(),
-                            Vec::new(),
-                            presentation
-                                .action_headers
-                                .get(&index)
-                                .and_then(|source| source.entry.clone()),
-                        ),
-                        (
-                            &static_header,
-                            AGENT_PRESENTATION_ACTION_HEADER_CONTENT_TYPE,
-                        ),
-                    )?;
-                    self.integration
-                        .runtime_metrics_mut()
-                        .record_agent_streaming_settled_component("header");
-                    self.presentation.agent_accepted_streaming_headers.insert(
-                        (pane_id.to_string(), turn_id.to_string(), action.id.clone()),
-                        static_header,
+                    prepared.extend(
+                        self.prepare_activity_action_projection(
+                            pane_id,
+                            execution,
+                            (
+                                index,
+                                crate::storage::transcript::activity::ActivityComponentKind::Header,
+                            ),
+                            (
+                                AgentTerminalPresentationStyle::Status
+                                    .persistence_name()
+                                    .to_string(),
+                                rendered_lines,
+                                Vec::new(),
+                                presentation
+                                    .action_headers
+                                    .get(&index)
+                                    .and_then(|source| source.entry.clone()),
+                            ),
+                            (
+                                &static_header,
+                                AGENT_PRESENTATION_ACTION_HEADER_CONTENT_TYPE,
+                            ),
+                        )?,
                     );
+                    components.push("header");
+                    headers.push((action.id.clone(), static_header));
                 } else if let Some(row) = current_projected_actions
                     .and_then(|rows| rows.iter().find(|row| row.action_index == index))
                     && let Some(source) = presentation.actions.get(&index)
@@ -744,7 +735,7 @@ impl RuntimeSessionService {
                     }) {
                         continue;
                     }
-                    self.persist_streamed_presentation(
+                    prepared.extend(self.prepare_streamed_presentation(
                         pane_id,
                         source.entry.clone(),
                         (
@@ -753,12 +744,43 @@ impl RuntimeSessionService {
                             row.copy_lines.clone(),
                         ),
                         Some((source.text.as_str(), source.content_type.as_str())),
-                    );
+                    ));
                     promoted.insert(index);
-                    self.integration
-                        .runtime_metrics_mut()
-                        .record_agent_streaming_settled_component("say");
+                    components.push("say");
                 }
+            }
+            // The deferred final's reservations count against this admission,
+            // but their writes still wait for runtime-visible work to settle.
+            if !self.install_streamed_presentation_group(
+                pane_id,
+                &presentation.conversation_id,
+                prepared,
+                |service| {
+                    if let Some(screen) = ordered_screen {
+                        let preview = pending_final_preview.as_mut().ok_or_else(|| {
+                            MezError::invalid_state("ordered final preview is unavailable")
+                        })?;
+                        preview.installed_lineage = service.update_agent_streaming_screen(
+                            pane_id,
+                            &presentation.conversation_id,
+                            screen,
+                        )?;
+                    }
+                    Ok(())
+                },
+            )? {
+                return self.decline_pending_final_say_preview(pane_id, &presentation);
+            }
+            for (action_id, header) in headers {
+                self.presentation.agent_accepted_streaming_headers.insert(
+                    (pane_id.to_string(), turn_id.to_string(), action_id),
+                    header,
+                );
+            }
+            for component in components {
+                self.integration
+                    .runtime_metrics_mut()
+                    .record_agent_streaming_settled_component(component);
             }
             self.presentation
                 .agent_promoted_streaming_say_actions
