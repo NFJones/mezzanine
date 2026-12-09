@@ -544,17 +544,29 @@ fn runtime_agent_resize_refuses_incomplete_history_after_screen_replacement() {
 /// prefix as authoritative, either before or after a failed worker settlement.
 #[test]
 fn runtime_same_conversation_resume_refuses_incomplete_ordinary_presentation() {
-    assert_resume_refuses_incomplete_ordinary_presentation(false);
+    assert_resume_refuses_incomplete_ordinary_presentation(false, false);
 }
 
 /// A different pane must not install the incomplete prefix either.
 #[test]
 fn runtime_other_pane_resume_refuses_incomplete_ordinary_presentation() {
-    assert_resume_refuses_incomplete_ordinary_presentation(true);
+    assert_resume_refuses_incomplete_ordinary_presentation(true, false);
 }
 
-fn assert_resume_refuses_incomplete_ordinary_presentation(other_pane: bool) {
-    for failed in [false, true] {
+/// Retained failure belongs to the log, not to the screen that accepted it.
+#[test]
+fn runtime_resume_refuses_incomplete_history_after_screen_replacement() {
+    assert_resume_refuses_incomplete_ordinary_presentation(false, true);
+    assert_resume_refuses_incomplete_ordinary_presentation(true, true);
+}
+
+fn assert_resume_refuses_incomplete_ordinary_presentation(other_pane: bool, replace_screen: bool) {
+    let failures: &[bool] = if replace_screen {
+        &[true]
+    } else {
+        &[false, true]
+    };
+    for &failed in failures {
         let root = temp_root("same-conversation-resume-presentation");
         let store = AgentTranscriptStore::new(root.clone());
         let mut service = test_runtime_service();
@@ -629,6 +641,15 @@ fn assert_resume_refuses_incomplete_ordinary_presentation(other_pane: bool) {
                 )
                 .unwrap();
         }
+        if replace_screen {
+            let size = service.agent_pane_screen("%1").unwrap().size();
+            service.set_agent_pane_screen(
+                "%1",
+                &conversation_id,
+                TerminalScreen::new(size, 10).unwrap(),
+            );
+            assert!(!service.ordinary_presentation_write_failed("%1"));
+        }
         let lineage = service.agent_pane_screen_lineage("%1", &conversation_id);
         let destination_before = service
             .agent_shell_store()
@@ -662,7 +683,11 @@ fn assert_resume_refuses_incomplete_ordinary_presentation(other_pane: bool) {
         );
         assert_eq!(destination_after, destination_before);
         assert_eq!(restored_lineage, lineage);
-        assert_eq!(text.matches("VISIBLETAIL").count(), 1, "{text}");
+        assert_eq!(
+            text.matches("VISIBLETAIL").count(),
+            usize::from(!replace_screen),
+            "{text}"
+        );
         assert_eq!(durable_count, 1);
     }
 }

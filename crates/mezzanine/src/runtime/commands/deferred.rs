@@ -1343,7 +1343,7 @@ impl RuntimeSessionService {
         // propagate; never replay a potentially partially applied command.
         let outcome = match outcome {
             RuntimeAgentCommandAsyncOutcome::DirectResume { store, read } => {
-                match self.validate_direct_resume_projection(&work.pane_id, &read) {
+                match self.validate_direct_resume_projection(&work.pane_id, &store, &read) {
                     Ok(()) => RuntimeAgentCommandAsyncOutcome::DirectResume { store, read },
                     Err(error) => RuntimeAgentCommandAsyncOutcome::Failed {
                         message: error.message().to_owned(),

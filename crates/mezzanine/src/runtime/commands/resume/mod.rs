@@ -580,6 +580,7 @@ impl RuntimeSessionService {
     pub(crate) fn validate_direct_resume_projection(
         &mut self,
         pane_id: &str,
+        store: &AgentTranscriptStore,
         read: &RuntimeDirectResumeRead,
     ) -> Result<()> {
         // A new pane binding does not make the target's durable prefix complete.
@@ -587,6 +588,9 @@ impl RuntimeSessionService {
             .persistence
             .presentation_write_pending(&read.conversation_id)
             || self.conversation_has_failed_presentation_write(&read.conversation_id)
+            || self.persistence.has_failed_static_presentation_at(
+                &store.presentation_path(&read.conversation_id)?,
+            )
         {
             return Err(MezError::invalid_state(
                 "cannot resume conversation with incomplete presentation history",
@@ -636,7 +640,7 @@ impl RuntimeSessionService {
         prepared_read: RuntimeDirectResumeRead,
         preserve_deferred_command: bool,
     ) -> Result<AgentShellCommandOutcome> {
-        self.validate_direct_resume_projection(pane_id, &prepared_read)?;
+        self.validate_direct_resume_projection(pane_id, &store, &prepared_read)?;
         let RuntimeDirectResumeRead {
             budget,
             transcript_position,
