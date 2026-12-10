@@ -2068,6 +2068,89 @@ fn assert_synchronous_post_sync_recovery(capture_before_failure: bool, pending_w
     );
 }
 
+#[test]
+fn runtime_memory_only_presentation_bypasses_durable_admission() {
+    let root = temp_root("memory-only-presentation-admission");
+    let store = AgentTranscriptStore::new(root.clone());
+    for ephemeral in [false, true] {
+        let mut service = test_runtime_service();
+        let initial_conversation = service
+            .agent_shell_store_mut()
+            .enter_or_resume("%1")
+            .unwrap()
+            .session_id
+            .clone();
+        let conversation = if ephemeral {
+            let id = "memory-only-presentation";
+            service.set_agent_transcript_store(store.clone());
+            service
+                .agent_shell_store_mut()
+                .bind_ephemeral_conversation_with_lineage_and_transcript_source(
+                    "%1", id, 0, None, None, 0,
+                )
+                .unwrap();
+            id.to_owned()
+        } else {
+            initial_conversation
+        };
+        assert_eq!(
+            service.agent_shell_store().get("%1").unwrap().ephemeral,
+            ephemeral
+        );
+        assert_eq!(
+            service.persistence.cloned_transcript_store().is_some(),
+            ephemeral
+        );
+        service.persistence.enable_transcript_adapter();
+        service
+            .persistence
+            .limit_static_presentation_rows_for_tests(0);
+        service
+            .append_agent_assistant_text_to_terminal_buffer("%1", "MEMORYONLY")
+            .unwrap();
+        let size = Size::new(40, 18).unwrap();
+        service
+            .apply_pane_resize_completion_event("%1", size)
+            .unwrap();
+        assert!(
+            service
+                .take_agent_presentation_resize_work("%1")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !service
+                .persistence
+                .presentation_reconstruction_pending(&conversation)
+        );
+        assert!(!service.ordinary_presentation_write_failed("%1"));
+        assert!(
+            !service
+                .drain_transcript_persistence_transition()
+                .side_effects
+                .iter()
+                .any(|effect| matches!(
+                    effect,
+                    RuntimeSideEffect::PersistPresentationEntries { .. }
+                ))
+        );
+        let screen = service.agent_pane_screen("%1").unwrap();
+        assert_eq!(screen.size(), size);
+        assert_eq!(
+            screen
+                .normal_content_lines()
+                .join("\n")
+                .matches("MEMORYONLY")
+                .count(),
+            1
+        );
+        assert!(!store.presentation_path(&conversation).unwrap().exists());
+    }
+    if root.exists() {
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
 /// A refused reservation must not install output. A failed install must return
 /// its reservation so the next accepted row can still be persisted.
 #[test]
