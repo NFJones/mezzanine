@@ -761,6 +761,63 @@ fn presentation_later_compaction_does_not_prove_partial_batch_settlement() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// Lifecycle copies preserve a readable prefix, not the missing batch member.
+#[test]
+fn presentation_framed_partial_batch_survives_fork_and_archive_restore() {
+    use crate::store::PresentationAppendFailure;
+    use std::sync::atomic::Ordering;
+
+    let root = temp_root("presentation-framed-partial-lifecycle");
+    let store = AgentTranscriptStore::new(root.clone());
+    store
+        .append(&entry("history", 1, TranscriptRole::User))
+        .unwrap();
+    let first = presentation("history", 1);
+    let batch = [presentation("history", 2), presentation("history", 3)];
+    store.append_presentation(&first).unwrap();
+    store
+        .stop_presentation_batch_after_first_row
+        .store(true, Ordering::SeqCst);
+    let failure = store.append_presentation_many_observed(&batch).unwrap_err();
+    let PresentationAppendFailure::Uncertain {
+        assigned: Some(assigned),
+        pending_index: None,
+        ..
+    } = failure
+    else {
+        panic!("expected framed partial batch without settlement evidence: {failure:?}");
+    };
+    assert_eq!(assigned, 2..=3);
+    let tail = store.presentation_path("history").unwrap();
+    let index = tail.with_file_name("presentation-index.tsv");
+    let partial_tail = fs::read(&tail).unwrap();
+    let stale_index = fs::read(&index).unwrap();
+    drop(store);
+
+    let reopened = AgentTranscriptStore::new(root.clone());
+    reopened.fork("history", "forked", 90).unwrap();
+    let expected = [first, batch[0].clone()];
+    let forked = expected.clone().map(|mut row| {
+        row.conversation_id = "forked".into();
+        row.created_at_unix_seconds = 90;
+        row
+    });
+    assert_eq!(reopened.inspect_presentation("forked").unwrap(), forked);
+    assert_eq!(fs::read(&tail).unwrap(), partial_tail);
+    assert_eq!(fs::read(&index).unwrap(), stale_index);
+
+    reopened.archive_session("history", 100).unwrap();
+    assert!(!tail.exists());
+    reopened.restore_archived_session("history").unwrap();
+    assert_eq!(fs::read(&tail).unwrap(), partial_tail);
+    assert_eq!(fs::read(&index).unwrap(), stale_index);
+    let (lease, restored, sequence) = reopened.lock_presentation_snapshot("history").unwrap();
+    assert_eq!(restored, expected);
+    assert_eq!(sequence, 2);
+    drop(lease);
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// A readable but stale index cannot authorize extending a torn tail.
 #[test]
 fn presentation_appends_preserve_a_torn_tail_with_an_index() {
