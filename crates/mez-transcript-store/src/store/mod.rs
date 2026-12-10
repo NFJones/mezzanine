@@ -3233,6 +3233,11 @@ impl AgentTranscriptStore {
                 })?;
         }
         let lock = self.acquire_conversation_lock(conversation_id)?;
+        if self.active_delete_pending(conversation_id)? {
+            return Err(TranscriptStoreError::conflict(
+                "presentation snapshot refused while active deletion is pending",
+            ));
+        }
         let entries = self.inspect_presentation_unlocked(conversation_id)?;
         let sequence = self
             .read_presentation_index(conversation_id)?

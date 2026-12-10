@@ -8068,6 +8068,11 @@ fn presentation_appends_refuse_unfinished_active_delete() {
 
     let single = store.append_presentation(&batch[0]);
     let multiple = store.append_presentation_many_observed(&batch);
+    let replay = store.lock_presentation_snapshot(cid);
+    assert!(
+        matches!(replay, Err(error) if error.kind() == crate::error::TranscriptStoreErrorKind::Conflict),
+        "an unfinished deletion must not supply an authoritative presentation snapshot"
+    );
     assert!(
         matches!(single, Err(error) if error.kind() == crate::error::TranscriptStoreErrorKind::Conflict)
     );
