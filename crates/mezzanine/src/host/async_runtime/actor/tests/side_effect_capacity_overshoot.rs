@@ -588,6 +588,54 @@ async fn committed_overshoot_is_bounded_and_reports_the_refusal() {
     assert!(actor.drain_timer_side_effects(8).unwrap().is_empty());
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn deferred_admission_reports_retained_suffix_without_replaying_input() {
+    use super::super::events::DeferredServiceAdmission;
+
+    let mut actor = inert_actor(1);
+    assert!(matches!(
+        actor.admit_deferred_service_prefix().unwrap(),
+        DeferredServiceAdmission::Drained(0)
+    ));
+    let capacity = actor.available_committed_side_effect_capacity();
+    let expected = (0..=capacity)
+        .map(|index| index.to_le_bytes().to_vec())
+        .collect::<Vec<_>>();
+    for bytes in &expected {
+        actor
+            .service
+            .queue_deferred_pane_input_for_tests(RuntimeSideEffect::WritePaneInput {
+                pane_id: "%1".into(),
+                bytes: bytes.clone(),
+            });
+    }
+    assert!(matches!(
+        actor.admit_deferred_service_prefix().unwrap(),
+        DeferredServiceAdmission::RetainedSuffix
+    ));
+    assert_eq!(actor.available_committed_side_effect_capacity(), 0);
+    let error = actor
+        .queue_deferred_pane_io_side_effects_from_service()
+        .unwrap_err();
+    assert_eq!(
+        error.message(),
+        "async runtime side-effect queue is full: accepted service source remains deferred consumed=1"
+    );
+    let mut observed = Vec::new();
+    for _ in 0..2 {
+        for effect in actor.drain_runtime_side_effects(expected.len()).unwrap() {
+            let RuntimeSideEffect::WritePaneInput { pane_id, bytes } = effect else {
+                panic!("unexpected effect: {effect:?}");
+            };
+            assert_eq!(pane_id, "%1");
+            observed.push(bytes);
+        }
+    }
+    assert_eq!(observed, expected);
+    assert!(actor.drain_runtime_side_effects(1).unwrap().is_empty());
+    assert!(!actor.service.deferred_service_dispatches_pending());
+}
+
 /// A surrendered raw transition cannot authorize retry merely because it held
 /// no durable record and its event reported zero application. The finite reserve
 /// is deliberately exhausted before both ordinary and provisional applied-event

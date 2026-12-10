@@ -17,6 +17,24 @@ use crate::runtime::AgentCompactionEvent;
 use crate::runtime::PaneProcessEvent;
 use crate::runtime::{ProviderFailureRecoveryDecision, decide_provider_failure_recovery};
 
+/// Result of a successful bounded transfer; a transfer error is separate.
+pub(super) enum DeferredServiceAdmission {
+    Drained(usize),
+    RetainedSuffix,
+}
+
+impl DeferredServiceAdmission {
+    pub(super) fn into_strict_result(self) -> Result<usize> {
+        match self {
+            Self::Drained(count) => Ok(count),
+            Self::RetainedSuffix => Err(MezError::invalid_state(format!(
+                "{}: accepted service source remains deferred consumed=1",
+                super::queue::SIDE_EFFECT_QUEUE_FULL_PREFIX
+            ))),
+        }
+    }
+}
+
 /// Annotates a side-effect queue failure with the number of events already
 /// applied in this batch.
 ///
@@ -1562,6 +1580,12 @@ impl AsyncRuntimeSessionActor {
     /// New request-transition effects remain strict producer work. Refusal here
     /// follows service mutation and explicitly forbids resubmitting that request.
     pub(super) fn queue_deferred_pane_io_side_effects_from_service(&mut self) -> Result<usize> {
+        self.admit_deferred_service_prefix()?.into_strict_result()
+    }
+
+    /// Distinguishes a suffix still owned by the service from errors during
+    /// admission. A retained suffix never authorizes resubmitting the request.
+    pub(super) fn admit_deferred_service_prefix(&mut self) -> Result<DeferredServiceAdmission> {
         let count = self.queue_fitting_deferred_service_side_effects()?;
         let count = count.saturating_add(self.queue_fitting_divider_resize_debounce()?);
         if self.service.deferred_service_dispatches_pending()
@@ -1570,12 +1594,9 @@ impl AsyncRuntimeSessionActor {
                 .next_divider_resize_debounce_request()
                 .is_some()
         {
-            return Err(MezError::invalid_state(format!(
-                "{}: accepted service source remains deferred consumed=1",
-                super::queue::SIDE_EFFECT_QUEUE_FULL_PREFIX
-            )));
+            return Ok(DeferredServiceAdmission::RetainedSuffix);
         }
-        Ok(count)
+        Ok(DeferredServiceAdmission::Drained(count))
     }
 
     /// Transfers a fitting service-owned prefix under the finite committed budget.
