@@ -935,13 +935,11 @@ impl AgentTranscriptStore {
     /// discovery and active replay must not expose the provisional payload.
     pub(super) fn active_delete_pending(&self, conversation_id: &str) -> Result<bool> {
         let path = archive_recovery_journal_path(self, conversation_id);
-        if !path.exists() {
-            return Ok(false);
-        }
-        let journal = read_archive_recovery_journal(self, &path)?;
         Ok(
-            journal.operation == ArchiveRecoveryOperation::DeleteActive
-                && !journal.delete_committed,
+            read_optional_archive_recovery_journal(self, &path)?.is_some_and(|journal| {
+                journal.operation == ArchiveRecoveryOperation::DeleteActive
+                    && !journal.delete_committed
+            }),
         )
     }
 
@@ -978,12 +976,11 @@ impl AgentTranscriptStore {
     /// recovery semantics until their own transaction completes.
     pub(super) fn retire_stale_active_delete_journal(&self, conversation_id: &str) -> Result<()> {
         let path = archive_recovery_journal_path(self, conversation_id);
-        if !path.is_file() {
+        let Some(journal) = read_optional_archive_recovery_journal(self, &path)? else {
             return Ok(());
-        }
-        let journal = read_archive_recovery_journal(self, &path)?;
+        };
         if journal.operation == ArchiveRecoveryOperation::DeleteActive && journal.delete_committed {
-            remove_if_exists(&path)?;
+            fs::remove_file(&path)?;
         }
         Ok(())
     }
@@ -1087,16 +1084,38 @@ fn archive_recovery_journal_path(store: &AgentTranscriptStore, conversation_id: 
     archive_recovery_directory(store).join(format!("{conversation_id}.json"))
 }
 
+/// An unexpected lookup or read error must not grant permission to write.
+fn read_optional_archive_recovery_journal(
+    store: &AgentTranscriptStore,
+    path: &Path,
+) -> Result<Option<ArchiveRecoveryJournal>> {
+    match read_archive_recovery_journal(store, path) {
+        Ok(journal) => Ok(Some(journal)),
+        Err(error) if error.io_kind() == Some(std::io::ErrorKind::NotFound) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 fn read_archive_recovery_journal(
     store: &AgentTranscriptStore,
     path: &Path,
 ) -> Result<ArchiveRecoveryJournal> {
-    let journal: ArchiveRecoveryJournal =
-        serde_json::from_slice(&fs::read(path)?).map_err(|error| {
-            TranscriptStoreError::invalid_args(format!(
-                "archive recovery journal decode failed: {error}"
-            ))
-        })?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(TranscriptStoreError::conflict(
+            "archive recovery journal must be a regular file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let journal: ArchiveRecoveryJournal = serde_json::from_slice(&bytes).map_err(|error| {
+        TranscriptStoreError::invalid_args(format!(
+            "archive recovery journal decode failed: {error}"
+        ))
+    })?;
     if journal.version != ARCHIVE_RECOVERY_VERSION {
         return Err(TranscriptStoreError::invalid_args(
             "unsupported archive recovery journal version",

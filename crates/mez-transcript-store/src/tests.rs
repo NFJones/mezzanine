@@ -8028,6 +8028,66 @@ fn presentation_only_recreation_survives_stale_delete_journal_replay() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// Public appends must not acknowledge rows that the original lifecycle owner
+/// will delete on recovery. The same ID becomes writable after recovery.
+#[test]
+fn presentation_appends_refuse_unfinished_active_delete() {
+    use crate::store::PresentationAppendFailure;
+
+    let root = temp_root("presentation-unfinished-active-delete");
+    let store = AgentTranscriptStore::new(root.clone());
+    let cid = "unfinished-delete";
+    store.append_presentation(&presentation(cid, 1)).unwrap();
+    let tail = store.presentation_path(cid).unwrap();
+    let index = tail.with_file_name("presentation-index.tsv");
+    let original_tail = fs::read(&tail).unwrap();
+    let original_index = fs::read(&index).unwrap();
+    let directory = root.join(".archive-recovery");
+    let batch = [presentation(cid, 2), presentation(cid, 3)];
+
+    // A non-directory parent makes lookup fail even for privileged test runs.
+    fs::write(&directory, b"not a directory").unwrap();
+    let single = store.append_presentation(&batch[0]);
+    let multiple = store.append_presentation_many_observed(&batch);
+    assert!(
+        matches!(single, Err(error) if error.io_kind() == Some(std::io::ErrorKind::NotADirectory))
+    );
+    assert!(
+        matches!(multiple, Err(PresentationAppendFailure::NotIssued(error)) if error.io_kind() == Some(std::io::ErrorKind::NotADirectory))
+    );
+    assert_eq!(fs::read(&tail).unwrap(), original_tail);
+    assert_eq!(fs::read(&index).unwrap(), original_index);
+    fs::remove_file(&directory).unwrap();
+
+    fs::create_dir_all(&directory).unwrap();
+    let journal = directory.join(format!("{cid}.json"));
+    let intent = format!(
+        "{{\"version\":1,\"conversation_id\":\"{cid}\",\"operation\":\"delete-active\",\"payload_layout\":\"directory\"}}"
+    );
+    fs::write(&journal, &intent).unwrap();
+
+    let single = store.append_presentation(&batch[0]);
+    let multiple = store.append_presentation_many_observed(&batch);
+    assert!(
+        matches!(single, Err(error) if error.kind() == crate::error::TranscriptStoreErrorKind::Conflict)
+    );
+    assert!(
+        matches!(multiple, Err(PresentationAppendFailure::NotIssued(error)) if error.kind() == crate::error::TranscriptStoreErrorKind::Conflict)
+    );
+    assert_eq!(fs::read(&tail).unwrap(), original_tail);
+    assert_eq!(fs::read(&index).unwrap(), original_index);
+    assert_eq!(fs::read_to_string(&journal).unwrap(), intent);
+
+    let reopened = AgentTranscriptStore::new(root.clone());
+    reopened.initialize(40).unwrap();
+    assert!(!tail.exists());
+    assert!(!journal.exists());
+    let replacement = presentation(cid, 1);
+    reopened.append_presentation(&replacement).unwrap();
+    assert_eq!(reopened.inspect_presentation(cid).unwrap(), [replacement]);
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// Verifies restore recovery finalizes an installed active payload by removing
 /// its matching archive pair, retaining objective metadata and a coherent
 /// active catalog row, and allowing the conversation to complete a later

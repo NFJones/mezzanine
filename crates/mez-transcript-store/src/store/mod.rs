@@ -2526,7 +2526,20 @@ impl AgentTranscriptStore {
     /// already-locked writer to preserve historical row order and numbering.
     pub fn append_presentation(&self, entry: &AgentPresentationEntry) -> Result<()> {
         let _conversation_lock = self.acquire_conversation_lock(&entry.conversation_id)?;
+        self.check_public_presentation_append_locked(&entry.conversation_id)?;
         self.append_presentation_locked(entry, true)
+    }
+
+    /// An unfinished active deletion (including fork compensation) still owns
+    /// this destination. Only the fork's already-locked private writer may
+    /// populate a provisional target behind that rollback journal.
+    fn check_public_presentation_append_locked(&self, conversation_id: &str) -> Result<()> {
+        if self.active_delete_pending(conversation_id)? {
+            return Err(TranscriptStoreError::conflict(
+                "presentation append refused while active deletion is pending",
+            ));
+        }
+        Ok(())
     }
 
     /// Uses the ordinary presentation append path under existing ownership.
@@ -2684,6 +2697,7 @@ impl AgentTranscriptStore {
             return Ok(0);
         };
         let _conversation_lock = self.acquire_conversation_lock(&first.conversation_id)?;
+        self.check_public_presentation_append_locked(&first.conversation_id)?;
         self.append_presentation_many_locked_observed(entries)
     }
 
