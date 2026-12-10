@@ -3304,6 +3304,9 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
                 if offers.len() != usize::from(expected) { return Err(format!("native candidate offers: expected {expected}, got {}", offers.len())); }
                 if let Some(action) = offers.first() {
                     if external {
+                        // Keep external-only settlement state out of the shared
+                        // adoption frame when the native fixture is polled.
+                        return Box::pin(async {
                         if search {
                             Box::pin(qualify_search_claim(&handle, &store, &turn, action)).await?;
                             return Ok(published);
@@ -3664,7 +3667,8 @@ async fn qualify_with_stdio(mode: CompletionCase, stdio_mcp: bool) {
                             )).await.map_err(|error| error.to_string())?;
                         }
                         run_fixture_bookkeeping(&handle, refuse_external_archive).await.map_err(|error| error.to_string())?;
-                        return Ok(published);
+                        Ok(published)
+                        }).await;
                     }
                     if mode == CompletionCase::NativeClaimRegression {
                         if !handle.reconcile_budget_activity(&turn).await.unwrap() {

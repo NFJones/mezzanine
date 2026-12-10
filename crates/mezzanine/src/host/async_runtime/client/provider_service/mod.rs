@@ -3561,7 +3561,7 @@ async fn reap_seeded_external_worker_for_tests(
     };
     // Bound even failure paths where supervised retirement cannot finish.
     let (result, served) = tokio::time::timeout(Duration::from_secs(12), async {
-        tokio::join!(exercise, serve)
+        tokio::join!(Box::pin(exercise), Box::pin(serve))
     })
     .await
     .map_err(|_| MezError::invalid_state("external worker and control exchange timed out"))?;
