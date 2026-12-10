@@ -618,11 +618,37 @@ mod tests {
             Some((true, Vec::new()))
         );
         assert_eq!(component.static_presentation_writes.bytes, 0);
-        let next = component
-            .reserve_static_presentation(store, 1, row)
+        let survivor = component
+            .reserve_static_presentation(store.clone(), 1, row.clone())
             .unwrap();
-        assert!(next > attempt);
-        component.cancel_static_presentation(next);
+        assert!(survivor > attempt);
+        component.publish_static_presentation(survivor).unwrap();
+        assert_eq!(component.take_transcript_effects().len(), 1);
+        let survivor_bytes = component.static_presentation_writes.bytes;
+        assert!(survivor_bytes > 0);
+
+        let cancelled = component
+            .reserve_static_presentation(store, 1, row.clone())
+            .unwrap();
+        assert!(component.static_presentation_writes.bytes > survivor_bytes);
+        component.cancel_static_presentation(cancelled);
+        assert_eq!(component.static_presentation_writes.bytes, survivor_bytes);
+        assert!(component.retains_in_flight_static_presentation_for_tests(survivor, &row, &path));
+        assert!(
+            !component
+                .static_presentation_writes
+                .retains_attempt(cancelled)
+        );
+        assert!(component.take_transcript_effects().is_empty());
+        assert_eq!(
+            component.finish_presentation_write(conversation, &path, &[cancelled], 1, None, None),
+            None
+        );
+        assert_eq!(component.static_presentation_writes.bytes, survivor_bytes);
+        assert_eq!(
+            component.finish_presentation_write(conversation, &path, &[survivor], 1, None, None),
+            Some((true, Vec::new()))
+        );
         assert_eq!(component.static_presentation_writes.bytes, 0);
     }
 }
