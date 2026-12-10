@@ -264,6 +264,16 @@ fn runtime_agent_resize_rejects_delayed_projection_after_store_rebind() {
 /// changing the live screen. Its acknowledgment must precede installation.
 #[test]
 fn runtime_agent_resize_rejects_delayed_projection_during_presentation_write() {
+    assert_resize_rejects_delayed_projection_after_presentation_only_write(true);
+}
+
+/// A synchronous append changes durable replay source without a callback.
+#[test]
+fn runtime_agent_resize_rejects_delayed_projection_after_sync_presentation_only_write() {
+    assert_resize_rejects_delayed_projection_after_presentation_only_write(false);
+}
+
+fn assert_resize_rejects_delayed_projection_after_presentation_only_write(adapter: bool) {
     use crate::runtime::render::PeerMessagePresentation;
 
     let root = temp_root("agent-resize-held-presentation-write");
@@ -311,7 +321,9 @@ fn runtime_agent_resize_rejects_delayed_projection_during_presentation_write() {
     let lineage = service.agent_pane_screen_lineage("%1", &cid);
     assert!(before.normal_content_lines().join("\n").contains("HELDROW"));
 
-    service.persistence.enable_transcript_adapter();
+    if adapter {
+        service.persistence.enable_transcript_adapter();
+    }
     service
         .persist_received_peer_message_presentation_only(
             "%1",
@@ -330,20 +342,35 @@ fn runtime_agent_resize_rejects_delayed_projection_during_presentation_write() {
     let effects = service
         .drain_transcript_persistence_transition()
         .side_effects;
-    let [
-        RuntimeSideEffect::PersistPresentationEntries {
-            path,
-            entries,
-            attempt,
-            ..
-        },
-    ] = effects.as_slice()
-    else {
-        panic!("expected one presentation effect");
+    let path = store.presentation_path(&cid).unwrap();
+    let completion = if adapter {
+        let [
+            RuntimeSideEffect::PersistPresentationEntries {
+                path: destination,
+                entries,
+                attempt,
+                ..
+            },
+        ] = effects.as_slice()
+        else {
+            panic!("expected one presentation effect");
+        };
+        assert_eq!(destination, &path);
+        assert_eq!(entries.len(), 1);
+        let bytes = store.append_presentation_many(entries).unwrap();
+        Some(crate::runtime::PersistenceEvent::PresentationCompleted {
+            conversation_id: cid.clone(),
+            path: path.clone(),
+            attempts: vec![*attempt],
+            entries: 1,
+            bytes,
+        })
+    } else {
+        assert!(effects.is_empty());
+        None
     };
-    assert_eq!(entries.len(), 1);
-    let bytes = store.append_presentation_many(entries).unwrap();
-    let tail = fs::read(path).unwrap();
+    assert_eq!(store.inspect_presentation(&cid).unwrap().len(), 2);
+    let tail = fs::read(&path).unwrap();
     assert_eq!(service.agent_pane_screen_lineage("%1", &cid), lineage);
     assert!(
         !service
@@ -352,26 +379,26 @@ fn runtime_agent_resize_rejects_delayed_projection_during_presentation_write() {
     );
     assert_eq!(service.agent_pane_screen("%1"), Some(&before));
     assert_eq!(service.agent_pane_screen_lineage("%1", &cid), lineage);
-    assert!(
+    let dispatches = if let Some(completion) = completion {
+        assert!(
+            service
+                .take_agent_presentation_resize_work("%1")
+                .unwrap()
+                .is_none()
+        );
         service
-            .take_agent_presentation_resize_work("%1")
+            .presentation
+            .take_agent_presentation_resize_dispatch_effects();
+        service
+            .apply_persistence_transition(completion)
             .unwrap()
-            .is_none()
-    );
-    service
-        .presentation
-        .take_agent_presentation_resize_dispatch_effects();
-
-    let transition = service
-        .apply_persistence_transition(crate::runtime::PersistenceEvent::PresentationCompleted {
-            conversation_id: cid.clone(),
-            path: path.clone(),
-            attempts: vec![*attempt],
-            entries: 1,
-            bytes,
-        })
-        .unwrap();
-    assert!(transition.side_effects.iter().any(|effect| matches!(effect,
+            .side_effects
+    } else {
+        service
+            .presentation
+            .take_agent_presentation_resize_dispatch_effects()
+    };
+    assert!(dispatches.iter().any(|effect| matches!(effect,
         RuntimeSideEffect::DispatchAgentPresentationResize { pane_id, .. } if pane_id == "%1"
     )));
     let work = service
@@ -397,7 +424,7 @@ fn runtime_agent_resize_rejects_delayed_projection_during_presentation_write() {
             .count(),
         1
     );
-    assert_eq!(fs::read(path).unwrap(), tail);
+    assert_eq!(fs::read(&path).unwrap(), tail);
     drop(service);
     fs::remove_dir_all(root).unwrap();
 }

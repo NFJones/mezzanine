@@ -1093,6 +1093,10 @@ impl RuntimeSessionService {
             self.persistence
                 .queue_presentation(store, path, None, entry)?;
         } else {
+            // There is no completion callback to invalidate a captured resize,
+            // and an append error does not prove the log was unchanged.
+            self.presentation
+                .invalidate_agent_presentation_replay_cache(conversation_id);
             store.append_presentation_many(std::slice::from_ref(&entry))?;
         }
         Ok(())
