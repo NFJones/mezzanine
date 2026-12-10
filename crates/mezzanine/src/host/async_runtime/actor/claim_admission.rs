@@ -207,7 +207,6 @@ mod tests {
     /// An actual retained input suffix after lease admission is local pressure,
     /// not an actor transport failure. Its original inputs still drain once.
     #[tokio::test(flavor = "current_thread")]
-    #[ignore = "9d7cbffb: enable with bounded retirement of the original refusal backing"]
     async fn provider_post_lease_retained_pressure_returns_no_dispatch() {
         run_completion_handoff(false, Some("retained_pressure"), HandoffSource::RuntimeOnly).await;
     }
@@ -1089,7 +1088,11 @@ mod tests {
                 )
             });
             if pressure_consumer_fault {
-                assert!(critical_after_claim.is_some());
+                assert_eq!(
+                    critical_after_claim.as_ref().unwrap().message(),
+                    "injected required refusal context consumer failure",
+                    "the separate required failure, not pressure alone, must set the fence"
+                );
                 assert_eq!(
                     refusal.as_ref().unwrap_err().message(),
                     refused_error.message(),

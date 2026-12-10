@@ -8,7 +8,8 @@
 //! admission work. Merely dropping a permit never releases original custody.
 
 use super::retirement::{
-    CompletionCapture, CompletionFailedBacking, CompletionMilestone, CompletionTranscriptTarget,
+    CompletionCapture, CompletionFailedBacking, CompletionGroup, CompletionMilestone,
+    CompletionTranscriptTarget,
 };
 use super::*;
 use crate::runtime::RuntimeAgentProviderDispatch;
@@ -20,6 +21,10 @@ use loop_restore::OwnLoopRestore;
 
 #[cfg(test)]
 mod tests;
+
+// Retain failed groups in place; never evict evidence to admit another refusal.
+// Until an exact retirement path discharges them, overflow stays fail-closed.
+const MAX_LOCAL_PRESSURE_REFUSALS: usize = 16;
 
 /// Actual actor boundary that withheld an otherwise prepared dispatch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +42,8 @@ pub(super) struct ProviderHandoffOwner {
     pub(super) original_snapshot:
         Option<crate::runtime::persistence::RuntimeCompletionCandidateWitness>,
     pub(super) rejection: Option<ProviderHandoffRejection>,
+    pub(super) local_pressure_reserved: bool,
+    pub(super) local_pressure_settled: bool,
     pub(super) settlement: CompletionMilestone,
     pub(super) context_consumers_open: bool,
     pub(super) task_disposition: Option<crate::runtime::agent::TerminalResultDisposition>,
@@ -918,6 +925,8 @@ impl RuntimeSessionService {
                 generation,
                 original_snapshot,
                 rejection: None,
+                local_pressure_reserved: false,
+                local_pressure_settled: false,
                 settlement: CompletionMilestone::NotEntered,
                 context_consumers_open: false,
                 task_disposition: None,
@@ -1074,10 +1083,27 @@ impl RuntimeSessionService {
         {
             return false;
         }
+        let reserve_local = rejection == ProviderHandoffRejection::AdmittedLeaseRetainedSuffix
+            && group.primary_failure.is_none()
+            && !self.completion_admission_is_inhibited()
+            && self
+                .agent
+                .completion_settlements
+                .groups
+                .values()
+                .filter(|group| {
+                    group
+                        .provider_handoff
+                        .as_ref()
+                        .is_some_and(|owner| owner.local_pressure_reserved)
+                })
+                .count()
+                < MAX_LOCAL_PRESSURE_REFUSALS;
         if let Some(group) = self.agent.completion_settlements.groups.get_mut(turn_id)
             && let Some(owner) = group.provider_handoff.as_mut()
         {
             owner.rejection = Some(rejection);
+            owner.local_pressure_reserved = reserve_local;
         }
         self.record_completion_required_failure(
             turn_id,
@@ -1087,6 +1113,58 @@ impl RuntimeSessionService {
             error,
         );
         true
+    }
+
+    /// A reservation alone cannot turn a failure into a no-dispatch result.
+    /// This check runs after the entire synchronous negative suffix closed.
+    pub(crate) fn accept_local_completion_provider_pressure(
+        &mut self,
+        permit: &CompletionProviderHandoff,
+    ) -> bool {
+        let turn_id = &permit.turn.turn_id;
+        // The reservation still holds provisional admission here. Only a
+        // sticky failure disqualifies this exact release of the provisional hold.
+        let qualified = self.provider_handoff_group_matches(permit)
+            && self.agent.completion_settlements.critical_failure.is_none()
+            && !self.agent_provider_task_is_owned(turn_id)
+            && self.agent_turn_ledger().turn(turn_id).is_some_and(|turn| {
+                permit.matches_turn(turn) && turn.state == AgentTurnState::Failed
+            })
+            && self
+                .agent
+                .completion_settlements
+                .groups
+                .get(turn_id)
+                .is_some_and(|group| {
+                    group.scope.is_none()
+                        && group.paint_revoked
+                        && group.task_result == CompletionMilestone::Accepted
+                        && group.scheduler == CompletionMilestone::Accepted
+                        && group.secondary_failures.is_empty()
+                        && group.failed_backing.as_ref().is_some_and(|backing| {
+                            backing.execution.as_ref().is_some()
+                                && backing.context.as_ref().is_some()
+                        })
+                        && group.provider_handoff.as_ref().is_some_and(|owner| {
+                            owner.local_pressure_reserved
+                                && !owner.local_pressure_settled
+                                && owner.source_frozen
+                                && owner.settlement == CompletionMilestone::Accepted
+                                && !owner.context_consumers_open
+                        })
+                });
+        if qualified
+            && let Some(owner) = self
+                .agent
+                .completion_settlements
+                .groups
+                .get_mut(turn_id)
+                .and_then(|group| group.provider_handoff.as_mut())
+        {
+            owner.local_pressure_settled = true;
+            return true;
+        }
+        false
     }
 
     /// A still-prepared permit is never negative cleanup authority.
@@ -1111,5 +1189,25 @@ impl RuntimeSessionService {
             .get(turn_id)
             .and_then(|group| group.provider_handoff.as_ref())
             .is_some_and(|owner| owner.rejection.is_some() && owner.context_consumers_open)
+    }
+}
+
+impl CompletionGroup {
+    /// A historical local pressure refusal is not a failure of a later pane
+    /// operation. A separately recorded required failure on that owner is.
+    pub(super) fn pane_scope_failure(&self) -> Option<&MezError> {
+        if self
+            .provider_handoff
+            .as_ref()
+            .is_some_and(|owner| owner.local_pressure_settled)
+        {
+            return self
+                .secondary_failures
+                .first()
+                .map(|failure| failure.error.as_ref());
+        }
+        self.primary_failure
+            .as_ref()
+            .map(|failure| failure.error.as_ref())
     }
 }

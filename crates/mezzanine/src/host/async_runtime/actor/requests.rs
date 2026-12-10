@@ -4165,13 +4165,26 @@ impl AsyncRuntimeSessionActor {
                         if let Err(error) =
                             deferred.and_then(DeferredServiceAdmission::into_strict_result)
                         {
-                            self.service.reject_completion_provider_queue(
+                            let rejected = self.service.reject_completion_provider_queue(
                                 &handoff,
                                 retained_suffix,
                                 &error,
                             );
-                            self.service
-                                .fail_configured_agent_provider_task(&turn_id, &error)?;
+                            let settlement = self
+                                .service
+                                .fail_configured_agent_provider_task(&turn_id, &error);
+                            if retained_suffix && rejected {
+                                if settlement.is_ok()
+                                    && self
+                                        .service
+                                        .accept_local_completion_provider_pressure(&handoff)
+                                {
+                                    return Ok(None);
+                                }
+                                self.service.fence_unsettled_provider_pressure(&error);
+                                return Err(error);
+                            }
+                            settlement?;
                             return Err(error);
                         }
                         if !self.service.accept_completion_provider_handoff(&handoff) {

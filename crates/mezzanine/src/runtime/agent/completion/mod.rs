@@ -260,6 +260,13 @@ impl RuntimeSessionService {
         &mut self,
         error: &MezError,
     ) {
+        self.fence_unsettled_provider_pressure(error);
+    }
+
+    /// Fallback for a refused handoff whose exact negative owner could not be
+    /// proven terminal. Keep a separately recorded required failure primary at
+    /// the shared fence; the original group still retains the pressure cause.
+    pub(crate) fn fence_unsettled_provider_pressure(&mut self, error: &MezError) {
         let settlements = &mut self.agent.completion_settlements;
         settlements.external_claim_refusal_owner = None;
         settlements

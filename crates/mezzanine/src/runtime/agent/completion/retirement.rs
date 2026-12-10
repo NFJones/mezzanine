@@ -490,24 +490,36 @@ impl RuntimeSessionService {
         ))
     }
 
-    /// Fences only NEW work after a required settlement failure. Already-issued
+    /// Fences only NEW work during a provisional local refusal or after a
+    /// required settlement failure. Already-issued
     /// result ingress, cancellation and reap must never call this admission gate.
-    /// Keeping existing admitted slots while refusing new ones bounds failed
-    /// completion ownership without creating a historical receipt store.
     pub(crate) fn completion_admission_is_inhibited(&self) -> bool {
-        self.agent.completion_settlements.critical_failure.is_some()
+        self.completion_admission_failure().is_some()
+    }
+
+    /// A provisional refusal holds admission without occupying the sticky
+    /// failure slot. A separate required failure always takes precedence here.
+    fn completion_admission_failure(&self) -> Option<&MezError> {
+        let settlements = &self.agent.completion_settlements;
+        settlements.critical_failure.as_deref().or_else(|| {
+            settlements.groups.values().find_map(|group| {
+                let owner = group.provider_handoff.as_ref()?;
+                if !owner.local_pressure_reserved || owner.local_pressure_settled {
+                    return None;
+                }
+                group
+                    .primary_failure
+                    .as_ref()
+                    .map(|failure| failure.error.as_ref())
+            })
+        })
     }
 
     /// Explicit admission returns the original required failure. Settlement
     /// pumps use the typed inhibition predicate instead: no new work is started,
     /// but an already-issued acknowledgment is not itself a failed operation.
     pub(crate) fn ensure_completion_admission_open(&self) -> Result<()> {
-        match self
-            .agent
-            .completion_settlements
-            .critical_failure
-            .as_deref()
-        {
+        match self.completion_admission_failure() {
             Some(error) => Err(error.clone()),
             None => Ok(()),
         }
@@ -738,6 +750,11 @@ impl RuntimeSessionService {
             attempt: attempt.map(str::to_string),
             error: cause.clone(),
         };
+        let reserved_pressure = stage == "provider_handoff_rejected"
+            && group
+                .provider_handoff
+                .as_ref()
+                .is_some_and(|owner| owner.local_pressure_reserved);
         if group.primary_failure.is_none() {
             group.primary_failure = Some(Box::new(failure));
         } else {
@@ -745,6 +762,9 @@ impl RuntimeSessionService {
         }
         if let Some(handoff) = group.handoff.as_mut() {
             handoff.witness = None;
+        }
+        if reserved_pressure {
+            return;
         }
         let settlements = &mut self.agent.completion_settlements;
         settlements.external_claim_refusal_owner = None;
@@ -1437,7 +1457,7 @@ impl RuntimeSessionService {
         {
             return false;
         }
-        if self.agent.completion_settlements.critical_failure.is_some() {
+        if self.completion_admission_is_inhibited() {
             return false;
         }
         if self
@@ -2172,8 +2192,8 @@ impl RuntimeSessionService {
                         .groups
                         .get(&owner.turn.turn_id)
                         .filter(|group| owner.matches(group))
-                        .and_then(|group| group.primary_failure.as_ref())
-                        .map(|failure| (*failure.error).clone())
+                        .and_then(|group| group.pane_scope_failure())
+                        .cloned()
                 });
             }
             let own_result = operation_error.clone().map_or(Ok(()), Err);
