@@ -1968,6 +1968,21 @@ async fn assert_failed_presentation_batch_fences_live_resize(fault: Presentation
 /// and merely calling the worker again must not retry an exhausted batch.
 #[tokio::test(flavor = "current_thread")]
 async fn async_presentation_batch_resize_settles_index_without_reappend() {
+    Box::pin(assert_presentation_batch_resize_settles_without_reappend(
+        false,
+    ))
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn async_presentation_batch_resize_settles_record_without_reappend() {
+    Box::pin(assert_presentation_batch_resize_settles_without_reappend(
+        true,
+    ))
+    .await;
+}
+
+async fn assert_presentation_batch_resize_settles_without_reappend(recorded: bool) {
     use crate::host::async_runtime::client::run_agent_presentation_resize_worker;
 
     for (coalesced, repaired) in [(false, false), (false, true), (true, false), (true, true)] {
@@ -1976,6 +1991,11 @@ async fn async_presentation_batch_resize_settles_index_without_reappend() {
             crate::storage::token_usage::new_token_usage_event_id()
         ));
         let store = AgentTranscriptStore::new(root.clone());
+        let store = if recorded {
+            store.with_recorded_presentation_for_tests()
+        } else {
+            store
+        };
         let mut service = test_service_with_event_log();
         service.set_agent_transcript_store(store.clone());
         let conversation = service
@@ -1990,6 +2010,7 @@ async fn async_presentation_batch_resize_settles_index_without_reappend() {
         let tail = store.presentation_path(&conversation).unwrap();
         let index = tail.with_file_name("presentation-index.tsv");
         let obstruction = index.with_extension("tsv.pending");
+        let pending_record = tail.with_file_name("presentation-append.pending");
         let stale = std::fs::read(&index).unwrap();
         std::fs::create_dir(&obstruction).unwrap();
         let markers: &[_] = if coalesced {
@@ -2050,6 +2071,7 @@ async fn async_presentation_batch_resize_settles_index_without_reappend() {
                 assert!(report.applied_events > 0);
             }
             assert_eq!(std::fs::read(&index).unwrap(), stale);
+            let retained_record = recorded.then(|| std::fs::read(&pending_record).unwrap());
             assert!(
                 handle
                     .take_agent_presentation_resize_work("%1".into())
@@ -2067,6 +2089,14 @@ async fn async_presentation_batch_resize_settles_index_without_reappend() {
                 std::fs::remove_dir(&obstruction).unwrap();
             }
             run_agent_presentation_resize_worker(&handle, "%1".into(), None).await;
+            if recorded && !repaired {
+                assert_eq!(
+                    std::fs::read(&pending_record).unwrap(),
+                    retained_record.unwrap()
+                );
+            } else {
+                assert!(!pending_record.exists());
+            }
             handle.shutdown().await.unwrap();
             original
         };

@@ -310,6 +310,9 @@ pub struct AgentTranscriptStore {
     /// One-shot failure after a row is written but before its file sync.
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fail_transcript_append_before_sync: Arc<AtomicBool>,
+    /// Selects the recorded writer for ordinary observed batches in fixtures.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) recorded_presentation_for_tests: bool,
     /// One-shot short presentation batch write in an owned test store.
     #[cfg(any(test, feature = "test-support"))]
     pub(super) tear_next_presentation_batch: Arc<AtomicBool>,

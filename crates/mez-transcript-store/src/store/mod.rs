@@ -976,6 +976,8 @@ impl AgentTranscriptStore {
             #[cfg(any(test, feature = "test-support"))]
             fail_transcript_append_before_sync: Arc::new(AtomicBool::new(false)),
             #[cfg(any(test, feature = "test-support"))]
+            recorded_presentation_for_tests: false,
+            #[cfg(any(test, feature = "test-support"))]
             tear_next_presentation_batch: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             stop_presentation_batch_after_first_row: Arc::new(AtomicBool::new(false)),
@@ -1044,6 +1046,7 @@ impl AgentTranscriptStore {
             fail_transcript_append_attempts: Arc::new(AtomicU8::new(0)),
             fail_transcript_append_after_first: Arc::new(AtomicBool::new(false)),
             fail_transcript_append_before_sync: Arc::new(AtomicBool::new(false)),
+            recorded_presentation_for_tests: false,
             tear_next_presentation_batch: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             stop_presentation_batch_after_first_row: Arc::new(AtomicBool::new(false)),
@@ -1163,6 +1166,13 @@ impl AgentTranscriptStore {
     pub fn fail_transcript_append_before_sync(&self) {
         self.fail_transcript_append_before_sync
             .store(true, Ordering::SeqCst);
+    }
+
+    /// Selects recorded ordinary batches on this test handle and its clones.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_recorded_presentation_for_tests(mut self) -> Self {
+        self.recorded_presentation_for_tests = true;
+        self
     }
 
     /// Injects one short write in the next presentation batch on this store.
@@ -2760,6 +2770,12 @@ impl AgentTranscriptStore {
         &self,
         entries: &[AgentPresentationEntry],
     ) -> std::result::Result<usize, PresentationAppendFailure> {
+        #[cfg(any(test, feature = "test-support"))]
+        if self.recorded_presentation_for_tests
+            && entries.iter().all(Self::ordinary_index_settlement_row)
+        {
+            return self.append_recorded_presentation_many_observed(entries);
+        }
         let Some(first) = entries.first() else {
             return Ok(0);
         };
