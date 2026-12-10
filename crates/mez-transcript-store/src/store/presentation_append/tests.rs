@@ -179,6 +179,116 @@ fn pending_record_preserves_original_history_across_store_operations() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// Each exact on-disk state converges to the same three rows. If metadata
+/// publication fails after the payload sync, the next recovery adds no bytes.
+#[test]
+fn pending_record_recovers_exact_suffix_once() {
+    let (bytes, prefix, batch) = record_bytes();
+    let framed = batch.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+    let complete = [&prefix[..], &batch[..]].concat();
+    for written in [0, framed, framed + 1, batch.len()] {
+        let root = crate::tests::temp_root("presentation-append-recovery");
+        let store = AgentTranscriptStore::new(root.clone());
+        let first = crate::tests::presentation("history", 7);
+        store.append_presentation(&first).unwrap();
+        let tail = store.presentation_path("history").unwrap();
+        let directory = tail.parent().unwrap();
+        let lease = store
+            .acquire_conversation_lock_without_recovery("history")
+            .unwrap();
+        let mut file = AgentTranscriptStore::open_presentation_tail_for_append(&tail).unwrap();
+        let mut record = AppendRecord::read(bytes.as_slice(), "history", [1; 16]).unwrap();
+        record.header.generation = ensure_tail_generation(&file).unwrap();
+        let published = PublishedRecord::publish(&root, directory, &record).unwrap();
+        let pending = published.path.clone();
+        let original_record = fs::read(&pending).unwrap();
+        file.write_all(&batch[..written]).unwrap();
+        file.sync_all().unwrap();
+        drop((published, file, lease, store));
+
+        let reopened = AgentTranscriptStore::new(root.clone());
+        if written == framed {
+            let obstruction = directory.join("presentation-index.tsv.pending");
+            fs::create_dir(&obstruction).unwrap();
+            assert!(
+                reopened
+                    .recover_pending_presentation_append("history")
+                    .is_err()
+            );
+            assert_eq!(fs::read(&tail).unwrap(), complete);
+            assert_eq!(fs::read(&pending).unwrap(), original_record);
+            fs::remove_dir(obstruction).unwrap();
+        }
+        assert!(
+            reopened
+                .recover_pending_presentation_append("history")
+                .unwrap()
+        );
+        assert!(
+            !reopened
+                .recover_pending_presentation_append("history")
+                .unwrap()
+        );
+        assert!(!pending.exists());
+        assert_eq!(fs::read(&tail).unwrap(), complete);
+        let (lease, rows, frontier) = reopened.lock_presentation_snapshot("history").unwrap();
+        assert_eq!(frontier, 9);
+        assert_eq!(
+            rows,
+            [
+                first,
+                crate::tests::presentation("history", 8),
+                crate::tests::presentation("history", 9)
+            ]
+        );
+        drop(lease);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn recovery_refuses_oversized_prefix_before_mutation() {
+    let (_, _, batch) = record_bytes();
+    let root = crate::tests::temp_root("presentation-recovery-prefix-limit");
+    let store = AgentTranscriptStore::new(root.clone())
+        .with_presentation_compaction_threshold(8 * 1024 * 1024)
+        .unwrap();
+    let mut row = crate::tests::presentation("history", 7);
+    row.source_text = Some("x".repeat(MAX_ENCODED_ROW_BYTES));
+    row.source_content_type = Some("text/plain; charset=utf-8".into());
+    store.append_presentation(&row).unwrap();
+    let tail = store.presentation_path("history").unwrap();
+    let directory = tail.parent().unwrap();
+    let index = directory.join("presentation-index.tsv");
+    let original_index = fs::read(&index).unwrap();
+    let prefix = fs::read(&tail).unwrap();
+    assert!(prefix.len() > MAX_ENCODED_ROW_BYTES + 1);
+    let lease = store
+        .acquire_conversation_lock_without_recovery("history")
+        .unwrap();
+    let file = AgentTranscriptStore::open_presentation_tail_for_append(&tail).unwrap();
+    let bytes = encode_record(&prefix, &batch);
+    let mut record = AppendRecord::read(bytes.as_slice(), "history", [1; 16]).unwrap();
+    record.header.generation = ensure_tail_generation(&file).unwrap();
+    let published = PublishedRecord::publish(&root, directory, &record).unwrap();
+    let pending = published.path.clone();
+    let original_record = fs::read(&pending).unwrap();
+    drop((published, file, lease, store));
+
+    let reopened = AgentTranscriptStore::new(root.clone());
+    let error = reopened
+        .recover_pending_presentation_append("history")
+        .unwrap_err();
+    assert!(
+        error.message().contains("exceeds encoded size bound"),
+        "{error}"
+    );
+    assert_eq!(fs::read(&tail).unwrap(), prefix);
+    assert_eq!(fs::read(&index).unwrap(), original_index);
+    assert_eq!(fs::read(&pending).unwrap(), original_record);
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn exact_prefix_distinguishes_absent_partial_complete_and_divergent() {
     let (bytes, prefix, batch) = record_bytes();

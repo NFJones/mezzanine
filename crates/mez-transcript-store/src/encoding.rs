@@ -279,7 +279,6 @@ impl AgentPresentationEntry {
 
     /// Parses the writer's current field layout without replay normalization.
     /// The record reader separately bounds the input and validates the row.
-    #[cfg(test)]
     pub(super) fn decode_append_record_row(line: &str) -> Result<Self> {
         let mut fields = line.splitn(15, '\t');
         if fields.next() != Some(AGENT_PRESENTATION_VERSION) || fields.count() != 13 {
@@ -288,6 +287,19 @@ impl AgentPresentationEntry {
             ));
         }
         Self::decode_fields(split_fields(line)?)
+    }
+
+    /// Parses a size-bounded recovery prefix row, including legacy layouts.
+    /// Unlike display replay, recovery refuses rows that require normalization.
+    pub(super) fn decode_append_recovery_prefix_row(line: &str) -> Result<Self> {
+        if line.splitn(15, '\t').count() > 14 {
+            return Err(TranscriptStoreError::invalid_args(
+                "invalid presentation recovery prefix row layout",
+            ));
+        }
+        let entry = Self::decode_fields(split_fields(line)?)?;
+        entry.validate()?;
+        Ok(entry)
     }
 
     fn decode_fields(fields: Vec<String>) -> Result<Self> {

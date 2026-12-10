@@ -4,16 +4,21 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+#[cfg(test)]
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+#[cfg(test)]
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::error::{Result, TranscriptStoreError};
 
 use super::{AgentPresentationEntry, AgentTranscriptStore};
 
+#[cfg(test)]
 mod tests;
 
 const VERSION: u8 = 1;
@@ -50,6 +55,7 @@ fn tail_generation(tail: &File) -> Result<Option<[u8; 16]>> {
 
 /// Called by the original writer under its conversation lease, never by a
 /// recovery reader. Sync the tail before publishing evidence that names it.
+#[cfg(test)]
 fn ensure_tail_generation(tail: &File) -> Result<[u8; 16]> {
     let generation = if let Some(generation) = tail_generation(tail)? {
         generation
@@ -75,7 +81,8 @@ fn ensure_tail_generation(tail: &File) -> Result<[u8; 16]> {
 }
 
 /// The exact encoded batch follows this header, without another encoding layer.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(deny_unknown_fields)]
 struct Header {
     version: u8,
@@ -91,6 +98,7 @@ struct Header {
 pub(super) struct AppendRecord {
     header: Header,
     batch: Vec<u8>,
+    last: AgentPresentationEntry,
 }
 
 /// A record selected within one open session directory. The lease belongs to
@@ -105,6 +113,7 @@ struct PublishedRecord {
 impl PublishedRecord {
     /// Publish an already checked image without overwriting an older owner.
     /// Both directory syncs are needed when the session directory is new.
+    #[cfg(test)]
     fn publish(root: &Path, directory: &Path, record: &AppendRecord) -> Result<Self> {
         let selected = OpenOptions::new()
             .read(true)
@@ -274,6 +283,7 @@ impl AppendRecord {
             TranscriptStoreError::invalid_state("presentation append record payload is not UTF-8")
         })?;
         let mut previous = header.prior_frontier;
+        let mut last = None;
         for (index, line) in text[..text.len() - 1].split('\n').enumerate() {
             if index >= MAX_ROWS {
                 return Err(TranscriptStoreError::invalid_state(
@@ -296,8 +306,16 @@ impl AppendRecord {
             }
             row.validate()?;
             previous = row.sequence;
+            last = Some(row);
         }
-        Ok(Self { header, batch })
+        let last = last.ok_or_else(|| {
+            TranscriptStoreError::invalid_state("presentation append record has no rows")
+        })?;
+        Ok(Self {
+            header,
+            batch,
+            last,
+        })
     }
 
     /// Compare the entire captured prefix and then the exact bytes issued so
@@ -342,5 +360,143 @@ impl AppendRecord {
             length if length == self.batch.len() => TailImage::Complete,
             bytes => TailImage::Partial { bytes },
         })
+    }
+}
+
+impl AgentTranscriptStore {
+    /// Settles one existing ordinary append record on its original active
+    /// cleartext tail. Returns false if no record exists. A conflict retains
+    /// the record; a successful repair does not acknowledge any runtime attempt.
+    /// This operation does not run compaction or recover provider/action work.
+    pub fn recover_pending_presentation_append(&self, conversation_id: &str) -> Result<bool> {
+        use std::io::{Seek, SeekFrom};
+
+        let _lease = self.acquire_conversation_lock_without_recovery(conversation_id)?;
+        let directory = self.session_dir_for(conversation_id)?;
+        let pending_path = directory.join("presentation-append.pending");
+        if !path_present(&pending_path)? {
+            return Ok(false);
+        }
+        if self.fork_target_recovery_artifacts_exist(conversation_id)?
+            || path_present(&self.presentation_compressed_path_for(conversation_id)?)?
+            || path_present(&self.presentation_compaction_witness_path_for(conversation_id)?)?
+            || path_present(&self.presentation_retiring_path_for(conversation_id)?)?
+        {
+            return Err(TranscriptStoreError::conflict(
+                "presentation append recovery has another lifecycle or compaction owner",
+            ));
+        }
+        let path = self.presentation_path_for(conversation_id)?;
+        // An exact partial record may end inside a row. Do not use the normal
+        // append opener, which correctly requires complete framing.
+        let mut tail = Self::open_checked_presentation_tail(
+            &path,
+            OpenOptions::new().read(true).append(true),
+        )?;
+        let (published, record) = PublishedRecord::reopen(&directory, conversation_id, &tail)?;
+        let length = tail.metadata()?.len();
+        if record.header.tail_offset > MAX_BATCH_BYTES as u64 {
+            return Err(TranscriptStoreError::conflict(
+                "presentation recovery prefix exceeds the cleartext bound",
+            ));
+        }
+        let written = match record.observe_tail(&mut tail, length)? {
+            TailImage::Absent => 0,
+            TailImage::Partial { bytes } => bytes,
+            TailImage::Complete => record.batch.len(),
+            TailImage::Divergent => {
+                return Err(TranscriptStoreError::conflict(
+                    "presentation recovery tail differs from the original append record",
+                ));
+            }
+        };
+        tail.seek(SeekFrom::Start(0))?;
+        let mut prefix = BufReader::new((&tail).take(record.header.tail_offset));
+        let prefix_sequence = recovery_prefix_frontier(&mut prefix, conversation_id)?;
+        if prefix.get_ref().limit() != 0 {
+            return Err(TranscriptStoreError::conflict(
+                "presentation recovery prefix shortened during verification",
+            ));
+        }
+        let index = self
+            .read_presentation_index(conversation_id)?
+            .map_or(0, |(n, _)| n);
+        let prior = record.header.prior_frontier;
+        let already_indexed = written == record.batch.len() && index == record.last.sequence;
+        if prefix_sequence > prior || (!already_indexed && index.max(prefix_sequence) != prior) {
+            return Err(TranscriptStoreError::conflict(
+                "presentation recovery frontier differs from the original append record",
+            ));
+        }
+        let catalog = super::catalog::record_for_mutation(self, conversation_id)?;
+        if catalog
+            .as_ref()
+            .is_some_and(|row| row.session.archived_at_unix_seconds.is_some())
+        {
+            return Err(TranscriptStoreError::conflict(
+                "presentation recovery destination is archived",
+            ));
+        }
+        Self::check_selected_presentation_tail(&path, &tail)?;
+        if tail.metadata()?.len() != length {
+            return Err(TranscriptStoreError::conflict(
+                "presentation recovery tail length changed",
+            ));
+        }
+        if written < record.batch.len() {
+            tail.write_all(&record.batch[written..])?;
+        }
+        tail.sync_all()?;
+        Self::check_selected_presentation_tail(&path, &tail)?;
+        if tail.metadata()?.len() != record.header.tail_offset + record.batch.len() as u64 {
+            return Err(TranscriptStoreError::conflict(
+                "presentation recovery tail length changed",
+            ));
+        }
+        self.write_presentation_index(conversation_id, record.last.sequence)?;
+        self.publish_presentation_catalog(&record.last, catalog)?;
+        Self::check_selected_presentation_tail(&path, &tail)?;
+        published.retire()?;
+        Ok(true)
+    }
+}
+
+/// Limit allocation before reading each line and avoid display normalization.
+fn recovery_prefix_frontier(mut prefix: impl BufRead, conversation_id: &str) -> Result<u64> {
+    let mut line = String::new();
+    let mut frontier = 0;
+    loop {
+        line.clear();
+        if (&mut prefix)
+            .take(MAX_ENCODED_ROW_BYTES as u64 + 1)
+            .read_line(&mut line)?
+            == 0
+        {
+            return Ok(frontier);
+        }
+        let row = line.strip_suffix('\n').ok_or_else(|| {
+            TranscriptStoreError::conflict(
+                "presentation recovery prefix row is unterminated or exceeds encoded size bound",
+            )
+        })?;
+        if row.trim().is_empty() {
+            continue;
+        }
+        let entry =
+            AgentPresentationEntry::decode_append_recovery_prefix_row(row.trim_end_matches('\r'))?;
+        if entry.conversation_id != conversation_id {
+            return Err(TranscriptStoreError::conflict(
+                "presentation recovery prefix has foreign rows",
+            ));
+        }
+        frontier = frontier.max(entry.sequence);
+    }
+}
+
+fn path_present(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
     }
 }
