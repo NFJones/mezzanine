@@ -6753,11 +6753,16 @@ impl AgentTranscriptStore {
         let path = self
             .session_dir_for(conversation_id)?
             .join(SESSION_PRESENTATION_INDEX_FILE_NAME);
-        if !path.exists() {
-            return Ok(None);
-        }
+        let mut file =
+            match Self::open_checked_presentation_tail(&path, OpenOptions::new().read(true)) {
+                Ok(file) => file,
+                Err(error) if error.io_kind() == Some(std::io::ErrorKind::NotFound) => {
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            };
         let mut data = String::new();
-        std_fs::File::open(path)?.read_to_string(&mut data)?;
+        file.read_to_string(&mut data)?;
         let value = data.trim();
         if value.is_empty() {
             return Ok(None);

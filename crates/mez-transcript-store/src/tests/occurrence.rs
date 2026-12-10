@@ -1003,6 +1003,24 @@ fn presentation_settles_pending_index_without_reappending() {
     assert_eq!(fs::read(&index).unwrap(), advanced);
     fs::write(&index, &stale).unwrap();
 
+    // The original batch is intact, but the frontier must be read from
+    // a private regular file, not another name for unrelated backing.
+    let displaced_index = root.join("original-presentation-index");
+    fs::rename(&index, &displaced_index).unwrap();
+    for symbolic in [false, true] {
+        if symbolic {
+            std::os::unix::fs::symlink(&displaced_index, &index).unwrap();
+        } else {
+            fs::hard_link(&displaced_index, &index).unwrap();
+        }
+        assert!(store.settle_presentation_index(pending, &batch).is_err());
+        assert_eq!(fs::read(&index).unwrap(), stale);
+        assert_eq!(fs::read(&displaced_index).unwrap(), stale);
+        assert_eq!(fs::read(&tail).unwrap(), bytes);
+        fs::remove_file(&index).unwrap();
+    }
+    fs::rename(&displaced_index, &index).unwrap();
+
     // A same-length edit on the original inode preserves the frontier and
     // exact batch suffix but changes the history preceding that batch.
     let mut changed_first = first.clone();
