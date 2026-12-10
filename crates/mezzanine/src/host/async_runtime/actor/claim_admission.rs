@@ -996,6 +996,38 @@ mod tests {
                 queued.extend(batch);
             }
         }
+        if fault == Some("retained_pressure") {
+            let key = timer_after_claim.clone().expect("admitted original lease");
+            for _ in 0..2 {
+                let transition = actor
+                    .apply_runtime_timer_event(crate::runtime::TimerEvent {
+                        key: key.clone(),
+                        now_ms: u64::MAX,
+                    })
+                    .unwrap();
+                assert!(!transition.applied);
+                assert!(transition.side_effects.is_empty());
+            }
+            assert!(!actor.service.agent_provider_task_is_owned(&turn.turn_id));
+            assert!(actor.service.ensure_completion_admission_open().is_ok());
+            assert_eq!(
+                actor
+                    .service
+                    .original_completion_source_for_tests(&turn.turn_id, &group)
+                    .map(|(execution, context, error)| {
+                        (execution, context, error.map(|error| error.to_string()))
+                    }),
+                source_after_claim
+                    .as_ref()
+                    .map(|(execution, context, error)| {
+                        (
+                            execution.clone(),
+                            context.clone(),
+                            error.as_ref().map(ToString::to_string),
+                        )
+                    })
+            );
+        }
         // Shutdown is handled by the actor's synchronous message boundary, not
         // handle_request. Settle this workerless fixture before any expected
         // assertion failure; teardown must not replace the frozen evidence.
