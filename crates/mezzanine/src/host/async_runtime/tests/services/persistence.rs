@@ -1257,6 +1257,138 @@ async fn async_persistence_side_effect_service_batches_adjacent_presentations() 
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// The actual store append can finish before its exact actor acknowledgment.
+#[tokio::test(flavor = "current_thread")]
+async fn async_presentation_commit_waits_for_exact_ack_before_resize() {
+    let root = std::env::temp_dir().join(format!(
+        "mez-presentation-held-ack-{}",
+        crate::storage::token_usage::new_token_usage_event_id()
+    ));
+    let store = AgentTranscriptStore::new(root.clone());
+    let mut service = test_service_with_event_log();
+    service.set_agent_transcript_store(store.clone());
+    let conversation = service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap()
+        .session_id
+        .clone();
+    service
+        .append_agent_assistant_text_to_terminal_buffer("%1", "DURABLEPREFIX")
+        .unwrap();
+    service.use_transcript_effect_adapter();
+    service
+        .append_agent_assistant_text_to_terminal_buffer("%1", "HELDACKTAIL")
+        .unwrap();
+    let (store, path, attempt, entries) = service
+        .drain_transcript_persistence_transition()
+        .side_effects
+        .into_iter()
+        .find_map(|effect| match effect {
+            RuntimeSideEffect::PersistPresentationEntries {
+                store,
+                path,
+                attempt,
+                entries,
+                ..
+            } => Some((store, path, attempt, entries)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    service
+        .apply_pane_resize_completion_event("%1", Size::new(40, 24).unwrap())
+        .unwrap();
+    let lineage = service.agent_pane_screen_lineage("%1", &conversation);
+
+    let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
+        .build()
+        .unwrap();
+    let client = async {
+        // Use the same physical append as the ordered worker, but retain the
+        // result here so the actor cannot infer completion from the disk image.
+        let bytes = store
+            .append_presentation_many_observed_async(&entries)
+            .await
+            .unwrap();
+        let committed = std::fs::read(&path).unwrap();
+        let replay = store.inspect_presentation(&conversation).unwrap();
+        assert_eq!(replay.len(), 2);
+        assert_eq!(replay[1].source_text.as_deref(), Some("HELDACKTAIL"));
+
+        let completion = |count| {
+            let mut batch = RuntimeEventBatch::new();
+            batch.push(RuntimeEvent::Persistence(
+                crate::runtime::PersistenceEvent::PresentationCompleted {
+                    conversation_id: conversation.clone(),
+                    path: path.clone(),
+                    attempts: vec![attempt],
+                    entries: count,
+                    bytes,
+                },
+            ));
+            batch
+        };
+        assert!(
+            handle
+                .take_agent_presentation_resize_work("%1".into())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            handle
+                .submit_runtime_events(completion(2))
+                .await
+                .unwrap()
+                .applied,
+            0
+        );
+        assert!(
+            handle
+                .take_agent_presentation_resize_work("%1".into())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            handle
+                .submit_runtime_events(completion(1))
+                .await
+                .unwrap()
+                .applied,
+            1
+        );
+        assert_eq!(
+            handle
+                .submit_runtime_events(completion(1))
+                .await
+                .unwrap()
+                .applied,
+            0
+        );
+        crate::host::async_runtime::client::run_agent_presentation_resize_worker(
+            &handle,
+            "%1".into(),
+            None,
+        )
+        .await;
+        assert_eq!(std::fs::read(&path).unwrap(), committed);
+        handle.shutdown().await.unwrap();
+    };
+    let ((), exit) = tokio::join!(client, actor.run());
+    assert!(exit.service.agent_pane_screen_lineage("%1", &conversation) > lineage);
+    let text = exit
+        .service
+        .agent_pane_screen("%1")
+        .unwrap()
+        .normal_content_lines()
+        .join("\n");
+    assert_eq!(text.matches("HELDACKTAIL").count(), 1, "{text}");
+    drop(exit);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// The ordered worker must carry the live screen owner across coalescing and
 /// failure so an older durable prefix cannot replace the accepted output.
 #[tokio::test(flavor = "current_thread")]
