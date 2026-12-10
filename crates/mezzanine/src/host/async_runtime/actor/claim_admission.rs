@@ -213,6 +213,16 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn provider_post_lease_pressure_preserves_original_on_required_cleanup_failure() {
+        run_completion_handoff(
+            false,
+            Some("retained_pressure_task_consumer"),
+            HandoffSource::RuntimeOnly,
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn budget_provider_accounting_pin_requires_a_transferred_claim_reply() {
         use crate::config::{ConfigFormat, ConfigLayer, ConfigScope};
         use crate::host::async_runtime::actor::queue::SIDE_EFFECT_QUEUE_FULL_PREFIX;
@@ -819,7 +829,9 @@ mod tests {
             RuntimeSideEffect::ScheduleTimer { key, .. } if key.kind == RuntimeTimerKind::ProviderClaim)));
         assert!(actor.service.agent_provider_task_is_pending(&turn.turn_id));
         assert!(!actor.service.agent_provider_task_is_claimed(&turn.turn_id));
-        let pressure = fault == Some("retained_pressure");
+        let pressure_consumer_fault = fault == Some("retained_pressure_task_consumer");
+        let consumer_fault = pressure_consumer_fault || fault == Some("task_consumer");
+        let pressure = pressure_consumer_fault || fault == Some("retained_pressure");
         let admitted_lease = pressure || fault == Some("after_lease");
         let mut expected_inputs = Vec::new();
         if pressure {
@@ -833,6 +845,11 @@ mod tests {
                         bytes,
                     },
                 );
+            }
+            if pressure_consumer_fault {
+                actor
+                    .service
+                    .set_provider_handoff_fault_for_tests("task_consumer");
             }
         } else if let Some(fault) = fault {
             actor.service.set_provider_handoff_fault_for_tests(fault);
@@ -894,25 +911,24 @@ mod tests {
             .service
             .provider_refusal_test_facts(&turn.turn_id, &group);
         let loop_fault = source == HandoffSource::FreshLoop && fault.is_some();
-        let duplicate_after_claim =
-            if fault == Some("task_consumer") || source == HandoffSource::FreshLoop {
-                let duplicate = actor.service.fail_configured_agent_provider_task(
-                    &turn.turn_id,
-                    &MezError::invalid_state("duplicate refusal must not replace primary"),
-                );
-                let after_duplicate = actor
-                    .service
-                    .original_completion_source_for_tests(&turn.turn_id, &group);
-                let phases = actor
-                    .service
-                    .provider_refusal_test_facts(&turn.turn_id, &group);
-                let loop_facts = actor
-                    .service
-                    .provider_loop_restore_facts_for_tests(&turn.turn_id, &group);
-                Some((duplicate, after_duplicate, phases, loop_facts))
-            } else {
-                None
-            };
+        let duplicate_after_claim = if consumer_fault || source == HandoffSource::FreshLoop {
+            let duplicate = actor.service.fail_configured_agent_provider_task(
+                &turn.turn_id,
+                &MezError::invalid_state("duplicate refusal must not replace primary"),
+            );
+            let after_duplicate = actor
+                .service
+                .original_completion_source_for_tests(&turn.turn_id, &group);
+            let phases = actor
+                .service
+                .provider_refusal_test_facts(&turn.turn_id, &group);
+            let loop_facts = actor
+                .service
+                .provider_loop_restore_facts_for_tests(&turn.turn_id, &group);
+            Some((duplicate, after_duplicate, phases, loop_facts))
+        } else {
+            None
+        };
 
         // The acceptance control attempts another REAL preparation request,
         // after freezing first-claim facts. It does not fabricate a second claim.
@@ -1072,10 +1088,23 @@ mod tests {
                     phase.settlement_terminal,
                 )
             });
-            assert!(
-                terminal && critical_after_claim.is_none(),
-                "ledger={ledger_after_claim:?}; admission={critical_after_claim:?}; reply={refusal:?}; phases={phases:?}"
-            );
+            if pressure_consumer_fault {
+                assert!(critical_after_claim.is_some());
+                assert_eq!(
+                    refusal.as_ref().unwrap_err().message(),
+                    refused_error.message(),
+                    "the claim must report the original refusal, not the cleanup error"
+                );
+            } else {
+                assert!(
+                    terminal && critical_after_claim.is_none(),
+                    "ledger={ledger_after_claim:?}; admission={critical_after_claim:?}; reply={refusal:?}; phases={phases:?}"
+                );
+                assert!(
+                    matches!(refusal, Ok(None)),
+                    "settled pressure escaped as a service error: {refusal:?}"
+                );
+            }
             let observed = queued
                 .iter()
                 .filter_map(|effect| match effect {
@@ -1084,10 +1113,6 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
             assert_eq!(observed, expected_inputs);
-            assert!(
-                matches!(refusal, Ok(None)),
-                "settled pressure escaped as a service error: {refusal:?}"
-            );
         }
         if source == HandoffSource::FreshLoop {
             // Diagnostic only: these values were frozen immediately after
@@ -1189,7 +1214,8 @@ mod tests {
             }
         }
         let phases = phases_after_claim.expect("exact negative phase owner");
-        if fault == Some("task_consumer") {
+        assert_eq!(phases.retained_suffix, pressure);
+        if consumer_fault {
             assert!(phases.live_before && phases.live_after && phases.task_entered);
             assert_eq!(phases.consumer_entries, 1);
             assert!(phases.secondary.iter().any(

@@ -8,6 +8,7 @@
 use super::TranscriptReceiptReply;
 use super::claim_admission::WorkerClaimLease;
 use super::construction::execute_snapshot_control_async_work;
+use super::events::DeferredServiceAdmission;
 use super::{
     AsyncControlInputResult, AsyncIrohRenderSnapshot, AsyncMessageInputResult,
     AsyncRenderedClientFrame, AsyncRuntimeRequest, AsyncRuntimeRequestEnvelope,
@@ -4155,13 +4156,20 @@ impl AsyncRuntimeSessionActor {
                                 "injected post-lease provider queue failure",
                             ))
                         } else {
-                            self.queue_deferred_pane_io_side_effects_from_service()
+                            self.admit_deferred_service_prefix()
                         };
                         #[cfg(not(test))]
-                        let deferred = self.queue_deferred_pane_io_side_effects_from_service();
-                        if let Err(error) = deferred {
-                            self.service
-                                .reject_completion_provider_queue(&handoff, &error);
+                        let deferred = self.admit_deferred_service_prefix();
+                        let retained_suffix =
+                            matches!(&deferred, Ok(DeferredServiceAdmission::RetainedSuffix));
+                        if let Err(error) =
+                            deferred.and_then(DeferredServiceAdmission::into_strict_result)
+                        {
+                            self.service.reject_completion_provider_queue(
+                                &handoff,
+                                retained_suffix,
+                                &error,
+                            );
                             self.service
                                 .fail_configured_agent_provider_task(&turn_id, &error)?;
                             return Err(error);

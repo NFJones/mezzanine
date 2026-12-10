@@ -26,6 +26,7 @@ mod tests;
 pub(crate) enum ProviderHandoffRejection {
     LeaseRejected,
     AdmittedLeaseQueueRejected,
+    AdmittedLeaseRetainedSuffix,
 }
 
 /// Existing-group metadata only; never a copy of the completion payload.
@@ -58,6 +59,7 @@ pub(crate) struct ProviderRefusalTestFacts {
     pub(crate) task_accepted: bool,
     pub(crate) scheduler_accepted: bool,
     pub(crate) settlement_terminal: bool,
+    pub(crate) retained_suffix: bool,
 }
 
 /// Opaque original-group/attempt permit, distinct from a public turn label.
@@ -147,6 +149,8 @@ impl RuntimeSessionService {
             task_accepted: group.task_result == CompletionMilestone::Accepted,
             scheduler_accepted: group.scheduler == CompletionMilestone::Accepted,
             settlement_terminal: owner.settlement == CompletionMilestone::Accepted,
+            retained_suffix: owner.rejection
+                == Some(ProviderHandoffRejection::AdmittedLeaseRetainedSuffix),
         })
     }
 
@@ -787,16 +791,22 @@ impl RuntimeSessionService {
         )
     }
 
-    /// Distinguishes an admitted timer followed by pre-dispatch queue failure
-    /// from timer refusal. The old timer is not restarted or treated as a worker.
+    /// Records the actual result of the actor's post-lease queue transfer.
+    /// A retained suffix is still service-owned, but does not by itself prove
+    /// negative settlement. The timer is not restarted or treated as a worker.
     pub(crate) fn reject_completion_provider_queue(
         &mut self,
         permit: &CompletionProviderHandoff,
+        retained_suffix: bool,
         error: &MezError,
     ) -> bool {
         let rejected = self.reject_completion_provider_handoff(
             permit,
-            ProviderHandoffRejection::AdmittedLeaseQueueRejected,
+            if retained_suffix {
+                ProviderHandoffRejection::AdmittedLeaseRetainedSuffix
+            } else {
+                ProviderHandoffRejection::AdmittedLeaseQueueRejected
+            },
             error,
         );
         #[cfg(test)]
