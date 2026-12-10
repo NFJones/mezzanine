@@ -1260,6 +1260,18 @@ async fn async_persistence_side_effect_service_batches_adjacent_presentations() 
 /// The actual store append can finish before its exact actor acknowledgment.
 #[tokio::test(flavor = "current_thread")]
 async fn async_presentation_commit_waits_for_exact_ack_before_resize() {
+    assert_presentation_commit_requires_ack(false).await;
+}
+
+/// Losing the writer's result supplies no evidence for metadata recovery.
+#[tokio::test(flavor = "current_thread")]
+async fn async_presentation_unknown_outcome_retains_row_and_fences_resize() {
+    assert_presentation_commit_requires_ack(true).await;
+}
+
+async fn assert_presentation_commit_requires_ack(unknown_outcome: bool) {
+    use crate::runtime::PresentationAppendFailureStage;
+
     let root = std::env::temp_dir().join(format!(
         "mez-presentation-held-ack-{}",
         crate::storage::token_usage::new_token_usage_event_id()
@@ -1351,13 +1363,33 @@ async fn async_presentation_commit_waits_for_exact_ack_before_resize() {
                 .unwrap()
                 .is_none()
         );
+        if unknown_outcome {
+            // Model the callback after loss of the writer's assignment and
+            // commit evidence, even though the original append reached disk.
+            let mut failure = RuntimeEventBatch::new();
+            failure.push(RuntimeEvent::Persistence(
+                crate::runtime::PersistenceEvent::PresentationFailed {
+                    conversation_id: conversation.clone(),
+                    path: path.clone(),
+                    attempts: vec![attempt],
+                    entries: entries.len(),
+                    stage: PresentationAppendFailureStage::Uncertain,
+                    pending_index: None,
+                    error: "fixture: writer outcome unavailable".into(),
+                },
+            ));
+            assert_eq!(
+                handle.submit_runtime_events(failure).await.unwrap().applied,
+                1
+            );
+        }
         assert_eq!(
             handle
                 .submit_runtime_events(completion(1))
                 .await
                 .unwrap()
                 .applied,
-            1
+            usize::from(!unknown_outcome)
         );
         assert_eq!(
             handle
@@ -1377,7 +1409,24 @@ async fn async_presentation_commit_waits_for_exact_ack_before_resize() {
         handle.shutdown().await.unwrap();
     };
     let ((), exit) = tokio::join!(client, actor.run());
-    assert!(exit.service.agent_pane_screen_lineage("%1", &conversation) > lineage);
+    let final_lineage = exit.service.agent_pane_screen_lineage("%1", &conversation);
+    if unknown_outcome {
+        assert_eq!(final_lineage, lineage);
+        assert!(exit.service.ordinary_presentation_write_failed("%1"));
+        assert!(
+            exit.service
+                .failed_static_presentation_index_for_tests(attempt)
+                .is_none()
+        );
+        let mut retained = exit.service.failed_static_presentation_rows_for_tests();
+        let (row, destination, stage) = retained.next().unwrap();
+        assert_eq!(row, &entries[0]);
+        assert_eq!(destination, path);
+        assert_eq!(stage, PresentationAppendFailureStage::Uncertain);
+        assert!(retained.next().is_none());
+    } else {
+        assert!(final_lineage > lineage);
+    }
     let text = exit
         .service
         .agent_pane_screen("%1")
