@@ -68,6 +68,11 @@ impl RuntimeSessionService {
             .sessions()
             .filter(|session| !session.ephemeral)
             .map(|session| session.session_id.clone())
+            .chain(
+                self.persistence
+                    .retained_presentation_conversations(&store)
+                    .map(str::to_owned),
+            )
             .collect();
         let queued = self.persistence.queue_saved_session_retention(
             crate::runtime::RuntimeSideEffect::PersistSavedSessionRetention {

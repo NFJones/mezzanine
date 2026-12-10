@@ -305,6 +305,19 @@ impl RuntimePersistenceComponent {
             .any(|write| write.failure.is_some() && write.path == path)
     }
 
+    /// Includes retained writes independently of the pane's current binding.
+    /// Match the destination root, not configurable retention or compaction policy.
+    pub(crate) fn retained_presentation_conversations<'a>(
+        &'a self,
+        store: &'a AgentTranscriptStore,
+    ) -> impl Iterator<Item = &'a str> {
+        self.static_presentation_writes
+            .rows
+            .values()
+            .filter(move |write| write.preview.is_none() && write.store.root() == store.root())
+            .map(|write| write.row.conversation_id.as_str())
+    }
+
     /// A retained failure fences precisely the screen incarnation that accepted
     /// it, independent of the store currently configured for that screen.
     pub(crate) fn has_failed_static_presentation_for_screen(

@@ -2490,7 +2490,7 @@ async fn async_persistence_side_effect_service_enforces_saved_session_retention(
             },
         )
         .unwrap();
-    for conversation_id in ["protected-old", "expired-old"] {
+    for conversation_id in ["protected-old", "expired-old", "unsettled-old"] {
         store
             .append(&mez_agent::transcript::TranscriptEntry {
                 conversation_id: conversation_id.to_string(),
@@ -2510,6 +2510,23 @@ async fn async_persistence_side_effect_service_enforces_saved_session_retention(
         .agent_shell_store_mut()
         .enter_or_resume("%1")
         .unwrap();
+    service
+        .agent_shell_store_mut()
+        .bind_conversation("%1", "unsettled-old", 1)
+        .unwrap();
+    // Leave the catalog's old timestamp intact by failing after tail sync
+    // but before index and catalog publication.
+    let unsettled_tail = store.presentation_path("unsettled-old").unwrap();
+    let obstruction = unsettled_tail.with_file_name("presentation-index.tsv.pending");
+    std::fs::create_dir(&obstruction).unwrap();
+    service
+        .append_agent_assistant_text_to_terminal_buffer("%1", "UNSETTLEDROW")
+        .unwrap();
+    assert_eq!(
+        service.failed_static_presentation_rows_for_tests().count(),
+        1
+    );
+    let unsettled_bytes = std::fs::read(&unsettled_tail).unwrap();
     service
         .agent_shell_store_mut()
         .bind_conversation("%1", "protected-old", 1)
@@ -2535,6 +2552,10 @@ async fn async_persistence_side_effect_service_enforces_saved_session_retention(
         assert_eq!(report.failed, 0);
         assert!(store.saved_session("protected-old").unwrap().is_some());
         assert!(store.saved_session("expired-old").unwrap().is_none());
+        assert_eq!(
+            std::fs::read(&unsettled_tail).expect("retention must preserve the owned destination"),
+            unsettled_bytes
+        );
         let timers = handle.drain_timer_side_effects(8).await.unwrap();
         let timer_key = match timers.as_slice() {
             [RuntimeSideEffect::ScheduleTimer { key, delay_ms }]
@@ -2566,6 +2587,7 @@ async fn async_persistence_side_effect_service_enforces_saved_session_retention(
         assert_eq!(periodic.drained, 1);
         assert_eq!(periodic.completed, 1);
         assert_eq!(periodic.failed, 0);
+        assert_eq!(std::fs::read(&unsettled_tail).unwrap(), unsettled_bytes);
         assert!(matches!(
             handle.drain_timer_side_effects(8).await.unwrap().as_slice(),
             [RuntimeSideEffect::ScheduleTimer { key, delay_ms }]
@@ -2575,7 +2597,13 @@ async fn async_persistence_side_effect_service_enforces_saved_session_retention(
         handle.shutdown().await.unwrap();
     };
 
-    let ((), exit) = tokio::join!(client, actor.run());
+    let ((), exit) = tokio::join!(Box::pin(client), Box::pin(actor.run()));
+    assert_eq!(
+        exit.service
+            .failed_static_presentation_rows_for_tests()
+            .count(),
+        1
+    );
     let events = exit
         .service
         .event_log()
