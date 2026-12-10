@@ -1656,6 +1656,14 @@ async fn async_failed_presentation_batch_fences_live_resize() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn async_recorded_presentation_prewrite_refusal_fences_live_resize() {
+    Box::pin(assert_failed_presentation_batch_fences_live_resize(
+        PresentationWriteFault::RecordedIndexTooLarge,
+    ))
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn async_uncertain_presentation_batch_fences_live_resize() {
     Box::pin(assert_failed_presentation_batch_fences_live_resize(
         PresentationWriteFault::AfterWrite,
@@ -1674,6 +1682,7 @@ async fn async_presentation_batch_refuses_mismatched_destination() {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PresentationWriteFault {
     BeforeWrite,
+    RecordedIndexTooLarge,
     AfterWrite,
     TornWrite,
     LostWorkerResult,
@@ -1703,6 +1712,7 @@ async fn assert_failed_presentation_batch_fences_live_resize(fault: Presentation
     let after_write = fault == PresentationWriteFault::AfterWrite;
     let torn_write = fault == PresentationWriteFault::TornWrite;
     let lost_worker_result = fault == PresentationWriteFault::LostWorkerResult;
+    let oversized_index = fault == PresentationWriteFault::RecordedIndexTooLarge;
     let assigned = after_write || torn_write;
     let uncertain = assigned || lost_worker_result;
     let root = std::env::temp_dir().join(format!(
@@ -1711,6 +1721,11 @@ async fn assert_failed_presentation_batch_fences_live_resize(fault: Presentation
     ));
     std::fs::create_dir(&root).unwrap();
     let store = AgentTranscriptStore::new(root.clone());
+    let store = if oversized_index {
+        store.with_recorded_presentation_for_tests()
+    } else {
+        store
+    };
     let mut service = test_service_with_event_log();
     service.set_agent_transcript_store(store.clone());
     let conversation = service
@@ -1737,6 +1752,11 @@ async fn assert_failed_presentation_batch_fences_live_resize(fault: Presentation
         std::fs::create_dir(&path).unwrap();
     }
     let index_path = path.with_file_name("presentation-index.tsv");
+    if oversized_index {
+        let mut index = std::fs::read(&index_path).unwrap();
+        index.resize(129, b' ');
+        std::fs::write(&index_path, index).unwrap();
+    }
     let original_index = std::fs::read(&index_path).unwrap();
     if torn_write {
         store.tear_next_presentation_batch_for_tests();
@@ -1878,6 +1898,20 @@ async fn assert_failed_presentation_batch_fences_live_resize(fault: Presentation
             assert_eq!(frontier, original_index);
         }
     }
+    if oversized_index {
+        assert_eq!(std::fs::read(&index_path).unwrap(), original_index);
+        assert!(
+            !path
+                .with_file_name("presentation-append.pending")
+                .try_exists()
+                .unwrap()
+        );
+        assert!(
+            exit.service
+                .claim_resize_presentation_index_recovery("%1")
+                .is_none()
+        );
+    }
     std::fs::remove_dir_all(root).unwrap();
     assert!(
         !other_exists,
@@ -1889,6 +1923,12 @@ async fn assert_failed_presentation_batch_fences_live_resize(fault: Presentation
     assert_eq!(failures.len(), 1, "{failures:?}");
     assert_eq!(failures[0]["append_stage"], expected_stage);
     assert_eq!(failures[0]["entries"], 2);
+    if oversized_index {
+        assert_eq!(
+            failures[0]["error"],
+            "recorded presentation index exceeds the observation bound"
+        );
+    }
     let expected_failure = if assigned {
         let appended = original_bytes
             .strip_prefix(prefix_bytes.as_slice())
