@@ -1970,7 +1970,7 @@ async fn assert_failed_presentation_batch_fences_live_resize(fault: Presentation
 async fn async_presentation_batch_resize_settles_index_without_reappend() {
     use crate::host::async_runtime::client::run_agent_presentation_resize_worker;
 
-    for repaired in [false, true] {
+    for (coalesced, repaired) in [(false, false), (false, true), (true, false), (true, true)] {
         let root = std::env::temp_dir().join(format!(
             "mez-resize-settle-{}",
             crate::storage::token_usage::new_token_usage_event_id()
@@ -1992,11 +1992,28 @@ async fn async_presentation_batch_resize_settles_index_without_reappend() {
         let obstruction = index.with_extension("tsv.pending");
         let stale = std::fs::read(&index).unwrap();
         std::fs::create_dir(&obstruction).unwrap();
-        service
-            .append_agent_assistant_text_to_terminal_buffer("%1", "RECOVEREDTAIL")
-            .unwrap();
-        let original = std::fs::read(&tail).unwrap();
-        assert!(service.ordinary_presentation_write_failed("%1"));
+        let markers: &[_] = if coalesced {
+            service.use_transcript_effect_adapter();
+            &["FIRSTTAIL", "SECONDTAIL"]
+        } else {
+            &["RECOVEREDTAIL"]
+        };
+        for marker in markers {
+            service
+                .append_agent_assistant_text_to_terminal_buffer("%1", marker)
+                .unwrap();
+        }
+        let effects = service
+            .drain_transcript_persistence_transition()
+            .side_effects;
+        let attempts: Vec<_> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                RuntimeSideEffect::PersistPresentationEntries { attempt, .. } => Some(*attempt),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(attempts.len(), if coalesced { 2 } else { 0 });
         assert!(
             service
                 .apply_pane_resize_completion_event("%1", Size::new(40, 24).unwrap())
@@ -2016,6 +2033,31 @@ async fn async_presentation_batch_resize_settles_index_without_reappend() {
             .build()
             .unwrap();
         let client = async {
+            if coalesced {
+                handle.queue_runtime_side_effects(effects).await.unwrap();
+                let report = run_async_persistence_side_effect_service(
+                    &handle,
+                    AsyncRuntimeSideEffectServiceConfig {
+                        max_polls: 1,
+                        drain_limit: 64,
+                        idle_interval: Duration::from_millis(1),
+                    },
+                    |_, _| false,
+                )
+                .await
+                .unwrap();
+                assert_eq!(report.failed, 1, "both writes must coalesce before failure");
+                assert!(report.applied_events > 0);
+            }
+            assert_eq!(std::fs::read(&index).unwrap(), stale);
+            assert!(
+                handle
+                    .take_agent_presentation_resize_work("%1".into())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let original = std::fs::read(&tail).unwrap();
             if repaired {
                 std::fs::remove_dir(&obstruction).unwrap();
             }
@@ -2026,18 +2068,20 @@ async fn async_presentation_batch_resize_settles_index_without_reappend() {
             }
             run_agent_presentation_resize_worker(&handle, "%1".into(), None).await;
             handle.shutdown().await.unwrap();
+            original
         };
-        let ((), mut exit) = tokio::join!(client, actor.run());
+        let (original, mut exit) = tokio::join!(Box::pin(client), Box::pin(actor.run()));
         let actual = std::fs::read(&tail).unwrap();
         let frontier = std::fs::read(&index).unwrap();
         let durable = store.inspect_presentation(&conversation).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
 
         assert_eq!(actual, original);
+        let recovered_frontier = format!("mez-presentation-frontier/1\t{}\n", markers.len() + 1);
         assert_eq!(
             frontier,
             if repaired {
-                b"mez-presentation-frontier/1\t2\n".as_slice()
+                recovered_frontier.as_bytes()
             } else {
                 &stale
             }
@@ -2050,8 +2094,19 @@ async fn async_presentation_batch_resize_settles_index_without_reappend() {
             exit.service
                 .failed_static_presentation_rows_for_tests()
                 .count(),
-            usize::from(!repaired)
+            if repaired { 0 } else { markers.len() }
         );
+        if coalesced && !repaired {
+            assert_eq!(
+                exit.service
+                    .failed_static_presentation_batches_for_tests()
+                    .collect::<Vec<_>>(),
+                attempts
+                    .iter()
+                    .map(|attempt| (*attempt, Some(attempts.as_slice())))
+                    .collect::<Vec<_>>(),
+            );
+        }
         let final_lineage = exit
             .service
             .agent_pane_screen_lineage("%1", &conversation)
@@ -2062,7 +2117,9 @@ async fn async_presentation_batch_resize_settles_index_without_reappend() {
                 .iter()
                 .map(|row| row.source_text.as_deref())
                 .collect::<Vec<_>>(),
-            [Some("PREFIX"), Some("RECOVEREDTAIL")]
+            std::iter::once(Some("PREFIX"))
+                .chain(markers.iter().copied().map(Some))
+                .collect::<Vec<_>>()
         );
         let visible = exit
             .service
@@ -2070,7 +2127,9 @@ async fn async_presentation_batch_resize_settles_index_without_reappend() {
             .unwrap()
             .normal_content_lines()
             .join("\n");
-        assert_eq!(visible.matches("RECOVEREDTAIL").count(), 1, "{visible}");
+        for marker in markers {
+            assert_eq!(visible.matches(*marker).count(), 1, "{visible}");
+        }
         assert!(
             exit.service
                 .take_agent_presentation_resize_work("%1")
