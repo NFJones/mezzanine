@@ -220,6 +220,12 @@ impl AgentPresentationEntry {
         Ok(())
     }
 
+    /// Encodes a fixture row with the same codec used by the append worker.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn encode_for_tests(&self) -> Result<String> {
+        self.encode()
+    }
+
     /// Encodes one presentation entry into the store's TSV format.
     pub(super) fn encode(&self) -> Result<String> {
         self.validate()?;

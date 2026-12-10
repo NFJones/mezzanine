@@ -1468,7 +1468,16 @@ async fn async_presentation_batch_refuses_mismatched_destination() {
 enum PresentationWriteFault {
     BeforeWrite,
     AfterWrite,
+    TornWrite,
     DifferentStore,
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn async_torn_presentation_batch_retains_both_rows_and_fences_resize() {
+    Box::pin(assert_failed_presentation_batch_fences_live_resize(
+        PresentationWriteFault::TornWrite,
+    ))
+    .await;
 }
 
 async fn assert_failed_presentation_batch_fences_live_resize(fault: PresentationWriteFault) {
@@ -1476,6 +1485,8 @@ async fn assert_failed_presentation_batch_fences_live_resize(fault: Presentation
     use std::os::unix::fs::MetadataExt;
 
     let after_write = fault == PresentationWriteFault::AfterWrite;
+    let torn_write = fault == PresentationWriteFault::TornWrite;
+    let uncertain = after_write || torn_write;
     let root = std::env::temp_dir().join(format!(
         "mez-presentation-failure-{}",
         crate::storage::token_usage::new_token_usage_event_id()
@@ -1507,6 +1518,11 @@ async fn assert_failed_presentation_batch_fences_live_resize(fault: Presentation
         std::fs::rename(&path, &backup).unwrap();
         std::fs::create_dir(&path).unwrap();
     }
+    let index_path = path.with_file_name("presentation-index.tsv");
+    let original_index = std::fs::read(&index_path).unwrap();
+    if torn_write {
+        store.tear_next_presentation_batch_for_tests();
+    }
     service.use_transcript_effect_adapter();
     for text in ["FIRSTTAIL", "SECONDTAIL"] {
         service
@@ -1516,6 +1532,22 @@ async fn assert_failed_presentation_batch_fences_live_resize(fault: Presentation
     let mut effects = service
         .drain_transcript_persistence_transition()
         .side_effects;
+    let expected_torn_batch = torn_write.then(|| {
+        effects
+            .iter()
+            .filter_map(|effect| match effect {
+                RuntimeSideEffect::PersistPresentationEntries { entries, .. } => Some(entries),
+                _ => None,
+            })
+            .flatten()
+            .zip(2..=3)
+            .map(|(entry, sequence)| {
+                let mut row = entry.normalized_for_agent_log_wrap();
+                row.sequence = sequence;
+                row.encode_for_tests().unwrap() + "\n"
+            })
+            .collect::<String>()
+    });
     let ordered_attempts: Vec<_> = effects
         .iter()
         .filter_map(|effect| match effect {
@@ -1581,12 +1613,8 @@ async fn assert_failed_presentation_batch_fences_live_resize(fault: Presentation
     }
     let original_bytes = std::fs::read(&path).unwrap();
     let other_exists = other_path.try_exists().unwrap();
-    let durable = store.inspect_presentation(&conversation).unwrap();
-    let expected_stage = if after_write {
-        "uncertain"
-    } else {
-        "not_issued"
-    };
+    let durable = store.inspect_presentation(&conversation);
+    let expected_stage = if uncertain { "uncertain" } else { "not_issued" };
     let failures: Vec<_> = exit
         .service
         .event_log()
@@ -1616,21 +1644,41 @@ async fn assert_failed_presentation_batch_fences_live_resize(fault: Presentation
         .unwrap()
         .normal_content_lines()
         .join("\n");
+    if torn_write {
+        assert!(
+            exit.service
+                .claim_resize_presentation_index_recovery("%1")
+                .is_none()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), original_bytes);
+        assert_eq!(std::fs::read(&index_path).unwrap(), original_index);
+    }
     std::fs::remove_dir_all(root).unwrap();
     assert!(
         !other_exists,
         "presentation was written to the mismatched store"
     );
-    if !after_write {
+    if !uncertain {
         assert_eq!(original_bytes, prefix_bytes);
     }
     assert_eq!(failures.len(), 1, "{failures:?}");
     assert_eq!(failures[0]["append_stage"], expected_stage);
     assert_eq!(failures[0]["entries"], 2);
-    let expected_failure = if after_write {
+    let expected_failure = if uncertain {
         let appended = original_bytes
             .strip_prefix(prefix_bytes.as_slice())
             .unwrap();
+        let encoded = if let Some(expected) = &expected_torn_batch {
+            let first_end = expected
+                .as_bytes()
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .unwrap();
+            assert_eq!(appended, &expected.as_bytes()[..first_end + 2]);
+            expected.as_bytes()
+        } else {
+            appended
+        };
         crate::runtime::PresentationAppendFailureStage::UncertainWithAssignment {
             first: 2,
             last: 3,
@@ -1638,8 +1686,8 @@ async fn assert_failed_presentation_batch_fences_live_resize(fault: Presentation
                 device: original_metadata.dev(),
                 inode: original_metadata.ino(),
                 tail_offset: original_metadata.len(),
-                encoded_bytes: appended.len(),
-                encoded_sha256: Sha256::digest(appended).into(),
+                encoded_bytes: encoded.len(),
+                encoded_sha256: Sha256::digest(encoded).into(),
             }),
         }
     } else {
@@ -1678,7 +1726,7 @@ async fn assert_failed_presentation_batch_fences_live_resize(fault: Presentation
     }
     assert_eq!(
         failures[0]["assigned_sequences"],
-        if after_write {
+        if uncertain {
             serde_json::json!([2, 3])
         } else {
             serde_json::Value::Null
@@ -1698,16 +1746,21 @@ async fn assert_failed_presentation_batch_fences_live_resize(fault: Presentation
         report.failed, 1,
         "the adjacent writes coalesced before failure"
     );
-    let sources: Vec<_> = durable
-        .iter()
-        .map(|row| row.source_text.as_deref())
-        .collect();
-    let expected: &[_] = if after_write {
-        &[Some("DURABLEPREFIX"), Some("FIRSTTAIL"), Some("SECONDTAIL")]
+    if torn_write {
+        assert!(durable.is_err(), "a torn row cannot be replayed");
     } else {
-        &[Some("DURABLEPREFIX")]
-    };
-    assert_eq!(sources, expected);
+        let durable = durable.unwrap();
+        let sources: Vec<_> = durable
+            .iter()
+            .map(|row| row.source_text.as_deref())
+            .collect();
+        let expected: &[_] = if after_write {
+            &[Some("DURABLEPREFIX"), Some("FIRSTTAIL"), Some("SECONDTAIL")]
+        } else {
+            &[Some("DURABLEPREFIX")]
+        };
+        assert_eq!(sources, expected);
+    }
     assert!(work.is_none(), "failed batch must fence canonical replay");
     for marker in ["DURABLEPREFIX", "FIRSTTAIL", "SECONDTAIL"] {
         assert_eq!(visible.matches(marker).count(), 1, "{visible}");

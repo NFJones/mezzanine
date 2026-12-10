@@ -916,7 +916,7 @@ impl AgentTranscriptStore {
             fail_transcript_append_after_first: Arc::new(AtomicBool::new(false)),
             #[cfg(any(test, feature = "test-support"))]
             fail_transcript_append_before_sync: Arc::new(AtomicBool::new(false)),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             tear_next_presentation_batch: Arc::new(AtomicBool::new(false)),
             #[cfg(any(test, feature = "test-support"))]
             fail_transcript_append_before_summary: Arc::new(AtomicBool::new(false)),
@@ -981,7 +981,6 @@ impl AgentTranscriptStore {
             fail_transcript_append_attempts: Arc::new(AtomicU8::new(0)),
             fail_transcript_append_after_first: Arc::new(AtomicBool::new(false)),
             fail_transcript_append_before_sync: Arc::new(AtomicBool::new(false)),
-            #[cfg(test)]
             tear_next_presentation_batch: Arc::new(AtomicBool::new(false)),
             fail_transcript_append_before_summary: Arc::new(AtomicBool::new(false)),
             fail_transcript_append_before_catalog: Arc::new(AtomicBool::new(false)),
@@ -1097,6 +1096,13 @@ impl AgentTranscriptStore {
     #[cfg(any(test, feature = "test-support"))]
     pub fn fail_transcript_append_before_sync(&self) {
         self.fail_transcript_append_before_sync
+            .store(true, Ordering::SeqCst);
+    }
+
+    /// Injects one short write in the next presentation batch on this store.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn tear_next_presentation_batch_for_tests(&self) {
+        self.tear_next_presentation_batch
             .store(true, Ordering::SeqCst);
     }
 
@@ -2710,7 +2716,7 @@ impl AgentTranscriptStore {
         let original = file.metadata().map_err(TranscriptStoreError::from)?;
         let mut index_failed = false;
         (|| -> Result<usize> {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             if self
                 .tear_next_presentation_batch
                 .swap(false, Ordering::SeqCst)
