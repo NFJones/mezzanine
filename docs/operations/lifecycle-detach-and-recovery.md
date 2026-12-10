@@ -221,12 +221,15 @@ peer message echoes or steering receipts. Torn writes and missing acknowledgemen
 without exact recovery evidence remain blocked; restarting does not restore
 output held only in memory.
 
-Automatic saved-session retention in the same Mezzanine process skips a
-conversation while an ordinary presentation write still holds its destination,
-even if the pane has switched conversations. If retention has already claimed
-that destination for deletion, the new write is refused before installation.
-This protection applies to the same destination path; it does not cover explicit
-deletion, another process, or a different path to the same files.
+Automatic saved-session retention in the same Mezzanine process skips the
+matching destination while a presentation preview is live or an ordinary
+presentation write is unsettled, even if the pane has switched conversations.
+Abandoning a preview removes its protection without another write admission;
+if the preview is promoted, the write stays protected until that exact write
+settles. If retention has already claimed the destination for deletion, a new
+write is refused before installation. This protection is not durable across
+restart and does not cover explicit deletion, other processes, path aliases,
+or replacement of the store root.
 
 During ordinary startup, a checked cleartext presentation tail that ends
 mid-record can withhold its saved pane binding without blocking independent
@@ -337,7 +340,9 @@ Mezzanine version, not forced deletion or downgrade. Recheck catalog status
 after recovery and inspect the interrupted conversation before continuing work.
 
 Named active sessions participate in the configured age and count retention
-policy. Archive a session to preserve it outside active retention. Archives are
+policy. Automatic retention skips destinations with live presentation custody
+as described above; unrelated eligible sessions can still expire. Archive a
+session to preserve it outside active retention. Archives are
 stored beneath `agent-sessions/archived` as private tar+zstd payloads with
 bounded metadata sidecars; healthy startup reads only interrupted-operation
 recovery journals, while explicit catalog rebuild may enumerate sidecars
