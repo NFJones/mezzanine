@@ -802,7 +802,7 @@ fn runtime_agent_resize_ignores_duplicate_presentation_completion() {
         attempts,
         entries,
         stage: crate::runtime::PresentationAppendFailureStage::Uncertain,
-        pending_index: None,
+        evidence: None,
         error: "fixture: unmatched write failure".into(),
     };
     for event in [
@@ -977,7 +977,7 @@ fn assert_resume_refuses_incomplete_ordinary_presentation(other_pane: bool, repl
                         attempts: vec![attempt],
                         entries,
                         stage: crate::runtime::PresentationAppendFailureStage::NotIssued,
-                        pending_index: None,
+                        evidence: None,
                         error: "fixture: append failed before publication".into(),
                     },
                 )
@@ -1451,7 +1451,7 @@ fn assert_resume_rollback_preserves_presentation_failure(fail_before_resume: boo
                 attempts: vec![attempt],
                 entries,
                 stage: crate::runtime::PresentationAppendFailureStage::NotIssued,
-                pending_index: None,
+                evidence: None,
                 error: "fixture: append failed before publication".into(),
             })
             .unwrap();
@@ -1579,7 +1579,7 @@ fn assert_resize_after_presentation_write_failure(replace_screen: bool) {
             attempts: vec![attempt],
             entries,
             stage: crate::runtime::PresentationAppendFailureStage::NotIssued,
-            pending_index: None,
+            evidence: None,
             error: "fixture: append failed before publication".into(),
         })
         .unwrap();
@@ -1679,6 +1679,149 @@ fn runtime_agent_resize_keeps_visible_output_after_synchronous_append_failure() 
     );
     assert_eq!(text.matches("VISIBLETAIL").count(), 1, "{text}");
     assert!(text.contains("LATERDURABLE"), "{text}");
+}
+
+#[test]
+fn runtime_resize_settles_only_the_retained_recorded_batch() {
+    let root = temp_root("recorded-presentation-resize");
+    let store = AgentTranscriptStore::new(root.clone());
+    let mut service = test_runtime_service();
+    service.set_agent_transcript_store(store.clone());
+    let conversation = service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap()
+        .session_id
+        .clone();
+    service
+        .append_agent_assistant_text_to_terminal_buffer("%1", "DURABLEPREFIX")
+        .unwrap();
+    service.persistence.enable_transcript_adapter();
+    service
+        .append_agent_assistant_text_to_terminal_buffer("%1", "RECORDEDTAIL")
+        .unwrap();
+    service
+        .append_agent_assistant_text_to_terminal_buffer("%1", "RECORDEDEND")
+        .unwrap();
+    let path = store.presentation_path(&conversation).unwrap();
+    let (attempts, entries): (Vec<_>, Vec<_>) = service
+        .drain_transcript_persistence_transition()
+        .side_effects
+        .into_iter()
+        .filter_map(|effect| match effect {
+            RuntimeSideEffect::PersistPresentationEntries {
+                mut entries,
+                path: destination,
+                attempt,
+                ..
+            } if destination == path => {
+                assert_eq!(entries.len(), 1);
+                Some((attempt, entries.pop().unwrap()))
+            }
+            _ => None,
+        })
+        .unzip();
+    assert_eq!(attempts.len(), 2);
+    store.tear_next_presentation_batch_for_tests();
+    let failure = store
+        .append_recorded_presentation_many_observed(&entries)
+        .unwrap_err();
+    let stage = crate::runtime::PresentationAppendFailureStage::from(&failure);
+    let evidence = failure.recovery_evidence();
+    assert!(matches!(
+        evidence,
+        Some(mez_transcript_store::store::PresentationRecoveryEvidence::Recorded(_))
+    ));
+    let evidence =
+        crate::runtime::transitions::PresentationFailureEvidence::capture(&attempts, &failure);
+    let event = |attempts, count| crate::runtime::PersistenceEvent::PresentationFailed {
+        conversation_id: conversation.clone(),
+        path: path.clone(),
+        attempts,
+        entries: count,
+        stage,
+        evidence: evidence.clone(),
+        error: "fixture: torn recorded append".into(),
+    };
+    service
+        .apply_pane_resize_completion_event("%1", Size::new(40, 18).unwrap())
+        .unwrap();
+    let torn = fs::read(&path).unwrap();
+    for invalid in [
+        event(attempts.clone(), 3),
+        event(vec![attempts[1], attempts[0]], 2),
+    ] {
+        service.apply_persistence_transition(invalid).unwrap();
+        for (&attempt, row) in attempts.iter().zip(&entries) {
+            assert!(
+                service
+                    .persistence
+                    .retains_in_flight_static_presentation_for_tests(attempt, row, &path)
+            );
+        }
+        assert_eq!(fs::read(&path).unwrap(), torn);
+    }
+    assert!(
+        service
+            .claim_resize_presentation_index_recovery("%1")
+            .is_none()
+    );
+    service
+        .apply_persistence_transition(event(attempts.clone(), 2))
+        .unwrap();
+    assert!(service.ordinary_presentation_write_failed("%1"));
+    assert!(
+        service
+            .take_agent_presentation_resize_work("%1")
+            .unwrap()
+            .is_none()
+    );
+    let Some(crate::runtime::PresentationIndexRecoveryClaim::Ready(work)) =
+        service.claim_resize_presentation_index_recovery("%1")
+    else {
+        panic!("the original recorded batch must be eligible for settlement");
+    };
+    let completion = work.execute().unwrap();
+    assert!(service.ordinary_presentation_write_failed("%1"));
+    assert!(service.adopt_resize_presentation_index_recovery(completion));
+    assert!(!service.ordinary_presentation_write_failed("%1"));
+    service
+        .apply_persistence_transition(event(attempts, 2))
+        .unwrap();
+    assert!(
+        service
+            .claim_resize_presentation_index_recovery("%1")
+            .is_none()
+    );
+    let work = service
+        .take_agent_presentation_resize_work("%1")
+        .unwrap()
+        .unwrap();
+    let result = RuntimeSessionService::build_agent_presentation_resize(work)
+        .unwrap()
+        .unwrap();
+    assert!(
+        service
+            .apply_agent_presentation_resize_result(result)
+            .unwrap()
+    );
+    let rows = store.inspect_presentation(&conversation).unwrap();
+    assert_eq!(rows.len(), 3);
+    for (offset, mut expected) in entries.into_iter().enumerate() {
+        expected.sequence = offset as u64 + 2;
+        assert_eq!(rows[offset + 1], expected);
+    }
+    let screen = service
+        .agent_pane_screen("%1")
+        .unwrap()
+        .normal_content_lines()
+        .join("\n");
+    assert_eq!(screen.matches("DURABLEPREFIX").count(), 1);
+    assert_eq!(screen.matches("RECORDEDTAIL").count(), 1);
+    assert_eq!(screen.matches("RECORDEDEND").count(), 1);
+    assert!(!path.with_file_name("presentation-append.pending").exists());
+    drop((service, store));
+    fs::remove_dir_all(root).unwrap();
 }
 
 /// The synchronous lane keeps the original write observation even when the
@@ -1826,7 +1969,7 @@ fn assert_synchronous_post_sync_recovery(capture_before_failure: bool, pending_w
                 attempts: vec![attempt],
                 entries: 1,
                 stage: PresentationAppendFailureStage::NotIssued,
-                pending_index: None,
+                evidence: None,
                 error: "fixture: outstanding write was not issued".into(),
             })
             .unwrap();

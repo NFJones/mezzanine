@@ -25,6 +25,33 @@ use std::path::PathBuf;
 /// Maximum UTF-8 payload accepted for one transient client clipboard write.
 pub const MAX_CLIENT_CLIPBOARD_BYTES: usize = 8 * 1024 * 1024;
 
+/// Writer evidence bound to the original callback membership and order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresentationFailureEvidence {
+    attempts: Box<[u64]>,
+    evidence: mez_transcript_store::store::PresentationRecoveryEvidence,
+}
+
+impl PresentationFailureEvidence {
+    /// Capture the attempt order at the physical writer's result boundary.
+    pub(crate) fn capture(
+        attempts: &[u64],
+        failure: &mez_transcript_store::store::PresentationAppendFailure,
+    ) -> Option<Self> {
+        Some(Self {
+            evidence: failure.recovery_evidence()?,
+            attempts: attempts.into(),
+        })
+    }
+
+    pub(crate) fn qualify(
+        self,
+        attempts: &[u64],
+    ) -> Option<mez_transcript_store::store::PresentationRecoveryEvidence> {
+        (self.attempts.as_ref() == attempts).then_some(self.evidence)
+    }
+}
+
 /// One connection-local clipboard write addressed to an exact Iroh client.
 ///
 /// The payload deliberately has no derived `Debug` representation so terminal
@@ -881,8 +908,8 @@ pub enum PersistenceEvent {
         entries: usize,
         /// Whether the current attempt could have written rows.
         stage: PresentationAppendFailureStage,
-        /// Original metadata-publication evidence, if the store reported it.
-        pending_index: Option<mez_transcript_store::store::PendingPresentationIndex>,
+        /// Original writer's settlement evidence, if the store reported it.
+        evidence: Option<PresentationFailureEvidence>,
         /// Human-readable write failure.
         error: String,
     },

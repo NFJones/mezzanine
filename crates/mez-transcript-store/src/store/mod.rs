@@ -110,6 +110,29 @@ impl std::fmt::Debug for PendingPresentationIndex {
 
 pub use presentation_append::PendingRecordedPresentation;
 
+/// Original writer evidence for settling one failed presentation batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PresentationRecoveryEvidence {
+    /// The original tail was synced and only metadata settlement is authorized.
+    Index(PendingPresentationIndex),
+    /// The original pending record and exact retained rows qualify suffix repair.
+    Recorded(PendingRecordedPresentation),
+}
+
+impl PresentationRecoveryEvidence {
+    /// Settles only the original batch; absence or refusal never acknowledges it.
+    pub fn settle(
+        &self,
+        store: &AgentTranscriptStore,
+        entries: &[AgentPresentationEntry],
+    ) -> Result<bool> {
+        match self {
+            Self::Index(pending) => store.settle_presentation_index(pending, entries),
+            Self::Recorded(pending) => store.settle_recorded_presentation(pending, entries),
+        }
+    }
+}
+
 /// Failure to append one presentation batch, relative to its first row write.
 #[derive(Debug, thiserror::Error)]
 pub enum PresentationAppendFailure {
@@ -150,6 +173,18 @@ impl PresentationAppendFailure {
             Self::NotIssued(_) => None,
             Self::Uncertain { pending_record, .. } => pending_record.as_ref(),
         }
+    }
+
+    /// Captures the original writer's evidence, if the failed batch has any.
+    pub fn recovery_evidence(&self) -> Option<PresentationRecoveryEvidence> {
+        self.pending_recorded_append()
+            .cloned()
+            .map(PresentationRecoveryEvidence::Recorded)
+            .or_else(|| {
+                self.pending_index_publication()
+                    .cloned()
+                    .map(PresentationRecoveryEvidence::Index)
+            })
     }
 
     /// Preserves the original diagnostic for callers that do not recover writes.

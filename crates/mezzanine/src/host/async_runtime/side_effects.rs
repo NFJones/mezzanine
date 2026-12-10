@@ -1710,6 +1710,9 @@ where
                         }
                         Err(error) => {
                             report.failed = report.failed.saturating_add(1);
+                            let evidence = crate::runtime::PresentationFailureEvidence::capture(
+                                &attempts, &error,
+                            );
                             batch.push(RuntimeEvent::Persistence(
                                 PersistenceEvent::PresentationFailed {
                                     conversation_id,
@@ -1719,7 +1722,7 @@ where
                                     stage: crate::runtime::PresentationAppendFailureStage::from(
                                         &error,
                                     ),
-                                    pending_index: error.pending_index_publication().cloned(),
+                                    evidence,
                                     error: error.into_error().message().to_string(),
                                 },
                             ));

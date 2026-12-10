@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 
 use mez_transcript_store::store::{
-    PendingPresentationIndex, PresentationAppendFailure, PresentationRetentionClaim,
+    PresentationAppendFailure, PresentationRecoveryEvidence, PresentationRetentionClaim,
 };
 
 use super::RuntimePersistenceComponent;
@@ -28,8 +28,8 @@ struct RetainedWrite {
     failure: Option<PresentationAppendFailureStage>,
     /// Shared physical order, absent if any member has a separate owner.
     failed_batch: Option<Arc<[u64]>>,
-    /// Shared by all retained members of an index-stage failure only.
-    pending_index: Option<PendingPresentationIndex>,
+    /// Shared writer evidence, only for a wholly retained physical batch.
+    recovery_evidence: Option<PresentationRecoveryEvidence>,
     /// Only the first physical member can claim recovery, at most once.
     index_recovery_issued: bool,
     /// At most one resize worker waits for this batch's first attempt.
@@ -58,14 +58,14 @@ impl PresentationIndexRecoveryWait {
     }
 }
 
-/// Exact metadata-only work captured from the retained physical batch. Keeping
+/// Exact settlement work captured from the retained physical batch. Keeping
 /// the ticket alive also reserves the sole recovery slot, even during blocking I/O.
 pub(crate) struct PresentationIndexRecovery {
     ticket: Arc<RecoverySlot>,
     store: AgentTranscriptStore,
     path: PathBuf,
     attempts: Arc<[u64]>,
-    pending_index: PendingPresentationIndex,
+    evidence: PresentationRecoveryEvidence,
     entries: Vec<AgentPresentationEntry>,
 }
 
@@ -74,30 +74,26 @@ pub(crate) struct PresentationIndexRecoveryCompletion {
     ticket: Arc<RecoverySlot>,
     path: PathBuf,
     attempts: Arc<[u64]>,
-    pending_index: PendingPresentationIndex,
+    evidence: PresentationRecoveryEvidence,
 }
 
 impl PresentationIndexRecovery {
     pub(crate) fn execute(self) -> Option<PresentationIndexRecoveryCompletion> {
-        if !matches!(
-            self.store
-                .settle_presentation_index(&self.pending_index, &self.entries),
-            Ok(true)
-        ) {
+        if !matches!(self.evidence.settle(&self.store, &self.entries), Ok(true)) {
             return None;
         }
         Some(PresentationIndexRecoveryCompletion {
             ticket: self.ticket,
             path: self.path,
             attempts: self.attempts,
-            pending_index: self.pending_index,
+            evidence: self.evidence,
         })
     }
 }
 
 pub(super) struct StaticPresentationFailure {
     pub stage: PresentationAppendFailureStage,
-    pub pending_index: Option<PendingPresentationIndex>,
+    pub evidence: Option<PresentationRecoveryEvidence>,
 }
 
 #[derive(Debug, Default)]
@@ -141,8 +137,8 @@ impl StaticPresentationWrites {
             for attempt in attempts {
                 if let Some(write) = self.rows.get_mut(attempt) {
                     write.failure = Some(failure.stage);
-                    write.pending_index =
-                        batch.as_ref().and(failure.pending_index.as_ref()).cloned();
+                    write.recovery_evidence =
+                        batch.as_ref().and(failure.evidence.as_ref()).cloned();
                     write.failed_batch = batch.clone();
                 }
             }
@@ -180,7 +176,7 @@ impl RuntimePersistenceComponent {
                 !write.index_recovery_issued
                     && write.row.conversation_id == conversation_id
                     && write.destination.path() == path
-                    && write.pending_index.is_some()
+                    && write.recovery_evidence.is_some()
                     && write
                         .failed_batch
                         .as_deref()
@@ -202,7 +198,7 @@ impl RuntimePersistenceComponent {
         {
             return None;
         }
-        write.pending_index.as_ref()?;
+        write.recovery_evidence.as_ref()?;
         Some((&write.row.conversation_id, write.destination.path()))
     }
 
@@ -234,7 +230,7 @@ impl RuntimePersistenceComponent {
             ));
         }
         let attempts = write.failed_batch.clone()?;
-        let pending_index = write.pending_index.clone()?;
+        let evidence = write.recovery_evidence.clone()?;
         let entries = attempts
             .iter()
             .map(|attempt| {
@@ -243,7 +239,7 @@ impl RuntimePersistenceComponent {
                     .failed_batch
                     .as_ref()
                     .is_some_and(|batch| Arc::ptr_eq(batch, &attempts))
-                    && member.pending_index.as_ref() == Some(&pending_index)
+                    && member.recovery_evidence.as_ref() == Some(&evidence)
                     && member.destination.path() == path
                     && member.row.conversation_id == conversation_id)
                     .then(|| member.row.clone())
@@ -255,7 +251,7 @@ impl RuntimePersistenceComponent {
             store: write.store.clone(),
             path: path.to_path_buf(),
             attempts,
-            pending_index,
+            evidence,
             entries,
         };
         retained.rows.get_mut(&leader)?.index_recovery_issued = true;
@@ -284,7 +280,7 @@ impl RuntimePersistenceComponent {
                         .failed_batch
                         .as_ref()
                         .is_some_and(|batch| Arc::ptr_eq(batch, &completion.attempts))
-                        && write.pending_index.as_ref() == Some(&completion.pending_index)
+                        && write.recovery_evidence.as_ref() == Some(&completion.evidence)
                         && write.destination.path() == completion.path
                         && write.row.conversation_id == leader.row.conversation_id
                 })
@@ -390,7 +386,7 @@ impl RuntimePersistenceComponent {
                 bytes,
                 failure: None,
                 failed_batch: None,
-                pending_index: None,
+                recovery_evidence: None,
                 index_recovery_issued: false,
                 index_recovery_waiter: Weak::new(),
                 preview,
@@ -453,7 +449,7 @@ impl RuntimePersistenceComponent {
                 .err()
                 .map(|failure| StaticPresentationFailure {
                     stage: PresentationAppendFailureStage::from(failure),
-                    pending_index: failure.pending_index_publication().cloned(),
+                    evidence: failure.recovery_evidence(),
                 }),
         );
         result.map(|_| ())
@@ -486,7 +482,7 @@ impl RuntimePersistenceComponent {
                     &write.row == row
                         && write.destination.path() == path
                         && write.failure.is_none()
-                        && write.pending_index.is_none()
+                        && write.recovery_evidence.is_none()
                 })
     }
 
@@ -510,12 +506,17 @@ impl RuntimePersistenceComponent {
     pub(crate) fn failed_static_presentation_index_for_tests(
         &self,
         attempt: u64,
-    ) -> Option<&PendingPresentationIndex> {
-        self.static_presentation_writes
+    ) -> Option<&mez_transcript_store::store::PendingPresentationIndex> {
+        match self
+            .static_presentation_writes
             .rows
             .get(&attempt)?
-            .pending_index
-            .as_ref()
+            .recovery_evidence
+            .as_ref()?
+        {
+            PresentationRecoveryEvidence::Index(index) => Some(index),
+            PresentationRecoveryEvidence::Recorded(_) => None,
+        }
     }
 
     #[cfg(test)]

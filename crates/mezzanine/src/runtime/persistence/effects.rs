@@ -630,12 +630,16 @@ impl RuntimePersistenceComponent {
         attempts: &[u64],
         entries: usize,
         failure: Option<crate::runtime::PresentationAppendFailureStage>,
-        pending_index: Option<mez_transcript_store::store::PendingPresentationIndex>,
+        evidence: Option<crate::runtime::transitions::PresentationFailureEvidence>,
     ) -> Option<(bool, Vec<u64>)> {
         let pending = self.pending_presentation_writes.get_mut(conversation_id)?;
         if attempts.is_empty() || attempts.len() > *pending {
             return None;
         }
+        let evidence = match evidence {
+            Some(evidence) => Some(evidence.qualify(attempts)?),
+            None => None,
+        };
         let mut unique = std::collections::BTreeSet::new();
         let mut screen_owners = std::collections::BTreeSet::new();
         let mut expected_entries = 0usize;
@@ -661,10 +665,7 @@ impl RuntimePersistenceComponent {
         self.static_presentation_writes.settle(
             attempts,
             failure.map(
-                |stage| super::static_presentation::StaticPresentationFailure {
-                    stage,
-                    pending_index,
-                },
+                |stage| super::static_presentation::StaticPresentationFailure { stage, evidence },
             ),
         );
         *pending -= attempts.len();

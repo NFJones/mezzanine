@@ -478,7 +478,7 @@ impl RuntimeSessionService {
                 attempts,
                 entries,
                 stage,
-                pending_index,
+                evidence,
                 error,
             } => {
                 let Some((conversation_clear, screen_owners)) =
@@ -488,7 +488,7 @@ impl RuntimeSessionService {
                         &attempts,
                         entries,
                         Some(stage),
-                        pending_index,
+                        evidence,
                     )
                 else {
                     return Ok(crate::runtime::RuntimeTransition::default());

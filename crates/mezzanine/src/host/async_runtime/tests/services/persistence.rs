@@ -1547,7 +1547,7 @@ async fn assert_presentation_commit_requires_ack(unknown_outcome: bool) {
                     attempts: vec![attempt],
                     entries: entries.len(),
                     stage: PresentationAppendFailureStage::Uncertain,
-                    pending_index: None,
+                    evidence: None,
                     error: "fixture: writer outcome unavailable".into(),
                 },
             ));
