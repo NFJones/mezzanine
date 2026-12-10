@@ -2765,39 +2765,52 @@ impl AgentTranscriptStore {
         };
         let _conversation_lock = self.acquire_conversation_lock(&first.conversation_id)?;
         self.check_public_presentation_append_locked(&first.conversation_id)?;
-        self.append_presentation_many_locked_observed(entries, false)
+        self.append_presentation_many_locked_observed(entries, None)
     }
 
     /// Appends an ordinary batch with an on-disk record of its exact assigned
     /// bytes before issuing any rows. An error does not authorize resubmission:
     /// a published record can remain even if no row was issued by this call.
-    /// This path does not start a new compaction as part of append settlement.
+    /// An earlier, settled tail may be compacted before publishing this batch;
+    /// neither append settlement nor live recovery compacts the new rows.
     pub fn append_recorded_presentation_many_observed(
         &self,
         entries: &[AgentPresentationEntry],
+    ) -> std::result::Result<usize, PresentationAppendFailure> {
+        self.append_recorded_presentation_many_with_tail_bound(
+            entries,
+            presentation_append::MAX_BATCH_BYTES as u64,
+        )
+    }
+
+    fn append_recorded_presentation_many_with_tail_bound(
+        &self,
+        entries: &[AgentPresentationEntry],
+        tail_bound: u64,
     ) -> std::result::Result<usize, PresentationAppendFailure> {
         let Some(first) = entries.first() else {
             return Ok(0);
         };
         let _conversation_lock = self.acquire_conversation_lock(&first.conversation_id)?;
         self.check_public_presentation_append_locked(&first.conversation_id)?;
-        self.append_presentation_many_locked_observed(entries, true)
+        self.append_presentation_many_locked_observed(entries, Some(tail_bound))
     }
 
     /// Assigns and persists a batch while its conversation lock is already held.
     fn append_presentation_many_locked(&self, entries: &[AgentPresentationEntry]) -> Result<usize> {
-        self.append_presentation_many_locked_observed(entries, false)
+        self.append_presentation_many_locked_observed(entries, None)
             .map_err(PresentationAppendFailure::into_error)
     }
 
     fn append_presentation_many_locked_observed(
         &self,
         entries: &[AgentPresentationEntry],
-        recorded: bool,
+        recorded_tail_bound: Option<u64>,
     ) -> std::result::Result<usize, PresentationAppendFailure> {
         let Some(first) = entries.first() else {
             return Ok(0);
         };
+        let recorded = recorded_tail_bound.is_some();
         validate_conversation_id(&first.conversation_id).map_err(TranscriptStoreError::from)?;
         let ordinary = entries.iter().all(Self::ordinary_index_settlement_row);
         if recorded && (!ordinary || entries.len() > presentation_append::MAX_ROWS) {
@@ -2848,8 +2861,12 @@ impl AgentTranscriptStore {
         let path = self.presentation_path_for(&first.conversation_id)?;
         // Reuse the allocator's scan. The pinned read descriptor (if any)
         // keeps this observation tied to the inode opened for append below.
-        let (frontier, prefix) = if recorded {
-            let prefix = Self::observe_recorded_presentation_prefix(&path, &first.conversation_id)?;
+        let (frontier, prefix) = if let Some(tail_bound) = recorded_tail_bound {
+            let prefix = Self::observe_recorded_presentation_prefix(
+                &path,
+                &first.conversation_id,
+                tail_bound,
+            )?;
             let indexed = self.read_bounded_presentation_index(&first.conversation_id)?;
             let frontier = prefix
                 .sequence
@@ -2902,10 +2919,10 @@ impl AgentTranscriptStore {
                 );
             }
             let row = entry.encode()?;
-            if recorded
+            if let Some(tail_bound) = recorded_tail_bound
                 && (row.len() > presentation_append::MAX_ENCODED_ROW_BYTES
-                    || encoded.len().saturating_add(row.len()).saturating_add(1)
-                        > presentation_append::MAX_BATCH_BYTES)
+                    || (encoded.len().saturating_add(row.len()).saturating_add(1) as u64)
+                        > tail_bound)
             {
                 return Err(TranscriptStoreError::invalid_args(
                     "recorded presentation append exceeds the encoded batch bounds",
@@ -2924,25 +2941,50 @@ impl AgentTranscriptStore {
         self.retire_active_delete_before_presentation(&first.conversation_id)?;
         self.ensure_session_dir(&first.conversation_id)?;
         let mut file = Self::open_presentation_tail_for_append(&path)?;
-        let original = file.metadata().map_err(TranscriptStoreError::from)?;
         let prefix_digest = if let Some(prefix) = prefix {
-            let same_tail = match prefix.tail {
+            let selected = file.metadata().map_err(TranscriptStoreError::from)?;
+            let same_tail = match &prefix.tail {
                 Some(file) => {
                     let observed = file.metadata().map_err(TranscriptStoreError::from)?;
-                    original.dev() == observed.dev() && original.ino() == observed.ino()
+                    selected.dev() == observed.dev() && selected.ino() == observed.ino()
                 }
                 None => true,
             };
-            if !same_tail || original.len() != prefix.length {
+            if !same_tail || selected.len() != prefix.length {
                 return Err(TranscriptStoreError::conflict(
                     "presentation tail changed between sequence allocation and append",
                 )
                 .into());
             }
-            Some(prefix.digest)
+            if let Some(tail_bound) = recorded_tail_bound
+                && (prefix.length >= self.presentation_compaction_threshold
+                    || prefix.length.saturating_add(encoded.len() as u64) > tail_bound)
+            {
+                if self.read_bounded_presentation_index(&first.conversation_id)?
+                    != Some((frontier, true))
+                {
+                    return Err(TranscriptStoreError::conflict(
+                        "recorded tail reclamation requires a qualified index at the frontier",
+                    )
+                    .into());
+                }
+                // Persist absence of the old append record before retiring any
+                // bytes it could still describe after a crash.
+                self.sync_presentation_session_dir(&first.conversation_id)?;
+                self.compact_presentation_tail(
+                    &first.conversation_id,
+                    &path,
+                    &mut file,
+                    Some(&prefix),
+                )?;
+                Some(Sha256::digest([]).into())
+            } else {
+                Some(prefix.digest)
+            }
         } else {
             None
         };
+        let original = file.metadata().map_err(TranscriptStoreError::from)?;
         let publication = if recorded {
             let digest = prefix_digest.ok_or_else(|| {
                 TranscriptStoreError::invalid_state("recorded append has no prefix observation")
@@ -3926,17 +3968,47 @@ impl AgentTranscriptStore {
         path: &Path,
         tail: &mut std_fs::File,
     ) -> Result<()> {
+        self.compact_presentation_tail(conversation_id, path, tail, None)
+    }
+
+    /// For recorded writes, the bounded observation is the exact source we
+    /// may reclaim. Never enter the legacy recovery reader on this path.
+    fn compact_presentation_tail(
+        &self,
+        conversation_id: &str,
+        path: &Path,
+        tail: &mut std_fs::File,
+        recorded_prefix: Option<&PresentationPrefixObservation>,
+    ) -> Result<()> {
         #[cfg(test)]
         if let Some(replace) = BEFORE_PRESENTATION_COMPACTION.with(|probe| probe.take()) {
             replace(path);
         }
         Self::check_selected_presentation_tail(path, tail)?;
-        if tail.metadata()?.len() < self.presentation_compaction_threshold {
+        let length = tail.metadata()?.len();
+        if recorded_prefix.is_none() && length < self.presentation_compaction_threshold {
             return Ok(());
         }
         let mut data = Vec::new();
         tail.seek(SeekFrom::Start(0))?;
-        tail.read_to_end(&mut data)?;
+        if let Some(prefix) = recorded_prefix {
+            if length != prefix.length {
+                return Err(TranscriptStoreError::conflict(
+                    "recorded compaction source length changed",
+                ));
+            }
+            (&mut *tail).take(prefix.length).read_to_end(&mut data)?;
+            if data.len() as u64 != prefix.length
+                || tail.metadata()?.len() != prefix.length
+                || Sha256::digest(&data).as_slice() != prefix.digest
+            {
+                return Err(TranscriptStoreError::conflict(
+                    "recorded compaction source differs from the qualified tail",
+                ));
+            }
+        } else {
+            tail.read_to_end(&mut data)?;
+        }
         if data.is_empty() {
             return Ok(());
         }
@@ -3944,39 +4016,93 @@ impl AgentTranscriptStore {
             TranscriptStoreError::invalid_args(format!("presentation compression failed: {error}"))
         })?;
         let compressed_path = self.presentation_compressed_path_for(conversation_id)?;
-        let frame_offset = std_fs::metadata(&compressed_path)
-            .map(|metadata| metadata.len())
-            .unwrap_or(0);
+        let checked_archive = if recorded_prefix.is_some() {
+            match Self::open_checked_presentation_tail(
+                &compressed_path,
+                OpenOptions::new().append(true),
+            ) {
+                Ok(file) => Some(file),
+                Err(error) if error.io_kind() == Some(std::io::ErrorKind::NotFound) => None,
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
+        let frame_offset = if recorded_prefix.is_some() {
+            let offset = match &checked_archive {
+                Some(file) => file.metadata()?.len(),
+                None => 0,
+            };
+            if offset.saturating_add(compressed.len() as u64)
+                > presentation_append::MAX_BATCH_BYTES as u64
+            {
+                return Err(TranscriptStoreError::conflict(
+                    "recorded compaction exceeds the compressed history observation bound",
+                ));
+            }
+            offset
+        } else {
+            std_fs::metadata(&compressed_path)
+                .map(|metadata| metadata.len())
+                .unwrap_or(0)
+        };
         Self::check_selected_presentation_tail(path, tail)?;
         // Publish the exact frame range and the digest of the source it consumes
         // before the frame exists, so an interrupted publication is
         // distinguishable from corruption when this store is reopened.
-        self.write_presentation_compaction_witness(
-            conversation_id,
-            &PresentationCompactionWitness {
-                frame_offset,
-                frame_length: u64::try_from(compressed.len()).map_err(|_| {
-                    TranscriptStoreError::invalid_state("presentation frame length overflow")
-                })?,
-                source_bytes: u64::try_from(data.len()).map_err(|_| {
-                    TranscriptStoreError::invalid_state("presentation tail length overflow")
-                })?,
-                source_digest: presentation_compaction_digest(&data),
-            },
-        )?;
-        let mut compressed_file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&compressed_path)?;
+        let witness = PresentationCompactionWitness {
+            frame_offset,
+            frame_length: u64::try_from(compressed.len()).map_err(|_| {
+                TranscriptStoreError::invalid_state("presentation frame length overflow")
+            })?,
+            source_bytes: u64::try_from(data.len()).map_err(|_| {
+                TranscriptStoreError::invalid_state("presentation tail length overflow")
+            })?,
+            source_digest: presentation_compaction_digest(&data),
+        };
+        let mut compressed_file = if recorded_prefix.is_some() {
+            if let Some(file) = &checked_archive {
+                Self::check_selected_presentation_tail(&compressed_path, file)?;
+            }
+            self.publish_recorded_compaction_witness(conversation_id, &witness)?;
+            let file = match checked_archive {
+                Some(file) => file,
+                None => Self::open_checked_presentation_tail(
+                    &compressed_path,
+                    OpenOptions::new().create_new(true).append(true).mode(0o600),
+                )?,
+            };
+            file.set_permissions(std_fs::Permissions::from_mode(0o600))?;
+            file
+        } else {
+            self.write_presentation_compaction_witness(conversation_id, &witness)?;
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&compressed_path)?
+        };
         compressed_file.write_all(&compressed)?;
         compressed_file.sync_all()?;
-        set_private_file_permissions(&compressed_path)?;
-        drop(compressed_file);
+        if recorded_prefix.is_some() {
+            Self::check_selected_presentation_tail(&compressed_path, &compressed_file)?;
+        } else {
+            set_private_file_permissions(&compressed_path)?;
+        }
         // The compressed history name must be durable before its only cleartext
         // source is retired.
         self.sync_presentation_session_dir(conversation_id)?;
 
         Self::check_selected_presentation_tail(path, tail)?;
+        if let Some(prefix) = recorded_prefix {
+            Self::check_selected_presentation_tail(&compressed_path, &compressed_file)?;
+            if tail.metadata()?.len() != prefix.length
+                || compressed_file.metadata()?.len() != frame_offset + compressed.len() as u64
+            {
+                return Err(TranscriptStoreError::conflict(
+                    "recorded compaction backing length changed before retirement",
+                ));
+            }
+        }
         // Once the frame is durable, retirement affects only the original
         // descriptor. If its name changes here, the old cleartext file may
         // already be empty when we detect the conflict. Keep the witness and
@@ -3988,6 +4114,9 @@ impl AgentTranscriptStore {
         tail.set_len(0)?;
         tail.sync_all()?;
         Self::check_selected_presentation_tail(path, tail)?;
+        if recorded_prefix.is_some() {
+            Self::check_selected_presentation_tail(&compressed_path, &compressed_file)?;
+        }
         // The cleartext source is retired, so the publication is complete and
         // needs no recovery evidence.
         self.clear_presentation_compaction_witness(conversation_id)?;
@@ -4019,6 +4148,23 @@ impl AgentTranscriptStore {
         Ok(self
             .session_dir_for(conversation_id)?
             .join(SESSION_PRESENTATION_COMPACTION_FILE_NAME))
+    }
+
+    /// Use a complete, synced witness before appending any compressed bytes.
+    fn publish_recorded_compaction_witness(
+        &self,
+        conversation_id: &str,
+        witness: &PresentationCompactionWitness,
+    ) -> Result<()> {
+        let directory = self.session_dir_for(conversation_id)?;
+        let path = self.presentation_compaction_witness_path_for(conversation_id)?;
+        let mut stage = super::active_metadata::Stage::create(&directory)?;
+        stage.file.write_all(witness.encode().as_bytes())?;
+        stage.file.sync_all()?;
+        Self::check_selected_presentation_tail(&stage.path, &stage.file)?;
+        std_fs::hard_link(&stage.path, &path)?;
+        drop(stage);
+        self.sync_presentation_session_dir(conversation_id)
     }
 
     /// Reads the publication witness, treating absent or unreadable evidence as

@@ -505,6 +505,7 @@ impl AgentTranscriptStore {
     pub(super) fn observe_recorded_presentation_prefix(
         path: &Path,
         conversation_id: &str,
+        tail_bound: u64,
     ) -> Result<PresentationPrefixObservation> {
         let mut digest = Sha256::new();
         let file = match Self::open_checked_presentation_tail(path, OpenOptions::new().read(true)) {
@@ -520,7 +521,7 @@ impl AgentTranscriptStore {
             Err(error) => return Err(error),
         };
         let length = file.metadata()?.len();
-        if length > MAX_BATCH_BYTES as u64 {
+        if length > tail_bound {
             return Err(TranscriptStoreError::conflict(
                 "presentation append prefix exceeds the recovery bound",
             ));

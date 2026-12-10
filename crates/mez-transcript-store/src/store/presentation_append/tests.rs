@@ -290,6 +290,137 @@ fn recorded_writer_recovers_torn_batch_without_compacting_its_source() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn recorded_writer_reclaims_previous_tail_before_publishing_next_record() {
+    let root = crate::tests::temp_root("recorded-writer-reclaims-tail");
+    let cid = "history";
+    let store = AgentTranscriptStore::new(root.clone())
+        .with_presentation_compaction_threshold(1)
+        .unwrap();
+    let rows = [1, 2, 3].map(|sequence| crate::tests::presentation(cid, sequence));
+    let tail = store.presentation_path(cid).unwrap();
+    let archive = store.presentation_compressed_path_for(cid).unwrap();
+    let pending = tail.with_file_name("presentation-append.pending");
+    for (offset, row) in rows.iter().enumerate() {
+        let bytes = store
+            .append_recorded_presentation_many_observed(std::slice::from_ref(row))
+            .unwrap();
+        assert_eq!(bytes, row.encode().unwrap().len() + 1);
+        assert!(!pending.exists());
+        assert_eq!(archive.exists(), offset != 0);
+        assert_eq!(
+            fs::read_to_string(&tail).unwrap(),
+            format!("{}\n", row.encode().unwrap())
+        );
+        assert_eq!(store.inspect_presentation(cid).unwrap(), rows[..=offset]);
+    }
+    drop(store);
+    let reopened = AgentTranscriptStore::new(root.clone());
+    assert_eq!(reopened.inspect_presentation(cid).unwrap(), rows);
+    assert_eq!(reopened.latest_presentation_sequence(cid).unwrap(), 3);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn recorded_writer_keeps_the_next_tail_observable() {
+    let root = crate::tests::temp_root("recorded-writer-prospective-tail");
+    let cid = "history";
+    let rows = [1, 2, 3, 4].map(|sequence| crate::tests::presentation(cid, sequence));
+    let row_bytes = |row: &AgentPresentationEntry| row.encode().unwrap().len() as u64 + 1;
+    let bound = row_bytes(&rows[0]) + row_bytes(&rows[1]);
+    let store = AgentTranscriptStore::new(root.clone())
+        .with_presentation_compaction_threshold(bound + 1)
+        .unwrap();
+    let tail = store.presentation_path(cid).unwrap();
+    let archive = store.presentation_compressed_path_for(cid).unwrap();
+    let append = |batch| store.append_recorded_presentation_many_with_tail_bound(batch, bound);
+
+    append(&rows[..2]).unwrap();
+    assert_eq!(fs::metadata(&tail).unwrap().len(), bound);
+    assert!(!archive.exists());
+    append(&rows[2..3]).unwrap();
+    // Before the fix the previous call succeeds but strands this one.
+    append(&rows[3..]).unwrap();
+    assert!(archive.exists());
+    assert!(fs::metadata(&tail).unwrap().len() <= bound);
+    assert_eq!(store.inspect_presentation(cid).unwrap(), rows);
+    assert_eq!(store.latest_presentation_sequence(cid).unwrap(), 4);
+    assert!(!tail.with_file_name("presentation-append.pending").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn recorded_reclamation_interruption_does_not_issue_next_batch() {
+    use crate::store::{BEFORE_PRESENTATION_TAIL_RETIREMENT, PresentationAppendFailure};
+
+    let root = crate::tests::temp_root("recorded-reclamation-interruption");
+    let cid = "history";
+    let store = AgentTranscriptStore::new(root.clone())
+        .with_presentation_compaction_threshold(1)
+        .unwrap();
+    let [first, next] = [1, 2].map(|sequence| crate::tests::presentation(cid, sequence));
+    let tail = store.presentation_path(cid).unwrap();
+    let index = tail.with_file_name("presentation-index.tsv");
+    let pending = tail.with_file_name("presentation-append.pending");
+    let witness = store.presentation_compaction_witness_path_for(cid).unwrap();
+    let archive = store.presentation_compressed_path_for(cid).unwrap();
+    store
+        .append_recorded_presentation_many_observed(std::slice::from_ref(&first))
+        .unwrap();
+    let first_bytes = fs::read(&tail).unwrap();
+    let first_index = fs::read(&index).unwrap();
+    let moved_tail = root.join("original-tail");
+    let moved = moved_tail.clone();
+    BEFORE_PRESENTATION_TAIL_RETIREMENT.with(|probe| {
+        assert!(
+            probe
+                .replace(Some(Box::new(move |path| {
+                    fs::rename(path, moved).unwrap();
+                    fs::write(path, b"replacement\n").unwrap();
+                })))
+                .is_none()
+        );
+    });
+    let failure = store
+        .append_recorded_presentation_many_observed(std::slice::from_ref(&next))
+        .unwrap_err();
+    assert!(
+        matches!(failure, PresentationAppendFailure::NotIssued(error)
+        if error.kind() == TranscriptStoreErrorKind::Conflict)
+    );
+    assert_eq!(fs::read(&tail).unwrap(), b"replacement\n");
+    assert!(fs::read(&moved_tail).unwrap().is_empty());
+    assert_eq!(fs::read(&index).unwrap(), first_index);
+    assert!(!pending.exists());
+    assert!(witness.is_file());
+    assert_eq!(
+        zstd::stream::decode_all(File::open(&archive).unwrap()).unwrap(),
+        first_bytes
+    );
+    fs::rename(moved_tail, &tail).unwrap();
+    drop(store);
+
+    let reopened = AgentTranscriptStore::new(root.clone());
+    assert_eq!(
+        reopened.inspect_presentation(cid).unwrap().as_slice(),
+        std::slice::from_ref(&first)
+    );
+    let failure = reopened
+        .append_recorded_presentation_many_observed(std::slice::from_ref(&next))
+        .unwrap_err();
+    assert!(
+        matches!(failure, PresentationAppendFailure::NotIssued(error)
+        if error.kind() == TranscriptStoreErrorKind::Conflict)
+    );
+    assert!(witness.is_file());
+    assert!(!pending.exists());
+    // Only the existing compaction owner may finish its interrupted work.
+    reopened.append_presentation(&next).unwrap();
+    assert_eq!(reopened.inspect_presentation(cid).unwrap(), [first, next]);
+    assert!(!witness.exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// Live recovery needs both original file identities and the exact ordered
 /// batch, even if a replacement backing file has identical contents.
 #[test]
