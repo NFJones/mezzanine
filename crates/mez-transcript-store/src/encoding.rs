@@ -272,7 +272,25 @@ impl AgentPresentationEntry {
 
     /// Decodes one presentation entry from the store's TSV format.
     pub(super) fn decode(line: &str) -> Result<Self> {
-        let fields = split_fields(line)?;
+        let entry = Self::decode_fields(split_fields(line)?)?.normalized_for_agent_log_wrap();
+        entry.validate()?;
+        Ok(entry)
+    }
+
+    /// Parses the writer's current field layout without replay normalization.
+    /// The record reader separately bounds the input and validates the row.
+    #[cfg(test)]
+    pub(super) fn decode_append_record_row(line: &str) -> Result<Self> {
+        let mut fields = line.splitn(15, '\t');
+        if fields.next() != Some(AGENT_PRESENTATION_VERSION) || fields.count() != 13 {
+            return Err(TranscriptStoreError::invalid_args(
+                "invalid presentation append record row layout",
+            ));
+        }
+        Self::decode_fields(split_fields(line)?)
+    }
+
+    fn decode_fields(fields: Vec<String>) -> Result<Self> {
         let legacy = fields[0] == LEGACY_AGENT_PRESENTATION_VERSION;
         let source_legacy = fields[0] == SOURCE_AGENT_PRESENTATION_VERSION;
         if !((legacy && (fields.len() == 10 || fields.len() == 11))
@@ -283,7 +301,7 @@ impl AgentPresentationEntry {
                 "invalid presentation entry",
             ));
         }
-        let entry = Self {
+        Ok(Self {
             conversation_id: fields[1].clone(),
             sequence: parse_u64(&fields[2], "presentation sequence")?,
             created_at_unix_seconds: parse_u64(&fields[3], "presentation created_at_unix_seconds")?,
@@ -314,10 +332,7 @@ impl AgentPresentationEntry {
             ansi_text: fields.get(10).filter(|value| !value.is_empty()).cloned(),
             source_text: fields.get(11).filter(|value| !value.is_empty()).cloned(),
             source_content_type: fields.get(12).filter(|value| !value.is_empty()).cloned(),
-        };
-        let entry = entry.normalized_for_agent_log_wrap();
-        entry.validate()?;
-        Ok(entry)
+        })
     }
 }
 

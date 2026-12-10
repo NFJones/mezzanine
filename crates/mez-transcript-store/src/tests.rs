@@ -1588,7 +1588,7 @@ fn agent_session_metadata(
 }
 
 /// Builds one presentation fixture with multiline display and copy payloads.
-fn presentation(conversation_id: &str, sequence: u64) -> AgentPresentationEntry {
+pub(super) fn presentation(conversation_id: &str, sequence: u64) -> AgentPresentationEntry {
     AgentPresentationEntry {
         conversation_id: conversation_id.to_string(),
         sequence,

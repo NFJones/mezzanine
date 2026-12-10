@@ -11,6 +11,10 @@ pub use budget::BudgetBindingLease;
 mod frozen_copy;
 #[cfg(any(test, feature = "test-support"))]
 mod legacy_fixtures;
+// Keep record qualification offline until destination selection and publication
+// can be coupled to the lifecycle owner.
+#[cfg(test)]
+mod presentation_append;
 mod presentation_retention;
 pub use presentation_retention::PresentationRetentionClaim;
 
