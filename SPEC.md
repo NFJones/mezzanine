@@ -22705,6 +22705,15 @@ unroutable namespace failures remain startup errors. This isolation MUST NOT
 repair source, settle failed receipts, infer missing prompts, resume interrupted
 work or bypass qualified original-store native/message/budget recovery. Strict
 global recovery and qualified native restore retain their existing error behavior.
+Before inspecting an eligible bound conversation for an unterminated presentation
+tail, ordinary Initial startup MAY recover an existing pending ordinary append
+record. A retained startup refusal MUST prevent this automatic repair. Recovery
+MUST qualify the original cleartext generation, exact prior prefix and frontier,
+and recorded batch through EOF before appending only missing bytes. It MUST sync
+the tail and publish the index and catalog before retiring the record. A local
+evidence refusal MUST withhold the binding without changing the refused payload
+or record. This repair MUST NOT acknowledge a runtime attempt or replay provider,
+action, or input work. Shared store errors remain startup errors.
 Refused conversations and withheld persistent children MUST retain a durable
 automatic-retention veto under `.startup-refusals-v1/<conversation-id>`, even
 after their active binding is replaced or another daemon launches. This marker

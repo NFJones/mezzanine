@@ -231,10 +231,14 @@ write is refused before installation. This protection is not durable across
 restart and does not cover explicit deletion, other processes, path aliases,
 or replacement of the store root.
 
-During ordinary startup, a checked cleartext presentation tail that ends
-mid-record can withhold its saved pane binding without blocking independent
-bindings. Startup retains the original checkpoint and leaves the torn tail
-unchanged. This check does not recover the missing output or authorize a retry.
+During ordinary startup, an existing pending ordinary presentation append
+record can repair its original cleartext tail. Startup verifies the original
+tail generation, prior history, and exact batch bytes before writing only the
+missing part. A mismatched record or a torn tail without a qualifying record
+can withhold its saved pane binding without blocking independent bindings.
+Startup preserves the original checkpoint and the refused evidence. A retained
+startup refusal prevents automatic repair on later launches. This does not
+recover memory-only output, acknowledge a runtime write, or rerun agent work.
 
 Active pane-to-conversation bindings now use independent version-1 checkpoints
 at `agent-sessions/.active-agent-session-metadata-v1/<session-key>.json`. The

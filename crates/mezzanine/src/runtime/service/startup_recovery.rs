@@ -1,12 +1,14 @@
 //! Ordinary daemon startup isolates refused transcript owners before hydration.
 //!
-//! No failed conversation is installed, repaired, acknowledged or deleted. The
-//! original complete active checkpoint is backed up before later checkpoints can
-//! replace its bindings. Qualified native restoration uses strict recovery and
-//! never enters this fallback. A user shell may start a fresh conversation;
-//! explicit resume of the refused source still performs ordinary integrity checks.
+//! An exact recorded presentation append can settle before ordinary hydration.
+//! Refused conversations are not installed or acknowledged; the complete active
+//! checkpoint is backed up before later checkpoints can replace its bindings.
+//! Qualified native restoration never enters this fallback. A user shell may
+//! start a fresh conversation; explicit resume still checks saved-source integrity.
 
 use super::*;
+use mez_transcript_store::TranscriptStoreError;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 impl RuntimeSessionService {
     /// Prepares independently recoverable ordinary bindings and emits explicit
@@ -17,12 +19,9 @@ impl RuntimeSessionService {
         store: &AgentTranscriptStore,
         records: Vec<AgentSessionMetadata>,
         check_required_raw: bool,
-        catalog_refusals: std::collections::BTreeMap<
-            String,
-            mez_transcript_store::TranscriptStoreError,
-        >,
+        catalog_refusals: BTreeMap<String, TranscriptStoreError>,
     ) -> Result<Vec<AgentSessionMetadata>> {
-        let mut required = std::collections::BTreeMap::<&str, u64>::new();
+        let mut required = BTreeMap::<&str, u64>::new();
         if check_required_raw {
             for record in &records {
                 if record.transcript_entries > 0
@@ -46,45 +45,15 @@ impl RuntimeSessionService {
                         .into_transcript_store_error()
                     });
             }
-            if check_required_raw
-                && !failures.contains_key(&record.conversation_id)
-                && runtime_pane_by_id(&self.session, &record.pane_id).is_ok()
-                && store.startup_has_unterminated_presentation_tail(&record.conversation_id)?
-            {
-                failures.insert(
-                    record.conversation_id.clone(),
-                    mez_transcript_store::TranscriptStoreError::invalid_state(
-                        "presentation tail has an unterminated row",
-                    ),
-                );
-            }
         }
-        if failures.is_empty() {
-            return Ok(records);
-        }
-        loop {
-            let before = failures.len();
-            for record in &records {
-                if failures.contains_key(&record.conversation_id)
-                    || !record.persistent_subagent_owned
-                {
-                    continue;
-                }
-                if let Some(parent) =
-                    store.persistent_subagent_parent_conversation(&record.conversation_id)?
-                    && failures.contains_key(&parent)
-                {
-                    failures.insert(
-                        record.conversation_id.clone(),
-                        MezError::conflict("persistent parent transcript recovery was refused")
-                            .into_transcript_store_error(),
-                    );
-                }
-            }
-            if failures.len() == before {
-                break;
-            }
-        }
+        let eligible = if check_required_raw {
+            Some(self.prepare_startup_presentation(store, &records, &mut failures)?)
+        } else {
+            // Preserve the existing non-Initial refusal path without enabling
+            // presentation repair there.
+            Self::propagate_startup_refusals(store, &records, &mut failures)?;
+            None
+        };
         let backup = if records
             .iter()
             .any(|record| failures.contains_key(&record.conversation_id))
@@ -121,7 +90,146 @@ impl RuntimeSessionService {
         }
         Ok(records
             .into_iter()
-            .filter(|record| !failures.contains_key(&record.conversation_id))
+            .filter(|record| {
+                !failures.contains_key(&record.conversation_id)
+                    && eligible
+                        .as_ref()
+                        .is_none_or(|eligible| eligible.contains(&record.conversation_id))
+            })
             .collect())
+    }
+
+    /// Evaluate parents before their children, independent of checkpoint order.
+    /// Only eligible live bindings can mutate presentation evidence. Keep the
+    /// full graph so a refusal can still flow through a missing pane.
+    fn prepare_startup_presentation(
+        &self,
+        store: &AgentTranscriptStore,
+        records: &[AgentSessionMetadata],
+        failures: &mut BTreeMap<String, TranscriptStoreError>,
+    ) -> Result<BTreeSet<String>> {
+        let mut subjects = BTreeMap::<&str, (bool, bool)>::new();
+        let mut live_bindings = BTreeSet::new();
+        for record in records {
+            let (live, owned) = subjects.entry(&record.conversation_id).or_default();
+            if runtime_pane_by_id(&self.session, &record.pane_id).is_ok() {
+                *live = true;
+                live_bindings.insert((record.conversation_id.as_str(), record.pane_id.as_str()));
+            }
+            *owned |= record.persistent_subagent_owned;
+        }
+        let mut parents = BTreeMap::new();
+        let mut children = BTreeMap::<&str, Vec<&str>>::new();
+        let mut ready = VecDeque::new();
+        for (&conversation, &(_, owned)) in &subjects {
+            if owned
+                && !failures.contains_key(conversation)
+                && let Some(parent) = store.persistent_subagent_parent_conversation(conversation)?
+            {
+                if let Some((&parent, _)) = subjects.get_key_value(parent.as_str()) {
+                    children.entry(parent).or_default().push(conversation);
+                } else {
+                    ready.push_back(conversation);
+                }
+                parents.insert(conversation, parent);
+            } else {
+                ready.push_back(conversation);
+            }
+        }
+        let mut order = Vec::with_capacity(subjects.len());
+        while let Some(conversation) = ready.pop_front() {
+            order.push(conversation);
+            if let Some(dependents) = children.remove(conversation) {
+                ready.extend(dependents);
+            }
+        }
+        if order.len() != subjects.len() {
+            return Err(MezError::invalid_state(
+                "persistent startup ownership contains a cycle",
+            ));
+        }
+        let mut eligible = BTreeSet::new();
+        for conversation in order {
+            if failures.contains_key(conversation) {
+                continue;
+            }
+            let parent = parents.get(conversation).map(String::as_str);
+            if parent.is_some_and(|parent| failures.contains_key(parent)) {
+                failures.insert(conversation.to_owned(), Self::startup_parent_refusal());
+                continue;
+            }
+            let (live, owned) = subjects[conversation];
+            if !live {
+                continue;
+            }
+            if owned {
+                let Some(parent) = parent.filter(|parent| eligible.contains(parent)) else {
+                    continue;
+                };
+                // Hydration requires the original parent agent and conversation,
+                // not just another live pane carrying the same conversation.
+                let Some(lineage) = store.conversation_subagent_lineage(conversation)? else {
+                    continue;
+                };
+                if !lineage
+                    .parent_agent_id
+                    .strip_prefix("agent-")
+                    .is_some_and(|pane| live_bindings.contains(&(parent, pane)))
+                {
+                    continue;
+                }
+            }
+            let failure = if let Some(error) =
+                store.recover_pending_presentation_append_for_startup(conversation)?
+            {
+                Some(error)
+            } else if store.startup_has_unterminated_presentation_tail(conversation)? {
+                Some(TranscriptStoreError::invalid_state(
+                    "presentation tail has an unterminated row",
+                ))
+            } else {
+                None
+            };
+            if let Some(error) = failure {
+                failures.insert(conversation.to_owned(), error);
+            } else {
+                eligible.insert(conversation);
+            }
+        }
+        Ok(eligible.into_iter().map(str::to_owned).collect())
+    }
+
+    fn startup_parent_refusal() -> TranscriptStoreError {
+        TranscriptStoreError::conflict("persistent parent transcript recovery was refused")
+    }
+
+    fn propagate_startup_refusals(
+        store: &AgentTranscriptStore,
+        records: &[AgentSessionMetadata],
+        failures: &mut BTreeMap<String, TranscriptStoreError>,
+    ) -> Result<()> {
+        while !failures.is_empty() {
+            let before = failures.len();
+            for record in records {
+                if failures.contains_key(&record.conversation_id)
+                    || !record.persistent_subagent_owned
+                {
+                    continue;
+                }
+                if let Some(parent) =
+                    store.persistent_subagent_parent_conversation(&record.conversation_id)?
+                    && failures.contains_key(&parent)
+                {
+                    failures.insert(
+                        record.conversation_id.clone(),
+                        Self::startup_parent_refusal(),
+                    );
+                }
+            }
+            if failures.len() == before {
+                break;
+            }
+        }
+        Ok(())
     }
 }

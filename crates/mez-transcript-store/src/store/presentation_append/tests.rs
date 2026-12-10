@@ -247,6 +247,33 @@ fn pending_record_recovers_exact_suffix_once() {
 }
 
 #[test]
+fn startup_refusal_keeps_exact_pending_append_untouched() {
+    let root = crate::tests::temp_root("presentation-startup-veto");
+    let store = AgentTranscriptStore::new(root.clone());
+    let row = crate::tests::presentation("history", 7);
+    store.append_presentation(&row).unwrap();
+    store
+        .stage_torn_presentation_append_for_tests(&row)
+        .unwrap();
+    let tail = store.presentation_path("history").unwrap();
+    let paths = [
+        tail.with_file_name("presentation-append.pending"),
+        tail.with_file_name("presentation-index.tsv"),
+        tail,
+    ];
+    let before = paths.each_ref().map(|path| fs::read(path).unwrap());
+    store.retain_startup_refusal("history").unwrap();
+    let reopened = AgentTranscriptStore::new(root.clone());
+    let refusal = reopened
+        .recover_pending_presentation_append_for_startup("history")
+        .unwrap()
+        .unwrap();
+    assert_eq!(refusal.kind(), TranscriptStoreErrorKind::Conflict);
+    assert_eq!(paths.each_ref().map(|path| fs::read(path).unwrap()), before);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn recovery_refuses_oversized_prefix_before_mutation() {
     let (_, _, batch) = record_bytes();
     let root = crate::tests::temp_root("presentation-recovery-prefix-limit");
