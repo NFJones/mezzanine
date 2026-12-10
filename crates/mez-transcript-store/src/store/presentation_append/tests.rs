@@ -98,6 +98,87 @@ fn published_record_survives_reopen_without_replacing_an_existing_owner() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// The pending record belongs to the original writer, not to a later
+/// consumer that happens to see a fully framed prefix at the same path.
+#[test]
+fn pending_record_preserves_original_history_across_store_operations() {
+    use crate::TranscriptStoreErrorKind::Conflict;
+    use crate::store::PresentationAppendFailure;
+
+    let (bytes, prefix, _) = record_bytes();
+    let mut record = AppendRecord::read(bytes.as_slice(), "history", [1; 16]).unwrap();
+    let root = crate::tests::temp_root("pending-presentation-ownership");
+    let store = AgentTranscriptStore::new(root.clone());
+    store
+        .append(&crate::tests::entry(
+            "history",
+            1,
+            mez_agent::transcript::TranscriptRole::User,
+        ))
+        .unwrap();
+    let row = crate::tests::presentation("history", 7);
+    store.append_presentation(&row).unwrap();
+    let tail = store.presentation_path("history").unwrap();
+    let directory = tail.parent().unwrap();
+    let index = directory.join("presentation-index.tsv");
+    let original_index = fs::read(&index).unwrap();
+    let lease = store
+        .acquire_conversation_lock_without_recovery("history")
+        .unwrap();
+    let file = AgentTranscriptStore::open_presentation_tail_for_append(&tail).unwrap();
+    record.header.generation = ensure_tail_generation(&file).unwrap();
+    let published = PublishedRecord::publish(&root, directory, &record).unwrap();
+    let pending_path = published.path.clone();
+    let pending_bytes = fs::read(&pending_path).unwrap();
+    drop(published);
+    drop(file);
+    drop(lease);
+    drop(store);
+
+    let reopened = AgentTranscriptStore::new(root.clone());
+    let next = crate::tests::presentation("history", 8);
+    let is_conflict = |error: TranscriptStoreError| error.kind() == Conflict;
+    assert!(reopened.append_presentation(&next).is_err_and(is_conflict));
+    assert!(matches!(
+        reopened.append_presentation_many_observed(&[next]),
+        Err(PresentationAppendFailure::NotIssued(error)) if error.kind() == Conflict
+    ));
+    assert!(
+        reopened
+            .lock_presentation_snapshot("history")
+            .is_err_and(is_conflict)
+    );
+    assert!(
+        reopened
+            .inspect_presentation_for_resize("history")
+            .is_err_and(is_conflict)
+    );
+    assert!(
+        reopened
+            .latest_presentation_sequence("history")
+            .is_err_and(is_conflict)
+    );
+    assert!(
+        reopened
+            .fork("history", "forked", 100)
+            .is_err_and(is_conflict)
+    );
+    assert!(
+        reopened
+            .archive_session("history", 100)
+            .is_err_and(is_conflict)
+    );
+    assert!(reopened.delete("history").is_err_and(is_conflict));
+    assert_eq!(fs::read(&pending_path).unwrap(), pending_bytes);
+    assert_eq!(fs::read(&tail).unwrap(), prefix);
+    assert_eq!(fs::read(index).unwrap(), original_index);
+    assert!(!root.join("forked").exists());
+    reopened
+        .append_presentation(&crate::tests::presentation("sibling", 1))
+        .unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn exact_prefix_distinguishes_absent_partial_complete_and_divergent() {
     let (bytes, prefix, batch) = record_bytes();

@@ -2543,7 +2543,26 @@ impl AgentTranscriptStore {
                 "presentation append refused while active deletion is pending",
             ));
         }
-        Ok(())
+        self.require_no_pending_presentation_append_locked(conversation_id)
+    }
+
+    /// Refuses to supersede original append custody while holding the
+    /// conversation lease. Only a missing record permits ordinary operations;
+    /// unreadable or invalid records still need their own disposition.
+    pub(super) fn require_no_pending_presentation_append_locked(
+        &self,
+        conversation_id: &str,
+    ) -> Result<()> {
+        let path = self
+            .session_dir_for(conversation_id)?
+            .join("presentation-append.pending");
+        match std_fs::symlink_metadata(path) {
+            Ok(_) => Err(TranscriptStoreError::conflict(
+                "ordinary presentation append is unsettled",
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Uses the ordinary presentation append path under existing ownership.
@@ -3079,6 +3098,7 @@ impl AgentTranscriptStore {
         }
 
         let _lease = self.acquire_conversation_lock_without_recovery(cid)?;
+        self.require_no_pending_presentation_append_locked(cid)?;
         if self.fork_target_recovery_artifacts_exist(cid)? {
             return Ok(false);
         }
@@ -3292,7 +3312,7 @@ impl AgentTranscriptStore {
                 "presentation snapshot refused while active deletion is pending",
             ));
         }
-        Ok(())
+        self.require_no_pending_presentation_append_locked(conversation_id)
     }
 
     /// Reads presentation rows while the caller owns any required lock.
@@ -6205,6 +6225,7 @@ impl AgentTranscriptStore {
         let stable_baseline = self
             .initial_row_accounting_locked(source_conversation_id)?
             .and_then(|accounting| accounting.stable_records().map(Vec::from));
+        self.require_no_pending_presentation_append_locked(source_conversation_id)?;
         let presentations = self.inspect_presentation_unlocked(source_conversation_id)?;
         let fallback_source = if presentations.is_empty() && !entries.is_empty() {
             Some((

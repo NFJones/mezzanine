@@ -479,6 +479,7 @@ impl AgentTranscriptStore {
             ));
         }
         let _lock = self.acquire_conversation_lock(conversation_id)?;
+        self.require_no_pending_presentation_append_locked(conversation_id)?;
         self.ensure_archive_directory()?;
         if archive_path(self, conversation_id).is_file()
             || archive_sidecar_path(self, conversation_id).is_file()
@@ -830,6 +831,7 @@ impl AgentTranscriptStore {
         operation: ArchiveRecoveryOperation,
         payload_layout: CatalogPayloadLayout,
     ) -> Result<()> {
+        self.require_no_pending_presentation_append_locked(conversation_id)?;
         self.ensure_custody_receipts_settled_locked(conversation_id)?;
         let directory = archive_recovery_directory(self);
         fs::create_dir_all(&directory)?;

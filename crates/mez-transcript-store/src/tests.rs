@@ -168,7 +168,7 @@ fn wait_for_catalog_lock_holder(mut child: std::process::Child) {
 /// The function keeps parsing, state changes, and error propagation in
 /// the owning module so callers receive typed results instead of relying
 /// on duplicated control-flow logic.
-fn entry(conversation_id: &str, sequence: u64, role: TranscriptRole) -> TranscriptEntry {
+pub(super) fn entry(conversation_id: &str, sequence: u64, role: TranscriptRole) -> TranscriptEntry {
     TranscriptEntry {
         conversation_id: conversation_id.to_string(),
         sequence,
