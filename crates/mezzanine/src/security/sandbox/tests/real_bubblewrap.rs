@@ -74,7 +74,7 @@ impl RealBubblewrapFixture {
         let host_socket = std::env::current_dir()
             .unwrap()
             .join("target")
-            .join(format!("mez-bwrap-{unique}.sock"));
+            .join(format!("mez-bwrap-{}-{unique}.sock", std::process::id()));
         for path in [&source, &target, &sibling, &host_home] {
             fs::create_dir_all(path).unwrap();
         }
@@ -341,7 +341,11 @@ fn real_bubblewrap_enforces_maximum_authority_and_isolation() {
     let fixture = RealBubblewrapFixture::new("maximum-authority");
     let tcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let tcp_port = tcp_listener.local_addr().unwrap().port();
-    let _unix_listener = UnixListener::bind(&fixture.host_socket).unwrap();
+    // The kernel limits the address passed to bind, not the length of the
+    // resolved pathname used by the isolation check below.
+    let cwd = std::env::current_dir().unwrap();
+    let socket_address = fixture.host_socket.strip_prefix(cwd).unwrap();
+    let _unix_listener = UnixListener::bind(socket_address).unwrap();
     let mut unknown = effects();
     unknown.unknown = true;
     let evaluation = evaluation(EffectCompleteness::Unknown, unknown);
