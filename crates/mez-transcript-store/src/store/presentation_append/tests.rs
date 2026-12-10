@@ -23,6 +23,7 @@ fn encode_record(prefix: &[u8], batch: &[u8]) -> Vec<u8> {
         prior_frontier: 7,
         tail_offset: prefix.len() as u64,
         prefix_digest: Sha256::digest(prefix).into(),
+        compressed_prefix: None,
         batch_digest: Sha256::digest(batch).into(),
         batch_bytes: batch.len(),
     };
@@ -355,6 +356,84 @@ fn startup_refusal_keeps_exact_pending_append_untouched() {
         .unwrap();
     assert_eq!(refusal.kind(), TranscriptStoreErrorKind::Conflict);
     assert_eq!(paths.each_ref().map(|path| fs::read(path).unwrap()), before);
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// A settled compacted prefix can coexist with a pending append only when
+/// its exact bytes match the record and no compaction is in progress.
+#[test]
+fn recovery_requires_exact_settled_compressed_prefix() {
+    let root = crate::tests::temp_root("presentation-recovery-compressed-prefix");
+    let cid = "history";
+    let store = AgentTranscriptStore::new(root.clone())
+        .with_presentation_compaction_threshold(1)
+        .unwrap();
+    let first = crate::tests::presentation(cid, 7);
+    let next = crate::tests::presentation(cid, 8);
+    store.append_presentation(&first).unwrap();
+    let tail = store.presentation_path(cid).unwrap();
+    let compressed = store.presentation_compressed_path_for(cid).unwrap();
+    let witness = store.presentation_compaction_witness_path_for(cid).unwrap();
+    assert!(fs::read(&tail).unwrap().is_empty());
+    assert!(!witness.exists());
+    let archive = fs::read(&compressed).unwrap();
+    assert!(!archive.is_empty());
+    let store = store.with_presentation_compaction_threshold(8192).unwrap();
+    store.append_presentation(&next).unwrap();
+    assert!(!fs::read(&tail).unwrap().is_empty());
+    let pending_row = crate::tests::presentation(cid, 9);
+    store
+        .stage_torn_presentation_append_for_tests(&pending_row)
+        .unwrap();
+    let paths = [
+        tail.with_file_name("presentation-append.pending"),
+        tail.with_file_name("presentation-index.tsv"),
+        tail,
+    ];
+    let before = paths.each_ref().map(|path| fs::read(path).unwrap());
+    drop(store);
+
+    let reopened = AgentTranscriptStore::new(root.clone());
+    reopened.write_presentation_index(cid, 6).unwrap();
+    let regressed_index = fs::read(&paths[1]).unwrap();
+    assert_eq!(
+        reopened
+            .recover_pending_presentation_append(cid)
+            .unwrap_err()
+            .kind(),
+        TranscriptStoreErrorKind::Conflict
+    );
+    assert_eq!(fs::read(&paths[0]).unwrap(), before[0]);
+    assert_eq!(fs::read(&paths[1]).unwrap(), regressed_index);
+    assert_eq!(fs::read(&paths[2]).unwrap(), before[2]);
+    assert_eq!(fs::read(&compressed).unwrap(), archive);
+    fs::write(&paths[1], &before[1]).unwrap();
+    let assert_refused = || {
+        let error = reopened
+            .recover_pending_presentation_append(cid)
+            .unwrap_err();
+        assert_eq!(error.kind(), TranscriptStoreErrorKind::Conflict);
+        assert_eq!(paths.each_ref().map(|path| fs::read(path).unwrap()), before);
+    };
+    let mut changed = archive.clone();
+    changed[0] ^= 1;
+    fs::write(&compressed, &changed).unwrap();
+    assert_refused();
+    assert_eq!(fs::read(&compressed).unwrap(), changed);
+    fs::write(&compressed, &archive).unwrap();
+    fs::write(&witness, b"unsettled compaction").unwrap();
+    assert_refused();
+    assert_eq!(fs::read(&witness).unwrap(), b"unsettled compaction");
+    fs::remove_file(witness).unwrap();
+
+    assert!(reopened.recover_pending_presentation_append(cid).unwrap());
+    assert!(!reopened.recover_pending_presentation_append(cid).unwrap());
+    assert_eq!(
+        reopened.inspect_presentation(cid).unwrap(),
+        [first, next, pending_row]
+    );
+    assert_eq!(reopened.latest_presentation_sequence(cid).unwrap(), 9);
+    assert_eq!(fs::read(compressed).unwrap(), archive);
     fs::remove_dir_all(root).unwrap();
 }
 

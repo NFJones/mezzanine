@@ -116,8 +116,19 @@ struct Header {
     prior_frontier: u64,
     tail_offset: u64,
     prefix_digest: [u8; 32],
+    // Earlier records could only qualify a destination without an archive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compressed_prefix: Option<CompressedPrefix>,
     batch_digest: [u8; 32],
     batch_bytes: usize,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "test-support"), derive(Serialize))]
+#[serde(deny_unknown_fields)]
+struct CompressedPrefix {
+    bytes: u64,
+    digest: [u8; 32],
 }
 
 pub(super) struct AppendRecord {
@@ -416,6 +427,15 @@ impl AgentTranscriptStore {
         let path = self.presentation_path_for(cid)?;
         let prefix = Self::observe_presentation_prefix(&path, cid)?;
         let frontier = self.presentation_sequence_with_tail(cid, prefix.sequence)?;
+        let compressed_prefix =
+            observe_compressed_prefix(&self.presentation_compressed_path_for(cid)?)?;
+        if compressed_prefix.is_some()
+            && self.read_presentation_index(cid)? != Some((frontier, true))
+        {
+            return Err(TranscriptStoreError::conflict(
+                "recorded append requires a qualified index at the compressed history frontier",
+            ));
+        }
         let mut tail = Self::open_presentation_tail_for_append(&path)?;
         let mut row = row.normalized_for_agent_log_wrap();
         row.sequence = Self::presentation_sequence_successor(frontier)?;
@@ -429,6 +449,7 @@ impl AgentTranscriptStore {
             prior_frontier: frontier,
             tail_offset: prefix.length,
             prefix_digest: prefix.digest,
+            compressed_prefix,
             batch_digest: Sha256::digest(&batch).into(),
             batch_bytes: batch.len(),
         };
@@ -482,7 +503,6 @@ impl AgentTranscriptStore {
             return Ok(Ok(false));
         }
         if self.fork_target_recovery_artifacts_exist(conversation_id)?
-            || path_present(&self.presentation_compressed_path_for(conversation_id)?)?
             || path_present(&self.presentation_compaction_witness_path_for(conversation_id)?)?
             || path_present(&self.presentation_retiring_path_for(conversation_id)?)?
         {
@@ -549,11 +569,33 @@ impl AgentTranscriptStore {
             }
             Err(error) => return Err(error),
         };
-        let index = self
-            .read_presentation_index(conversation_id)?
-            .map_or(0, |(n, _)| n);
+        let compressed_path = self.presentation_compressed_path_for(conversation_id)?;
+        let compressed = match observe_compressed_prefix(&compressed_path) {
+            Ok(compressed) => compressed,
+            Err(error) if error.kind() == TranscriptStoreErrorKind::Conflict => {
+                return Ok(Err(error));
+            }
+            Err(error) => return Err(error),
+        };
+        if compressed != record.header.compressed_prefix {
+            return Ok(Err(TranscriptStoreError::conflict(
+                "presentation recovery compressed history differs from the original append record",
+            )));
+        }
+        let indexed = self.read_presentation_index(conversation_id)?;
+        let index = indexed.map_or(0, |(sequence, _)| sequence);
         let prior = record.header.prior_frontier;
         let already_indexed = written == record.batch.len() && index == record.last.sequence;
+        // A cleartext row can mask a regressed index in the effective frontier.
+        // When a compressed prefix exists, qualify the index independently.
+        if compressed.is_some()
+            && indexed != Some((prior, true))
+            && !(already_indexed && indexed == Some((record.last.sequence, true)))
+        {
+            return Ok(Err(TranscriptStoreError::conflict(
+                "presentation recovery qualified index differs from the original compressed history frontier",
+            )));
+        }
         if prefix_sequence > prior || (!already_indexed && index.max(prefix_sequence) != prior) {
             return Ok(Err(TranscriptStoreError::conflict(
                 "presentation recovery frontier differs from the original append record",
@@ -623,6 +665,44 @@ fn recovery_prefix_frontier(mut prefix: impl BufRead, conversation_id: &str) -> 
         }
         frontier = frontier.max(entry.sequence);
     }
+}
+
+/// Hash only the settled compressed bytes; never decompress to qualify an
+/// append. The prototype recovery bound is not a live-writer admission policy.
+fn observe_compressed_prefix(path: &Path) -> Result<Option<CompressedPrefix>> {
+    let mut file = match AgentTranscriptStore::open_checked_presentation_tail(
+        path,
+        OpenOptions::new().read(true),
+    ) {
+        Ok(file) => file,
+        Err(error) if error.io_kind() == Some(std::io::ErrorKind::NotFound) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let bytes = file.metadata()?.len();
+    if bytes > MAX_BATCH_BYTES as u64 {
+        return Err(TranscriptStoreError::conflict(
+            "presentation recovery compressed history exceeds the observation bound",
+        ));
+    }
+    let mut remaining = bytes;
+    let mut digest = Sha256::new();
+    let mut scratch = [0; 8192];
+    while remaining != 0 {
+        let count = remaining.min(scratch.len() as u64) as usize;
+        file.read_exact(&mut scratch[..count])?;
+        digest.update(&scratch[..count]);
+        remaining -= count as u64;
+    }
+    AgentTranscriptStore::check_selected_presentation_tail(path, &file)?;
+    if file.metadata()?.len() != bytes {
+        return Err(TranscriptStoreError::conflict(
+            "presentation recovery compressed history length changed",
+        ));
+    }
+    Ok(Some(CompressedPrefix {
+        bytes,
+        digest: digest.finalize().into(),
+    }))
 }
 
 fn path_present(path: &Path) -> Result<bool> {
