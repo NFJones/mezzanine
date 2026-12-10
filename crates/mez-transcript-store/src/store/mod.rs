@@ -108,6 +108,8 @@ impl std::fmt::Debug for PendingPresentationIndex {
     }
 }
 
+pub use presentation_append::PendingRecordedPresentation;
+
 /// Failure to append one presentation batch, relative to its first row write.
 #[derive(Debug, thiserror::Error)]
 pub enum PresentationAppendFailure {
@@ -126,6 +128,8 @@ pub enum PresentationAppendFailure {
         placement: Option<Box<PresentationAppendPlacement>>,
         /// Evidence for metadata-only settlement, absent at other failure stages.
         pending_index: Option<PendingPresentationIndex>,
+        /// Original recorded writer custody, when publication succeeded.
+        pending_record: Option<PendingRecordedPresentation>,
         #[source]
         error: TranscriptStoreError,
     },
@@ -137,6 +141,14 @@ impl PresentationAppendFailure {
         match self {
             Self::NotIssued(_) => None,
             Self::Uncertain { pending_index, .. } => pending_index.as_ref(),
+        }
+    }
+
+    /// Returns the original recorded writer's evidence, not a durability receipt.
+    pub fn pending_recorded_append(&self) -> Option<&PendingRecordedPresentation> {
+        match self {
+            Self::NotIssued(_) => None,
+            Self::Uncertain { pending_record, .. } => pending_record.as_ref(),
         }
     }
 
@@ -2949,7 +2961,7 @@ impl AgentTranscriptStore {
                 index_failed = true;
                 return Err(error);
             }
-            if let Some(publication) = publication {
+            if let Some(publication) = &publication {
                 self.upsert_catalog_after_presentation(latest)?;
                 Self::check_selected_presentation_tail(&path, &file)?;
                 publication.retire()?;
@@ -2967,22 +2979,28 @@ impl AgentTranscriptStore {
                 encoded_bytes: encoded.len(),
                 encoded_sha256: Sha256::digest(encoded.as_bytes()).into(),
             };
-            let pending_index =
-                prefix_digest
-                    .filter(|_| index_failed && !recorded)
-                    .map(|prefix_digest| {
-                        PendingPresentationIndex(Arc::new(PendingPresentationIndexInner {
-                            path,
-                            assigned: assigned.clone(),
-                            placement,
-                            prefix_digest,
-                            tail: file,
-                        }))
-                    });
+            let (pending_record, pending_index) = if let Some(publication) = publication {
+                (
+                    Some(PendingRecordedPresentation::new(publication, file)),
+                    None,
+                )
+            } else {
+                let pending_index = prefix_digest.filter(|_| index_failed).map(|prefix_digest| {
+                    PendingPresentationIndex(Arc::new(PendingPresentationIndexInner {
+                        path,
+                        assigned: assigned.clone(),
+                        placement,
+                        prefix_digest,
+                        tail: file,
+                    }))
+                });
+                (None, pending_index)
+            };
             PresentationAppendFailure::Uncertain {
                 assigned: Some(assigned),
                 placement: Some(Box::new(placement)),
                 pending_index,
+                pending_record,
                 error,
             }
         })
@@ -3022,6 +3040,7 @@ impl AgentTranscriptStore {
             assigned: None,
             placement: None,
             pending_index: None,
+            pending_record: None,
             error: TranscriptStoreError::invalid_state(format!(
                 "presentation persistence worker join failed: {error}"
             )),

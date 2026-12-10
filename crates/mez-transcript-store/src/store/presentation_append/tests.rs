@@ -290,6 +290,72 @@ fn recorded_writer_recovers_torn_batch_without_compacting_its_source() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// Live recovery needs both original file identities and the exact ordered
+/// batch, even if a replacement backing file has identical contents.
+#[test]
+fn live_recorded_settlement_requires_original_record_tail_and_rows() {
+    let root = crate::tests::temp_root("live-recorded-settlement");
+    let cid = "history";
+    let store = AgentTranscriptStore::new(root.clone());
+    let rows = [
+        crate::tests::presentation(cid, 1),
+        crate::tests::presentation(cid, 2),
+    ];
+    store.tear_next_presentation_batch_for_tests();
+    let failure = store
+        .append_recorded_presentation_many_observed(&rows)
+        .unwrap_err();
+    let token = failure.pending_recorded_append().unwrap().clone();
+    assert!(failure.pending_index_publication().is_none());
+    let tail = store.presentation_path(cid).unwrap();
+    let pending = tail.with_file_name("presentation-append.pending");
+    let index = tail.with_file_name("presentation-index.tsv");
+    let torn = fs::read(&tail).unwrap();
+    let image = fs::read(&pending).unwrap();
+    let assert_refused = |entries: &[AgentPresentationEntry]| {
+        let error = store
+            .settle_recorded_presentation(&token, entries)
+            .unwrap_err();
+        assert_eq!(error.kind(), TranscriptStoreErrorKind::Conflict);
+        assert_eq!(fs::read(&tail).unwrap(), torn);
+        assert_eq!(fs::read(&pending).unwrap(), image);
+        assert!(!index.exists());
+    };
+    assert_refused(&rows[..1]);
+    assert_refused(&[rows[1].clone(), rows[0].clone()]);
+
+    let moved_record = pending.with_file_name("original-record");
+    fs::rename(&pending, &moved_record).unwrap();
+    fs::write(&pending, &image).unwrap();
+    assert_refused(&rows);
+    fs::rename(moved_record, &pending).unwrap();
+
+    let moved_tail = tail.with_file_name("original-tail");
+    fs::rename(&tail, &moved_tail).unwrap();
+    fs::write(&tail, &torn).unwrap();
+    let replacement = File::open(&tail).unwrap();
+    let generation = tail_generation(&File::open(&moved_tail).unwrap())
+        .unwrap()
+        .unwrap();
+    rustix::fs::fsetxattr(
+        &replacement,
+        TAIL_GENERATION,
+        &generation,
+        rustix::fs::XattrFlags::CREATE,
+    )
+    .unwrap();
+    assert_refused(&rows);
+    fs::rename(moved_tail, &tail).unwrap();
+
+    assert!(store.settle_recorded_presentation(&token, &rows).unwrap());
+    let settled = fs::read(&tail).unwrap();
+    assert!(!store.settle_recorded_presentation(&token, &rows).unwrap());
+    assert_eq!(fs::read(&tail).unwrap(), settled);
+    assert_eq!(store.inspect_presentation(cid).unwrap(), rows);
+    assert_eq!(store.latest_presentation_sequence(cid).unwrap(), 2);
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn recorded_writer_refuses_oversized_cleartext_prefix_before_publication() {
     use super::super::PresentationAppendFailure;

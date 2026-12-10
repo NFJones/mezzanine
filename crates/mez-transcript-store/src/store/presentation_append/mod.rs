@@ -6,6 +6,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -99,7 +100,7 @@ fn ensure_tail_generation(tail: &File) -> Result<[u8; 16]> {
 }
 
 /// The exact encoded batch follows this header, without another encoding layer.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Header {
     version: u8,
@@ -115,7 +116,7 @@ struct Header {
     batch_bytes: usize,
 }
 
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct CompressedPrefix {
     bytes: u64,
@@ -135,6 +136,40 @@ pub(super) struct PublishedRecord {
     directory: File,
     file: File,
     path: PathBuf,
+    header: Header,
+}
+
+/// In-process identity of one recorded writer's published batch and original
+/// append destination. This token is not an acknowledgment and cannot authorize
+/// a new append. Its descriptors prevent inode reuse while it is retained.
+#[derive(Clone)]
+pub struct PendingRecordedPresentation(Arc<PendingRecordedPresentationInner>);
+
+struct PendingRecordedPresentationInner {
+    record: PublishedRecord,
+    tail: File,
+}
+
+impl PendingRecordedPresentation {
+    pub(super) fn new(record: PublishedRecord, tail: File) -> Self {
+        Self(Arc::new(PendingRecordedPresentationInner { record, tail }))
+    }
+}
+
+impl PartialEq for PendingRecordedPresentation {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for PendingRecordedPresentation {}
+
+impl std::fmt::Debug for PendingRecordedPresentation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PendingRecordedPresentation")
+            .finish_non_exhaustive()
+    }
 }
 
 impl PublishedRecord {
@@ -155,17 +190,17 @@ impl PublishedRecord {
         stage
             .file
             .set_permissions(fs::Permissions::from_mode(0o600))?;
-        let header = serde_json::to_vec(header).map_err(|error| {
+        let encoded_header = serde_json::to_vec(header).map_err(|error| {
             TranscriptStoreError::invalid_state(format!(
                 "presentation append record header encode failed: {error}"
             ))
         })?;
-        if header.len() as u64 >= MAX_HEADER_BYTES {
+        if encoded_header.len() as u64 >= MAX_HEADER_BYTES {
             return Err(TranscriptStoreError::invalid_state(
                 "presentation append record header exceeds encoded size bound",
             ));
         }
-        stage.file.write_all(&header)?;
+        stage.file.write_all(&encoded_header)?;
         stage.file.write_all(b"\n")?;
         stage.file.write_all(batch)?;
         stage.file.sync_all()?;
@@ -194,6 +229,7 @@ impl PublishedRecord {
             directory: selected,
             file: stage.file.try_clone()?,
             path,
+            header: header.clone(),
         })
     }
 
@@ -223,6 +259,7 @@ impl PublishedRecord {
                 directory: selected,
                 file,
                 path,
+                header: record.header.clone(),
             },
             record,
         ))
@@ -230,7 +267,7 @@ impl PublishedRecord {
 
     /// Only the exact selected owner can retire the record. The caller must
     /// have durably settled the underlying payload before invoking this step.
-    pub(super) fn retire(self) -> Result<()> {
+    pub(super) fn retire(&self) -> Result<()> {
         let directory = self.path.parent().ok_or_else(|| {
             TranscriptStoreError::invalid_state("presentation append record has no parent")
         })?;
@@ -373,6 +410,35 @@ impl AppendRecord {
         last.ok_or_else(|| {
             TranscriptStoreError::invalid_state("presentation append record has no rows")
         })
+    }
+
+    /// Match the original order and assigned sequences without allocating a
+    /// second batch or accepting a matching subset of the recorded rows.
+    fn matches_retained_entries(&self, entries: &[AgentPresentationEntry]) -> Result<bool> {
+        if entries.is_empty() || entries.len() > MAX_ROWS {
+            return Ok(false);
+        }
+        let mut recorded = self.batch.split_inclusive(|&byte| byte == b'\n');
+        let mut sequence = self.header.prior_frontier;
+        for entry in entries {
+            let (Some(expected), Some(assigned)) = (recorded.next(), sequence.checked_add(1))
+            else {
+                return Ok(false);
+            };
+            if entry.conversation_id != self.header.conversation_id
+                || !AgentTranscriptStore::ordinary_index_settlement_row(entry)
+            {
+                return Ok(false);
+            }
+            let mut entry = entry.normalize_recorded_append(MAX_ENCODED_ROW_BYTES)?;
+            entry.sequence = assigned;
+            let encoded = entry.encode()?;
+            if expected.strip_suffix(b"\n") != Some(encoded.as_bytes()) {
+                return Ok(false);
+            }
+            sequence = assigned;
+        }
+        Ok(recorded.next().is_none())
     }
 
     /// Compare the entire captured prefix and then the exact bytes issued so
@@ -577,7 +643,22 @@ impl AgentTranscriptStore {
     /// the record; a successful repair does not acknowledge any runtime attempt.
     /// This operation does not run compaction or recover provider/action work.
     pub fn recover_pending_presentation_append(&self, conversation_id: &str) -> Result<bool> {
-        self.recover_presentation_append(conversation_id, false)?
+        self.recover_presentation_append(conversation_id, false, None)?
+    }
+
+    /// Settles only the exact published batch from the original live writer.
+    /// An absent record is not an acknowledgment. The caller must separately
+    /// correlate a positive result to its original runtime attempts.
+    pub fn settle_recorded_presentation(
+        &self,
+        pending: &PendingRecordedPresentation,
+        entries: &[AgentPresentationEntry],
+    ) -> Result<bool> {
+        self.recover_presentation_append(
+            &pending.0.record.header.conversation_id,
+            true,
+            Some((&pending.0, entries)),
+        )?
     }
 
     /// Runs ordinary startup repair, returning a local evidence refusal separately
@@ -587,7 +668,7 @@ impl AgentTranscriptStore {
         conversation_id: &str,
     ) -> Result<Option<TranscriptStoreError>> {
         Ok(self
-            .recover_presentation_append(conversation_id, true)?
+            .recover_presentation_append(conversation_id, true, None)?
             .err())
     }
 
@@ -595,6 +676,7 @@ impl AgentTranscriptStore {
         &self,
         conversation_id: &str,
         startup: bool,
+        live: Option<(&PendingRecordedPresentationInner, &[AgentPresentationEntry])>,
     ) -> Result<Result<bool>> {
         use std::io::{Seek, SeekFrom};
 
@@ -636,6 +718,22 @@ impl AgentTranscriptStore {
         };
         let prepared = (|| {
             let (published, record) = PublishedRecord::reopen(&directory, conversation_id, &tail)?;
+            if let Some((original, entries)) = live {
+                if published.path != original.record.path || record.header != original.record.header
+                {
+                    return Err(TranscriptStoreError::conflict(
+                        "presentation recovery record does not match the live writer",
+                    ));
+                }
+                check_directory_selection(&directory, &original.record.directory)?;
+                Self::check_selected_presentation_tail(&published.path, &original.record.file)?;
+                Self::check_selected_presentation_tail(&path, &original.tail)?;
+                if !record.matches_retained_entries(entries)? {
+                    return Err(TranscriptStoreError::conflict(
+                        "presentation recovery rows do not match the live writer",
+                    ));
+                }
+            }
             let length = tail.metadata()?.len();
             if record.header.tail_offset > MAX_BATCH_BYTES as u64 {
                 return Err(TranscriptStoreError::conflict(
