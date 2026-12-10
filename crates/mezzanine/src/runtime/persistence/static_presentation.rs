@@ -6,7 +6,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 
-use mez_transcript_store::store::{PendingPresentationIndex, PresentationAppendFailure};
+use mez_transcript_store::store::{
+    PendingPresentationIndex, PresentationAppendFailure, PresentationRetentionClaim,
+};
 
 use super::RuntimePersistenceComponent;
 use crate::error::{MezError, Result};
@@ -19,7 +21,7 @@ const MAX_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
 #[derive(Debug)]
 struct RetainedWrite {
     store: AgentTranscriptStore,
-    path: PathBuf,
+    destination: PresentationRetentionClaim,
     screen_owner: u64,
     row: AgentPresentationEntry,
     bytes: usize,
@@ -177,7 +179,7 @@ impl RuntimePersistenceComponent {
             .find(|&(attempt, write)| {
                 !write.index_recovery_issued
                     && write.row.conversation_id == conversation_id
-                    && write.path == path
+                    && write.destination.path() == path
                     && write.pending_index.is_some()
                     && write
                         .failed_batch
@@ -201,7 +203,7 @@ impl RuntimePersistenceComponent {
             return None;
         }
         write.pending_index.as_ref()?;
-        Some((&write.row.conversation_id, &write.path))
+        Some((&write.row.conversation_id, write.destination.path()))
     }
 
     /// Captures at most one batch and one bounded copy of its rows. A refused or
@@ -242,7 +244,7 @@ impl RuntimePersistenceComponent {
                     .as_ref()
                     .is_some_and(|batch| Arc::ptr_eq(batch, &attempts))
                     && member.pending_index.as_ref() == Some(&pending_index)
-                    && member.path == path
+                    && member.destination.path() == path
                     && member.row.conversation_id == conversation_id)
                     .then(|| member.row.clone())
             })
@@ -283,7 +285,7 @@ impl RuntimePersistenceComponent {
                         .as_ref()
                         .is_some_and(|batch| Arc::ptr_eq(batch, &completion.attempts))
                         && write.pending_index.as_ref() == Some(&completion.pending_index)
-                        && write.path == completion.path
+                        && write.destination.path() == completion.path
                         && write.row.conversation_id == leader.row.conversation_id
                 })
             })
@@ -302,7 +304,7 @@ impl RuntimePersistenceComponent {
         self.static_presentation_writes
             .rows
             .values()
-            .any(|write| write.failure.is_some() && write.path == path)
+            .any(|write| write.failure.is_some() && write.destination.path() == path)
     }
 
     /// Includes retained writes independently of the pane's current binding.
@@ -365,9 +367,10 @@ impl RuntimePersistenceComponent {
         row: AgentPresentationEntry,
         preview: Option<Weak<()>>,
     ) -> Result<Option<u64>> {
-        let path = store.presentation_path(&row.conversation_id)?;
-        let bytes = payload_bytes(&row).saturating_add(path.capacity());
         self.static_presentation_writes.reclaim_abandoned_previews();
+        let destination =
+            store.claim_presentation_retention(&row.conversation_id, preview.clone())?;
+        let bytes = payload_bytes(&row).saturating_add(destination.path_capacity());
         let retained = &self.static_presentation_writes;
         let row_limit = MAX_ROWS;
         #[cfg(test)]
@@ -381,7 +384,7 @@ impl RuntimePersistenceComponent {
             attempt,
             RetainedWrite {
                 store,
-                path,
+                destination,
                 screen_owner,
                 row,
                 bytes,
@@ -418,6 +421,7 @@ impl RuntimePersistenceComponent {
         {
             return Ok(());
         }
+        write.destination.promote_preview(preview)?;
         write.preview = None;
         self.publish_static_presentation(attempt)
     }
@@ -432,7 +436,7 @@ impl RuntimePersistenceComponent {
         if self.transcript_uses_adapter() {
             self.enqueue_presentation_write(
                 write.store.clone(),
-                write.path.clone(),
+                write.destination.path().to_path_buf(),
                 attempt,
                 Some(write.screen_owner),
                 write.row.clone(),
@@ -480,7 +484,7 @@ impl RuntimePersistenceComponent {
                 .get(&attempt)
                 .is_some_and(|write| {
                     &write.row == row
-                        && write.path == path
+                        && write.destination.path() == path
                         && write.failure.is_none()
                         && write.pending_index.is_none()
                 })
@@ -499,7 +503,7 @@ impl RuntimePersistenceComponent {
         self.static_presentation_writes
             .rows
             .values()
-            .filter_map(|write| Some((&write.row, write.path.as_path(), write.failure?)))
+            .filter_map(|write| Some((&write.row, write.destination.path(), write.failure?)))
     }
 
     #[cfg(test)]

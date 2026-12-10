@@ -11,6 +11,8 @@ pub use budget::BudgetBindingLease;
 mod frozen_copy;
 #[cfg(any(test, feature = "test-support"))]
 mod legacy_fixtures;
+mod presentation_retention;
+pub use presentation_retention::PresentationRetentionClaim;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self as std_fs, OpenOptions};
@@ -6961,6 +6963,10 @@ impl AgentTranscriptStore {
                 {
                     return Ok(false);
                 }
+                let path = self.presentation_path_for(&conversation_id)?;
+                let Some(_deletion_claim) = presentation_retention::claim_deletion(path)? else {
+                    return Ok(false);
+                };
                 self.delete_locked(&conversation_id)
             })();
             match deletion {

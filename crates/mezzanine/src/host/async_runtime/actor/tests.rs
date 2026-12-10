@@ -31,6 +31,7 @@ mod remember_source_handoff;
 mod replay_epoch_publication;
 mod request_custody;
 mod resume_containment;
+mod retention_presentation_custody;
 mod side_effect_capacity_overshoot;
 mod steering_display_retry;
 mod synchronized_output_handoff;
