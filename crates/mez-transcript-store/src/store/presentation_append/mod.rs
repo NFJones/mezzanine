@@ -21,6 +21,31 @@ use super::{AgentPresentationEntry, AgentTranscriptStore};
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecordSyncFault {
+    Session,
+    Root,
+    Retirement,
+}
+
+#[cfg(test)]
+thread_local! {
+    static RECORD_SYNC_FAULT: std::cell::Cell<Option<RecordSyncFault>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn fail_record_sync_at(point: RecordSyncFault) -> Result<()> {
+    RECORD_SYNC_FAULT.with(|fault| {
+        if fault.get() == Some(point) {
+            fault.set(None);
+            return Err(std::io::Error::other("injected presentation record sync failure").into());
+        }
+        Ok(())
+    })
+}
+
 const VERSION: u8 = 1;
 const MAX_HEADER_BYTES: u64 = 4096;
 const MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
@@ -150,8 +175,7 @@ impl PublishedRecord {
                 std::io::Error::from(error).into()
             }
         })?;
-        selected.sync_all()?;
-        File::open(root)?.sync_all()?;
+        sync_record_publication(root, &selected)?;
         check_directory_selection(directory, &selected)?;
         AgentTranscriptStore::check_selected_presentation_tail(&path, &stage.file)?;
         Ok(Self {
@@ -206,9 +230,23 @@ impl PublishedRecord {
             rustix::fs::AtFlags::empty(),
         )
         .map_err(std::io::Error::from)?;
+        #[cfg(test)]
+        fail_record_sync_at(RecordSyncFault::Retirement)?;
         self.directory.sync_all()?;
         check_directory_selection(directory, &self.directory)
     }
+}
+
+/// A visible record may have reached rename but not both directory syncs.
+/// Establish durable custody before either the writer or recovery adds rows.
+fn sync_record_publication(root: &Path, directory: &File) -> Result<()> {
+    #[cfg(test)]
+    fail_record_sync_at(RecordSyncFault::Session)?;
+    directory.sync_all()?;
+    #[cfg(test)]
+    fail_record_sync_at(RecordSyncFault::Root)?;
+    File::open(root)?.sync_all()?;
+    Ok(())
 }
 
 fn check_directory_selection(path: &Path, directory: &File) -> Result<()> {
@@ -536,6 +574,7 @@ impl AgentTranscriptStore {
                 "presentation recovery tail length changed",
             ));
         }
+        sync_record_publication(&self.root, &published.directory)?;
         if written < record.batch.len() {
             tail.write_all(&record.batch[written..])?;
         }

@@ -246,6 +246,91 @@ fn pending_record_recovers_exact_suffix_once() {
     }
 }
 
+/// A visible rename is not enough to issue rows. Recovery must pass the
+/// same publication barriers before acting on that original record.
+#[test]
+fn pending_record_publication_sync_failure_blocks_tail_mutation() {
+    for point in [RecordSyncFault::Session, RecordSyncFault::Root] {
+        let root = crate::tests::temp_root("presentation-publication-sync");
+        let store = AgentTranscriptStore::new(root.clone());
+        let row = crate::tests::presentation("history", 7);
+        let next = crate::tests::presentation("history", 8);
+        store.append_presentation(&row).unwrap();
+        let tail = store.presentation_path("history").unwrap();
+        let pending = tail.with_file_name("presentation-append.pending");
+        let index = tail.with_file_name("presentation-index.tsv");
+        let prefix = fs::read(&tail).unwrap();
+        let old_index = fs::read(&index).unwrap();
+        RECORD_SYNC_FAULT.with(|fault| fault.set(Some(point)));
+        let error = store
+            .stage_torn_presentation_append_for_tests(&next)
+            .unwrap_err();
+        assert_eq!(error.io_kind(), Some(std::io::ErrorKind::Other));
+        assert_eq!(fs::read(&tail).unwrap(), prefix);
+        let record = fs::read(&pending).unwrap();
+        drop(store);
+
+        let reopened = AgentTranscriptStore::new(root.clone());
+        RECORD_SYNC_FAULT.with(|fault| fault.set(Some(point)));
+        let error = reopened
+            .recover_pending_presentation_append("history")
+            .unwrap_err();
+        assert_eq!(error.io_kind(), Some(std::io::ErrorKind::Other));
+        assert_eq!(fs::read(&pending).unwrap(), record);
+        assert_eq!(fs::read(&tail).unwrap(), prefix);
+        assert_eq!(fs::read(&index).unwrap(), old_index);
+        assert!(
+            reopened
+                .recover_pending_presentation_append("history")
+                .unwrap()
+        );
+        assert!(!pending.exists());
+        assert_eq!(
+            reopened.inspect_presentation("history").unwrap(),
+            [row, next]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// An unlink without directory sync leaves retirement uncertain even when
+/// the tail and index are already complete and the record name is absent.
+#[test]
+fn pending_record_retirement_sync_failure_is_not_success() {
+    let root = crate::tests::temp_root("presentation-retirement-sync");
+    let store = AgentTranscriptStore::new(root.clone());
+    let row = crate::tests::presentation("history", 7);
+    let next = crate::tests::presentation("history", 8);
+    store.append_presentation(&row).unwrap();
+    store
+        .stage_torn_presentation_append_for_tests(&next)
+        .unwrap();
+    let tail = store.presentation_path("history").unwrap();
+    let pending = tail.with_file_name("presentation-append.pending");
+    RECORD_SYNC_FAULT.with(|fault| fault.set(Some(RecordSyncFault::Retirement)));
+    let error = store
+        .recover_pending_presentation_append("history")
+        .unwrap_err();
+    assert_eq!(error.io_kind(), Some(std::io::ErrorKind::Other));
+    assert!(!pending.exists());
+    let complete = fs::read(&tail).unwrap();
+    drop(store);
+
+    let reopened = AgentTranscriptStore::new(root.clone());
+    assert!(
+        !reopened
+            .recover_pending_presentation_append("history")
+            .unwrap()
+    );
+    assert_eq!(
+        reopened.inspect_presentation("history").unwrap(),
+        [row, next]
+    );
+    assert_eq!(reopened.latest_presentation_sequence("history").unwrap(), 8);
+    assert_eq!(fs::read(tail).unwrap(), complete);
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn startup_refusal_keeps_exact_pending_append_untouched() {
     let root = crate::tests::temp_root("presentation-startup-veto");
