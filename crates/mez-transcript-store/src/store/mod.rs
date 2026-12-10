@@ -3233,11 +3233,7 @@ impl AgentTranscriptStore {
                 })?;
         }
         let lock = self.acquire_conversation_lock(conversation_id)?;
-        if self.active_delete_pending(conversation_id)? {
-            return Err(TranscriptStoreError::conflict(
-                "presentation snapshot refused while active deletion is pending",
-            ));
-        }
+        self.check_presentation_reconstruction_locked(conversation_id)?;
         let entries = self.inspect_presentation_unlocked(conversation_id)?;
         let sequence = self
             .read_presentation_index(conversation_id)?
@@ -3273,6 +3269,26 @@ impl AgentTranscriptStore {
         conversation_id: &str,
     ) -> Result<Vec<AgentPresentationEntry>> {
         self.inspect_presentation_unlocked(conversation_id)
+    }
+
+    /// Takes a coherent read for resize reconstruction without running recovery.
+    /// This qualifies the source at read time, not a later screen installation.
+    pub fn inspect_presentation_for_resize(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Vec<AgentPresentationEntry>> {
+        let _lock = self.acquire_conversation_lock_without_recovery(conversation_id)?;
+        self.check_presentation_reconstruction_locked(conversation_id)?;
+        self.inspect_presentation_unlocked(conversation_id)
+    }
+
+    fn check_presentation_reconstruction_locked(&self, conversation_id: &str) -> Result<()> {
+        if self.active_delete_pending(conversation_id)? {
+            return Err(TranscriptStoreError::conflict(
+                "presentation snapshot refused while active deletion is pending",
+            ));
+        }
+        Ok(())
     }
 
     /// Reads presentation rows while the caller owns any required lock.
@@ -3357,6 +3373,7 @@ impl AgentTranscriptStore {
     /// acknowledgement of any write.
     pub fn latest_presentation_sequence(&self, conversation_id: &str) -> Result<u64> {
         let _lock = self.acquire_conversation_lock_without_recovery(conversation_id)?;
+        self.check_presentation_reconstruction_locked(conversation_id)?;
         self.latest_presentation_sequence_locked(conversation_id)
     }
 

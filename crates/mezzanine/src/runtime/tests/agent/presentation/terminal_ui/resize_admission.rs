@@ -512,6 +512,75 @@ fn runtime_agent_resize_projection_reuses_bounded_canonical_cache() {
     assert!(text.contains("new durable source"), "{text}");
 }
 
+/// A matching cached frontier cannot make a pending deletion's rows authoritative.
+#[test]
+fn runtime_agent_resize_refuses_presentation_pending_deletion() {
+    for warm_cache in [false, true] {
+        let root = temp_root("agent-resize-pending-delete");
+        let store = AgentTranscriptStore::new(root.clone());
+        let mut service = test_runtime_service();
+        service.set_agent_transcript_store(store.clone());
+        let cid = service
+            .agent_shell_store_mut()
+            .enter_or_resume("%1")
+            .unwrap()
+            .session_id
+            .clone();
+        service
+            .append_agent_assistant_text_to_terminal_buffer("%1", "ORIGINAL PRESENTATION")
+            .unwrap();
+        if warm_cache {
+            for width in [20, 24] {
+                service
+                    .apply_pane_resize_completion_event("%1", Size::new(width, 12).unwrap())
+                    .unwrap();
+                let work = service
+                    .take_agent_presentation_resize_work("%1")
+                    .unwrap()
+                    .unwrap();
+                let result = RuntimeSessionService::build_agent_presentation_resize(work)
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    service
+                        .apply_agent_presentation_resize_result(result)
+                        .unwrap()
+                );
+            }
+            assert_eq!(
+                service
+                    .runtime_metrics()
+                    .agent_presentation_decoded_cache_hits,
+                1
+            );
+        }
+        let journal_dir = root.join(".archive-recovery");
+        fs::create_dir_all(&journal_dir).unwrap();
+        let journal = journal_dir.join(format!("{cid}.json"));
+        let intent = format!(
+            "{{\"version\":1,\"conversation_id\":\"{cid}\",\"operation\":\"delete-active\",\"payload_layout\":\"directory\"}}"
+        );
+        fs::write(&journal, &intent).unwrap();
+        let tail = store.presentation_path(&cid).unwrap();
+        let original = fs::read(&tail).unwrap();
+        service
+            .apply_pane_resize_completion_event("%1", Size::new(20, 12).unwrap())
+            .unwrap();
+        let work = service
+            .take_agent_presentation_resize_work("%1")
+            .unwrap()
+            .unwrap();
+        let result = RuntimeSessionService::build_agent_presentation_resize(work);
+        assert!(
+            matches!(result, Err(error) if error.kind() == crate::MezErrorKind::Conflict),
+            "warm_cache={warm_cache}"
+        );
+        assert_eq!(fs::read(&tail).unwrap(), original);
+        assert_eq!(fs::read_to_string(&journal).unwrap(), intent);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
 /// Reading a cached projection does not require another allocatable sequence.
 #[test]
 fn runtime_agent_resize_reuses_cache_at_presentation_sequence_exhaustion() {

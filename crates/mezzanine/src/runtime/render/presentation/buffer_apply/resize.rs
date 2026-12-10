@@ -287,7 +287,7 @@ impl RuntimeSessionService {
             Some(entries) => entries.clone(),
             None => std::sync::Arc::from(
                 work.transcript_store
-                    .inspect_presentation(&work.conversation_id)?,
+                    .inspect_presentation_for_resize(&work.conversation_id)?,
             ),
         };
         let latest_sequence = entries
