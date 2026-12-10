@@ -212,6 +212,16 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn provider_driver_survives_post_lease_retained_pressure() {
+        Box::pin(run_completion_handoff(
+            false,
+            Some("driver_retained_pressure"),
+            HandoffSource::RuntimeOnly,
+        ))
+        .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn provider_post_lease_pressure_preserves_original_on_required_cleanup_failure() {
         run_completion_handoff(
             false,
@@ -759,6 +769,26 @@ mod tests {
         } else {
             None
         };
+        if fault == Some("driver_retained_pressure") {
+            let service = Box::pin(run_pressed_provider_driver(service, primary, &turn)).await;
+            let (execution, context, error) = service
+                .original_completion_source_for_tests(&turn.turn_id, &group)
+                .expect("the live driver must leave the exact original refusal in custody");
+            assert_eq!(execution, original_execution);
+            assert!(
+                context
+                    .chronology()
+                    .starts_with(original_context.chronology())
+            );
+            assert!(
+                error
+                    .unwrap()
+                    .message()
+                    .starts_with(SIDE_EFFECT_QUEUE_FULL_PREFIX)
+            );
+            return;
+        }
+
         let mut actor = AsyncRuntimeSessionActor::new(service, AsyncRuntimeActorConfig::default())
             .unwrap()
             .1;
@@ -1299,6 +1329,210 @@ mod tests {
             .expect("exact typed refusal must remain reported or retained");
         assert_eq!(primary.kind(), refused_error.kind());
         assert_eq!(primary.message(), refused_error.message());
+    }
+
+    /// The driver must observe the original claim reply and stay live; the
+    /// sibling prompt is submitted only after the ordinary drain frees room.
+    async fn run_pressed_provider_driver(
+        mut service: crate::runtime::RuntimeSessionService,
+        primary: mez_core::ids::ClientId,
+        turn: &mez_agent::AgentTurnRecord,
+    ) -> Box<crate::runtime::RuntimeSessionService> {
+        use crate::config::{ConfigFormat, ConfigLayer, ConfigScope};
+        use crate::host::async_runtime::tests::fixtures::{
+            async_provider_concurrency_read_http_request,
+            async_provider_concurrency_write_chat_content_response,
+        };
+        use crate::host::async_runtime::{
+            AsyncAgentProviderServiceConfig, run_async_agent_provider_service,
+        };
+        use crate::runtime::RuntimeLifecycleState;
+        use mez_agent::AgentTurnState;
+        use std::cell::Cell;
+        use std::time::Duration;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        service
+            .replace_config_layers(vec![ConfigLayer {
+                name: "post-lease-loopback".into(),
+                path: None,
+                format: ConfigFormat::Toml,
+                scope: ConfigScope::Primary,
+                trusted: true,
+                text: format!(
+                    "[agents]\ndefault_provider = 'runtime-batch'\ndefault_model_profile = 'default'\nshell_mode = 'pane'\n\
+                     [providers.runtime-batch]\nkind = 'openai-compatible'\nbase_url = 'http://{address}/v1'\nmodels = ['test']\ndefault_model = 'test'\n\
+                     [providers.runtime-batch.options]\nmaap_output = 'structured_json'\nstructured_output = 'json_schema'\n\
+                     [model_profiles.default]\nprovider = 'runtime-batch'\nmodel = 'test'\n"
+                ),
+            }])
+            .unwrap();
+        let sibling = service
+            .session_mut_for_tests()
+            .split_active_pane(&primary, mez_mux::layout::SplitDirection::Vertical)
+            .unwrap();
+        service
+            .agent_shell_store_mut()
+            .enter_or_resume(sibling.as_str())
+            .unwrap();
+        service.set_provider_handoff_fault_for_tests("driver_retained_pressure");
+        let (handle, actor) = AsyncRuntimeSessionActor::new(
+            service,
+            AsyncRuntimeActorConfig {
+                side_effect_buffer: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let expected_inputs = (0..actor.committed_side_effect_overshoot() + 3)
+            .map(|index| format!("driver-retained-{index}").into_bytes())
+            .collect::<Vec<_>>();
+        let stop = Cell::new(false);
+        let exercise = async {
+            let mut events = handle.event_delivery_watcher();
+            assert!(handle.agent_turn_is_running(&turn.turn_id).await.unwrap());
+            assert_eq!(
+                handle
+                    .queue_runtime_side_effects(vec![RuntimeSideEffect::DispatchAgentProvider {
+                        agent_id: AgentId::opaque(turn.agent_id.clone()).unwrap(),
+                        turn_id: turn.turn_id.clone(),
+                    }])
+                    .await
+                    .unwrap(),
+                1
+            );
+            while handle.agent_turn_is_running(&turn.turn_id).await.unwrap() {
+                events.changed().await.unwrap();
+            }
+            assert_eq!(
+                handle.lifecycle_state().await.unwrap(),
+                RuntimeLifecycleState::Running
+            );
+            let mut observed = Vec::new();
+            let mut lease_count = 0;
+            for _ in 0..=expected_inputs.len() {
+                let effects = handle.drain_runtime_side_effects(1024).await.unwrap();
+                if effects.is_empty() {
+                    break;
+                }
+                for effect in effects {
+                    match effect {
+                        RuntimeSideEffect::WritePaneInput { pane_id, bytes }
+                            if pane_id == turn.pane_id
+                                && bytes.starts_with(b"driver-retained-") =>
+                        {
+                            observed.push(bytes);
+                        }
+                        RuntimeSideEffect::ScheduleTimer { key, .. }
+                            if key.kind == RuntimeTimerKind::ProviderClaim
+                                && key.owner_id == turn.turn_id =>
+                        {
+                            lease_count += 1;
+                        }
+                        RuntimeSideEffect::DispatchAgentProvider { turn_id, .. } => {
+                            panic!(
+                                "unexpected provider dispatch before sibling submission: {turn_id}"
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            assert_eq!(lease_count, 1);
+            assert_eq!(observed, expected_inputs);
+            handle
+                .execute_agent_shell_command(primary.clone(), "healthy-sibling-probe".into())
+                .await
+                .unwrap();
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = async_provider_concurrency_read_http_request(&mut stream).await;
+            assert!(request.contains("healthy-sibling-probe"));
+            assert!(!request.contains("retain original RuntimeOnly results"));
+            let content = serde_json::json!({
+                "rationale": "offline sibling probe",
+                "actions": [{
+                    "type": "say", "status": "final",
+                    "content_type": "text/plain; charset=utf-8", "text": "sibling finished"
+                }]
+            });
+            async_provider_concurrency_write_chat_content_response(
+                &mut stream,
+                "test",
+                &content.to_string(),
+            )
+            .await;
+            drop(stream);
+
+            let mut cursor = 0;
+            loop {
+                events.borrow_and_update();
+                let batches = handle
+                    .event_wakeups_for_client(primary.clone(), "pressure-probe".into(), cursor, 64)
+                    .await
+                    .unwrap();
+                let mut advanced = false;
+                for event in batches.into_iter().flat_map(|batch| batch.events) {
+                    cursor = cursor.max(event.id);
+                    advanced = true;
+                    if let Ok(payload) = serde_json::from_str::<serde_json::Value>(&event.payload)
+                        && payload["pane_id"] == sibling.as_str()
+                        && payload["state"] == "completed"
+                        && payload["agent_prompt_turn"].as_str().is_some()
+                    {
+                        return;
+                    }
+                }
+                if !advanced {
+                    events.changed().await.unwrap();
+                }
+            }
+        };
+        let client = async {
+            let mut driver = Box::pin(run_async_agent_provider_service(
+                &handle,
+                AsyncAgentProviderServiceConfig::new(1).unwrap(),
+                |_, state| stop.get() || state == RuntimeLifecycleState::Stopping,
+            ));
+            let mut exercise = Box::pin(exercise);
+            tokio::select! {
+                result = &mut driver => panic!("provider driver exited before sibling settlement: {result:?}"),
+                () = &mut exercise => {}
+            }
+            // Keep ingress open until driver retirement finishes.
+            stop.set(true);
+            let report = driver.await.unwrap();
+            assert_eq!(report.executions, 1);
+            handle.shutdown().await.unwrap();
+        };
+        let ((), exit) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                Box::pin(client),
+                Box::pin(async move { Box::new(actor.run().await) })
+            )
+        })
+        .await
+        .expect("post-lease pressure and sibling completion must settle");
+        let service = Box::new(exit.service);
+        assert!(service.ensure_completion_admission_open().is_ok());
+        assert!(!service.agent_provider_task_is_owned(&turn.turn_id));
+        assert_eq!(
+            service
+                .agent_turn_ledger()
+                .turn(&turn.turn_id)
+                .unwrap()
+                .state,
+            AgentTurnState::Failed
+        );
+        let sibling_turns = service
+            .agent_turn_ledger()
+            .turns()
+            .iter()
+            .filter(|turn| turn.pane_id == sibling.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(sibling_turns.len(), 1);
+        assert_eq!(sibling_turns[0].state, AgentTurnState::Completed);
+        service
     }
 
     /// A full non-droppable side-effect queue rejects the mandatory auxiliary

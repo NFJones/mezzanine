@@ -89,7 +89,7 @@ use mez_terminal::TerminalStyleSpan;
 /// the owning module so callers receive typed results instead of relying
 /// on duplicated control-flow logic.
 mod actor_fixture;
-mod fixtures;
+pub(super) mod fixtures;
 mod native_fixture;
 
 use super::AsyncAttachedTerminalResolvedLoopRequest;

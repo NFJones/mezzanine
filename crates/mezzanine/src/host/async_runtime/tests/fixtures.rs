@@ -893,7 +893,7 @@ pub(super) fn test_supervised_service(
 /// The helper waits for the full body described by `Content-Length` so the
 /// fixture can distinguish the intentionally slow and fast prompt requests by
 /// their serialized model context.
-pub(super) async fn async_provider_concurrency_read_http_request(
+pub(in crate::host::async_runtime) async fn async_provider_concurrency_read_http_request(
     stream: &mut tokio::net::TcpStream,
 ) -> String {
     use tokio::io::AsyncReadExt;
@@ -958,7 +958,7 @@ pub(super) async fn async_provider_concurrency_write_chat_response(
 ///
 /// Routing tests use this lower-level form for the internal JSON sizing
 /// decision before returning an ordinary structured MAAP response.
-pub(super) async fn async_provider_concurrency_write_chat_content_response(
+pub(in crate::host::async_runtime) async fn async_provider_concurrency_write_chat_content_response(
     stream: &mut tokio::net::TcpStream,
     model: &str,
     content: &str,

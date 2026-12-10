@@ -4148,6 +4148,20 @@ impl AsyncRuntimeSessionActor {
                             return Ok(None);
                         }
                         #[cfg(test)]
+                        if self
+                            .service
+                            .take_provider_handoff_fault_for_tests("driver_retained_pressure")
+                        {
+                            for index in 0..self.committed_side_effect_overshoot() + 3 {
+                                self.service.queue_deferred_pane_input_for_tests(
+                                    RuntimeSideEffect::WritePaneInput {
+                                        pane_id: dispatch.turn.pane_id.clone(),
+                                        bytes: format!("driver-retained-{index}").into_bytes(),
+                                    },
+                                );
+                            }
+                        }
+                        #[cfg(test)]
                         let deferred = if self
                             .service
                             .take_provider_handoff_fault_for_tests("after_lease")
