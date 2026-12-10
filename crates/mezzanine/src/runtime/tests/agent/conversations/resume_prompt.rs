@@ -545,6 +545,103 @@ fn runtime_agent_prompt_resume_installs_before_concurrent_presentation_append() 
     );
 }
 
+/// Latest selection happens on the worker, but the selected store must still
+/// be current when the actor adopts the prepared result.
+#[test]
+fn runtime_deferred_latest_resume_rejects_replaced_transcript_store() {
+    let root = temp_root("runtime-resume-replaced-store");
+    let original = AgentTranscriptStore::new(root.join("original"));
+    let replacement = AgentTranscriptStore::new(root.join("replacement"));
+    for (store, conversation, text) in [
+        (&original, "old-saved", "OLDSAVEDPROMPT"),
+        (&replacement, "new-saved", "NEWSAVEDPROMPT"),
+    ] {
+        store
+            .append(&TranscriptEntry {
+                conversation_id: conversation.into(),
+                sequence: 1,
+                created_at_unix_seconds: 1,
+                role: TranscriptRole::User,
+                turn_id: "saved-turn".into(),
+                agent_id: "agent-%9".into(),
+                pane_id: "%9".into(),
+                content: text.into(),
+            })
+            .unwrap();
+    }
+    let mut service = test_runtime_service();
+    service.set_agent_transcript_store(original.clone());
+    let primary = service
+        .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
+        .unwrap();
+    let live = service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap()
+        .session_id
+        .clone();
+
+    for (rebind, selected) in [(true, "old-saved"), (false, "new-saved")] {
+        service
+            .execute_agent_shell_command(&primary, "/resume --latest")
+            .unwrap();
+        let dispatch = service
+            .take_pending_deferred_agent_commands()
+            .pop()
+            .unwrap();
+        let work = service
+            .claim_agent_command_work(
+                &dispatch.primary_client_id,
+                &dispatch.pane_id,
+                &dispatch.command,
+                &dispatch.input,
+                dispatch.claim_generation,
+                &dispatch.conversation_id,
+            )
+            .unwrap()
+            .unwrap();
+        let outcome = RuntimeSessionService::execute_deferred_agent_command(&work);
+        assert!(matches!(
+            &outcome,
+            crate::runtime::RuntimeAgentCommandAsyncOutcome::DirectResume { read, .. }
+                if read.conversation_id == selected
+        ));
+        if rebind {
+            service.set_agent_transcript_store(replacement.clone());
+        }
+        assert!(service.complete_agent_command_work(&work, outcome).unwrap());
+        assert!(!service.agent_command_is_active("%1"));
+        assert_eq!(
+            service.agent_shell_store().get("%1").unwrap().session_id,
+            if rebind { live.as_str() } else { selected },
+        );
+        if rebind {
+            assert_eq!(
+                service.agent_command_lifecycle_phase_for_tests("%1"),
+                Some(crate::runtime::RuntimeAgentCommandLifecyclePhase::Failed)
+            );
+            assert!(service.agent_pane_screen("%1").is_none());
+        } else {
+            let text = service
+                .agent_pane_screen("%1")
+                .unwrap()
+                .normal_content_lines()
+                .join("\n");
+            assert!(!text.contains("OLDSAVEDPROMPT"), "{text}");
+            assert!(text.contains("NEWSAVEDPROMPT"), "{text}");
+        }
+    }
+    assert!(
+        original
+            .inspect_presentation("old-saved")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(service.pending_agent_provider_tasks().is_empty());
+    drop(service);
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// Resumes a real three-row archive with a prefix epoch through row two, then
 /// captures fork history through the ordinary runtime boundary. Provider replay
 /// is a control: it must contain the prior summary and only the last raw row.

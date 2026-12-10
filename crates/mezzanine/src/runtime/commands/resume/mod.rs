@@ -585,14 +585,21 @@ impl RuntimeSessionService {
         store: &AgentTranscriptStore,
         read: &RuntimeDirectResumeRead,
     ) -> Result<()> {
+        // The worker lease protects the captured store, not its selection as
+        // the active store. Latest selection has no per-conversation revision.
+        if read.projection.is_some() && self.persistence.transcript_store() != Some(store) {
+            return Err(MezError::invalid_state(
+                "direct resume transcript store changed; retry the resume command",
+            ));
+        }
         // A new pane binding does not make the target's durable prefix complete.
         if self
             .persistence
             .presentation_write_pending(&read.conversation_id)
             || self.conversation_has_failed_presentation_write(&read.conversation_id)
-            || self.persistence.has_failed_static_presentation_at(
-                &store.presentation_path(&read.conversation_id)?,
-            )
+            || self
+                .persistence
+                .has_failed_static_presentation_at(&store.presentation_path(&read.conversation_id)?)
         {
             return Err(MezError::invalid_state(
                 "cannot resume conversation with incomplete presentation history",
