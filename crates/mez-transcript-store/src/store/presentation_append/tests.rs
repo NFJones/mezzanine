@@ -35,7 +35,7 @@ fn encode_record(prefix: &[u8], batch: &[u8]) -> Vec<u8> {
 #[test]
 fn published_record_survives_reopen_without_replacing_an_existing_owner() {
     let (bytes, prefix, batch) = record_bytes();
-    let record = AppendRecord::read(bytes.as_slice(), "history", [1; 16]).unwrap();
+    let mut record = AppendRecord::read(bytes.as_slice(), "history", [1; 16]).unwrap();
     let root = crate::tests::temp_root("append-record-publication");
     let store = AgentTranscriptStore::new(root.clone());
     let lease = store
@@ -44,6 +44,13 @@ fn published_record_survives_reopen_without_replacing_an_existing_owner() {
     let directory = store.ensure_session_dir("history").unwrap();
     let tail = store.presentation_path("history").unwrap();
     fs::write(&tail, &prefix).unwrap();
+    let file = AgentTranscriptStore::open_presentation_tail_for_append(&tail).unwrap();
+    let generation = ensure_tail_generation(&file).unwrap();
+    assert_eq!(ensure_tail_generation(&file).unwrap(), generation);
+    record.header.generation = generation;
+    let mut bytes = serde_json::to_vec(&record.header).unwrap();
+    bytes.push(b'\n');
+    bytes.extend(&batch);
     let published = PublishedRecord::publish(&root, &directory, &record).unwrap();
     let path = published.path.clone();
     assert_eq!(fs::read(&path).unwrap(), bytes);
@@ -53,7 +60,8 @@ fn published_record_survives_reopen_without_replacing_an_existing_owner() {
 
     let complete = [prefix, batch].concat();
     fs::write(&tail, &complete).unwrap();
-    File::open(&tail).unwrap().sync_all().unwrap();
+    file.sync_all().unwrap();
+    drop(file);
     drop(published);
     drop(lease);
     drop(store);
@@ -62,9 +70,22 @@ fn published_record_survives_reopen_without_replacing_an_existing_owner() {
     let lease = reopened
         .acquire_conversation_lock_without_recovery("history")
         .unwrap();
-    assert!(PublishedRecord::reopen(&directory, "history", [2; 16]).is_err());
-    let (published, record) = PublishedRecord::reopen(&directory, "history", [1; 16]).unwrap();
-    let file = File::open(&tail).unwrap();
+    let original_path = directory.join("original-tail");
+    fs::rename(&tail, &original_path).unwrap();
+    fs::write(&tail, &complete).unwrap();
+    let replacement = AgentTranscriptStore::open_presentation_tail_for_append(&tail).unwrap();
+    assert!(PublishedRecord::reopen(&directory, "history", &replacement).is_err());
+    assert_eq!(tail_generation(&replacement).unwrap(), None);
+    assert_ne!(ensure_tail_generation(&replacement).unwrap(), generation);
+    assert!(PublishedRecord::reopen(&directory, "history", &replacement).is_err());
+    drop(replacement);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(fs::read(&tail).unwrap(), complete);
+    fs::rename(&original_path, &tail).unwrap();
+    let file =
+        AgentTranscriptStore::open_checked_presentation_tail(&tail, OpenOptions::new().read(true))
+            .unwrap();
+    let (published, record) = PublishedRecord::reopen(&directory, "history", &file).unwrap();
     let length = file.metadata().unwrap().len();
     assert_eq!(
         record.observe_tail(file, length).unwrap(),

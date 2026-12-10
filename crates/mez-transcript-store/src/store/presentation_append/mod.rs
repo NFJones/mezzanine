@@ -24,6 +24,56 @@ const MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ENCODED_ROW_BYTES: usize = 1024 * 1024;
 const MAX_ROWS: usize = 1024;
 
+// The generation belongs to the file, not its reusable name or the receipt.
+// This prototype requires descriptor attributes on the backing filesystem.
+#[cfg(target_os = "linux")]
+const TAIL_GENERATION: &str = "user.mez.presentation-generation";
+#[cfg(target_os = "macos")]
+const TAIL_GENERATION: &str = "org.mezzanine.presentation-generation";
+
+fn tail_generation(tail: &File) -> Result<Option<[u8; 16]>> {
+    #[cfg(target_os = "linux")]
+    const MISSING: rustix::io::Errno = rustix::io::Errno::NODATA;
+    #[cfg(target_os = "macos")]
+    const MISSING: rustix::io::Errno = rustix::io::Errno::NOATTR;
+
+    let mut generation = [0; 16];
+    match rustix::fs::fgetxattr(tail, TAIL_GENERATION, &mut generation[..]) {
+        Ok(16) if generation != [0; 16] => Ok(Some(generation)),
+        Ok(_) => Err(TranscriptStoreError::conflict(
+            "presentation tail generation is malformed",
+        )),
+        Err(error) if error == MISSING => Ok(None),
+        Err(error) => Err(std::io::Error::from(error).into()),
+    }
+}
+
+/// Called by the original writer under its conversation lease, never by a
+/// recovery reader. Sync the tail before publishing evidence that names it.
+fn ensure_tail_generation(tail: &File) -> Result<[u8; 16]> {
+    let generation = if let Some(generation) = tail_generation(tail)? {
+        generation
+    } else {
+        let mut generation = [0; 16];
+        File::open("/dev/urandom")?.read_exact(&mut generation)?;
+        if generation == [0; 16] {
+            return Err(TranscriptStoreError::invalid_state(
+                "presentation tail generation is empty",
+            ));
+        }
+        rustix::fs::fsetxattr(
+            tail,
+            TAIL_GENERATION,
+            &generation,
+            rustix::fs::XattrFlags::CREATE,
+        )
+        .map_err(std::io::Error::from)?;
+        generation
+    };
+    tail.sync_all()?;
+    Ok(generation)
+}
+
 /// The exact encoded batch follows this header, without another encoding layer.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -106,8 +156,11 @@ impl PublishedRecord {
     fn reopen(
         directory: &Path,
         conversation_id: &str,
-        generation: [u8; 16],
+        tail: &File,
     ) -> Result<(Self, AppendRecord)> {
+        let generation = tail_generation(tail)?.ok_or_else(|| {
+            TranscriptStoreError::conflict("presentation tail has no recorded generation")
+        })?;
         let selected = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
