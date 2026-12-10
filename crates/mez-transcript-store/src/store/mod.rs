@@ -2718,26 +2718,55 @@ impl AgentTranscriptStore {
         };
         let _conversation_lock = self.acquire_conversation_lock(&first.conversation_id)?;
         self.check_public_presentation_append_locked(&first.conversation_id)?;
-        self.append_presentation_many_locked_observed(entries)
+        self.append_presentation_many_locked_observed(entries, false)
     }
 
-    /// Assigns and persists a batch while its conversation lock is already held.
-    fn append_presentation_many_locked(&self, entries: &[AgentPresentationEntry]) -> Result<usize> {
-        self.append_presentation_many_locked_observed(entries)
-            .map_err(PresentationAppendFailure::into_error)
-    }
-
-    fn append_presentation_many_locked_observed(
+    /// Appends an ordinary batch with an on-disk record of its exact assigned
+    /// bytes before issuing any rows. An error does not authorize resubmission:
+    /// a published record can remain even if no row was issued by this call.
+    /// This path does not start a new compaction as part of append settlement.
+    pub fn append_recorded_presentation_many_observed(
         &self,
         entries: &[AgentPresentationEntry],
     ) -> std::result::Result<usize, PresentationAppendFailure> {
         let Some(first) = entries.first() else {
             return Ok(0);
         };
+        let _conversation_lock = self.acquire_conversation_lock(&first.conversation_id)?;
+        self.check_public_presentation_append_locked(&first.conversation_id)?;
+        self.append_presentation_many_locked_observed(entries, true)
+    }
+
+    /// Assigns and persists a batch while its conversation lock is already held.
+    fn append_presentation_many_locked(&self, entries: &[AgentPresentationEntry]) -> Result<usize> {
+        self.append_presentation_many_locked_observed(entries, false)
+            .map_err(PresentationAppendFailure::into_error)
+    }
+
+    fn append_presentation_many_locked_observed(
+        &self,
+        entries: &[AgentPresentationEntry],
+        recorded: bool,
+    ) -> std::result::Result<usize, PresentationAppendFailure> {
+        let Some(first) = entries.first() else {
+            return Ok(0);
+        };
         validate_conversation_id(&first.conversation_id).map_err(TranscriptStoreError::from)?;
-        // Finish or discard any inherited publication before new tail bytes are
-        // accepted, so pending evidence never describes a mutated tail.
-        self.recover_presentation_compaction(&first.conversation_id)?;
+        let ordinary = entries.iter().all(Self::ordinary_index_settlement_row);
+        if recorded && (!ordinary || entries.len() > presentation_append::MAX_ROWS) {
+            return Err(TranscriptStoreError::invalid_args(
+                "recorded presentation append requires a bounded ordinary batch",
+            )
+            .into());
+        }
+        // Recorded admission must not enter the legacy compaction recovery
+        // reader, which can decode unbounded history. A competing publication
+        // stays with its existing owner.
+        if recorded {
+            self.check_recorded_presentation_owners(&first.conversation_id)?;
+        } else {
+            self.recover_presentation_compaction(&first.conversation_id)?;
+        }
         if entries
             .iter()
             .any(|entry| entry.conversation_id != first.conversation_id)
@@ -2770,10 +2799,16 @@ impl AgentTranscriptStore {
             }
         }
         let path = self.presentation_path_for(&first.conversation_id)?;
-        let ordinary = entries.iter().all(Self::ordinary_index_settlement_row);
         // Reuse the allocator's scan. The pinned read descriptor (if any)
         // keeps this observation tied to the inode opened for append below.
-        let (frontier, prefix) = if ordinary {
+        let (frontier, prefix) = if recorded {
+            let prefix = Self::observe_recorded_presentation_prefix(&path, &first.conversation_id)?;
+            let indexed = self.read_bounded_presentation_index(&first.conversation_id)?;
+            let frontier = prefix
+                .sequence
+                .max(indexed.map_or(0, |(sequence, _)| sequence));
+            (frontier, Some(prefix))
+        } else if ordinary {
             let prefix = Self::observe_presentation_prefix(&path, &first.conversation_id)?;
             let frontier =
                 self.presentation_sequence_with_tail(&first.conversation_id, prefix.sequence)?;
@@ -2788,7 +2823,11 @@ impl AgentTranscriptStore {
         let mut normalized = Vec::with_capacity(entries.len());
         let mut encoded = String::new();
         for entry in entries {
-            let mut entry = entry.normalized_for_agent_log_wrap();
+            let mut entry = if recorded {
+                entry.normalize_recorded_append(presentation_append::MAX_ENCODED_ROW_BYTES)?
+            } else {
+                entry.normalized_for_agent_log_wrap()
+            };
             entry.sequence = sequence.ok_or_else(|| {
                 TranscriptStoreError::invalid_state("presentation sequence exhausted")
             })?;
@@ -2815,7 +2854,18 @@ impl AgentTranscriptStore {
                     (source, entry.presentation.clone()),
                 );
             }
-            encoded.push_str(&entry.encode()?);
+            let row = entry.encode()?;
+            if recorded
+                && (row.len() > presentation_append::MAX_ENCODED_ROW_BYTES
+                    || encoded.len().saturating_add(row.len()).saturating_add(1)
+                        > presentation_append::MAX_BATCH_BYTES)
+            {
+                return Err(TranscriptStoreError::invalid_args(
+                    "recorded presentation append exceeds the encoded batch bounds",
+                )
+                .into());
+            }
+            encoded.push_str(&row);
             encoded.push('\n');
             sequence = entry.sequence.checked_add(1);
             normalized.push(entry);
@@ -2843,6 +2893,23 @@ impl AgentTranscriptStore {
                 .into());
             }
             Some(prefix.digest)
+        } else {
+            None
+        };
+        let publication = if recorded {
+            let digest = prefix_digest.ok_or_else(|| {
+                TranscriptStoreError::invalid_state("recorded append has no prefix observation")
+            })?;
+            let publication = self.publish_presentation_append_record(
+                &first.conversation_id,
+                &file,
+                original.len(),
+                digest,
+                frontier,
+                encoded.as_bytes(),
+            )?;
+            Self::check_selected_presentation_tail(&path, &file)?;
+            Some(publication)
         } else {
             None
         };
@@ -2882,8 +2949,14 @@ impl AgentTranscriptStore {
                 index_failed = true;
                 return Err(error);
             }
-            self.compact_presentation_tail_if_needed(&first.conversation_id, &path, &mut file)?;
-            self.upsert_catalog_after_presentation(latest)?;
+            if let Some(publication) = publication {
+                self.upsert_catalog_after_presentation(latest)?;
+                Self::check_selected_presentation_tail(&path, &file)?;
+                publication.retire()?;
+            } else {
+                self.compact_presentation_tail_if_needed(&first.conversation_id, &path, &mut file)?;
+                self.upsert_catalog_after_presentation(latest)?;
+            }
             Ok(encoded.len())
         })()
         .map_err(|error| {
@@ -2894,15 +2967,18 @@ impl AgentTranscriptStore {
                 encoded_bytes: encoded.len(),
                 encoded_sha256: Sha256::digest(encoded.as_bytes()).into(),
             };
-            let pending_index = prefix_digest.filter(|_| index_failed).map(|prefix_digest| {
-                PendingPresentationIndex(Arc::new(PendingPresentationIndexInner {
-                    path,
-                    assigned: assigned.clone(),
-                    placement,
-                    prefix_digest,
-                    tail: file,
-                }))
-            });
+            let pending_index =
+                prefix_digest
+                    .filter(|_| index_failed && !recorded)
+                    .map(|prefix_digest| {
+                        PendingPresentationIndex(Arc::new(PendingPresentationIndexInner {
+                            path,
+                            assigned: assigned.clone(),
+                            placement,
+                            prefix_digest,
+                            tail: file,
+                        }))
+                    });
             PresentationAppendFailure::Uncertain {
                 assigned: Some(assigned),
                 placement: Some(Box::new(placement)),
@@ -6811,6 +6887,21 @@ impl AgentTranscriptStore {
 
     /// Returns the numeric value and whether it is a qualified high-water mark.
     fn read_presentation_index(&self, conversation_id: &str) -> Result<Option<(u64, bool)>> {
+        self.read_presentation_index_with_limit(conversation_id, None)
+    }
+
+    fn read_bounded_presentation_index(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Option<(u64, bool)>> {
+        self.read_presentation_index_with_limit(conversation_id, Some(128))
+    }
+
+    fn read_presentation_index_with_limit(
+        &self,
+        conversation_id: &str,
+        limit: Option<u64>,
+    ) -> Result<Option<(u64, bool)>> {
         validate_conversation_id(conversation_id)?;
         let path = self
             .session_dir_for(conversation_id)?
@@ -6824,7 +6915,16 @@ impl AgentTranscriptStore {
                 Err(error) => return Err(error),
             };
         let mut data = String::new();
-        file.read_to_string(&mut data)?;
+        if let Some(limit) = limit {
+            file.take(limit + 1).read_to_string(&mut data)?;
+            if data.len() as u64 > limit {
+                return Err(TranscriptStoreError::invalid_args(
+                    "recorded presentation index exceeds the observation bound",
+                ));
+            }
+        } else {
+            file.read_to_string(&mut data)?;
+        }
         let value = data.trim();
         if value.is_empty() {
             return Ok(None);

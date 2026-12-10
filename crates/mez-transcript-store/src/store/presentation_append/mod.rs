@@ -4,19 +4,15 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
-#[cfg(any(test, feature = "test-support"))]
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
-#[cfg(any(test, feature = "test-support"))]
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{Result, TranscriptStoreError, TranscriptStoreErrorKind};
 
-use super::{AgentPresentationEntry, AgentTranscriptStore};
+use super::{AgentPresentationEntry, AgentTranscriptStore, PresentationPrefixObservation};
 
 #[cfg(test)]
 mod tests;
@@ -48,11 +44,9 @@ fn fail_record_sync_at(point: RecordSyncFault) -> Result<()> {
 
 const VERSION: u8 = 1;
 const MAX_HEADER_BYTES: u64 = 4096;
-const MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
-// This offline qualifier decodes one row at a time, with a separate ceiling
-// on transient field and JSON allocations. Not a production admission limit.
-const MAX_ENCODED_ROW_BYTES: usize = 1024 * 1024;
-const MAX_ROWS: usize = 1024;
+pub(super) const MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const MAX_ENCODED_ROW_BYTES: usize = 1024 * 1024;
+pub(super) const MAX_ROWS: usize = 1024;
 
 // The generation belongs to the file, not its reusable name or the receipt.
 // This prototype requires descriptor attributes on the backing filesystem.
@@ -80,7 +74,6 @@ fn tail_generation(tail: &File) -> Result<Option<[u8; 16]>> {
 
 /// Called by the original writer under its conversation lease, never by a
 /// recovery reader. Sync the tail before publishing evidence that names it.
-#[cfg(any(test, feature = "test-support"))]
 fn ensure_tail_generation(tail: &File) -> Result<[u8; 16]> {
     let generation = if let Some(generation) = tail_generation(tail)? {
         generation
@@ -106,8 +99,7 @@ fn ensure_tail_generation(tail: &File) -> Result<[u8; 16]> {
 }
 
 /// The exact encoded batch follows this header, without another encoding layer.
-#[derive(Debug, Deserialize)]
-#[cfg_attr(any(test, feature = "test-support"), derive(Serialize))]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Header {
     version: u8,
@@ -123,8 +115,7 @@ struct Header {
     batch_bytes: usize,
 }
 
-#[derive(Debug, Deserialize, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "test-support"), derive(Serialize))]
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct CompressedPrefix {
     bytes: u64,
@@ -140,17 +131,21 @@ pub(super) struct AppendRecord {
 /// A record selected within one open session directory. The lease belongs to
 /// the caller; the descriptors keep the live selection check independent of
 /// whether another file has since appeared at either name.
-struct PublishedRecord {
+pub(super) struct PublishedRecord {
     directory: File,
     file: File,
     path: PathBuf,
 }
 
 impl PublishedRecord {
+    #[cfg(test)]
+    fn publish(root: &Path, directory: &Path, record: &AppendRecord) -> Result<Self> {
+        Self::publish_image(root, directory, &record.header, &record.batch)
+    }
+
     /// Publish an already checked image without overwriting an older owner.
     /// Both directory syncs are needed when the session directory is new.
-    #[cfg(any(test, feature = "test-support"))]
-    fn publish(root: &Path, directory: &Path, record: &AppendRecord) -> Result<Self> {
+    fn publish_image(root: &Path, directory: &Path, header: &Header, batch: &[u8]) -> Result<Self> {
         let selected = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -160,13 +155,19 @@ impl PublishedRecord {
         stage
             .file
             .set_permissions(fs::Permissions::from_mode(0o600))?;
-        serde_json::to_writer(&mut stage.file, &record.header).map_err(|error| {
+        let header = serde_json::to_vec(header).map_err(|error| {
             TranscriptStoreError::invalid_state(format!(
-                "presentation append record header write failed: {error}"
+                "presentation append record header encode failed: {error}"
             ))
         })?;
+        if header.len() as u64 >= MAX_HEADER_BYTES {
+            return Err(TranscriptStoreError::invalid_state(
+                "presentation append record header exceeds encoded size bound",
+            ));
+        }
+        stage.file.write_all(&header)?;
         stage.file.write_all(b"\n")?;
-        stage.file.write_all(&record.batch)?;
+        stage.file.write_all(batch)?;
         stage.file.sync_all()?;
         check_directory_selection(directory, &selected)?;
         AgentTranscriptStore::check_selected_presentation_tail(&stage.path, &stage.file)?;
@@ -229,7 +230,7 @@ impl PublishedRecord {
 
     /// Only the exact selected owner can retire the record. The caller must
     /// have durably settled the underlying payload before invoking this step.
-    fn retire(self) -> Result<()> {
+    pub(super) fn retire(self) -> Result<()> {
         let directory = self.path.parent().ok_or_else(|| {
             TranscriptStoreError::invalid_state("presentation append record has no parent")
         })?;
@@ -320,15 +321,27 @@ impl AppendRecord {
         source
             .take(header.batch_bytes as u64 + 1)
             .read_to_end(&mut batch)?;
-        if batch.len() != header.batch_bytes
+        let last = Self::validate_batch(&header, &batch)?;
+        Ok(Self {
+            header,
+            batch,
+            last,
+        })
+    }
+
+    /// Validate the exact recorded image without taking ownership of its bytes.
+    fn validate_batch(header: &Header, batch: &[u8]) -> Result<AgentPresentationEntry> {
+        if batch.is_empty()
+            || batch.len() > MAX_BATCH_BYTES
+            || batch.len() != header.batch_bytes
             || !batch.ends_with(b"\n")
-            || <[u8; 32]>::from(Sha256::digest(&batch)) != header.batch_digest
+            || <[u8; 32]>::from(Sha256::digest(batch)) != header.batch_digest
         {
             return Err(TranscriptStoreError::conflict(
                 "presentation append record payload changed",
             ));
         }
-        let text = std::str::from_utf8(&batch).map_err(|_| {
+        let text = std::str::from_utf8(batch).map_err(|_| {
             TranscriptStoreError::invalid_state("presentation append record payload is not UTF-8")
         })?;
         let mut previous = header.prior_frontier;
@@ -345,7 +358,7 @@ impl AppendRecord {
                 ));
             }
             let row = AgentPresentationEntry::decode_append_record_row(line)?;
-            if row.conversation_id != conversation_id
+            if row.conversation_id != header.conversation_id
                 || previous.checked_add(1) != Some(row.sequence)
                 || !AgentTranscriptStore::ordinary_index_settlement_row(&row)
             {
@@ -357,13 +370,8 @@ impl AppendRecord {
             previous = row.sequence;
             last = Some(row);
         }
-        let last = last.ok_or_else(|| {
+        last.ok_or_else(|| {
             TranscriptStoreError::invalid_state("presentation append record has no rows")
-        })?;
-        Ok(Self {
-            header,
-            batch,
-            last,
         })
     }
 
@@ -413,6 +421,110 @@ impl AppendRecord {
 }
 
 impl AgentTranscriptStore {
+    /// A recorded append cannot supersede another physical history owner.
+    pub(super) fn check_recorded_presentation_owners(&self, conversation_id: &str) -> Result<()> {
+        if self.fork_target_recovery_artifacts_exist(conversation_id)?
+            || path_present(&self.presentation_compaction_witness_path_for(conversation_id)?)?
+            || path_present(&self.presentation_retiring_path_for(conversation_id)?)?
+        {
+            return Err(TranscriptStoreError::conflict(
+                "presentation append has another lifecycle or compaction owner",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Bound the prefix before decoding it and keep its original descriptor
+    /// pinned through selection of the append descriptor.
+    pub(super) fn observe_recorded_presentation_prefix(
+        path: &Path,
+        conversation_id: &str,
+    ) -> Result<PresentationPrefixObservation> {
+        let mut digest = Sha256::new();
+        let file = match Self::open_checked_presentation_tail(path, OpenOptions::new().read(true)) {
+            Ok(file) => file,
+            Err(error) if error.io_kind() == Some(std::io::ErrorKind::NotFound) => {
+                return Ok(PresentationPrefixObservation {
+                    sequence: 0,
+                    digest: digest.finalize().into(),
+                    length: 0,
+                    tail: None,
+                });
+            }
+            Err(error) => return Err(error),
+        };
+        let length = file.metadata()?.len();
+        if length > MAX_BATCH_BYTES as u64 {
+            return Err(TranscriptStoreError::conflict(
+                "presentation append prefix exceeds the recovery bound",
+            ));
+        }
+        let mut prefix = BufReader::new((&file).take(length));
+        let sequence = recovery_prefix_frontier(&mut prefix, conversation_id, Some(&mut digest))?;
+        if prefix.get_ref().limit() != 0 || file.metadata()?.len() != length {
+            return Err(TranscriptStoreError::conflict(
+                "presentation append prefix length changed during qualification",
+            ));
+        }
+        Ok(PresentationPrefixObservation {
+            sequence,
+            digest: digest.finalize().into(),
+            length,
+            tail: Some(file),
+        })
+    }
+
+    /// Publish exact bytes already assigned by the writer. The caller must
+    /// hold the conversation lease and have qualified the bounded prefix.
+    pub(super) fn publish_presentation_append_record(
+        &self,
+        conversation_id: &str,
+        tail: &File,
+        tail_offset: u64,
+        prefix_digest: [u8; 32],
+        frontier: u64,
+        batch: &[u8],
+    ) -> Result<PublishedRecord> {
+        if tail_offset > MAX_BATCH_BYTES as u64
+            || tail_offset.checked_add(batch.len() as u64).is_none()
+        {
+            return Err(TranscriptStoreError::conflict(
+                "presentation append prefix exceeds the recovery bound",
+            ));
+        }
+        let compressed_prefix =
+            observe_compressed_prefix(&self.presentation_compressed_path_for(conversation_id)?)?;
+        if compressed_prefix.is_some()
+            && self.read_bounded_presentation_index(conversation_id)? != Some((frontier, true))
+        {
+            return Err(TranscriptStoreError::conflict(
+                "recorded append requires a qualified index at the compressed history frontier",
+            ));
+        }
+        let path = self.presentation_path_for(conversation_id)?;
+        Self::check_selected_presentation_tail(&path, tail)?;
+        if tail.metadata()?.len() != tail_offset {
+            return Err(TranscriptStoreError::conflict(
+                "presentation append tail length changed",
+            ));
+        }
+        let generation = ensure_tail_generation(tail)?;
+        let header = Header {
+            version: VERSION,
+            conversation_id: conversation_id.to_owned(),
+            generation,
+            prior_frontier: frontier,
+            tail_offset,
+            prefix_digest,
+            compressed_prefix,
+            batch_digest: Sha256::digest(batch).into(),
+            batch_bytes: batch.len(),
+        };
+        AppendRecord::validate_batch(&header, batch)?;
+        let directory = self.session_dir_for(conversation_id)?;
+        PublishedRecord::publish_image(&self.root, &directory, &header, batch)
+    }
+
     /// Models interruption after record publication, leaving only the first
     /// byte of the assigned row on the original tail for a startup fixture.
     #[cfg(any(test, feature = "test-support"))]
@@ -453,13 +565,8 @@ impl AgentTranscriptStore {
             batch_digest: Sha256::digest(&batch).into(),
             batch_bytes: batch.len(),
         };
-        let mut encoded = serde_json::to_vec(&header).map_err(|error| {
-            TranscriptStoreError::invalid_state(format!("encode fixture append record: {error}"))
-        })?;
-        encoded.push(b'\n');
-        encoded.extend(&batch);
-        let record = AppendRecord::read(encoded.as_slice(), cid, generation)?;
-        let _published = PublishedRecord::publish(&self.root, &directory, &record)?;
+        AppendRecord::validate_batch(&header, &batch)?;
+        let _published = PublishedRecord::publish_image(&self.root, &directory, &header, &batch)?;
         tail.write_all(&batch[..1])?;
         tail.sync_all()?;
         Ok(())
@@ -547,7 +654,7 @@ impl AgentTranscriptStore {
             };
             tail.seek(SeekFrom::Start(0))?;
             let mut prefix = BufReader::new((&tail).take(record.header.tail_offset));
-            let prefix_sequence = recovery_prefix_frontier(&mut prefix, conversation_id)?;
+            let prefix_sequence = recovery_prefix_frontier(&mut prefix, conversation_id, None)?;
             if prefix.get_ref().limit() != 0 {
                 return Err(TranscriptStoreError::conflict(
                     "presentation recovery prefix shortened during verification",
@@ -582,7 +689,7 @@ impl AgentTranscriptStore {
                 "presentation recovery compressed history differs from the original append record",
             )));
         }
-        let indexed = self.read_presentation_index(conversation_id)?;
+        let indexed = self.read_bounded_presentation_index(conversation_id)?;
         let index = indexed.map_or(0, |(sequence, _)| sequence);
         let prior = record.header.prior_frontier;
         let already_indexed = written == record.batch.len() && index == record.last.sequence;
@@ -636,7 +743,11 @@ impl AgentTranscriptStore {
 }
 
 /// Limit allocation before reading each line and avoid display normalization.
-fn recovery_prefix_frontier(mut prefix: impl BufRead, conversation_id: &str) -> Result<u64> {
+fn recovery_prefix_frontier(
+    mut prefix: impl BufRead,
+    conversation_id: &str,
+    mut digest: Option<&mut Sha256>,
+) -> Result<u64> {
     let mut line = String::new();
     let mut frontier = 0;
     loop {
@@ -653,6 +764,9 @@ fn recovery_prefix_frontier(mut prefix: impl BufRead, conversation_id: &str) -> 
                 "presentation recovery prefix row is unterminated or exceeds encoded size bound",
             )
         })?;
+        if let Some(digest) = digest.as_deref_mut() {
+            digest.update(line.as_bytes());
+        }
         if row.trim().is_empty() {
             continue;
         }
@@ -668,7 +782,7 @@ fn recovery_prefix_frontier(mut prefix: impl BufRead, conversation_id: &str) -> 
 }
 
 /// Hash only the settled compressed bytes; never decompress to qualify an
-/// append. The prototype recovery bound is not a live-writer admission policy.
+/// append. This storage observation bound is separate from runtime admission.
 fn observe_compressed_prefix(path: &Path) -> Result<Option<CompressedPrefix>> {
     let mut file = match AgentTranscriptStore::open_checked_presentation_tail(
         path,

@@ -247,6 +247,135 @@ fn pending_record_recovers_exact_suffix_once() {
     }
 }
 
+/// The recorded writer uses its original batch as recovery source after a
+/// torn write, and cannot compact that source out from under its record.
+#[test]
+fn recorded_writer_recovers_torn_batch_without_compacting_its_source() {
+    use super::super::PresentationAppendFailure;
+
+    let root = crate::tests::temp_root("recorded-writer-torn-batch");
+    let cid = "history";
+    let store = AgentTranscriptStore::new(root.clone())
+        .with_presentation_compaction_threshold(1)
+        .unwrap();
+    let rows = [
+        crate::tests::presentation(cid, 1),
+        crate::tests::presentation(cid, 2),
+    ];
+    store.tear_next_presentation_batch_for_tests();
+    let error = store
+        .append_recorded_presentation_many_observed(&rows)
+        .unwrap_err();
+    assert!(matches!(error, PresentationAppendFailure::Uncertain {
+        assigned: Some(ref assigned), pending_index: None, ..
+    } if assigned == &(1..=2)));
+    let tail = store.presentation_path(cid).unwrap();
+    let pending = tail.with_file_name("presentation-append.pending");
+    let compressed = store.presentation_compressed_path_for(cid).unwrap();
+    let torn = fs::read(&tail).unwrap();
+    let mut expected_torn = rows[0].encode().unwrap().into_bytes();
+    expected_torn.push(b'\n');
+    expected_torn.push(rows[1].encode().unwrap().as_bytes()[0]);
+    assert_eq!(torn, expected_torn);
+    assert!(pending.is_file());
+    assert!(!compressed.exists());
+    drop(store);
+
+    let reopened = AgentTranscriptStore::new(root.clone());
+    assert!(reopened.recover_pending_presentation_append(cid).unwrap());
+    assert!(!reopened.recover_pending_presentation_append(cid).unwrap());
+    assert_eq!(reopened.inspect_presentation(cid).unwrap(), rows);
+    assert_eq!(reopened.latest_presentation_sequence(cid).unwrap(), 2);
+    assert!(!compressed.exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn recorded_writer_refuses_oversized_cleartext_prefix_before_publication() {
+    use super::super::PresentationAppendFailure;
+
+    let root = crate::tests::temp_root("recorded-writer-prefix-bound");
+    let cid = "history";
+    let store = AgentTranscriptStore::new(root.clone())
+        .with_presentation_compaction_threshold(8 * 1024 * 1024)
+        .unwrap();
+    let mut first = crate::tests::presentation(cid, 1);
+    first.source_text = Some("x".repeat(MAX_ENCODED_ROW_BYTES));
+    first.source_content_type = Some("text/plain; charset=utf-8".into());
+    store.append_presentation(&first).unwrap();
+    let tail = store.presentation_path(cid).unwrap();
+    let index = tail.with_file_name("presentation-index.tsv");
+    let before = fs::read(&tail).unwrap();
+    let old_index = fs::read(&index).unwrap();
+    let next = crate::tests::presentation(cid, 2);
+    let failure = store
+        .append_recorded_presentation_many_observed(&[next])
+        .unwrap_err();
+    assert!(
+        matches!(failure, PresentationAppendFailure::NotIssued(ref error)
+        if error.message().contains("prefix row is unterminated or exceeds"))
+    );
+    assert_eq!(fs::read(&tail).unwrap(), before);
+    assert_eq!(fs::read(index).unwrap(), old_index);
+    assert!(!tail.with_file_name("presentation-append.pending").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn recorded_writer_rejects_unqualified_index_without_decoding_compressed_history() {
+    use super::super::PresentationAppendFailure;
+
+    let root = crate::tests::temp_root("recorded-writer-index-bound");
+    let cid = "history";
+    let store = AgentTranscriptStore::new(root.clone())
+        .with_presentation_compaction_threshold(1)
+        .unwrap();
+    store
+        .append_presentation(&crate::tests::presentation(cid, 1))
+        .unwrap();
+    let tail = store.presentation_path(cid).unwrap();
+    let archive = store.presentation_compressed_path_for(cid).unwrap();
+    let index = tail.with_file_name("presentation-index.tsv");
+    // An attempt to decode the archive would return a different diagnostic.
+    fs::write(&archive, b"not a zstd stream").unwrap();
+    for unqualified in [b"".as_slice(), b"1\n", &[b' '; 129]] {
+        fs::write(&index, unqualified).unwrap();
+        let next = crate::tests::presentation(cid, 2);
+        let failure = store
+            .append_recorded_presentation_many_observed(&[next])
+            .unwrap_err();
+        let expected = if unqualified.len() > 128 {
+            "index exceeds the observation bound"
+        } else {
+            "requires a qualified index"
+        };
+        assert!(
+            matches!(failure, PresentationAppendFailure::NotIssued(ref error)
+            if error.message().contains(expected))
+        );
+        assert_eq!(fs::read(&index).unwrap(), unqualified);
+        assert!(fs::read(&tail).unwrap().is_empty());
+        assert!(!tail.with_file_name("presentation-append.pending").exists());
+        assert_eq!(fs::read(&archive).unwrap(), b"not a zstd stream");
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn recorded_row_preparation_charges_repeated_styles_before_encoding() {
+    let mut row = crate::tests::presentation("history", 1);
+    row.terminal_width = 1;
+    row.display_lines = vec!["abcd".into()];
+    row.style_names = vec!["abcdefghij".into()];
+    row.copy_lines.clear();
+    row.ansi_text = None;
+    let normalized = row.normalized_for_agent_log_wrap();
+    assert_eq!(normalized.style_names.len(), 4);
+    let error = row.normalize_recorded_append(64).unwrap_err();
+    assert!(error.message().contains("row preparation bound"));
+    assert_eq!(row.normalize_recorded_append(128).unwrap(), normalized);
+}
+
 /// A visible rename is not enough to issue rows. Recovery must pass the
 /// same publication barriers before acting on that original record.
 #[test]
@@ -263,9 +392,14 @@ fn pending_record_publication_sync_failure_blocks_tail_mutation() {
         let prefix = fs::read(&tail).unwrap();
         let old_index = fs::read(&index).unwrap();
         RECORD_SYNC_FAULT.with(|fault| fault.set(Some(point)));
-        let error = store
-            .stage_torn_presentation_append_for_tests(&next)
+        let failure = store
+            .append_recorded_presentation_many_observed(std::slice::from_ref(&next))
             .unwrap_err();
+        assert!(matches!(
+            failure,
+            super::super::PresentationAppendFailure::NotIssued(_)
+        ));
+        let error = failure.into_error();
         assert_eq!(error.io_kind(), Some(std::io::ErrorKind::Other));
         assert_eq!(fs::read(&tail).unwrap(), prefix);
         let record = fs::read(&pending).unwrap();

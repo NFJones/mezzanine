@@ -115,6 +115,78 @@ impl AgentPresentationEntry {
         }
     }
 
+    /// Prepare a recorded row without letting wrapping multiply an unbounded
+    /// input or duplicate styles beyond the per-row budget. The caller also
+    /// checks the actual TSV size after escaping and the total batch size.
+    pub(super) fn normalize_recorded_append(&self, mut budget: usize) -> Result<Self> {
+        fn charge(budget: &mut usize, bytes: usize) -> Result<()> {
+            *budget = budget.checked_sub(bytes).ok_or_else(|| {
+                TranscriptStoreError::invalid_args(
+                    "recorded presentation append exceeds the row preparation bound",
+                )
+            })?;
+            Ok(())
+        }
+
+        for value in [
+            Some(self.conversation_id.as_str()),
+            Some(self.pane_id.as_str()),
+            self.turn_id.as_deref(),
+            self.ansi_text.as_deref(),
+            self.source_text.as_deref(),
+            self.source_content_type.as_deref(),
+            self.presentation.as_ref().map(|entry| entry.id.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            charge(&mut budget, value.len())?;
+        }
+        // Input and normalized output have separate budgets for line payloads.
+        let mut input_budget = budget;
+        for line in self
+            .style_names
+            .iter()
+            .chain(&self.display_lines)
+            .chain(&self.copy_lines)
+        {
+            charge(&mut input_budget, line.len().saturating_add(3))?;
+        }
+        if self.source_text.is_some() || self.style_names.len() != self.display_lines.len() {
+            return Ok(self.clone());
+        }
+        let mut display_lines = Vec::new();
+        let mut style_names = Vec::new();
+        for (line, style) in self.display_lines.iter().zip(&self.style_names) {
+            let wrapped = wrap_agent_log_lines(std::slice::from_ref(line), self.terminal_width);
+            for line in wrapped {
+                charge(&mut budget, line.len().saturating_add(3))?;
+                charge(&mut budget, style.len().saturating_add(3))?;
+                display_lines.push(line);
+                style_names.push(style.clone());
+            }
+        }
+        let mut copy_lines = Vec::new();
+        for line in &self.copy_lines {
+            let wrapped = wrap_agent_log_lines(std::slice::from_ref(line), self.terminal_width);
+            for line in wrapped {
+                charge(&mut budget, line.len().saturating_add(3))?;
+                copy_lines.push(line);
+            }
+        }
+        let mut entry = self.clone();
+        if display_lines != self.display_lines
+            || copy_lines != self.copy_lines
+            || style_names != self.style_names
+        {
+            entry.ansi_text = None;
+        }
+        entry.display_lines = display_lines;
+        entry.style_names = style_names;
+        entry.copy_lines = copy_lines;
+        Ok(entry)
+    }
+
     /// Validates one durable presentation entry before persistence or replay.
     pub fn validate(&self) -> Result<()> {
         validate_conversation_id(&self.conversation_id)?;
