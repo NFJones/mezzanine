@@ -630,6 +630,81 @@ fn presentation_torn_batch_is_uncertain_without_erasing_the_written_prefix() {
     assert!(replay.is_err(), "a torn row is not an acknowledged batch");
 }
 
+/// Framing establishes a row boundary, not that an entire batch committed.
+#[test]
+fn presentation_framed_partial_batch_reopens_without_settlement_evidence() {
+    use crate::store::PresentationAppendFailure;
+    use std::sync::atomic::Ordering;
+
+    let root = temp_root("presentation-framed-partial-batch");
+    let store = AgentTranscriptStore::new(root.clone());
+    let first = presentation("history", 1);
+    let batch = [presentation("history", 2), presentation("history", 3)];
+    store.append_presentation(&first).unwrap();
+    let tail = store.presentation_path("history").unwrap();
+    let index = tail.with_file_name("presentation-index.tsv");
+    let stale = fs::read(&index).unwrap();
+    let mut expected = fs::read(&tail).unwrap();
+    store
+        .stop_presentation_batch_after_first_row
+        .store(true, Ordering::SeqCst);
+    let failure = store.append_presentation_many_observed(&batch).unwrap_err();
+    let PresentationAppendFailure::Uncertain {
+        assigned: Some(assigned),
+        placement: Some(placement),
+        pending_index: None,
+        ..
+    } = failure
+    else {
+        panic!("expected uncertainty without index settlement evidence: {failure:?}");
+    };
+    assert_eq!(assigned, 2..=3);
+    expected.extend(batch[0].encode().unwrap().bytes());
+    expected.push(b'\n');
+    assert_eq!(fs::read(&tail).unwrap(), expected);
+    drop(store);
+
+    let reopened = AgentTranscriptStore::new(root.clone());
+    assert!(
+        !reopened
+            .startup_has_unterminated_presentation_tail("history")
+            .unwrap()
+    );
+    let (lease, rows, sequence) = reopened.lock_presentation_snapshot("history").unwrap();
+    assert_eq!(rows, [first, batch[0].clone()]);
+    assert_eq!(sequence, 2);
+    drop(lease);
+    assert!(
+        !reopened
+            .observes_presentation_append_suffix("history", &placement)
+            .unwrap()
+    );
+    assert_eq!(fs::read(&tail).unwrap(), expected);
+    assert_eq!(fs::read(&index).unwrap(), stale);
+
+    // Supply every intended byte at the same path, but on another inode.
+    // Preserve the original so this control doesn't depend on inode reuse.
+    let displaced = root.join("original-partial-tail");
+    fs::rename(&tail, &displaced).unwrap();
+    let mut complete = expected.clone();
+    complete.extend(batch[1].encode().unwrap().bytes());
+    complete.push(b'\n');
+    assert_eq!(
+        complete.len(),
+        usize::try_from(placement.tail_offset).unwrap() + placement.encoded_bytes
+    );
+    fs::write(&tail, &complete).unwrap();
+    assert!(
+        !reopened
+            .observes_presentation_append_suffix("history", &placement)
+            .unwrap()
+    );
+    assert_eq!(fs::read(&displaced).unwrap(), expected);
+    assert_eq!(fs::read(&tail).unwrap(), complete);
+    assert_eq!(fs::read(&index).unwrap(), stale);
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// A readable but stale index cannot authorize extending a torn tail.
 #[test]
 fn presentation_appends_preserve_a_torn_tail_with_an_index() {

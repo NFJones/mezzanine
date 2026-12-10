@@ -313,6 +313,9 @@ pub struct AgentTranscriptStore {
     /// One-shot short presentation batch write in an owned test store.
     #[cfg(any(test, feature = "test-support"))]
     pub(super) tear_next_presentation_batch: Arc<AtomicBool>,
+    /// One-shot interruption after syncing only the first complete batch row.
+    #[cfg(test)]
+    pub(super) stop_presentation_batch_after_first_row: Arc<AtomicBool>,
     /// One-shot worker unwind after a successful presentation batch append.
     #[cfg(any(test, feature = "test-support"))]
     pub(super) panic_after_presentation_append: Arc<AtomicBool>,

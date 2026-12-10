@@ -918,6 +918,8 @@ impl AgentTranscriptStore {
             fail_transcript_append_before_sync: Arc::new(AtomicBool::new(false)),
             #[cfg(any(test, feature = "test-support"))]
             tear_next_presentation_batch: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            stop_presentation_batch_after_first_row: Arc::new(AtomicBool::new(false)),
             #[cfg(any(test, feature = "test-support"))]
             panic_after_presentation_append: Arc::new(AtomicBool::new(false)),
             #[cfg(any(test, feature = "test-support"))]
@@ -984,6 +986,8 @@ impl AgentTranscriptStore {
             fail_transcript_append_after_first: Arc::new(AtomicBool::new(false)),
             fail_transcript_append_before_sync: Arc::new(AtomicBool::new(false)),
             tear_next_presentation_batch: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            stop_presentation_batch_after_first_row: Arc::new(AtomicBool::new(false)),
             panic_after_presentation_append: Arc::new(AtomicBool::new(false)),
             fail_transcript_append_before_summary: Arc::new(AtomicBool::new(false)),
             fail_transcript_append_before_catalog: Arc::new(AtomicBool::new(false)),
@@ -2767,6 +2771,19 @@ impl AgentTranscriptStore {
         let original = file.metadata().map_err(TranscriptStoreError::from)?;
         let mut index_failed = false;
         (|| -> Result<usize> {
+            #[cfg(test)]
+            if normalized.len() > 1
+                && self
+                    .stop_presentation_batch_after_first_row
+                    .swap(false, Ordering::SeqCst)
+            {
+                let first_end = encoded.find('\n').expect("encoded row has a delimiter");
+                file.write_all(&encoded.as_bytes()[..=first_end])?;
+                file.sync_all()?;
+                return Err(
+                    std::io::Error::other("injected framed partial presentation batch").into(),
+                );
+            }
             #[cfg(any(test, feature = "test-support"))]
             if self
                 .tear_next_presentation_batch
