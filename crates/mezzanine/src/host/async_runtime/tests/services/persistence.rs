@@ -1269,6 +1269,179 @@ async fn async_presentation_unknown_outcome_retains_row_and_fences_resize() {
     assert_presentation_commit_requires_ack(true).await;
 }
 
+/// Lose the actual ordered writer's success event before it reaches ingress.
+/// A replacement writer is not authority to replay or acknowledge the write.
+#[tokio::test(flavor = "current_thread")]
+async fn async_presentation_lost_ack_stays_in_flight_after_writer_replacement() {
+    use crate::host::async_runtime::side_effects::run_persistence_with_withheld_presentation_ack_for_tests;
+    use crate::runtime::PersistenceEvent;
+
+    let root = std::env::temp_dir().join(format!(
+        "mez-presentation-lost-ack-{}",
+        crate::storage::token_usage::new_token_usage_event_id()
+    ));
+    let store = AgentTranscriptStore::new(root.clone());
+    let mut service = test_service_with_event_log();
+    service.set_agent_transcript_store(store.clone());
+    let conversation = service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap()
+        .session_id
+        .clone();
+    service
+        .append_agent_assistant_text_to_terminal_buffer("%1", "DURABLEPREFIX")
+        .unwrap();
+    let path = store.presentation_path(&conversation).unwrap();
+    let prefix = std::fs::read(&path).unwrap();
+    let index = path.with_file_name("presentation-index.tsv");
+    service.use_transcript_effect_adapter();
+    for marker in ["LOSTACKFIRST", "LOSTACKSECOND"] {
+        service
+            .append_agent_assistant_text_to_terminal_buffer("%1", marker)
+            .unwrap();
+    }
+    let effects = service
+        .drain_transcript_persistence_transition()
+        .side_effects;
+    let expected: Vec<_> = effects
+        .iter()
+        .filter_map(|effect| match effect {
+            RuntimeSideEffect::PersistPresentationEntries {
+                path: destination,
+                attempt,
+                entries,
+                ..
+            } if destination == &path => {
+                assert_eq!(entries.len(), 1);
+                Some((*attempt, entries[0].clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(expected.len(), 2);
+    service
+        .apply_pane_resize_completion_event("%1", Size::new(40, 24).unwrap())
+        .unwrap();
+    let lineage = service.agent_pane_screen_lineage("%1", &conversation);
+    let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
+        .build()
+        .unwrap();
+    let client = async {
+        let config = AsyncRuntimeSideEffectServiceConfig {
+            max_polls: 1,
+            drain_limit: 64,
+            idle_interval: Duration::from_millis(1),
+        };
+        // Actor construction schedules a saved-session retention pass. Let
+        // the normal writer settle startup work before submitting this batch.
+        let startup = run_async_persistence_side_effect_service(&handle, config, |_, _| false)
+            .await
+            .unwrap();
+        assert_eq!(startup.failed, 0);
+        handle.queue_runtime_side_effects(effects).await.unwrap();
+        let (send, lost) = tokio::sync::oneshot::channel();
+        let report =
+            run_persistence_with_withheld_presentation_ack_for_tests(&handle, config, send)
+                .await
+                .unwrap();
+        assert_eq!((report.drained, report.completed, report.failed), (2, 1, 0));
+        assert_eq!((report.submitted_events, report.applied_events), (0, 0));
+        let PersistenceEvent::PresentationCompleted {
+            conversation_id,
+            path: destination,
+            attempts,
+            entries,
+            bytes,
+        } = lost.await.unwrap()
+        else {
+            panic!("expected the ordered writer's original success event");
+        };
+        assert_eq!(conversation_id, conversation);
+        assert_eq!(destination, path);
+        assert_eq!(
+            attempts,
+            expected
+                .iter()
+                .map(|(attempt, _)| *attempt)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(entries, expected.len());
+        let committed = std::fs::read(&path).unwrap();
+        assert!(committed.starts_with(&prefix));
+        assert_eq!(committed.len() - prefix.len(), bytes);
+        let frontier = std::fs::read(&index).unwrap();
+        let replay = store.inspect_presentation(&conversation).unwrap();
+        assert_eq!(replay.len(), 3);
+        for (((_, original), actual), sequence) in expected.iter().zip(&replay[1..]).zip(2..=3) {
+            let mut normalized = original.normalized_for_agent_log_wrap();
+            normalized.sequence = sequence;
+            assert_eq!(&normalized, actual);
+        }
+
+        let replacement = run_async_persistence_side_effect_service(&handle, config, |_, _| false)
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                replacement.drained,
+                replacement.completed,
+                replacement.failed
+            ),
+            (0, 0, 0)
+        );
+        assert_eq!(replacement.submitted_events, 0);
+        crate::host::async_runtime::client::run_agent_presentation_resize_worker(
+            &handle,
+            "%1".into(),
+            None,
+        )
+        .await;
+        assert_eq!(std::fs::read(&path).unwrap(), committed);
+        assert_eq!(std::fs::read(&index).unwrap(), frontier);
+        handle.shutdown().await.unwrap();
+    };
+    let ((), mut exit) = tokio::join!(Box::pin(client), Box::pin(actor.run()));
+    assert_eq!(
+        exit.service.agent_pane_screen_lineage("%1", &conversation),
+        lineage
+    );
+    assert!(
+        exit.service
+            .failed_static_presentation_rows_for_tests()
+            .next()
+            .is_none()
+    );
+    for (attempt, row) in expected {
+        assert!(
+            exit.service
+                .retains_in_flight_static_presentation_for_tests(attempt, &row, &path)
+        );
+    }
+    assert!(
+        exit.service
+            .take_agent_presentation_resize_work("%1")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        exit.service
+            .claim_resize_presentation_index_recovery("%1")
+            .is_none()
+    );
+    let text = exit
+        .service
+        .agent_pane_screen("%1")
+        .unwrap()
+        .normal_content_lines()
+        .join("\n");
+    for marker in ["DURABLEPREFIX", "LOSTACKFIRST", "LOSTACKSECOND"] {
+        assert_eq!(text.matches(marker).count(), 1, "{text}");
+    }
+    drop(exit);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 async fn assert_presentation_commit_requires_ack(unknown_outcome: bool) {
     use crate::runtime::PresentationAppendFailureStage;
 

@@ -448,6 +448,32 @@ impl RuntimePersistenceComponent {
     }
 
     #[cfg(test)]
+    pub(crate) fn retains_in_flight_static_presentation_for_tests(
+        &self,
+        attempt: u64,
+        row: &AgentPresentationEntry,
+        path: &std::path::Path,
+    ) -> bool {
+        self.in_flight_presentation_writes
+            .get(&attempt)
+            .is_some_and(|owner| {
+                owner.conversation_id == row.conversation_id
+                    && owner.path == path
+                    && owner.entries == 1
+            })
+            && self
+                .static_presentation_writes
+                .rows
+                .get(&attempt)
+                .is_some_and(|write| {
+                    &write.row == row
+                        && write.path == path
+                        && write.failure.is_none()
+                        && write.pending_index.is_none()
+                })
+    }
+
+    #[cfg(test)]
     pub(crate) fn failed_static_presentation_rows_for_tests(
         &self,
     ) -> impl Iterator<

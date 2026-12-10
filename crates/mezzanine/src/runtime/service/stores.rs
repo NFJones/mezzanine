@@ -14,6 +14,17 @@ use mez_agent::permissions::{
 
 impl RuntimeSessionService {
     #[cfg(test)]
+    pub(crate) fn retains_in_flight_static_presentation_for_tests(
+        &self,
+        attempt: u64,
+        row: &crate::storage::transcript::AgentPresentationEntry,
+        path: &std::path::Path,
+    ) -> bool {
+        self.persistence
+            .retains_in_flight_static_presentation_for_tests(attempt, row, path)
+    }
+
+    #[cfg(test)]
     pub(crate) fn failed_static_presentation_rows_for_tests(
         &self,
     ) -> impl Iterator<

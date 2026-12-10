@@ -1127,9 +1127,43 @@ where
 pub(super) async fn run_async_persistence_side_effect_service_with_retirement<S, F>(
     handle: &AsyncRuntimeSessionHandle,
     config: AsyncRuntimeSideEffectServiceConfig,
+    should_stop: S,
+    can_finish: F,
+    provider_phase: Option<&super::persistence_retirement::ProviderPhaseCustody>,
+) -> Result<AsyncPersistenceSideEffectServiceReport>
+where
+    S: FnMut(u64, RuntimeLifecycleState) -> bool,
+    F: FnMut() -> bool,
+{
+    run_ordered_persistence_worker(
+        handle,
+        config,
+        should_stop,
+        can_finish,
+        provider_phase,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+/// Hands the first presentation success to the fixture instead of the actor.
+#[cfg(test)]
+pub(super) async fn run_persistence_with_withheld_presentation_ack_for_tests(
+    handle: &AsyncRuntimeSessionHandle,
+    config: AsyncRuntimeSideEffectServiceConfig,
+    ack: tokio::sync::oneshot::Sender<PersistenceEvent>,
+) -> Result<AsyncPersistenceSideEffectServiceReport> {
+    run_ordered_persistence_worker(handle, config, |_, _| false, || true, None, Some(ack)).await
+}
+
+async fn run_ordered_persistence_worker<S, F>(
+    handle: &AsyncRuntimeSessionHandle,
+    config: AsyncRuntimeSideEffectServiceConfig,
     mut should_stop: S,
     mut can_finish: F,
     provider_phase: Option<&super::persistence_retirement::ProviderPhaseCustody>,
+    #[cfg(test)] mut withheld_ack: Option<tokio::sync::oneshot::Sender<PersistenceEvent>>,
 ) -> Result<AsyncPersistenceSideEffectServiceReport>
 where
     S: FnMut(u64, RuntimeLifecycleState) -> bool,
@@ -1652,15 +1686,27 @@ where
                         Ok(bytes) => {
                             report.completed = report.completed.saturating_add(1);
                             report.bytes_written = report.bytes_written.saturating_add(bytes);
-                            batch.push(RuntimeEvent::Persistence(
-                                PersistenceEvent::PresentationCompleted {
-                                    conversation_id,
-                                    path,
-                                    attempts,
-                                    entries: entry_count,
-                                    bytes,
-                                },
-                            ));
+                            let event = PersistenceEvent::PresentationCompleted {
+                                conversation_id,
+                                path,
+                                attempts,
+                                entries: entry_count,
+                                bytes,
+                            };
+                            #[cfg(test)]
+                            let event = if let Some(ack) = withheld_ack.take() {
+                                ack.send(event)
+                                    .expect("fixture still observing writer result");
+                                None
+                            } else {
+                                Some(event)
+                            };
+                            #[cfg(test)]
+                            if let Some(event) = event {
+                                batch.push(RuntimeEvent::Persistence(event));
+                            }
+                            #[cfg(not(test))]
+                            batch.push(RuntimeEvent::Persistence(event));
                         }
                         Err(error) => {
                             report.failed = report.failed.saturating_add(1);
