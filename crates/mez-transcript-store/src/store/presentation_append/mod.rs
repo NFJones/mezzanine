@@ -2,7 +2,10 @@
 //! A decoded record or a matching image is not publication authority. The
 //! caller must separately qualify the selected destination and own its lease.
 
-use std::io::{BufRead, Read};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -38,6 +41,123 @@ struct Header {
 pub(super) struct AppendRecord {
     header: Header,
     batch: Vec<u8>,
+}
+
+/// A record selected within one open session directory. The lease belongs to
+/// the caller; the descriptors keep the live selection check independent of
+/// whether another file has since appeared at either name.
+struct PublishedRecord {
+    directory: File,
+    file: File,
+    path: PathBuf,
+}
+
+impl PublishedRecord {
+    /// Publish an already checked image without overwriting an older owner.
+    /// Both directory syncs are needed when the session directory is new.
+    fn publish(root: &Path, directory: &Path, record: &AppendRecord) -> Result<Self> {
+        let selected = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(directory)?;
+        let path = directory.join("presentation-append.pending");
+        let mut stage = crate::active_metadata::Stage::create(directory)?;
+        stage
+            .file
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+        serde_json::to_writer(&mut stage.file, &record.header).map_err(|error| {
+            TranscriptStoreError::invalid_state(format!(
+                "presentation append record header write failed: {error}"
+            ))
+        })?;
+        stage.file.write_all(b"\n")?;
+        stage.file.write_all(&record.batch)?;
+        stage.file.sync_all()?;
+        check_directory_selection(directory, &selected)?;
+        AgentTranscriptStore::check_selected_presentation_tail(&stage.path, &stage.file)?;
+        rustix::fs::renameat_with(
+            &selected,
+            stage.path.file_name().ok_or_else(|| {
+                TranscriptStoreError::invalid_state("presentation append stage has no filename")
+            })?,
+            &selected,
+            "presentation-append.pending",
+            rustix::fs::RenameFlags::NOREPLACE,
+        )
+        .map_err(|error| {
+            if error == rustix::io::Errno::EXIST {
+                TranscriptStoreError::conflict("presentation append record already exists")
+            } else {
+                std::io::Error::from(error).into()
+            }
+        })?;
+        selected.sync_all()?;
+        File::open(root)?.sync_all()?;
+        check_directory_selection(directory, &selected)?;
+        AgentTranscriptStore::check_selected_presentation_tail(&path, &stage.file)?;
+        Ok(Self {
+            directory: selected,
+            file: stage.file.try_clone()?,
+            path,
+        })
+    }
+
+    /// Reopen only the selected regular record, then verify its exact contents.
+    fn reopen(
+        directory: &Path,
+        conversation_id: &str,
+        generation: [u8; 16],
+    ) -> Result<(Self, AppendRecord)> {
+        let selected = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(directory)?;
+        let path = directory.join("presentation-append.pending");
+        let file = AgentTranscriptStore::open_checked_presentation_tail(
+            &path,
+            OpenOptions::new().read(true),
+        )?;
+        let record = AppendRecord::read(BufReader::new(&file), conversation_id, generation)?;
+        check_directory_selection(directory, &selected)?;
+        AgentTranscriptStore::check_selected_presentation_tail(&path, &file)?;
+        Ok((
+            Self {
+                directory: selected,
+                file,
+                path,
+            },
+            record,
+        ))
+    }
+
+    /// Only the exact selected owner can retire the record. The caller must
+    /// have durably settled the underlying payload before invoking this step.
+    fn retire(self) -> Result<()> {
+        let directory = self.path.parent().ok_or_else(|| {
+            TranscriptStoreError::invalid_state("presentation append record has no parent")
+        })?;
+        check_directory_selection(directory, &self.directory)?;
+        AgentTranscriptStore::check_selected_presentation_tail(&self.path, &self.file)?;
+        rustix::fs::unlinkat(
+            &self.directory,
+            "presentation-append.pending",
+            rustix::fs::AtFlags::empty(),
+        )
+        .map_err(std::io::Error::from)?;
+        self.directory.sync_all()?;
+        check_directory_selection(directory, &self.directory)
+    }
+}
+
+fn check_directory_selection(path: &Path, directory: &File) -> Result<()> {
+    let selected = fs::symlink_metadata(path)?;
+    let opened = directory.metadata()?;
+    if !selected.is_dir() || (selected.dev(), selected.ino()) != (opened.dev(), opened.ino()) {
+        return Err(TranscriptStoreError::conflict(
+            "presentation append directory selection changed",
+        ));
+    }
+    Ok(())
 }
 
 /// Byte observation only, relative to a record already selected by the caller.

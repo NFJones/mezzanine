@@ -33,6 +33,51 @@ fn encode_record(prefix: &[u8], batch: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn published_record_survives_reopen_without_replacing_an_existing_owner() {
+    let (bytes, prefix, batch) = record_bytes();
+    let record = AppendRecord::read(bytes.as_slice(), "history", [1; 16]).unwrap();
+    let root = crate::tests::temp_root("append-record-publication");
+    let store = AgentTranscriptStore::new(root.clone());
+    let lease = store
+        .acquire_conversation_lock_without_recovery("history")
+        .unwrap();
+    let directory = store.ensure_session_dir("history").unwrap();
+    let tail = store.presentation_path("history").unwrap();
+    fs::write(&tail, &prefix).unwrap();
+    let published = PublishedRecord::publish(&root, &directory, &record).unwrap();
+    let path = published.path.clone();
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+    assert!(PublishedRecord::publish(&root, &directory, &record).is_err());
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+
+    let complete = [prefix, batch].concat();
+    fs::write(&tail, &complete).unwrap();
+    File::open(&tail).unwrap().sync_all().unwrap();
+    drop(published);
+    drop(lease);
+    drop(store);
+
+    let reopened = AgentTranscriptStore::new(root.clone());
+    let lease = reopened
+        .acquire_conversation_lock_without_recovery("history")
+        .unwrap();
+    assert!(PublishedRecord::reopen(&directory, "history", [2; 16]).is_err());
+    let (published, record) = PublishedRecord::reopen(&directory, "history", [1; 16]).unwrap();
+    let file = File::open(&tail).unwrap();
+    let length = file.metadata().unwrap().len();
+    assert_eq!(
+        record.observe_tail(file, length).unwrap(),
+        TailImage::Complete
+    );
+    published.retire().unwrap();
+    assert!(!path.exists());
+    assert_eq!(fs::read(&tail).unwrap(), complete);
+    drop(lease);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn exact_prefix_distinguishes_absent_partial_complete_and_divergent() {
     let (bytes, prefix, batch) = record_bytes();
     let record = AppendRecord::read(bytes.as_slice(), "history", [1; 16]).unwrap();

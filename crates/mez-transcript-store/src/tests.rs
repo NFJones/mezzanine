@@ -67,7 +67,7 @@ use mez_mux::readline::{ReadlineHistoryEntry, ReadlinePasteRange};
 use rusqlite::Connection;
 
 /// Builds a per-test temporary root that is unique within the current process.
-fn temp_root(name: &str) -> PathBuf {
+pub(super) fn temp_root(name: &str) -> PathBuf {
     static NEXT_TEMP_ROOT_ID: AtomicU64 = AtomicU64::new(0);
 
     let unique = NEXT_TEMP_ROOT_ID.fetch_add(1, Ordering::Relaxed);
