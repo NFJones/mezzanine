@@ -22525,6 +22525,22 @@ when doing so is available from the renderer, and MAY fall back to style
 category replay for older or partial records. Presentation logs MUST NOT be
 loaded into model context and MUST remain separate from durable conversation
 transcripts so visual replay state cannot affect future model decisions.
+
+Installing an ordinary presentation entry on a live pane is not a durable
+acknowledgement. Before accepting such an entry for durable presentation,
+Mezzanine MUST reserve bounded custody for its exact source, occurrence,
+rendered and copy data, screen owner, attempt, and resolved destination.
+Capacity refusal MUST precede permanent installation. A failed append MUST NOT
+release the accepted source or make an incomplete durable prefix authoritative
+for canonical reconstruction. This retention is runtime-local, not a restart
+guarantee.
+
+Resize MAY offer one metadata-only settlement for an intact ordinary batch
+whose original writer proved tail sync and reported an index publication
+failure. Settlement MUST verify the original batch and destination and MUST NOT
+append or compact the tail. Torn or ambiguous writes and missing acknowledgements
+without this evidence MUST NOT authorize reappend or release of retained source.
+
 Implementations MAY keep a small active cleartext presentation-log tail for
 append latency, but once that tail exceeds a bounded threshold they SHOULD
 compress it into concatenated zstd frames in the same saved-session directory.

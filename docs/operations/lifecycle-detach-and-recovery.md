@@ -211,6 +211,16 @@ separately from snapshots. Use `/resume` to select a saved conversation,
 pane for a copied conversation branch. After a restart, an active turn that
 cannot be reconnected is marked interrupted rather than silently resumed.
 
+Ordinary presentation output can be visible before its log write is acknowledged.
+If that write fails, the running session keeps the accepted output and can refuse
+to rebuild the pane, resume the saved conversation, or fork it from incomplete
+history. A resize can offer one metadata-only recovery for a fully retained,
+eligible batch when the original writer synced the rows but could not publish
+the index. This recovery does not write the output again and does not apply to
+peer message echoes or steering receipts. Torn writes and missing acknowledgements
+without exact recovery evidence remain blocked; restarting does not restore
+output held only in memory.
+
 Active pane-to-conversation bindings now use independent version-1 checkpoints
 at `agent-sessions/.active-agent-session-metadata-v1/<session-key>.json`. The
 key is derived from the Mezzanine session ID, not a conversation title or path.
