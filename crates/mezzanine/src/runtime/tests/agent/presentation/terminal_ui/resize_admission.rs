@@ -1345,6 +1345,20 @@ fn runtime_agent_resize_keeps_visible_output_after_synchronous_append_failure() 
 /// row reached storage but the index could not be published.
 #[test]
 fn runtime_static_presentation_retains_synchronous_post_sync_placement() {
+    assert_synchronous_post_sync_recovery(false, false);
+}
+
+#[test]
+fn runtime_static_presentation_recovers_after_late_resize_adoption() {
+    assert_synchronous_post_sync_recovery(true, false);
+}
+
+#[test]
+fn runtime_static_presentation_retains_late_resize_while_recovery_is_blocked() {
+    assert_synchronous_post_sync_recovery(true, true);
+}
+
+fn assert_synchronous_post_sync_recovery(capture_before_failure: bool, pending_write: bool) {
     use crate::runtime::PresentationAppendFailureStage;
     use mez_transcript_store::store::PresentationAppendPlacement;
     use sha2::{Digest, Sha256};
@@ -1373,6 +1387,15 @@ fn runtime_static_presentation_retains_synchronous_post_sync_placement() {
         service.presentation.take_agent_presentation_resize_dispatch_effects().as_slice(),
         [RuntimeSideEffect::DispatchAgentPresentationResize { pane_id, .. }] if pane_id == "%1"
     ));
+    let delayed = capture_before_failure.then(|| {
+        let work = service
+            .take_agent_presentation_resize_work("%1")
+            .unwrap()
+            .unwrap();
+        RuntimeSessionService::build_agent_presentation_resize(work)
+            .unwrap()
+            .unwrap()
+    });
     let obstruction = path.with_file_name("presentation-index.tsv.pending");
     fs::create_dir(&obstruction).unwrap();
     service
@@ -1380,6 +1403,42 @@ fn runtime_static_presentation_retains_synchronous_post_sync_placement() {
         .unwrap();
     let durable = store.inspect_presentation(&conversation).unwrap();
     let bytes = fs::read(&path).unwrap();
+    let pending_attempt = pending_write.then(|| {
+        // An outstanding same-conversation attempt with no live screen owner
+        // can settle NotIssued without modifying the witnessed suffix.
+        service
+            .persistence
+            .queue_presentation(store.clone(), path.clone(), None, durable[0].clone())
+            .unwrap();
+        service
+            .drain_transcript_persistence_transition()
+            .side_effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                RuntimeSideEffect::PersistPresentationEntries { attempt, .. } => Some(attempt),
+                _ => None,
+            })
+            .expect("the blocker should be enrolled for settlement")
+    });
+    if let Some(delayed) = delayed {
+        assert!(
+            service
+                .presentation
+                .take_agent_presentation_resize_dispatch_effects()
+                .is_empty(),
+            "the failed append cannot wake a size already owned by the worker"
+        );
+        let lineage = service.agent_pane_screen_lineage("%1", &conversation);
+        assert!(
+            !service
+                .apply_agent_presentation_resize_result(delayed)
+                .unwrap()
+        );
+        assert_eq!(
+            service.agent_pane_screen_lineage("%1", &conversation),
+            lineage
+        );
+    }
     let appended = bytes.strip_prefix(prefix.as_slice()).unwrap();
     let retained: Vec<_> = service
         .persistence
@@ -1409,6 +1468,34 @@ fn runtime_static_presentation_retains_synchronous_post_sync_placement() {
             .is_none()
     );
     fs::remove_dir(&obstruction).unwrap();
+    if let Some(attempt) = pending_attempt {
+        assert!(
+            service
+                .presentation
+                .agent_presentation_resize_is_deferred("%1")
+        );
+        assert!(
+            service
+                .claim_resize_presentation_index_recovery("%1")
+                .is_none()
+        );
+        let transition = service
+            .apply_persistence_transition(crate::runtime::PersistenceEvent::PresentationFailed {
+                conversation_id: conversation.clone(),
+                path: path.clone(),
+                attempts: vec![attempt],
+                entries: 1,
+                stage: PresentationAppendFailureStage::NotIssued,
+                pending_index: None,
+                error: "fixture: outstanding write was not issued".into(),
+            })
+            .unwrap();
+        assert!(matches!(
+            transition.side_effects.as_slice(),
+            [RuntimeSideEffect::DispatchAgentPresentationResize { pane_id, .. }] if pane_id == "%1"
+        ));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
     let Some(crate::runtime::PresentationIndexRecoveryClaim::Ready(work)) =
         service.claim_resize_presentation_index_recovery("%1")
     else {

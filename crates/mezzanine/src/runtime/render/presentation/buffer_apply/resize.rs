@@ -476,7 +476,20 @@ impl RuntimeSessionService {
                 .filter(|session| {
                     session.visibility == AgentShellVisibility::Visible && !session.ephemeral
                 })
-                .filter(|_| !self.ordinary_presentation_write_failed(&result.pane_id))
+                .filter(|session| {
+                    !self.ordinary_presentation_write_failed(&result.pane_id)
+                        // Capture consumed the size before the write failed.
+                        // Restore it for metadata settlement, not stale replay.
+                        || (session.session_id == result.conversation_id
+                            && self.persistence.transcript_store().is_some_and(|store| {
+                                store.presentation_path(&session.session_id).is_ok_and(|path| {
+                                    self.persistence.has_unissued_presentation_index_recovery(
+                                        &session.session_id,
+                                        &path,
+                                    )
+                                })
+                            }))
+                })
                 .and_then(|_session| self.agent_pane_screen(&result.pane_id))
                 .filter(|screen| !screen.normal_viewport_detached_from_history())
                 .map(TerminalScreen::size);

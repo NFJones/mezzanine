@@ -155,6 +155,39 @@ impl StaticPresentationWrites {
 }
 
 impl RuntimePersistenceComponent {
+    /// Checks for retained, unissued metadata settlement evidence. Pending
+    /// writes can block a claim without erasing the need for a later wake.
+    pub(crate) fn has_unissued_presentation_index_recovery(
+        &self,
+        conversation_id: &str,
+        path: &std::path::Path,
+    ) -> bool {
+        self.presentation_index_recovery_leader(conversation_id, path)
+            .is_some()
+    }
+
+    fn presentation_index_recovery_leader(
+        &self,
+        conversation_id: &str,
+        path: &std::path::Path,
+    ) -> Option<u64> {
+        self.static_presentation_writes
+            .rows
+            .iter()
+            .find(|&(attempt, write)| {
+                !write.index_recovery_issued
+                    && write.row.conversation_id == conversation_id
+                    && write.path == path
+                    && write.pending_index.is_some()
+                    && write
+                        .failed_batch
+                        .as_deref()
+                        .and_then(|batch| batch.first())
+                        == Some(attempt)
+            })
+            .map(|(&attempt, _)| attempt)
+    }
+
     /// Identifies a newly failed synchronous write eligible for index recovery.
     pub(crate) fn synchronous_presentation_recovery_target(
         &self,
@@ -181,18 +214,9 @@ impl RuntimePersistenceComponent {
         if self.presentation_reconstruction_pending(conversation_id) {
             return None;
         }
+        let leader = self.presentation_index_recovery_leader(conversation_id, path)?;
         let retained = &mut self.static_presentation_writes;
-        let (&leader, write) = retained.rows.iter().find(|&(attempt, write)| {
-            !write.index_recovery_issued
-                && write.row.conversation_id == conversation_id
-                && write.path == path
-                && write.pending_index.is_some()
-                && write
-                    .failed_batch
-                    .as_deref()
-                    .and_then(|batch| batch.first())
-                    == Some(attempt)
-        })?;
+        let write = retained.rows.get(&leader)?;
         if let Some(owner) = retained.index_recovery_ticket.upgrade() {
             let leader = retained.rows.get_mut(&leader)?;
             if leader.index_recovery_waiter.strong_count() != 0 {
