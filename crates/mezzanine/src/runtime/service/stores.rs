@@ -88,6 +88,26 @@ impl RuntimeSessionService {
         })
     }
 
+    /// Includes custody acquired since scheduling, before retention leaves the actor.
+    /// Preserve the original exclusions and match the store captured in the effect.
+    pub(crate) fn refresh_retention_presentation_protection(
+        &self,
+        effect: &mut crate::runtime::RuntimeSideEffect,
+    ) {
+        if let crate::runtime::RuntimeSideEffect::PersistSavedSessionRetention {
+            store,
+            protected_conversation_ids,
+            ..
+        } = effect
+        {
+            protected_conversation_ids.extend(
+                self.persistence
+                    .retained_presentation_conversations(store)
+                    .map(str::to_owned),
+            );
+        }
+    }
+
     /// Plans one saved-session archive lifecycle operation for the persistence worker.
     #[allow(
         dead_code,

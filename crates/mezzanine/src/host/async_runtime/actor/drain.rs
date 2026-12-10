@@ -306,7 +306,11 @@ impl AsyncRuntimeSessionActor {
                 "async runtime persistence side-effect drain limit must be greater than zero",
             ));
         }
-        let drained = self.side_effect_routes.drain_persistence(limit);
+        let mut drained = self.side_effect_routes.drain_persistence(limit);
+        for effect in &mut drained {
+            self.service
+                .refresh_retention_presentation_protection(effect);
+        }
         self.record_side_effect_drain(drained.len())?;
         Ok(drained)
     }
@@ -349,9 +353,13 @@ impl AsyncRuntimeSessionActor {
                 "async runtime persistence side-effect drain limit must be greater than zero",
             ));
         }
-        let drained = self
+        let mut drained = self
             .side_effect_routes
             .drain_persistence_attempts(limit, separate_bookkeeping.then_some(&self.service));
+        for (effect, _) in &mut drained {
+            self.service
+                .refresh_retention_presentation_protection(effect);
+        }
         self.record_side_effect_drain(drained.len())?;
         Ok(drained)
     }

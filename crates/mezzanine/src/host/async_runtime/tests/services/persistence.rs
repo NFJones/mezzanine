@@ -2512,6 +2512,18 @@ async fn async_persistence_side_effect_service_enforces_saved_session_retention(
         .unwrap();
     service
         .agent_shell_store_mut()
+        .bind_conversation("%1", "protected-old", 1)
+        .unwrap();
+    // Capture the first retention pass before the original append enters
+    // custody. Actor startup must hand off this pass, not replace its snapshot.
+    assert!(
+        service
+            .queue_saved_session_retention_operation(200_000, true)
+            .unwrap()
+            .applied
+    );
+    service
+        .agent_shell_store_mut()
         .bind_conversation("%1", "unsettled-old", 1)
         .unwrap();
     // Leave the catalog's old timestamp intact by failing after tail sync
@@ -2539,11 +2551,11 @@ async fn async_persistence_side_effect_service_enforces_saved_session_retention(
         let report = run_async_persistence_side_effect_service(
             &handle,
             AsyncRuntimeSideEffectServiceConfig {
-                max_polls: 2,
+                max_polls: 1,
                 drain_limit: 8,
                 idle_interval: Duration::from_millis(1),
             },
-            |polls, _| polls >= 2,
+            |_, _| false,
         )
         .await
         .unwrap();
@@ -2556,6 +2568,22 @@ async fn async_persistence_side_effect_service_enforces_saved_session_retention(
             std::fs::read(&unsettled_tail).expect("retention must preserve the owned destination"),
             unsettled_bytes
         );
+        // Actor startup requested a follow-up pass while the first was queued.
+        let rerun = run_async_persistence_side_effect_service(
+            &handle,
+            AsyncRuntimeSideEffectServiceConfig {
+                max_polls: 1,
+                drain_limit: 8,
+                idle_interval: Duration::from_millis(1),
+            },
+            |_, _| false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rerun.drained, 1);
+        assert_eq!(rerun.completed, 1);
+        assert_eq!(rerun.failed, 0);
+        assert_eq!(std::fs::read(&unsettled_tail).unwrap(), unsettled_bytes);
         let timers = handle.drain_timer_side_effects(8).await.unwrap();
         let timer_key = match timers.as_slice() {
             [RuntimeSideEffect::ScheduleTimer { key, delay_ms }]
