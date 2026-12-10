@@ -1469,7 +1469,16 @@ enum PresentationWriteFault {
     BeforeWrite,
     AfterWrite,
     TornWrite,
+    LostWorkerResult,
     DifferentStore,
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn async_presentation_worker_join_failure_retains_committed_batch() {
+    Box::pin(assert_failed_presentation_batch_fences_live_resize(
+        PresentationWriteFault::LostWorkerResult,
+    ))
+    .await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1486,7 +1495,9 @@ async fn assert_failed_presentation_batch_fences_live_resize(fault: Presentation
 
     let after_write = fault == PresentationWriteFault::AfterWrite;
     let torn_write = fault == PresentationWriteFault::TornWrite;
-    let uncertain = after_write || torn_write;
+    let lost_worker_result = fault == PresentationWriteFault::LostWorkerResult;
+    let assigned = after_write || torn_write;
+    let uncertain = assigned || lost_worker_result;
     let root = std::env::temp_dir().join(format!(
         "mez-presentation-failure-{}",
         crate::storage::token_usage::new_token_usage_event_id()
@@ -1522,6 +1533,8 @@ async fn assert_failed_presentation_batch_fences_live_resize(fault: Presentation
     let original_index = std::fs::read(&index_path).unwrap();
     if torn_write {
         store.tear_next_presentation_batch_for_tests();
+    } else if lost_worker_result {
+        store.panic_after_presentation_append_for_tests();
     }
     service.use_transcript_effect_adapter();
     for text in ["FIRSTTAIL", "SECONDTAIL"] {
@@ -1644,14 +1657,19 @@ async fn assert_failed_presentation_batch_fences_live_resize(fault: Presentation
         .unwrap()
         .normal_content_lines()
         .join("\n");
-    if torn_write {
+    if torn_write || lost_worker_result {
         assert!(
             exit.service
                 .claim_resize_presentation_index_recovery("%1")
                 .is_none()
         );
         assert_eq!(std::fs::read(&path).unwrap(), original_bytes);
-        assert_eq!(std::fs::read(&index_path).unwrap(), original_index);
+        let frontier = std::fs::read(&index_path).unwrap();
+        if lost_worker_result {
+            assert_eq!(frontier, b"mez-presentation-frontier/1\t3\n");
+        } else {
+            assert_eq!(frontier, original_index);
+        }
     }
     std::fs::remove_dir_all(root).unwrap();
     assert!(
@@ -1664,7 +1682,7 @@ async fn assert_failed_presentation_batch_fences_live_resize(fault: Presentation
     assert_eq!(failures.len(), 1, "{failures:?}");
     assert_eq!(failures[0]["append_stage"], expected_stage);
     assert_eq!(failures[0]["entries"], 2);
-    let expected_failure = if uncertain {
+    let expected_failure = if assigned {
         let appended = original_bytes
             .strip_prefix(prefix_bytes.as_slice())
             .unwrap();
@@ -1690,6 +1708,12 @@ async fn assert_failed_presentation_batch_fences_live_resize(fault: Presentation
                 encoded_sha256: Sha256::digest(encoded).into(),
             }),
         }
+    } else if lost_worker_result {
+        assert!(failures[0]["error"].as_str().is_some_and(|error| {
+            error.contains("presentation persistence worker join failed")
+                && error.contains("injected presentation worker panic after successful append")
+        }));
+        crate::runtime::PresentationAppendFailureStage::Uncertain
     } else {
         crate::runtime::PresentationAppendFailureStage::NotIssued
     };
@@ -1726,7 +1750,7 @@ async fn assert_failed_presentation_batch_fences_live_resize(fault: Presentation
     }
     assert_eq!(
         failures[0]["assigned_sequences"],
-        if uncertain {
+        if assigned {
             serde_json::json!([2, 3])
         } else {
             serde_json::Value::Null
@@ -1754,7 +1778,7 @@ async fn assert_failed_presentation_batch_fences_live_resize(fault: Presentation
             .iter()
             .map(|row| row.source_text.as_deref())
             .collect();
-        let expected: &[_] = if after_write {
+        let expected: &[_] = if after_write || lost_worker_result {
             &[Some("DURABLEPREFIX"), Some("FIRSTTAIL"), Some("SECONDTAIL")]
         } else {
             &[Some("DURABLEPREFIX")]

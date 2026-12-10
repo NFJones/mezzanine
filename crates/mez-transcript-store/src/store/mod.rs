@@ -919,6 +919,8 @@ impl AgentTranscriptStore {
             #[cfg(any(test, feature = "test-support"))]
             tear_next_presentation_batch: Arc::new(AtomicBool::new(false)),
             #[cfg(any(test, feature = "test-support"))]
+            panic_after_presentation_append: Arc::new(AtomicBool::new(false)),
+            #[cfg(any(test, feature = "test-support"))]
             fail_transcript_append_before_summary: Arc::new(AtomicBool::new(false)),
             #[cfg(any(test, feature = "test-support"))]
             fail_transcript_append_before_catalog: Arc::new(AtomicBool::new(false)),
@@ -982,6 +984,7 @@ impl AgentTranscriptStore {
             fail_transcript_append_after_first: Arc::new(AtomicBool::new(false)),
             fail_transcript_append_before_sync: Arc::new(AtomicBool::new(false)),
             tear_next_presentation_batch: Arc::new(AtomicBool::new(false)),
+            panic_after_presentation_append: Arc::new(AtomicBool::new(false)),
             fail_transcript_append_before_summary: Arc::new(AtomicBool::new(false)),
             fail_transcript_append_before_catalog: Arc::new(AtomicBool::new(false)),
             fail_subagent_contract_catalog_upsert: Arc::new(AtomicBool::new(false)),
@@ -1103,6 +1106,13 @@ impl AgentTranscriptStore {
     #[cfg(any(test, feature = "test-support"))]
     pub fn tear_next_presentation_batch_for_tests(&self) {
         self.tear_next_presentation_batch
+            .store(true, Ordering::SeqCst);
+    }
+
+    /// Drops the next successful async append result via a blocking-task panic.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn panic_after_presentation_append_for_tests(&self) {
+        self.panic_after_presentation_append
             .store(true, Ordering::SeqCst);
     }
 
@@ -2785,16 +2795,27 @@ impl AgentTranscriptStore {
     ) -> std::result::Result<usize, PresentationAppendFailure> {
         let store = self.clone();
         let entries = entries.to_vec();
-        tokio::task::spawn_blocking(move || store.append_presentation_many_observed(&entries))
-            .await
-            .map_err(|error| PresentationAppendFailure::Uncertain {
-                assigned: None,
-                placement: None,
-                pending_index: None,
-                error: TranscriptStoreError::invalid_state(format!(
-                    "presentation persistence worker join failed: {error}"
-                )),
-            })?
+        tokio::task::spawn_blocking(move || {
+            let result = store.append_presentation_many_observed(&entries);
+            #[cfg(any(test, feature = "test-support"))]
+            if result.is_ok()
+                && store
+                    .panic_after_presentation_append
+                    .swap(false, Ordering::SeqCst)
+            {
+                panic!("injected presentation worker panic after successful append");
+            }
+            result
+        })
+        .await
+        .map_err(|error| PresentationAppendFailure::Uncertain {
+            assigned: None,
+            placement: None,
+            pending_index: None,
+            error: TranscriptStoreError::invalid_state(format!(
+                "presentation persistence worker join failed: {error}"
+            )),
+        })?
     }
 
     /// Observes whether the checked cleartext tail ends with the complete batch
