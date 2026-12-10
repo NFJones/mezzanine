@@ -1969,7 +1969,7 @@ async fn assert_failed_presentation_batch_fences_live_resize(fault: Presentation
 #[tokio::test(flavor = "current_thread")]
 async fn async_presentation_batch_resize_settles_index_without_reappend() {
     Box::pin(assert_presentation_batch_resize_settles_without_reappend(
-        false,
+        false, false,
     ))
     .await;
 }
@@ -1977,15 +1977,26 @@ async fn async_presentation_batch_resize_settles_index_without_reappend() {
 #[tokio::test(flavor = "current_thread")]
 async fn async_presentation_batch_resize_settles_record_without_reappend() {
     Box::pin(assert_presentation_batch_resize_settles_without_reappend(
-        true,
+        true, false,
     ))
     .await;
 }
 
-async fn assert_presentation_batch_resize_settles_without_reappend(recorded: bool) {
+#[tokio::test(flavor = "current_thread")]
+async fn async_presentation_batch_resize_repairs_torn_record_without_reappend() {
+    Box::pin(assert_presentation_batch_resize_settles_without_reappend(
+        true, true,
+    ))
+    .await;
+}
+
+async fn assert_presentation_batch_resize_settles_without_reappend(recorded: bool, torn: bool) {
     use crate::host::async_runtime::client::run_agent_presentation_resize_worker;
 
     for (coalesced, repaired) in [(false, false), (false, true), (true, false), (true, true)] {
+        if torn && !repaired {
+            continue;
+        }
         let root = std::env::temp_dir().join(format!(
             "mez-resize-settle-{}",
             crate::storage::token_usage::new_token_usage_event_id()
@@ -2012,7 +2023,12 @@ async fn assert_presentation_batch_resize_settles_without_reappend(recorded: boo
         let obstruction = index.with_extension("tsv.pending");
         let pending_record = tail.with_file_name("presentation-append.pending");
         let stale = std::fs::read(&index).unwrap();
-        std::fs::create_dir(&obstruction).unwrap();
+        let prefix = std::fs::read(&tail).unwrap();
+        if torn {
+            store.tear_next_presentation_batch_for_tests();
+        } else {
+            std::fs::create_dir(&obstruction).unwrap();
+        }
         let markers: &[_] = if coalesced {
             service.use_transcript_effect_adapter();
             &["FIRSTTAIL", "SECONDTAIL"]
@@ -2050,6 +2066,38 @@ async fn assert_presentation_batch_resize_settles_without_reappend(recorded: boo
             .agent_pane_screen_lineage("%1", &conversation)
             .unwrap();
 
+        let expected_repaired_tail = torn.then(|| {
+            let mut rows = if coalesced {
+                effects
+                    .iter()
+                    .filter_map(|effect| match effect {
+                        RuntimeSideEffect::PersistPresentationEntries { entries, .. } => {
+                            Some(entries)
+                        }
+                        _ => None,
+                    })
+                    .flatten()
+                    .cloned()
+                    .collect::<Vec<_>>()
+            } else {
+                service
+                    .failed_static_presentation_rows_for_tests()
+                    .map(|(row, destination, _)| {
+                        assert_eq!(destination, tail.as_path());
+                        row.clone()
+                    })
+                    .collect()
+            };
+            assert_eq!(rows.len(), markers.len());
+            let mut expected = prefix.clone();
+            for (offset, row) in rows.drain(..).enumerate() {
+                let mut row = row.normalized_for_agent_log_wrap();
+                row.sequence = offset as u64 + 2;
+                expected.extend_from_slice(row.encode_for_tests().unwrap().as_bytes());
+                expected.push(b'\n');
+            }
+            expected
+        });
         let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
             .build()
             .unwrap();
@@ -2080,7 +2128,12 @@ async fn assert_presentation_batch_resize_settles_without_reappend(recorded: boo
                     .is_none()
             );
             let original = std::fs::read(&tail).unwrap();
-            if repaired {
+            if torn {
+                assert!(original.starts_with(&prefix));
+                assert!(original.len() > prefix.len());
+                assert!(!original.ends_with(b"\n"));
+                assert!(store.inspect_presentation(&conversation).is_err());
+            } else if repaired {
                 std::fs::remove_dir(&obstruction).unwrap();
             }
             run_agent_presentation_resize_worker(&handle, "%1".into(), None).await;
@@ -2088,7 +2141,9 @@ async fn assert_presentation_batch_resize_settles_without_reappend(recorded: boo
                 assert_eq!(std::fs::read(&index).unwrap(), stale);
                 std::fs::remove_dir(&obstruction).unwrap();
             }
+            let after_first = std::fs::read(&tail).unwrap();
             run_agent_presentation_resize_worker(&handle, "%1".into(), None).await;
+            assert_eq!(std::fs::read(&tail).unwrap(), after_first);
             if recorded && !repaired {
                 assert_eq!(
                     std::fs::read(&pending_record).unwrap(),
@@ -2106,7 +2161,13 @@ async fn assert_presentation_batch_resize_settles_without_reappend(recorded: boo
         let durable = store.inspect_presentation(&conversation).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
 
-        assert_eq!(actual, original);
+        if let Some(expected) = expected_repaired_tail {
+            assert!(actual.starts_with(&original));
+            assert!(actual.len() > original.len());
+            assert_eq!(actual, expected);
+        } else {
+            assert_eq!(actual, original);
+        }
         let recovered_frontier = format!("mez-presentation-frontier/1\t{}\n", markers.len() + 1);
         assert_eq!(
             frontier,
