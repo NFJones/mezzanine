@@ -549,3 +549,80 @@ fn payload_bytes(row: &AgentPresentationEntry) -> usize {
     }
     bytes
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presentation_byte_capacity_is_released_only_by_exact_acknowledgment() {
+        let store =
+            AgentTranscriptStore::new(std::env::temp_dir().join("mez-presentation-byte-limit"));
+        let conversation = "conversation";
+        let path = store.presentation_path(conversation).unwrap();
+        let row = AgentPresentationEntry {
+            conversation_id: conversation.into(),
+            sequence: 0,
+            created_at_unix_seconds: 1,
+            presentation: None,
+            pane_id: "%1".into(),
+            turn_id: None,
+            terminal_width: 40,
+            style_names: vec!["assistant".into()],
+            display_lines: vec!["original".into()],
+            copy_lines: Vec::new(),
+            ansi_text: None,
+            source_text: None,
+            source_content_type: None,
+        };
+        let mut full = row.clone();
+        // Charge the owned allocation, even when the visible text is short.
+        let mut source =
+            String::with_capacity(MAX_PAYLOAD_BYTES - payload_bytes(&full) - path.capacity());
+        source.push_str("original");
+        full.source_text = Some(source);
+        let mut component = RuntimePersistenceComponent::default();
+        component.enable_transcript_adapter();
+        let attempt = component
+            .reserve_static_presentation(store.clone(), 1, full)
+            .unwrap();
+        assert_eq!(
+            component.static_presentation_writes.bytes,
+            MAX_PAYLOAD_BYTES
+        );
+        component.publish_static_presentation(attempt).unwrap();
+        assert_eq!(component.take_transcript_effects().len(), 1);
+
+        assert!(
+            component
+                .reserve_static_presentation(store.clone(), 1, row.clone())
+                .is_err()
+        );
+        assert_eq!(
+            component.finish_presentation_write(conversation, &path, &[attempt], 2, None, None),
+            None
+        );
+        assert!(
+            component
+                .reserve_static_presentation(store.clone(), 1, row.clone())
+                .is_err()
+        );
+        assert_eq!(
+            component.static_presentation_writes.bytes,
+            MAX_PAYLOAD_BYTES
+        );
+        assert!(component.take_transcript_effects().is_empty());
+
+        assert_eq!(
+            component.finish_presentation_write(conversation, &path, &[attempt], 1, None, None),
+            Some((true, Vec::new()))
+        );
+        assert_eq!(component.static_presentation_writes.bytes, 0);
+        let next = component
+            .reserve_static_presentation(store, 1, row)
+            .unwrap();
+        assert!(next > attempt);
+        component.cancel_static_presentation(next);
+        assert_eq!(component.static_presentation_writes.bytes, 0);
+    }
+}
