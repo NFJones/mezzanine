@@ -405,7 +405,12 @@ impl RuntimeSessionService {
         let current_source_revision = self
             .presentation
             .agent_presentation_source_revision(&result.conversation_id);
+        // A persistence-only publication can start after capture without
+        // changing the live screen or its replay source revision.
         let current = destination_complete
+            && !self
+                .persistence
+                .presentation_reconstruction_pending(&result.conversation_id)
             && self
                 .agent_shell_store()
                 .get(&result.pane_id)

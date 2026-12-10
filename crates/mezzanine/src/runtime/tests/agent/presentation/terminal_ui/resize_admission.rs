@@ -260,6 +260,148 @@ fn runtime_agent_resize_rejects_delayed_projection_after_store_rebind() {
     }
 }
 
+/// A persistence-only publication can start after resize capture without
+/// changing the live screen. Its acknowledgment must precede installation.
+#[test]
+fn runtime_agent_resize_rejects_delayed_projection_during_presentation_write() {
+    use crate::runtime::render::PeerMessagePresentation;
+
+    let root = temp_root("agent-resize-held-presentation-write");
+    let store = AgentTranscriptStore::new(root.clone());
+    let mut service = test_runtime_service();
+    service.set_agent_transcript_store(store.clone());
+    let cid = service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap()
+        .session_id
+        .clone();
+    service
+        .append_agent_assistant_text_to_terminal_buffer("%1", "DURABLE")
+        .unwrap();
+    // Model an already-installed receipt whose original append did not land.
+    service
+        .with_agent_presentation_persistence_suppressed("%1", |service| {
+            service.append_committed_received_peer_message_to_terminal_buffer(
+                "%1",
+                "receive-fixture",
+                "peer",
+                "text/plain; charset=utf-8",
+                "HELDROW",
+            )
+        })
+        .unwrap();
+    let size = Size::new(32, 12).unwrap();
+    assert!(
+        service
+            .apply_pane_resize_completion_event("%1", size)
+            .unwrap()
+    );
+    service
+        .presentation
+        .take_agent_presentation_resize_dispatch_effects();
+    let work = service
+        .take_agent_presentation_resize_work("%1")
+        .unwrap()
+        .unwrap();
+    let delayed = RuntimeSessionService::build_agent_presentation_resize(work)
+        .unwrap()
+        .unwrap();
+    let before = service.agent_pane_screen("%1").unwrap().clone();
+    let lineage = service.agent_pane_screen_lineage("%1", &cid);
+    assert!(before.normal_content_lines().join("\n").contains("HELDROW"));
+
+    service.persistence.enable_transcript_adapter();
+    service
+        .persist_received_peer_message_presentation_only(
+            "%1",
+            &cid,
+            "turn-fixture",
+            &PeerMessagePresentation {
+                receive_identity: Some("receive-fixture"),
+                peer_label: "peer",
+                content_type: Some("text/plain; charset=utf-8"),
+                payload: "HELDROW",
+                direct_parent: false,
+                presentation_eligible: true,
+            },
+        )
+        .unwrap();
+    let effects = service
+        .drain_transcript_persistence_transition()
+        .side_effects;
+    let [
+        RuntimeSideEffect::PersistPresentationEntries {
+            path,
+            entries,
+            attempt,
+            ..
+        },
+    ] = effects.as_slice()
+    else {
+        panic!("expected one presentation effect");
+    };
+    assert_eq!(entries.len(), 1);
+    let bytes = store.append_presentation_many(entries).unwrap();
+    let tail = fs::read(path).unwrap();
+    assert_eq!(service.agent_pane_screen_lineage("%1", &cid), lineage);
+    assert!(
+        !service
+            .apply_agent_presentation_resize_result(delayed)
+            .unwrap()
+    );
+    assert_eq!(service.agent_pane_screen("%1"), Some(&before));
+    assert_eq!(service.agent_pane_screen_lineage("%1", &cid), lineage);
+    assert!(
+        service
+            .take_agent_presentation_resize_work("%1")
+            .unwrap()
+            .is_none()
+    );
+    service
+        .presentation
+        .take_agent_presentation_resize_dispatch_effects();
+
+    let transition = service
+        .apply_persistence_transition(crate::runtime::PersistenceEvent::PresentationCompleted {
+            conversation_id: cid.clone(),
+            path: path.clone(),
+            attempts: vec![*attempt],
+            entries: 1,
+            bytes,
+        })
+        .unwrap();
+    assert!(transition.side_effects.iter().any(|effect| matches!(effect,
+        RuntimeSideEffect::DispatchAgentPresentationResize { pane_id, .. } if pane_id == "%1"
+    )));
+    let work = service
+        .take_agent_presentation_resize_work("%1")
+        .unwrap()
+        .unwrap();
+    let fresh = RuntimeSessionService::build_agent_presentation_resize(work)
+        .unwrap()
+        .unwrap();
+    assert!(
+        service
+            .apply_agent_presentation_resize_result(fresh)
+            .unwrap()
+    );
+    assert_ne!(service.agent_pane_screen_lineage("%1", &cid), lineage);
+    let screen = service.agent_pane_screen("%1").unwrap();
+    assert_eq!(screen.size(), size);
+    assert_eq!(
+        screen
+            .normal_content_lines()
+            .join("\n")
+            .matches("HELDROW")
+            .count(),
+        1
+    );
+    assert_eq!(fs::read(path).unwrap(), tail);
+    drop(service);
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// Verifies late presentation for a removed pane fails without recreating an
 /// uncaptured agent shell session from live configuration.
 #[test]
