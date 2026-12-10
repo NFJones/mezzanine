@@ -7988,6 +7988,46 @@ fn transcript_store_recreated_conversation_survives_stale_delete_journal_replay(
     let _ = fs::remove_dir_all(root);
 }
 
+/// An old deletion must not erase a new generation created by either
+/// presentation writer before the next store initialization.
+#[test]
+fn presentation_only_recreation_survives_stale_delete_journal_replay() {
+    let root = temp_root("presentation-only-delete-journal-recreate");
+    let store = AgentTranscriptStore::new(root.clone());
+    for (conversation_id, batch) in [("single-row", false), ("batch-rows", true)] {
+        store
+            .append_presentation(&presentation(conversation_id, 1))
+            .unwrap();
+        store.fail_next_archive_recovery_journal_removal();
+        assert!(store.delete(conversation_id).unwrap());
+        let journal = root.join(format!(".archive-recovery/{conversation_id}.json"));
+        assert!(journal.is_file());
+
+        let mut replacement = presentation(conversation_id, 1);
+        replacement.copy_lines[0] = "replacement presentation".into();
+        if batch {
+            store
+                .append_presentation_many(std::slice::from_ref(&replacement))
+                .unwrap();
+        } else {
+            store.append_presentation(&replacement).unwrap();
+        }
+        assert_eq!(
+            store.inspect_presentation(conversation_id).unwrap(),
+            [replacement.clone()]
+        );
+        let reopened = AgentTranscriptStore::new(root.clone());
+        reopened.initialize(40).unwrap();
+        assert_eq!(
+            reopened.inspect_presentation(conversation_id).unwrap(),
+            [replacement],
+            "initialization must preserve the replacement from {conversation_id}"
+        );
+        assert!(!journal.exists());
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// Verifies restore recovery finalizes an installed active payload by removing
 /// its matching archive pair, retaining objective metadata and a coherent
 /// active catalog row, and allowing the conversation to complete a later

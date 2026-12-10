@@ -2554,6 +2554,7 @@ impl AgentTranscriptStore {
         let latest_sequence = frontier.max(entry.sequence);
         let path = self.presentation_path_for(&entry.conversation_id)?;
         let encoded = entry.encode()?;
+        self.retire_stale_active_delete_journal(&entry.conversation_id)?;
         let mut file = Self::open_presentation_tail_for_append(&path)?;
         file.write_all(encoded.as_bytes())?;
         file.write_all(b"\n")?;
@@ -2789,6 +2790,7 @@ impl AgentTranscriptStore {
             return Ok(0);
         };
         let assigned = first_normalized.sequence..=latest.sequence;
+        self.retire_stale_active_delete_journal(&first.conversation_id)?;
         self.ensure_session_dir(&first.conversation_id)?;
         let mut file = Self::open_presentation_tail_for_append(&path)?;
         let original = file.metadata().map_err(TranscriptStoreError::from)?;
