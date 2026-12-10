@@ -1686,6 +1686,7 @@ fn runtime_resize_settles_only_the_retained_recorded_batch() {
     let root = temp_root("recorded-presentation-resize");
     let store = AgentTranscriptStore::new(root.clone());
     let mut service = test_runtime_service();
+    super::timestamp_settings::replace_timestamp_settings(&mut service, true, 40, "");
     service.set_agent_transcript_store(store.clone());
     let conversation = service
         .agent_shell_store_mut()
@@ -1693,15 +1694,16 @@ fn runtime_resize_settles_only_the_retained_recorded_batch() {
         .unwrap()
         .session_id
         .clone();
+    let markdown = mez_agent::AGENT_OUTPUT_TEXT_MARKDOWN_CONTENT_TYPE;
     service
-        .append_agent_assistant_text_to_terminal_buffer("%1", "DURABLEPREFIX")
+        .append_agent_assistant_content_to_terminal_buffer("%1", "**DURABLEPREFIX**", markdown)
         .unwrap();
     service.persistence.enable_transcript_adapter();
     service
-        .append_agent_assistant_text_to_terminal_buffer("%1", "RECORDEDTAIL")
+        .append_agent_assistant_content_to_terminal_buffer("%1", "**RECORDEDTAIL**", markdown)
         .unwrap();
     service
-        .append_agent_assistant_text_to_terminal_buffer("%1", "RECORDEDEND")
+        .append_agent_assistant_content_to_terminal_buffer("%1", "**RECORDEDEND**", markdown)
         .unwrap();
     let path = store.presentation_path(&conversation).unwrap();
     let (attempts, entries): (Vec<_>, Vec<_>) = service
@@ -1781,6 +1783,8 @@ fn runtime_resize_settles_only_the_retained_recorded_batch() {
     else {
         panic!("the original recorded batch must be eligible for settlement");
     };
+    assert_recorded_resize_screen_and_copy(&service);
+    assert_eq!(fs::read(&path).unwrap(), torn);
     let completion = work.execute().unwrap();
     assert!(service.ordinary_presentation_write_failed("%1"));
     assert!(service.adopt_resize_presentation_index_recovery(completion));
@@ -1811,17 +1815,46 @@ fn runtime_resize_settles_only_the_retained_recorded_batch() {
         expected.sequence = offset as u64 + 2;
         assert_eq!(rows[offset + 1], expected);
     }
-    let screen = service
-        .agent_pane_screen("%1")
-        .unwrap()
-        .normal_content_lines()
-        .join("\n");
-    assert_eq!(screen.matches("DURABLEPREFIX").count(), 1);
-    assert_eq!(screen.matches("RECORDEDTAIL").count(), 1);
-    assert_eq!(screen.matches("RECORDEDEND").count(), 1);
+    assert_eq!(rows[0].source_text.as_deref(), Some("**DURABLEPREFIX**"));
+    assert_recorded_resize_screen_and_copy(&service);
     assert!(!path.with_file_name("presentation-append.pending").exists());
     drop((service, store));
     fs::remove_dir_all(root).unwrap();
+}
+
+fn assert_recorded_resize_screen_and_copy(service: &RuntimeSessionService) {
+    let screen = service.agent_pane_screen("%1").unwrap();
+    let visible = screen.normal_content_lines().join("\n");
+    assert!(screen.uses_presentation_copy_associations());
+    let mut copy = CopyMode::from_screen(screen, 18).unwrap();
+    copy.set_agent_surface(true);
+    let last = copy.line_count() - 1;
+    let end_column = UnicodeWidthStr::width(copy.lines()[last].as_str());
+    copy.select_range(
+        CopyPosition { line: 0, column: 0 },
+        CopyPosition {
+            line: last,
+            column: end_column,
+        },
+    )
+    .unwrap();
+    let source = copy
+        .copy_selection_with_format(crate::host::terminal::CopySelectionFormat::Source)
+        .unwrap();
+    assert_eq!(
+        source,
+        "**DURABLEPREFIX**\n**RECORDEDTAIL**\n**RECORDEDEND**"
+    );
+    let markers = ["DURABLEPREFIX", "RECORDEDTAIL", "RECORDEDEND"];
+    for marker in markers {
+        assert_eq!(visible.matches(marker).count(), 1, "{visible}");
+    }
+    assert!(
+        markers
+            .map(|marker| visible.find(marker).unwrap())
+            .is_sorted(),
+        "{visible}"
+    );
 }
 
 /// The synchronous lane keeps the original write observation even when the
