@@ -158,6 +158,108 @@ fn runtime_agent_resize_projection_rejects_every_stale_owner_generation() {
     );
 }
 
+/// Rebinding clears source freshness without changing the live pane owner.
+#[test]
+fn runtime_agent_resize_rejects_delayed_projection_after_store_rebind() {
+    for rebind in [false, true] {
+        let (mut service, delayed) =
+            delayed_agent_resize_result_for_test("agent-resize-stale-store");
+        let original = service.agent_transcript_store().unwrap().clone();
+        let conversation = service
+            .agent_shell_store()
+            .get("%1")
+            .unwrap()
+            .session_id
+            .clone();
+        let original_path = original.presentation_path(&conversation).unwrap();
+        let replacement_root = temp_root("agent-resize-replacement-store");
+        let replacement = AgentTranscriptStore::new(replacement_root.clone());
+        let mut row = original
+            .inspect_presentation(&conversation)
+            .unwrap()
+            .remove(0);
+        row.style_names = vec!["assistant".into()];
+        row.display_lines = vec!["REPLACEMENT".into()];
+        row.copy_lines = row.display_lines.clone();
+        row.ansi_text = None;
+        row.source_text = Some("REPLACEMENT".into());
+        replacement.append_presentation(&row).unwrap();
+        let replacement_path = replacement.presentation_path(&conversation).unwrap();
+        let snapshot = |path: &std::path::Path| {
+            (
+                fs::read(path).unwrap(),
+                fs::read(path.with_file_name("presentation-index.tsv")).unwrap(),
+            )
+        };
+        let original_before = snapshot(&original_path);
+        let replacement_before = snapshot(&replacement_path);
+        let screen_before = service.agent_pane_screen("%1").unwrap().clone();
+        let lineage_before = service
+            .agent_pane_screen_lineage("%1", &conversation)
+            .unwrap();
+        service
+            .presentation
+            .take_agent_presentation_resize_dispatch_effects();
+
+        if rebind {
+            service.set_agent_transcript_store(replacement);
+        }
+        assert_eq!(
+            service
+                .apply_agent_presentation_resize_result(delayed)
+                .unwrap(),
+            !rebind
+        );
+        if rebind {
+            assert_eq!(service.agent_pane_screen("%1"), Some(&screen_before));
+            assert_eq!(
+                service.agent_pane_screen_lineage("%1", &conversation),
+                Some(lineage_before)
+            );
+            let dispatches = service
+                .presentation
+                .take_agent_presentation_resize_dispatch_effects();
+            assert!(
+                matches!(dispatches.as_slice(), [RuntimeSideEffect::DispatchAgentPresentationResize { pane_id, .. }] if pane_id == "%1")
+            );
+            let work = service
+                .take_agent_presentation_resize_work("%1")
+                .unwrap()
+                .unwrap();
+            let fresh = RuntimeSessionService::build_agent_presentation_resize(work)
+                .unwrap()
+                .unwrap();
+            assert!(
+                service
+                    .apply_agent_presentation_resize_result(fresh)
+                    .unwrap()
+            );
+        }
+        let screen = service.agent_pane_screen("%1").unwrap();
+        assert_eq!(screen.size(), screen_before.size());
+        assert_ne!(
+            service.agent_pane_screen_lineage("%1", &conversation),
+            Some(lineage_before)
+        );
+        let text = screen.normal_content_lines().join("\n");
+        assert_eq!(
+            text.matches("REPLACEMENT").count(),
+            usize::from(rebind),
+            "{text}"
+        );
+        assert_eq!(
+            text.matches("Delayed").count(),
+            usize::from(!rebind),
+            "{text}"
+        );
+        assert_eq!(snapshot(&original_path), original_before);
+        assert_eq!(snapshot(&replacement_path), replacement_before);
+        drop(service);
+        fs::remove_dir_all(original.root()).unwrap();
+        fs::remove_dir_all(replacement_root).unwrap();
+    }
+}
+
 /// Verifies late presentation for a removed pane fails without recreating an
 /// uncaptured agent shell session from live configuration.
 #[test]
