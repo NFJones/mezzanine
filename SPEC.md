@@ -5823,6 +5823,15 @@ provider-error overwrite. Its negative Failed-settlement disposition MUST keep
 the original typed failure and once-only task/scheduler/consumer obligations;
 it MUST NOT acknowledge ordinary success or replay effects. Dedicated existing
 preterminal assessment custody is not an ordinary handoff or refusal permit.
+After lease admission, a typed deferred-service suffix that remains owned by
+the service MAY fail only the affected turn. The actor MUST withhold dispatch
+and hold new admission until it verifies terminal negative settlement and
+bounded custody of the original execution, context, and refusal. Existing
+drains MUST transfer the retained input in order without resubmitting its
+producer. An unsettled refusal, exhausted custody, or a separate required
+cleanup failure MUST retain the shared admission fence. Genuine transfer and
+actor errors MUST NOT be treated as local queue pressure. Neither the failed
+turn nor a producer witness acknowledges an archive write.
 Existing synchronous completion-retention scopes MUST close through a consumed,
 non-clonable observation of the original group allocation, immutable turn/group
 identity and actual installed outer scope. A nested requested scope MUST NOT
