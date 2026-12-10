@@ -705,6 +705,62 @@ fn presentation_framed_partial_batch_reopens_without_settlement_evidence() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// A later write can legitimately take the missing row's sequence. A current
+/// index and compacted replay are not evidence that the original batch settled.
+#[test]
+fn presentation_later_compaction_does_not_prove_partial_batch_settlement() {
+    use crate::store::PresentationAppendFailure;
+    use std::sync::atomic::Ordering;
+
+    let root = temp_root("presentation-framed-partial-compaction");
+    let store = AgentTranscriptStore::new(root.clone());
+    let first = presentation("history", 1);
+    let batch = [presentation("history", 2), presentation("history", 3)];
+    store.append_presentation(&first).unwrap();
+    store
+        .stop_presentation_batch_after_first_row
+        .store(true, Ordering::SeqCst);
+    let failure = store.append_presentation_many_observed(&batch).unwrap_err();
+    let PresentationAppendFailure::Uncertain {
+        assigned: Some(assigned),
+        placement: Some(placement),
+        pending_index: None,
+        ..
+    } = failure
+    else {
+        panic!("expected uncertainty without index settlement evidence: {failure:?}");
+    };
+    assert_eq!(assigned, 2..=3);
+    drop(store);
+
+    let reopened = AgentTranscriptStore::new(root.clone())
+        .with_presentation_compaction_threshold(1)
+        .unwrap();
+    let tail = reopened.presentation_path("history").unwrap();
+    let archive = reopened.presentation_compressed_path("history").unwrap();
+    assert!(!archive.exists());
+    let mut later = batch[1].clone();
+    later.source_text = Some("independent later presentation".into());
+    later.source_content_type = Some("text/plain; charset=utf-8".into());
+    assert_ne!(later, batch[1]);
+    reopened
+        .append_presentation_many(std::slice::from_ref(&later))
+        .unwrap();
+    assert!(archive.exists());
+    assert!(fs::read(tail).unwrap().is_empty());
+    assert_eq!(reopened.next_presentation_sequence("history").unwrap(), 4);
+    assert!(
+        !reopened
+            .observes_presentation_append_suffix("history", &placement)
+            .unwrap()
+    );
+    let (lease, rows, sequence) = reopened.lock_presentation_snapshot("history").unwrap();
+    assert_eq!(sequence, 3);
+    assert_eq!(rows, [first, batch[0].clone(), later]);
+    drop(lease);
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// A readable but stale index cannot authorize extending a torn tail.
 #[test]
 fn presentation_appends_preserve_a_torn_tail_with_an_index() {
