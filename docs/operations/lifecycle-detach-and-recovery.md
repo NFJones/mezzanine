@@ -221,6 +221,13 @@ peer message echoes or steering receipts. Torn writes and missing acknowledgemen
 without exact recovery evidence remain blocked; restarting does not restore
 output held only in memory.
 
+Automatic saved-session retention in the same Mezzanine process skips a
+conversation while an ordinary presentation write still holds its destination,
+even if the pane has switched conversations. If retention has already claimed
+that destination for deletion, the new write is refused before installation.
+This protection applies to the same destination path; it does not cover explicit
+deletion, another process, or a different path to the same files.
+
 During ordinary startup, a checked cleartext presentation tail that ends
 mid-record can withhold its saved pane binding without blocking independent
 bindings. Startup retains the original checkpoint and leaves the torn tail
