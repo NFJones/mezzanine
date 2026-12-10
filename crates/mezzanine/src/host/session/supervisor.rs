@@ -1391,10 +1391,23 @@ impl SessionSupervisor {
             });
         }
         snapshots.extend(self.inner.terminal()?.iter().cloned());
+        // Retirement publishes terminal history before releasing its live
+        // entry. Status prefers that published row for the exact generation,
+        // independently of the shutdown barrier's completion receipt.
+        let is_terminal = |state| {
+            matches!(
+                state,
+                SessionSupervisorState::Stopped | SessionSupervisorState::Failed
+            )
+        };
         snapshots.sort_by(|left, right| {
             left.session_id
                 .cmp(&right.session_id)
                 .then(left.generation.cmp(&right.generation))
+                .then_with(|| is_terminal(right.state).cmp(&is_terminal(left.state)))
+        });
+        snapshots.dedup_by(|left, right| {
+            left.session_id == right.session_id && left.generation == right.generation
         });
         Ok(snapshots)
     }
@@ -1641,6 +1654,45 @@ mod tests {
     mod stop_completion;
 
     static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(10_000);
+
+    #[tokio::test]
+    async fn supervisor_status_prefers_terminal_for_overlapping_generation() {
+        let supervisor = SessionSupervisor::new(4);
+        let session_id = "$retiring".to_string();
+        let (completion, completed) = watch::channel(ExactCompletionState::Pending);
+        supervisor.inner.entries().unwrap().insert(
+            session_id.clone(),
+            SupervisorEntry {
+                generation: 7,
+                native: PaneProcessRetirementOwner::default(),
+                completion,
+                completion_claimed: true,
+                state: SupervisorEntryState::CleanupPending {
+                    failure: "cleanup in progress".to_string(),
+                },
+            },
+        );
+        let terminal = SessionSupervisorSnapshot {
+            session_id,
+            generation: 7,
+            state: SessionSupervisorState::Failed,
+            runtime_state: Some(RuntimeLifecycleState::Failed),
+            power_inhibition: None,
+            failure: Some("terminal failure".to_string()),
+        };
+        let previous = SessionSupervisorSnapshot {
+            generation: 6,
+            ..terminal.clone()
+        };
+        // Model the publication window without pausing or relying on the
+        // scheduler. Terminal history does not settle the shutdown barrier.
+        supervisor.inner.push_terminal(previous.clone()).unwrap();
+        supervisor.inner.push_terminal(terminal.clone()).unwrap();
+
+        assert_eq!(supervisor.snapshots().await.unwrap(), [previous, terminal]);
+        assert!(supervisor.contains("$retiring").unwrap());
+        assert!(*completed.borrow() == ExactCompletionState::Pending);
+    }
 
     /// The canary fixture actually retains private entry/terminal/receipt data.
     /// Public CliExit formatting tests must redact it, not use an empty fixture.
