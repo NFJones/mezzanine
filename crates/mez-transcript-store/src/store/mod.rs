@@ -75,9 +75,18 @@ struct PendingPresentationIndexInner {
     path: PathBuf,
     assigned: std::ops::RangeInclusive<u64>,
     placement: PresentationAppendPlacement,
+    prefix_digest: [u8; 32],
     // Keep the original inode alive, even after unlink. A later conversation
     // at the same path cannot acquire its identity while the evidence exists.
     tail: std_fs::File,
+}
+
+/// Cleartext input observed during sequence allocation, before any row write.
+struct PresentationPrefixObservation {
+    sequence: u64,
+    digest: [u8; 32],
+    length: u64,
+    tail: Option<std_fs::File>,
 }
 
 impl PartialEq for PendingPresentationIndex {
@@ -2723,9 +2732,22 @@ impl AgentTranscriptStore {
                 }
             }
         }
-        let mut sequence = Some(Self::presentation_sequence_successor(
-            self.latest_presentation_sequence_locked(&first.conversation_id)?,
-        )?);
+        let path = self.presentation_path_for(&first.conversation_id)?;
+        let ordinary = entries.iter().all(Self::ordinary_index_settlement_row);
+        // Reuse the allocator's scan. The pinned read descriptor (if any)
+        // keeps this observation tied to the inode opened for append below.
+        let (frontier, prefix) = if ordinary {
+            let prefix = Self::observe_presentation_prefix(&path, &first.conversation_id)?;
+            let frontier =
+                self.presentation_sequence_with_tail(&first.conversation_id, prefix.sequence)?;
+            (frontier, Some(prefix))
+        } else {
+            (
+                self.latest_presentation_sequence_locked(&first.conversation_id)?,
+                None,
+            )
+        };
+        let mut sequence = Some(Self::presentation_sequence_successor(frontier)?);
         let mut normalized = Vec::with_capacity(entries.len());
         let mut encoded = String::new();
         for entry in entries {
@@ -2766,9 +2788,26 @@ impl AgentTranscriptStore {
         };
         let assigned = first_normalized.sequence..=latest.sequence;
         self.ensure_session_dir(&first.conversation_id)?;
-        let path = self.presentation_path_for(&first.conversation_id)?;
         let mut file = Self::open_presentation_tail_for_append(&path)?;
         let original = file.metadata().map_err(TranscriptStoreError::from)?;
+        let prefix_digest = if let Some(prefix) = prefix {
+            let same_tail = match prefix.tail {
+                Some(file) => {
+                    let observed = file.metadata().map_err(TranscriptStoreError::from)?;
+                    original.dev() == observed.dev() && original.ino() == observed.ino()
+                }
+                None => true,
+            };
+            if !same_tail || original.len() != prefix.length {
+                return Err(TranscriptStoreError::conflict(
+                    "presentation tail changed between sequence allocation and append",
+                )
+                .into());
+            }
+            Some(prefix.digest)
+        } else {
+            None
+        };
         let mut index_failed = false;
         (|| -> Result<usize> {
             #[cfg(test)]
@@ -2817,13 +2856,12 @@ impl AgentTranscriptStore {
                 encoded_bytes: encoded.len(),
                 encoded_sha256: Sha256::digest(encoded.as_bytes()).into(),
             };
-            let pending_index = (index_failed
-                && entries.iter().all(Self::ordinary_index_settlement_row))
-            .then(|| {
+            let pending_index = prefix_digest.filter(|_| index_failed).map(|prefix_digest| {
                 PendingPresentationIndex(Arc::new(PendingPresentationIndexInner {
                     path,
                     assigned: assigned.clone(),
                     placement,
+                    prefix_digest,
                     tail: file,
                 }))
             });
@@ -3042,9 +3080,13 @@ impl AgentTranscriptStore {
         // descriptor. Recheck selection explicitly, including its link count.
         Self::check_selected_presentation_tail(&path, &pending.tail)?;
         file.seek(SeekFrom::Start(0))?;
-        let prefix = (&mut file).take(pending.placement.tail_offset);
-        if Self::read_presentation_tail_frontier(BufReader::new(prefix), cid)?
-            >= *pending.assigned.start()
+        let mut prefix = BufReader::new((&mut file).take(pending.placement.tail_offset));
+        let mut digest = Sha256::new();
+        let prefix_sequence =
+            Self::read_presentation_tail_frontier(&mut prefix, cid, Some(&mut digest))?;
+        if prefix.get_ref().limit() != 0
+            || <[u8; 32]>::from(digest.finalize()) != pending.prefix_digest
+            || prefix_sequence >= *pending.assigned.start()
             || self
                 .read_presentation_index(cid)?
                 .is_some_and(|(sequence, _)| sequence > latest.sequence)
@@ -3296,10 +3338,18 @@ impl AgentTranscriptStore {
     }
 
     fn latest_presentation_sequence_locked(&self, conversation_id: &str) -> Result<u64> {
+        let tail_sequence = self.presentation_tail_sequence(conversation_id)?;
+        self.presentation_sequence_with_tail(conversation_id, tail_sequence)
+    }
+
+    /// Combines the caller's cleartext scan with the index and legacy archive.
+    fn presentation_sequence_with_tail(
+        &self,
+        conversation_id: &str,
+        tail_sequence: u64,
+    ) -> Result<u64> {
         let index = self.read_presentation_index(conversation_id)?;
-        let frontier = self
-            .presentation_tail_sequence(conversation_id)?
-            .max(index.map_or(0, |(sequence, _qualified)| sequence));
+        let frontier = tail_sequence.max(index.map_or(0, |(sequence, _qualified)| sequence));
         // A legacy last-row value may be below an earlier compacted row.
         // Only the new high-water value can stand in for that archived prefix.
         if !index.is_some_and(|(_sequence, qualified)| qualified)
@@ -3338,12 +3388,49 @@ impl AgentTranscriptStore {
             Err(error) if error.io_kind() == Some(std::io::ErrorKind::NotFound) => return Ok(0),
             Err(error) => return Err(error),
         };
-        Self::read_presentation_tail_frontier(BufReader::new(file), conversation_id)
+        Self::read_presentation_tail_frontier(BufReader::new(file), conversation_id, None)
+    }
+
+    /// Scans the cleartext rows and hashes their exact bytes in one pass.
+    /// The caller keeps any observed descriptor live through append selection.
+    fn observe_presentation_prefix(
+        path: &Path,
+        conversation_id: &str,
+    ) -> Result<PresentationPrefixObservation> {
+        let mut digest = Sha256::new();
+        let file = match Self::open_checked_presentation_tail(path, OpenOptions::new().read(true)) {
+            Ok(file) => file,
+            Err(error) if error.io_kind() == Some(std::io::ErrorKind::NotFound) => {
+                return Ok(PresentationPrefixObservation {
+                    sequence: 0,
+                    digest: digest.finalize().into(),
+                    length: 0,
+                    tail: None,
+                });
+            }
+            Err(error) => return Err(error),
+        };
+        let length = file.metadata()?.len();
+        let mut prefix = BufReader::new((&file).take(length));
+        let sequence =
+            Self::read_presentation_tail_frontier(&mut prefix, conversation_id, Some(&mut digest))?;
+        if prefix.get_ref().limit() != 0 || file.metadata()?.len() != length {
+            return Err(TranscriptStoreError::conflict(
+                "presentation tail length changed during sequence allocation",
+            ));
+        }
+        Ok(PresentationPrefixObservation {
+            sequence,
+            digest: digest.finalize().into(),
+            length,
+            tail: Some(file),
+        })
     }
 
     fn read_presentation_tail_frontier(
         mut reader: impl BufRead,
         conversation_id: &str,
+        mut digest: Option<&mut Sha256>,
     ) -> Result<u64> {
         let mut line = String::new();
         let mut latest = 0;
@@ -3356,6 +3443,9 @@ impl AgentTranscriptStore {
                 return Err(TranscriptStoreError::invalid_state(
                     "presentation tail has an unterminated row",
                 ));
+            }
+            if let Some(digest) = digest.as_deref_mut() {
+                digest.update(line.as_bytes());
             }
             if line.trim().is_empty() {
                 continue;

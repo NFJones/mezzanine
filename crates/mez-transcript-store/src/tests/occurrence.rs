@@ -1003,6 +1003,25 @@ fn presentation_settles_pending_index_without_reappending() {
     assert_eq!(fs::read(&index).unwrap(), advanced);
     fs::write(&index, &stale).unwrap();
 
+    // A same-length edit on the original inode preserves the frontier and
+    // exact batch suffix but changes the history preceding that batch.
+    let mut changed_first = first.clone();
+    changed_first.created_at_unix_seconds += 1;
+    let prefix = first.normalized_for_agent_log_wrap().encode().unwrap() + "\n";
+    let changed_prefix = changed_first
+        .normalized_for_agent_log_wrap()
+        .encode()
+        .unwrap()
+        + "\n";
+    assert_eq!(prefix.len(), changed_prefix.len());
+    let suffix = bytes.strip_prefix(prefix.as_bytes()).unwrap();
+    let changed = [changed_prefix.as_bytes(), suffix].concat();
+    fs::write(&tail, &changed).unwrap();
+    assert!(!store.settle_presentation_index(pending, &batch).unwrap());
+    assert_eq!(fs::read(&tail).unwrap(), changed);
+    assert_eq!(fs::read(&index).unwrap(), stale);
+    fs::write(&tail, &bytes).unwrap();
+
     let compressed = store.presentation_compressed_path("history").unwrap();
     fs::write(&compressed, b"retained compressed history").unwrap();
     assert!(!store.settle_presentation_index(pending, &batch).unwrap());
