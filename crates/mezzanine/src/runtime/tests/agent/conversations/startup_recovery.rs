@@ -128,6 +128,101 @@ fn runtime_initial_startup_withholds_persistent_child_of_refused_parent() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// A torn presentation batch is local to its saved conversation, even when
+/// the old runtime and its in-memory write evidence are gone.
+#[test]
+fn runtime_initial_startup_isolates_torn_presentation_and_restores_sibling() {
+    let root = temp_root("startup-torn-presentation");
+    let store = AgentTranscriptStore::new(root.clone());
+    let mut source = test_runtime_service();
+    source.set_agent_transcript_store(store.clone());
+    let primary = source
+        .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)
+        .unwrap();
+    let sibling_pane = source
+        .session
+        .split_active_pane(&primary, SplitDirection::Vertical)
+        .unwrap();
+    let mut conversations = Vec::new();
+    for (pane, text) in [
+        ("%1", "TORN-PRESENTATION-PREFIX"),
+        (sibling_pane.as_str(), "HEALTHY-PRESENTATION"),
+    ] {
+        let conversation = source
+            .agent_shell_store_mut()
+            .enter_or_resume(pane)
+            .unwrap()
+            .session_id
+            .clone();
+        source
+            .append_agent_assistant_text_to_terminal_buffer(pane, text)
+            .unwrap();
+        conversations.push(conversation);
+    }
+    let [torn, healthy] = <[String; 2]>::try_from(conversations).unwrap();
+    source.checkpoint_agent_session_metadata().unwrap();
+    let session = source.session().clone();
+    let checkpoint = store.agent_session_metadata_checkpoint_file(session.id.as_str());
+    let original_checkpoint = fs::read(&checkpoint).unwrap();
+    let path = store.presentation_path(&torn).unwrap();
+    let index = path.with_file_name("presentation-index.tsv");
+    let index_before = fs::read(&index).unwrap();
+    let mut batch = store.inspect_presentation(&torn).unwrap();
+    batch.push(batch[0].clone());
+    store.tear_next_presentation_batch_for_tests();
+    assert!(store.append_presentation_many_observed(&batch).is_err());
+    let torn_bytes = fs::read(&path).unwrap();
+    assert!(!torn_bytes.ends_with(b"\n"));
+    drop(source);
+    drop(store);
+
+    let reopened = AgentTranscriptStore::new(root.clone());
+    let mut restarted = RuntimeServiceFixture::new().build_with_session(session);
+    restarted.set_agent_transcript_store(reopened.clone());
+    let restored = restarted.restore_agent_sessions_for_initial_startup(None, Default::default());
+    let torn_binding = restarted
+        .agent_shell_store()
+        .get("%1")
+        .map(|row| row.session_id.clone());
+    let healthy_binding = restarted
+        .agent_shell_store()
+        .get(sibling_pane.as_str())
+        .map(|row| row.session_id.clone());
+    let healthy_screen = restarted
+        .agent_pane_screen(sibling_pane.as_str())
+        .map(|screen| screen.normal_content_lines().join("\n"));
+    let refused = reopened.startup_refusal_is_retained(&torn).unwrap();
+    let protected_checkpoint = fs::read_dir(checkpoint.parent().unwrap())
+        .unwrap()
+        .any(|entry| {
+            let entry = entry.unwrap();
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("startup-refusal-")
+                && fs::read(entry.path()).unwrap() == original_checkpoint
+        });
+    let no_provider_work = restarted.pending_agent_provider_tasks().is_empty();
+    let payload_unchanged = fs::read(&path).unwrap() == torn_bytes;
+    let index_unchanged = fs::read(index).unwrap() == index_before;
+    drop(restarted);
+    drop(reopened);
+    fs::remove_dir_all(root).unwrap();
+
+    assert_eq!(restored.unwrap(), 1);
+    assert_ne!(torn_binding.as_deref(), Some(torn.as_str()));
+    assert_eq!(healthy_binding.as_deref(), Some(healthy.as_str()));
+    assert_eq!(
+        healthy_screen
+            .unwrap()
+            .matches("HEALTHY-PRESENTATION")
+            .count(),
+        1
+    );
+    assert!(refused && protected_checkpoint);
+    assert!(payload_unchanged && index_unchanged && no_provider_work);
+}
+
 /// A retained accepted receipt whose raw source conflicts must not kill daemon
 /// startup. Before normal checkpoints can omit that binding, its exact original
 /// file is backed up durably. Repeated launches retain the receipt and source.

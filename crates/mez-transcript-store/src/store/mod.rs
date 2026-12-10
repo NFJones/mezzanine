@@ -2605,6 +2605,47 @@ impl AgentTranscriptStore {
         Ok(Some(tail))
     }
 
+    /// Checks only the final delimiter of an ordinary cleartext tail. A
+    /// negative result does not qualify replay, acknowledge an append, or
+    /// authorize repair. Compaction recovery remains with the replay reader.
+    pub fn startup_has_unterminated_presentation_tail(
+        &self,
+        conversation_id: &str,
+    ) -> Result<bool> {
+        let path = self.presentation_path_for(conversation_id)?;
+        let _lease = self.acquire_conversation_lock_without_recovery(conversation_id)?;
+        for artifact in [
+            self.presentation_compaction_witness_path_for(conversation_id)?,
+            self.presentation_retiring_path_for(conversation_id)?,
+        ] {
+            match std_fs::symlink_metadata(artifact) {
+                Ok(_) => return Ok(false),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let file = match Self::open_checked_presentation_tail(&path, OpenOptions::new().read(true))
+        {
+            Ok(file) => file,
+            Err(error) if error.io_kind() == Some(std::io::ErrorKind::NotFound) => {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        let Some(last_offset) = file.metadata()?.len().checked_sub(1) else {
+            return Ok(false);
+        };
+        let mut last = [0];
+        file.read_exact_at(&mut last, last_offset)?;
+        Self::check_selected_presentation_tail(&path, &file)?;
+        if file.metadata()?.len() != last_offset + 1 {
+            return Err(TranscriptStoreError::conflict(
+                "presentation tail length changed",
+            ));
+        }
+        Ok(last[0] != b'\n')
+    }
+
     /// Assigns contiguous sequences and appends one immutable presentation batch.
     ///
     /// The existing per-conversation lock covers sequence discovery, one file

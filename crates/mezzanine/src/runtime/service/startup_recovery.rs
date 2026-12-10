@@ -46,6 +46,18 @@ impl RuntimeSessionService {
                         .into_transcript_store_error()
                     });
             }
+            if check_required_raw
+                && !failures.contains_key(&record.conversation_id)
+                && runtime_pane_by_id(&self.session, &record.pane_id).is_ok()
+                && store.startup_has_unterminated_presentation_tail(&record.conversation_id)?
+            {
+                failures.insert(
+                    record.conversation_id.clone(),
+                    mez_transcript_store::TranscriptStoreError::invalid_state(
+                        "presentation tail has an unterminated row",
+                    ),
+                );
+            }
         }
         if failures.is_empty() {
             return Ok(records);
@@ -86,7 +98,7 @@ impl RuntimeSessionService {
         }
         for (conversation, error) in &failures {
             let notice = format!(
-                "agent: conversation {conversation} was not restored: {error}; saved transcript and append receipts retained; start a new conversation or repair the saved source before resuming"
+                "agent: conversation {conversation} was not restored: {error}; saved history and append receipts retained; start a new conversation or repair the saved source before resuming"
             );
             self.append_runtime_diagnostic_event(
                 serde_json::json!({

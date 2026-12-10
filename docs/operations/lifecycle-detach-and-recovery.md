@@ -221,6 +221,11 @@ peer message echoes or steering receipts. Torn writes and missing acknowledgemen
 without exact recovery evidence remain blocked; restarting does not restore
 output held only in memory.
 
+During ordinary startup, a checked cleartext presentation tail that ends
+mid-record can withhold its saved pane binding without blocking independent
+bindings. Startup retains the original checkpoint and leaves the torn tail
+unchanged. This check does not recover the missing output or authorize a retry.
+
 Active pane-to-conversation bindings now use independent version-1 checkpoints
 at `agent-sessions/.active-agent-session-metadata-v1/<session-key>.json`. The
 key is derived from the Mezzanine session ID, not a conversation title or path.
