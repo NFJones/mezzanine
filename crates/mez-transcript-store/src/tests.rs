@@ -7992,6 +7992,9 @@ fn transcript_store_recreated_conversation_survives_stale_delete_journal_replay(
 /// presentation writer before the next store initialization.
 #[test]
 fn presentation_only_recreation_survives_stale_delete_journal_replay() {
+    use crate::archive::FAIL_PRESENTATION_DELETE_RETIREMENT_SYNC;
+    use crate::store::PresentationAppendFailure;
+
     let root = temp_root("presentation-only-delete-journal-recreate");
     let store = AgentTranscriptStore::new(root.clone());
     for (conversation_id, batch) in [("single-row", false), ("batch-rows", true)] {
@@ -8005,6 +8008,25 @@ fn presentation_only_recreation_survives_stale_delete_journal_replay() {
 
         let mut replacement = presentation(conversation_id, 1);
         replacement.copy_lines[0] = "replacement presentation".into();
+        let tail = store.presentation_path(conversation_id).unwrap();
+        // First refuse after unlink, then refuse again if the directory still
+        // cannot be synced, even though the journal name is already absent.
+        for _ in 0..2 {
+            FAIL_PRESENTATION_DELETE_RETIREMENT_SYNC.with(|fail| fail.set(true));
+            let error = if batch {
+                let error = store
+                    .append_presentation_many_observed(std::slice::from_ref(&replacement))
+                    .unwrap_err();
+                assert!(matches!(error, PresentationAppendFailure::NotIssued(_)));
+                error.into_error()
+            } else {
+                store.append_presentation(&replacement).unwrap_err()
+            };
+            assert_eq!(error.io_kind(), Some(std::io::ErrorKind::Other));
+            assert!(!journal.exists());
+            assert!(!tail.exists());
+            assert!(!tail.with_file_name("presentation-index.tsv").exists());
+        }
         if batch {
             store
                 .append_presentation_many(std::slice::from_ref(&replacement))

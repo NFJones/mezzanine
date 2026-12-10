@@ -35,6 +35,12 @@ const ARCHIVE_RECOVERY_VERSION: u64 = 1;
 const MAX_ARCHIVE_ENTRIES: usize = 100_000;
 const MAX_ARCHIVE_UNCOMPRESSED_BYTES: u64 = 1024 * 1024 * 1024;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static FAIL_PRESENTATION_DELETE_RETIREMENT_SYNC: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 /// A lock leaf must be a regular file with no other directory entry.
 fn check_conversation_lock_file(metadata: &fs::Metadata) -> Result<()> {
     if !metadata.is_file() || metadata.nlink() != 1 {
@@ -984,6 +990,35 @@ impl AgentTranscriptStore {
         if journal.operation == ArchiveRecoveryOperation::DeleteActive && journal.delete_committed {
             fs::remove_file(&path)?;
         }
+        Ok(())
+    }
+
+    /// Before writing replacement presentation rows, make an older delete's
+    /// retirement durable. The caller holds the conversation lease. Sync even
+    /// when the leaf is absent: an earlier attempt may have unlinked it but
+    /// failed to sync. An unfinished fork intent is not retired here.
+    pub(super) fn retire_active_delete_before_presentation(
+        &self,
+        conversation_id: &str,
+    ) -> Result<()> {
+        let directory = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(archive_recovery_directory(self))
+        {
+            Ok(directory) => directory,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        self.retire_stale_active_delete_journal(conversation_id)?;
+        #[cfg(test)]
+        if FAIL_PRESENTATION_DELETE_RETIREMENT_SYNC.with(|fail| fail.replace(false)) {
+            return Err(std::io::Error::other(
+                "injected presentation delete retirement sync failure",
+            )
+            .into());
+        }
+        directory.sync_all()?;
         Ok(())
     }
 }
