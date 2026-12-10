@@ -1273,6 +1273,15 @@ async fn async_presentation_unknown_outcome_retains_row_and_fences_resize() {
 /// A replacement writer is not authority to replay or acknowledge the write.
 #[tokio::test(flavor = "current_thread")]
 async fn async_presentation_lost_ack_stays_in_flight_after_writer_replacement() {
+    Box::pin(assert_presentation_lost_ack_stays_in_flight(false)).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn async_recorded_presentation_lost_ack_stays_in_flight_after_record_retirement() {
+    Box::pin(assert_presentation_lost_ack_stays_in_flight(true)).await;
+}
+
+async fn assert_presentation_lost_ack_stays_in_flight(recorded: bool) {
     use crate::host::async_runtime::side_effects::run_persistence_with_withheld_presentation_ack_for_tests;
     use crate::runtime::PersistenceEvent;
 
@@ -1281,6 +1290,14 @@ async fn async_presentation_lost_ack_stays_in_flight_after_writer_replacement() 
         crate::storage::token_usage::new_token_usage_event_id()
     ));
     let store = AgentTranscriptStore::new(root.clone());
+    let store = if recorded {
+        store
+            .with_recorded_presentation_for_tests()
+            .with_presentation_compaction_threshold(1)
+            .unwrap()
+    } else {
+        store
+    };
     let mut service = test_service_with_event_log();
     service.set_agent_transcript_store(store.clone());
     let conversation = service
@@ -1295,6 +1312,9 @@ async fn async_presentation_lost_ack_stays_in_flight_after_writer_replacement() 
     let path = store.presentation_path(&conversation).unwrap();
     let prefix = std::fs::read(&path).unwrap();
     let index = path.with_file_name("presentation-index.tsv");
+    let archive = path.with_file_name("presentation.tsv.zst");
+    let pending_record = path.with_file_name("presentation-append.pending");
+    assert!(!archive.try_exists().unwrap());
     service.use_transcript_effect_adapter();
     for marker in ["LOSTACKFIRST", "LOSTACKSECOND"] {
         service
@@ -1368,11 +1388,21 @@ async fn async_presentation_lost_ack_stays_in_flight_after_writer_replacement() 
         );
         assert_eq!(entries, expected.len());
         let committed = std::fs::read(&path).unwrap();
-        assert!(committed.starts_with(&prefix));
-        assert_eq!(committed.len() - prefix.len(), bytes);
+        let compressed = if recorded {
+            // With this threshold the recorded writer compacts the old prefix
+            // before issuing the next batch, but not the new batch itself.
+            assert_eq!(committed.len(), bytes);
+            Some(std::fs::read(&archive).unwrap())
+        } else {
+            assert!(committed.starts_with(&prefix));
+            assert_eq!(committed.len() - prefix.len(), bytes);
+            None
+        };
+        assert!(!pending_record.try_exists().unwrap());
         let frontier = std::fs::read(&index).unwrap();
         let replay = store.inspect_presentation(&conversation).unwrap();
         assert_eq!(replay.len(), 3);
+        assert_eq!(replay[0].source_text.as_deref(), Some("DURABLEPREFIX"));
         for (((_, original), actual), sequence) in expected.iter().zip(&replay[1..]).zip(2..=3) {
             let mut normalized = original.normalized_for_agent_log_wrap();
             normalized.sequence = sequence;
@@ -1399,6 +1429,10 @@ async fn async_presentation_lost_ack_stays_in_flight_after_writer_replacement() 
         .await;
         assert_eq!(std::fs::read(&path).unwrap(), committed);
         assert_eq!(std::fs::read(&index).unwrap(), frontier);
+        if let Some(compressed) = compressed {
+            assert_eq!(std::fs::read(&archive).unwrap(), compressed);
+        }
+        assert!(!pending_record.try_exists().unwrap());
         handle.shutdown().await.unwrap();
     };
     let ((), mut exit) = tokio::join!(Box::pin(client), Box::pin(actor.run()));
