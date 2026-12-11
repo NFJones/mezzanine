@@ -51,6 +51,33 @@ async fn prompt_history_native_worker_retains_capacity_after_stop() {
     let (started, release) = workers.hold_next_native_prompt();
 
     let scenario = async {
+        let last_slot = actor.service.reserve_agent_source_preparation().unwrap();
+        let refused = actor
+            .service
+            .execute_agent_shell_control_command(&primary, "capacity refused fixture prompt")
+            .unwrap();
+        assert!(
+            refused.contains("source preparation capacity unavailable"),
+            "{refused}"
+        );
+        assert!(!actor.service.agent_command_is_active("%1"));
+        assert!(
+            actor
+                .service
+                .take_pending_agent_history_preparations()
+                .is_empty()
+        );
+        let screen = actor
+            .service
+            .pane_screen("%1")
+            .map(|screen| screen.normal_content_lines().join(" "))
+            .unwrap_or_default();
+        assert!(
+            !screen.contains("capacity refused fixture prompt"),
+            "{screen}"
+        );
+        drop(last_slot);
+
         let response = actor
             .service
             .execute_agent_shell_control_command(&primary, "held prompt")

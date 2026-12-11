@@ -1837,22 +1837,30 @@ impl RuntimeSessionService {
         Ok(())
     }
 
-    /// Reserves one authenticated prompt before worker-owned overlay parsing.
+    /// Rejects unavailable preparation capacity before recording a submission.
+    pub(super) fn reserve_agent_prompt_overlay_preparation(
+        &self,
+        pane_id: &str,
+    ) -> Result<std::sync::Arc<tokio::sync::OwnedSemaphorePermit>> {
+        self.check_deferred_prompt_preconditions(pane_id)?;
+        self.reserve_agent_source_preparation()
+    }
+
+    /// Queues one authenticated prompt with its pre-reserved worker slot.
     /// No hook or history admission takes place until the result is checked.
     pub(super) fn begin_agent_prompt_overlay_preparation(
         &mut self,
         primary_client_id: mez_core::ids::ClientId,
         pane_id: &str,
         prompt: &str,
+        permit: std::sync::Arc<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<()> {
-        self.check_deferred_prompt_preconditions(pane_id)?;
         let conversation_id = self
             .agent_shell_store()
             .get(pane_id)
             .ok_or_else(|| MezError::invalid_state("agent prompt session is unavailable"))?
             .session_id
             .clone();
-        let permit = self.reserve_agent_source_preparation()?;
         let claim_generation = self.begin_agent_command_claim(pane_id, &conversation_id)?;
         let dispatch = crate::runtime::RuntimeAgentPromptOverlayDispatch {
             primary_client_id,

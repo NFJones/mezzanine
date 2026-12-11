@@ -686,6 +686,24 @@ impl RuntimeSessionService {
                 Err(error)
             };
         }
+        // Reserve the slot before recall or echo. The local permit drops if
+        // either publication step fails, before any worker can be dispatched.
+        let overlay_permit = if defer_prompt
+            && !self.agent_is_compacting(&pane_id)
+            && self.agent_source_preparation_uses_adapter()
+        {
+            match self.reserve_agent_prompt_overlay_preparation(&pane_id) {
+                Ok(permit) => Some(permit),
+                Err(error) if origin == AgentShellCommandOrigin::AuthenticatedControlRequest => {
+                    return Ok(agent_shell_invalid_command_response_json(
+                        &pane_id, input, &error,
+                    ));
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
         let receipt_prompt = is_prompt
             && (self.agent_is_compacting(&pane_id)
                 || self
@@ -741,11 +759,12 @@ impl RuntimeSessionService {
             ));
         }
         if defer_prompt {
-            let admission = if self.agent_source_preparation_uses_adapter() {
+            let admission = if let Some(permit) = overlay_permit {
                 self.begin_agent_prompt_overlay_preparation(
                     primary_client_id.clone(),
                     &pane_id,
                     input,
+                    permit,
                 )
             } else {
                 self.begin_agent_prompt_history_preparation(
