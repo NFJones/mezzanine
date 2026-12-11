@@ -16866,6 +16866,12 @@ the positive acknowledgment of the exact append may release archive-backed raw
 custody; a failed or uncertain write MUST NOT be reported as settled. Intentional
 no-save policy MUST NOT acquire an archive destination on late delivery.
 
+After settled post-lease provider pressure, successful removal of the exact
+original pane and conversation MAY release quiescent refusal backing when the
+group's frozen policy is ephemeral or runtime-only. A failed close or a pending
+consumer MUST NOT authorize that release. This is not an archive acknowledgment
+or authority to replay the rejected handoff.
+
 An issued staged external-action receipt MUST retain the root captured by its
 original writer-qualified claim. While that receipt still owns settlement, an
 exhausted root MAY report a deduplicated local draining notice without implying

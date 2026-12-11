@@ -2285,7 +2285,7 @@ impl RuntimeSessionService {
                 Some(error) => Err(error),
                 None => {
                     for (turn_id, identity) in releases {
-                        self.release_closed_runtime_only_pressure(&turn_id, &identity);
+                        self.release_closed_no_persistence_pressure(&turn_id, &identity);
                     }
                     Ok(value)
                 }
@@ -2293,9 +2293,11 @@ impl RuntimeSessionService {
         }
     }
 
-    /// Retires only the quiescent no-save owner. The historical pressure cause
-    /// is not a receipt and must not clear any independent admission failure.
-    fn release_closed_runtime_only_pressure(
+    /// Retires only the quiescent owner with a frozen no-persistence policy.
+    /// A store configured now is irrelevant to that original policy. The
+    /// historical pressure cause is not a receipt and must not clear any
+    /// independent admission failure.
+    fn release_closed_no_persistence_pressure(
         &mut self,
         turn_id: &str,
         identity: &std::sync::Arc<()>,
@@ -2306,7 +2308,7 @@ impl RuntimeSessionService {
         };
         if !std::sync::Arc::ptr_eq(identity, &group.identity)
             || group.scope.is_some()
-            || !matches!(group.transcript, CompletionTranscriptTarget::NoPersistencePolicy(CompletionNoPersistencePolicy::RuntimeOnly))
+            || !matches!(group.transcript, CompletionTranscriptTarget::NoPersistencePolicy(_))
             || group.handoff.is_some()
             || group.original_loop_role.is_some()
             || !group.paint_revoked

@@ -165,6 +165,7 @@ mod tests {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum HandoffSource {
         RuntimeOnly,
+        Ephemeral,
         CorrectionRuntimeOnly,
         CorrectionOriginal,
         FreshLoop,
@@ -588,7 +589,7 @@ mod tests {
             .unwrap();
         if matches!(
             source,
-            HandoffSource::CorrectionOriginal | HandoffSource::FreshLoop
+            HandoffSource::Ephemeral | HandoffSource::CorrectionOriginal | HandoffSource::FreshLoop
         ) {
             let transcripts = root.0.join("transcripts");
             std::fs::create_dir(&transcripts).unwrap();
@@ -600,6 +601,12 @@ mod tests {
             .agent_shell_store_mut()
             .enter_or_resume("%1")
             .unwrap();
+        if source == HandoffSource::Ephemeral {
+            service
+                .agent_shell_store_mut()
+                .bind_ephemeral_conversation_with_lineage("%1", "ephemeral-pressure", 0, None)
+                .unwrap();
+        }
         if matches!(
             fault,
             Some(
@@ -614,7 +621,13 @@ mod tests {
                     | "pressure_pane_command_pipe"
             )
         ) {
-            Box::pin(check_pressure_ceiling(service, &primary, fault.unwrap())).await;
+            Box::pin(check_pressure_ceiling(
+                service,
+                &primary,
+                fault.unwrap(),
+                source,
+            ))
+            .await;
             return;
         }
         let (turn, agent, group, original_execution, original_context, parent_cid) = Box::pin(
@@ -849,7 +862,7 @@ mod tests {
             .expect("setup requires an actually admitted original completion group");
         let expected_policy = match source {
             HandoffSource::CorrectionOriginal => "original",
-            HandoffSource::FreshLoop => "ephemeral",
+            HandoffSource::Ephemeral | HandoffSource::FreshLoop => "ephemeral",
             _ => "runtime_only",
         };
         assert_eq!(policy, expected_policy);
@@ -1528,6 +1541,18 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn provider_post_lease_pressure_releases_ephemeral_backing_only_after_exact_close() {
+        for mode in ["pressure_pane_cleanup_failure", "pressure_pane_close"] {
+            Box::pin(run_completion_handoff(
+                false,
+                Some(mode),
+                HandoffSource::Ephemeral,
+            ))
+            .await;
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn provider_post_lease_pressure_keeps_backing_with_pending_output_at_close() {
         Box::pin(run_completion_handoff(
             false,
@@ -1594,6 +1619,7 @@ mod tests {
         service: RuntimeSessionService,
         primary: &mez_core::ids::ClientId,
         mode: &str,
+        source: HandoffSource,
     ) {
         use super::super::AsyncRuntimeRequest;
 
@@ -1619,14 +1645,10 @@ mod tests {
         let mut pane_id = "%1".to_string();
         let mut retired = None;
         for generation in 1..=attempts {
-            let (turn, agent, group, execution, context, _) =
-                Box::pin(prepare_completion_handoff_source(
-                    &mut actor.service,
-                    primary,
-                    &pane_id,
-                    HandoffSource::RuntimeOnly,
-                ))
-                .await;
+            let (turn, agent, group, execution, context, _) = Box::pin(
+                prepare_completion_handoff_source(&mut actor.service, primary, &pane_id, source),
+            )
+            .await;
             let (reply, receive) = tokio::sync::oneshot::channel();
             Box::pin(actor.handle_request(
                 AsyncRuntimeRequest::PrepareConfiguredAgentProviderTask {
