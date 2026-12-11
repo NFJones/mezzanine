@@ -652,7 +652,7 @@ async fn qualify_prompt_history_worker_with_archive(
 
     let scenario = async {
         let submitted_at = std::time::Instant::now();
-        let replay = if control {
+        let (replay, acceptance_us) = if control {
             let frame = crate::control::encode_control_body(
                 r#"{"jsonrpc":"2.0","id":"prompt","method":"agent/shell/command","params":{"idempotency_key":"prompt-once","input":"prepare the transcript history"}}"#,
             );
@@ -661,6 +661,7 @@ async fn qualify_prompt_history_worker_with_archive(
                 crate::control::ControlConnectionState::trusted_existing_client(primary.clone()),
             )
             .await;
+            let acceptance_us = submitted_at.elapsed().as_micros();
             let (body, _) = crate::control::decode_control_frame(&result.output, 4096).unwrap();
             let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
             assert_eq!(
@@ -673,7 +674,7 @@ async fn qualify_prompt_history_worker_with_archive(
             );
             let replay = control_request(frame.clone(), result.connection).await;
             assert_eq!(replay.output, result.output);
-            Some((frame, replay))
+            (Some((frame, replay)), acceptance_us)
         } else {
             handle
                 .apply_attached_terminal_step_plan(
@@ -691,10 +692,8 @@ async fn qualify_prompt_history_worker_with_archive(
                 )
                 .await
                 .unwrap();
-            None
+            (None, submitted_at.elapsed().as_micros())
         };
-        // This is the submitting client's acknowledgment, not turn admission.
-        let acceptance_us = submitted_at.elapsed().as_micros();
         tokio::time::timeout(Duration::from_secs(2), started.notified())
             .await
             .expect("prompt history worker must reach its deterministic gate");
@@ -1005,14 +1004,6 @@ async fn qualify_prompt_history_worker_with_archive(
             agent_id: AgentId::opaque(offer.agent_id.clone()).unwrap(),
             turn_id: offer.turn_id.clone(),
         };
-        if let Some((frame, replay)) = replay {
-            let again = control_request(frame, replay.connection).await;
-            assert_eq!(again.output, replay.output);
-            assert_eq!(
-                handle.pending_agent_provider_tasks().await.unwrap(),
-                vec![offer]
-            );
-        }
         assert_eq!(
             handle
                 .drain_agent_provider_dispatch_side_effects(2)
@@ -1022,6 +1013,21 @@ async fn qualify_prompt_history_worker_with_archive(
             "the adopted prompt transfers exactly one dispatch to the provider route"
         );
         let release_to_dispatch_us = released_at.elapsed().as_micros();
+        if let Some((frame, replay)) = replay {
+            let again = control_request(frame, replay.connection).await;
+            assert_eq!(again.output, replay.output);
+            assert_eq!(
+                handle.pending_agent_provider_tasks().await.unwrap(),
+                vec![offer]
+            );
+            assert!(
+                handle
+                    .drain_agent_provider_dispatch_side_effects(2)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
         let applied = handle.metrics().await.unwrap();
         for phase in phases.into_iter().chain([
             AsyncRuntimeLatencyPhase::PromptOverlayWorker,
