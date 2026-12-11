@@ -185,7 +185,7 @@ fn check_interruption_followup(legacy: bool, slot: FollowupSlot, source: Interru
             let snapshot = captured.replay.as_ref().unwrap();
             let import = |entries| {
                 let rendered =
-                    project_typed_replay_arrivals(&read.inputs, entries, &captured, snapshot)
+                    project_typed_replay_arrivals(&read.inputs, entries, &captured, snapshot, None)
                         .unwrap();
                 let mut records =
                     RuntimeContextRecords::from_replay_snapshot(CONVERSATION, snapshot.clone())
@@ -506,11 +506,19 @@ fn replay_epoch_no_store_arrivals_preserve_stable_accounting_without_snapshot() 
 /// ownership and pending protection, with no covered ancestor expansion.
 #[test]
 fn replay_epoch_history_worker_preserves_exact_canonical_source() {
+    use super::super::super::context::ARRIVAL_BASE_RESTORES;
+
     let fixture = Fixture::new();
     for pane in ["original-pane", "different-pane"] {
         let before = REPLAY_ARRIVAL_IMPORTS.with(|count| count.get());
+        let before_restores = ARRIVAL_BASE_RESTORES.with(|count| count.get());
         let history = execute_runtime_agent_history_epoch_work(work(&fixture, pane)).unwrap();
         assert_eq!(REPLAY_ARRIVAL_IMPORTS.with(|count| count.get()), before);
+        assert_eq!(
+            ARRIVAL_BASE_RESTORES.with(|count| count.get()),
+            before_restores,
+            "arrival projection must reuse the already checked owner"
+        );
         assert_eq!(history.blocks.len(), 3);
         assert!(history.execution_events.is_empty());
         assert_eq!(

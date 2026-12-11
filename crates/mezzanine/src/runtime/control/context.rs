@@ -18,6 +18,11 @@ use mez_agent::{AGENT_LIST_MAX_CAPABILITIES, TranscriptContextEvent, agent_list_
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static ARRIVAL_BASE_RESTORES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Exact transcript projection plus non-model-visible execution ownership.
 #[derive(Debug, Clone)]
 pub(crate) struct RuntimeAgentTranscriptContext {
@@ -373,13 +378,16 @@ pub(super) fn project_typed_replay_arrivals(
     entries: &[TranscriptEntry],
     accounting: &crate::storage::transcript::ConversationReplaySnapshot,
     snapshot: &crate::storage::transcript::replay_epoch::ReplayEpochSnapshot,
+    fresh_owner: Option<&mez_agent::ReplayEpochContext>,
 ) -> Result<RuntimeAgentTranscriptContext> {
     let mut rendered = runtime_agent_transcript_context_with_ranges_and_mcp_epoch(
         &inputs.pane_id,
         entries,
         &[],
         None,
-        TranscriptMcpProjection::Replay,
+        fresh_owner.map_or(TranscriptMcpProjection::Replay, |owner| {
+            TranscriptMcpProjection::ReplayWithBase(owner.context())
+        }),
         Some(accounting),
         Some(&inputs.pending_entries),
     );
@@ -420,7 +428,13 @@ fn runtime_agent_history_epoch_from_checked_source(
         && let Some(snapshot) = accounting.replay.as_ref()
     {
         let projection = (|| -> Result<(RuntimeContextRecords, Vec<ContextBlock>)> {
-            let rendered = project_typed_replay_arrivals(&inputs, &entries, accounting, snapshot)?;
+            let rendered = project_typed_replay_arrivals(
+                &inputs,
+                &entries,
+                accounting,
+                snapshot,
+                owner.as_ref(),
+            )?;
             let mut records = if let Some(owner) = owner {
                 RuntimeContextRecords::from_restored_replay_snapshot(
                     &inputs.conversation_id,
@@ -456,8 +470,9 @@ fn runtime_agent_history_epoch_from_checked_source(
                     if remaining.len().checked_add(1) != Some(entries.len()) {
                         return Err(error.into());
                     }
-                    let rendered =
-                        project_typed_replay_arrivals(&inputs, &remaining, accounting, snapshot)?;
+                    let rendered = project_typed_replay_arrivals(
+                        &inputs, &remaining, accounting, snapshot, None,
+                    )?;
                     let blocks = records.try_append_replay_arrivals(
                         rendered.blocks,
                         &rendered.records,
@@ -1059,8 +1074,10 @@ pub(super) fn runtime_agent_transcript_audit_context_from_snapshot(
 
 /// Model retirement and immutable audit custody are separate projections.
 #[derive(Clone, Copy)]
-enum TranscriptMcpProjection {
+enum TranscriptMcpProjection<'a> {
     Replay,
+    /// The canonical base already restored from this same checked store read.
+    ReplayWithBase(&'a mez_agent::AgentContext),
     Audit,
 }
 
@@ -1070,7 +1087,7 @@ fn runtime_agent_transcript_context_with_ranges_and_mcp_epoch(
     entries: &[TranscriptEntry],
     ranges: &[crate::storage::transcript::AgentCompactionRange],
     summary_records: Option<&[mez_agent::ContextBlockRecord]>,
-    mcp_projection: TranscriptMcpProjection,
+    mcp_projection: TranscriptMcpProjection<'_>,
     accounting: Option<&crate::storage::transcript::ConversationReplaySnapshot>,
     pending: Option<&crate::runtime::persistence::RuntimePendingTranscriptContext>,
 ) -> RuntimeAgentTranscriptContext {
@@ -1103,17 +1120,24 @@ fn runtime_agent_transcript_context_with_ranges_and_mcp_epoch(
         row_stable_records.push(decoded.stable);
     }
     let latest_mcp_compaction_epoch = match mcp_projection {
-        TranscriptMcpProjection::Replay => transcript_events
-            .iter()
-            .rposition(|event| matches!(event, Some(TranscriptContextEvent::McpCompactionEpoch))),
+        TranscriptMcpProjection::Replay | TranscriptMcpProjection::ReplayWithBase(_) => {
+            transcript_events.iter().rposition(|event| {
+                matches!(event, Some(TranscriptContextEvent::McpCompactionEpoch))
+            })
+        }
         TranscriptMcpProjection::Audit => None,
     };
     let mut latest_execution_group_ordinals = BTreeMap::new();
     let mut execution_groups_with_assistant = BTreeSet::new();
     let mut excluded_execution_groups = BTreeSet::new();
     let mut repaired_execution_groups = BTreeSet::new();
-    if let Some(snapshot) = accounting.and_then(|snapshot| snapshot.replay.as_ref()) {
-        let base = mez_agent::ReplayConversationId::new(snapshot.conversation_id()).and_then(
+    let restored;
+    let base = if let TranscriptMcpProjection::ReplayWithBase(base) = mcp_projection {
+        Some(base)
+    } else if let Some(snapshot) = accounting.and_then(|snapshot| snapshot.replay.as_ref()) {
+        #[cfg(test)]
+        ARRIVAL_BASE_RESTORES.with(|count| count.set(count.get() + 1));
+        restored = mez_agent::ReplayConversationId::new(snapshot.conversation_id()).and_then(
             |conversation| {
                 mez_agent::ReplayEpochContext::from_checkpoint(
                     conversation,
@@ -1122,20 +1146,26 @@ fn runtime_agent_transcript_context_with_ranges_and_mcp_epoch(
                 )
             },
         );
-        match base {
-            Ok(base) => {
-                for event in base.context().chronology() {
-                    if let Some(group) = event.execution_group_id() {
-                        *latest_execution_group_ordinals
-                            .entry(group.clone())
-                            .or_insert(0_u64) += 1;
-                        if event.block().source == ContextSourceKind::TranscriptAssistant {
-                            execution_groups_with_assistant.insert(group.clone());
-                        }
-                    }
+        match &restored {
+            Ok(base) => Some(base.context()),
+            Err(error) => {
+                records.reject_source(&error.clone().into());
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(base) = base {
+        for event in base.chronology() {
+            if let Some(group) = event.execution_group_id() {
+                *latest_execution_group_ordinals
+                    .entry(group.clone())
+                    .or_insert(0_u64) += 1;
+                if event.block().source == ContextSourceKind::TranscriptAssistant {
+                    execution_groups_with_assistant.insert(group.clone());
                 }
             }
-            Err(error) => records.reject_source(&error.into()),
         }
     }
     for (index, event) in transcript_events.iter().enumerate() {
