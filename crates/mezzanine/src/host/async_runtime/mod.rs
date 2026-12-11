@@ -269,6 +269,10 @@ pub use side_effects::{
     build_async_status_pill_side_effect_service, run_async_client_output_flush_service,
 };
 #[cfg(test)]
+pub(crate) use side_effects::{
+    WithheldPersistenceAck, run_persistence_with_withheld_ack_for_tests,
+};
+#[cfg(test)]
 pub use side_effects::{
     run_async_hook_side_effect_service, run_async_host_clipboard_side_effect_service,
     run_async_persistence_side_effect_service, run_async_render_side_effect_service,

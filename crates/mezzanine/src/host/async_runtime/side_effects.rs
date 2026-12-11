@@ -1147,14 +1147,30 @@ where
     .await
 }
 
-/// Hands the first presentation success to the fixture instead of the actor.
 #[cfg(test)]
-pub(super) async fn run_persistence_with_withheld_presentation_ack_for_tests(
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WithheldPersistenceAck {
+    Presentation,
+    Transcript,
+}
+
+/// Hands the first success of the chosen family to the fixture instead of the actor.
+#[cfg(test)]
+pub(crate) async fn run_persistence_with_withheld_ack_for_tests(
     handle: &AsyncRuntimeSessionHandle,
     config: AsyncRuntimeSideEffectServiceConfig,
+    family: WithheldPersistenceAck,
     ack: tokio::sync::oneshot::Sender<PersistenceEvent>,
 ) -> Result<AsyncPersistenceSideEffectServiceReport> {
-    run_ordered_persistence_worker(handle, config, |_, _| false, || true, None, Some(ack)).await
+    run_ordered_persistence_worker(
+        handle,
+        config,
+        |_, _| false,
+        || true,
+        None,
+        Some((family, ack)),
+    )
+    .await
 }
 
 async fn run_ordered_persistence_worker<S, F>(
@@ -1163,7 +1179,10 @@ async fn run_ordered_persistence_worker<S, F>(
     mut should_stop: S,
     mut can_finish: F,
     provider_phase: Option<&super::persistence_retirement::ProviderPhaseCustody>,
-    #[cfg(test)] mut withheld_ack: Option<tokio::sync::oneshot::Sender<PersistenceEvent>>,
+    #[cfg(test)] mut withheld_ack: Option<(
+        WithheldPersistenceAck,
+        tokio::sync::oneshot::Sender<PersistenceEvent>,
+    )>,
 ) -> Result<AsyncPersistenceSideEffectServiceReport>
 where
     S: FnMut(u64, RuntimeLifecycleState) -> bool,
@@ -1558,6 +1577,15 @@ where
                             if let Some(phase) = provider_phase {
                                 phase.observe_saved_sqlite_ack_for_tests(&event).await;
                             }
+                            #[cfg(test)]
+                            if withheld_ack.as_ref().is_some_and(|(family, _)| {
+                                *family == WithheldPersistenceAck::Transcript
+                            }) {
+                                let (_, ack) = withheld_ack.take().unwrap();
+                                ack.send(event)
+                                    .expect("fixture still observing writer result");
+                                continue;
+                            }
                             batch.push(RuntimeEvent::Persistence(event));
                         }
                         Err((error, evidence)) => {
@@ -1702,7 +1730,10 @@ where
                                 bytes,
                             };
                             #[cfg(test)]
-                            let event = if let Some(ack) = withheld_ack.take() {
+                            let event = if withheld_ack.as_ref().is_some_and(|(family, _)| {
+                                *family == WithheldPersistenceAck::Presentation
+                            }) {
+                                let (_, ack) = withheld_ack.take().unwrap();
                                 ack.send(event)
                                     .expect("fixture still observing writer result");
                                 None

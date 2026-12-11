@@ -1282,7 +1282,9 @@ async fn async_recorded_presentation_lost_ack_stays_in_flight_after_record_retir
 }
 
 async fn assert_presentation_lost_ack_stays_in_flight(recorded: bool) {
-    use crate::host::async_runtime::side_effects::run_persistence_with_withheld_presentation_ack_for_tests;
+    use crate::host::async_runtime::side_effects::{
+        WithheldPersistenceAck, run_persistence_with_withheld_ack_for_tests,
+    };
     use crate::runtime::PersistenceEvent;
 
     let root = std::env::temp_dir().join(format!(
@@ -1361,10 +1363,14 @@ async fn assert_presentation_lost_ack_stays_in_flight(recorded: bool) {
         assert_eq!(startup.failed, 0);
         handle.queue_runtime_side_effects(effects).await.unwrap();
         let (send, lost) = tokio::sync::oneshot::channel();
-        let report =
-            run_persistence_with_withheld_presentation_ack_for_tests(&handle, config, send)
-                .await
-                .unwrap();
+        let report = run_persistence_with_withheld_ack_for_tests(
+            &handle,
+            config,
+            WithheldPersistenceAck::Presentation,
+            send,
+        )
+        .await
+        .unwrap();
         assert_eq!((report.drained, report.completed, report.failed), (2, 1, 0));
         assert_eq!((report.submitted_events, report.applied_events), (0, 0));
         let PersistenceEvent::PresentationCompleted {

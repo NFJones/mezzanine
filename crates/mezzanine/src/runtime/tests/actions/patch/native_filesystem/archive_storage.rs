@@ -179,7 +179,50 @@ async fn native_filesystem_physical_archive_requires_real_writer_and_root_join()
     ));
     assert!(producer.transfer_acknowledgement().unwrap().is_none());
 
+    // Let the original physical writer commit and retire its disk receipt,
+    // but keep the real callback outside the actor until recovery requeues it.
+    use crate::host::async_runtime::{
+        WithheldPersistenceAck, run_persistence_with_withheld_ack_for_tests,
+    };
+    let (send, lost) = tokio::sync::oneshot::channel();
+    let report = run_persistence_with_withheld_ack_for_tests(
+        &actor.handle,
+        AsyncRuntimeSideEffectServiceConfig {
+            max_polls: 2,
+            drain_limit: 64,
+            idle_interval: Duration::from_millis(1),
+        },
+        WithheldPersistenceAck::Transcript,
+        send,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.failed, 0);
+    let lost = lost.await.unwrap();
+    assert!(
+        matches!(&lost, PersistenceEvent::TranscriptClaim { outcome, .. }
+        if matches!(outcome.as_ref(), PersistenceEvent::TranscriptCompleted { path: target, bytes, .. }
+            if target == &path && *bytes > 0))
+    );
+    assert_eq!(store.inspect(&conversation).unwrap(), expected_rows);
+    assert!(store.pending_append_receipts().unwrap().is_empty());
+    assert!(producer.transfer_acknowledgement().unwrap().is_none());
+    let committed_bytes = fs::read(&path).unwrap();
+    assert_eq!(actor.handle.recover_claimed_transcripts().await.unwrap(), 1);
+    let mut delayed = RuntimeEventBatch::new();
+    delayed.push(RuntimeEvent::Persistence(lost));
+    assert_eq!(
+        actor
+            .handle
+            .submit_runtime_events(delayed)
+            .await
+            .unwrap()
+            .applied,
+        0
+    );
+
     persist(&actor).await;
+    assert_eq!(fs::read(&path).unwrap(), committed_bytes);
     assert_eq!(store.inspect(&conversation).unwrap(), expected_rows);
     assert!(store.pending_append_receipts().unwrap().is_empty());
     let settled = tokio::time::timeout(Duration::from_secs(5), async {
