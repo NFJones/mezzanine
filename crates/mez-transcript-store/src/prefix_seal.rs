@@ -13,7 +13,7 @@ use super::encoding::{decode_archive_transcript_entry, encode_transcript_entry};
 use crate::error::{Result, TranscriptStoreError};
 use mez_agent::transcript::{TranscriptEntry, validate_conversation_id};
 use sha2::{Digest, Sha256};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
@@ -139,17 +139,13 @@ impl AgentTranscriptStore {
             return Ok(None);
         }
         let path = self.existing_transcript_path_for(&source.conversation_id)?;
-        let file = match File::open(&path) {
+        let file = match Self::open_checked_raw_transcript(&path, OpenOptions::new().read(true)) {
             Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
+            Err(error) if error.io_kind() == Some(std::io::ErrorKind::NotFound) => return Ok(None),
+            Err(error) => return Err(error),
         };
+        self.check_selected_raw_transcript(&source.conversation_id, &path, &file)?;
         let before = file.metadata()?;
-        if !before.is_file() {
-            return Err(TranscriptStoreError::invalid_state(
-                "physical archive source is not a regular file",
-            ));
-        }
         let mut reader = BufReader::new(&file);
         let mut digest = Sha256::new();
         digest.update(b"mez-physical-transcript-prefix-v1\0");
@@ -189,6 +185,7 @@ impl AgentTranscriptStore {
                 "physical archive prefix differs from checked source",
             ));
         }
+        self.check_selected_raw_transcript(&source.conversation_id, &path, &file)?;
         if !unchanged(&before, &file.metadata()?) || !unchanged(&before, &std::fs::metadata(&path)?)
         {
             return Err(TranscriptStoreError::conflict(
@@ -203,6 +200,7 @@ impl AgentTranscriptStore {
         if parent != self.root.as_path() {
             File::open(&self.root)?.sync_all()?;
         }
+        self.check_selected_raw_transcript(&source.conversation_id, &path, &file)?;
         if !unchanged(&before, &file.metadata()?) || !unchanged(&before, &std::fs::metadata(&path)?)
         {
             return Err(TranscriptStoreError::conflict(

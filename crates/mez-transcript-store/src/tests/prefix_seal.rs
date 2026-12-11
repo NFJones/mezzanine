@@ -29,6 +29,31 @@ fn physical_prefix_requires_complete_original_rows() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// Even an exact byte match must not seal a raw archive through an alias.
+#[test]
+fn physical_prefix_refuses_aliased_raw_descriptor() {
+    let root = temp_root("physical-prefix-raw-alias");
+    let store = AgentTranscriptStore::new(&root);
+    let row = entry("physical", 1, TranscriptRole::User);
+    let source = TranscriptPrefixExpectation::capture("physical", [&row]).unwrap();
+    store.append(&row).unwrap();
+    let path = store.transcript_path("physical").unwrap();
+    let alias = root.join("raw-alias");
+    fs::hard_link(&path, &alias).unwrap();
+    let hard_linked = store.seal_transcript_prefix(&source);
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&alias, &path).unwrap();
+    let symlinked = store.seal_transcript_prefix(&source);
+    fs::remove_file(&path).unwrap();
+    fs::rename(alias, &path).unwrap();
+    let restored = store.seal_transcript_prefix(&source);
+    fs::remove_dir_all(root).unwrap();
+
+    assert!(hard_linked.is_err());
+    assert!(symlinked.is_err());
+    assert!(restored.unwrap().is_some());
+}
+
 /// Durable recovery ownership blocks only overlapping source rows, even if
 /// their bytes already exist. Verification neither retires nor replays receipts.
 #[test]

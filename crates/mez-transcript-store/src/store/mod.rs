@@ -3715,7 +3715,10 @@ impl AgentTranscriptStore {
 
     /// Opens and checks the descriptor used for raw append or durability repair.
     /// This does not pin parent paths or establish ownership across opens.
-    fn open_checked_raw_transcript(path: &Path, options: &mut OpenOptions) -> Result<std_fs::File> {
+    pub(super) fn open_checked_raw_transcript(
+        path: &Path,
+        options: &mut OpenOptions,
+    ) -> Result<std_fs::File> {
         let file = match options
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)
@@ -3744,7 +3747,7 @@ impl AgentTranscriptStore {
     /// Refuses a visible path change without switching the file used for I/O.
     /// The conversation lease excludes cooperating writers; this check is not
     /// a lease on the parent namespace or a fence against later replacement.
-    fn check_selected_raw_transcript(
+    pub(super) fn check_selected_raw_transcript(
         &self,
         conversation_id: &str,
         path: &Path,
