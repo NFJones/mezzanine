@@ -706,12 +706,23 @@ impl RuntimeSessionService {
         // failures. Default targets retain their existing behavior: this pin
         // covers only an already resolved explicit target, not active fallback.
         let observe_original = admitted;
-        let observations = observe_original.then(|| {
+        let mut observations = observe_original.then(|| {
             self.begin_completion_scopes_for_panes(
                 &[descriptor.pane_id.as_str()].into_iter().collect(),
                 crate::runtime::agent::CompletionScope::PaneRemoval,
             )
         });
+        if let Some(observations) = observations.as_mut() {
+            self.observe_pane_close_publication(observations);
+        }
+        let editor_owned = self.external_editor_session_is_active(descriptor.pane_id.as_str());
+        let adapter_owned_at_entry =
+            self.pane_process_is_adapter_owned(descriptor.pane_id.as_str());
+        let original_conversation = self
+            .agent_shell_store()
+            .get(descriptor.pane_id.as_str())
+            .map(|shell| shell.session_id.clone());
+        let mut removed_target = false;
         let result = (|| {
             #[cfg(test)]
             if observe_original
@@ -726,6 +737,11 @@ impl RuntimeSessionService {
                     origin,
                 )?;
             }
+            let release_binding_unchanged = original_conversation.as_deref().is_some_and(|id| {
+                self.agent_shell_store()
+                    .get(descriptor.pane_id.as_str())
+                    .is_some_and(|shell| shell.session_id == id)
+            });
             let transition = if let Some(primary_client_id) = primary_client_id {
                 self.session.kill_pane_with_effects(
                     primary_client_id,
@@ -741,9 +757,27 @@ impl RuntimeSessionService {
                 // Membership is already committed, even if later process teardown
                 // fails. Repair presentation without replaying the close effects.
                 self.refresh_subagent_window_names_after_pane_removal()?;
-                let _ = self.stop_active_pane_pipe(pane.id.as_str());
+                let pipe_settled = match self.stop_active_pane_pipe(pane.id.as_str()) {
+                    // Command stop drops the sender, not a worker join receipt.
+                    Ok(pipe) => pipe.mode == "file" && pipe.failure.is_none(),
+                    Err(error) => error.kind() == crate::error::MezErrorKind::NotFound,
+                };
+                // Adapter termination is only queued here; this close does not
+                // carry a receipt proving the process has retired.
+                let adapter_owned = self.pane_process_is_adapter_owned(&pane_id);
+                let editor_active = self.external_editor_session_is_active(&pane_id);
+                if let Some(observations) = observations.as_mut() {
+                    self.observe_pane_close_publication(observations);
+                }
                 let terminated = usize::from(self.terminate_runtime_pane_process(&pane_id, force)?);
                 self.cleanup_removed_pane_runtime_state_with_origin(&pane_id, origin)?;
+                removed_target = pane_id == descriptor.pane_id.as_str()
+                    && release_binding_unchanged
+                    && pipe_settled
+                    && !editor_owned
+                    && !editor_active
+                    && !adapter_owned_at_entry
+                    && !adapter_owned;
                 terminated
             } else {
                 0
@@ -769,7 +803,12 @@ impl RuntimeSessionService {
             ))
         })();
         match observations {
-            Some(observations) => self.end_completion_scopes(observations, "pane_close", result),
+            Some(observations) => self.end_completion_scopes_after_pane_close(
+                observations,
+                descriptor.pane_id.as_str(),
+                original_conversation.as_deref().filter(|_| removed_target),
+                result,
+            ),
             None => result,
         }
     }

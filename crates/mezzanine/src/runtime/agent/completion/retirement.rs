@@ -88,6 +88,8 @@ struct CompletionScopeOwner {
     installed: CompletionScope,
     /// Only the frame that installed retention may clear it at lexical close.
     owns_scope: bool,
+    /// Pane cleanup may erase queued output without settling it.
+    close_publication_pending: bool,
 }
 
 impl CompletionScopeOwner {
@@ -280,7 +282,7 @@ impl RuntimeSessionService {
     /// Arms one inert failure at an admitted caller or cleanup-helper entry.
     /// This is absent in production and cannot grant cleanup authority.
     #[cfg(test)]
-    pub(in crate::runtime) fn fail_pane_retention_entry_for_tests(
+    pub(crate) fn fail_pane_retention_entry_for_tests(
         &mut self,
         stage: &'static str,
         error: MezError,
@@ -2181,9 +2183,64 @@ impl RuntimeSessionService {
         stage: &'static str,
         result: Result<T>,
     ) -> Result<T> {
+        self.end_completion_scopes_inner(observations, stage, result, None)
+    }
+
+    /// Remember required output before destructive pane cleanup. Absence
+    /// after teardown cannot turn a previously pending publication into proof.
+    pub(in crate::runtime) fn observe_pane_close_publication(
+        &self,
+        observations: &mut CompletionScopeSet,
+    ) {
+        for observation in &mut observations.0 {
+            if let Some(owner) = observation.owner.as_mut()
+                && owner.owns_scope
+                && self
+                    .agent
+                    .completion_settlements
+                    .groups
+                    .get(&owner.turn.turn_id)
+                    .is_some_and(|group| owner.matches(group))
+            {
+                owner.close_publication_pending |=
+                    self.completion_settlement_publication_pending(&owner.turn.turn_id);
+            }
+        }
+    }
+
+    /// Only the outer close caller can supply successful teardown of the
+    /// selected pane and its pre-close binding. Inner cleanup cannot release
+    /// a failed owner before resize, lifecycle publication and scope settlement.
+    pub(in crate::runtime) fn end_completion_scopes_after_pane_close<T>(
+        &mut self,
+        observations: CompletionScopeSet,
+        pane_id: &str,
+        original_conversation: Option<&str>,
+        result: Result<T>,
+    ) -> Result<T> {
+        let removed = original_conversation.filter(|_| {
+            self.find_pane_descriptor(pane_id).is_none()
+                && self.agent_shell_store().get(pane_id).is_none()
+        });
+        self.end_completion_scopes_inner(
+            observations,
+            "pane_close",
+            result,
+            removed.map(|conversation| (pane_id, conversation)),
+        )
+    }
+
+    fn end_completion_scopes_inner<T>(
+        &mut self,
+        observations: CompletionScopeSet,
+        stage: &'static str,
+        result: Result<T>,
+        removed: Option<(&str, &str)>,
+    ) -> Result<T> {
         let operation_error = result.as_ref().err().cloned();
         let mut required_failure = None;
         let mut mismatch = None;
+        let mut releases = Vec::new();
         for observation in observations.0 {
             if operation_error.is_none() && required_failure.is_none() {
                 required_failure = observation.owner.as_ref().and_then(|owner| {
@@ -2195,6 +2252,23 @@ impl RuntimeSessionService {
                         .and_then(|group| group.pane_scope_failure())
                         .cloned()
                 });
+            }
+            if operation_error.is_none()
+                && let Some((pane_id, conversation)) = removed
+                && let Some(owner) = &observation.owner
+                && owner.owns_scope
+                && !owner.close_publication_pending
+                && owner.installed == CompletionScope::PaneRemoval
+                && owner.turn.pane_id == pane_id
+                && owner.turn.conversation_id == conversation
+                && self
+                    .agent
+                    .completion_settlements
+                    .groups
+                    .get(&owner.turn.turn_id)
+                    .is_some_and(|group| owner.matches(group))
+            {
+                releases.push((owner.turn.turn_id.clone(), owner.identity.clone()));
             }
             let own_result = operation_error.clone().map_or(Ok(()), Err);
             if let Err(error) = self.end_completion_scope(observation, stage, false, own_result)
@@ -2208,9 +2282,96 @@ impl RuntimeSessionService {
             Err(error) => Err(error),
             Ok(value) => match required_failure.or(mismatch) {
                 Some(error) => Err(error),
-                None => Ok(value),
+                None => {
+                    for (turn_id, identity) in releases {
+                        self.release_closed_runtime_only_pressure(&turn_id, &identity);
+                    }
+                    Ok(value)
+                }
             },
         }
+    }
+
+    /// Retires only the quiescent no-save owner. The historical pressure cause
+    /// is not a receipt and must not clear any independent admission failure.
+    fn release_closed_runtime_only_pressure(
+        &mut self,
+        turn_id: &str,
+        identity: &std::sync::Arc<()>,
+    ) {
+        let settlements = &self.agent.completion_settlements;
+        let Some(group) = settlements.groups.get(turn_id) else {
+            return;
+        };
+        if !std::sync::Arc::ptr_eq(identity, &group.identity)
+            || group.scope.is_some()
+            || !matches!(group.transcript, CompletionTranscriptTarget::NoPersistencePolicy(CompletionNoPersistencePolicy::RuntimeOnly))
+            || group.handoff.is_some()
+            || group.original_loop_role.is_some()
+            || !group.paint_revoked
+            || group.pending_settlement.is_some()
+            || group.failure_audit.is_some()
+            || group.publication_failure.is_some()
+            || !group.secondary_failures.is_empty()
+            || !group.primary_failure.as_ref().is_some_and(|failure| failure.stage == "provider_handoff_rejected")
+            || !group.provider_handoff.as_ref().is_some_and(|owner| {
+                owner.local_pressure_settled
+                    && owner.source_frozen
+                    && !owner.context_consumers_open
+                    && owner.settlement == CompletionMilestone::Accepted
+                    && owner.task_disposition == Some(crate::runtime::agent::TerminalResultDisposition::Delivered)
+            })
+            || group.task_result != CompletionMilestone::Accepted
+            || group.scheduler != CompletionMilestone::Accepted
+            || !self.agent_turn_ledger().turn(turn_id).is_some_and(|turn| {
+                turn.state == AgentTurnState::Failed
+                    && turn.pane_id == group.turn.pane_id
+                    && turn.agent_id == group.turn.agent_id
+                    && turn.conversation_id == group.turn.conversation_id
+            })
+            || self.agent_provider_task_is_owned(turn_id)
+            || self.agent_turn_executions().contains_key(turn_id)
+            || self.agent_turn_contexts().contains_key(turn_id)
+            || self.parent_has_pending_joined_tasks(turn_id)
+            || settlements.joined_sources.keys().any(|(turn, _)| turn == turn_id)
+            || settlements.message_continuations.contains_key(turn_id)
+            || self.message_completion_pending(turn_id)
+            || self.completion_settlement_publication_pending(turn_id)
+            || settlements.native.values().any(|receipt| receipt.owner.turn_id == turn_id)
+            || settlements.external.values().any(|receipt| {
+                receipt.owner.turn_id == turn_id && (receipt.owner.group != group.group
+                    || receipt.phase != ExternalCompletionPhase::PublicationAccepted
+                    || receipt.raw.is_some()
+                    || receipt.failure.is_some()
+                    || receipt.publication_failure.is_some()
+                    || receipt.detached_stdio_failure.is_some()
+                    || receipt.budget_custody.is_some()
+                    || receipt.staged_budget_claim
+                    || receipt.detached_budget_external
+                    || receipt.detached_archive.is_some()
+                    || receipt.detached_archive_witness.is_some())
+            })
+            || !group.failed_backing.as_ref().is_some_and(|backing| {
+                backing.execution.as_ref().is_some()
+                    && backing.context.as_ref().is_some_and(|context| {
+                        !context.execution_group_is_pending(&group.group)
+                    })
+                    && matches!(&backing.pending_native, CompletionCapture::Captured(work) if work.is_empty())
+                    && matches!(&backing.patch_states, CompletionCapture::Captured(work) if work.is_empty())
+                    && matches!(&backing.patch_phases, CompletionCapture::Captured(work) if work.is_empty())
+            })
+        {
+            return;
+        }
+        self.agent
+            .completion_settlements
+            .external
+            .retain(|_, receipt| receipt.owner.turn_id != turn_id);
+        self.agent
+            .completion_settlements
+            .messages
+            .retain(|_, receipt| receipt.owner.turn_id != turn_id);
+        self.agent.completion_settlements.groups.remove(turn_id);
     }
 
     /// Begins an outer retention boundary only after its caller validated the
@@ -2232,6 +2393,7 @@ impl RuntimeSessionService {
                 group: group.group.clone(),
                 installed,
                 owns_scope,
+                close_publication_pending: false,
             }),
         }
     }

@@ -278,10 +278,7 @@ impl RuntimeSessionService {
 
     /// Finds immutable ordered components belonging to the original group, not
     /// replacement-pane logs or a manufactured installation acknowledgement.
-    pub(in crate::runtime::agent) fn completion_settlement_publication_pending(
-        &self,
-        turn_id: &str,
-    ) -> bool {
+    pub(crate) fn completion_settlement_publication_pending(&self, turn_id: &str) -> bool {
         // Filesystem source/storage/producer ownership also holds ordinary
         // terminal settlement, even when all optional paint already installed.
         if self.filesystem_completion_pending(turn_id) {

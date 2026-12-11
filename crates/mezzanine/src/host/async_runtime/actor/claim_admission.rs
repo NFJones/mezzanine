@@ -600,8 +600,17 @@ mod tests {
             .agent_shell_store_mut()
             .enter_or_resume("%1")
             .unwrap();
-        if fault == Some("pressure_ceiling") {
-            Box::pin(check_pressure_ceiling(service, &primary)).await;
+        if matches!(
+            fault,
+            Some(
+                "pressure_ceiling"
+                    | "pressure_pane_close"
+                    | "pressure_pane_cleanup_failure"
+                    | "pressure_pane_pending_output"
+                    | "pressure_pane_command_pipe"
+            )
+        ) {
+            Box::pin(check_pressure_ceiling(service, &primary, fault.unwrap())).await;
             return;
         }
         let (turn, agent, group, original_execution, original_context, parent_cid) = Box::pin(
@@ -1493,19 +1502,60 @@ mod tests {
         .await;
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn provider_post_lease_pressure_releases_runtime_only_backing_after_pane_close() {
+        Box::pin(run_completion_handoff(
+            false,
+            Some("pressure_pane_close"),
+            HandoffSource::RuntimeOnly,
+        ))
+        .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn provider_post_lease_pressure_keeps_backing_after_pane_cleanup_failure() {
+        Box::pin(run_completion_handoff(
+            false,
+            Some("pressure_pane_cleanup_failure"),
+            HandoffSource::RuntimeOnly,
+        ))
+        .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn provider_post_lease_pressure_keeps_backing_with_pending_output_at_close() {
+        Box::pin(run_completion_handoff(
+            false,
+            Some("pressure_pane_pending_output"),
+            HandoffSource::RuntimeOnly,
+        ))
+        .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn provider_post_lease_pressure_keeps_backing_with_command_pipe_at_close() {
+        Box::pin(run_completion_handoff(
+            false,
+            Some("pressure_pane_command_pipe"),
+            HandoffSource::RuntimeOnly,
+        ))
+        .await;
+    }
+
     /// Each refusal owns a distinct original execution and crosses the real
     /// preparation, lease, and claim boundaries. Drain progress returns queue
     /// space between turns, but is not permission to evict refusal backing.
     async fn check_pressure_ceiling(
         service: RuntimeSessionService,
         primary: &mez_core::ids::ClientId,
+        mode: &str,
     ) {
         use super::super::AsyncRuntimeRequest;
 
         let (_, mut actor) =
             AsyncRuntimeSessionActor::new(service, AsyncRuntimeActorConfig::default()).unwrap();
         let mut retained = Vec::new();
-        for generation in 1..=17 {
+        for generation in 1..=if mode == "pressure_ceiling" { 17 } else { 1 } {
             let (turn, agent, group, execution, context, _) =
                 Box::pin(prepare_completion_handoff_source(
                     &mut actor.service,
@@ -1614,6 +1664,108 @@ mod tests {
                     .message()
                     .starts_with(SIDE_EFFECT_QUEUE_FULL_PREFIX)
             );
+            if mode == "pressure_pane_cleanup_failure" {
+                let failure = MezError::conflict("fixture cleanup refused after layout removal");
+                actor
+                    .service
+                    .fail_pane_retention_entry_for_tests("pane_cleanup", failure.clone());
+                let params = r#"{"target":{"pane_id":"%1"},"force":true}"#;
+                let actual = actor
+                    .service
+                    .dispatch_runtime_pane_close(primary, params)
+                    .unwrap_err();
+                assert_eq!(actual.kind(), failure.kind());
+                assert_eq!(actual.message(), failure.message());
+                // Another close finds no layout target; it is not authority to
+                // replay cleanup or release the original refusal backing.
+                let missing = actor
+                    .service
+                    .dispatch_runtime_pane_close(primary, params)
+                    .unwrap_err();
+                assert_eq!(missing.kind(), crate::error::MezErrorKind::NotFound);
+                let (kept, kept_context, cause) = actor
+                    .service
+                    .original_completion_source_for_tests(&turn, &group)
+                    .unwrap();
+                assert_eq!(kept, execution);
+                assert_eq!(kept_context, backing);
+                assert!(
+                    cause
+                        .unwrap()
+                        .message()
+                        .starts_with(SIDE_EFFECT_QUEUE_FULL_PREFIX)
+                );
+                assert!(actor.service.ensure_completion_admission_open().is_err());
+            } else if matches!(
+                mode,
+                "pressure_pane_close"
+                    | "pressure_pane_pending_output"
+                    | "pressure_pane_command_pipe"
+            ) {
+                let pending_output = mode == "pressure_pane_pending_output";
+                let command_pipe = mode == "pressure_pane_command_pipe";
+                if command_pipe {
+                    actor
+                        .service
+                        .start_command_pane_pipe("%1".into(), "cat >/dev/null".into())
+                        .unwrap();
+                }
+                if pending_output {
+                    let action = &execution.response.action_batch.as_ref().unwrap().actions[0];
+                    actor
+                        .service
+                        .queue_ordered_provider_transaction_command(
+                            "%1",
+                            &execution,
+                            action,
+                            "queued fixture output",
+                            "close-control",
+                        )
+                        .unwrap();
+                    assert!(
+                        actor
+                            .service
+                            .completion_settlement_publication_pending(&turn)
+                    );
+                }
+                let result = actor
+                    .service
+                    .dispatch_runtime_pane_close(
+                        primary,
+                        r#"{"target":{"pane_id":"%1"},"force":true}"#,
+                    )
+                    .unwrap();
+                let result: serde_json::Value = serde_json::from_str(&result).unwrap();
+                assert_eq!(result["closed"], true);
+                assert_eq!(result["session_empty"], true);
+                assert!(actor.service.agent_shell_store().get("%1").is_none());
+                assert!(actor.service.ensure_completion_admission_open().is_ok());
+                assert!(
+                    !actor
+                        .service
+                        .completion_settlement_publication_pending(&turn)
+                );
+                let retained = actor
+                    .service
+                    .original_completion_source_for_tests(&turn, &group);
+                if pending_output || command_pipe {
+                    let (kept, kept_context, cause) =
+                        retained.expect("close is not a publication or worker completion receipt");
+                    assert_eq!(kept, execution);
+                    assert_eq!(kept_context, backing);
+                    assert!(
+                        cause
+                            .unwrap()
+                            .message()
+                            .starts_with(SIDE_EFFECT_QUEUE_FULL_PREFIX)
+                    );
+                } else {
+                    assert!(
+                        retained.is_none(),
+                        "successful outer close must release the original no-save backing"
+                    );
+                }
+            }
         }
     }
 
