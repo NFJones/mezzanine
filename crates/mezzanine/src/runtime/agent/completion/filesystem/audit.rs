@@ -362,6 +362,11 @@ impl RuntimeSessionService {
         } else {
             self.retain_native_filesystem_outcome(attempt, joined)?;
         }
+        if let Some(error) = self.retained_filesystem_archive_append_refusal(attempt) {
+            return Ok(NativeFilesystemProjection::RetainedArchiveAppendRefusal(
+                error,
+            ));
+        }
         match self.project_native_filesystem_completion(attempt) {
             Ok(advanced) => Ok(NativeFilesystemProjection::Advanced(advanced)),
             Err(error)

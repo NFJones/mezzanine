@@ -96,6 +96,96 @@ impl NativeFilesystemArchiveAcceptance {
 }
 
 impl RuntimeSessionService {
+    /// Adopts only the authenticated writer's verified overlap refusal for a
+    /// single live native archive owner. Keep the checked source, writer claim,
+    /// and any registered verifier as separate unresolved custody.
+    pub(in crate::runtime) fn retain_native_filesystem_archive_append_refusal(
+        &mut self,
+        store: &crate::storage::transcript::AgentTranscriptStore,
+        path: &std::path::Path,
+        batch: &crate::storage::transcript::TranscriptAppendBatch,
+        error: MezError,
+    ) -> bool {
+        let Some(source) = self
+            .persistence
+            .checked_source_for_transcript_append(store, path, batch)
+        else {
+            return false;
+        };
+        if !source.accepted() || source.append_settled() {
+            return false;
+        }
+        let settlements = &self.agent.completion_settlements;
+        let mut owners = settlements.filesystem.iter().filter(|(key, owner)| {
+            settlements.groups.get(&key.0).is_some_and(|group| {
+                group.group == owner.owner.group
+                    && group
+                        .handoff
+                        .as_ref()
+                        .and_then(|handoff| handoff.witness.as_ref())
+                        .is_some_and(|witness| witness.checked_source() == &source)
+            })
+        });
+        let Some((key, owner)) = owners.next() else {
+            return false;
+        };
+        if owners.next().is_some() || owner.failure.is_some() || owner.archive_storage.is_some() {
+            return false;
+        }
+        let group = &settlements.groups[&key.0];
+        let ready = owner.phase == FilesystemCompletionPhase::PublicationAccepted
+            || (group.paint_revoked
+                && matches!(
+                    owner.phase,
+                    FilesystemCompletionPhase::AuditNotRequired
+                        | FilesystemCompletionPhase::AuditPhysicalAccepted
+                        | FilesystemCompletionPhase::PublicationHeld
+                ));
+        let occurrence = (key.1.clone(), key.2.clone());
+        if !ready
+            || group.primary_failure.is_some()
+            || !group.issued.contains(&occurrence)
+            || !group.context_committed.contains(&occurrence)
+            || !self
+                .retained_native_filesystem_producer(&owner.attempt)
+                .is_some_and(|producer| {
+                    producer.joined_outcome().is_some_and(|joined| {
+                        self.retained_native_filesystem_outcome(&owner.attempt)
+                            .is_some_and(|retained| Arc::ptr_eq(&joined, &retained))
+                    })
+                })
+        {
+            return false;
+        }
+        let key = key.clone();
+        let Some(owner) = self.agent.completion_settlements.filesystem.get_mut(&key) else {
+            return false;
+        };
+        owner.failure = Some(Box::new(error.clone()));
+        self.record_local_filesystem_archive_append_refusal(&key, &error);
+        true
+    }
+
+    /// The joined projection has already authenticated this producer and its
+    /// retained raw result. Only the actor's recorded refusal can park it.
+    pub(super) fn retained_filesystem_archive_append_refusal(
+        &self,
+        attempt: &NativeFilesystemAttempt,
+    ) -> Option<MezError> {
+        let key = self.filesystem_completion_key(attempt).ok()?;
+        let settlements = &self.agent.completion_settlements;
+        let owner = settlements.filesystem.get(&key)?;
+        let failure = settlements.groups.get(&key.0)?.primary_failure.as_ref()?;
+        if failure.stage == "filesystem_archive_append_refused"
+            && failure.action_id.as_deref() == Some(key.1.as_str())
+            && failure.attempt.as_deref() == Some(key.2.as_str())
+        {
+            owner.failure.as_deref().cloned()
+        } else {
+            None
+        }
+    }
+
     /// Retains original source in the existing candidate owner, then observes
     /// only actual checked acceptance. Pending work remains owned and returns
     /// None. This cannot perform inline archive I/O on the serialized actor.

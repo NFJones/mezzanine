@@ -2006,7 +2006,8 @@ impl AsyncRuntimeSessionHandle {
         {
             NativeFilesystemProjection::Advanced(source) => Ok(source),
             NativeFilesystemProjection::RetainedAuditFailure(error)
-            | NativeFilesystemProjection::RetainedHookDiagnosticRefusal(error) => Err(error),
+            | NativeFilesystemProjection::RetainedHookDiagnosticRefusal(error)
+            | NativeFilesystemProjection::RetainedArchiveAppendRefusal(error) => Err(error),
         }
     }
 
@@ -2108,7 +2109,8 @@ impl AsyncRuntimeSessionHandle {
         {
             NativeFilesystemProjection::Advanced(advanced) => Ok(advanced),
             NativeFilesystemProjection::RetainedAuditFailure(error)
-            | NativeFilesystemProjection::RetainedHookDiagnosticRefusal(error) => Err(error),
+            | NativeFilesystemProjection::RetainedHookDiagnosticRefusal(error)
+            | NativeFilesystemProjection::RetainedArchiveAppendRefusal(error) => Err(error),
         }
     }
 

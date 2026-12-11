@@ -45,4 +45,6 @@ pub(crate) enum NativeFilesystemProjection<T = bool> {
     /// A committed patch's non-executable hook diagnostic was refused before
     /// append. The required hook gate is still failed, not accepted.
     RetainedHookDiagnosticRefusal(crate::MezError),
+    /// Verified append refusal retained against the original joined producer.
+    RetainedArchiveAppendRefusal(crate::MezError),
 }

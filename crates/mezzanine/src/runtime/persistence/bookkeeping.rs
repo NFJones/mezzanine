@@ -320,6 +320,37 @@ impl RuntimePersistenceComponent {
         })
     }
 
+    /// Looks up a live append only after actor authentication. A checked
+    /// candidate can own the proposal directly or through the ordinary receipt.
+    pub(in crate::runtime) fn checked_source_for_transcript_append(
+        &self,
+        store: &AgentTranscriptStore,
+        path: &Path,
+        batch: &TranscriptAppendBatch,
+    ) -> Option<RuntimeCompletionCheckedSource> {
+        let mut sources = self
+            .completion_appends
+            .iter()
+            .filter(|receipt| {
+                receipt.path == path
+                    && receipt.store.shares_handle_identity(store)
+                    && receipt.batch.shares_ordinary_proposal(batch)
+            })
+            .filter_map(|receipt| receipt.source.as_ref())
+            .chain(self.bookkeeping_candidates.iter().filter_map(|candidate| {
+                let (owner, proposal) = candidate.terminal_append_proposal()?;
+                (owner.shares_handle_identity(store)
+                    && proposal.shares_ordinary_proposal(batch)
+                    && owner
+                        .transcript_path(batch.conversation_id())
+                        .is_ok_and(|owned| owned == path))
+                .then_some(candidate.checked_source.as_ref())
+                .flatten()
+            }));
+        let source = sources.next()?;
+        sources.all(|other| other == source).then(|| source.clone())
+    }
+
     /// Iterates original attribution across checked reads and actual appends.
     pub(crate) fn required_terminal_archive_roots(
         &self,

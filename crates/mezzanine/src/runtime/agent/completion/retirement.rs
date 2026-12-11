@@ -730,6 +730,23 @@ impl RuntimeSessionService {
         );
     }
 
+    /// Retains a qualified append refusal without releasing the append or
+    /// inhibiting unrelated session admission.
+    pub(super) fn record_local_filesystem_archive_append_refusal(
+        &mut self,
+        key: &super::ExternalCompletionKey,
+        error: &MezError,
+    ) {
+        self.record_required_failure(
+            &key.0,
+            "filesystem_archive_append_refused",
+            Some(&key.1),
+            Some(&key.2),
+            error,
+            true,
+        );
+    }
+
     fn record_required_failure(
         &mut self,
         turn_id: &str,
@@ -737,7 +754,7 @@ impl RuntimeSessionService {
         action_id: Option<&str>,
         attempt: Option<&str>,
         error: &MezError,
-        local_archive_mismatch: bool,
+        local_archive_failure: bool,
     ) {
         // Positive no-dispatch provenance owns required settlement failures too.
         // It must not be inserted into `issued`, which certifies dispatch.
@@ -795,7 +812,7 @@ impl RuntimeSessionService {
         if let Some(handoff) = group.handoff.as_mut() {
             handoff.witness = None;
         }
-        if reserved_pressure || local_archive_mismatch {
+        if reserved_pressure || local_archive_failure {
             return;
         }
         let settlements = &mut self.agent.completion_settlements;

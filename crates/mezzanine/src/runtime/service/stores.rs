@@ -205,6 +205,7 @@ impl RuntimeSessionService {
         let mut queued_metadata_retry = false;
         let mut redispatch_presentation_resizes = false;
         let mut render_overlay = true;
+        let mut retained_archive_refusal = false;
         let payload = match event {
             crate::runtime::PersistenceEvent::ReplayEpochCompleted { completion } => {
                 return self.apply_replay_epoch_completion(completion);
@@ -266,6 +267,14 @@ impl RuntimeSessionService {
                 // the worker-owned rows for checked logical replay; only a
                 // verified completion can retire their visibility.
                 if !retryable {
+                    if let Some(store) = transcript_store
+                        && prior_raw_possible == Some(false)
+                        && evidence == Some(crate::runtime::TranscriptWriteFailureEvidence::VerifiedReceiptOverlapMismatch)
+                    {
+                        retained_archive_refusal = self.retain_native_filesystem_archive_append_refusal(
+                            store, &path, &entries, MezError::conflict(&error),
+                        );
+                    }
                     self.persistence.fail_terminal_bookkeeping_append(
                         &path,
                         &entries,
@@ -669,7 +678,8 @@ impl RuntimeSessionService {
         // A completed transcript write is already durable. Diagnostic delivery
         // must not strand its actor-owned receipt when the event log rejects a
         // payload (for example because its configured byte limit is small).
-        if completed_transcript.is_some() || completed_initial.is_some() {
+        if completed_transcript.is_some() || completed_initial.is_some() || retained_archive_refusal
+        {
             let _ = self.append_runtime_diagnostic_event(payload);
         } else {
             self.append_runtime_diagnostic_event(payload)?;

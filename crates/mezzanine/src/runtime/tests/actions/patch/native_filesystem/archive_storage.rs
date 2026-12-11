@@ -342,6 +342,92 @@ async fn native_filesystem_physical_archive_mismatch_is_retained_locally() {
     assert_eq!(fs::read(path).unwrap(), changed.as_bytes());
 }
 
+/// The real writer can refuse an admitted receipt on a qualified overlap.
+/// Its failure is not a verifier result, a disk ACK, or permission to retry.
+#[tokio::test(flavor = "current_thread")]
+async fn native_filesystem_writer_overlap_refusal_retains_original_owner() {
+    use crate::host::async_runtime::native_filesystem::JoinedFilesystemSettlement;
+
+    let mut fixture = Fixture::with_transcript_store("archive");
+    let store = fixture.service.agent_transcript_store().unwrap().clone();
+    let conversation = fixture.turn.conversation_id.clone();
+    let path = store.transcript_path(&conversation).unwrap();
+    fixture.service.persistence.enable_transcript_adapter();
+    let attempt = fixture.queue();
+    let producer = NativeFilesystemProducer::new(attempt.clone());
+    let actor = ActorFixture::new(fixture);
+    assert!(
+        claim_and_start_native_filesystem_producer(actor.handle.clone(), &producer)
+            .await
+            .unwrap()
+    );
+    let source = checked(&actor, &producer).await;
+    let receipt = producer.register_archive_worker(&source).unwrap().unwrap();
+    assert!(receipt.observe().await.unwrap().is_none());
+    let pending = store.pending_append_receipts().unwrap();
+    assert_eq!(pending.len(), 1);
+    let mut rows = read_archive_bytes_if_present(&path)
+        .map_or_else(Vec::new, |_| store.inspect(&conversation).unwrap());
+    let prefix_len = rows.len();
+    rows.extend(pending[0].iter().cloned());
+    rows[prefix_len].created_at_unix_seconds ^= 1;
+    let changed = rows
+        .iter()
+        .map(|row| {
+            format!(
+                "{}\n",
+                mez_transcript_store::encode_transcript_entry(row).unwrap()
+            )
+        })
+        .collect::<String>();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, &changed).unwrap();
+
+    let report = run_async_persistence_side_effect_service(
+        &actor.handle,
+        AsyncRuntimeSideEffectServiceConfig {
+            max_polls: 2,
+            drain_limit: 64,
+            idle_interval: Duration::from_millis(1),
+        },
+        |_, _| false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.failed, 1);
+    for _ in 0..2 {
+        let Ok(JoinedFilesystemSettlement::RetainedArchiveAppendRefusal(error)) =
+            observe_joined_filesystem_settlement(&actor.handle, &producer).await
+        else {
+            panic!("expected the exact joined writer refusal");
+        };
+        assert_eq!(
+            error.message(),
+            "transcript receipt conflicts with durable contents"
+        );
+    }
+    assert!(!receipt.observed().unwrap().unwrap());
+    assert!(producer.transfer_acknowledgement().unwrap().is_none());
+    assert_eq!(store.pending_append_receipts().unwrap(), pending);
+    assert_eq!(fs::read(path).unwrap(), changed.as_bytes());
+    assert_eq!(actor.handle.recover_claimed_transcripts().await.unwrap(), 0);
+    let fixture = actor.finish().await;
+    assert!(!fixture.service.completion_admission_is_inhibited());
+    assert!(
+        fixture
+            .service
+            .ensure_completion_required_gates_ready(&fixture.turn.turn_id)
+            .is_err()
+    );
+    assert!(Arc::ptr_eq(
+        &producer.joined_outcome().unwrap(),
+        &fixture
+            .service
+            .retained_native_filesystem_outcome(&attempt)
+            .unwrap()
+    ));
+}
+
 /// Corrupting the real original RAW prefix after ordinary persistence fails the
 /// genuine verifier. Repeated observers retain the first failure and original
 /// raw effect instead of minting storage acceptance or replaying the mutation.

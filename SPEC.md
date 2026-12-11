@@ -14371,6 +14371,15 @@ unrelated admission, and MUST NOT acknowledge storage or producer transfer.
 Missing rows, unsettled receipts, verifier join errors, and unqualified storage
 errors MUST NOT be treated as this mismatch.
 
+The same local retention rule applies when the authenticated original writer's
+first store call refuses an admitted ordinary receipt because a complete,
+descriptor-qualified RAW overlap contains a different row. The actor MUST bind
+the writer's live attempt, store, and immutable proposal to the exact checked
+source and original joined producer before retaining the refusal. An earlier
+dispatch with possible RAW effects, a later retry's error, or a claim ID alone
+MUST NOT establish this disposition. The refused write and any admitted receipt
+remain owned; verifier Waiting is not storage acceptance or a transfer ACK.
+
 Supervised persistence MUST retain its actual ordered-writer task and observed
 join result outside abortable service wrappers. Before wrappers can first poll,
 the supervisor MUST bind dependencies by actual actor admission identity and

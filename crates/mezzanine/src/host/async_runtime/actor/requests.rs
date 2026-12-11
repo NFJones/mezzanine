@@ -4478,6 +4478,11 @@ impl AsyncRuntimeSessionActor {
                                     ),
                                 );
                             }
+                            NativeFilesystemProjection::RetainedArchiveAppendRefusal(error) => {
+                                return Ok(
+                                    NativeFilesystemProjection::RetainedArchiveAppendRefusal(error),
+                                );
+                            }
                         }
                     }
                     // No audit callback can install a new failure between

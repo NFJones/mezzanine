@@ -79,7 +79,8 @@ pub(crate) async fn project_joined_native_filesystem_facts(
     {
         NativeFilesystemProjection::Advanced(_) => Ok(Some(outcome)),
         NativeFilesystemProjection::RetainedAuditFailure(error)
-        | NativeFilesystemProjection::RetainedHookDiagnosticRefusal(error) => Err(error),
+        | NativeFilesystemProjection::RetainedHookDiagnosticRefusal(error)
+        | NativeFilesystemProjection::RetainedArchiveAppendRefusal(error) => Err(error),
     }
 }
 
@@ -133,6 +134,7 @@ pub(crate) async fn transfer_joined_native_filesystem_producer(
         JoinedFilesystemSettlement::Transferred(transfer) => Ok(Some(transfer)),
         JoinedFilesystemSettlement::RetainedAuditFailure(error)
         | JoinedFilesystemSettlement::RetainedHookDiagnosticRefusal(error)
+        | JoinedFilesystemSettlement::RetainedArchiveAppendRefusal(error)
         | JoinedFilesystemSettlement::RetainedArchivePrefixMismatch(error) => Err(error),
     }
 }
@@ -144,6 +146,7 @@ pub(crate) enum JoinedFilesystemSettlement {
     Transferred(crate::runtime::native_filesystem::NativeFilesystemTransfer),
     RetainedAuditFailure(MezError),
     RetainedHookDiagnosticRefusal(MezError),
+    RetainedArchiveAppendRefusal(MezError),
     RetainedArchivePrefixMismatch(MezError),
 }
 
@@ -178,6 +181,11 @@ pub(crate) async fn observe_joined_filesystem_settlement(
         }
         NativeFilesystemProjection::RetainedHookDiagnosticRefusal(error) => {
             return Ok(JoinedFilesystemSettlement::RetainedHookDiagnosticRefusal(
+                error,
+            ));
+        }
+        NativeFilesystemProjection::RetainedArchiveAppendRefusal(error) => {
+            return Ok(JoinedFilesystemSettlement::RetainedArchiveAppendRefusal(
                 error,
             ));
         }
