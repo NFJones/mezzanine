@@ -1111,6 +1111,8 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
         turn_id: String,
         reply: oneshot::Sender<(Option<mez_agent::AgentTurnState>, (bool, bool))>,
     },
+    #[cfg(test)]
+    QueuedProviderTurnsForTests { reply: oneshot::Sender<Vec<String>> },
     /// One paced observation of an existing budget-held provider source.
     PrepareHeldProviderBudgetActivity {
         reply: oneshot::Sender<Option<Box<crate::runtime::RuntimeBudgetActivityWork>>>,
@@ -1738,6 +1740,8 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
         /// The field is part of structured state exchanged across this module
         /// boundary and should remain aligned with the owning type invariant.
         limit: usize,
+        /// The driver stops the batch at an inference offer that can fence admission.
+        for_driver: bool,
         /// Stores the reply value for this data structure.
         ///
         /// The field is part of structured state exchanged across this module
@@ -2089,6 +2093,7 @@ impl AsyncRuntimeRequest {
             | Self::BudgetCapabilityLiftEvidenceForTests { .. }
             | Self::BudgetTurnDeadlineForTests { .. }
             | Self::ProviderTurnStateAndOwnershipForTests { .. }
+            | Self::QueuedProviderTurnsForTests { .. }
             | Self::DeferBudgetPersistenceReofferForTests { .. }
             | Self::FillBudgetReadinessTimerLaneForTests { .. }
             | Self::ReplaceBudgetReadinessCommandForTests { .. }

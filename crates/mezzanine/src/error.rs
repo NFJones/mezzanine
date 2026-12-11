@@ -817,6 +817,8 @@ pub struct MezError {
     local_transcript_precommit_retryable: bool,
     /// SQLite refused BEGIN for the original budget receipt; no statement ran.
     budget_receipt_begin_contended: bool,
+    /// The actor proved terminal settlement of an undispatched overflow claim.
+    settled_provider_refusal_overflow: bool,
     /// A local context/request contract refused assembly. Failure reporting
     /// must not try to manufacture another request from that rejected source.
     agent_request_assembly_failure: bool,
@@ -875,6 +877,7 @@ impl MezError {
             provider_evidence: None,
             local_transcript_precommit_retryable: false,
             budget_receipt_begin_contended: false,
+            settled_provider_refusal_overflow: false,
             agent_request_assembly_failure: false,
             pane_backend_failure: false,
             sandbox_lifecycle_failure: None,
@@ -993,6 +996,17 @@ impl MezError {
 
     pub(crate) fn is_budget_receipt_begin_contended(&self) -> bool {
         self.budget_receipt_begin_contended
+    }
+
+    /// Marks only the claimant reply for an exactly settled, undispatched overflow.
+    /// The original failure and admission fence remain owned by the actor.
+    pub(crate) fn with_settled_provider_refusal_overflow(mut self) -> Self {
+        self.settled_provider_refusal_overflow = true;
+        self
+    }
+
+    pub(crate) fn is_settled_provider_refusal_overflow(&self) -> bool {
+        self.settled_provider_refusal_overflow
     }
 
     /// Adds caller context while preserving the original classification and all
@@ -1263,6 +1277,7 @@ impl From<io::Error> for MezError {
             provider_evidence: None,
             local_transcript_precommit_retryable: false,
             budget_receipt_begin_contended: false,
+            settled_provider_refusal_overflow: false,
             agent_request_assembly_failure: false,
             pane_backend_failure: false,
             sandbox_lifecycle_failure: None,

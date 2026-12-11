@@ -1197,6 +1197,18 @@ impl RuntimeSessionService {
         None
     }
 
+    /// A settled overflow still owns a fence until exact retirement. A
+    /// separate critical failure remains subject to normal error propagation.
+    pub(crate) fn settled_provider_refusal_overflow_holds_admission(&self) -> bool {
+        let settlements = &self.agent.completion_settlements;
+        settlements.critical_failure.is_none()
+            && settlements.groups.values().any(|group| {
+                group.provider_handoff.as_ref().is_some_and(|owner| {
+                    owner.local_pressure_overflow && owner.local_pressure_settled
+                })
+            })
+    }
+
     /// A still-prepared permit is never negative cleanup authority.
     pub(in crate::runtime::agent) fn provider_refusal_is_armed(&self, turn_id: &str) -> bool {
         self.agent

@@ -1540,6 +1540,21 @@ impl RuntimeSideEffectRouter {
             .collect()
     }
 
+    /// An inference claim can fence new work. Leave everything after the
+    /// first such offer in the actor until its claim outcome is known.
+    pub(super) fn drain_provider_through_inference(
+        &mut self,
+        limit: usize,
+    ) -> Vec<RuntimeSideEffect> {
+        let limit = self
+            .provider
+            .iter()
+            .take(limit)
+            .position(|effect| matches!(effect, RuntimeSideEffect::DispatchAgentProvider { .. }))
+            .map_or(limit, |index| index + 1);
+        self.drain_provider(limit)
+    }
+
     /// Drains coalesced client render invalidations in first-admission order.
     pub(super) fn drain_renders(&mut self, limit: usize) -> Vec<RuntimeSideEffect> {
         let mut drained = Vec::new();
@@ -1600,6 +1615,17 @@ impl RuntimeSideEffectRouter {
     /// predicate without scanning unrelated worker routes.
     pub(super) fn any_provider(&self, predicate: impl FnMut(&RuntimeSideEffect) -> bool) -> bool {
         self.provider.iter().any(predicate)
+    }
+
+    #[cfg(test)]
+    pub(super) fn queued_provider_turns_for_tests(&self) -> Vec<String> {
+        self.provider
+            .iter()
+            .filter_map(|effect| match effect {
+                RuntimeSideEffect::DispatchAgentProvider { turn_id, .. } => Some(turn_id.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Drains status refresh work in FIFO order without inspecting unrelated

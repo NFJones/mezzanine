@@ -526,7 +526,7 @@ where
             }
 
             let dispatches = handle
-                .drain_agent_provider_dispatch_side_effects(config.max_tasks_per_poll)
+                .drain_provider_driver_dispatches(config.max_tasks_per_poll)
                 .await
                 .map_err(|error| error.with_context("provider dispatch drain"))?;
             if dispatches.is_empty() {
@@ -1232,11 +1232,16 @@ async fn dispatch_agent_provider_side_effects(
     for dispatch in dispatches {
         match dispatch {
             RuntimeSideEffect::DispatchAgentProvider { agent_id, turn_id } => {
-                let Some(dispatch) = handle
+                let dispatch = match handle
                     .claim_configured_agent_provider_task(agent_id.clone(), turn_id.clone())
-                    .await?
-                else {
-                    continue;
+                    .await
+                {
+                    Ok(Some(dispatch)) => dispatch,
+                    Ok(None) => continue,
+                    // The actor has settled the original failed turn. The
+                    // drain stops at this offer, leaving later work in its FIFO.
+                    Err(error) if error.is_settled_provider_refusal_overflow() => return Ok(()),
+                    Err(error) => return Err(error),
                 };
                 let owner = ProviderWorkerOwner::inference(agent_id.clone(), &dispatch);
                 spawn_owned_agent_provider_worker(

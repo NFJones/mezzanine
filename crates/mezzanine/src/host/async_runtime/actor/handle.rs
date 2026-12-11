@@ -1025,6 +1025,12 @@ impl AsyncRuntimeSessionHandle {
     }
 
     #[cfg(test)]
+    pub(super) async fn queued_provider_turns_for_tests(&self) -> Result<Vec<String>> {
+        self.request(|reply| AsyncRuntimeRequest::QueuedProviderTurnsForTests { reply })
+            .await
+    }
+
+    #[cfg(test)]
     pub(crate) async fn budget_turn_deadline_for_tests(
         &self,
         turn_id: &str,
@@ -2585,12 +2591,32 @@ impl AsyncRuntimeSessionHandle {
     /// The function keeps parsing, state changes, and error propagation in
     /// the owning module so callers receive typed results instead of relying
     /// on duplicated control-flow logic.
+    #[cfg(test)]
     pub async fn drain_agent_provider_dispatch_side_effects(
         &self,
         limit: usize,
     ) -> Result<Vec<RuntimeSideEffect>> {
+        self.drain_provider_dispatch_batch(limit, false).await
+    }
+
+    pub(crate) async fn drain_provider_driver_dispatches(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<RuntimeSideEffect>> {
+        self.drain_provider_dispatch_batch(limit, true).await
+    }
+
+    async fn drain_provider_dispatch_batch(
+        &self,
+        limit: usize,
+        for_driver: bool,
+    ) -> Result<Vec<RuntimeSideEffect>> {
         self.request(
-            |reply| AsyncRuntimeRequest::DrainAgentProviderDispatchSideEffects { limit, reply },
+            |reply| AsyncRuntimeRequest::DrainAgentProviderDispatchSideEffects {
+                limit,
+                for_driver,
+                reply,
+            },
         )
         .await?
     }

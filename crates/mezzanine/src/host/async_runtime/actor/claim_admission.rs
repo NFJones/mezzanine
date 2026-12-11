@@ -606,6 +606,8 @@ mod tests {
                 "pressure_ceiling"
                     | "pressure_slot_reuse"
                     | "pressure_overflow_recovery"
+                    | "pressure_driver_overflow"
+                    | "pressure_driver_permanent_failure"
                     | "pressure_pane_close"
                     | "pressure_pane_cleanup_failure"
                     | "pressure_pane_pending_output"
@@ -1565,6 +1567,26 @@ mod tests {
         .await;
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn provider_driver_preserves_queued_sibling_through_refusal_overflow() {
+        Box::pin(run_completion_handoff(
+            false,
+            Some("pressure_driver_overflow"),
+            HandoffSource::RuntimeOnly,
+        ))
+        .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn provider_driver_propagates_nonpressure_post_lease_failure() {
+        Box::pin(run_completion_handoff(
+            false,
+            Some("pressure_driver_permanent_failure"),
+            HandoffSource::RuntimeOnly,
+        ))
+        .await;
+    }
+
     /// Each refusal owns a distinct original execution and crosses the real
     /// preparation, lease, and claim boundaries. Drain progress returns queue
     /// space between turns, but is not permission to evict refusal backing.
@@ -1575,12 +1597,17 @@ mod tests {
     ) {
         use super::super::AsyncRuntimeRequest;
 
-        let (_, mut actor) =
+        let (handle, mut actor) =
             AsyncRuntimeSessionActor::new(service, AsyncRuntimeActorConfig::default()).unwrap();
         let mut retained = Vec::new();
+        let driver = matches!(
+            mode,
+            "pressure_driver_overflow" | "pressure_driver_permanent_failure"
+        );
         let (attempts, local_refusals) = match mode {
             "pressure_slot_reuse" => (18, 17),
             "pressure_overflow_recovery" => (18, 16),
+            _ if driver => (16, 16),
             "pressure_ceiling" => (17, 16),
             _ => (1, 1),
         };
@@ -1687,7 +1714,7 @@ mod tests {
                 assert!(actor.service.ensure_completion_admission_open().is_ok());
             }
             retained.push((turn.turn_id, group, execution, context));
-            if close_generation.is_some() && generation == 1 {
+            if (close_generation.is_some() || driver) && generation == 1 {
                 let sibling = actor
                     .service
                     .session_mut_for_tests()
@@ -1739,6 +1766,25 @@ mod tests {
                 }
                 retired = Some((old_turn, old_group));
             }
+        }
+        if driver {
+            let (old_turn, old_group, _, _) = &retained[0];
+            assert!(
+                actor
+                    .service
+                    .original_completion_source_for_tests(old_turn, old_group)
+                    .is_some()
+            );
+            Box::pin(run_overflow_provider_driver(
+                actor,
+                handle,
+                primary,
+                &pane_id,
+                (old_turn, old_group),
+                mode == "pressure_driver_permanent_failure",
+            ))
+            .await;
+            return;
         }
         if close_generation.is_some() {
             let (turn, group) = retired.expect("original pane must close at the ceiling");
@@ -1870,6 +1916,284 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// The overflow claim and the later inference offer use the real driver.
+    /// Seed the preceding refusals on the same actor before starting its loop.
+    async fn run_overflow_provider_driver(
+        mut actor: AsyncRuntimeSessionActor,
+        handle: crate::host::async_runtime::AsyncRuntimeSessionHandle,
+        primary: &mez_core::ids::ClientId,
+        pane_id: &str,
+        oldest: (&str, &str),
+        permanent_failure: bool,
+    ) {
+        use crate::config::{ConfigFormat, ConfigLayer, ConfigScope};
+        use crate::control::{ControlConnectionState, decode_control_frame, encode_control_body};
+        use crate::host::async_runtime::tests::fixtures::{
+            async_provider_concurrency_read_http_request,
+            async_provider_concurrency_write_chat_content_response,
+        };
+        use crate::host::async_runtime::{
+            AsyncAgentProviderServiceConfig, run_async_agent_provider_service,
+        };
+        use crate::runtime::RuntimeLifecycleState;
+        use std::cell::Cell;
+        use std::time::Duration;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        actor.service.replace_config_layers(vec![ConfigLayer {
+            name: "overflow-loopback".into(),
+            path: None,
+            format: ConfigFormat::Toml,
+            scope: ConfigScope::Primary,
+            trusted: true,
+            text: format!(
+                "[agents]\ndefault_provider = 'runtime-batch'\ndefault_model_profile = 'default'\nshell_mode = 'pane'\n\
+                 [providers.runtime-batch]\nkind = 'openai-compatible'\nbase_url = 'http://{address}/v1'\nmodels = ['test']\ndefault_model = 'test'\n\
+                 [providers.runtime-batch.options]\nmaap_output = 'structured_json'\nstructured_output = 'json_schema'\n\
+                 [model_profiles.default]\nprovider = 'runtime-batch'\nmodel = 'test'\n"
+            ),
+        }]).unwrap();
+        let (turn, agent, group, execution, context, _) =
+            Box::pin(prepare_completion_handoff_source(
+                &mut actor.service,
+                primary,
+                pane_id,
+                HandoffSource::RuntimeOnly,
+            ))
+            .await;
+        let sibling = actor
+            .service
+            .session_mut_for_tests()
+            .split_active_pane(primary, mez_mux::layout::SplitDirection::Vertical)
+            .unwrap();
+        actor
+            .service
+            .agent_shell_store_mut()
+            .enter_or_resume(sibling.as_str())
+            .unwrap();
+        actor
+            .service
+            .execute_agent_shell_command(primary, "healthy-overflow-sibling")
+            .unwrap();
+        let sibling_turn = actor
+            .service
+            .pending_agent_provider_tasks()
+            .into_iter()
+            .find(|task| task.pane_id == sibling.as_str())
+            .unwrap();
+        while !actor.drain_runtime_side_effects(1024).unwrap().is_empty() {}
+        // Allow close to enqueue its timer even when the sibling, render and
+        // fallback timer are queued. The injected input still exceeds the
+        // space available after the sibling and the claim lease.
+        actor.side_effect_buffer = 4;
+        actor
+            .queue_runtime_side_effects(vec![
+                RuntimeSideEffect::DispatchAgentProvider {
+                    agent_id: agent,
+                    turn_id: turn.turn_id.clone(),
+                },
+                RuntimeSideEffect::DispatchAgentProvider {
+                    agent_id: AgentId::opaque(sibling_turn.agent_id).unwrap(),
+                    turn_id: sibling_turn.turn_id.clone(),
+                },
+            ])
+            .unwrap();
+        for expected in [&turn.turn_id, &sibling_turn.turn_id] {
+            assert!(actor.side_effect_routes.any_provider(|effect| {
+                matches!(effect, RuntimeSideEffect::DispatchAgentProvider { turn_id, .. } if turn_id == expected)
+            }));
+        }
+        // The sibling occupies one slot; the overflow turn must still admit
+        // its lease before the fixture injects retained input pressure.
+        actor
+            .service
+            .set_provider_handoff_fault_for_tests(if permanent_failure {
+                "after_lease"
+            } else {
+                "driver_retained_pressure"
+            });
+        let expected_inputs = actor.committed_side_effect_overshoot() + 3;
+
+        let stop = Cell::new(false);
+        let exercise = async {
+            let mut events = handle.event_delivery_watcher();
+            while handle.agent_turn_is_running(&turn.turn_id).await.unwrap() {
+                events.changed().await.unwrap();
+            }
+            assert_eq!(
+                handle.lifecycle_state().await.unwrap(),
+                RuntimeLifecycleState::Running
+            );
+            assert_eq!(
+                handle
+                    .provider_turn_state_and_ownership_for_tests(&sibling_turn.turn_id)
+                    .await
+                    .unwrap(),
+                (Some(AgentTurnState::Running), (true, false)),
+                "the original sibling must remain pending and unclaimed during overflow"
+            );
+            assert_eq!(
+                handle.queued_provider_turns_for_tests().await.unwrap(),
+                [sibling_turn.turn_id.as_str()],
+                "only the original sibling offer must remain in the inference FIFO"
+            );
+
+            let mut retained_inputs = Vec::new();
+            for _ in 0..8 {
+                let effects = handle
+                    .drain_pane_io_side_effects(pane_id, 1024)
+                    .await
+                    .unwrap();
+                if effects.is_empty() {
+                    break;
+                }
+                retained_inputs.extend(effects.into_iter().filter_map(|effect| match effect {
+                    RuntimeSideEffect::WritePaneInput { bytes, .. } => Some(bytes),
+                    _ => None,
+                }));
+            }
+            assert_eq!(retained_inputs.len(), expected_inputs);
+            for (index, bytes) in retained_inputs.iter().enumerate() {
+                assert_eq!(bytes, format!("driver-retained-{index}").as_bytes());
+            }
+            // Refill can queue render work and timers as the pane I/O lane
+            // frees slots. Make room for close without taking provider offers.
+            let _ = handle.drain_render_side_effects(1024).await.unwrap();
+            let _ = handle.drain_timer_side_effects(1024).await.unwrap();
+            assert_eq!(
+                handle
+                    .provider_turn_state_and_ownership_for_tests(&sibling_turn.turn_id)
+                    .await
+                    .unwrap(),
+                (Some(AgentTurnState::Running), (true, false)),
+                "queue-space progress alone must not admit the sibling"
+            );
+            assert_eq!(
+                handle.queued_provider_turns_for_tests().await.unwrap(),
+                [sibling_turn.turn_id.as_str()],
+                "the sibling offer must still be queued before close can regenerate offers"
+            );
+            let close = handle.handle_control_input_for_connection(
+                encode_control_body(r#"{"jsonrpc":"2.0","id":"close","method":"pane/close","params":{"target":{"pane_id":"%1"},"force":true,"idempotency_key":"overflow-close"}}"#),
+                1024 * 1024,
+                ControlConnectionState::trusted_existing_client(primary.clone()),
+            ).await.unwrap();
+            let (body, _) = decode_control_frame(&close.output, 1024 * 1024).unwrap();
+            let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(reply["result"]["closed"], true, "{reply}");
+
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = async_provider_concurrency_read_http_request(&mut stream).await;
+            assert!(request.contains("healthy-overflow-sibling"));
+            assert!(!request.contains("retain original RuntimeOnly results"));
+            async_provider_concurrency_write_chat_content_response(
+                &mut stream, "test", r#"{"rationale":"offline overflow control","actions":[{"type":"say","status":"final","content_type":"text/plain; charset=utf-8","text":"queued sibling finished"}]}"#,
+            ).await;
+            while handle
+                .agent_turn_is_running(&sibling_turn.turn_id)
+                .await
+                .unwrap()
+            {
+                events.changed().await.unwrap();
+            }
+        };
+        let client = async {
+            let mut driver = Box::pin(run_async_agent_provider_service(
+                &handle,
+                AsyncAgentProviderServiceConfig::new(8)
+                    .unwrap()
+                    .with_idle_interval(Duration::from_secs(30))
+                    .unwrap(),
+                |_, state| stop.get() || state == RuntimeLifecycleState::Stopping,
+            ));
+            if permanent_failure {
+                let error = driver.await.unwrap_err();
+                assert_eq!(
+                    error.message(),
+                    "injected post-lease provider queue failure"
+                );
+                assert!(!error.is_settled_provider_refusal_overflow());
+                assert_eq!(
+                    handle.lifecycle_state().await.unwrap(),
+                    RuntimeLifecycleState::Running
+                );
+                assert_eq!(
+                    handle
+                        .provider_turn_state_and_ownership_for_tests(&sibling_turn.turn_id)
+                        .await
+                        .unwrap(),
+                    (Some(AgentTurnState::Running), (true, false)),
+                );
+                handle.shutdown().await.unwrap();
+                return;
+            }
+            tokio::select! {
+                result = &mut driver => panic!("driver exited before overflow recovery: {result:?}"),
+                () = Box::pin(exercise) => {}
+            }
+            stop.set(true);
+            // The long idle interval rules out fallback polling during recovery.
+            // Wake the driver for teardown only, after the sibling is terminal.
+            handle.event_delivery_notify.notify_one();
+            assert_eq!(driver.await.unwrap().executions, 1);
+            handle.shutdown().await.unwrap();
+        };
+        let ((), exit) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                Box::pin(client),
+                Box::pin(async move { Box::new(actor.run().await) })
+            )
+        })
+        .await
+        .expect("overflow recovery and sibling completion must settle");
+        assert_eq!(
+            exit.service
+                .original_completion_source_for_tests(oldest.0, oldest.1)
+                .is_some(),
+            permanent_failure
+        );
+        if !permanent_failure {
+            assert!(exit.service.ensure_completion_admission_open().is_ok());
+        }
+        assert!(!exit.service.agent_provider_task_is_owned(&turn.turn_id));
+        assert_eq!(
+            exit.service
+                .agent_turn_ledger()
+                .turn(&turn.turn_id)
+                .unwrap()
+                .state,
+            AgentTurnState::Failed
+        );
+        assert_eq!(
+            exit.service
+                .agent_turn_ledger()
+                .turn(&sibling_turn.turn_id)
+                .unwrap()
+                .state,
+            if permanent_failure {
+                AgentTurnState::Running
+            } else {
+                AgentTurnState::Completed
+            }
+        );
+        let (actual, backing, cause) = exit
+            .service
+            .original_completion_source_for_tests(&turn.turn_id, &group)
+            .unwrap();
+        assert_eq!(actual, execution);
+        assert!(backing.chronology().starts_with(context.chronology()));
+        let cause = cause.unwrap();
+        if permanent_failure {
+            assert_eq!(
+                cause.message(),
+                "injected post-lease provider queue failure"
+            );
+        } else {
+            assert!(cause.message().starts_with(SIDE_EFFECT_QUEUE_FULL_PREFIX));
         }
     }
 

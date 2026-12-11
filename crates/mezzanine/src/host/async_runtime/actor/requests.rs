@@ -3387,6 +3387,11 @@ impl AsyncRuntimeSessionActor {
                 false
             }
             #[cfg(test)]
+            AsyncRuntimeRequest::QueuedProviderTurnsForTests { reply } => {
+                let _ = reply.send(self.side_effect_routes.queued_provider_turns_for_tests());
+                false
+            }
+            #[cfg(test)]
             AsyncRuntimeRequest::RetainsPaneActionForTests {
                 turn_id,
                 pane_id,
@@ -4194,7 +4199,11 @@ impl AsyncRuntimeSessionActor {
                                         .accept_local_completion_provider_pressure(&handoff)
                                     {
                                         Some(true) => return Ok(None),
-                                        Some(false) => return Err(error),
+                                        Some(false) => {
+                                            return Err(
+                                                error.with_settled_provider_refusal_overflow()
+                                            );
+                                        }
                                         None => {}
                                     }
                                 }
@@ -5088,8 +5097,17 @@ impl AsyncRuntimeSessionActor {
                 }
                 false
             }
-            AsyncRuntimeRequest::DrainAgentProviderDispatchSideEffects { limit, reply } => {
-                let _ = reply.send(self.drain_agent_provider_dispatch_side_effects(limit));
+            AsyncRuntimeRequest::DrainAgentProviderDispatchSideEffects {
+                limit,
+                for_driver,
+                reply,
+            } => {
+                let result = if for_driver {
+                    self.drain_provider_driver_dispatches(limit)
+                } else {
+                    self.drain_agent_provider_dispatch_side_effects(limit)
+                };
+                let _ = reply.send(result);
                 false
             }
             AsyncRuntimeRequest::DrainAgentCommandDispatchSideEffects { limit, reply } => {

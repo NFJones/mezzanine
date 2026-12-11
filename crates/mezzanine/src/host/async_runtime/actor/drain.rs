@@ -159,13 +159,39 @@ impl AsyncRuntimeSessionActor {
         &mut self,
         limit: usize,
     ) -> Result<Vec<RuntimeSideEffect>> {
+        self.drain_provider_dispatch_batch(limit, false)
+    }
+
+    pub(super) fn drain_provider_driver_dispatches(
+        &mut self,
+        limit: usize,
+    ) -> Result<Vec<RuntimeSideEffect>> {
+        self.drain_provider_dispatch_batch(limit, true)
+    }
+
+    fn drain_provider_dispatch_batch(
+        &mut self,
+        limit: usize,
+        for_driver: bool,
+    ) -> Result<Vec<RuntimeSideEffect>> {
         if limit == 0 {
             return Err(MezError::invalid_args(
                 "async runtime provider dispatch drain limit must be greater than zero",
             ));
         }
         self.settle_abandoned_provider_deliveries()?;
-        let drained = self.side_effect_routes.drain_provider(limit);
+        if self
+            .service
+            .settled_provider_refusal_overflow_holds_admission()
+        {
+            return Ok(Vec::new());
+        }
+        let drained = if for_driver {
+            self.side_effect_routes
+                .drain_provider_through_inference(limit)
+        } else {
+            self.side_effect_routes.drain_provider(limit)
+        };
         self.record_provider_offers(&drained);
         self.record_side_effect_drain(drained.len())?;
         Ok(drained)
