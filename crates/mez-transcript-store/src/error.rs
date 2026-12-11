@@ -14,6 +14,24 @@ pub enum TranscriptStoreErrorKind {
     Io,
 }
 
+/// Where an individual ordinary append attempt stopped. This is not evidence
+/// about earlier attempts or other owners, and does not authorize a retry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrdinaryAppendFailureStage {
+    /// Proposal construction or lane acquisition; receipt admission was not entered.
+    Prepare,
+    /// The receipt may have changed; raw reconciliation was not entered.
+    ReceiptAdmission,
+    /// The receipt was admitted; this attempt did not enter raw reconciliation.
+    BeforeRawReconciliation,
+    /// Raw reconciliation stopped; some rows or metadata may have changed.
+    RawReconciliation,
+    /// Raw reconciliation succeeded; accounting or its verification stopped.
+    RowAccounting,
+    /// Raw reconciliation and accounting succeeded; receipt retirement is unproven.
+    ReceiptSettlement,
+}
+
 /// A transcript failure with its diagnostic and, for filesystem errors, the
 /// original I/O kind.
 #[derive(Debug, thiserror::Error)]
@@ -26,6 +44,7 @@ pub struct TranscriptStoreError {
     /// Set when the exact failure happened before any durable write became
     /// visible, so the same immutable original batch may be retried once.
     local_transcript_precommit_retryable: bool,
+    ordinary_append_stage: Option<OrdinaryAppendFailureStage>,
 }
 
 /// Result of a transcript store operation.
@@ -39,6 +58,7 @@ impl TranscriptStoreError {
             io_kind: None,
             raw_row_decode: false,
             local_transcript_precommit_retryable: false,
+            ordinary_append_stage: None,
         }
     }
 
@@ -101,6 +121,7 @@ impl TranscriptStoreError {
             io_kind,
             raw_row_decode: false,
             local_transcript_precommit_retryable: false,
+            ordinary_append_stage: None,
         }
     }
 
@@ -122,6 +143,17 @@ impl TranscriptStoreError {
     pub fn io_kind(&self) -> Option<io::ErrorKind> {
         self.io_kind
     }
+
+    /// Stage observed by the ordinary append owner, if this error came from
+    /// an accounted commit. This reports only the current physical attempt.
+    pub fn ordinary_append_stage(&self) -> Option<OrdinaryAppendFailureStage> {
+        self.ordinary_append_stage
+    }
+
+    pub(super) fn at_ordinary_append_stage(mut self, stage: OrdinaryAppendFailureStage) -> Self {
+        self.ordinary_append_stage = Some(stage);
+        self
+    }
 }
 
 impl From<io::Error> for TranscriptStoreError {
@@ -132,6 +164,7 @@ impl From<io::Error> for TranscriptStoreError {
             io_kind: Some(error.kind()),
             raw_row_decode: false,
             local_transcript_precommit_retryable: false,
+            ordinary_append_stage: None,
         }
     }
 }

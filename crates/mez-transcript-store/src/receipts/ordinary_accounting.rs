@@ -9,6 +9,7 @@
 use super::{
     AgentTranscriptStore, AppendReceipt, Result, TranscriptAppendBatch, TranscriptStoreError,
 };
+use crate::OrdinaryAppendFailureStage as Stage;
 use mez_agent::{ContextBlockOccurrenceId, TranscriptEntry};
 use rusqlite::{OptionalExtension, params};
 use std::{collections::BTreeMap, fs::File, path::PathBuf};
@@ -224,18 +225,42 @@ impl AgentTranscriptStore {
         let Some(accounting) = batch.row_accounting() else {
             return Err(TranscriptStoreError::invalid_args(
                 "ordinary append is missing its occurrence proposal",
-            ));
+            )
+            .at_ordinary_append_stage(Stage::BeforeRawReconciliation));
         };
-        self.ordinary_accounting_state_locked(batch)?;
-        self.ensure_custody_receipts_settled_locked(batch.conversation_id())?;
+        let before_raw = |error: TranscriptStoreError| {
+            error.at_ordinary_append_stage(Stage::BeforeRawReconciliation)
+        };
+        self.ordinary_accounting_state_locked(batch)
+            .map_err(before_raw)?;
+        self.ensure_custody_receipts_settled_locked(batch.conversation_id())
+            .map_err(before_raw)?;
         #[cfg(any(test, feature = "test-support"))]
-        self.check_transcript_append_failure_for_tests()?;
+        self.check_transcript_append_failure_for_tests()
+            .map_err(before_raw)?;
         let rows = batch.entries().iter().collect::<Vec<_>>();
-        let (bytes, source) =
-            self.reconcile_conversation_rows_locked(batch.conversation_id(), &rows, lease)?;
-        let source = source.ok_or_else(|| {
-            TranscriptStoreError::invalid_state("ordinary append has no reconciled raw source")
-        })?;
+        let (bytes, source) = self
+            .reconcile_conversation_rows_locked(batch.conversation_id(), &rows, lease)
+            .and_then(|(bytes, source)| {
+                source.map(|source| (bytes, source)).ok_or_else(|| {
+                    TranscriptStoreError::invalid_state(
+                        "ordinary append has no reconciled raw source",
+                    )
+                })
+            })
+            .map_err(|error| error.at_ordinary_append_stage(Stage::RawReconciliation))?;
+        self.publish_reconciled_ordinary_accounting_locked(batch, accounting, &source)
+            .map_err(|error| error.at_ordinary_append_stage(Stage::RowAccounting))?;
+        Ok((bytes, source))
+    }
+
+    /// Publishes and verifies placement after raw reconciliation has succeeded.
+    fn publish_reconciled_ordinary_accounting_locked(
+        &self,
+        batch: &TranscriptAppendBatch,
+        accounting: &crate::TranscriptAppendAccounting,
+        source: &crate::store::ReconciledRawTranscript,
+    ) -> Result<()> {
         let existing =
             self.transcript_row_records_locked(batch.conversation_id(), accounting.origins())?;
         let mut connection = self.open_row_origins_locked(batch.conversation_id())?;
@@ -261,7 +286,7 @@ impl AgentTranscriptStore {
         }
         self.publish_row_digests_in_transaction(&transaction, batch)?;
         transaction.commit()?;
-        self.require_row_origins_for_reconciled_raw_locked(batch.conversation_id(), &source)?;
+        self.require_row_origins_for_reconciled_raw_locked(batch.conversation_id(), source)?;
         if batch.entries().iter().any(|entry| {
             entry.role == mez_agent::TranscriptRole::System
                 && entry
@@ -270,7 +295,7 @@ impl AgentTranscriptStore {
         }) {
             self.validate_terminal_compaction_handoffs_locked(batch.conversation_id())?;
         }
-        Ok((bytes, source))
+        Ok(())
     }
 
     /// Requires original placement and available proposal costs before receipt
@@ -335,16 +360,21 @@ impl AgentTranscriptStore {
         batch: &TranscriptAppendBatch,
         generation: u64,
     ) -> Result<usize> {
+        let prepare = |error: TranscriptStoreError| error.at_ordinary_append_stage(Stage::Prepare);
         if batch.row_accounting().is_none() {
-            return Err(TranscriptStoreError::invalid_args(
+            return Err(prepare(TranscriptStoreError::invalid_args(
                 "ordinary append is missing its occurrence proposal",
-            ));
+            )));
         }
-        let receipt = AppendReceipt::from_batch(batch, generation)?;
-        let _lease = self.acquire_ordinary_transcript_lock(batch.conversation_id())?;
-        self.accept_prepared_transcript_receipt_locked(batch, &receipt, &_lease)?;
+        let receipt = AppendReceipt::from_batch(batch, generation).map_err(prepare)?;
+        let _lease = self
+            .acquire_ordinary_transcript_lock(batch.conversation_id())
+            .map_err(prepare)?;
+        self.accept_prepared_transcript_receipt_locked(batch, &receipt, &_lease)
+            .map_err(|error| error.at_ordinary_append_stage(Stage::ReceiptAdmission))?;
         let (bytes, source) = self.reconcile_ordinary_accounting_locked(batch, &_lease)?;
-        self.settle_prepared_transcript_receipt_locked(batch, &receipt, &_lease, Some(&source))?;
+        self.settle_prepared_transcript_receipt_locked(batch, &receipt, &_lease, Some(&source))
+            .map_err(|error| error.at_ordinary_append_stage(Stage::ReceiptSettlement))?;
         Ok(bytes)
     }
 

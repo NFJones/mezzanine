@@ -199,6 +199,53 @@ fn accounted_commit_refuses_raw_alias_installed_during_receipt_scan() {
     assert!(remaining.unwrap().is_empty());
 }
 
+/// Both failures retain the same original receipt, but only the second attempt
+/// enters raw reconciliation and leaves a visible prefix.
+#[test]
+fn accounted_failure_stage_distinguishes_prewrite_and_partial_append() {
+    use crate::OrdinaryAppendFailureStage;
+
+    let root = temp_root("accounted-append-failure-stage");
+    let store = AgentTranscriptStore::new(&root);
+    let cid = "conversation-a";
+    let rows = vec![
+        entry(cid, 1, TranscriptRole::User),
+        entry(cid, 2, TranscriptRole::Assistant),
+    ];
+    let batch = crate::TranscriptAppendBatch::owned_rows(rows.clone()).unwrap();
+
+    store.fail_next_transcript_append();
+    let before = store.commit_accounted_transcript_batch(&batch, 1);
+    let raw_absent = !store.transcript_path(cid).unwrap().exists();
+    let pending_before = store.pending_append_receipts().unwrap();
+
+    store.fail_transcript_append_after_first();
+    let partial = store.commit_accounted_transcript_batch(&batch, 1);
+    let prefix = store.inspect(cid).unwrap();
+    let pending_partial = store.pending_append_receipts().unwrap();
+
+    let recovery = store.commit_accounted_transcript_batch(&batch, 1);
+    let recovered = store.inspect(cid).unwrap();
+    let pending_recovered = store.pending_append_receipts().unwrap();
+    fs::remove_dir_all(root).unwrap();
+
+    assert_eq!(
+        before.unwrap_err().ordinary_append_stage(),
+        Some(OrdinaryAppendFailureStage::BeforeRawReconciliation)
+    );
+    assert!(raw_absent);
+    assert_eq!(pending_before, vec![rows.clone()]);
+    assert_eq!(
+        partial.unwrap_err().ordinary_append_stage(),
+        Some(OrdinaryAppendFailureStage::RawReconciliation)
+    );
+    assert_eq!(prefix, rows[..1]);
+    assert_eq!(pending_partial, pending_before);
+    assert!(recovery.unwrap() > 0);
+    assert_eq!(recovered, rows);
+    assert!(pending_recovered.is_empty());
+}
+
 /// An already-written row still needs a checked descriptor before its receipt
 /// can retire. Add a second link after preflight, without replacing the row.
 #[cfg(unix)]

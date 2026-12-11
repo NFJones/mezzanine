@@ -52,7 +52,9 @@ pub use compaction_records::{CompactionSummary, prefix_summary_block};
 pub use compaction_records::{
     CompactionSummaryRecords, compaction_epochs_match, selective_summary_block,
 };
-pub use error::{Result, TranscriptStoreError, TranscriptStoreErrorKind};
+pub use error::{
+    OrdinaryAppendFailureStage, Result, TranscriptStoreError, TranscriptStoreErrorKind,
+};
 pub use history::{
     DEFAULT_AGENT_PROMPT_HISTORY_LIMIT, HistoryScope, LEGACY_AGENT_HISTORY_FILE_NAME,
     LEGACY_COMMAND_HISTORY_FILE_NAME, append, database_path,
