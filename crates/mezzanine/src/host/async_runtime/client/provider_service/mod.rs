@@ -527,7 +527,8 @@ where
 
             let dispatches = handle
                 .drain_agent_provider_dispatch_side_effects(config.max_tasks_per_poll)
-                .await?;
+                .await
+                .map_err(|error| error.with_context("provider dispatch drain"))?;
             if dispatches.is_empty() {
                 match handle
                     .queue_provider_poll_timer_if_needed(

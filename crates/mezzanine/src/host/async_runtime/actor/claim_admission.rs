@@ -231,6 +231,63 @@ mod tests {
         .await;
     }
 
+    /// Let startup recovery and one idle poll finish, then close real ingress
+    /// before the next dispatch drain while the lifecycle is still Running.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn provider_driver_reports_closed_actor_ingress() {
+        use crate::host::async_runtime::{
+            AsyncAgentProviderServiceConfig, run_async_agent_provider_service,
+        };
+        use crate::runtime::RuntimeLifecycleState;
+        use std::time::Duration;
+
+        let (handle, actor) = AsyncRuntimeSessionActor::new(
+            RuntimeServiceFixture::new().build(),
+            AsyncRuntimeActorConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            *handle.lifecycle_state_watcher().borrow(),
+            RuntimeLifecycleState::Running
+        );
+        let sender = actor.sender.clone();
+        let mut saw_first_idle_poll = false;
+        let mut driver = Box::pin(run_async_agent_provider_service(
+            &handle,
+            AsyncAgentProviderServiceConfig::new(1)
+                .unwrap()
+                .with_idle_interval(Duration::from_millis(10))
+                .unwrap(),
+            |polls, state| {
+                if polls == 1 {
+                    assert_eq!(state, RuntimeLifecycleState::Running);
+                    // The first visit is before the idle wait; the second is
+                    // at the top of the loop, before its next dispatch drain.
+                    if saw_first_idle_poll {
+                        sender.close();
+                    }
+                    saw_first_idle_poll = true;
+                }
+                polls >= 2
+            },
+        ));
+        let mut actor = Box::pin(async move { Box::new(actor.run().await) });
+        let error = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                result = &mut driver => result.expect_err("closed ingress must not become a no-dispatch reply"),
+                _ = &mut actor => panic!("actor reached shutdown before the drain observed ingress loss"),
+            }
+        })
+        .await
+        .expect("driver must return the drain error");
+        assert_eq!(
+            error.to_string(),
+            MezError::invalid_state("async runtime session actor is closed")
+                .with_context("provider dispatch drain")
+                .to_string()
+        );
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn budget_provider_accounting_pin_requires_a_transferred_claim_reply() {
         use crate::config::{ConfigFormat, ConfigLayer, ConfigScope};
