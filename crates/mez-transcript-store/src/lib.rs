@@ -95,7 +95,7 @@ pub const PEER_PRESENTATION_CONTENT_TYPE: &str =
     "application/vnd.mezzanine.agent-presentation.peer-message+json; charset=utf-8";
 
 #[cfg(any(test, feature = "test-support"))]
-pub use encoding::transcript_decode_count;
+pub use encoding::{transcript_decode_count, transcript_decode_work};
 #[cfg(any(test, feature = "test-support"))]
 pub use receipts::custody::CustodyReceiptPublicationFault;
 

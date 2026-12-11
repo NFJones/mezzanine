@@ -61,7 +61,13 @@ pub(super) fn decode_transcript_entry(line: &str) -> Result<TranscriptEntry> {
 /// work from the required validation of captured receipt input.
 pub(super) fn decode_archive_transcript_entry(line: &str) -> Result<TranscriptEntry> {
     #[cfg(any(test, feature = "test-support"))]
-    TRANSCRIPT_DECODE_COUNT.with(|count| count.set(count.get().saturating_add(1)));
+    TRANSCRIPT_DECODE_WORK.with(|work| {
+        let (rows, bytes) = work.get();
+        work.set((
+            rows.saturating_add(1),
+            bytes.saturating_add(line.len() as u64),
+        ));
+    });
     decode_transcript_entry(line).map_err(TranscriptStoreError::mark_raw_row_decode)
 }
 
@@ -69,13 +75,20 @@ pub(super) fn decode_archive_transcript_entry(line: &str) -> Result<TranscriptEn
 std::thread_local! {
     /// Ordinary archive decoding attempts on this caller, independent of other
     /// test threads or receipt/source-envelope decoding.
-    static TRANSCRIPT_DECODE_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static TRANSCRIPT_DECODE_WORK: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 /// Measures actual ordinary-archive row decoding at production read boundaries.
 #[cfg(any(test, feature = "test-support"))]
 pub fn transcript_decode_count() -> u64 {
-    TRANSCRIPT_DECODE_COUNT.with(std::cell::Cell::get)
+    transcript_decode_work().0
+}
+
+/// Cumulative archive rows and bytes handed to the parser on this thread.
+/// Does not count delimiters, verification reads, or inner payload decoding.
+#[cfg(any(test, feature = "test-support"))]
+pub fn transcript_decode_work() -> (u64, u64) {
+    TRANSCRIPT_DECODE_WORK.with(std::cell::Cell::get)
 }
 
 impl AgentPresentationEntry {

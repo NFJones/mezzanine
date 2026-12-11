@@ -6,6 +6,94 @@ use crate::runtime::control::context::{
     execute_runtime_agent_prompt_history_work,
 };
 
+/// Warm and cold prompt workers use the same typed authority and import the
+/// same exact old and new model events, excluding ordinary audit-only rows.
+#[test]
+fn typed_prompt_history_scaling_observation() {
+    use crate::test_support::replay_epoch::{CONVERSATION, Fixture};
+    use mez_agent::transcript::TranscriptContextRecord;
+    use mez_agent::{ContextBlock, ContextBlockRecord, TranscriptContextEvent};
+    use mez_transcript_store::transcript_decode_work;
+    use std::time::Instant;
+
+    for count in [32usize, 320] {
+        let fixture = Fixture::new();
+        let mut rows = fixture.delayed_original_rows();
+        let template = rows.last().unwrap().clone();
+        rows.extend((rows.len() + 1..count).map(|sequence| TranscriptEntry {
+            sequence: sequence as u64,
+            content: format!("audit only {}", "diagnostic ".repeat(32)),
+            ..template.clone()
+        }));
+        let user = ContextBlock::user_event("later prompt", "one new authored arrival");
+        let record = ContextBlockRecord::allocate(&user).unwrap();
+        let event = TranscriptContextEvent::user_event(
+            fixture.source.checkpoint().unwrap().next_event_sequence() + 9,
+            &user.label,
+            &user.content,
+        )
+        .unwrap();
+        rows.push(TranscriptEntry {
+            sequence: count as u64,
+            content: TranscriptContextRecord::new(event, record, None)
+                .unwrap()
+                .to_transcript_content()
+                .unwrap(),
+            ..template
+        });
+        let batch = crate::storage::transcript::TranscriptAppendBatch::owned_rows(rows).unwrap();
+        fixture
+            .store
+            .commit_accounted_transcript_batch(&batch, 91)
+            .unwrap();
+        let store = AgentTranscriptStore::new(&fixture.root);
+        let work = RuntimeAgentPromptHistoryWork {
+            frozen_replay: None,
+            memory_blocks: Vec::new(),
+            transcript_work: Some(RuntimeAgentHistoryEpochWork {
+                pending_capture_error: None,
+                store,
+                inputs: RuntimeAgentHistoryEpochInputs {
+                    pane_id: "%1".into(),
+                    conversation_id: CONVERSATION.into(),
+                    ephemeral_source_entries: None,
+                    active_entries: Some(count),
+                    pending_entries: Default::default(),
+                },
+            }),
+        };
+        let mut cold = None;
+        for phase in ["cold", "warm"] {
+            let input = work.clone();
+            let before = transcript_decode_work();
+            let start = Instant::now();
+            let history = execute_runtime_agent_prompt_history_work(input).unwrap();
+            let elapsed = start.elapsed();
+            let after = transcript_decode_work();
+            let (decoded_rows, decoded_bytes) = (after.0 - before.0, after.1 - before.1);
+            let context = history.records.import_context(history.blocks).unwrap();
+            let events = context.chronology();
+            let saved = fixture.source.context().chronology();
+            assert_eq!(events.len(), saved.len() + 1);
+            assert_eq!(&events[..saved.len()], saved);
+            assert_eq!(events.last().unwrap().record(), record);
+            assert_eq!(events.last().unwrap().block(), &user);
+            if let Some(cold) = &cold {
+                assert_eq!(events, cold);
+                assert_eq!((decoded_rows, decoded_bytes), (0, 0));
+            } else {
+                assert_eq!(decoded_rows, count as u64);
+                assert!(decoded_bytes > 0);
+                cold = Some(events.to_vec());
+            }
+            eprintln!(
+                "TYPED_PROMPT_HISTORY phase={phase} rows={count} decoded_rows={decoded_rows} decoded_bytes={decoded_bytes} worker_us={}",
+                elapsed.as_micros()
+            );
+        }
+    }
+}
+
 /// Lookup indices must refer to the final projection. A checked raw replay
 /// owner supersedes cached memory; without one, memory still supplies lookups.
 #[test]
