@@ -172,12 +172,13 @@ impl RuntimeSessionService {
     }
 
     /// A physical ordinary callback carries the store of the actor-authenticated
-    /// writer claim. Unqualified events use the existing compatibility path.
+    /// writer claim. Its failure history carries prior RAW uncertainty and the
+    /// first authenticated cause. Unqualified events use the compatibility path.
     pub(crate) fn apply_persistence_transition_from_store(
         &mut self,
         event: crate::runtime::PersistenceEvent,
         transcript_store: Option<&crate::storage::transcript::AgentTranscriptStore>,
-        prior_raw_possible: Option<bool>,
+        observed_write_failure: Option<(bool, MezError)>,
     ) -> Result<crate::runtime::RuntimeTransition> {
         let completed_transcript = match &event {
             crate::runtime::PersistenceEvent::TranscriptCompleted {
@@ -266,18 +267,12 @@ impl RuntimeSessionService {
                 // A failed append may already have committed a prefix. Retain
                 // the worker-owned rows for checked logical replay; only a
                 // verified completion can retire their visibility.
+                let prior_raw_possible = observed_write_failure.as_ref().map(|(prior, _)| *prior);
                 if !retryable {
                     if let Some(store) = transcript_store
-                        && let Some(prior_raw_possible) = prior_raw_possible
+                        && let Some((prior_raw_possible, cause)) = observed_write_failure
                     {
                         let overlap = evidence == Some(crate::runtime::TranscriptWriteFailureEvidence::VerifiedReceiptOverlapMismatch);
-                        let cause = if overlap {
-                            MezError::conflict(&error)
-                        } else {
-                            MezError::invalid_state(format!(
-                                "terminal transcript append failed: {error}"
-                            ))
-                        };
                         retained_archive_refusal = self
                             .retain_native_filesystem_archive_write_failure(
                                 store,

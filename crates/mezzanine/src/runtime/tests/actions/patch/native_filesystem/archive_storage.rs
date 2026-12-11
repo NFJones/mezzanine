@@ -479,10 +479,25 @@ async fn qualify_native_filesystem_writer_overlap(prior_partial_write: bool, sto
             | (true, Err(error)) => error,
             _ => panic!("unexpected joined writer settlement disposition"),
         };
-        assert_eq!(
-            error.message(),
-            "transcript receipt conflicts with durable contents"
-        );
+        if prior_partial_write {
+            let message = error.message();
+            let first = message
+                .find("injected consecutive transcript append failure")
+                .unwrap_or_else(|| panic!("first write failure was lost: {message}"));
+            let retry = message
+                .find("injected transcript append failure after first commit")
+                .unwrap_or_else(|| panic!("partial write failure was lost: {message}"));
+            assert!(first < retry, "{message}");
+            assert!(
+                !message.contains("transcript receipt conflicts"),
+                "{message}"
+            );
+        } else {
+            assert_eq!(
+                error.message(),
+                "transcript receipt conflicts with durable contents"
+            );
+        }
     }
     assert!(!receipt.observed().unwrap().unwrap());
     assert!(producer.transfer_acknowledgement().unwrap().is_none());

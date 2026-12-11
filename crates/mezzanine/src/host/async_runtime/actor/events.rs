@@ -2062,10 +2062,16 @@ impl AsyncRuntimeSessionActor {
         {
             return Ok(RuntimeTransition::default());
         }
-        let prior_raw_possible = match (&persistence_event, claim_id, attempt.as_ref()) {
-            (PersistenceEvent::TranscriptFailed { evidence, .. }, Some(id), Some(_)) => Some(
+        let observed_write_failure = match (&persistence_event, claim_id, attempt.as_ref()) {
+            (
+                PersistenceEvent::TranscriptFailed {
+                    error, evidence, ..
+                },
+                Some(id),
+                Some(_),
+            ) => Some(
                 self.side_effect_routes
-                    .record_transcript_attempt_failure(id, *evidence),
+                    .record_transcript_attempt_failure(id, *evidence, error),
             ),
             _ => None,
         };
@@ -2119,7 +2125,7 @@ impl AsyncRuntimeSessionActor {
         let mut transition = self.service.apply_persistence_transition_from_store(
             persistence_event,
             transcript_store.as_ref(),
-            prior_raw_possible,
+            observed_write_failure,
         )?;
         if transition.applied
             && let Some((entries, path)) = completed_claim

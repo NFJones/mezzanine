@@ -76,6 +76,8 @@ struct ClaimedTranscript {
     attempt: Option<TranscriptWriteAttemptState>,
     /// Sticky uncertainty across failed or unobserved physical dispatches.
     prior_raw_possible: bool,
+    /// First authenticated failure of this logical claim, not of its latest dispatch.
+    first_write_failure: Option<crate::MezError>,
     ordinary_mcp_write_failures: u8,
 }
 
@@ -1131,6 +1133,7 @@ impl RuntimeSideEffectRouter {
                     blocked: false,
                     attempt: None,
                     prior_raw_possible: false,
+                    first_write_failure: None,
                     ordinary_mcp_write_failures: 0,
                 });
             }
@@ -1249,12 +1252,14 @@ impl RuntimeSideEffectRouter {
     }
 
     /// Records a failure only after the actor has authenticated its exact
-    /// physical occurrence. Returns uncertainty predating this dispatch.
+    /// physical occurrence. Returns uncertainty predating this dispatch and
+    /// the retained cause; an unobserved dispatch adds no diagnostic cause.
     pub(super) fn record_transcript_attempt_failure(
         &mut self,
         id: u64,
         evidence: Option<TranscriptWriteFailureEvidence>,
-    ) -> bool {
+        error: &str,
+    ) -> (bool, crate::MezError) {
         let claim = self
             .claimed_transcripts
             .iter_mut()
@@ -1263,7 +1268,16 @@ impl RuntimeSideEffectRouter {
         let previous = claim.prior_raw_possible;
         claim.prior_raw_possible |=
             evidence.is_none_or(TranscriptWriteFailureEvidence::may_have_entered_raw);
-        previous
+        let first = claim.first_write_failure.get_or_insert_with(|| {
+            if evidence == Some(TranscriptWriteFailureEvidence::VerifiedReceiptOverlapMismatch) {
+                crate::MezError::conflict(error)
+            } else {
+                crate::MezError::invalid_state(format!(
+                    "terminal transcript append failed: {error}"
+                ))
+            }
+        });
+        (previous, first.clone())
     }
 
     /// Drains ordered persistence effects for compatibility callers that do
