@@ -96,25 +96,19 @@ impl NativeFilesystemArchiveAcceptance {
 }
 
 impl RuntimeSessionService {
-    /// Records an authenticated terminal write failure for one live native
-    /// archive owner. Only a qualified overlap refusal stays local; other
-    /// failures follow the required-gate error path. Neither retires custody.
-    pub(in crate::runtime) fn retain_native_filesystem_archive_write_failure(
-        &mut self,
+    /// Resolves the joined, still-unsettled native owner of an authenticated
+    /// ordinary append. Used for both retry limits and terminal attribution.
+    fn native_filesystem_archive_write_owner(
+        &self,
         store: &crate::storage::transcript::AgentTranscriptStore,
         path: &std::path::Path,
         batch: &crate::storage::transcript::TranscriptAppendBatch,
-        error: MezError,
-        verified_refusal: bool,
-    ) -> bool {
-        let Some(source) = self
+    ) -> Option<&(String, String, String)> {
+        let source = self
             .persistence
-            .checked_source_for_transcript_append(store, path, batch)
-        else {
-            return false;
-        };
+            .checked_source_for_transcript_append(store, path, batch)?;
         if !source.accepted() || source.append_settled() {
-            return false;
+            return None;
         }
         let settlements = &self.agent.completion_settlements;
         let mut owners = settlements.filesystem.iter().filter(|(key, owner)| {
@@ -127,11 +121,9 @@ impl RuntimeSessionService {
                         .is_some_and(|witness| witness.checked_source() == &source)
             })
         });
-        let Some((key, owner)) = owners.next() else {
-            return false;
-        };
+        let (key, owner) = owners.next()?;
         if owners.next().is_some() || owner.failure.is_some() || owner.archive_storage.is_some() {
-            return false;
+            return None;
         }
         let group = &settlements.groups[&key.0];
         let ready = owner.phase == FilesystemCompletionPhase::PublicationAccepted
@@ -156,10 +148,41 @@ impl RuntimeSessionService {
                     })
                 })
         {
-            return false;
+            return None;
         }
+        Some(key)
+    }
+
+    /// Checks whether the actor-authenticated original claim belongs to a
+    /// joined native producer. This grants no authority to retry or settle it.
+    pub(crate) fn owns_native_filesystem_archive_write(
+        &self,
+        store: &crate::storage::transcript::AgentTranscriptStore,
+        path: &std::path::Path,
+        batch: &crate::storage::transcript::TranscriptAppendBatch,
+    ) -> bool {
+        self.native_filesystem_archive_write_owner(store, path, batch)
+            .is_some()
+    }
+
+    /// Records an authenticated terminal write failure for one live native
+    /// archive owner. Only a qualified overlap refusal stays local; other
+    /// failures follow the required-gate error path. Neither retires custody.
+    pub(in crate::runtime) fn retain_native_filesystem_archive_write_failure(
+        &mut self,
+        store: &crate::storage::transcript::AgentTranscriptStore,
+        path: &std::path::Path,
+        batch: &crate::storage::transcript::TranscriptAppendBatch,
+        error: MezError,
+        verified_refusal: bool,
+    ) -> bool {
+        let Some(key) = self.native_filesystem_archive_write_owner(store, path, batch) else {
+            return false;
+        };
         if !verified_refusal {
-            let attempt = owner.attempt.clone();
+            let attempt = self.agent.completion_settlements.filesystem[key]
+                .attempt
+                .clone();
             self.fail_filesystem_completion(&attempt, &error);
             return false;
         }

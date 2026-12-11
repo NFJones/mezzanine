@@ -2083,14 +2083,26 @@ impl AsyncRuntimeSessionActor {
             ..
         } = &mut persistence_event
             && *retryable
-            && let (Some(id), Some(_)) = (claim_id, attempt.as_ref())
-            && self.service.is_ordinary_mcp_archive_append(path, batch)
-            && self
-                .side_effect_routes
-                .ordinary_mcp_write_retry_exhausted(id)
+            && let (Some(id), Some(store)) = (claim_id, transcript_store.as_ref())
         {
-            *retryable = false;
-            *error = format!("ordinary MCP archive write retries exhausted: {error}");
+            let archive = if self
+                .service
+                .owns_native_filesystem_archive_write(store, path, batch)
+            {
+                Some("native filesystem")
+            } else if self.service.is_ordinary_mcp_archive_append(path, batch) {
+                Some("ordinary MCP")
+            } else {
+                None
+            };
+            if let Some(archive) = archive
+                && self
+                    .side_effect_routes
+                    .completion_archive_write_retry_exhausted(id)
+            {
+                *retryable = false;
+                *error = format!("{archive} archive write retries exhausted: {error}");
+            }
         }
         match &persistence_event {
             PersistenceEvent::TranscriptFailed {

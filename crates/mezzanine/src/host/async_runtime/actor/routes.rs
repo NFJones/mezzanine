@@ -78,7 +78,7 @@ struct ClaimedTranscript {
     prior_raw_possible: bool,
     /// First authenticated failure of this logical claim, not of its latest dispatch.
     first_write_failure: Option<crate::MezError>,
-    ordinary_mcp_write_failures: u8,
+    completion_archive_write_failures: u8,
 }
 
 #[derive(Debug)]
@@ -1134,7 +1134,7 @@ impl RuntimeSideEffectRouter {
                     attempt: None,
                     prior_raw_possible: false,
                     first_write_failure: None,
-                    ordinary_mcp_write_failures: 0,
+                    completion_archive_write_failures: 0,
                 });
             }
         }
@@ -1311,17 +1311,18 @@ impl RuntimeSideEffectRouter {
         self.requeue_claimed_transcripts(Some(id));
     }
 
-    /// Called only after validating and consuming a physical failure witness
-    /// for the exact ordinary MCP archive. Requeue never resets this count.
-    pub(super) fn ordinary_mcp_write_retry_exhausted(&mut self, id: u64) -> bool {
+    /// Counts authenticated failed dispatches for an owned completion archive.
+    /// Requeue never resets this count or the original claim.
+    pub(super) fn completion_archive_write_retry_exhausted(&mut self, id: u64) -> bool {
         const MAX_FAILED_DISPATCHES: u8 = 3;
         let claim = self
             .claimed_transcripts
             .iter_mut()
             .find(|claim| claim.id == id)
-            .expect("validated ordinary MCP write claim disappeared");
-        claim.ordinary_mcp_write_failures = claim.ordinary_mcp_write_failures.saturating_add(1);
-        claim.ordinary_mcp_write_failures >= MAX_FAILED_DISPATCHES
+            .expect("validated completion archive write claim disappeared");
+        claim.completion_archive_write_failures =
+            claim.completion_archive_write_failures.saturating_add(1);
+        claim.completion_archive_write_failures >= MAX_FAILED_DISPATCHES
     }
 
     /// Resolves a legacy untagged failure to the same first owner as settlement.

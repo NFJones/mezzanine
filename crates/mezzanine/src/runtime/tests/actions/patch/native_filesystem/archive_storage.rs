@@ -355,6 +355,71 @@ async fn native_filesystem_writer_overlap_after_partial_write_is_not_local_refus
     qualify_native_filesystem_writer_overlap(true, false).await;
 }
 
+/// A persistent writer fault stops redispatch without releasing the original
+/// joined producer, admitted receipt or required archive gate.
+#[tokio::test(flavor = "current_thread")]
+async fn native_filesystem_writer_exhaustion_preserves_original_owner() {
+    let mut fixture = Fixture::with_transcript_store("archive");
+    let store = fixture.service.agent_transcript_store().unwrap().clone();
+    let path = store
+        .transcript_path(&fixture.turn.conversation_id)
+        .unwrap();
+    let before = read_archive_bytes_if_present(&path);
+    fixture.service.persistence.enable_transcript_adapter();
+    let attempt = fixture.queue();
+    let producer = NativeFilesystemProducer::new(attempt.clone());
+    let actor = ActorFixture::new(fixture);
+    assert!(
+        claim_and_start_native_filesystem_producer(actor.handle.clone(), &producer)
+            .await
+            .unwrap()
+    );
+    let source = checked(&actor, &producer).await;
+    let receipt = producer.register_archive_worker(&source).unwrap().unwrap();
+    assert!(receipt.observe().await.unwrap().is_none());
+    let pending = store.pending_append_receipts().unwrap();
+    assert_eq!(pending.len(), 1);
+
+    store.fail_transcript_append_attempts(u8::MAX);
+    let report = run_async_persistence_side_effect_service(
+        &actor.handle,
+        AsyncRuntimeSideEffectServiceConfig {
+            max_polls: 6,
+            drain_limit: 64,
+            idle_interval: Duration::from_millis(1),
+        },
+        |_, _| false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.failed, 3);
+    for _ in 0..2 {
+        let Err(error) = observe_joined_filesystem_settlement(&actor.handle, &producer).await
+        else {
+            panic!("exhaustion must surface as a required gate failure");
+        };
+        assert!(
+            error
+                .message()
+                .contains("injected consecutive transcript append failure")
+        );
+    }
+    assert_eq!(actor.handle.recover_claimed_transcripts().await.unwrap(), 0);
+    assert!(!receipt.observed().unwrap().unwrap());
+    assert!(producer.transfer_acknowledgement().unwrap().is_none());
+    assert_eq!(store.pending_append_receipts().unwrap(), pending);
+    assert_eq!(read_archive_bytes_if_present(&path), before);
+    let fixture = actor.finish().await;
+    assert!(fixture.service.completion_admission_is_inhibited());
+    assert!(Arc::ptr_eq(
+        &producer.joined_outcome().unwrap(),
+        &fixture
+            .service
+            .retained_native_filesystem_outcome(&attempt)
+            .unwrap()
+    ));
+}
+
 /// Stop must report the original refusal without restaging the archive or
 /// escalating it. A new conversation remains fenced by the active binding.
 #[tokio::test(flavor = "current_thread")]
