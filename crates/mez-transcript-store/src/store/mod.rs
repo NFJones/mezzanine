@@ -1257,8 +1257,8 @@ impl AgentTranscriptStore {
         &self.root
     }
 
-    /// Returns the root directory used by this store.
-    #[cfg(any(test, feature = "test-support"))]
+    /// Returns the configured root without filesystem I/O, so callers can
+    /// match destinations independently of retention and compaction settings.
     pub fn root(&self) -> &Path {
         &self.root
     }

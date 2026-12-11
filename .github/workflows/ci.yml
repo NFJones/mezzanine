@@ -31,6 +31,9 @@ jobs:
           components: rustfmt, clippy
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+      # All-targets builds enable dev-dependency features that cargo install does not.
+      - name: Check the installable binary with default features
+        run: cargo check --locked -p mezzanine --bin mez
       - name: Check formatting
         run: cargo fmt --all --check
       - name: Check all targets
