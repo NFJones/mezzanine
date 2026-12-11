@@ -339,12 +339,16 @@ impl AgentTranscriptStore {
     /// worker could otherwise lock a replacement while this waiter owns the
     /// old descriptor. This does not pin the namespace against later edits.
     fn check_acquired_conversation_lock(&self, conversation_id: &str, file: &File) -> Result<()> {
-        let path = self
-            .root
-            .join(".conversation-locks")
-            .join(format!("{conversation_id}.lock"));
+        let directory = self.root.join(".conversation-locks");
         let changed =
             || TranscriptStoreError::conflict("conversation lock changed during acquisition");
+        match fs::symlink_metadata(&directory) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Err(changed()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(changed()),
+            Err(error) => return Err(error.into()),
+        }
+        let path = directory.join(format!("{conversation_id}.lock"));
         let selected = match fs::symlink_metadata(path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(changed()),

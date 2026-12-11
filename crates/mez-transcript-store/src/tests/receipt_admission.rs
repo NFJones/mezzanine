@@ -1202,13 +1202,29 @@ fn accounted_receipt_refuses_aliased_conversation_lock() {
 #[cfg(unix)]
 #[test]
 fn conversation_lock_waiter_refuses_replaced_leaf() {
-    let root = temp_root("conversation-lock-replaced-while-waiting");
+    refuse_rebound_conversation_lock(false);
+}
+
+/// The same leaf inode is not sufficient when reached through a directory alias.
+#[cfg(unix)]
+#[test]
+fn conversation_lock_waiter_refuses_rebound_directory() {
+    refuse_rebound_conversation_lock(true);
+}
+
+#[cfg(unix)]
+fn refuse_rebound_conversation_lock(alias_directory: bool) {
+    use std::os::unix::fs::symlink;
+
+    let root = temp_root("conversation-lock-rebound-while-waiting");
     let store = AgentTranscriptStore::new(&root);
     let conversation = "conversation-a";
     let original = store
         .acquire_conversation_lock_without_recovery(conversation)
         .unwrap();
-    let path = root.join(".conversation-locks").join("conversation-a.lock");
+    let directory = root.join(".conversation-locks");
+    let moved_directory = root.join("old-locks");
+    let path = directory.join("conversation-a.lock");
     let entered = store.observe_fork_lock_contention_for_tests(conversation);
     let cancelled = std::sync::atomic::AtomicBool::new(false);
     let refused = std::thread::scope(|scope| {
@@ -1219,8 +1235,13 @@ fn conversation_lock_waiter_refuses_replaced_leaf() {
             .recv_timeout(std::time::Duration::from_secs(5))
             .is_ok();
         let replacement = replaced.then(|| {
-            fs::rename(&path, root.join("old.lock"))?;
-            fs::write(&path, b"replacement lock")
+            if alias_directory {
+                fs::rename(&directory, &moved_directory)?;
+                symlink(&moved_directory, &directory)
+            } else {
+                fs::rename(&path, root.join("old.lock"))?;
+                fs::write(&path, b"replacement lock")
+            }
         });
         drop(original);
         let result = waiter.join().unwrap();
@@ -1230,6 +1251,10 @@ fn conversation_lock_waiter_refuses_replaced_leaf() {
         result
     });
     let bytes = fs::read(&path).unwrap();
+    if alias_directory {
+        fs::remove_file(&directory).unwrap();
+        fs::rename(&moved_directory, &directory).unwrap();
+    }
     drop(
         store
             .acquire_conversation_lock_without_recovery(conversation)
@@ -1242,7 +1267,12 @@ fn conversation_lock_waiter_refuses_replaced_leaf() {
         error.message(),
         "conversation lock changed during acquisition"
     );
-    assert_eq!(bytes, b"replacement lock");
+    let expected: &[u8] = if alias_directory {
+        b""
+    } else {
+        b"replacement lock"
+    };
+    assert_eq!(bytes, expected);
 }
 
 /// Refuse a pre-existing lock-directory alias before fixing private modes.
