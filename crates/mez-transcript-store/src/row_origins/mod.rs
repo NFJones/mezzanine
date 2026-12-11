@@ -16,9 +16,10 @@ use mez_agent::{
     ContextBlockOccurrenceId, TranscriptEntry, TranscriptRole, transcript::TranscriptContextRecord,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat, unlinkat};
 use sha2::{Digest, Sha256};
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::{collections::BTreeMap, fs, io::Read, path::Path};
 
 mod costs;
@@ -39,39 +40,42 @@ const STAGING_FILE_NAME: &str = ".row-origins.sqlite3.new";
 mod content_edit;
 pub(super) use content_edit::ContentRowRevision;
 
-/// Discards an interrupted staging file under the conversation mutation lease.
-fn discard_interrupted_row_origins_staging(path: &Path) -> Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            if !metadata.is_file() || metadata.nlink() != 1 {
+/// Discards an interrupted staging file in the selected directory under the
+/// conversation mutation lease. The ambient parent path is not used for removal.
+fn discard_interrupted_row_origins_staging(directory: &fs::File) -> Result<()> {
+    match statat(directory, STAGING_FILE_NAME, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => {
+            if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile || stat.st_nlink != 1
+            {
                 return Err(TranscriptStoreError::conflict(
                     "transcript row origins staging requires a regular file with exactly one link",
                 ));
             }
-            fs::remove_file(path)?;
+            unlinkat(directory, STAGING_FILE_NAME, AtFlags::empty())
+                .map_err(std::io::Error::from)?;
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+        Err(rustix::io::Errno::NOENT) => {}
+        Err(error) => return Err(std::io::Error::from(error).into()),
     }
     Ok(())
 }
 
-/// Creates a private file without truncating an entry that appears after
-/// cleanup. SQLite still opens the name separately.
-fn create_row_origins_staging(path: &Path) -> Result<fs::File> {
-    let file = match fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+/// Creates a private file in the selected directory without truncating an
+/// entry that appears after cleanup. SQLite still opens the name separately.
+fn create_row_origins_staging(directory: &fs::File) -> Result<fs::File> {
+    let file = match openat(
+        directory,
+        STAGING_FILE_NAME,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    ) {
+        Ok(file) => fs::File::from(file),
+        Err(rustix::io::Errno::EXIST) => {
             return Err(TranscriptStoreError::conflict(
                 "transcript row origins staging appeared during initialization",
             ));
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(std::io::Error::from(error).into()),
     };
     file.set_permissions(fs::Permissions::from_mode(0o600))?;
     Ok(file)
@@ -182,7 +186,7 @@ impl AgentTranscriptStore {
             );
             check_row_origins_directory(&directory, &parent)?;
             let temporary = directory.join(STAGING_FILE_NAME);
-            discard_interrupted_row_origins_staging(&temporary)?;
+            discard_interrupted_row_origins_staging(&parent)?;
             #[cfg(test)]
             {
                 let barrier = self.row_origins_creation_barrier.lock().unwrap().take();
@@ -194,7 +198,8 @@ impl AgentTranscriptStore {
                         .unwrap();
                 }
             }
-            let staging = create_row_origins_staging(&temporary)?;
+            check_row_origins_directory(&directory, &parent)?;
+            let staging = create_row_origins_staging(&parent)?;
             check_row_origins_directory(&directory, &parent)?;
             check_initialized_row_origins_name(&temporary, &staging)?;
             let connection = Connection::open_with_flags(

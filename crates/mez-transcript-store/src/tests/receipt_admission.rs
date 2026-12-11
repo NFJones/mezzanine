@@ -1699,6 +1699,67 @@ fn accounted_commit_preserves_late_placement_staging_entry() {
     assert!(remaining.unwrap().is_empty());
 }
 
+/// A directory replacement before placement staging must not receive any
+/// staging file, RAW data, or placement state from the original writer.
+#[test]
+fn accounted_commit_leaves_rebound_placement_directory_untouched() {
+    let root = temp_root("accounted-rebound-placement-directory");
+    let store = AgentTranscriptStore::new(&root);
+    let row = entry("conversation-b", 1, TranscriptRole::User);
+    let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+    let conversation = batch.conversation_id();
+    store.accept_transcript_append_receipt(&batch, 1).unwrap();
+    let raw = store.transcript_path(conversation).unwrap();
+    let directory = raw.parent().unwrap();
+    let original = root.join("original-placement-directory");
+    let (observed, entered) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    *store.row_origins_creation_barrier.lock().unwrap() =
+        Some(crate::types::ArchiveRecoveryReadBarrier { observed, resume });
+    let writer = thread::spawn({
+        let store = store.clone();
+        let batch = batch.clone();
+        move || store.commit_accounted_transcript_batch(&batch, 1)
+    });
+    let reached = entered.recv_timeout(Duration::from_secs(5));
+    let replaced = reached.is_ok().then(|| {
+        fs::rename(directory, &original)?;
+        fs::create_dir(directory)
+    });
+    let released = release.send(());
+    let refused = writer.join().unwrap();
+    reached.expect("commit did not reach placement staging");
+    replaced.unwrap().unwrap();
+    released.unwrap();
+
+    let replacement_empty = fs::read_dir(directory).unwrap().next().is_none();
+    let original_staged = original.join(".row-origins.sqlite3.new").exists();
+    let held = store.pending_append_receipts().unwrap();
+    let replacement = root.join("replacement-placement-directory");
+    fs::rename(directory, replacement).unwrap();
+    fs::rename(original, directory).unwrap();
+    let recovered = store.commit_accounted_transcript_batch(&batch, 1);
+    let rows = store.inspect(conversation);
+    let remaining = store.pending_append_receipts();
+    fs::remove_dir_all(root).unwrap();
+
+    assert!(
+        replacement_empty,
+        "writer touched the replacement directory"
+    );
+    assert!(!original_staged, "writer knew the selection had changed");
+    let error = refused.unwrap_err();
+    assert_eq!(error.kind(), crate::TranscriptStoreErrorKind::Conflict);
+    assert_eq!(
+        error.message(),
+        "transcript row origins directory changed during initialization"
+    );
+    assert_eq!(held, vec![vec![row.clone()]]);
+    assert!(recovered.unwrap() > 0);
+    assert_eq!(rows.unwrap(), vec![row]);
+    assert!(remaining.unwrap().is_empty());
+}
+
 /// The ordinary accounted path must retire B's own receipt even while A's
 /// writer holds its conversation mutation lease inside the same store.
 #[test]
