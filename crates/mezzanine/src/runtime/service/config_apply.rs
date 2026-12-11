@@ -76,15 +76,32 @@ fn project_overlay_is_trusted(
     })
 }
 
-/// Compare the open source using constant working space and at most the
-/// original byte length plus one. Refuse nonregular replacements before reads.
-fn project_overlay_bytes_match(path: &Path, expected: &[u8]) -> Result<bool> {
-    let mut file = fs::OpenOptions::new()
+/// Discovery only describes the path at lookup time. Open without waiting for
+/// a pipe peer, then qualify the actual descriptor before reading any bytes.
+fn open_project_overlay(path: &Path) -> Result<fs::File> {
+    let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(path)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.len() != expected.len() as u64 {
+    if !file.metadata()?.is_file() {
+        return Err(MezError::conflict(
+            "project overlay source is no longer a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+fn read_project_overlay_text(path: &Path) -> Result<String> {
+    let mut text = String::new();
+    open_project_overlay(path)?.read_to_string(&mut text)?;
+    Ok(text)
+}
+
+/// Compare the open source using constant working space and at most the
+/// original byte length plus one.
+fn project_overlay_bytes_match(path: &Path, expected: &[u8]) -> Result<bool> {
+    let mut file = open_project_overlay(path)?;
+    if file.metadata()?.len() != expected.len() as u64 {
         return Ok(false);
     }
     let mut buffer = [0; 8192];
@@ -735,7 +752,7 @@ impl RuntimeSessionService {
                 format: ConfigFormat::from_path(&overlay_path)?,
                 scope: ConfigScope::ProjectOverlay,
                 trusted: project_overlay_is_trusted(trust_store, &overlay_path),
-                text: fs::read_to_string(&overlay_path)?,
+                text: read_project_overlay_text(&overlay_path)?,
             };
             if let Some(existing) = layers.iter_mut().find(|layer| {
                 layer.scope == ConfigScope::ProjectOverlay
@@ -1456,6 +1473,16 @@ mod tests {
         changed.push(b'\n');
         fs::write(&path, changed).unwrap();
         assert!(!project_overlay_bytes_match(&path, &expected).unwrap());
+
+        // Discovery may have selected a regular file before its path changed.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        for error in [
+            read_project_overlay_text(&path).unwrap_err(),
+            project_overlay_bytes_match(&path, &expected).unwrap_err(),
+        ] {
+            assert!(error.message().contains("no longer a regular file"));
+        }
     }
 
     #[test]
