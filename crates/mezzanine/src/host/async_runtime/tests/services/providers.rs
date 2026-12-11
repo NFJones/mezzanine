@@ -432,12 +432,31 @@ enum HeldPromptChange {
 #[tokio::test(flavor = "current_thread")]
 async fn async_framed_prompt_adoption_scaling_observation() {
     for rows in [32, 320] {
-        qualify_prompt_history_worker_with_archive(true, false, HeldPromptChange::None, rows).await;
+        qualify_prompt_history_worker_with_archive(true, false, HeldPromptChange::None, rows, None)
+            .await;
+    }
+}
+
+/// Exercises the framed actor path, not only the blocking history function.
+/// The warm handle is primed from the same checked archive it will admit.
+#[tokio::test(flavor = "current_thread")]
+async fn async_framed_typed_prompt_adopts_cold_and_warm_history() {
+    for rows in [32, 320] {
+        for warm in [false, true] {
+            qualify_prompt_history_worker_with_archive(
+                true,
+                false,
+                HeldPromptChange::None,
+                rows,
+                Some(warm),
+            )
+            .await;
+        }
     }
 }
 
 async fn qualify_prompt_history_worker(control: bool, snapshots: bool, change: HeldPromptChange) {
-    qualify_prompt_history_worker_with_archive(control, snapshots, change, 0).await;
+    qualify_prompt_history_worker_with_archive(control, snapshots, change, 0, None).await;
 }
 
 async fn qualify_prompt_history_worker_with_archive(
@@ -445,8 +464,10 @@ async fn qualify_prompt_history_worker_with_archive(
     snapshots: bool,
     change: HeldPromptChange,
     rows: u64,
+    typed_warm: Option<bool>,
 ) {
     use crate::security::project::{ProjectTrustStore, TrustDecision};
+    use crate::test_support::replay_epoch::{CONVERSATION, Fixture};
     use futures_util::FutureExt;
 
     let started = StdArc::new(tokio::sync::Notify::new());
@@ -457,7 +478,12 @@ async fn qualify_prompt_history_worker_with_archive(
         rand::random::<u128>()
     ));
     std::fs::create_dir(&transcript_root).unwrap();
-    let transcript_store = AgentTranscriptStore::new(transcript_root.clone());
+    let typed = typed_warm.map(|_| Fixture::new());
+    let transcript_store = AgentTranscriptStore::new(
+        typed
+            .as_ref()
+            .map_or(&transcript_root, |fixture| &fixture.root),
+    );
     service.set_agent_transcript_store(transcript_store.clone());
     let primary = service
         .attach_primary("primary", true, Size::new(80, 24).unwrap(), 10)
@@ -499,7 +525,16 @@ async fn qualify_prompt_history_worker_with_archive(
         .unwrap()
         .session_id
         .clone();
-    let seed = (1..=rows)
+    let conversation = if typed.is_some() {
+        service
+            .agent_shell_store_mut()
+            .bind_conversation("%1", CONVERSATION, rows)
+            .unwrap();
+        CONVERSATION.to_owned()
+    } else {
+        conversation
+    };
+    let seed = (1..=if typed.is_some() { 0 } else { rows })
         .map(|sequence| mez_agent::TranscriptEntry {
             conversation_id: conversation.clone(),
             sequence,
@@ -511,7 +546,32 @@ async fn qualify_prompt_history_worker_with_archive(
             content: format!("{sequence:04}: {}", "generated history ".repeat(32)),
         })
         .collect::<Vec<_>>();
-    let archive_bytes = if rows > 0 {
+    let archive_bytes = if let Some(fixture) = &typed {
+        let mut archive = fixture.delayed_original_rows();
+        let template = archive.last().unwrap().clone();
+        archive.extend((archive.len() as u64 + 1..=rows).map(|sequence| {
+            mez_agent::TranscriptEntry {
+                sequence,
+                content: format!("audit only {}", "diagnostic ".repeat(32)),
+                ..template.clone()
+            }
+        }));
+        let batch = crate::storage::transcript::TranscriptAppendBatch::owned_rows(archive).unwrap();
+        fixture
+            .store
+            .commit_accounted_transcript_batch(&batch, 91)
+            .unwrap();
+        if typed_warm == Some(true) {
+            let snapshot = transcript_store
+                .conversation_replay_snapshot(&conversation, &[], |_| None)
+                .unwrap();
+            assert!(snapshot.replay.is_some());
+            assert_eq!(snapshot.view.committed.len() as u64, rows);
+        }
+        std::fs::metadata(transcript_store.transcript_path(&conversation).unwrap())
+            .unwrap()
+            .len()
+    } else if rows > 0 {
         transcript_store.append_many(&seed).unwrap();
         service
             .agent_shell_store_mut()
@@ -922,7 +982,7 @@ async fn qualify_prompt_history_worker_with_archive(
         }
         if rows > 0 {
             eprintln!(
-                "FRAMED_PROMPT rows={rows} archive_bytes={archive_bytes} worker_ms={} apply_ms={}",
+                "FRAMED_PROMPT typed_warm={typed_warm:?} rows={rows} archive_bytes={archive_bytes} worker_ms={} apply_ms={}",
                 applied
                     .phase_latency(AsyncRuntimeLatencyPhase::PromptHistoryWorker)
                     .sum,
@@ -974,7 +1034,32 @@ async fn qualify_prompt_history_worker_with_archive(
     );
     assert_eq!(&turn.conversation_id, bound);
     let contexts = exit.service.agent_turn_contexts();
-    if rows > 0 {
+    if let Some(fixture) = &typed {
+        let saved = fixture.source.context().chronology();
+        let context = &contexts[&turn.turn_id];
+        let chronology = context.chronology();
+        assert!(chronology.len() > saved.len());
+        for (old, current) in saved.iter().zip(chronology) {
+            if old.sequence() == fixture.instruction {
+                // New-task admission retires the previous instruction without
+                // changing its event identity or bytes.
+                assert_eq!(current.sequence(), old.sequence());
+                assert_eq!(current.record(), old.record());
+                assert_eq!(current.block(), old.block());
+                assert_eq!(
+                    current.retention(),
+                    mez_agent::ContextRetention::Summarizable
+                );
+            } else {
+                assert_eq!(current, old);
+            }
+        }
+        assert!(context.execution_group_is_pending(&fixture.group));
+        assert!(chronology[saved.len()..].iter().all(|event| {
+            let content = &event.block().content;
+            !content.starts_with("audit only ") && !content.contains("MUST_NOT_REENTER")
+        }));
+    } else if rows > 0 {
         let chronology = contexts[&turn.turn_id].chronology();
         assert!(chronology.len() > seed.len());
         assert!(chronology.iter().zip(&seed).all(|(event, row)| {
