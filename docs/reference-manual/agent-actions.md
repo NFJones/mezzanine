@@ -145,6 +145,14 @@ Accepted joined spawns retain their original source while other work runs, so
 waiting for a child cannot hold up publication of an already committed patch.
 Once file work settles, a parent waiting only for joined children releases its
 scheduler capacity so those children can run.
+An archive write failure after a native patch does not undo confirmed file
+changes. Automatic retries are bounded and retain the first observed writer
+error. If retries are exhausted, the archive remains unsettled and the affected
+turn cannot continue. When the original writer verifies an overlap with
+conflicting saved rows and no earlier write could have changed those rows,
+`/stop` reports the retained refusal without retrying the patch or acknowledging
+the archive. Starting a new conversation in that pane can remain blocked while
+the original turn still owns unsettled work.
 Use the actual action result and [sandbox status](../safety-and-trust/sandboxing.md).
 
 Native descriptor reads, staged writes and byte verification check the original

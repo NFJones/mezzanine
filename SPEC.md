@@ -14250,6 +14250,24 @@ Native actor archive preparation MUST NOT select inline persistence. Checked
 logical source/append ownership MUST NOT imply physical append, durability,
 worker join, continuation or producer retirement; those gates remain distinct.
 
+For the exact joined native owner of an ordinary archive append, the writer
+MUST stop automatic redispatch after at most three authenticated retryable
+dispatch failures. Each dispatch MAY make one checked retry of the same
+immutable receipt. Redispatch MUST retain the claim's first authenticated error
+and any prior uncertainty about RAW effects. A missing callback adds uncertainty,
+not an authenticated error. Exhaustion MUST retain the original archive and
+producer obligations and fail the required gate, without granting continuation
+or acknowledging storage or producer transfer.
+
+An authenticated first store call in a writer dispatch that refuses receipt
+admission on a descriptor-qualified RAW overlap mismatch MAY be retained as
+an original-owner refusal when there are no possible RAW effects from earlier
+dispatches. A later mismatch MUST NOT mask an earlier authenticated cause or
+turn an uncertain write into a local refusal. Observing the retained local
+refusal on Stop MUST NOT restage the archive or acknowledge transfer. This rule
+does not qualify failures of fresh receipt admission, generic I/O failures, or
+loss of the original actor or producer authority.
+
 Physical native filesystem archive acceptance MUST additionally verify the
 minimal required original RAW prefix under its conversation append lock. The
 expectation MUST bind every row field and occurrence, its inclusive frontier,
