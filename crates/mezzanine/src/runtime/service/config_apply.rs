@@ -1,6 +1,8 @@
 //! Live configuration replacement, reload, application, memory, and trust prompts.
 
 use std::borrow::Cow;
+use std::io::{ErrorKind, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::sync::Arc;
 
 use super::mcp_helpers::{
@@ -49,6 +51,54 @@ use crate::runtime::{
 };
 use crate::security::project::{ProjectTrustProvenance, resolve_project_trust_provenance};
 use mez_agent::ModelProfileDefinition;
+
+fn project_overlay_name(count: usize, index: usize) -> String {
+    if count == 1 {
+        "project".to_string()
+    } else {
+        format!("project:{}", index + 1)
+    }
+}
+
+/// Resolve trust from each file's directory, not from the repository root:
+/// a more specific rejected or revoked boundary still governs nested files.
+fn project_overlay_is_trusted(
+    store: Option<&crate::security::project::ProjectTrustStore>,
+    path: &Path,
+) -> bool {
+    path.parent().is_some_and(|directory| {
+        store.is_some_and(|store| {
+            matches!(
+                resolve_project_trust_provenance(store, directory),
+                ProjectTrustProvenance::TrustedRoot(_)
+            )
+        })
+    })
+}
+
+/// Compare the open source using constant working space and at most the
+/// original byte length plus one. Refuse nonregular replacements before reads.
+fn project_overlay_bytes_match(path: &Path, expected: &[u8]) -> Result<bool> {
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() != expected.len() as u64 {
+        return Ok(false);
+    }
+    let mut buffer = [0; 8192];
+    for chunk in expected.chunks(buffer.len()) {
+        let observed = &mut buffer[..chunk.len()];
+        match file.read_exact(observed) {
+            Ok(()) if observed == chunk => {}
+            Ok(()) => return Ok(false),
+            Err(error) if error.kind() == ErrorKind::UnexpectedEof => return Ok(false),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(file.take(1).read(&mut buffer[..1])? == 0)
+}
 
 /// The effective input that failed, separate from its user-facing diagnostic.
 enum RuntimeOptionSource<'a> {
@@ -539,13 +589,11 @@ impl RuntimeSessionService {
         }
         if let Some(cwd) = prepared.cwd {
             let installed = self.integration.config_layers();
-            let (current, _) =
-                Self::read_project_overlay_layers(&cwd, installed, self.project_trust_store())?;
             let expected = prepared
                 .prepared
                 .as_ref()
                 .map_or(installed, |config| config.layers.as_slice());
-            if !current.iter().map(Cow::as_ref).eq(expected) {
+            if !self.prompt_overlay_sources_match(&cwd, expected)? {
                 return Err(MezError::conflict(
                     "project overlays changed during prompt preparation",
                 ));
@@ -561,15 +609,43 @@ impl RuntimeSessionService {
     /// This is observation only: a changed layer requires a new prompt admission
     /// so the new configuration and its hooks can be applied in order.
     pub(in crate::runtime) fn check_prompt_overlay_is_current(&self, cwd: &Path) -> Result<()> {
-        let installed = self.integration.config_layers();
-        let (current, _) =
-            Self::read_project_overlay_layers(cwd, installed, self.project_trust_store())?;
-        if !current.iter().map(Cow::as_ref).eq(installed) {
+        if !self.prompt_overlay_sources_match(cwd, self.integration.config_layers())? {
             return Err(MezError::conflict(
                 "project overlays changed during prompt history preparation",
             ));
         }
         Ok(())
+    }
+
+    /// Compare discovered sources with the already composed layer image. The
+    /// discovery order determines each layer name, not its position relative
+    /// to unrelated installed layers. No candidate text is retained here.
+    fn prompt_overlay_sources_match(&self, cwd: &Path, expected: &[ConfigLayer]) -> Result<bool> {
+        let paths = discover_existing_overlays(&discover_project_root(cwd), cwd)?;
+        let overlays = expected
+            .iter()
+            .filter(|layer| layer.scope == ConfigScope::ProjectOverlay)
+            .collect::<Vec<_>>();
+        if paths.len() != overlays.len() {
+            return Ok(false);
+        }
+        for (index, path) in paths.iter().enumerate() {
+            let mut matching = overlays
+                .iter()
+                .filter(|layer| layer.path.as_ref() == Some(path));
+            let Some(layer) = matching.next() else {
+                return Ok(false);
+            };
+            if matching.next().is_some()
+                || layer.name != project_overlay_name(paths.len(), index)
+                || layer.format != ConfigFormat::from_path(path)?
+                || layer.trusted != project_overlay_is_trusted(self.project_trust_store(), path)
+                || !project_overlay_bytes_match(path, layer.text.as_bytes())?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn install_prepared_project_overlay(
@@ -636,21 +712,6 @@ impl RuntimeSessionService {
         let project_root = discover_project_root(current_dir);
         let overlay_files = discover_existing_overlays(&project_root, current_dir)?;
 
-        // Overlay trust is resolved against each overlay file's own directory
-        // rather than the discovered repository root. Repository discovery
-        // walks past a marker-less nested root up to a trusted ancestor, so the
-        // ancestor decision must not mark an overlay under a deeper rejected or
-        // revoked root as trusted.
-        let overlay_is_trusted = |path: &Path| {
-            path.parent().is_some_and(|directory| {
-                trust_store.is_some_and(|store| {
-                    matches!(
-                        resolve_project_trust_provenance(store, directory),
-                        ProjectTrustProvenance::TrustedRoot(_)
-                    )
-                })
-            })
-        };
         let selected = overlay_files.iter().cloned().collect::<BTreeSet<_>>();
         // Build the replacement in isolation: a later read failure must not
         // leave the layer list out of sync with the applied configuration.
@@ -668,17 +729,12 @@ impl RuntimeSessionService {
 
         let overlay_count = overlay_files.len();
         for (index, overlay_path) in overlay_files.into_iter().enumerate() {
-            let name = if overlay_count == 1 {
-                "project".to_string()
-            } else {
-                format!("project:{}", index + 1)
-            };
             let refreshed = ConfigLayer {
-                name,
+                name: project_overlay_name(overlay_count, index),
                 path: Some(overlay_path.clone()),
                 format: ConfigFormat::from_path(&overlay_path)?,
                 scope: ConfigScope::ProjectOverlay,
-                trusted: overlay_is_trusted(&overlay_path),
+                trusted: project_overlay_is_trusted(trust_store, &overlay_path),
                 text: fs::read_to_string(&overlay_path)?,
             };
             if let Some(existing) = layers.iter_mut().find(|layer| {
@@ -1370,6 +1426,37 @@ impl RuntimeSessionService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompt_overlay_source_comparison_checks_the_complete_file() {
+        struct TestDirectory(PathBuf);
+        impl Drop for TestDirectory {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let path = std::env::temp_dir().join(format!(
+            "mez-prompt-overlay-comparison-{:032x}",
+            rand::random::<u128>()
+        ));
+        fs::create_dir(&path).unwrap();
+        let root = TestDirectory(path);
+        let path = root.0.join("overlay.toml");
+        let expected = vec![b'#'; 8192 + 17];
+        fs::write(&path, &expected).unwrap();
+        assert!(project_overlay_bytes_match(&path, &expected).unwrap());
+
+        let mut changed = expected.clone();
+        changed[8192] = b' ';
+        fs::write(&path, &changed).unwrap();
+        assert!(!project_overlay_bytes_match(&path, &expected).unwrap());
+        fs::write(&path, &expected[..8192]).unwrap();
+        assert!(!project_overlay_bytes_match(&path, &expected).unwrap());
+        changed[8192] = b'#';
+        changed.push(b'\n');
+        fs::write(&path, changed).unwrap();
+        assert!(!project_overlay_bytes_match(&path, &expected).unwrap());
+    }
 
     #[test]
     fn prompt_overlay_capture_shares_immutable_installed_layers() {
