@@ -14,6 +14,7 @@ mod schema;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -668,17 +669,15 @@ fn acquire_lock_with_operation(
     busy_message: &str,
 ) -> Result<fs::File> {
     let path = store.root.join(CATALOG_LOCK_FILE_NAME);
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path)?;
-    set_private_file_permissions(&path)?;
+    let file = open_catalog_lock(&path, true)?;
     let deadline = Instant::now() + wait;
     loop {
         match flock(&file, operation) {
-            Ok(()) => return Ok(file),
+            Ok(()) => {
+                check_acquired_catalog_lock(&path, &file)?;
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+                return Ok(file);
+            }
             Err(error) => {
                 let error = std::io::Error::from(error);
                 if error.kind() != std::io::ErrorKind::WouldBlock {
@@ -693,14 +692,72 @@ fn acquire_lock_with_operation(
     }
 }
 
+/// Rejects aliased or special lock leaves before use. The second check is on
+/// the opened descriptor, not on a second lookup of the pathname.
+fn open_catalog_lock(path: &Path, create: bool) -> Result<fs::File> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => check_catalog_lock_file(&metadata)?,
+        Err(error) if create && error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error.into()),
+    }
+    let file = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(create)
+        .mode(0o600)
+        .custom_flags(
+            rustix::fs::OFlags::NOFOLLOW.bits() as i32 | rustix::fs::OFlags::NONBLOCK.bits() as i32,
+        )
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if matches!(error.kind(), std::io::ErrorKind::IsADirectory) => {
+            return Err(invalid_catalog_lock());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    check_catalog_lock_file(&file.metadata()?)?;
+    Ok(file)
+}
+
+fn invalid_catalog_lock() -> TranscriptStoreError {
+    TranscriptStoreError::conflict("catalog lock must be a regular file with exactly one link")
+}
+
+fn check_catalog_lock_file(metadata: &fs::Metadata) -> Result<()> {
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(invalid_catalog_lock());
+    }
+    Ok(())
+}
+
+/// A waiter may acquire an old inode after the lock name has been replaced.
+/// Requalify before SQLite opens; this is not a lifetime namespace lease.
+fn check_acquired_catalog_lock(path: &Path, file: &fs::File) -> Result<()> {
+    let changed = || TranscriptStoreError::conflict("catalog lock changed during acquisition");
+    let selected = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(changed()),
+        Err(error) => return Err(error.into()),
+    };
+    let acquired = file.metadata()?;
+    check_catalog_lock_file(&selected)?;
+    check_catalog_lock_file(&acquired)?;
+    if (selected.dev(), selected.ino()) != (acquired.dev(), acquired.ino()) {
+        return Err(changed());
+    }
+    Ok(())
+}
+
 fn catalog_lock_available(store: &AgentTranscriptStore) -> bool {
     let path = store.root.join(CATALOG_LOCK_FILE_NAME);
-    let file = match OpenOptions::new().read(true).write(true).open(path) {
+    let file = match open_catalog_lock(&path, false) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(error) if error.io_kind() == Some(std::io::ErrorKind::NotFound) => return true,
         Err(_) => return false,
     };
     flock(&file, FlockOperation::NonBlockingLockExclusive).is_ok()
+        && check_acquired_catalog_lock(&path, &file).is_ok()
 }
 
 /// Atomically records completion of schema-v1 metadata migration.

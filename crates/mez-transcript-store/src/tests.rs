@@ -8523,6 +8523,42 @@ fn transcript_store_catalog_status_reports_lock_contention() {
     let _ = fs::remove_dir_all(root);
 }
 
+/// Catalog mutation and status must not use another file as the shared lock.
+#[test]
+fn transcript_store_catalog_refuses_aliased_lock() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::Path;
+
+    use crate::TranscriptStoreErrorKind;
+
+    let root = temp_root("catalog-aliased-lock");
+    let store = AgentTranscriptStore::new(root.clone());
+    store.initialize(100).unwrap();
+    let lock = root.join(".catalog-migration.lock");
+    let target = root.join("unrelated-file");
+    fs::remove_file(&lock).unwrap();
+    fs::write(&target, b"unrelated").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+
+    for link in [symlink::<&Path, &Path>, fs::hard_link::<&Path, &Path>] {
+        link(&target, &lock).unwrap();
+        let available = store.catalog_status().lock_available;
+        let result = store.rebuild_catalog(101);
+        let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert!(!available);
+        assert_eq!(
+            result.unwrap_err().kind(),
+            TranscriptStoreErrorKind::Conflict
+        );
+        assert_eq!(mode, 0o640);
+        assert_eq!(fs::read(&target).unwrap(), b"unrelated");
+        fs::remove_file(&lock).unwrap();
+    }
+    store.rebuild_catalog(102).unwrap();
+    assert!(store.catalog_status().integrity_ok);
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// Verifies an explicit rebuild reports bounded lock contention instead of
 /// waiting indefinitely or entering the recovery scanner concurrently.
 #[test]
