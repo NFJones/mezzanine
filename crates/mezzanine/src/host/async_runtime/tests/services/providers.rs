@@ -633,6 +633,7 @@ async fn qualify_prompt_history_worker_with_archive(
     };
 
     let scenario = async {
+        let submitted_at = std::time::Instant::now();
         let replay = if control {
             let frame = crate::control::encode_control_body(
                 r#"{"jsonrpc":"2.0","id":"prompt","method":"agent/shell/command","params":{"idempotency_key":"prompt-once","input":"prepare the transcript history"}}"#,
@@ -674,6 +675,8 @@ async fn qualify_prompt_history_worker_with_archive(
                 .unwrap();
             None
         };
+        // This is the submitting client's acknowledgment, not turn admission.
+        let acceptance_us = submitted_at.elapsed().as_micros();
         tokio::time::timeout(Duration::from_secs(2), started.notified())
             .await
             .expect("prompt history worker must reach its deterministic gate");
@@ -684,6 +687,14 @@ async fn qualify_prompt_history_worker_with_archive(
                 .unwrap()
                 .is_empty(),
             "provider work must wait for history commit"
+        );
+        assert!(
+            handle
+                .drain_agent_provider_dispatch_side_effects(2)
+                .await
+                .unwrap()
+                .is_empty(),
+            "held history must not transfer provider dispatch"
         );
         let preparation_view = handle
             .render_client_view(
@@ -702,6 +713,9 @@ async fn qualify_prompt_history_worker_with_archive(
             "{:?}",
             preparation_view.lines
         );
+        // Observe an actual preparation frame without attributing the held
+        // worker's later execution or the next render to this milestone.
+        let preparation_frame_us = submitted_at.elapsed().as_micros();
         if let Some((frame, replay)) = replay.as_ref() {
             // A framed read and a duplicate mutation must both complete while
             // the original history worker is held, without admitting a turn.
@@ -957,6 +971,7 @@ async fn qualify_prompt_history_worker_with_archive(
         } else {
             1
         };
+        let released_at = std::time::Instant::now();
         release.notify_one();
         let offer = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -971,6 +986,10 @@ async fn qualify_prompt_history_worker_with_archive(
         .await
         .expect("released history worker must commit before shutdown");
         assert_eq!(offer.pane_id, "%1");
+        let dispatch = RuntimeSideEffect::DispatchAgentProvider {
+            agent_id: AgentId::opaque(offer.agent_id.clone()).unwrap(),
+            turn_id: offer.turn_id.clone(),
+        };
         if let Some((frame, replay)) = replay {
             let again = control_request(frame, replay.connection).await;
             assert_eq!(again.output, replay.output);
@@ -979,6 +998,15 @@ async fn qualify_prompt_history_worker_with_archive(
                 vec![offer]
             );
         }
+        assert_eq!(
+            handle
+                .drain_agent_provider_dispatch_side_effects(2)
+                .await
+                .unwrap(),
+            vec![dispatch],
+            "the adopted prompt transfers exactly one dispatch to the provider route"
+        );
+        let release_to_dispatch_us = released_at.elapsed().as_micros();
         let applied = handle.metrics().await.unwrap();
         for phase in phases.into_iter().chain([
             AsyncRuntimeLatencyPhase::PromptOverlayWorker,
@@ -1000,7 +1028,7 @@ async fn qualify_prompt_history_worker_with_archive(
         }
         if rows > 0 {
             eprintln!(
-                "FRAMED_PROMPT typed_warm={typed_warm:?} rows={rows} archive_bytes={archive_bytes} worker_ms={} apply_ms={}",
+                "FRAMED_PROMPT typed_warm={typed_warm:?} rows={rows} archive_bytes={archive_bytes} acceptance_us={acceptance_us} preparation_frame_us={preparation_frame_us} release_to_dispatch_us={release_to_dispatch_us} worker_ms={} apply_ms={}",
                 applied
                     .phase_latency(AsyncRuntimeLatencyPhase::PromptHistoryWorker)
                     .sum,
