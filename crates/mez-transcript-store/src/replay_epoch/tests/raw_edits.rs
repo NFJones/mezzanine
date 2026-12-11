@@ -75,6 +75,84 @@ pub(super) fn saved_raw() -> (Fixture, mez_agent::TranscriptEntry) {
     (fixture, rows[1].clone())
 }
 
+/// Replay can reuse decoded durable rows only after reading their exact bytes.
+/// Pending overlap, epoch ownership and physical corruption stay independent.
+#[test]
+fn indexed_replay_reuses_only_byte_matched_tail_rows() {
+    let (fixture, mut first) = saved_raw();
+    first.sequence = 4;
+    first.content = "ordinary durable tail".into();
+    fixture.store.append(&first).unwrap();
+    let read = |pending: &[mez_agent::TranscriptEntry]| {
+        let before = cursor::TAIL_ROW_DECODES.with(|count| count.get());
+        let result = fixture
+            .store
+            .conversation_replay_snapshot(CID, pending, |_| None);
+        let decodes = cursor::TAIL_ROW_DECODES.with(|count| count.get()) - before;
+        (result, decodes)
+    };
+
+    let (cold, decodes) = read(&[]);
+    assert_eq!(cold.unwrap().view.committed, [first.clone()]);
+    assert_eq!(decodes, 1);
+    let (warm, decodes) = read(std::slice::from_ref(&first));
+    assert_eq!(warm.unwrap().view.logical, [first.clone()]);
+    assert_eq!(decodes, 0);
+    let mut conflicting = first.clone();
+    conflicting.created_at_unix_seconds += 1;
+    let (conflict, decodes) = read(&[conflicting]);
+    assert!(matches!(conflict, Err(error) if error.to_string().contains("conflicts")));
+    assert_eq!(decodes, 0);
+
+    let mut second = first.clone();
+    second.sequence = 5;
+    second.content = "second durable tail".into();
+    fixture.store.append(&second).unwrap();
+    let (extended, decodes) = read(&[]);
+    assert_eq!(
+        extended.unwrap().view.logical,
+        [first.clone(), second.clone()]
+    );
+    assert_eq!(decodes, 1);
+
+    let archive = fixture.store.transcript_path(CID).unwrap();
+    let mut bytes = fs::read(&archive).unwrap();
+    let original = b"second durable tail";
+    let changed = b"second changed tail";
+    let offset = bytes
+        .windows(original.len())
+        .rposition(|part| part == original)
+        .unwrap();
+    bytes[offset..offset + original.len()].copy_from_slice(changed);
+    fs::write(&archive, &bytes).unwrap();
+    second.content = String::from_utf8(changed.to_vec()).unwrap();
+    let (rewritten, decodes) = read(&[]);
+    assert_eq!(
+        rewritten.unwrap().view.logical,
+        [first.clone(), second.clone()]
+    );
+    assert_eq!(decodes, 2);
+
+    let last = bytes.len() - 1;
+    assert_eq!(bytes[last], b'\n');
+    bytes[last] = b'!';
+    fs::write(&archive, &bytes).unwrap();
+    assert!(matches!(read(&[]).0, Err(error) if error.to_string().contains("unterminated")));
+
+    bytes[last] = b'\n';
+    fs::write(archive, bytes).unwrap();
+    let mut large = first.clone();
+    large.sequence = 6;
+    large.content = "x".repeat(270 * 1024);
+    fixture.store.append(&large).unwrap();
+    let expected = [first, second, large];
+    for _ in 0..2 {
+        let (full, decodes) = read(&[]);
+        assert_eq!(full.unwrap().view.committed, expected);
+        assert_eq!(decodes, 3, "oversized tail must be streamed and checked");
+    }
+}
+
 /// A verified, quiescent fixture image. Keep the generating fixture private
 /// and read-only after construction; each row opens a new store in a new root.
 pub(super) struct SavedRawPreimage {

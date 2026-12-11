@@ -51,6 +51,7 @@ pub use initial::{InitialReplayEpoch, ReplayForkSource};
 mod memory;
 pub use memory::ReplayMemorySource;
 mod cursor;
+pub(crate) use cursor::ReplayTailCache;
 mod escrow;
 mod legacy_interruption;
 mod peer_controls;

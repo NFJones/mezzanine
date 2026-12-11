@@ -207,6 +207,8 @@ pub struct AgentTranscriptStore {
     pub(super) legacy_replay_cache: super::legacy_replay_cache::LegacyReplayCache,
     /// Bounded typed metadata, checked against fresh bytes before each reuse.
     pub(super) replay_header_cache: super::replay_epoch::ReplayHeaderCache,
+    /// Bounded decoded typed tail, with fresh archive and index checks on reuse.
+    pub(super) replay_tail_cache: super::replay_epoch::ReplayTailCache,
     /// Shared objective title mirror throttle and diagnostics for this handle.
     ///
     /// Store clones share this state so the unchanged-value throttle and its

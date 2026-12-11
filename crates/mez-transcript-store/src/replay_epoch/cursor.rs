@@ -8,8 +8,8 @@
 //! payloads remain independently required. No cut acknowledges a pending batch.
 
 use super::{
-    AgentTranscriptStore, Payload, ReplayEpochContext, ReplayEpochSnapshot, escrow, invalid,
-    payload,
+    AgentTranscriptStore, Payload, ReplayEpochContext, ReplayEpochIdentity, ReplayEpochSnapshot,
+    escrow, invalid, payload,
 };
 use crate::Result;
 use crate::{
@@ -24,11 +24,17 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom},
     os::unix::fs::OpenOptionsExt,
+    sync::{Arc, Mutex},
 };
 
 const ANCHOR_BYTES: u64 = 4096;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TAIL_ROW_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Physical and logical domains are bound by actual contiguous indexed rows,
 /// never pane counts. The boundary anchor is portable across exact saved copies.
@@ -374,7 +380,7 @@ impl ArchiveCapture {
         store.ensure_row_digest_lookup_index_locked(cid)?;
         let (previous, legacy_interruptions) = original;
         let base = previous.cloned().unwrap_or_else(ArchiveCut::empty);
-        let window = read_window(store, cid, &base, allow_absent)?;
+        let window = read_window(store, cid, &base, allow_absent, None)?;
         let audit_rows = super::legacy_interruption::qualify_archive_tail(
             &legacy_interruptions,
             cid,
@@ -526,9 +532,32 @@ impl ArchiveCapture {
     }
 }
 
+#[derive(Clone)]
 struct Window {
     rows: Vec<TranscriptEntry>,
     ends: Vec<u64>,
+}
+
+const MAX_CACHED_TAIL_BYTES: usize = 256 * 1024;
+const MAX_CACHED_TAIL_ROWS: usize = 1024;
+
+/// One bounded decoded tail per store handle. It is not a receipt or an
+/// observation of the current archive; reuse requires reading the bytes anew.
+#[derive(Clone, Default)]
+pub(crate) struct ReplayTailCache(Arc<Mutex<Option<Arc<CachedTail>>>>);
+
+impl std::fmt::Debug for ReplayTailCache {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ReplayTailCache")
+    }
+}
+
+struct CachedTail {
+    conversation: String,
+    identity: ReplayEpochIdentity,
+    cut: ArchiveCut,
+    bytes: Vec<u8>,
+    window: Window,
 }
 
 fn read_window(
@@ -536,6 +565,7 @@ fn read_window(
     cid: &str,
     cut: &ArchiveCut,
     allow_absent: bool,
+    identity: Option<&ReplayEpochIdentity>,
 ) -> Result<Window> {
     cut.verify(store, cid, false, allow_absent)?;
     let Some(mut file) = open_archive(store, cid, allow_absent && cut.through_sequence == 0)?
@@ -546,11 +576,77 @@ fn read_window(
         });
     };
     file.seek(SeekFrom::Start(cut.byte_offset))?;
-    let mut reader = BufReader::new(file);
-    let mut rows = Vec::new();
-    let mut ends = Vec::new();
-    let mut offset = cut.byte_offset;
-    let mut sequence = cut.through_sequence;
+    let empty = || Window {
+        rows: Vec::new(),
+        ends: Vec::new(),
+    };
+    let Some(identity) = identity else {
+        return decode_window(store, cid, cut, BufReader::new(file), empty());
+    };
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(MAX_CACHED_TAIL_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_CACHED_TAIL_BYTES {
+        return decode_window(
+            store,
+            cid,
+            cut,
+            BufReader::new(Cursor::new(bytes).chain(file)),
+            empty(),
+        );
+    }
+
+    let prior = store.replay_tail_cache.0.lock().ok().and_then(|slot| {
+        slot.as_ref()
+            .filter(|cached| {
+                cached.conversation == cid
+                    && &cached.identity == identity
+                    && &cached.cut == cut
+                    && bytes.starts_with(&cached.bytes)
+            })
+            .cloned()
+    });
+    let (prefix, offset) = match prior {
+        Some(prior) => {
+            // Exact bytes prove parsing and chronology, not today's index.
+            for row in &prior.window.rows {
+                cut.reject_reentry(store, cid, row)?;
+            }
+            (prior.window.clone(), prior.bytes.len())
+        }
+        None => (empty(), 0),
+    };
+    let window = decode_window(store, cid, cut, &bytes[offset..], prefix)?;
+    if offset != bytes.len()
+        && window.rows.len() <= MAX_CACHED_TAIL_ROWS
+        && let Ok(mut slot) = store.replay_tail_cache.0.lock()
+    {
+        *slot = Some(Arc::new(CachedTail {
+            conversation: cid.to_owned(),
+            identity: identity.clone(),
+            cut: cut.clone(),
+            bytes,
+            window: window.clone(),
+        }));
+    }
+    Ok(window)
+}
+
+/// Decode new bytes after a checked contiguous prefix. Callers that reuse a
+/// prefix must separately verify its current bytes and index dependencies.
+fn decode_window(
+    store: &AgentTranscriptStore,
+    cid: &str,
+    cut: &ArchiveCut,
+    mut reader: impl BufRead,
+    mut window: Window,
+) -> Result<Window> {
+    let mut offset = window.ends.last().copied().unwrap_or(cut.byte_offset);
+    let mut sequence = window
+        .rows
+        .last()
+        .map_or(cut.through_sequence, |row| row.sequence);
     let mut line = String::new();
     loop {
         let bytes = reader.read_line(&mut line)?;
@@ -560,6 +656,8 @@ fn read_window(
         if !line.ends_with('\n') {
             return Err(invalid("archive tail has an unterminated row"));
         }
+        #[cfg(test)]
+        TAIL_ROW_DECODES.with(|count| count.set(count.get() + 1));
         let row = decode_archive_transcript_entry(line.trim_end_matches(['\r', '\n']))?;
         sequence = sequence
             .checked_add(1)
@@ -571,11 +669,11 @@ fn read_window(
         offset = offset
             .checked_add(u64::try_from(bytes).map_err(|_| invalid("archive row length exhausted"))?)
             .ok_or_else(|| invalid("archive offset exhausted"))?;
-        rows.push(row);
-        ends.push(offset);
+        window.rows.push(row);
+        window.ends.push(offset);
         line.clear();
     }
-    Ok(Window { rows, ends })
+    Ok(window)
 }
 
 impl AgentTranscriptStore {
@@ -635,7 +733,7 @@ impl AgentTranscriptStore {
                 "conversation publication or deletion is incomplete",
             ));
         }
-        let window = read_window(self, cid, cut, false)?;
+        let window = read_window(self, cid, cut, false, Some(&snapshot.identity))?;
         let mut old = BTreeMap::<u64, &TranscriptEntry>::new();
         let mut logical = window
             .rows
@@ -692,7 +790,7 @@ impl AgentTranscriptStore {
         cut: &ArchiveCut,
         allow_absent: bool,
     ) -> Result<Vec<TranscriptEntry>> {
-        Ok(read_window(self, cid, cut, allow_absent)?.rows)
+        Ok(read_window(self, cid, cut, allow_absent, None)?.rows)
     }
 }
 
