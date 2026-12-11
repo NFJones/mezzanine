@@ -751,6 +751,12 @@ async fn qualify_prompt_history_worker_with_archive(
         for phase in phases {
             assert_eq!(held.phase_latency(phase).observations, 0, "{phase:?}");
         }
+        for phase in [
+            AsyncRuntimeLatencyPhase::PromptOverlayWorker,
+            AsyncRuntimeLatencyPhase::PromptOverlayApply,
+        ] {
+            assert_eq!(held.phase_latency(phase).observations, 1, "{phase:?}");
+        }
 
         let expected_completions = if change != HeldPromptChange::None {
             let (frame, original) = replay.as_ref().unwrap();
@@ -904,7 +910,10 @@ async fn qualify_prompt_history_worker_with_archive(
             );
         }
         let applied = handle.metrics().await.unwrap();
-        for phase in phases {
+        for phase in phases.into_iter().chain([
+            AsyncRuntimeLatencyPhase::PromptOverlayWorker,
+            AsyncRuntimeLatencyPhase::PromptOverlayApply,
+        ]) {
             assert_eq!(
                 applied.phase_latency(phase).observations,
                 expected_completions,

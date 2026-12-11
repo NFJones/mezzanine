@@ -185,6 +185,7 @@ async fn assert_prompt_overlay_refuses_disk_change(
         actor.handle_request(AsyncRuntimeRequest::CompleteAgentPromptOverlayPreparation {
             dispatch,
             outcome: Box::new(outcome),
+            worker_elapsed_ms: None,
         }),
     )
     .await;

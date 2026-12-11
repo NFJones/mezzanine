@@ -330,11 +330,15 @@ pub enum AsyncRuntimeLatencyPhase {
     PromptHistoryWorker,
     /// Actor application of a prompt history outcome, including refusal or stale retirement.
     PromptHistoryApply,
+    /// Project overlay preparation inside the blocking worker, excluding queue wait.
+    PromptOverlayWorker,
+    /// Actor application of an overlay outcome, including freshness and submit checks.
+    PromptOverlayApply,
 }
 
 impl AsyncRuntimeLatencyPhase {
     /// Every phase in stable diagnostics order.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 15] = [
         Self::EventBatchApply,
         Self::EventReconciliation,
         Self::RenderComposition,
@@ -348,6 +352,8 @@ impl AsyncRuntimeLatencyPhase {
         Self::SideEffectQueueAge,
         Self::PromptHistoryWorker,
         Self::PromptHistoryApply,
+        Self::PromptOverlayWorker,
+        Self::PromptOverlayApply,
     ];
 
     /// Returns this fixed phase index without allocating a label.
@@ -371,6 +377,8 @@ impl AsyncRuntimeLatencyPhase {
             Self::SideEffectQueueAge => "side_effect_queue_age_ms",
             Self::PromptHistoryWorker => "prompt_history_worker_ms",
             Self::PromptHistoryApply => "prompt_history_apply_ms",
+            Self::PromptOverlayWorker => "prompt_overlay_worker_ms",
+            Self::PromptOverlayApply => "prompt_overlay_apply_ms",
         }
     }
 }

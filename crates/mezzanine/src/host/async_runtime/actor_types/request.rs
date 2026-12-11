@@ -996,6 +996,8 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
     CompleteAgentPromptOverlayPreparation {
         dispatch: Box<crate::runtime::RuntimeAgentPromptOverlayDispatch>,
         outcome: Box<Result<crate::runtime::RuntimePreparedPromptOverlay>>,
+        /// Time inside the blocking closure, absent if it failed to return.
+        worker_elapsed_ms: Option<u64>,
     },
     /// Commits one interactive prompt after worker-owned transcript preparation.
     CompleteAgentPromptHistoryPreparation {

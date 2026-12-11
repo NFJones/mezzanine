@@ -748,25 +748,37 @@ impl AsyncRuntimeSessionActor {
                             gate.started.notify_one();
                             gate.release.notified().await;
                         }
-                        let outcome = tokio::task::spawn_blocking(move || {
-                            let _permit = permit;
-                            work.ok_or_else(|| {
-                                crate::MezError::invalid_state("prompt overlay work is unavailable")
-                            })?
-                            .execute()
-                        })
-                        .await
-                        .map_err(|error| {
-                            crate::MezError::invalid_state(format!(
-                                "prompt overlay worker failed: {error}"
-                            ))
-                        })
-                        .and_then(|result| result);
+                        let (outcome, worker_elapsed_ms) =
+                            match tokio::task::spawn_blocking(move || {
+                                let _permit = permit;
+                                let started = std::time::Instant::now();
+                                let outcome = work
+                                    .ok_or_else(|| {
+                                        crate::MezError::invalid_state(
+                                            "prompt overlay work is unavailable",
+                                        )
+                                    })
+                                    .and_then(|work| work.execute());
+                                let elapsed = u64::try_from(started.elapsed().as_millis())
+                                    .unwrap_or(u64::MAX);
+                                (outcome, Some(elapsed))
+                            })
+                            .await
+                            {
+                                Ok(completed) => completed,
+                                Err(error) => (
+                                    Err(crate::MezError::invalid_state(format!(
+                                        "prompt overlay worker failed: {error}"
+                                    ))),
+                                    None,
+                                ),
+                            };
                         let _ = sender
                             .send(AsyncRuntimeRequestEnvelope::new(
                                 AsyncRuntimeRequest::CompleteAgentPromptOverlayPreparation {
                                     dispatch,
                                     outcome: Box::new(outcome),
+                                    worker_elapsed_ms,
                                 },
                             ))
                             .await;
@@ -3302,13 +3314,28 @@ impl AsyncRuntimeSessionActor {
                 }
                 false
             }
-            AsyncRuntimeRequest::CompleteAgentPromptOverlayPreparation { dispatch, outcome } => {
+            AsyncRuntimeRequest::CompleteAgentPromptOverlayPreparation {
+                dispatch,
+                outcome,
+                worker_elapsed_ms,
+            } => {
+                if let Some(elapsed_ms) = worker_elapsed_ms {
+                    self.metrics.record_phase_latency(
+                        AsyncRuntimeLatencyPhase::PromptOverlayWorker,
+                        elapsed_ms,
+                    );
+                }
                 let primary_client_id = dispatch.primary_client_id.clone();
                 let previous_sources = self.ready_dispatch_sources();
                 let previous_lifecycle_state = self.service.lifecycle_state();
+                let apply_started = std::time::Instant::now();
                 let result = self
                     .service
                     .complete_agent_prompt_overlay_preparation(*dispatch, *outcome);
+                self.metrics.record_phase_latency(
+                    AsyncRuntimeLatencyPhase::PromptOverlayApply,
+                    u64::try_from(apply_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                );
                 if !matches!(result, Ok(false)) {
                     let _ = self.queue_fitting_deferred_service_side_effects();
                     self.queue_newly_ready_dispatch_sources(previous_sources);
