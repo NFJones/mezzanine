@@ -108,7 +108,9 @@ fn proposal(
         .unwrap()
 }
 
-/// Warm replay reuses only the parsed header, not its physical source checks.
+/// Warm replay reuses the parsed header and derived receipt reference, not
+/// its physical source checks. The receipt is named by canonical bytes, not
+/// by the fresh header file's particular JSON encoding.
 #[test]
 fn replay_snapshot_validates_each_fresh_header_once() {
     let fixture = Fixture::new();
@@ -122,10 +124,38 @@ fn replay_snapshot_validates_each_fresh_header_once() {
             })
     };
     let before = HEADER_VALIDATIONS.with(|count| count.get());
+    let references = RECEIPT_REFERENCE_COMPUTATIONS.with(|count| count.get());
+    let reference_count = || RECEIPT_REFERENCE_COMPUTATIONS.with(|count| count.get()) - references;
     assert!(read().unwrap().replay.is_some());
     assert_eq!(HEADER_VALIDATIONS.with(|count| count.get()) - before, 1);
+    assert_eq!(reference_count(), 1);
     assert!(read().unwrap().replay.is_some());
     assert_eq!(HEADER_VALIDATIONS.with(|count| count.get()) - before, 1);
+    assert_eq!(reference_count(), 1);
+
+    let directory = fixture.root.join("conversation-a");
+    let receipt_bytes = encode(&prepared.envelope).unwrap();
+    let receipt = directory
+        .join("epoch-payloads")
+        .join(digest(&receipt_bytes));
+    fs::remove_file(&receipt).unwrap();
+    assert!(matches!(read(), Err(error) if error.to_string().contains("payload unavailable")));
+    let mut damaged_receipt = receipt_bytes.clone();
+    damaged_receipt[0] ^= 1;
+    fs::write(&receipt, damaged_receipt).unwrap();
+    assert!(matches!(read(), Err(error) if error.to_string().contains("payload integrity")));
+    fs::write(&receipt, receipt_bytes).unwrap();
+    assert!(read().unwrap().replay.is_some());
+    assert_eq!(reference_count(), 1);
+
+    let path = directory.join(MANIFEST_NAME);
+    let pretty = serde_json::to_vec_pretty(&prepared.envelope).unwrap();
+    assert_ne!(fs::read(&path).unwrap(), pretty);
+    fs::write(&path, pretty).unwrap();
+    assert!(read().unwrap().replay.is_some());
+    assert!(read().unwrap().replay.is_some());
+    assert_eq!(HEADER_VALIDATIONS.with(|count| count.get()) - before, 2);
+    assert_eq!(reference_count(), 2);
 
     let payload = fixture
         .root
@@ -137,7 +167,6 @@ fn replay_snapshot_validates_each_fresh_header_once() {
     fs::write(&payload, b"head").unwrap();
     assert!(read().unwrap().replay.is_some());
 
-    let path = fixture.root.join("conversation-a").join(MANIFEST_NAME);
     let mut corrupt = prepared.envelope.clone();
     corrupt.sha256 = "0".repeat(64);
     fs::write(path, encode(&corrupt).unwrap()).unwrap();

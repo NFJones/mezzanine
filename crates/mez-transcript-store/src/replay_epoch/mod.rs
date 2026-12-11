@@ -86,6 +86,7 @@ mod tests;
 #[cfg(test)]
 thread_local! {
     static HEADER_VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RECEIPT_REFERENCE_COMPUTATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Uses the existing authority filename and its required-state metadata.
@@ -1190,20 +1191,23 @@ impl AgentTranscriptStore {
         let Some(bytes) = self.read_replay_manifest_bytes(conversation_id)? else {
             return Ok(None);
         };
-        let envelope = if let Some(envelope) = self.replay_header_cache.get(conversation_id, &bytes)
-        {
-            envelope
+        let header = if let Some(header) = self.replay_header_cache.get(conversation_id, &bytes) {
+            header
         } else {
             if !Self::is_replay_manifest(&bytes)? {
                 return Ok(None);
             }
-            let envelope =
-                std::sync::Arc::new(Self::decode_replay_envelope(&bytes, conversation_id)?);
-            self.replay_header_cache.retain(bytes, &envelope);
-            envelope
+            let envelope = Self::decode_replay_envelope(&bytes, conversation_id)?;
+            let header = std::sync::Arc::new(header_cache::CheckedHeader {
+                receipt: envelope.receipt_reference()?,
+                envelope,
+            });
+            self.replay_header_cache.retain(bytes, &header);
+            header
         };
         let directory = self.root.join(conversation_id);
-        envelope.verify_receipt(&directory)?;
+        payload::read(&directory, &header.receipt)?;
+        let envelope = &header.envelope;
         let owner = envelope.restore_from_validated_header(AgentContext::empty(), |reference| {
             payload::read(&directory, &reference)
         })?;
@@ -1818,9 +1822,16 @@ impl Envelope {
     /// Checks the exact immutable source/proposal receipt without resolving
     /// covered payloads or walking parent epochs during ordinary model reads.
     fn verify_receipt(&self, directory: &std::path::Path) -> Result<()> {
-        let bytes = encode(self)?;
-        payload::read(directory, &Payload::new(&bytes))?;
+        payload::read(directory, &self.receipt_reference()?)?;
         Ok(())
+    }
+
+    /// Publication names the receipt by canonical encoding, not the observed
+    /// latest-manifest file bytes (which can encode an equivalent envelope).
+    fn receipt_reference(&self) -> Result<Payload> {
+        #[cfg(test)]
+        RECEIPT_REFERENCE_COMPUTATIONS.with(|count| count.set(count.get() + 1));
+        Ok(Payload::new(&encode(self)?))
     }
 
     /// Verifies complete header integrity and expected-parent revision shape.
@@ -1983,7 +1994,8 @@ impl Envelope {
     }
 
     /// Resolves payloads and checks canonical replay against an unchanged
-    /// envelope whose complete header was validated in this operation.
+    /// envelope validated directly or recovered from an exact byte match to
+    /// the freshly read header for the same conversation.
     fn restore_from_validated_header(
         &self,
         prefix: AgentContext,
