@@ -170,10 +170,23 @@ async fn async_actor_ordinary_write_observes_both_failure_stages() {
             |_, _| false,
         )
         .await;
+        // Both calls in the next dispatch fail before RAW. That must not erase
+        // the possible effects from the previous dispatch of this claim.
+        store.fail_transcript_append_attempts(2);
+        let next_report = run_async_persistence_side_effect_service(
+            &handle,
+            AsyncRuntimeSideEffectServiceConfig {
+                max_polls: 1,
+                drain_limit: 1,
+                idle_interval: Duration::from_millis(1),
+            },
+            |_, _| false,
+        )
+        .await;
         handle.shutdown().await.unwrap();
-        report
+        [report, next_report]
     };
-    let (report, exit) = tokio::join!(client, actor.run());
+    let (reports, exit) = tokio::join!(client, actor.run());
     let persisted = store.inspect(&row.conversation_id).unwrap();
     let receipts = store.pending_append_receipts().unwrap();
     let observed = exit
@@ -190,17 +203,25 @@ async fn async_actor_ordinary_write_observes_both_failure_stages() {
     drop(store);
     std::fs::remove_dir_all(root).unwrap();
 
-    let report = report.unwrap();
-    assert_eq!(report.failed, 1);
-    assert_eq!(report.completed, 0);
-    assert_eq!(report.applied_events, 1);
+    for report in reports {
+        let report = report.unwrap();
+        assert_eq!(report.failed, 1);
+        assert_eq!(report.completed, 0);
+        assert_eq!(report.applied_events, 1);
+    }
     assert_eq!(persisted, vec![row.clone()]);
     assert_eq!(receipts, vec![vec![row]]);
-    assert_eq!(observed.len(), 1);
+    assert_eq!(observed.len(), 2);
     assert_eq!(
         observed[0]["write_evidence"],
         "Store { first: Some(BeforeRawReconciliation), retry: Some(Some(RawReconciliation)) }"
     );
+    assert_eq!(observed[0]["prior_raw_possible"], false);
+    assert_eq!(
+        observed[1]["write_evidence"],
+        "Store { first: Some(BeforeRawReconciliation), retry: Some(Some(BeforeRawReconciliation)) }"
+    );
+    assert_eq!(observed[1]["prior_raw_possible"], true);
 }
 
 /// Startup holds service-owned transcript work until its receipt has synced;

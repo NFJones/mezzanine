@@ -773,6 +773,29 @@ pub enum TranscriptWriteFailureEvidence {
     },
 }
 
+impl TranscriptWriteFailureEvidence {
+    /// Whether this dispatch could have entered RAW reconciliation. This says
+    /// nothing about receipt publication or effects from earlier dispatches.
+    pub(crate) fn may_have_entered_raw(self) -> bool {
+        use mez_transcript_store::OrdinaryAppendFailureStage::{
+            BeforeRawReconciliation, Prepare, ReceiptAdmission,
+        };
+        let before_raw = |stage| {
+            matches!(
+                stage,
+                Some(Prepare | ReceiptAdmission | BeforeRawReconciliation)
+            )
+        };
+        match self {
+            Self::NotDispatched => false,
+            Self::JoinUncertain => true,
+            Self::Store { first, retry } => {
+                !before_raw(first) || retry.is_some_and(|stage| !before_raw(stage))
+            }
+        }
+    }
+}
+
 /// Event emitted by an async persistence worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PersistenceEvent {

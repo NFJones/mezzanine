@@ -3,7 +3,7 @@
 use crate::host::async_runtime::VecDeque;
 use crate::runtime::{
     AsyncHookEvent, HookCompletionReceipt, PaneProcessInstance, RenderInvalidationReason,
-    RuntimeSideEffect,
+    RuntimeSideEffect, TranscriptWriteFailureEvidence,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{
@@ -74,6 +74,8 @@ struct ClaimedTranscript {
     effect: RuntimeSideEffect,
     blocked: bool,
     attempt: Option<TranscriptWriteAttemptState>,
+    /// Sticky uncertainty across failed or unobserved physical dispatches.
+    prior_raw_possible: bool,
     ordinary_mcp_write_failures: u8,
 }
 
@@ -1093,6 +1095,7 @@ impl RuntimeSideEffectRouter {
                     effect: queued.effect.clone(),
                     blocked: false,
                     attempt: None,
+                    prior_raw_possible: false,
                     ordinary_mcp_write_failures: 0,
                 });
             }
@@ -1210,6 +1213,24 @@ impl RuntimeSideEffectRouter {
         true
     }
 
+    /// Records a failure only after the actor has authenticated its exact
+    /// physical occurrence. Returns uncertainty predating this dispatch.
+    pub(super) fn record_transcript_attempt_failure(
+        &mut self,
+        id: u64,
+        evidence: Option<TranscriptWriteFailureEvidence>,
+    ) -> bool {
+        let claim = self
+            .claimed_transcripts
+            .iter_mut()
+            .find(|claim| claim.id == id)
+            .expect("authenticated transcript attempt has a retained claim");
+        let previous = claim.prior_raw_possible;
+        claim.prior_raw_possible |=
+            evidence.is_none_or(TranscriptWriteFailureEvidence::may_have_entered_raw);
+        previous
+    }
+
     /// Drains ordered persistence effects for compatibility callers that do
     /// not consume claim identities.
     pub(super) fn drain_persistence(&mut self, limit: usize) -> Vec<RuntimeSideEffect> {
@@ -1274,6 +1295,9 @@ impl RuntimeSideEffectRouter {
                 continue;
             }
             if let Some(attempt) = &mut claim.attempt {
+                // Explicit recovery can abandon an attempt whose callback was
+                // lost. Its stopped reservation does not prove no disk effects.
+                claim.prior_raw_possible |= !attempt.observed;
                 attempt.observed = true;
             }
             if !self

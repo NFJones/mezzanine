@@ -168,7 +168,7 @@ impl RuntimeSessionService {
         &mut self,
         event: crate::runtime::PersistenceEvent,
     ) -> Result<crate::runtime::RuntimeTransition> {
-        self.apply_persistence_transition_from_store(event, None)
+        self.apply_persistence_transition_from_store(event, None, None)
     }
 
     /// A physical ordinary callback carries the store of the actor-authenticated
@@ -177,6 +177,7 @@ impl RuntimeSessionService {
         &mut self,
         event: crate::runtime::PersistenceEvent,
         transcript_store: Option<&crate::storage::transcript::AgentTranscriptStore>,
+        prior_raw_possible: Option<bool>,
     ) -> Result<crate::runtime::RuntimeTransition> {
         let completed_transcript = match &event {
             crate::runtime::PersistenceEvent::TranscriptCompleted {
@@ -283,6 +284,7 @@ impl RuntimeSessionService {
                     "state": "failed",
                     "error": error,
                     "write_evidence": evidence.map(|evidence| format!("{evidence:?}")),
+                    "prior_raw_possible": prior_raw_possible,
                     "retryable": retryable,
                 })
                 .to_string()
