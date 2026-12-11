@@ -8,6 +8,59 @@ use super::*;
 use std::sync::mpsc;
 use std::time::Duration;
 
+/// The same physical overlap proof applies before admission and during a
+/// writer's receipt recheck, but neither failure grants receipt retirement.
+#[test]
+fn accounted_receipt_distinguishes_verified_overlap_from_unqualified_failure() {
+    let root = temp_root("receipt-verified-overlap");
+    let store = AgentTranscriptStore::new(&root);
+    let row = entry("verified-overlap", 1, TranscriptRole::User);
+    let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+    let path = store.transcript_path(&row.conversation_id).unwrap();
+    let different = TranscriptEntry {
+        content: "different durable content".into(),
+        ..row.clone()
+    };
+    let bytes = format!("{}\n", encode_transcript_entry(&different).unwrap());
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    let admission = store
+        .accept_transcript_append_receipt(&batch, 1)
+        .unwrap_err();
+    assert_eq!(admission.kind(), crate::TranscriptStoreErrorKind::Conflict);
+    assert!(admission.is_verified_receipt_overlap_mismatch());
+    assert!(store.pending_append_receipts().unwrap().is_empty());
+    assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
+
+    fs::remove_file(&path).unwrap();
+    store.accept_transcript_append_receipt(&batch, 1).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    let append = store
+        .commit_accounted_transcript_batch(&batch, 1)
+        .unwrap_err();
+    assert!(append.is_verified_receipt_overlap_mismatch());
+    assert_eq!(
+        append.ordinary_append_stage(),
+        Some(crate::OrdinaryAppendFailureStage::ReceiptAdmission)
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
+
+    let alias = path.with_extension("alias");
+    fs::hard_link(&path, &alias).unwrap();
+    let linked = store
+        .commit_accounted_transcript_batch(&batch, 1)
+        .unwrap_err();
+    assert!(!linked.is_verified_receipt_overlap_mismatch());
+    fs::remove_file(alias).unwrap();
+    fs::write(&path, "malformed RAW\n").unwrap();
+    let malformed = store
+        .commit_accounted_transcript_batch(&batch, 1)
+        .unwrap_err();
+    assert!(!malformed.is_verified_receipt_overlap_mismatch());
+    assert_eq!(store.pending_append_receipts().unwrap(), vec![vec![row]]);
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// An exact row match on an unlinked descriptor does not qualify the selected
 /// archive, even if its replacement contains the same bytes.
 #[test]

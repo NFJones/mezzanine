@@ -891,9 +891,14 @@ impl AgentTranscriptStore {
             match self.inspect_receipt_overlap_locked(&receipt.conversation_id, entries) {
                 Ok((count, true)) => count,
                 Ok((_, false)) => {
-                    return Err(TranscriptStoreError::conflict(
+                    let error = TranscriptStoreError::conflict(
                         "transcript receipt conflicts with durable contents",
-                    ));
+                    );
+                    return Err(if batch.row_accounting().is_some() {
+                        error.mark_verified_receipt_overlap_mismatch()
+                    } else {
+                        error
+                    });
                 }
                 Err(error) if error.kind() == TranscriptStoreErrorKind::NotFound => 0,
                 Err(error) => return Err(error),

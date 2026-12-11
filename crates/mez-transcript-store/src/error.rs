@@ -46,6 +46,7 @@ pub struct TranscriptStoreError {
     local_transcript_precommit_retryable: bool,
     ordinary_append_stage: Option<OrdinaryAppendFailureStage>,
     verified_prefix_mismatch: bool,
+    verified_receipt_overlap_mismatch: bool,
 }
 
 /// Result of a transcript store operation.
@@ -61,6 +62,7 @@ impl TranscriptStoreError {
             local_transcript_precommit_retryable: false,
             ordinary_append_stage: None,
             verified_prefix_mismatch: false,
+            verified_receipt_overlap_mismatch: false,
         }
     }
 
@@ -125,6 +127,7 @@ impl TranscriptStoreError {
             local_transcript_precommit_retryable: false,
             ordinary_append_stage: None,
             verified_prefix_mismatch: false,
+            verified_receipt_overlap_mismatch: false,
         }
     }
 
@@ -168,6 +171,18 @@ impl TranscriptStoreError {
         self.verified_prefix_mismatch = true;
         self
     }
+
+    /// An ordinary receipt was refused because a complete, stable RAW scan
+    /// found a different row at a proposed sequence. This is not proof that
+    /// an earlier attempt left no effects, and does not authorize a retry.
+    pub fn is_verified_receipt_overlap_mismatch(&self) -> bool {
+        self.verified_receipt_overlap_mismatch
+    }
+
+    pub(super) fn mark_verified_receipt_overlap_mismatch(mut self) -> Self {
+        self.verified_receipt_overlap_mismatch = true;
+        self
+    }
 }
 
 impl From<io::Error> for TranscriptStoreError {
@@ -180,6 +195,7 @@ impl From<io::Error> for TranscriptStoreError {
             local_transcript_precommit_retryable: false,
             ordinary_append_stage: None,
             verified_prefix_mismatch: false,
+            verified_receipt_overlap_mismatch: false,
         }
     }
 }
