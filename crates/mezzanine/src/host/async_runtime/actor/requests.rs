@@ -848,6 +848,11 @@ impl AsyncRuntimeSessionActor {
                 .history_workers_for_tests
                 .as_ref()
                 .and_then(|owner| owner.take_native_prompt_gate());
+            #[cfg(test)]
+            let decode_probe = self
+                .history_workers_for_tests
+                .as_ref()
+                .and_then(|owner| owner.take_prompt_decode_probe());
             self.spawn_history_worker(async move {
                 #[cfg(test)]
                 if let (Some(started), Some(release)) = (
@@ -868,11 +873,20 @@ impl AsyncRuntimeSessionActor {
                         gate.started.notify_one();
                         let _ = gate.release.blocking_recv();
                     }
+                    #[cfg(test)]
+                    let decode_before = decode_probe
+                        .as_ref()
+                        .map(|_| mez_transcript_store::transcript_decode_work());
                     let started = std::time::Instant::now();
                     let history =
                         crate::runtime::execute_runtime_agent_prompt_history_work(history_work);
                     let elapsed_ms =
                         u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    #[cfg(test)]
+                    if let Some((probe, (rows, bytes))) = decode_probe.zip(decode_before) {
+                        let after = mez_transcript_store::transcript_decode_work();
+                        let _ = probe.send((after.0 - rows, after.1 - bytes));
+                    }
                     (history, elapsed_ms)
                 })
                 .await;

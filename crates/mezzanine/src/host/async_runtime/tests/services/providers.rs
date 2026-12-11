@@ -607,6 +607,7 @@ async fn qualify_prompt_history_worker_with_archive(
         .build()
         .unwrap();
     let workers = actor.retain_history_workers_for_tests();
+    let decode_probe = typed_warm.map(|_| workers.observe_next_prompt_decode());
     let snapshots = snapshots.then(|| {
         crate::storage::snapshot::SnapshotRepository::new(transcript_root.join("snapshots"))
     });
@@ -978,6 +979,14 @@ async fn qualify_prompt_history_worker_with_archive(
                 applied.phase_latency(phase).observations,
                 expected_completions,
                 "{phase:?}"
+            );
+        }
+        if let Some((warm, probe)) = typed_warm.zip(decode_probe) {
+            let (decoded_rows, decoded_bytes) = probe.await.unwrap();
+            assert_eq!(decoded_rows, if warm { 0 } else { rows });
+            assert_eq!(decoded_bytes, if warm { 0 } else { archive_bytes - rows });
+            eprintln!(
+                "FRAMED_TYPED_DECODE warm={warm} rows={rows} decoded_rows={decoded_rows} decoded_bytes={decoded_bytes}"
             );
         }
         if rows > 0 {

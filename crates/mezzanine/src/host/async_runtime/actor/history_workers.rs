@@ -9,7 +9,11 @@ pub(crate) struct HistoryWorkerFixture {
     handles: std::sync::Arc<tokio::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     overlay_gate: std::sync::Arc<std::sync::Mutex<Option<OverlayWorkerGate>>>,
     native_prompt_gate: std::sync::Arc<std::sync::Mutex<Option<NativePromptWorkerGate>>>,
+    prompt_decode_probe: std::sync::Arc<std::sync::Mutex<Option<PromptDecodeProbe>>>,
 }
+
+#[cfg(test)]
+type PromptDecodeProbe = tokio::sync::oneshot::Sender<(u64, u64)>;
 
 /// One-shot gate for a real overlay worker launched by a test actor.
 #[cfg(test)]
@@ -54,6 +58,23 @@ impl HistoryWorkerFixture {
 
     pub(super) fn take_native_prompt_gate(&self) -> Option<NativePromptWorkerGate> {
         self.native_prompt_gate.lock().unwrap().take()
+    }
+
+    /// Observe archive parser rows and bytes on the next claimed prompt worker.
+    pub(crate) fn observe_next_prompt_decode(&self) -> tokio::sync::oneshot::Receiver<(u64, u64)> {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        assert!(
+            self.prompt_decode_probe
+                .lock()
+                .unwrap()
+                .replace(send)
+                .is_none()
+        );
+        receive
+    }
+
+    pub(super) fn take_prompt_decode_probe(&self) -> Option<PromptDecodeProbe> {
+        self.prompt_decode_probe.lock().unwrap().take()
     }
 
     pub(crate) fn hold_next_overlay(
