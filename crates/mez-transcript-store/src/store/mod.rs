@@ -914,6 +914,7 @@ impl AgentTranscriptStore {
             saved_session_retention: default_saved_session_retention_policy(),
             presentation_compaction_threshold: PRESENTATION_CLEAR_TAIL_COMPACT_BYTES,
             legacy_replay_cache: Default::default(),
+            replay_header_cache: Default::default(),
             session_objective_mirrors: Arc::new(Mutex::new(
                 SessionObjectiveMirrorHandleState::default(),
             )),
@@ -1002,6 +1003,7 @@ impl AgentTranscriptStore {
             saved_session_retention: default_saved_session_retention_policy(),
             presentation_compaction_threshold: PRESENTATION_CLEAR_TAIL_COMPACT_BYTES,
             legacy_replay_cache: Default::default(),
+            replay_header_cache: Default::default(),
             session_objective_mirrors: Arc::new(Mutex::new(
                 SessionObjectiveMirrorHandleState::default(),
             )),

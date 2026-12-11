@@ -108,7 +108,7 @@ fn proposal(
         .unwrap()
 }
 
-/// One read reuses its checked header, but a later read checks changed bytes.
+/// Warm replay reuses only the parsed header, not its physical source checks.
 #[test]
 fn replay_snapshot_validates_each_fresh_header_once() {
     let fixture = Fixture::new();
@@ -124,6 +124,18 @@ fn replay_snapshot_validates_each_fresh_header_once() {
     let before = HEADER_VALIDATIONS.with(|count| count.get());
     assert!(read().unwrap().replay.is_some());
     assert_eq!(HEADER_VALIDATIONS.with(|count| count.get()) - before, 1);
+    assert!(read().unwrap().replay.is_some());
+    assert_eq!(HEADER_VALIDATIONS.with(|count| count.get()) - before, 1);
+
+    let payload = fixture
+        .root
+        .join("conversation-a")
+        .join("epoch-payloads")
+        .join(digest(b"head"));
+    fs::write(&payload, b"dead").unwrap();
+    assert!(matches!(read(), Err(error) if error.to_string().contains("payload integrity")));
+    fs::write(&payload, b"head").unwrap();
+    assert!(read().unwrap().replay.is_some());
 
     let path = fixture.root.join("conversation-a").join(MANIFEST_NAME);
     let mut corrupt = prepared.envelope.clone();

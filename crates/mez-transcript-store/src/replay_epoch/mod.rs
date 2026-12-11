@@ -40,6 +40,8 @@ use std::{
 
 mod compatibility;
 mod copy;
+mod header_cache;
+pub(crate) use header_cache::ReplayHeaderCache;
 mod initial;
 mod prefix;
 mod raw_import;
@@ -1188,11 +1190,18 @@ impl AgentTranscriptStore {
         let Some(bytes) = self.read_replay_manifest_bytes(conversation_id)? else {
             return Ok(None);
         };
-        if !Self::is_replay_manifest(&bytes)? {
-            return Ok(None);
-        }
-        let envelope = Self::decode_replay_envelope(&bytes, conversation_id)?;
-        drop(bytes);
+        let envelope = if let Some(envelope) = self.replay_header_cache.get(conversation_id, &bytes)
+        {
+            envelope
+        } else {
+            if !Self::is_replay_manifest(&bytes)? {
+                return Ok(None);
+            }
+            let envelope =
+                std::sync::Arc::new(Self::decode_replay_envelope(&bytes, conversation_id)?);
+            self.replay_header_cache.retain(bytes, &envelope);
+            envelope
+        };
         let directory = self.root.join(conversation_id);
         envelope.verify_receipt(&directory)?;
         let owner = envelope.restore_from_validated_header(AgentContext::empty(), |reference| {
