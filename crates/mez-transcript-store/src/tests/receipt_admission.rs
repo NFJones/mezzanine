@@ -582,6 +582,58 @@ fn accounted_matched_settlement_preserves_receipt_when_raw_is_replaced() {
     assert!(remaining.unwrap().is_empty());
 }
 
+/// An equivalent placement database is not the file the writer published to.
+#[test]
+fn accounted_settlement_preserves_receipt_when_placement_is_replaced() {
+    let root = temp_root("accounted-replaced-placement-before-settlement");
+    let store = AgentTranscriptStore::new(&root);
+    let row = entry("conversation-b", 1, TranscriptRole::User);
+    let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+    let conversation = batch.conversation_id();
+    store.accept_transcript_append_receipt(&batch, 1).unwrap();
+    let placement = root.join(conversation).join("row-origins.sqlite3");
+    let original = root.join("original-placement.sqlite3");
+    let (observed, entered) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    *store.receipt_settlement_scan_barrier.lock().unwrap() =
+        Some(crate::types::ArchiveRecoveryReadBarrier { observed, resume });
+    let writer = thread::spawn({
+        let store = store.clone();
+        let batch = batch.clone();
+        move || store.commit_accounted_transcript_batch(&batch, 1)
+    });
+    let reached = entered.recv_timeout(Duration::from_secs(5));
+    let swapped = reached.is_ok().then(|| {
+        fs::rename(&placement, &original)?;
+        let bytes = fs::read(&original)?;
+        fs::write(&placement, &bytes)?;
+        Ok::<_, std::io::Error>(bytes)
+    });
+    let released = release.send(());
+    let refused = writer.join().unwrap();
+    reached.expect("commit did not reach receipt settlement");
+    let expected = swapped.unwrap().unwrap();
+    released.unwrap();
+
+    let held = store.pending_append_receipts().unwrap();
+    let replacement_bytes = fs::read(&placement).unwrap();
+    fs::rename(&original, &placement).unwrap();
+    let recovered = store.commit_accounted_transcript_batch(&batch, 1);
+    let rows = store.inspect(conversation);
+    let remaining = store.pending_append_receipts();
+    fs::remove_dir_all(root).unwrap();
+
+    assert_eq!(
+        refused.unwrap_err().kind(),
+        crate::TranscriptStoreErrorKind::Conflict
+    );
+    assert_eq!(replacement_bytes, expected);
+    assert_eq!(held, vec![vec![row.clone()]]);
+    assert_eq!(recovered.unwrap(), 0);
+    assert_eq!(rows.unwrap(), vec![row]);
+    assert!(remaining.unwrap().is_empty());
+}
+
 /// Settlement must not delete a receipt in a directory other than the one read.
 #[test]
 fn accounted_settlement_preserves_receipts_when_directory_changes() {

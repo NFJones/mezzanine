@@ -1370,12 +1370,12 @@ impl AgentTranscriptStore {
 
     /// Retires the same prepared payload under an already-held source lease.
     /// Raw bytes, original placement and receipt identity are still verified.
-    pub(super) fn settle_prepared_transcript_receipt_locked(
+    fn settle_prepared_transcript_receipt_locked(
         &self,
         batch: &TranscriptAppendBatch,
         receipt: &AppendReceipt,
         _lease: &fs::File,
-        source: Option<&crate::store::ReconciledRawTranscript>,
+        source: Option<&ordinary_accounting::ReconciledOrdinaryAppend>,
     ) -> Result<()> {
         let directory_path = self.append_receipt_directory();
         let directory = match OpenOptions::new()
@@ -1497,14 +1497,19 @@ impl AgentTranscriptStore {
     fn verify_settling_append_receipt(
         &self,
         batch: &TranscriptAppendBatch,
-        source: Option<&crate::store::ReconciledRawTranscript>,
+        source: Option<&ordinary_accounting::ReconciledOrdinaryAppend>,
         receipt_present: bool,
     ) -> Result<()> {
         let entries = batch.entries();
         let conversation_id = batch.conversation_id();
         let (count, exact_overlap) = match source {
             Some(source) => {
-                self.inspect_reconciled_receipt_overlap_locked(conversation_id, entries, source)?
+                source.check_placement()?;
+                self.inspect_reconciled_receipt_overlap_locked(
+                    conversation_id,
+                    entries,
+                    &source.raw,
+                )?
             }
             None => self.inspect_receipt_overlap_locked(conversation_id, entries)?,
         };
@@ -1518,7 +1523,8 @@ impl AgentTranscriptStore {
         self.verify_initial_projection_committed_locked(batch)?;
         self.verify_ordinary_accounting_committed_locked(batch)?;
         if let Some(source) = source {
-            self.check_reconciled_raw_source_locked(conversation_id, source)?;
+            self.check_reconciled_raw_source_locked(conversation_id, &source.raw)?;
+            source.check_placement()?;
         }
         Ok(())
     }

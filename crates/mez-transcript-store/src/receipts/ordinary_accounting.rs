@@ -12,10 +12,68 @@ use super::{
 use crate::OrdinaryAppendFailureStage as Stage;
 use mez_agent::{ContextBlockOccurrenceId, TranscriptEntry};
 use rusqlite::{OptionalExtension, params};
+use rustix::fs::{Mode, OFlags, open};
+use std::os::unix::fs::MetadataExt;
 use std::{collections::BTreeMap, fs::File, path::PathBuf};
 
 type StoredReceipt = (PathBuf, AppendReceipt, Vec<TranscriptEntry>);
 type ReceiptRowClaims<'a> = BTreeMap<(&'a str, u64), &'a TranscriptEntry>;
+
+/// Original RAW source and observed placement identity for one accounted write.
+/// The placement descriptor prevents inode reuse during settlement. It does not
+/// bind SQLite's separate pathname and journal opens to this descriptor.
+pub(super) struct ReconciledOrdinaryAppend {
+    pub(super) raw: crate::store::ReconciledRawTranscript,
+    placement: PlacementSelection,
+}
+
+impl ReconciledOrdinaryAppend {
+    pub(super) fn check_placement(&self) -> Result<()> {
+        self.placement.check()
+    }
+}
+
+struct PlacementSelection {
+    path: PathBuf,
+    file: File,
+}
+
+impl PlacementSelection {
+    fn observe(path: PathBuf) -> Result<Self> {
+        let file = open(
+            &path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(std::io::Error::from)?;
+        let selection = Self {
+            path,
+            file: File::from(file),
+        };
+        selection.check()?;
+        Ok(selection)
+    }
+
+    fn check(&self) -> Result<()> {
+        let changed = || {
+            TranscriptStoreError::conflict("transcript placement changed during ordinary append")
+        };
+        let selected = match std::fs::symlink_metadata(&self.path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(changed()),
+            Err(error) => return Err(error.into()),
+        };
+        let original = self.file.metadata()?;
+        if !selected.is_file()
+            || selected.nlink() != 1
+            || original.nlink() != 1
+            || (selected.dev(), selected.ino()) != (original.dev(), original.ino())
+        {
+            return Err(changed());
+        }
+        Ok(())
+    }
+}
 
 /// Checks all retained raw and occurrence claims before any publication. This
 /// pure check is shared by global recovery and one already-locked replay lane.
@@ -217,11 +275,11 @@ impl AgentTranscriptStore {
 
     /// Commits raw rows and their original placement before releasing the lease.
     /// Receipt publication precedes this operation, retaining partial failure.
-    pub(super) fn reconcile_ordinary_accounting_locked(
+    fn reconcile_ordinary_accounting_locked(
         &self,
         batch: &TranscriptAppendBatch,
         lease: &File,
-    ) -> Result<(usize, crate::store::ReconciledRawTranscript)> {
+    ) -> Result<(usize, ReconciledOrdinaryAppend)> {
         let Some(accounting) = batch.row_accounting() else {
             return Err(TranscriptStoreError::invalid_args(
                 "ordinary append is missing its occurrence proposal",
@@ -249,9 +307,16 @@ impl AgentTranscriptStore {
                 })
             })
             .map_err(|error| error.at_ordinary_append_stage(Stage::RawReconciliation))?;
-        self.publish_reconciled_ordinary_accounting_locked(batch, accounting, &source)
+        let placement = self
+            .publish_reconciled_ordinary_accounting_locked(batch, accounting, &source)
             .map_err(|error| error.at_ordinary_append_stage(Stage::RowAccounting))?;
-        Ok((bytes, source))
+        Ok((
+            bytes,
+            ReconciledOrdinaryAppend {
+                raw: source,
+                placement,
+            },
+        ))
     }
 
     /// Publishes and verifies placement after raw reconciliation has succeeded.
@@ -260,10 +325,16 @@ impl AgentTranscriptStore {
         batch: &TranscriptAppendBatch,
         accounting: &crate::TranscriptAppendAccounting,
         source: &crate::store::ReconciledRawTranscript,
-    ) -> Result<()> {
+    ) -> Result<PlacementSelection> {
+        self.check_reconciled_raw_source_locked(batch.conversation_id(), source)?;
         let existing =
             self.transcript_row_records_locked(batch.conversation_id(), accounting.origins())?;
+        let placement = PlacementSelection::observe(
+            self.session_dir_path(batch.conversation_id())?
+                .join("row-origins.sqlite3"),
+        )?;
         let mut connection = self.open_row_origins_locked(batch.conversation_id())?;
+        placement.check()?;
         let transaction = connection.transaction()?;
         for (sequence, origin) in accounting.origins() {
             transaction.execute(
@@ -285,7 +356,10 @@ impl AgentTranscriptStore {
             }
         }
         self.publish_row_digests_in_transaction(&transaction, batch)?;
+        placement.check()?;
         transaction.commit()?;
+        drop(connection);
+        placement.check()?;
         self.require_row_origins_for_reconciled_raw_locked(batch.conversation_id(), source)?;
         if batch.entries().iter().any(|entry| {
             entry.role == mez_agent::TranscriptRole::System
@@ -295,7 +369,8 @@ impl AgentTranscriptStore {
         }) {
             self.validate_terminal_compaction_handoffs_locked(batch.conversation_id())?;
         }
-        Ok(())
+        placement.check()?;
+        Ok(placement)
     }
 
     /// Requires original placement and available proposal costs before receipt
