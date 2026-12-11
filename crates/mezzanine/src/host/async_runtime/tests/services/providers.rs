@@ -714,12 +714,21 @@ async fn qualify_prompt_history_worker_with_archive(
             assert_eq!(parsed["result"]["tasks"], serde_json::json!([]), "{body}");
             let duplicate = control_request(frame.clone(), result.connection).await;
             assert_eq!(duplicate.output, replay.output);
+            let busy = crate::control::encode_control_body(
+                r#"{"jsonrpc":"2.0","id":"busy","method":"agent/shell/command","params":{"idempotency_key":"busy-once","input":"another prompt while preparing"}}"#,
+            );
+            let busy = control_request(busy, duplicate.connection).await;
+            let (body, _) = crate::control::decode_control_frame(&busy.output, 4096).unwrap();
+            assert!(
+                body.contains("interactive command is already active"),
+                "{body}"
+            );
             // The database is shared, and the first write must not be overtaken
             // by a later command that takes the ordinary inline path.
             let help = crate::control::encode_control_body(
                 r#"{"jsonrpc":"2.0","id":"help","method":"agent/shell/command","params":{"idempotency_key":"help-once","input":"/help"}}"#,
             );
-            let help = control_request(help, duplicate.connection).await;
+            let help = control_request(help, busy.connection).await;
             let (body, _) = crate::control::decode_control_frame(&help.output, 65_536).unwrap();
             let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
             assert_eq!(parsed["result"]["command"], "help", "{body}");

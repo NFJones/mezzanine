@@ -48,9 +48,11 @@ uncertain effects automatically.
 Type a request and press Enter. Use `Ctrl+J` for a newline without submitting.
 For a new turn, the pane can show that it is preparing project configuration
 or conversation history before a provider request starts. You can continue
-using other panes while preparation runs. If a project overlay changes before
-the turn is admitted, Mezzanine rejects that submission rather than using the
-old policy. Check the diagnostic and submit explicitly under the new policy;
+using other panes while preparation runs. A second ordinary prompt submitted
+to the preparing pane is refused, not saved to recall or queued as steering.
+Wait for admission or use `/stop` to cancel preparation. If a project overlay
+changes before the turn is admitted, Mezzanine rejects that submission rather
+than using the old policy. Check the diagnostic and submit explicitly under the new policy;
 Mezzanine does not automatically resubmit the prompt or rerun its submit hooks.
 
 In native shell mode, `Ctrl+V` pastes host clipboard text into the prompt,

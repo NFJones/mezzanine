@@ -14801,6 +14801,9 @@ not permission to repeat the command or request construction.
 Deferred prompt history preparation MUST use the effective working directory
 that admitted the prompt. A different observed directory at claim or completion
 MUST prevent that history result from admitting a turn.
+A distinct ordinary prompt submitted to the same pane while its original prompt
+prepares MUST be refused before it enters recall or accepted-prompt presentation.
+Such a refusal is not steering and MUST NOT cancel the original preparation.
 Before admitting a turn, the runtime MUST also recheck the ordered project
 overlay sources against the layers that authorized the prompt. An observed
 change, addition, removal, or unreadable source MUST prevent admission under

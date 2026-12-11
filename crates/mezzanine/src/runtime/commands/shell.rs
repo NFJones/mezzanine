@@ -659,6 +659,33 @@ impl RuntimeSessionService {
             self.ensure_runtime_mcp_transports_discovered_blocking()?;
         }
         let is_prompt = !input.trim().is_empty() && !input.trim().starts_with('/');
+        let defer_prompt = is_prompt
+            && defer_prompt_history_to_worker
+            && matches!(
+                origin,
+                AgentShellCommandOrigin::AuthenticatedPrimaryInput
+                    | AgentShellCommandOrigin::AuthenticatedControlRequest
+            )
+            && (origin != AgentShellCommandOrigin::AuthenticatedControlRequest
+                || !self.agent_is_compacting(&pane_id))
+            && parse_macro_prompt_invocation(input).is_none()
+            && !self.agent_shell_pane_has_active_turn(&pane_id);
+        if defer_prompt
+            && !self.agent_is_compacting(&pane_id)
+            && self.agent_command_is_active(&pane_id)
+        {
+            // The existing command owns this pane. A refusal is not a new
+            // prompt occurrence and must not enter recall or presentation.
+            let error =
+                MezError::conflict("an interactive command is already active for this pane");
+            return if origin == AgentShellCommandOrigin::AuthenticatedControlRequest {
+                Ok(agent_shell_invalid_command_response_json(
+                    &pane_id, input, &error,
+                ))
+            } else {
+                Err(error)
+            };
+        }
         let receipt_prompt = is_prompt
             && (self.agent_is_compacting(&pane_id)
                 || self
@@ -713,18 +740,7 @@ impl RuntimeSessionService {
                 "compacting",
             ));
         }
-        if is_prompt
-            && defer_prompt_history_to_worker
-            && matches!(
-                origin,
-                AgentShellCommandOrigin::AuthenticatedPrimaryInput
-                    | AgentShellCommandOrigin::AuthenticatedControlRequest
-            )
-            && (origin != AgentShellCommandOrigin::AuthenticatedControlRequest
-                || !self.agent_is_compacting(&pane_id))
-            && parse_macro_prompt_invocation(input).is_none()
-            && !self.agent_shell_pane_has_active_turn(&pane_id)
-        {
+        if defer_prompt {
             let admission = if self.agent_source_preparation_uses_adapter() {
                 self.begin_agent_prompt_overlay_preparation(
                     primary_client_id.clone(),
