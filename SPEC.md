@@ -14801,6 +14801,11 @@ not permission to repeat the command or request construction.
 Deferred prompt history preparation MUST use the effective working directory
 that admitted the prompt. A different observed directory at claim or completion
 MUST prevent that history result from admitting a turn.
+Before admitting a turn, the runtime MUST also recheck the ordered project
+overlay sources against the layers that authorized the prompt. An observed
+change, addition, removal, or unreadable source MUST prevent admission under
+stale policy. This check does not apply the replacement layers or rerun submit
+hooks for the original submission.
 Accepted prompt-history and checked-bookkeeping completions MUST preserve
 service-owned deferred sources through fitting transfer, not a destructive
 strict drain. Only dispatch sources becoming ready across that serialized

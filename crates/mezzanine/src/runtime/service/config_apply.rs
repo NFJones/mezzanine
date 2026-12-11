@@ -557,6 +557,21 @@ impl RuntimeSessionService {
         Ok(())
     }
 
+    /// Qualifies the installed layer image again after the history worker ran.
+    /// This is observation only: a changed layer requires a new prompt admission
+    /// so the new configuration and its hooks can be applied in order.
+    pub(in crate::runtime) fn check_prompt_overlay_is_current(&self, cwd: &Path) -> Result<()> {
+        let installed = self.integration.config_layers();
+        let (current, _) =
+            Self::read_project_overlay_layers(cwd, installed, self.project_trust_store())?;
+        if !current.iter().map(Cow::as_ref).eq(installed) {
+            return Err(MezError::conflict(
+                "project overlays changed during prompt history preparation",
+            ));
+        }
+        Ok(())
+    }
+
     fn install_prepared_project_overlay(
         &mut self,
         prepared: PreparedProjectOverlay,

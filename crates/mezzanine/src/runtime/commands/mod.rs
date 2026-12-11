@@ -2330,6 +2330,9 @@ impl RuntimeSessionService {
                     "project trust changed during prompt history preparation",
                 ));
             }
+            if let Some(cwd) = dispatch.working_directory.as_deref() {
+                self.check_prompt_overlay_is_current(cwd)?;
+            }
             Ok(history)
         }) {
             Ok(history) => history,
