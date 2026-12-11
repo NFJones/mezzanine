@@ -1440,9 +1440,9 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
     ObserveNativeFilesystemArchiveStorage {
         /// Original logical source, including stale source for error attribution.
         source: crate::runtime::native_filesystem::NativeFilesystemArchiveAcceptance,
-        /// Actual joined storage fact or pending; not producer-release authority.
+        /// Actor-qualified storage observation; never producer-release authority.
         reply: oneshot::Sender<
-            Result<Option<crate::runtime::native_filesystem::NativeFilesystemArchiveSettlement>>,
+            Result<crate::runtime::native_filesystem::NativeFilesystemArchiveObservation>,
         >,
     },
     /// Rechecks qualified original source/storage without executing I/O.

@@ -589,17 +589,40 @@ pub(crate) async fn prepare_audited_sibling(
 /// sees the failure, with an already initialized control connection and writer.
 #[tokio::test(flavor = "current_thread")]
 async fn filesystem_retirement_audit_failure_keeps_driver_and_control_live() {
-    Box::pin(qualify_supervised_filesystem_failure(false)).await;
+    Box::pin(qualify_supervised_filesystem_failure(
+        SupervisedFailure::Audit,
+    ))
+    .await;
 }
 
 /// The original patch's hook diagnostic refusal must stay local through the
 /// actual monitor, reaper, and explicit supervisor shutdown.
 #[tokio::test(flavor = "current_thread")]
 async fn filesystem_retirement_hook_refusal_keeps_driver_and_control_live() {
-    Box::pin(qualify_supervised_filesystem_failure(true)).await;
+    Box::pin(qualify_supervised_filesystem_failure(
+        SupervisedFailure::Hook,
+    ))
+    .await;
 }
 
-async fn qualify_supervised_filesystem_failure(hook_refusal: bool) {
+/// A changed durable prefix must not stop the monitor's shared services or
+/// allow the original patch to run again.
+#[tokio::test(flavor = "current_thread")]
+async fn filesystem_retirement_archive_mismatch_keeps_driver_and_control_live() {
+    Box::pin(qualify_supervised_filesystem_failure(
+        SupervisedFailure::Archive,
+    ))
+    .await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SupervisedFailure {
+    Audit,
+    Hook,
+    Archive,
+}
+
+async fn qualify_supervised_filesystem_failure(fault: SupervisedFailure) {
     use super::super::request_validation::round_trip;
     use crate::control::ControlConnectionState;
     use crate::host::async_runtime::{
@@ -614,10 +637,10 @@ async fn qualify_supervised_filesystem_failure(hook_refusal: bool) {
         1,
         async move |service, root| {
             let sibling = prepare_audited_sibling(service, &root.0).await;
-            if hook_refusal {
-                service.install_native_patch_hook_refusal_for_tests();
-            } else {
-                fail_audit_append(service);
+            match fault {
+                SupervisedFailure::Hook => service.install_native_patch_hook_refusal_for_tests(),
+                SupervisedFailure::Audit => fail_audit_append(service),
+                SupervisedFailure::Archive => {}
             }
             sibling
         },
@@ -625,7 +648,7 @@ async fn qualify_supervised_filesystem_failure(hook_refusal: bool) {
         false,
     ))
     .await;
-    if hook_refusal {
+    if fault == SupervisedFailure::Hook {
         // The patch already owns its frozen definitions. Keep the short
         // diagnostic publishable but reject the oversized one before append.
         service
@@ -634,6 +657,18 @@ async fn qualify_supervised_filesystem_failure(hook_refusal: bool) {
     let offer = offers.pop().unwrap();
     let attempt = offer.attempt().clone();
     let sibling_store = service.agent_turn_transcript_store(&sibling).unwrap();
+    let archive = (fault == SupervisedFailure::Archive).then(|| {
+        service
+            .agent_turn_ledger()
+            .turns()
+            .iter()
+            .filter_map(|turn| {
+                service
+                    .agent_turn_transcript_store(&turn.turn_id)
+                    .map(|store| (turn.turn_id.clone(), (store, turn.conversation_id.clone())))
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    });
     let (handle, actor) = actor(service);
     let (mut client, mut server) = UnixStream::pair().unwrap();
     let control_handle = handle.clone();
@@ -654,6 +689,81 @@ async fn qualify_supervised_filesystem_failure(hook_refusal: bool) {
     let before = round_trip(&mut client, r#"{"jsonrpc":"2.0","id":"init","method":"control/initialize","params":{"client_name":"audit-fault","requested_version":2,"requested_role":"primary","client":{"name":"audit-fault","interactive":true,"terminal":{"columns":80,"rows":24,"term":"xterm"}},"authentication":{"mechanism":"peer_credentials"}}}"#).await;
     assert_eq!(before["id"], "init");
     assert!(before.get("error").is_none(), "{before}");
+
+    let changed_archive = if let Some(mut archive) = archive {
+        use crate::host::async_runtime::native_filesystem::{
+            claim_and_start_native_filesystem_producer, prepare_joined_native_filesystem_archive,
+        };
+        let producer = attempt.root_producer().unwrap();
+        let (stop_writer, initial_writer) = writer(handle.clone());
+        let ready = tokio::time::timeout(Duration::from_secs(10), async {
+            assert!(
+                claim_and_start_native_filesystem_producer(handle.clone(), &producer)
+                    .await
+                    .unwrap()
+            );
+            loop {
+                if prepare_joined_native_filesystem_archive(&handle, &producer)
+                    .await
+                    .unwrap()
+                    .is_some()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let outcome = producer.joined_outcome().unwrap();
+            let turn_id = &outcome.result.identity.turn_id;
+            let (store, conversation) = archive.remove(turn_id).expect("original archive target");
+            assert_ne!(turn_id, &sibling);
+            // Logical acceptance is not proof that the ordered writer has
+            // received, written and retired the original append receipt.
+            loop {
+                match store.inspect(&conversation) {
+                    Ok(rows)
+                        if rows.iter().any(|row| {
+                            row.turn_id == *turn_id
+                                && row.role == mez_agent::transcript::TranscriptRole::Tool
+                        }) && store.pending_append_receipts().unwrap().is_empty() =>
+                    {
+                        break (store, conversation);
+                    }
+                    Ok(_) => {}
+                    Err(error)
+                        if error.kind()
+                            == mez_transcript_store::TranscriptStoreErrorKind::NotFound => {}
+                    Err(error) => panic!("inspect original patch archive: {error}"),
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        stop_writer.store(true, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(10), initial_writer)
+            .await
+            .unwrap()
+            .unwrap();
+        let (store, conversation) =
+            ready.expect("the real patch must persist its original archive source");
+        assert!(producer.archive_worker().unwrap().is_none());
+        assert!(store.pending_append_receipts().unwrap().is_empty());
+        let path = store.transcript_path(&conversation).unwrap();
+        let mut rows = store.inspect(&conversation).unwrap();
+        rows[0].created_at_unix_seconds ^= 1;
+        let changed: String = rows
+            .iter()
+            .map(|row| {
+                format!(
+                    "{}\n",
+                    mez_transcript_store::encode_transcript_entry(row).unwrap()
+                )
+            })
+            .collect();
+        std::fs::write(&path, &changed).unwrap();
+        Some((path, changed))
+    } else {
+        None
+    };
 
     let retirement = AgentProviderServiceRetirement::new(handle.clone());
     let work = retirement.work();
@@ -835,7 +945,10 @@ async fn qualify_supervised_filesystem_failure(hook_refusal: bool) {
     drop(state);
     let service = finish(&handle, actor).await;
     assert!(error.message().contains("retains unarchived source"));
-    assert!(service.completion_admission_is_inhibited());
+    assert_eq!(
+        service.completion_admission_is_inhibited(),
+        fault != SupervisedFailure::Archive
+    );
     assert_eq!(
         service.agent_turn_ledger().turn(&sibling).unwrap().state,
         mez_agent::AgentTurnState::Completed
@@ -850,7 +963,16 @@ async fn qualify_supervised_filesystem_failure(hook_refusal: bool) {
     // Other operations can also write to this sink; verify this patch's own
     // receipt rather than inferring its outcome from aggregate writer counts.
     let audit = service.filesystem_audit_append_for_tests(&attempt).unwrap();
-    if hook_refusal {
+    if let Some((path, changed)) = changed_archive {
+        assert_eq!(error.kind(), crate::error::MezErrorKind::Conflict);
+        assert!(error.is_verified_transcript_prefix_mismatch());
+        assert_eq!(std::fs::read(path).unwrap(), changed.as_bytes());
+        let (append, _) = audit.unwrap();
+        assert!(matches!(
+            append.receipt.unwrap().status(),
+            crate::security::audit::AuditAppendStatus::Accepted
+        ));
+    } else if fault == SupervisedFailure::Hook {
         assert_eq!(error.kind(), crate::error::MezErrorKind::InvalidArgs);
         assert!(
             error

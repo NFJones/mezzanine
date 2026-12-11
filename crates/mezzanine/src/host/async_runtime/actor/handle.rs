@@ -1941,14 +1941,24 @@ impl AsyncRuntimeSessionHandle {
     }
 
     /// Requests only actual original verifier evidence, not a supplied success.
-    pub(crate) async fn observe_native_filesystem_archive_storage(
+    pub(crate) async fn classify_native_filesystem_archive_storage(
         &self,
         source: crate::runtime::native_filesystem::NativeFilesystemArchiveAcceptance,
-    ) -> Result<Option<crate::runtime::native_filesystem::NativeFilesystemArchiveSettlement>> {
+    ) -> Result<crate::runtime::native_filesystem::NativeFilesystemArchiveObservation> {
         self.request(
             |reply| AsyncRuntimeRequest::ObserveNativeFilesystemArchiveStorage { source, reply },
         )
         .await?
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn observe_native_filesystem_archive_storage(
+        &self,
+        source: crate::runtime::native_filesystem::NativeFilesystemArchiveAcceptance,
+    ) -> Result<Option<crate::runtime::native_filesystem::NativeFilesystemArchiveSettlement>> {
+        self.classify_native_filesystem_archive_storage(source)
+            .await?
+            .into_settlement()
     }
 
     /// Checks original source/storage freshness without authorizing raw release.

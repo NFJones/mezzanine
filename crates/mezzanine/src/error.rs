@@ -570,7 +570,14 @@ impl MezError {
         converted.io_kind = error.io_kind();
         converted.local_transcript_precommit_retryable =
             error.local_transcript_precommit_retryable();
+        converted.verified_transcript_prefix_mismatch = error.is_verified_prefix_mismatch();
         converted
+    }
+
+    /// Storage observed a complete, descriptor-qualified prefix mismatch.
+    /// This does not by itself establish which runtime owner may contain it.
+    pub(crate) fn is_verified_transcript_prefix_mismatch(&self) -> bool {
+        self.verified_transcript_prefix_mismatch
     }
 }
 
@@ -815,6 +822,7 @@ pub struct MezError {
     /// This local transcript failure happened before any append, so only the
     /// persistence operation may be retried without ambiguous partial writes.
     local_transcript_precommit_retryable: bool,
+    verified_transcript_prefix_mismatch: bool,
     /// SQLite refused BEGIN for the original budget receipt; no statement ran.
     budget_receipt_begin_contended: bool,
     /// The actor proved terminal settlement of an undispatched overflow claim.
@@ -876,6 +884,7 @@ impl MezError {
             provider_output_limit_state: None,
             provider_evidence: None,
             local_transcript_precommit_retryable: false,
+            verified_transcript_prefix_mismatch: false,
             budget_receipt_begin_contended: false,
             settled_provider_refusal_overflow: false,
             agent_request_assembly_failure: false,
@@ -1276,6 +1285,7 @@ impl From<io::Error> for MezError {
             provider_output_limit_state: None,
             provider_evidence: None,
             local_transcript_precommit_retryable: false,
+            verified_transcript_prefix_mismatch: false,
             budget_receipt_begin_contended: false,
             settled_provider_refusal_overflow: false,
             agent_request_assembly_failure: false,

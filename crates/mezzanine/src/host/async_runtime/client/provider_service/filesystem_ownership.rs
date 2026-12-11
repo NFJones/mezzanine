@@ -324,7 +324,8 @@ async fn monitor(
                 return Ok(None);
             }
             JoinedFilesystemSettlement::RetainedAuditFailure(error)
-            | JoinedFilesystemSettlement::RetainedHookDiagnosticRefusal(error) => {
+            | JoinedFilesystemSettlement::RetainedHookDiagnosticRefusal(error)
+            | JoinedFilesystemSettlement::RetainedArchivePrefixMismatch(error) => {
                 root.0.retained_failure.set(error).map_err(|_| {
                     MezError::invalid_state(
                         "filesystem monitor settlement failure already retained",
@@ -371,7 +372,8 @@ async fn retire_filesystem_owner_with_dependencies(
                 JoinedFilesystemSettlement::Pending => false,
                 JoinedFilesystemSettlement::Transferred(ack) => ack.acknowledges(producer),
                 JoinedFilesystemSettlement::RetainedAuditFailure(error)
-                | JoinedFilesystemSettlement::RetainedHookDiagnosticRefusal(error) => {
+                | JoinedFilesystemSettlement::RetainedHookDiagnosticRefusal(error)
+                | JoinedFilesystemSettlement::RetainedArchivePrefixMismatch(error) => {
                     return Ok(FilesystemRetirement::RetainedFailure(error));
                 }
             }

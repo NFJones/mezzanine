@@ -18,8 +18,10 @@ use mez_agent::permissions::PathScopes;
 
 use super::AsyncRuntimeSessionHandle;
 use crate::error::{MezError, Result};
-use crate::runtime::native_filesystem::NativeFilesystemProducer;
 use crate::runtime::native_filesystem::NativePatchCommitFence;
+use crate::runtime::native_filesystem::{
+    NativeFilesystemArchiveObservation, NativeFilesystemProducer,
+};
 use crate::runtime::native_filesystem::{NativeFilesystemAttempt, RuntimeNativeFilesystemDispatch};
 use crate::runtime::native_filesystem::{
     NativePatchAuthority, NativePatchWorkerOutcome, NativePatchWorkerRequest, execute_native_patch,
@@ -130,7 +132,8 @@ pub(crate) async fn transfer_joined_native_filesystem_producer(
         JoinedFilesystemSettlement::Pending => Ok(None),
         JoinedFilesystemSettlement::Transferred(transfer) => Ok(Some(transfer)),
         JoinedFilesystemSettlement::RetainedAuditFailure(error)
-        | JoinedFilesystemSettlement::RetainedHookDiagnosticRefusal(error) => Err(error),
+        | JoinedFilesystemSettlement::RetainedHookDiagnosticRefusal(error)
+        | JoinedFilesystemSettlement::RetainedArchivePrefixMismatch(error) => Err(error),
     }
 }
 
@@ -141,6 +144,7 @@ pub(crate) enum JoinedFilesystemSettlement {
     Transferred(crate::runtime::native_filesystem::NativeFilesystemTransfer),
     RetainedAuditFailure(MezError),
     RetainedHookDiagnosticRefusal(MezError),
+    RetainedArchivePrefixMismatch(MezError),
 }
 
 /// Observes the exact joined producer and advances only its original gates.
@@ -158,7 +162,11 @@ pub(crate) async fn observe_joined_filesystem_settlement(
             Pending
         });
     }
-    observe_original_archive_error(handle, producer).await?;
+    if let Some(error) = observe_original_archive_error(handle, producer).await? {
+        return Ok(JoinedFilesystemSettlement::RetainedArchivePrefixMismatch(
+            error,
+        ));
+    }
     if producer.observe().await?.is_none() {
         return Ok(Pending);
     }
@@ -180,9 +188,14 @@ pub(crate) async fn observe_joined_filesystem_settlement(
     {
         return Ok(Pending);
     }
-    let Some(storage) = seal_prepared_native_filesystem_archive(handle, producer, source).await?
-    else {
-        return Ok(Pending);
+    let storage = match seal_prepared_native_filesystem_archive(handle, producer, source).await? {
+        NativeFilesystemArchiveObservation::Pending => return Ok(Pending),
+        NativeFilesystemArchiveObservation::Settled(storage) => storage,
+        NativeFilesystemArchiveObservation::RetainedPrefixMismatch(error) => {
+            return Ok(JoinedFilesystemSettlement::RetainedArchivePrefixMismatch(
+                error,
+            ));
+        }
     };
     let Some(accepted) = handle
         .transfer_native_filesystem_producer(producer.clone(), storage)
@@ -206,29 +219,36 @@ pub(crate) async fn seal_joined_native_filesystem_archive(
     handle: &AsyncRuntimeSessionHandle,
     producer: &NativeFilesystemProducer,
 ) -> Result<Option<crate::runtime::native_filesystem::NativeFilesystemArchiveSettlement>> {
-    observe_original_archive_error(handle, producer).await?;
+    if let Some(error) = observe_original_archive_error(handle, producer).await? {
+        return Err(error);
+    }
     let Some(source) = prepare_joined_native_filesystem_archive(handle, producer).await? else {
         return Ok(None);
     };
-    seal_prepared_native_filesystem_archive(handle, producer, source).await
+    seal_prepared_native_filesystem_archive(handle, producer, source)
+        .await?
+        .into_settlement()
 }
 
+/// Returns a local failure only when the actor retained the exact mismatch.
 async fn observe_original_archive_error(
     handle: &AsyncRuntimeSessionHandle,
     producer: &NativeFilesystemProducer,
-) -> Result<()> {
+) -> Result<Option<MezError>> {
     if let Some((source, receipt)) = producer.archive_worker()?
         && let Err(error) = receipt.observe().await
     {
         return match handle
-            .observe_native_filesystem_archive_storage(source)
-            .await
+            .classify_native_filesystem_archive_storage(source)
+            .await?
         {
-            Err(original) => Err(original),
+            NativeFilesystemArchiveObservation::RetainedPrefixMismatch(original) => {
+                Ok(Some(original))
+            }
             _ => Err(error),
         };
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Uses the same actual storage-worker owner for joined and refused sources.
@@ -238,31 +258,30 @@ async fn seal_prepared_native_filesystem_archive(
     handle: &AsyncRuntimeSessionHandle,
     producer: &NativeFilesystemProducer,
     source: crate::runtime::native_filesystem::NativeFilesystemArchiveAcceptance,
-) -> Result<Option<crate::runtime::native_filesystem::NativeFilesystemArchiveSettlement>> {
-    if let Some(receipt) = producer.register_archive_worker(&source)?
-        && let Err(error) = receipt.recheck().await
-    {
-        return match handle
-            .observe_native_filesystem_archive_storage(source.clone())
-            .await
-        {
-            Err(original) => Err(original),
-            _ => Err(error),
-        };
-    }
-    let Some(settlement) = handle
-        .observe_native_filesystem_archive_storage(source)
-        .await?
-    else {
-        return Ok(None);
+) -> Result<NativeFilesystemArchiveObservation> {
+    use NativeFilesystemArchiveObservation::{Pending, RetainedPrefixMismatch, Settled};
+    let worker_error = match producer.register_archive_worker(&source)? {
+        Some(receipt) => receipt.recheck().await.err(),
+        None => None,
     };
-    if !handle
-        .validate_native_filesystem_archive_settlement(settlement.clone())
-        .await?
-    {
-        return Ok(None);
+    let observation = handle
+        .classify_native_filesystem_archive_storage(source)
+        .await?;
+    match (observation, worker_error) {
+        (retained @ RetainedPrefixMismatch(_), _) => Ok(retained),
+        (_, Some(error)) => Err(error),
+        (Pending, None) => Ok(Pending),
+        (Settled(settlement), None) => {
+            if handle
+                .validate_native_filesystem_archive_settlement(settlement.clone())
+                .await?
+            {
+                Ok(Settled(settlement))
+            } else {
+                Ok(Pending)
+            }
+        }
     }
-    Ok(Some(settlement))
 }
 
 /// Settles positive original no-dispatch source without observing a fake worker
@@ -275,16 +294,8 @@ pub(crate) async fn transfer_refused_native_filesystem_producer(
     if let Some(accepted) = producer.refusal_acknowledgement()? {
         return Ok(accepted.acknowledges(producer).then_some(accepted));
     }
-    if let Some((source, receipt)) = producer.archive_worker()?
-        && let Err(error) = receipt.observe().await
-    {
-        return match handle
-            .observe_native_filesystem_archive_storage(source)
-            .await
-        {
-            Err(original) => Err(original),
-            _ => Err(error),
-        };
+    if let Some(error) = observe_original_archive_error(handle, producer).await? {
+        return Err(error);
     }
     if handle
         .refuse_native_filesystem_producer(producer.clone())
@@ -308,7 +319,9 @@ pub(crate) async fn transfer_refused_native_filesystem_producer(
     {
         return Ok(None);
     }
-    let Some(storage) = seal_prepared_native_filesystem_archive(handle, producer, source).await?
+    let Some(storage) = seal_prepared_native_filesystem_archive(handle, producer, source)
+        .await?
+        .into_settlement()?
     else {
         return Ok(None);
     };

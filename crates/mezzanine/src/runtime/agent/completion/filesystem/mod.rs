@@ -22,7 +22,7 @@ mod storage;
 mod transfer;
 pub(crate) use archive::NativeFilesystemArchiveAcceptance;
 pub(crate) use refusal::NativeFilesystemRefusalTransfer;
-pub(crate) use storage::NativeFilesystemArchiveSettlement;
+pub(crate) use storage::{NativeFilesystemArchiveObservation, NativeFilesystemArchiveSettlement};
 pub(crate) use transfer::NativeFilesystemTransfer;
 mod audit;
 use audit::FilesystemAuditObligation;

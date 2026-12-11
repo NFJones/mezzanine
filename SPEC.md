@@ -14362,6 +14362,15 @@ hook diagnostic refused before append for exceeding the event payload limit.
 This does not accept the hook gate or replay any earlier diagnostics. Other
 hook, presentation, and event-log errors MUST NOT be inferred to be this refusal.
 
+The provider service MUST also park the original joined patch producer when
+the actor binds its retained result and committed context to a definitive
+digest mismatch on its own complete, descriptor-qualified RAW archive prefix.
+This disposition applies only to the first required failure of that original
+completion group. It MUST block that group's continuation without inhibiting
+unrelated admission, and MUST NOT acknowledge storage or producer transfer.
+Missing rows, unsettled receipts, verifier join errors, and unqualified storage
+errors MUST NOT be treated as this mismatch.
+
 Supervised persistence MUST retain its actual ordered-writer task and observed
 join result outside abortable service wrappers. Before wrappers can first poll,
 the supervisor MUST bind dependencies by actual actor admission identity and

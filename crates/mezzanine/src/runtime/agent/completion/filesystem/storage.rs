@@ -9,6 +9,24 @@
 use super::*;
 use crate::runtime::agent::RuntimeTranscriptPrefixReceipt;
 
+/// Actual actor observation; refusal is neither a seal nor transfer authority.
+pub(crate) enum NativeFilesystemArchiveObservation {
+    Pending,
+    Settled(NativeFilesystemArchiveSettlement),
+    RetainedPrefixMismatch(MezError),
+}
+
+impl NativeFilesystemArchiveObservation {
+    /// Non-joined callers cannot treat this disposition as a producer handoff.
+    pub(crate) fn into_settlement(self) -> Result<Option<NativeFilesystemArchiveSettlement>> {
+        match self {
+            Self::Pending => Ok(None),
+            Self::Settled(settlement) => Ok(Some(settlement)),
+            Self::RetainedPrefixMismatch(error) => Err(error),
+        }
+    }
+}
+
 /// Distinct physical fact versus intentional absence of storage obligation.
 #[derive(Clone)]
 enum ArchiveStorageDestination {
@@ -60,10 +78,20 @@ impl RuntimeSessionService {
     /// Observes actual root-held verification, never a caller result bit. Old
     /// verification errors retain original attribution; success additionally
     /// requires the exact current canonical source and original destination.
+    #[cfg(test)]
     pub(crate) fn observe_native_filesystem_archive_storage(
         &mut self,
         source: &NativeFilesystemArchiveAcceptance,
     ) -> Result<Option<NativeFilesystemArchiveSettlement>> {
+        self.classify_native_filesystem_archive_storage(source)?
+            .into_settlement()
+    }
+
+    pub(crate) fn classify_native_filesystem_archive_storage(
+        &mut self,
+        source: &NativeFilesystemArchiveAcceptance,
+    ) -> Result<NativeFilesystemArchiveObservation> {
+        use NativeFilesystemArchiveObservation::{Pending, RetainedPrefixMismatch, Settled};
         let key = self.filesystem_completion_key(source.attempt())?;
         let producer = self.retained_native_filesystem_producer(source.attempt());
         let physical = if let Some(producer) = &producer {
@@ -77,6 +105,47 @@ impl RuntimeSessionService {
         if let Some(receipt) = &physical
             && let Some(Err(error)) = receipt.observed()
         {
+            if error.is_verified_transcript_prefix_mismatch()
+                && source.physical_receipt()?.as_ref() == Some(receipt)
+                && producer.as_ref().is_some_and(|producer| {
+                    source.producer_is(producer)
+                        && producer.joined_outcome().is_some_and(|joined| {
+                            self.retained_native_filesystem_outcome(source.attempt())
+                                .is_some_and(|retained| Arc::ptr_eq(&joined, &retained))
+                        })
+                })
+            {
+                let settlements = &mut self.agent.completion_settlements;
+                if let Some(owner) = settlements.filesystem.get_mut(&key)
+                    && owner.archive_storage.is_none()
+                    && owner
+                        .archive_source
+                        .as_ref()
+                        .is_some_and(|original| original.same_source(source))
+                    && let Some(group) = settlements.groups.get(&key.0)
+                    && group.group == owner.owner.group
+                    && group.issued.contains(&(key.1.clone(), key.2.clone()))
+                    && group
+                        .context_committed
+                        .contains(&(key.1.clone(), key.2.clone()))
+                {
+                    if let Some(first) = owner.failure.as_deref()
+                        && first.is_verified_transcript_prefix_mismatch()
+                        && group.primary_failure.as_ref().is_some_and(|failure| {
+                            failure.stage == "filesystem_archive_prefix_mismatch"
+                                && failure.action_id.as_deref() == Some(key.1.as_str())
+                                && failure.attempt.as_deref() == Some(key.2.as_str())
+                        })
+                    {
+                        return Ok(RetainedPrefixMismatch(first.clone()));
+                    }
+                    if owner.failure.is_none() && group.primary_failure.is_none() {
+                        owner.failure = Some(Box::new(error.clone()));
+                        self.record_local_filesystem_archive_mismatch(&key, &error);
+                        return Ok(RetainedPrefixMismatch(error));
+                    }
+                }
+            }
             self.fail_filesystem_completion(source.attempt(), &error);
             let first = self
                 .agent
@@ -89,16 +158,16 @@ impl RuntimeSessionService {
             return Err(first);
         }
         if !self.native_filesystem_archive_acceptance_is_current(source) {
-            return Ok(None);
+            return Ok(Pending);
         }
         let destination = match source.physical_receipt()? {
             None => ArchiveStorageDestination::NoPersistence,
             Some(expected) => {
                 let Some(actual) = physical else {
-                    return Ok(None);
+                    return Ok(Pending);
                 };
                 if actual != expected || !matches!(actual.observed(), Some(Ok(true))) {
-                    return Ok(None);
+                    return Ok(Pending);
                 }
                 ArchiveStorageDestination::Saved(actual)
             }
@@ -113,7 +182,7 @@ impl RuntimeSessionService {
             .get_mut(&key)
             .ok_or_else(|| MezError::invalid_state("physical archive receipt disappeared"))?
             .archive_storage = Some(settlement.clone());
-        Ok(Some(settlement))
+        Ok(Settled(settlement))
     }
 
     /// Checks the stored original physical gate with fresh canonical projection.

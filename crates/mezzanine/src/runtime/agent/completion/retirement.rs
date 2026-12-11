@@ -710,6 +710,35 @@ impl RuntimeSessionService {
         attempt: Option<&str>,
         error: &MezError,
     ) {
+        self.record_required_failure(turn_id, stage, action_id, attempt, error, false);
+    }
+
+    /// The archive observer has qualified the exact joined producer and RAW
+    /// mismatch. Keep the original group's gates closed, not session admission.
+    pub(super) fn record_local_filesystem_archive_mismatch(
+        &mut self,
+        key: &super::ExternalCompletionKey,
+        error: &MezError,
+    ) {
+        self.record_required_failure(
+            &key.0,
+            "filesystem_archive_prefix_mismatch",
+            Some(&key.1),
+            Some(&key.2),
+            error,
+            true,
+        );
+    }
+
+    fn record_required_failure(
+        &mut self,
+        turn_id: &str,
+        stage: &'static str,
+        action_id: Option<&str>,
+        attempt: Option<&str>,
+        error: &MezError,
+        local_archive_mismatch: bool,
+    ) {
         // Positive no-dispatch provenance owns required settlement failures too.
         // It must not be inserted into `issued`, which certifies dispatch.
         let refused = action_id.zip(attempt).is_some_and(|(action, attempt)| {
@@ -766,7 +795,7 @@ impl RuntimeSessionService {
         if let Some(handoff) = group.handoff.as_mut() {
             handoff.witness = None;
         }
-        if reserved_pressure {
+        if reserved_pressure || local_archive_mismatch {
             return;
         }
         let settlements = &mut self.agent.completion_settlements;

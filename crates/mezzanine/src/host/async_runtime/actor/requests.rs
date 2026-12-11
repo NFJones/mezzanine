@@ -4429,7 +4429,7 @@ impl AsyncRuntimeSessionActor {
             AsyncRuntimeRequest::ObserveNativeFilesystemArchiveStorage { source, reply } => {
                 let result = self
                     .service
-                    .observe_native_filesystem_archive_storage(&source);
+                    .classify_native_filesystem_archive_storage(&source);
                 let _ = reply.send(result);
                 false
             }

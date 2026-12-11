@@ -219,6 +219,73 @@ async fn native_filesystem_physical_archive_no_save_has_no_worker() {
     );
 }
 
+/// A valid but different durable row must park only the original producer.
+#[tokio::test(flavor = "current_thread")]
+async fn native_filesystem_physical_archive_mismatch_is_retained_locally() {
+    use crate::host::async_runtime::native_filesystem::JoinedFilesystemSettlement;
+
+    let mut fixture = Fixture::with_transcript_store("archive");
+    let store = fixture.service.agent_transcript_store().unwrap().clone();
+    let conversation = fixture.turn.conversation_id.clone();
+    let path = store.transcript_path(&conversation).unwrap();
+    fixture.service.persistence.enable_transcript_adapter();
+    let attempt = fixture.queue();
+    let producer = NativeFilesystemProducer::new(attempt.clone());
+    let actor = ActorFixture::new(fixture);
+    assert!(
+        claim_and_start_native_filesystem_producer(actor.handle.clone(), &producer)
+            .await
+            .unwrap()
+    );
+    let source = checked(&actor, &producer).await;
+    let receipt = producer.register_archive_worker(&source).unwrap().unwrap();
+    persist(&actor).await;
+    let mut rows = store.inspect(&conversation).unwrap();
+    rows[0].created_at_unix_seconds ^= 1;
+    let changed = rows
+        .iter()
+        .map(|row| {
+            format!(
+                "{}\n",
+                mez_transcript_store::encode_transcript_entry(row).unwrap()
+            )
+        })
+        .collect::<String>();
+    fs::write(&path, changed.as_bytes()).unwrap();
+
+    for _ in 0..2 {
+        let result = observe_joined_filesystem_settlement(&actor.handle, &producer).await;
+        let Ok(JoinedFilesystemSettlement::RetainedArchivePrefixMismatch(error)) = result else {
+            panic!(
+                "the exact joined prefix mismatch must be retained locally: {:?}",
+                result.err()
+            );
+        };
+        assert!(error.is_verified_transcript_prefix_mismatch());
+        assert_eq!(
+            error.message(),
+            receipt.observed().unwrap().unwrap_err().message()
+        );
+    }
+    let fixture = actor.finish().await;
+    assert!(!fixture.service.completion_admission_is_inhibited());
+    assert!(
+        fixture
+            .service
+            .ensure_completion_required_gates_ready(&fixture.turn.turn_id)
+            .is_err()
+    );
+    assert!(producer.transfer_acknowledgement().unwrap().is_none());
+    assert!(Arc::ptr_eq(
+        &producer.joined_outcome().unwrap(),
+        &fixture
+            .service
+            .retained_native_filesystem_outcome(&attempt)
+            .unwrap()
+    ));
+    assert_eq!(fs::read(path).unwrap(), changed.as_bytes());
+}
+
 /// Corrupting the real original RAW prefix after ordinary persistence fails the
 /// genuine verifier. Repeated observers retain the first failure and original
 /// raw effect instead of minting storage acceptance or replaying the mutation.

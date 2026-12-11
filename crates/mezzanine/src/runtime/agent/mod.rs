@@ -227,8 +227,8 @@ mod child_failures;
 mod cleanup_ownership;
 mod completion;
 pub(crate) use completion::{
-    NativeFilesystemArchiveAcceptance, NativeFilesystemArchiveSettlement,
-    NativeFilesystemRefusalTransfer, NativeFilesystemTransfer,
+    NativeFilesystemArchiveAcceptance, NativeFilesystemArchiveObservation,
+    NativeFilesystemArchiveSettlement, NativeFilesystemRefusalTransfer, NativeFilesystemTransfer,
 };
 #[allow(
     dead_code,

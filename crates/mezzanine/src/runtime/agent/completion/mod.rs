@@ -32,8 +32,8 @@ pub(super) use provider_handoff::CompletionProviderHandoff;
 use provider_handoff::ProviderHandoffOwner;
 mod filesystem;
 pub(crate) use filesystem::{
-    NativeFilesystemArchiveAcceptance, NativeFilesystemArchiveSettlement,
-    NativeFilesystemRefusalTransfer, NativeFilesystemTransfer,
+    NativeFilesystemArchiveAcceptance, NativeFilesystemArchiveObservation,
+    NativeFilesystemArchiveSettlement, NativeFilesystemRefusalTransfer, NativeFilesystemTransfer,
 };
 mod native;
 use filesystem::FilesystemCompletionReceipt;
