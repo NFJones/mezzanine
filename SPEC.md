@@ -5832,6 +5832,9 @@ producer. An unsettled refusal, exhausted custody, or a separate required
 cleanup failure MUST retain the shared admission fence. Genuine transfer and
 actor errors MUST NOT be treated as local queue pressure. Neither the failed
 turn nor a producer witness acknowledges an archive write.
+During a settled refusal overflow, already-admitted read-only record browser
+refreshes MAY drain without releasing the admission fence or changing the
+order of held provider offers.
 Existing synchronous completion-retention scopes MUST close through a consumed,
 non-clonable observation of the original group allocation, immutable turn/group
 identity and actual installed outer scope. A nested requested scope MUST NOT

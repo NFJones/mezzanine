@@ -1671,6 +1671,8 @@ mod tests {
             actor
                 .service
                 .set_provider_handoff_fault_for_tests("driver_retained_pressure");
+            let mut events = handle.event_delivery_watcher();
+            events.borrow_and_update();
             let (reply, receive) = tokio::sync::oneshot::channel();
             Box::pin(
                 actor.handle_request(AsyncRuntimeRequest::ClaimConfiguredAgentProviderTask {
@@ -1708,6 +1710,11 @@ mod tests {
             } else {
                 let error = reply.unwrap_err();
                 assert!(error.message().starts_with(SIDE_EFFECT_QUEUE_FULL_PREFIX));
+                assert!(error.is_settled_provider_refusal_overflow());
+                assert!(
+                    events.has_changed().unwrap(),
+                    "settled refusal must wake event observers before any later request"
+                );
                 let fence = actor
                     .service
                     .ensure_completion_admission_open()
@@ -1941,6 +1948,67 @@ mod tests {
         }
     }
 
+    /// Qualifies worker adoption through an actual attachment key and the
+    /// rendered row, not just the presence or removal of a dispatch offer.
+    async fn check_overflow_browser_refresh(
+        handle: &crate::host::async_runtime::AsyncRuntimeSessionHandle,
+        primary: &mez_core::ids::ClientId,
+    ) {
+        use crate::host::terminal::{
+            AttachedTerminalClientStepPlan, TerminalClientLoopAction, TerminalClientLoopConfig,
+        };
+        use mez_mux::presentation::ClientViewRole;
+
+        let render = || async {
+            handle
+                .render_client_view(
+                    ClientViewRole::Primary,
+                    Size::new(120, 32).unwrap(),
+                    TerminalClientLoopConfig::default(),
+                )
+                .await
+                .unwrap()
+                .unwrap()
+                .lines
+        };
+        let mut events = handle.event_delivery_watcher();
+        let before = render().await;
+        assert!(
+            before.iter().any(|line| line.contains("Issues")),
+            "{before:?}"
+        );
+        assert!(!before.iter().any(|line| line.contains("Closed-witness")));
+        let application = handle
+            .apply_attached_terminal_step_plan(
+                primary.clone(),
+                AttachedTerminalClientStepPlan {
+                    actions: vec![TerminalClientLoopAction::ForwardToPane(b"r".to_vec())],
+                    output_lines: Vec::new(),
+                    output_line_style_spans: Vec::new(),
+                    input_hangup: false,
+                    output_hangup: false,
+                    error_roles: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(application.forwarded_bytes, 0);
+        loop {
+            events.borrow_and_update();
+            let lines = render().await;
+            assert!(
+                !lines
+                    .iter()
+                    .any(|line| line.contains("overlay refresh failed")),
+                "{lines:?}"
+            );
+            if lines.iter().any(|line| line.contains("Closed-witness")) {
+                break;
+            }
+            events.changed().await.unwrap();
+        }
+    }
+
     /// The overflow claim and the later inference offer use the real driver.
     /// Seed the preceding refusals on the same actor before starting its loop.
     async fn run_overflow_provider_driver(
@@ -1973,7 +2041,7 @@ mod tests {
             scope: ConfigScope::Primary,
             trusted: true,
             text: format!(
-                "[agents]\ndefault_provider = 'runtime-batch'\ndefault_model_profile = 'default'\nshell_mode = 'pane'\n\
+                "[issues]\nenabled = true\n[agents]\ndefault_provider = 'runtime-batch'\ndefault_model_profile = 'default'\nshell_mode = 'pane'\n\
                  [providers.runtime-batch]\nkind = 'openai-compatible'\nbase_url = 'http://{address}/v1'\nmodels = ['test']\ndefault_model = 'test'\n\
                  [providers.runtime-batch.options]\nmaap_output = 'structured_json'\nstructured_output = 'json_schema'\n\
                  [model_profiles.default]\nprovider = 'runtime-batch'\nmodel = 'test'\n"
@@ -1997,6 +2065,53 @@ mod tests {
             .agent_shell_store_mut()
             .enter_or_resume(sibling.as_str())
             .unwrap();
+        let issue_root = HandoffFixtureRoot(std::env::temp_dir().join(format!(
+            "mez-overflow-issue-browser-{}",
+            crate::storage::token_usage::new_token_usage_event_id()
+        )));
+        if !permanent_failure {
+            std::fs::create_dir(&issue_root.0).unwrap();
+            actor.service.set_config_root(issue_root.0.clone());
+            let project = crate::storage::issues::project_key_for_working_directory(
+                actor
+                    .service
+                    .agent_effective_working_directory(sibling.as_str())
+                    .unwrap_or_else(|| issue_root.0.clone()),
+            );
+            let store = crate::storage::issues::IssueStore::under_config_root(&issue_root.0);
+            let issue = store
+                .add_issue(
+                    project.clone(),
+                    mez_agent::issues::IssueKind::Defect,
+                    "Closed-witness".into(),
+                    None,
+                    None,
+                    1,
+                )
+                .unwrap();
+            store
+                .update_issue(
+                    project,
+                    issue.id,
+                    mez_agent::issues::IssueUpdate {
+                        state: Some(mez_agent::issues::IssueState::Resolved),
+                        ..Default::default()
+                    },
+                    2,
+                )
+                .unwrap();
+            actor
+                .service
+                .execute_agent_shell_command(primary, "/show-issues")
+                .unwrap();
+            assert!(
+                actor
+                    .service
+                    .run_pending_deferred_agent_command_for_tests()
+                    .unwrap()
+                    .is_some()
+            );
+        }
         actor
             .service
             .execute_agent_shell_command(primary, "healthy-overflow-sibling")
@@ -2041,6 +2156,7 @@ mod tests {
         let expected_inputs = actor.committed_side_effect_overshoot() + 3;
 
         let stop = Cell::new(false);
+        let stage = Cell::new("overflow turn refusal");
         let exercise = async {
             let mut events = handle.event_delivery_watcher();
             while handle.agent_turn_is_running(&turn.turn_id).await.unwrap() {
@@ -2064,6 +2180,7 @@ mod tests {
                 "only the original sibling offer must remain in the inference FIFO"
             );
 
+            stage.set("retained input drain and exact close");
             let mut retained_inputs = Vec::new();
             for _ in 0..8 {
                 let effects = handle
@@ -2086,6 +2203,8 @@ mod tests {
             // frees slots. Make room for close without taking provider offers.
             let _ = handle.drain_render_side_effects(1024).await.unwrap();
             let _ = handle.drain_timer_side_effects(1024).await.unwrap();
+            stage.set("record browser refresh while inference is fenced");
+            Box::pin(check_overflow_browser_refresh(&handle, primary)).await;
             assert_eq!(
                 handle
                     .provider_turn_state_and_ownership_for_tests(&sibling_turn.turn_id)
@@ -2099,6 +2218,7 @@ mod tests {
                 [sibling_turn.turn_id.as_str()],
                 "the sibling offer must still be queued before close can regenerate offers"
             );
+            stage.set("exact close after browser refresh");
             let close = handle.handle_control_input_for_connection(
                 encode_control_body(r#"{"jsonrpc":"2.0","id":"close","method":"pane/close","params":{"target":{"pane_id":"%1"},"force":true,"idempotency_key":"overflow-close"}}"#),
                 1024 * 1024,
@@ -2108,6 +2228,7 @@ mod tests {
             let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
             assert_eq!(reply["result"]["closed"], true, "{reply}");
 
+            stage.set("sibling provider request");
             let (mut stream, _) = listener.accept().await.unwrap();
             let request = async_provider_concurrency_read_http_request(&mut stream).await;
             assert!(request.contains("healthy-overflow-sibling"));
@@ -2115,6 +2236,7 @@ mod tests {
             async_provider_concurrency_write_chat_content_response(
                 &mut stream, "test", r#"{"rationale":"offline overflow control","actions":[{"type":"say","status":"final","content_type":"text/plain; charset=utf-8","text":"queued sibling finished"}]}"#,
             ).await;
+            stage.set("sibling terminal state");
             while handle
                 .agent_turn_is_running(&sibling_turn.turn_id)
                 .await
@@ -2157,11 +2279,13 @@ mod tests {
                 result = &mut driver => panic!("driver exited before overflow recovery: {result:?}"),
                 () = Box::pin(exercise) => {}
             }
+            stage.set("provider driver retirement");
             stop.set(true);
             // The long idle interval rules out fallback polling during recovery.
             // Wake the driver for teardown only, after the sibling is terminal.
             handle.event_delivery_notify.notify_one();
             assert_eq!(driver.await.unwrap().executions, 1);
+            stage.set("actor shutdown");
             handle.shutdown().await.unwrap();
         };
         let ((), exit) = tokio::time::timeout(Duration::from_secs(10), async {
@@ -2171,7 +2295,7 @@ mod tests {
             )
         })
         .await
-        .expect("overflow recovery and sibling completion must settle");
+        .unwrap_or_else(|_| panic!("overflow recovery timed out at {}", stage.get()));
         assert_eq!(
             exit.service
                 .original_completion_source_for_tests(oldest.0, oldest.1)

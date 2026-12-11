@@ -180,13 +180,18 @@ impl AsyncRuntimeSessionActor {
             ));
         }
         self.settle_abandoned_provider_deliveries()?;
-        if self
+        let drained = if self
             .service
             .settled_provider_refusal_overflow_holds_admission()
         {
-            return Ok(Vec::new());
-        }
-        let drained = if for_driver {
+            let refreshes = self
+                .side_effect_routes
+                .drain_provider_browser_refreshes(limit);
+            if refreshes.is_empty() {
+                return Ok(refreshes);
+            }
+            refreshes
+        } else if for_driver {
             self.side_effect_routes
                 .drain_provider_through_inference(limit)
         } else {

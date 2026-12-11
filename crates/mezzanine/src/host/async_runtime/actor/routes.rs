@@ -1540,6 +1540,29 @@ impl RuntimeSideEffectRouter {
             .collect()
     }
 
+    /// Transfers already-admitted, read-only attachment refreshes while
+    /// completion admission is fenced. All other offers stay in FIFO order.
+    pub(super) fn drain_provider_browser_refreshes(
+        &mut self,
+        limit: usize,
+    ) -> Vec<RuntimeSideEffect> {
+        let mut drained = Vec::new();
+        self.provider.retain(|effect| {
+            if drained.len() < limit
+                && matches!(
+                    effect,
+                    RuntimeSideEffect::DispatchRecordBrowserRefresh { .. }
+                )
+            {
+                drained.push(effect.clone());
+                false
+            } else {
+                true
+            }
+        });
+        drained
+    }
+
     /// An inference claim can fence new work. Leave everything after the
     /// first such offer in the actor until its claim outcome is known.
     pub(super) fn drain_provider_through_inference(

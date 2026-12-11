@@ -4227,7 +4227,12 @@ impl AsyncRuntimeSessionActor {
                 // Claim settlement either moved work to the existing worker
                 // owner or returned no work. Neither retains an unclaimed offer.
                 self.settle_provider_offer(&turn_id);
-                let should_notify = result.is_ok();
+                // A settled overflow has already failed the turn locally,
+                // even though the claim reply must still refuse dispatch.
+                let should_notify = result.is_ok()
+                    || result
+                        .as_ref()
+                        .is_err_and(|error| error.is_settled_provider_refusal_overflow());
                 let budget_transfer = result.as_mut().ok().and_then(|dispatch| {
                     let dispatch = dispatch.as_mut()?;
                     let member = &dispatch.budget_owner.as_ref()?.member;
