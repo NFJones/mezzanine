@@ -153,7 +153,12 @@ impl AsyncRuntimeSessionActor {
 mod tests {
     use super::*;
     use crate::host::async_runtime::AsyncRuntimeActorConfig;
+    use crate::host::async_runtime::actor::queue::SIDE_EFFECT_QUEUE_FULL_PREFIX;
+    use crate::runtime::{RuntimeApprovedExternalActionOutcome, RuntimeSessionService};
     use crate::test_support::runtime::RuntimeServiceFixture;
+    use mez_agent::{
+        ActionResult, AgentAction, AgentActionPayload, AgentTurnExecution, AgentTurnState,
+    };
     use mez_mux::layout::Size;
 
     /// Chooses real ingress/storage only, never installed owner state.
@@ -557,11 +562,6 @@ mod tests {
         source: HandoffSource,
     ) {
         use crate::config::{ConfigFormat, ConfigLayer, ConfigScope};
-        use crate::host::async_runtime::actor::queue::SIDE_EFFECT_QUEUE_FULL_PREFIX;
-        use crate::runtime::{RuntimeApprovedExternalActionOutcome, RuntimeSessionService};
-        use mez_agent::{
-            ActionResult, AgentAction, AgentActionPayload, AgentTurnExecution, AgentTurnState,
-        };
 
         let root = HandoffFixtureRoot(std::env::temp_dir().join(format!(
             "mez-completion-handoff-fixture-{}",
@@ -600,6 +600,62 @@ mod tests {
             .agent_shell_store_mut()
             .enter_or_resume("%1")
             .unwrap();
+        if fault == Some("pressure_ceiling") {
+            Box::pin(check_pressure_ceiling(service, &primary)).await;
+            return;
+        }
+        let (turn, agent, group, original_execution, original_context, parent_cid) = Box::pin(
+            prepare_completion_handoff_source(&mut service, &primary, source),
+        )
+        .await;
+
+        if fault == Some("driver_retained_pressure") {
+            let service = Box::pin(run_pressed_provider_driver(service, primary, &turn)).await;
+            let (execution, context, error) = service
+                .original_completion_source_for_tests(&turn.turn_id, &group)
+                .expect("the live driver must leave the exact original refusal in custody");
+            assert_eq!(execution, original_execution);
+            assert!(
+                context
+                    .chronology()
+                    .starts_with(original_context.chronology())
+            );
+            assert!(
+                error
+                    .unwrap()
+                    .message()
+                    .starts_with(SIDE_EFFECT_QUEUE_FULL_PREFIX)
+            );
+            return;
+        }
+        Box::pin(check_completion_handoff(
+            service,
+            &auth_root,
+            &parent_cid,
+            turn,
+            agent,
+            group,
+            original_execution,
+            original_context,
+            accept_lease,
+            fault,
+            source,
+        ))
+        .await;
+    }
+
+    async fn prepare_completion_handoff_source(
+        service: &mut RuntimeSessionService,
+        primary: &mez_core::ids::ClientId,
+        source: HandoffSource,
+    ) -> (
+        mez_agent::AgentTurnRecord,
+        AgentId,
+        String,
+        AgentTurnExecution,
+        mez_agent::AgentContext,
+        String,
+    ) {
         // Use the real visible prompt entry point. Its display ACK is not
         // evidence of admission: assert the actual pending/ledger binding.
         let parent_cid = service
@@ -614,7 +670,7 @@ mod tests {
             "retain original RuntimeOnly results"
         };
         let _ack = service
-            .execute_agent_shell_command(&primary, prompt)
+            .execute_agent_shell_command(primary, prompt)
             .unwrap();
         let pending = service.pending_agent_provider_tasks();
         assert_eq!(
@@ -816,7 +872,33 @@ mod tests {
                     .content
                     .contains("F668_RUNTIME_ONLY_ORIGINAL_")
         }));
+        (
+            turn,
+            agent,
+            group,
+            original_execution,
+            original_context,
+            parent_cid,
+        )
+    }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "fixture carries frozen original claim evidence"
+    )]
+    async fn check_completion_handoff(
+        service: RuntimeSessionService,
+        auth_root: &std::path::Path,
+        parent_cid: &str,
+        turn: mez_agent::AgentTurnRecord,
+        agent: AgentId,
+        group: String,
+        original_execution: AgentTurnExecution,
+        original_context: mez_agent::AgentContext,
+        accept_lease: bool,
+        fault: Option<&'static str>,
+        source: HandoffSource,
+    ) {
         let parent_metadata_before_claim = if source == HandoffSource::FreshLoop {
             Some(
                 service
@@ -826,25 +908,6 @@ mod tests {
         } else {
             None
         };
-        if fault == Some("driver_retained_pressure") {
-            let service = Box::pin(run_pressed_provider_driver(service, primary, &turn)).await;
-            let (execution, context, error) = service
-                .original_completion_source_for_tests(&turn.turn_id, &group)
-                .expect("the live driver must leave the exact original refusal in custody");
-            assert_eq!(execution, original_execution);
-            assert!(
-                context
-                    .chronology()
-                    .starts_with(original_context.chronology())
-            );
-            assert!(
-                error
-                    .unwrap()
-                    .message()
-                    .starts_with(SIDE_EFFECT_QUEUE_FULL_PREFIX)
-            );
-            return;
-        }
 
         let mut actor = AsyncRuntimeSessionActor::new(service, AsyncRuntimeActorConfig::default())
             .unwrap()
@@ -1265,7 +1328,7 @@ mod tests {
             let expected_cid = if rolled_back {
                 turn.conversation_id.as_str()
             } else {
-                parent_cid.as_str()
+                parent_cid
             };
             assert_eq!(
                 shell_cid_after_claim.as_deref(),
@@ -1418,6 +1481,140 @@ mod tests {
             .expect("exact typed refusal must remain reported or retained");
         assert_eq!(primary.kind(), refused_error.kind());
         assert_eq!(primary.message(), refused_error.message());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn provider_post_lease_pressure_ceiling_keeps_earlier_refusals() {
+        Box::pin(run_completion_handoff(
+            false,
+            Some("pressure_ceiling"),
+            HandoffSource::RuntimeOnly,
+        ))
+        .await;
+    }
+
+    /// Each refusal owns a distinct original execution and crosses the real
+    /// preparation, lease, and claim boundaries. Drain progress returns queue
+    /// space between turns, but is not permission to evict refusal backing.
+    async fn check_pressure_ceiling(
+        service: RuntimeSessionService,
+        primary: &mez_core::ids::ClientId,
+    ) {
+        use super::super::AsyncRuntimeRequest;
+
+        let (_, mut actor) =
+            AsyncRuntimeSessionActor::new(service, AsyncRuntimeActorConfig::default()).unwrap();
+        let mut retained = Vec::new();
+        for generation in 1..=17 {
+            let (turn, agent, group, execution, context, _) =
+                Box::pin(prepare_completion_handoff_source(
+                    &mut actor.service,
+                    primary,
+                    HandoffSource::RuntimeOnly,
+                ))
+                .await;
+            let (reply, receive) = tokio::sync::oneshot::channel();
+            Box::pin(actor.handle_request(
+                AsyncRuntimeRequest::PrepareConfiguredAgentProviderTask {
+                    agent_id: agent.clone(),
+                    turn_id: turn.turn_id.clone(),
+                    reply,
+                },
+            ))
+            .await;
+            let preparation = RuntimeSessionService::execute_agent_provider_preparation(
+                receive
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .expect("original continuation must prepare"),
+            )
+            .await;
+            while !actor.drain_runtime_side_effects(1024).unwrap().is_empty() {}
+            actor.side_effect_buffer = 1;
+            actor
+                .service
+                .set_provider_handoff_fault_for_tests("driver_retained_pressure");
+            let (reply, receive) = tokio::sync::oneshot::channel();
+            Box::pin(
+                actor.handle_request(AsyncRuntimeRequest::ClaimConfiguredAgentProviderTask {
+                    agent_id: agent,
+                    turn_id: turn.turn_id.clone(),
+                    preparation,
+                    reply,
+                }),
+            )
+            .await;
+            let reply = receive.await.unwrap();
+            let lease = actor.timers.provider_claim[&turn.turn_id].clone();
+            assert_eq!(lease.generation, generation);
+            assert!(!actor.service.agent_provider_task_is_owned(&turn.turn_id));
+            assert_eq!(
+                actor
+                    .service
+                    .agent_turn_ledger()
+                    .turn(&turn.turn_id)
+                    .unwrap()
+                    .state,
+                AgentTurnState::Failed
+            );
+            assert!(
+                actor
+                    .service
+                    .provider_refusal_test_facts(&turn.turn_id, &group)
+                    .unwrap()
+                    .retained_suffix
+            );
+            let overflow = if generation <= 16 {
+                assert!(matches!(reply, Ok(None)), "refusal {generation}: {reply:?}");
+                assert!(actor.service.ensure_completion_admission_open().is_ok());
+                None
+            } else {
+                let error = reply.unwrap_err();
+                assert!(error.message().starts_with(SIDE_EFFECT_QUEUE_FULL_PREFIX));
+                let fence = actor
+                    .service
+                    .ensure_completion_admission_open()
+                    .unwrap_err();
+                assert_eq!(fence.kind(), error.kind());
+                assert_eq!(fence.message(), error.message());
+                Some(error)
+            };
+            while !actor.drain_runtime_side_effects(1024).unwrap().is_empty() {}
+            let elapsed = actor
+                .apply_runtime_timer_event(crate::runtime::TimerEvent {
+                    key: lease,
+                    now_ms: u64::MAX,
+                })
+                .unwrap();
+            assert!(!elapsed.applied && elapsed.side_effects.is_empty());
+            assert!(!actor.service.agent_provider_task_is_owned(&turn.turn_id));
+            if let Some(error) = overflow {
+                let fence = actor
+                    .service
+                    .ensure_completion_admission_open()
+                    .unwrap_err();
+                assert_eq!(fence.kind(), error.kind());
+                assert_eq!(fence.message(), error.message());
+            } else {
+                assert!(actor.service.ensure_completion_admission_open().is_ok());
+            }
+            retained.push((turn.turn_id, group, execution, context));
+        }
+        for (turn, group, execution, context) in retained {
+            let (actual, backing, error) = actor
+                .service
+                .original_completion_source_for_tests(&turn, &group)
+                .expect("the ceiling must not evict any earlier refusal");
+            assert_eq!(actual, execution);
+            assert!(backing.chronology().starts_with(context.chronology()));
+            assert!(
+                error
+                    .unwrap()
+                    .message()
+                    .starts_with(SIDE_EFFECT_QUEUE_FULL_PREFIX)
+            );
+        }
     }
 
     /// The driver must observe the original claim reply and stay live; the
