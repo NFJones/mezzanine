@@ -71,6 +71,20 @@ Behavior-grouped tests preserve event identity, causal ownership, trust, and
 byte-exact projection contracts. `mez-transcript-store` owns transcript repository
 I/O; product code retains scheduling, live state application and receipt adoption.
 
+Interactive prompt admission can acknowledge preparation before a turn exists.
+Workers receive captured inputs for project-overlay preparation and canonical
+history reads. The actor validates the original pane, conversation, command
+generation, and policy before adopting the results. An overlay change observed
+at history commit refuses that submission rather than installing new policy or
+rerunning its submit hooks. Preparation feedback does not acknowledge peer
+messages or authorize inference; those effects belong to turn admission.
+
+Warm transcript reads may reuse bounded decoded metadata and rows only after
+matching freshly read bytes. The typed tail cache is scoped to the conversation,
+replay epoch, and archive cut. A cache hit does not replace receipt, payload,
+index, or pending-overlap checks. Oversized tails use the checked streaming
+reader, so fewer parser bytes on a warm read does not imply fewer disk bytes.
+
 `context/canonical/epoch/mod.rs` owns the shared replay-epoch foundation.
 `ReplayEpochContext` moves an existing `AgentContext`; it does not keep another
 mutable model history. The typed head and explicit raw membership refer to that
