@@ -426,12 +426,20 @@ async fn async_control_prompt_disk_overlay_change_rejects_late_history() {
     }
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn async_control_prompt_unreadable_overlay_rejects_late_history() {
+    for snapshots in [false, true] {
+        qualify_prompt_history_worker(true, snapshots, HeldPromptChange::UnreadableOverlay).await;
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HeldPromptChange {
     None,
     StopAndRebind,
     Config,
     TrustRevocation,
+    UnreadableOverlay,
     DiskOverlay {
         before: Option<u32>,
         after: Option<u32>,
@@ -515,17 +523,20 @@ async fn qualify_prompt_history_worker_with_archive(
         .unwrap();
     let trust_fixture = matches!(
         change,
-        HeldPromptChange::TrustRevocation | HeldPromptChange::DiskOverlay { .. }
+        HeldPromptChange::TrustRevocation
+            | HeldPromptChange::UnreadableOverlay
+            | HeldPromptChange::DiskOverlay { .. }
     )
     .then(|| {
         let project = transcript_root.join("project");
         std::fs::create_dir_all(project.join(".git")).unwrap();
-        if let HeldPromptChange::DiskOverlay {
-            before: Some(lines),
-            ..
-        } = change
-        {
-            write_held_prompt_overlay(&project, lines);
+        match change {
+            HeldPromptChange::DiskOverlay {
+                before: Some(lines),
+                ..
+            } => write_held_prompt_overlay(&project, lines),
+            HeldPromptChange::UnreadableOverlay => write_held_prompt_overlay(&project, 700),
+            _ => {}
         }
         let path = transcript_root.join("trust.json");
         let mut trusted = ProjectTrustStore::default();
@@ -883,6 +894,13 @@ async fn qualify_prompt_history_worker_with_archive(
                     std::fs::remove_file(project.join(".mezzanine/config.toml")).unwrap();
                 }
                 original.connection.clone()
+            } else if change == HeldPromptChange::UnreadableOverlay {
+                let (project, _, _) = trust_fixture.as_ref().unwrap();
+                let path = project.join(".mezzanine/config.toml");
+                // A lookup loop is a deterministic failure independent of UID.
+                std::fs::remove_file(&path).unwrap();
+                std::os::unix::fs::symlink("config.toml", &path).unwrap();
+                original.connection.clone()
             } else if let Some((project, path, trusted)) = &trust_fixture {
                 let mut revoked = trusted.clone();
                 revoked
@@ -961,6 +979,11 @@ async fn qualify_prompt_history_worker_with_archive(
                 assert!(body.contains(r#""state":"trusted""#), "{body}");
                 restored.connection
             } else {
+                if change == HeldPromptChange::UnreadableOverlay {
+                    let (project, _, _) = trust_fixture.as_ref().unwrap();
+                    std::fs::remove_file(project.join(".mezzanine/config.toml")).unwrap();
+                    write_held_prompt_overlay(project, 700);
+                }
                 duplicate.connection
             };
             let replacement = crate::control::encode_control_body(

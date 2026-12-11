@@ -134,22 +134,33 @@ async fn prompt_history_native_worker_retains_capacity_after_stop() {
 /// must still refuse the worker result before the prompt reaches history.
 #[tokio::test(flavor = "current_thread")]
 async fn prompt_overlay_completion_refuses_unobserved_edit() {
-    assert_prompt_overlay_refuses_disk_change(Some(7), Some(9)).await;
+    assert_prompt_overlay_refuses_disk_change(Some(7), OverlayMutation::Write(9)).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn prompt_overlay_completion_refuses_unobserved_creation() {
-    assert_prompt_overlay_refuses_disk_change(None, Some(9)).await;
+    assert_prompt_overlay_refuses_disk_change(None, OverlayMutation::Write(9)).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn prompt_overlay_completion_refuses_unobserved_removal() {
-    assert_prompt_overlay_refuses_disk_change(Some(7), None).await;
+    assert_prompt_overlay_refuses_disk_change(Some(7), OverlayMutation::Remove).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn prompt_overlay_completion_refuses_unreadable_source() {
+    assert_prompt_overlay_refuses_disk_change(Some(7), OverlayMutation::SymlinkLoop).await;
+}
+
+enum OverlayMutation {
+    Write(u32),
+    Remove,
+    SymlinkLoop,
 }
 
 async fn assert_prompt_overlay_refuses_disk_change(
     before_lines: Option<u32>,
-    after_lines: Option<u32>,
+    mutation: OverlayMutation,
 ) {
     let root = FixtureRoot(std::env::temp_dir().join(format!(
         "mez-prompt-overlay-handoff-{:032x}",
@@ -202,11 +213,22 @@ async fn assert_prompt_overlay_refuses_disk_change(
     let prepared = tokio::task::spawn_blocking(move || work.execute()).await;
     let outcome = prepared.unwrap();
     assert!(outcome.is_ok());
-    if let Some(lines) = after_lines {
-        std::fs::write(&path, config(lines)).unwrap();
-    } else {
-        std::fs::remove_file(&path).unwrap();
-    }
+    let diagnostic = match mutation {
+        OverlayMutation::Write(lines) => {
+            std::fs::write(&path, config(lines)).unwrap();
+            "project overlays changed during prompt preparation"
+        }
+        OverlayMutation::Remove => {
+            std::fs::remove_file(&path).unwrap();
+            "project overlays changed during prompt preparation"
+        }
+        OverlayMutation::SymlinkLoop => {
+            // Unlike chmod, a lookup loop fails even when tests run as root.
+            std::fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink("config.toml", &path).unwrap();
+            "inspect project overlay"
+        }
+    };
     let workers = actor.retain_history_workers_for_tests();
     Box::pin(
         actor.handle_request(AsyncRuntimeRequest::CompleteAgentPromptOverlayPreparation {
@@ -223,7 +245,7 @@ async fn assert_prompt_overlay_refuses_disk_change(
             .unwrap()
             .normal_content_lines()
             .join(" ")
-            .contains("project overlays changed during prompt preparation")
+            .contains(diagnostic)
     );
     assert_eq!(actor.service.config_layers(), before);
     assert!(!actor.service.agent_command_is_active("%1"));
