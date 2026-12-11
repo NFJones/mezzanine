@@ -346,19 +346,37 @@ async fn native_filesystem_physical_archive_mismatch_is_retained_locally() {
 /// Its failure is not a verifier result, a disk ACK, or permission to retry.
 #[tokio::test(flavor = "current_thread")]
 async fn native_filesystem_writer_overlap_refusal_retains_original_owner() {
-    qualify_native_filesystem_writer_overlap(false).await;
+    qualify_native_filesystem_writer_overlap(false, false).await;
 }
 
 /// A later refusal before RAW reconciliation cannot erase an earlier partial write.
 #[tokio::test(flavor = "current_thread")]
 async fn native_filesystem_writer_overlap_after_partial_write_is_not_local_refusal() {
-    qualify_native_filesystem_writer_overlap(true).await;
+    qualify_native_filesystem_writer_overlap(true, false).await;
 }
 
-async fn qualify_native_filesystem_writer_overlap(prior_partial_write: bool) {
+/// Stop must report the original refusal without restaging the archive or
+/// escalating it. A new conversation remains fenced by the active binding.
+#[tokio::test(flavor = "current_thread")]
+async fn native_filesystem_writer_overlap_refusal_stays_local_on_stop() {
+    qualify_native_filesystem_writer_overlap(false, true).await;
+}
+
+async fn qualify_native_filesystem_writer_overlap(prior_partial_write: bool, stop_and_new: bool) {
     use crate::host::async_runtime::native_filesystem::JoinedFilesystemSettlement;
 
     let mut fixture = Fixture::with_transcript_store("archive");
+    let primary = stop_and_new.then(|| {
+        fixture
+            .service
+            .attach_primary(
+                "archive-refusal-control",
+                true,
+                mez_mux::layout::Size::new(80, 24).unwrap(),
+                120,
+            )
+            .unwrap()
+    });
     let store = fixture.service.agent_transcript_store().unwrap().clone();
     let conversation = fixture.turn.conversation_id.clone();
     let path = store.transcript_path(&conversation).unwrap();
@@ -426,7 +444,35 @@ async fn qualify_native_filesystem_writer_overlap(prior_partial_write: bool) {
     .await
     .unwrap();
     assert_eq!(report.failed, 1);
-    for _ in 0..2 {
+    for observation in 0..2 {
+        if observation == 1
+            && let Some(primary) = &primary
+        {
+            let stop = actor
+                .handle
+                .execute_agent_shell_command(primary.clone(), "/stop".into())
+                .await
+                .unwrap();
+            assert!(
+                stop.contains("transcript receipt conflicts with durable contents"),
+                "{stop}"
+            );
+            let reply = actor
+                .handle
+                .execute_agent_shell_command(primary.clone(), "/new".into())
+                .await
+                .unwrap();
+            let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(reply["kind"], "display", "{reply}");
+            assert_eq!(reply["command"], "new", "{reply}");
+            assert!(
+                reply["body"]
+                    .as_str()
+                    .unwrap()
+                    .contains("agent turn is active"),
+                "{reply}"
+            );
+        }
         let result = observe_joined_filesystem_settlement(&actor.handle, &producer).await;
         let error = match (prior_partial_write, result) {
             (false, Ok(JoinedFilesystemSettlement::RetainedArchiveAppendRefusal(error)))
@@ -444,6 +490,14 @@ async fn qualify_native_filesystem_writer_overlap(prior_partial_write: bool) {
     assert_eq!(fs::read(path).unwrap(), changed.as_bytes());
     assert_eq!(actor.handle.recover_claimed_transcripts().await.unwrap(), 0);
     let fixture = actor.finish().await;
+    if stop_and_new {
+        let original = fixture.service.agent_shell_store().get("%1").unwrap();
+        assert_eq!(original.session_id, conversation);
+        assert_eq!(
+            original.running_turn_id.as_deref(),
+            Some(fixture.turn.turn_id.as_str())
+        );
+    }
     assert_eq!(
         fixture.service.completion_admission_is_inhibited(),
         prior_partial_write

@@ -708,6 +708,9 @@ impl RuntimeSessionService {
         // result must still be retained; cancellation cannot authorize cleanup.
         self.ensure_provider_failure_pane_open(pane_id)?;
         self.revoke_completion_paint(&turn_id);
+        if let Some(error) = self.stopped_native_archive_refusal(&turn) {
+            return Err(error);
+        }
         let scope = self.begin_completion_scope(&turn_id, CompletionScope::Stop);
         let result = self.stop_agent_turn_after_completion_guard(pane_id, &turn, turn_id.clone());
         self.end_completion_scope(scope, "stop_finalization", true, result)

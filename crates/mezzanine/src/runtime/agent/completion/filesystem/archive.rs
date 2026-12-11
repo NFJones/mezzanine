@@ -192,6 +192,34 @@ impl RuntimeSessionService {
         }
     }
 
+    /// A Stop that only observes this exact refusal must not stage another
+    /// archive or turn the existing owner-local error into a shared failure.
+    pub(in crate::runtime) fn stopped_native_archive_refusal(
+        &self,
+        turn: &AgentTurnRecord,
+    ) -> Option<MezError> {
+        let settlements = &self.agent.completion_settlements;
+        let group = settlements.groups.get(&turn.turn_id)?;
+        if group.turn.pane_id != turn.pane_id
+            || group.turn.conversation_id != turn.conversation_id
+            || group.turn.agent_id != turn.agent_id
+            || !group.secondary_failures.is_empty()
+        {
+            return None;
+        }
+        let failure = group.primary_failure.as_ref()?;
+        if failure.stage != "filesystem_archive_append_refused" {
+            return None;
+        }
+        let key = (
+            turn.turn_id.clone(),
+            failure.action_id.clone()?,
+            failure.attempt.clone()?,
+        );
+        let owner = settlements.filesystem.get(&key)?;
+        self.retained_filesystem_archive_append_refusal(&owner.attempt)
+    }
+
     /// Retains original source in the existing candidate owner, then observes
     /// only actual checked acceptance. Pending work remains owned and returns
     /// None. This cannot perform inline archive I/O on the serialized actor.
