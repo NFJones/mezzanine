@@ -45,6 +45,7 @@ pub struct TranscriptStoreError {
     /// visible, so the same immutable original batch may be retried once.
     local_transcript_precommit_retryable: bool,
     ordinary_append_stage: Option<OrdinaryAppendFailureStage>,
+    verified_prefix_mismatch: bool,
 }
 
 /// Result of a transcript store operation.
@@ -59,6 +60,7 @@ impl TranscriptStoreError {
             raw_row_decode: false,
             local_transcript_precommit_retryable: false,
             ordinary_append_stage: None,
+            verified_prefix_mismatch: false,
         }
     }
 
@@ -122,6 +124,7 @@ impl TranscriptStoreError {
             raw_row_decode: false,
             local_transcript_precommit_retryable: false,
             ordinary_append_stage: None,
+            verified_prefix_mismatch: false,
         }
     }
 
@@ -154,6 +157,17 @@ impl TranscriptStoreError {
         self.ordinary_append_stage = Some(stage);
         self
     }
+
+    /// A complete observed prefix differed from the expectation after the
+    /// store requalified the selected RAW descriptor. Not a durability seal.
+    pub fn is_verified_prefix_mismatch(&self) -> bool {
+        self.verified_prefix_mismatch
+    }
+
+    pub(super) fn mark_verified_prefix_mismatch(mut self) -> Self {
+        self.verified_prefix_mismatch = true;
+        self
+    }
 }
 
 impl From<io::Error> for TranscriptStoreError {
@@ -165,6 +179,7 @@ impl From<io::Error> for TranscriptStoreError {
             raw_row_decode: false,
             local_transcript_precommit_retryable: false,
             ordinary_append_stage: None,
+            verified_prefix_mismatch: false,
         }
     }
 }

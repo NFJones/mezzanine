@@ -25,7 +25,12 @@ fn physical_prefix_requires_complete_original_rows() {
     changed[0].agent_id = "foreign-agent".into();
     let foreign = TranscriptPrefixExpectation::capture("physical", &changed).unwrap();
     assert!(!seal.matches(&store.transcript_path("physical").unwrap(), &foreign));
-    assert!(store.seal_transcript_prefix(&foreign).is_err());
+    assert!(
+        store
+            .seal_transcript_prefix(&foreign)
+            .unwrap_err()
+            .is_verified_prefix_mismatch()
+    );
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -49,8 +54,8 @@ fn physical_prefix_refuses_aliased_raw_descriptor() {
     let restored = store.seal_transcript_prefix(&source);
     fs::remove_dir_all(root).unwrap();
 
-    assert!(hard_linked.is_err());
-    assert!(symlinked.is_err());
+    assert!(!hard_linked.unwrap_err().is_verified_prefix_mismatch());
+    assert!(!symlinked.unwrap_err().is_verified_prefix_mismatch());
     assert!(restored.unwrap().is_some());
 }
 

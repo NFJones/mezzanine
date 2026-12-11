@@ -180,17 +180,18 @@ impl AgentTranscriptStore {
             sequence = row.sequence;
         }
         let actual: [u8; 32] = digest.finalize().into();
-        if actual != source.digest {
-            return Err(TranscriptStoreError::conflict(
-                "physical archive prefix differs from checked source",
-            ));
-        }
         self.check_selected_raw_transcript(&source.conversation_id, &path, &file)?;
         if !unchanged(&before, &file.metadata()?) || !unchanged(&before, &std::fs::metadata(&path)?)
         {
             return Err(TranscriptStoreError::conflict(
                 "physical archive source changed during verification",
             ));
+        }
+        if actual != source.digest {
+            return Err(TranscriptStoreError::conflict(
+                "physical archive prefix differs from checked source",
+            )
+            .mark_verified_prefix_mismatch());
         }
         file.sync_all()?;
         let parent = path.parent().ok_or_else(|| {
