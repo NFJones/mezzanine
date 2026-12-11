@@ -604,6 +604,7 @@ mod tests {
             fault,
             Some(
                 "pressure_ceiling"
+                    | "pressure_slot_reuse"
                     | "pressure_pane_close"
                     | "pressure_pane_cleanup_failure"
                     | "pressure_pane_pending_output"
@@ -614,7 +615,7 @@ mod tests {
             return;
         }
         let (turn, agent, group, original_execution, original_context, parent_cid) = Box::pin(
-            prepare_completion_handoff_source(&mut service, &primary, source),
+            prepare_completion_handoff_source(&mut service, &primary, "%1", source),
         )
         .await;
 
@@ -656,6 +657,7 @@ mod tests {
     async fn prepare_completion_handoff_source(
         service: &mut RuntimeSessionService,
         primary: &mez_core::ids::ClientId,
+        pane_id: &str,
         source: HandoffSource,
     ) -> (
         mez_agent::AgentTurnRecord,
@@ -669,7 +671,7 @@ mod tests {
         // evidence of admission: assert the actual pending/ledger binding.
         let parent_cid = service
             .agent_shell_store()
-            .get("%1")
+            .get(pane_id)
             .unwrap()
             .session_id
             .clone();
@@ -694,9 +696,9 @@ mod tests {
             .unwrap()
             .clone();
         assert_eq!(turn.state, AgentTurnState::Running);
-        assert_eq!(turn.pane_id, "%1");
+        assert_eq!(turn.pane_id, pane_id);
         assert_eq!(turn.agent_id, task.agent_id);
-        let session = service.agent_shell_store().get("%1").unwrap();
+        let session = service.agent_shell_store().get(pane_id).unwrap();
         assert_eq!(session.session_id, turn.conversation_id);
         if source == HandoffSource::FreshLoop {
             assert!(session.ephemeral);
@@ -1542,6 +1544,16 @@ mod tests {
         .await;
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn provider_post_lease_pressure_reuses_exactly_one_closed_pane_slot() {
+        Box::pin(run_completion_handoff(
+            false,
+            Some("pressure_slot_reuse"),
+            HandoffSource::RuntimeOnly,
+        ))
+        .await;
+    }
+
     /// Each refusal owns a distinct original execution and crosses the real
     /// preparation, lease, and claim boundaries. Drain progress returns queue
     /// space between turns, but is not permission to evict refusal backing.
@@ -1555,11 +1567,19 @@ mod tests {
         let (_, mut actor) =
             AsyncRuntimeSessionActor::new(service, AsyncRuntimeActorConfig::default()).unwrap();
         let mut retained = Vec::new();
-        for generation in 1..=if mode == "pressure_ceiling" { 17 } else { 1 } {
+        let (attempts, local_refusals) = match mode {
+            "pressure_slot_reuse" => (18, 17),
+            "pressure_ceiling" => (17, 16),
+            _ => (1, 1),
+        };
+        let mut pane_id = "%1".to_string();
+        let mut retired = None;
+        for generation in 1..=attempts {
             let (turn, agent, group, execution, context, _) =
                 Box::pin(prepare_completion_handoff_source(
                     &mut actor.service,
                     primary,
+                    &pane_id,
                     HandoffSource::RuntimeOnly,
                 ))
                 .await;
@@ -1615,7 +1635,7 @@ mod tests {
                     .unwrap()
                     .retained_suffix
             );
-            let overflow = if generation <= 16 {
+            let overflow = if generation <= local_refusals {
                 assert!(matches!(reply, Ok(None)), "refusal {generation}: {reply:?}");
                 assert!(actor.service.ensure_completion_admission_open().is_ok());
                 None
@@ -1650,6 +1670,61 @@ mod tests {
                 assert!(actor.service.ensure_completion_admission_open().is_ok());
             }
             retained.push((turn.turn_id, group, execution, context));
+            if mode == "pressure_slot_reuse" && generation == 1 {
+                let sibling = actor
+                    .service
+                    .session_mut_for_tests()
+                    .split_active_pane(primary, mez_mux::layout::SplitDirection::Vertical)
+                    .unwrap();
+                pane_id = sibling.to_string();
+                actor
+                    .service
+                    .agent_shell_store_mut()
+                    .enter_or_resume(&pane_id)
+                    .unwrap();
+            }
+            if mode == "pressure_slot_reuse" && generation == 16 {
+                let (old_turn, old_group, old_execution, old_context) = retained.remove(0);
+                let (actual, backing, _) = actor
+                    .service
+                    .original_completion_source_for_tests(&old_turn, &old_group)
+                    .unwrap();
+                assert_eq!(actual, old_execution);
+                assert!(backing.chronology().starts_with(old_context.chronology()));
+                let result = actor
+                    .service
+                    .dispatch_runtime_pane_close(
+                        primary,
+                        r#"{"target":{"pane_id":"%1"},"force":true}"#,
+                    )
+                    .unwrap();
+                let result: serde_json::Value = serde_json::from_str(&result).unwrap();
+                assert_eq!(result["closed"], true);
+                assert_eq!(result["session_empty"], false);
+                assert!(actor.service.ensure_completion_admission_open().is_ok());
+                assert!(
+                    actor
+                        .service
+                        .original_completion_source_for_tests(&old_turn, &old_group)
+                        .is_none()
+                );
+                retired = Some((old_turn, old_group));
+            }
+        }
+        if mode == "pressure_slot_reuse" {
+            let (turn, group) = retired.expect("original pane must close at the ceiling");
+            assert!(
+                actor
+                    .service
+                    .original_completion_source_for_tests(&turn, &group)
+                    .is_none()
+            );
+            assert!(!actor.service.agent_provider_task_is_owned(&turn));
+            assert_eq!(
+                retained.len(),
+                17,
+                "15 original, one reused, and one overflow owner"
+            );
         }
         for (turn, group, execution, context) in retained {
             let (actual, backing, error) = actor
