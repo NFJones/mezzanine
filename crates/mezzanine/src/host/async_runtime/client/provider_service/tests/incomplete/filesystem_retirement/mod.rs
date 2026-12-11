@@ -615,11 +615,22 @@ async fn filesystem_retirement_archive_mismatch_keeps_driver_and_control_live() 
     .await;
 }
 
+/// The supervised writer refuses the original admitted receipt, but the
+/// provider driver still reaps that monitor and settles the healthy sibling.
+#[tokio::test(flavor = "current_thread")]
+async fn filesystem_retirement_archive_writer_refusal_keeps_driver_and_control_live() {
+    Box::pin(qualify_supervised_filesystem_failure(
+        SupervisedFailure::ArchiveWriter,
+    ))
+    .await;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SupervisedFailure {
     Audit,
     Hook,
     Archive,
+    ArchiveWriter,
 }
 
 async fn qualify_supervised_filesystem_failure(fault: SupervisedFailure) {
@@ -640,7 +651,7 @@ async fn qualify_supervised_filesystem_failure(fault: SupervisedFailure) {
             match fault {
                 SupervisedFailure::Hook => service.install_native_patch_hook_refusal_for_tests(),
                 SupervisedFailure::Audit => fail_audit_append(service),
-                SupervisedFailure::Archive => {}
+                SupervisedFailure::Archive | SupervisedFailure::ArchiveWriter => {}
             }
             sibling
         },
@@ -657,7 +668,11 @@ async fn qualify_supervised_filesystem_failure(fault: SupervisedFailure) {
     let offer = offers.pop().unwrap();
     let attempt = offer.attempt().clone();
     let sibling_store = service.agent_turn_transcript_store(&sibling).unwrap();
-    let archive = (fault == SupervisedFailure::Archive).then(|| {
+    let archive_fault = matches!(
+        fault,
+        SupervisedFailure::Archive | SupervisedFailure::ArchiveWriter
+    );
+    let archive = archive_fault.then(|| {
         service
             .agent_turn_ledger()
             .turns()
@@ -693,6 +708,7 @@ async fn qualify_supervised_filesystem_failure(fault: SupervisedFailure) {
     let changed_archive = if let Some(mut archive) = archive {
         use crate::host::async_runtime::native_filesystem::{
             claim_and_start_native_filesystem_producer, prepare_joined_native_filesystem_archive,
+            project_joined_native_filesystem_facts,
         };
         let producer = attempt.root_producer().unwrap();
         let (stop_writer, initial_writer) = writer(handle.clone());
@@ -702,6 +718,18 @@ async fn qualify_supervised_filesystem_failure(fault: SupervisedFailure) {
                     .await
                     .unwrap()
             );
+            if fault == SupervisedFailure::ArchiveWriter {
+                assert!(
+                    project_joined_native_filesystem_facts(&handle, &producer)
+                        .await
+                        .unwrap()
+                        .is_some()
+                );
+                let outcome = producer.joined_outcome().unwrap();
+                return archive
+                    .remove(&outcome.result.identity.turn_id)
+                    .expect("original archive target");
+            }
             loop {
                 if prepare_joined_native_filesystem_archive(&handle, &producer)
                     .await
@@ -744,12 +772,51 @@ async fn qualify_supervised_filesystem_failure(fault: SupervisedFailure) {
             .unwrap()
             .unwrap();
         let (store, conversation) =
-            ready.expect("the real patch must persist its original archive source");
+            ready.expect("the original patch must reach archive preparation");
         assert!(producer.archive_worker().unwrap().is_none());
         assert!(store.pending_append_receipts().unwrap().is_empty());
         let path = store.transcript_path(&conversation).unwrap();
-        let mut rows = store.inspect(&conversation).unwrap();
-        rows[0].created_at_unix_seconds ^= 1;
+        let mut rows = match store.inspect(&conversation) {
+            Ok(rows) => rows,
+            Err(error)
+                if error.kind() == mez_transcript_store::TranscriptStoreErrorKind::NotFound
+                    && fault == SupervisedFailure::ArchiveWriter =>
+            {
+                Vec::new()
+            }
+            Err(error) => panic!("inspect original patch archive: {error}"),
+        };
+        let pending = if fault == SupervisedFailure::ArchiveWriter {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if prepare_joined_native_filesystem_archive(&handle, &producer)
+                        .await
+                        .unwrap()
+                        .is_some()
+                    {
+                        let pending = store.pending_append_receipts().unwrap();
+                        if !pending.is_empty() {
+                            break pending;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("original archive receipt was not admitted before writer start")
+        } else {
+            Vec::new()
+        };
+        let changed_index = if fault == SupervisedFailure::ArchiveWriter {
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0][0].conversation_id, conversation);
+            let index = rows.len();
+            rows.extend(pending[0].iter().cloned());
+            index
+        } else {
+            0
+        };
+        rows[changed_index].created_at_unix_seconds ^= 1;
         let changed: String = rows
             .iter()
             .map(|row| {
@@ -759,8 +826,9 @@ async fn qualify_supervised_filesystem_failure(fault: SupervisedFailure) {
                 )
             })
             .collect();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, &changed).unwrap();
-        Some((path, changed))
+        Some((store, path, changed, pending))
     } else {
         None
     };
@@ -945,10 +1013,7 @@ async fn qualify_supervised_filesystem_failure(fault: SupervisedFailure) {
     drop(state);
     let service = finish(&handle, actor).await;
     assert!(error.message().contains("retains unarchived source"));
-    assert_eq!(
-        service.completion_admission_is_inhibited(),
-        fault != SupervisedFailure::Archive
-    );
+    assert_eq!(service.completion_admission_is_inhibited(), !archive_fault);
     assert_eq!(
         service.agent_turn_ledger().turn(&sibling).unwrap().state,
         mez_agent::AgentTurnState::Completed
@@ -963,9 +1028,18 @@ async fn qualify_supervised_filesystem_failure(fault: SupervisedFailure) {
     // Other operations can also write to this sink; verify this patch's own
     // receipt rather than inferring its outcome from aggregate writer counts.
     let audit = service.filesystem_audit_append_for_tests(&attempt).unwrap();
-    if let Some((path, changed)) = changed_archive {
+    if let Some((store, path, changed, pending)) = changed_archive {
         assert_eq!(error.kind(), crate::error::MezErrorKind::Conflict);
-        assert!(error.is_verified_transcript_prefix_mismatch());
+        if fault == SupervisedFailure::ArchiveWriter {
+            assert!(
+                error
+                    .message()
+                    .contains("transcript receipt conflicts with durable contents")
+            );
+        } else {
+            assert!(error.is_verified_transcript_prefix_mismatch());
+        }
+        assert_eq!(store.pending_append_receipts().unwrap(), pending);
         assert_eq!(std::fs::read(path).unwrap(), changed.as_bytes());
         let (append, _) = audit.unwrap();
         assert!(matches!(
