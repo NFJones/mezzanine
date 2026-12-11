@@ -2780,7 +2780,10 @@ async fn persist_transcript_batch_with_generation(
             .map_err(|error| {
                 let retry = Some(error.ordinary_append_stage());
                 (
-                    MezError::from(error),
+                    MezError::from(error).with_context(format!(
+                        "original transcript append failed: {}; same-receipt retry failed",
+                        first_error.message()
+                    )),
                     TranscriptWriteFailureEvidence::Store { first, retry },
                 )
             })

@@ -216,6 +216,17 @@ async fn async_actor_ordinary_write_observes_both_failure_stages() {
         observed[0]["write_evidence"],
         "Store { first: Some(BeforeRawReconciliation), retry: Some(Some(RawReconciliation)) }"
     );
+    let diagnostic = observed[0]["error"].as_str().unwrap();
+    let first = diagnostic
+        .find("injected consecutive transcript append failure")
+        .unwrap();
+    let retry = diagnostic
+        .find("injected transcript append failure after first commit")
+        .unwrap();
+    assert!(
+        first < retry,
+        "original fault must precede retry: {diagnostic}"
+    );
     assert_eq!(observed[0]["prior_raw_possible"], false);
     assert_eq!(
         observed[1]["write_evidence"],
