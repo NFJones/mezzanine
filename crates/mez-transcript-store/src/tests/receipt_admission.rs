@@ -1197,6 +1197,54 @@ fn accounted_receipt_refuses_aliased_conversation_lock() {
     }
 }
 
+/// A waiter must not enter recovery under an old lease just because flock on
+/// that descriptor succeeds. The replacement is a different lock owner.
+#[cfg(unix)]
+#[test]
+fn conversation_lock_waiter_refuses_replaced_leaf() {
+    let root = temp_root("conversation-lock-replaced-while-waiting");
+    let store = AgentTranscriptStore::new(&root);
+    let conversation = "conversation-a";
+    let original = store
+        .acquire_conversation_lock_without_recovery(conversation)
+        .unwrap();
+    let path = root.join(".conversation-locks").join("conversation-a.lock");
+    let entered = store.observe_fork_lock_contention_for_tests(conversation);
+    let cancelled = std::sync::atomic::AtomicBool::new(false);
+    let refused = std::thread::scope(|scope| {
+        let waiter =
+            scope.spawn(|| store.acquire_fork_conversation_lock(conversation, &[&cancelled]));
+        // Finish the waiter even if observation or fixture replacement fails.
+        let replaced = entered
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .is_ok();
+        let replacement = replaced.then(|| {
+            fs::rename(&path, root.join("old.lock"))?;
+            fs::write(&path, b"replacement lock")
+        });
+        drop(original);
+        let result = waiter.join().unwrap();
+        replacement
+            .expect("waiter did not reach lock contention")
+            .unwrap();
+        result
+    });
+    let bytes = fs::read(&path).unwrap();
+    drop(
+        store
+            .acquire_conversation_lock_without_recovery(conversation)
+            .unwrap(),
+    );
+    fs::remove_dir_all(root).unwrap();
+    let error = refused.unwrap_err();
+    assert_eq!(error.kind(), crate::TranscriptStoreErrorKind::Conflict);
+    assert_eq!(
+        error.message(),
+        "conversation lock changed during acquisition"
+    );
+    assert_eq!(bytes, b"replacement lock");
+}
+
 /// Refuse a pre-existing lock-directory alias before fixing private modes.
 #[cfg(unix)]
 #[test]

@@ -204,6 +204,7 @@ impl AgentTranscriptStore {
     ) -> Result<File> {
         let file = self.open_conversation_lock(conversation_id)?;
         flock(&file, FlockOperation::LockExclusive).map_err(std::io::Error::from)?;
+        self.check_acquired_conversation_lock(conversation_id, &file)?;
         Ok(file)
     }
 
@@ -256,6 +257,7 @@ impl AgentTranscriptStore {
                 .map_err(std::io::Error::from)
             {
                 Ok(()) => {
+                    self.check_acquired_conversation_lock(conversation_id, &file)?;
                     self.recover_replay_raw_revision_locked(conversation_id)?;
                     self.recover_row_origins_rewrite_locked(conversation_id)?;
                     return Ok(file);
@@ -331,6 +333,30 @@ impl AgentTranscriptStore {
         check_conversation_lock_file(&file.metadata()?)?;
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
         Ok(file)
+    }
+
+    /// Requalifies the selected leaf after flock grants the lease. Another
+    /// worker could otherwise lock a replacement while this waiter owns the
+    /// old descriptor. This does not pin the namespace against later edits.
+    fn check_acquired_conversation_lock(&self, conversation_id: &str, file: &File) -> Result<()> {
+        let path = self
+            .root
+            .join(".conversation-locks")
+            .join(format!("{conversation_id}.lock"));
+        let changed =
+            || TranscriptStoreError::conflict("conversation lock changed during acquisition");
+        let selected = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(changed()),
+            Err(error) => return Err(error.into()),
+        };
+        let acquired = file.metadata()?;
+        check_conversation_lock_file(&selected)?;
+        check_conversation_lock_file(&acquired)?;
+        if (selected.dev(), selected.ino()) != (acquired.dev(), acquired.ino()) {
+            return Err(changed());
+        }
+        Ok(())
     }
 
     /// Creates the private archive directory when a lifecycle mutation needs it.
