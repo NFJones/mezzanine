@@ -1535,6 +1535,17 @@ fn accounted_commit_preserves_late_placement_staging_entry() {
 /// writer holds its conversation mutation lease inside the same store.
 #[test]
 fn accounted_transcript_commit_progresses_during_other_conversation_write() {
+    assert_accounted_commit_progresses_during_other_conversation_write(false);
+}
+
+/// The same guarantee must hold once A reaches actual placement creation,
+/// not only while it enumerates receipts before reconciling the append.
+#[test]
+fn accounted_transcript_commit_progresses_during_other_placement_creation() {
+    assert_accounted_commit_progresses_during_other_conversation_write(true);
+}
+
+fn assert_accounted_commit_progresses_during_other_conversation_write(hold_placement: bool) {
     let root = temp_root("accounted-independent-write");
     let store = AgentTranscriptStore::new(root.clone());
     let a = entry("conversation-a", 1, TranscriptRole::User);
@@ -1544,7 +1555,15 @@ fn accounted_transcript_commit_progresses_during_other_conversation_write() {
     store.accept_transcript_append_receipt(&a_batch, 1).unwrap();
     let (observed_tx, observed_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
-    store.gate_next_receipt_enumeration_for_tests(observed_tx, release_rx);
+    if hold_placement {
+        *store.row_origins_creation_barrier.lock().unwrap() =
+            Some(crate::types::ArchiveRecoveryReadBarrier {
+                observed: observed_tx,
+                resume: release_rx,
+            });
+    } else {
+        store.gate_next_receipt_enumeration_for_tests(observed_tx, release_rx);
+    }
     let writer = thread::spawn({
         let store = store.clone();
         move || store.commit_accounted_transcript_batch(&a_batch, 1)
