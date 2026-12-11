@@ -765,6 +765,9 @@ pub enum TranscriptWriteFailureEvidence {
     NotDispatched,
     /// The blocking worker did not return a result; effects are unknown.
     JoinUncertain,
+    /// The first store call refused receipt admission after a stable RAW
+    /// overlap scan. No retry ran in this dispatch. Prior effects are separate.
+    VerifiedReceiptOverlapMismatch,
     /// The store returned an error from each issued call. None denotes a stage
     /// the store did not classify, not proof of an untouched archive.
     Store {
@@ -787,7 +790,7 @@ impl TranscriptWriteFailureEvidence {
             )
         };
         match self {
-            Self::NotDispatched => false,
+            Self::NotDispatched | Self::VerifiedReceiptOverlapMismatch => false,
             Self::JoinUncertain => true,
             Self::Store { first, retry } => {
                 !before_raw(first) || retry.is_some_and(|stage| !before_raw(stage))

@@ -585,6 +585,7 @@ async fn async_actor_receipt_continuation_does_not_block_urgent_shutdown() {
         .send(AsyncRuntimeRequestEnvelope::new(
             AsyncRuntimeRequest::CompleteTranscriptReceipts {
                 results: Vec::new(),
+                dispatch: None,
                 reply: TranscriptReceiptReply::ControlContinuation(Box::new(continuation)),
             },
         ))

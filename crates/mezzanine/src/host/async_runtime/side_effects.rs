@@ -2763,6 +2763,16 @@ async fn persist_transcript_batch_with_generation(
             Err(error) => error,
         };
         let first = first_error.ordinary_append_stage();
+        // Only a first-call refusal qualifies here. A retry's overlap mismatch
+        // cannot classify what the first call did or why it failed.
+        if first == Some(mez_transcript_store::OrdinaryAppendFailureStage::ReceiptAdmission)
+            && first_error.is_verified_receipt_overlap_mismatch()
+        {
+            return Err((
+                MezError::from(first_error),
+                TranscriptWriteFailureEvidence::VerifiedReceiptOverlapMismatch,
+            ));
+        }
         if matches!(
             first_error.kind(),
             mez_transcript_store::TranscriptStoreErrorKind::Conflict

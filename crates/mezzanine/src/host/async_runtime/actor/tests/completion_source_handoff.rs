@@ -884,7 +884,7 @@ async fn qualify_independent_receipt_failure() {
                 (first, None)
             };
             assert!(
-                matches!(&receipt, AsyncRuntimeRequest::CompleteTranscriptReceipts { results, reply: TranscriptReceiptReply::ExternalAction(..) }
+                matches!(&receipt, AsyncRuntimeRequest::CompleteTranscriptReceipts { results, reply: TranscriptReceiptReply::ExternalAction(..), .. }
         if matches!(results.as_slice(), [(failed, Err(cause))] if *failed == id && cause.message() == "transcript receipt staging path is not a regular file"))
             );
             Box::pin(actor.handle_request(receipt)).await;

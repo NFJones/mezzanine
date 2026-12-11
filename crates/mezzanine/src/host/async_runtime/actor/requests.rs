@@ -616,9 +616,10 @@ impl AsyncRuntimeSessionActor {
             self.advance_terminal_layout_sequence(previous_id, sequence, reply, None);
             return None;
         }
+        let dispatch = std::sync::Arc::new(());
         let receipts = self
             .side_effect_routes
-            .hold_transcript_receipts_after(previous_id);
+            .dispatch_transcript_receipts_after(previous_id, &dispatch);
         if receipts.is_empty() {
             return Some(reply);
         }
@@ -703,7 +704,11 @@ impl AsyncRuntimeSessionActor {
             let _ = finished.send(());
             let _ = sender
                 .send(AsyncRuntimeRequestEnvelope::new(
-                    AsyncRuntimeRequest::CompleteTranscriptReceipts { results, reply },
+                    AsyncRuntimeRequest::CompleteTranscriptReceipts {
+                        results,
+                        dispatch: Some(dispatch),
+                        reply,
+                    },
                 ))
                 .await;
         });
@@ -4997,18 +5002,25 @@ impl AsyncRuntimeSessionActor {
                 }
                 false
             }
-            AsyncRuntimeRequest::CompleteTranscriptReceipts { results, reply } => {
+            AsyncRuntimeRequest::CompleteTranscriptReceipts {
+                results,
+                dispatch,
+                reply,
+            } => {
                 let mut failure = None;
                 let mut admitted = 0;
                 for (id, result) in results {
                     let accepted = result.is_ok();
                     if !self
                         .side_effect_routes
-                        .finish_transcript_receipt(id, accepted)
+                        .finish_dispatched_transcript_receipt(id, dispatch.as_ref(), accepted)
                     {
                         failure.get_or_insert_with(|| {
-                            MezError::invalid_state("transcript receipt claim is no longer queued")
+                            MezError::invalid_state(
+                                "transcript receipt dispatch is no longer current",
+                            )
                         });
+                        continue;
                     } else if accepted {
                         admitted += 1;
                     }

@@ -433,6 +433,7 @@ impl AsyncRuntimeSessionActor {
                 other => self.dispatch_control_continuation(Box::new(
                     AsyncRuntimeRequest::CompleteTranscriptReceipts {
                         results: Vec::new(),
+                        dispatch: None,
                         reply: other,
                     },
                 )),

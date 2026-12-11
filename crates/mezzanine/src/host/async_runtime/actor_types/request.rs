@@ -1729,6 +1729,9 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
     CompleteTranscriptReceipts {
         /// Exact queued claims whose receipts were attempted in order.
         results: Vec<(u64, Result<()>)>,
+        /// Live dispatch shared by this submission's results. An empty reply
+        /// continuation has no receipt authority and carries no token.
+        dispatch: Option<std::sync::Arc<()>>,
         /// Producer acknowledgment held until all receipts are settled.
         reply: TranscriptReceiptReply,
     },

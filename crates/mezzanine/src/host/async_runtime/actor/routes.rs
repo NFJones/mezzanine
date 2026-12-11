@@ -143,6 +143,8 @@ pub(crate) struct RuntimeSideEffectRouter {
     /// Fresh or explicitly retried receipts awaiting off-actor enrollment.
     /// The queued descriptor remains held until the exact receipt settles.
     unscheduled_transcript_receipts: BTreeMap<u64, RuntimeSideEffect>,
+    /// The current in-process admission dispatch for each issued receipt claim.
+    transcript_receipt_dispatches: BTreeMap<u64, Arc<()>>,
     commands: VecDeque<RuntimeSideEffect>,
     provider: VecDeque<RuntimeSideEffect>,
     status: VecDeque<RuntimeSideEffect>,
@@ -651,6 +653,25 @@ impl RuntimeSideEffectRouter {
         true
     }
 
+    /// Consumes only the issued dispatch, not a scalar ID or an older retry.
+    pub(super) fn finish_dispatched_transcript_receipt(
+        &mut self,
+        id: u64,
+        dispatch: Option<&Arc<()>>,
+        accepted: bool,
+    ) -> bool {
+        if !self
+            .transcript_receipt_dispatches
+            .get(&id)
+            .zip(dispatch)
+            .is_some_and(|(expected, actual)| Arc::ptr_eq(expected, actual))
+        {
+            return false;
+        }
+        self.transcript_receipt_dispatches.remove(&id);
+        self.finish_transcript_receipt(id, accepted)
+    }
+
     /// Releases an exact fsynced receipt; a failed service append stays held
     /// with its sequence owner until explicit worker-recovery admission.
     pub(super) fn finish_transcript_receipt(&mut self, id: u64, accepted: bool) -> bool {
@@ -717,6 +738,20 @@ impl RuntimeSideEffectRouter {
     /// Returns the latest assigned transcript claim before a new enqueue.
     pub(super) fn next_transcript_claim_id(&self) -> u64 {
         self.next_transcript_claim_id
+    }
+
+    /// Freezes the current submission against every exact claim it carries.
+    pub(super) fn dispatch_transcript_receipts_after(
+        &mut self,
+        previous_id: u64,
+        dispatch: &Arc<()>,
+    ) -> Vec<(u64, RuntimeSideEffect)> {
+        let receipts = self.hold_transcript_receipts_after(previous_id);
+        for (id, _) in &receipts {
+            self.transcript_receipt_dispatches
+                .insert(*id, dispatch.clone());
+        }
+        receipts
     }
 
     /// Enqueues one deferred interactive command for its dedicated worker.
@@ -1741,6 +1776,7 @@ impl RuntimeSideEffectRouter {
             if queued.recovered_claim.is_none() {
                 if let Some(id) = queued.claim_id {
                     self.unscheduled_transcript_receipts.remove(&id);
+                    self.transcript_receipt_dispatches.remove(&id);
                 }
                 self.release_transcript_fence(&queued.effect);
             }
@@ -1978,8 +2014,41 @@ mod transcript_claim_tests {
         });
         let rejected_id = route.persistence[0].claim_id.unwrap();
         assert!(route.hold_transcript_receipt(rejected_id));
-        assert!(route.finish_transcript_receipt(rejected_id, false));
+        let first_dispatch = Arc::new(());
+        assert_eq!(
+            route.dispatch_transcript_receipts_after(0, &first_dispatch)[0].0,
+            rejected_id
+        );
+        assert!(route.finish_dispatched_transcript_receipt(
+            rejected_id,
+            Some(&first_dispatch),
+            false
+        ));
+        assert!(!route.finish_dispatched_transcript_receipt(
+            rejected_id,
+            Some(&first_dispatch),
+            true
+        ));
         assert!(route.drain_persistence_claims(1).is_empty());
+        assert_eq!(route.retry_failed_transcript_receipts(), 1);
+        let retry_dispatch = Arc::new(());
+        assert_eq!(
+            route.dispatch_transcript_receipts_after(0, &retry_dispatch)[0].0,
+            rejected_id
+        );
+        assert!(!route.finish_dispatched_transcript_receipt(rejected_id, None, true));
+        assert!(!route.finish_dispatched_transcript_receipt(
+            rejected_id,
+            Some(&first_dispatch),
+            true
+        ));
+        assert!(route.drain_persistence_claims(1).is_empty());
+        assert!(route.finish_dispatched_transcript_receipt(
+            rejected_id,
+            Some(&retry_dispatch),
+            true
+        ));
+        assert_eq!(route.drain_persistence_claims(1).len(), 1);
         let _ = std::fs::remove_dir_all(root);
     }
 
