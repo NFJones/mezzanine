@@ -268,12 +268,24 @@ impl RuntimeSessionService {
                 // verified completion can retire their visibility.
                 if !retryable {
                     if let Some(store) = transcript_store
-                        && prior_raw_possible == Some(false)
-                        && evidence == Some(crate::runtime::TranscriptWriteFailureEvidence::VerifiedReceiptOverlapMismatch)
+                        && let Some(prior_raw_possible) = prior_raw_possible
                     {
-                        retained_archive_refusal = self.retain_native_filesystem_archive_append_refusal(
-                            store, &path, &entries, MezError::conflict(&error),
-                        );
+                        let overlap = evidence == Some(crate::runtime::TranscriptWriteFailureEvidence::VerifiedReceiptOverlapMismatch);
+                        let cause = if overlap {
+                            MezError::conflict(&error)
+                        } else {
+                            MezError::invalid_state(format!(
+                                "terminal transcript append failed: {error}"
+                            ))
+                        };
+                        retained_archive_refusal = self
+                            .retain_native_filesystem_archive_write_failure(
+                                store,
+                                &path,
+                                &entries,
+                                cause,
+                                overlap && !prior_raw_possible,
+                            );
                     }
                     self.persistence.fail_terminal_bookkeeping_append(
                         &path,

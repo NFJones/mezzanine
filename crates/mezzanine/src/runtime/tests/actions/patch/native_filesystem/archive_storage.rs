@@ -346,6 +346,16 @@ async fn native_filesystem_physical_archive_mismatch_is_retained_locally() {
 /// Its failure is not a verifier result, a disk ACK, or permission to retry.
 #[tokio::test(flavor = "current_thread")]
 async fn native_filesystem_writer_overlap_refusal_retains_original_owner() {
+    qualify_native_filesystem_writer_overlap(false).await;
+}
+
+/// A later refusal before RAW reconciliation cannot erase an earlier partial write.
+#[tokio::test(flavor = "current_thread")]
+async fn native_filesystem_writer_overlap_after_partial_write_is_not_local_refusal() {
+    qualify_native_filesystem_writer_overlap(true).await;
+}
+
+async fn qualify_native_filesystem_writer_overlap(prior_partial_write: bool) {
     use crate::host::async_runtime::native_filesystem::JoinedFilesystemSettlement;
 
     let mut fixture = Fixture::with_transcript_store("archive");
@@ -369,6 +379,27 @@ async fn native_filesystem_writer_overlap_refusal_retains_original_owner() {
     let mut rows = read_archive_bytes_if_present(&path)
         .map_or_else(Vec::new, |_| store.inspect(&conversation).unwrap());
     let prefix_len = rows.len();
+    if prior_partial_write {
+        store.fail_transcript_append_attempts(1);
+        store.fail_transcript_append_after_first();
+        let report = run_async_persistence_side_effect_service(
+            &actor.handle,
+            AsyncRuntimeSideEffectServiceConfig {
+                max_polls: 1,
+                drain_limit: 64,
+                idle_interval: Duration::from_millis(1),
+            },
+            |_, _| false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.failed, 1);
+        assert_eq!(
+            store.inspect(&conversation).unwrap()[prefix_len],
+            pending[0][0]
+        );
+        assert_eq!(store.pending_append_receipts().unwrap(), pending);
+    }
     rows.extend(pending[0].iter().cloned());
     rows[prefix_len].created_at_unix_seconds ^= 1;
     let changed = rows
@@ -396,10 +427,11 @@ async fn native_filesystem_writer_overlap_refusal_retains_original_owner() {
     .unwrap();
     assert_eq!(report.failed, 1);
     for _ in 0..2 {
-        let Ok(JoinedFilesystemSettlement::RetainedArchiveAppendRefusal(error)) =
-            observe_joined_filesystem_settlement(&actor.handle, &producer).await
-        else {
-            panic!("expected the exact joined writer refusal");
+        let result = observe_joined_filesystem_settlement(&actor.handle, &producer).await;
+        let error = match (prior_partial_write, result) {
+            (false, Ok(JoinedFilesystemSettlement::RetainedArchiveAppendRefusal(error)))
+            | (true, Err(error)) => error,
+            _ => panic!("unexpected joined writer settlement disposition"),
         };
         assert_eq!(
             error.message(),
@@ -412,7 +444,10 @@ async fn native_filesystem_writer_overlap_refusal_retains_original_owner() {
     assert_eq!(fs::read(path).unwrap(), changed.as_bytes());
     assert_eq!(actor.handle.recover_claimed_transcripts().await.unwrap(), 0);
     let fixture = actor.finish().await;
-    assert!(!fixture.service.completion_admission_is_inhibited());
+    assert_eq!(
+        fixture.service.completion_admission_is_inhibited(),
+        prior_partial_write
+    );
     assert!(
         fixture
             .service

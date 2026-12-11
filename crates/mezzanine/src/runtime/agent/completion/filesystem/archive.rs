@@ -96,15 +96,16 @@ impl NativeFilesystemArchiveAcceptance {
 }
 
 impl RuntimeSessionService {
-    /// Adopts only the authenticated writer's verified overlap refusal for a
-    /// single live native archive owner. Keep the checked source, writer claim,
-    /// and any registered verifier as separate unresolved custody.
-    pub(in crate::runtime) fn retain_native_filesystem_archive_append_refusal(
+    /// Records an authenticated terminal write failure for one live native
+    /// archive owner. Only a qualified overlap refusal stays local; other
+    /// failures follow the required-gate error path. Neither retires custody.
+    pub(in crate::runtime) fn retain_native_filesystem_archive_write_failure(
         &mut self,
         store: &crate::storage::transcript::AgentTranscriptStore,
         path: &std::path::Path,
         batch: &crate::storage::transcript::TranscriptAppendBatch,
         error: MezError,
+        verified_refusal: bool,
     ) -> bool {
         let Some(source) = self
             .persistence
@@ -155,6 +156,11 @@ impl RuntimeSessionService {
                     })
                 })
         {
+            return false;
+        }
+        if !verified_refusal {
+            let attempt = owner.attempt.clone();
+            self.fail_filesystem_completion(&attempt, &error);
             return false;
         }
         let key = key.clone();
