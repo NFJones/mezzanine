@@ -833,6 +833,7 @@ impl AgentTranscriptStore {
         if legacy != raw {
             Self::check_ordinary_raw_path(&legacy)?;
         }
+        self.check_ordinary_summary_destination(conversation_id)?;
         super::row_origins::check_ordinary_placement_destination(&directory)
     }
 

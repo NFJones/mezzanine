@@ -236,6 +236,52 @@ fn accounted_commit_preserves_receipt_when_raw_destination_is_hard_linked() {
     assert!(remaining.is_empty());
 }
 
+/// A summary alias must not let one append rewrite a sibling's discovery data.
+#[test]
+fn accounted_commit_preserves_receipt_when_summary_is_aliased() {
+    use std::os::unix::fs::symlink;
+
+    for hard_link in [true, false] {
+        let root = temp_root("accounted-summary-alias");
+        let store = AgentTranscriptStore::new(&root);
+        let a = entry("conversation-a", 1, TranscriptRole::User);
+        store.append(&a).unwrap();
+        let original = root.join("conversation-a/summary.json");
+        let before = fs::read(&original).unwrap();
+        let b = entry("conversation-b", 1, TranscriptRole::User);
+        let batch = crate::TranscriptAppendBatch::owned_rows(vec![b.clone()]).unwrap();
+        store.accept_transcript_append_receipt(&batch, 1).unwrap();
+        let alias = root.join("conversation-b/summary.json");
+        fs::create_dir_all(alias.parent().unwrap()).unwrap();
+        if hard_link {
+            fs::hard_link(&original, &alias).unwrap();
+        } else {
+            symlink(&original, &alias).unwrap();
+        }
+
+        let refused = store.commit_accounted_transcript_batch(&batch, 1);
+        let unchanged = fs::read(&original).unwrap() == before;
+        let raw_appeared = store.transcript_path(&b.conversation_id).unwrap().exists();
+        fs::remove_file(&alias).unwrap();
+        let held = store.pending_append_receipts().unwrap();
+        let recovered = store.commit_accounted_transcript_batch(&batch, 1);
+        let rows = store.inspect(&b.conversation_id).unwrap();
+        let remaining = store.pending_append_receipts().unwrap();
+        fs::remove_dir_all(root).unwrap();
+
+        assert!(unchanged, "append changed a sibling's summary");
+        assert_eq!(
+            refused.unwrap_err().kind(),
+            crate::TranscriptStoreErrorKind::Conflict
+        );
+        assert!(!raw_appeared);
+        assert_eq!(held, vec![vec![b.clone()]]);
+        assert!(recovered.unwrap() > 0);
+        assert_eq!(rows, vec![b]);
+        assert!(remaining.is_empty());
+    }
+}
+
 /// A leaf alias installed after preflight must not receive an ordinary append.
 #[cfg(unix)]
 #[test]

@@ -6999,20 +6999,61 @@ impl AgentTranscriptStore {
         self.write_summary_sidecar(&summary)
     }
 
+    /// Refuses pre-existing aliases before an ordinary append can change RAW.
+    /// The writer independently checks the opened leaf before truncation.
+    pub(super) fn check_ordinary_summary_destination(&self, conversation_id: &str) -> Result<()> {
+        let path = self
+            .session_dir_for(conversation_id)?
+            .join(SESSION_SUMMARY_FILE_NAME);
+        match std_fs::symlink_metadata(path) {
+            Ok(metadata) => Self::check_summary_file(&metadata),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn check_summary_file(metadata: &std_fs::Metadata) -> Result<()> {
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            return Err(TranscriptStoreError::conflict(
+                "transcript summary requires a regular file with exactly one link",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Uses the actual checked summary descriptor, not a second open of its
+    /// pathname. The caller's lease still owns the parent namespace contract.
+    fn open_checked_summary(path: &Path, options: &mut OpenOptions) -> Result<std_fs::File> {
+        let file = match options
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(error) if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::EISDIR)) => {
+                return Err(TranscriptStoreError::conflict(
+                    "transcript summary path is not a regular file",
+                ));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        Self::check_summary_file(&file.metadata()?)?;
+        Ok(file)
+    }
+
     /// Writes one summary sidecar for saved-session listing and latest lookup.
     fn write_summary_sidecar(&self, summary: &ConversationSummary) -> Result<()> {
         let session_dir = self.ensure_session_dir(&summary.conversation_id)?;
         let path = session_dir.join(SESSION_SUMMARY_FILE_NAME);
         let encoded = encode_conversation_summary(summary);
-        let mut file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&path)?;
+        let mut file = Self::open_checked_summary(
+            &path,
+            OpenOptions::new().create(true).write(true).mode(0o600),
+        )?;
+        file.set_len(0)?;
         file.write_all(encoded.as_bytes())?;
         file.write_all(b"\n")?;
+        file.set_permissions(std_fs::Permissions::from_mode(0o600))?;
         file.sync_all()?;
-        set_private_file_permissions(&path)?;
         Ok(())
     }
 
@@ -7021,11 +7062,13 @@ impl AgentTranscriptStore {
         let path = self
             .session_dir_for(conversation_id)?
             .join(SESSION_SUMMARY_FILE_NAME);
-        if !path.exists() {
-            return Ok(None);
-        }
+        let mut file = match Self::open_checked_summary(&path, OpenOptions::new().read(true)) {
+            Ok(file) => file,
+            Err(error) if error.io_kind() == Some(std::io::ErrorKind::NotFound) => return Ok(None),
+            Err(error) => return Err(error),
+        };
         let mut data = String::new();
-        std_fs::File::open(path)?.read_to_string(&mut data)?;
+        file.read_to_string(&mut data)?;
         let Some(line) = data.lines().find(|line| !line.trim().is_empty()) else {
             return Ok(None);
         };
