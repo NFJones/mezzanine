@@ -98,6 +98,62 @@ async fn native_filesystem_physical_archive_requires_real_writer_and_root_join()
     );
     expected_rows.extend(pending[0].iter().cloned());
 
+    // A compatibility drain supplies a claim ID but no physical attempt. It
+    // cannot settle or permanently block the actual checked archive owner.
+    use crate::runtime::{PersistenceEvent, RuntimeEvent, RuntimeEventBatch, RuntimeSideEffect};
+    let claims = actor.handle.drain_persistence_claims(64).await.unwrap();
+    let (batch, claim_id) = claims
+        .into_iter()
+        .find_map(|(effect, claim)| match effect {
+            RuntimeSideEffect::PersistTranscriptEntries {
+                path: target,
+                batch,
+                ..
+            } if target == path => Some((batch, claim.unwrap())),
+            _ => None,
+        })
+        .unwrap();
+    for outcome in [
+        PersistenceEvent::TranscriptCompleted {
+            conversation_id: conversation.clone(),
+            first_sequence: batch.first_sequence(),
+            batch: batch.clone(),
+            path: path.clone(),
+            bytes: 0,
+        },
+        PersistenceEvent::TranscriptFailed {
+            conversation_id: conversation.clone(),
+            first_sequence: batch.first_sequence(),
+            batch: batch.clone(),
+            path: path.clone(),
+            error: "unqualified compatibility failure".into(),
+            evidence: None,
+            retryable: false,
+        },
+    ] {
+        for event in [
+            outcome.clone(),
+            PersistenceEvent::TranscriptClaim {
+                claim_id,
+                attempt: None,
+                outcome: Box::new(outcome),
+            },
+        ] {
+            let mut events = RuntimeEventBatch::new();
+            events.push(RuntimeEvent::Persistence(event));
+            assert_eq!(
+                actor
+                    .handle
+                    .submit_runtime_events(events)
+                    .await
+                    .unwrap()
+                    .applied,
+                0
+            );
+        }
+    }
+    assert_eq!(actor.handle.recover_claimed_transcripts().await.unwrap(), 1);
+
     // Both physical attempts in the first writer dispatch fail before adding
     // rows. The original verifier must remain waiting, not accept storage.
     store.fail_transcript_append_attempts(2);

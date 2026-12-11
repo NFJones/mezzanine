@@ -307,6 +307,19 @@ impl RuntimePersistenceComponent {
         })
     }
 
+    /// A checked ordinary completion requires a physical attempt even before
+    /// the first writer is issued. Compare values only to refuse compatibility
+    /// callbacks; no value match is sufficient to adopt a physical result.
+    pub(crate) fn checked_archive_requires_transcript_attempt(
+        &self,
+        path: &Path,
+        batch: &TranscriptAppendBatch,
+    ) -> bool {
+        self.completion_appends.iter().any(|receipt| {
+            receipt.source.is_some() && receipt.path == path && &receipt.batch == batch
+        })
+    }
+
     /// Iterates original attribution across checked reads and actual appends.
     pub(crate) fn required_terminal_archive_roots(
         &self,

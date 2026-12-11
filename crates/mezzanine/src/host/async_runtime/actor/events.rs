@@ -2041,6 +2041,10 @@ impl AsyncRuntimeSessionActor {
             && (!self
                 .side_effect_routes
                 .owns_claimed_transcript(entries, path)
+                || (attempt.is_none()
+                    && self
+                        .service
+                        .checked_archive_requires_transcript_attempt(path, entries))
                 || (claim_id.is_none()
                     && (self
                         .side_effect_routes

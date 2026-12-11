@@ -494,6 +494,16 @@ impl RuntimeSessionService {
             .joined_archive_requires_transcript_claim(path, batch)
     }
 
+    /// Bare or claim-only events cannot settle an ordinary checked archive.
+    pub(crate) fn checked_archive_requires_transcript_attempt(
+        &self,
+        path: &std::path::Path,
+        batch: &crate::storage::transcript::TranscriptAppendBatch,
+    ) -> bool {
+        self.persistence
+            .checked_archive_requires_transcript_attempt(path, batch)
+    }
+
     /// Identifies the original ordinary MCP append, not a matching turn or row.
     pub(crate) fn is_ordinary_mcp_archive_append(
         &self,
