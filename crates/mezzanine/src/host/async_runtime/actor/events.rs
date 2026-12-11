@@ -1969,6 +1969,7 @@ impl AsyncRuntimeSessionActor {
                 attempt.as_ref(),
             );
         }
+        let mut transcript_store = None;
         if let Some(claim_id) = claim_id {
             let (entries, path) = match &persistence_event {
                 PersistenceEvent::TranscriptCompleted {
@@ -1983,7 +1984,15 @@ impl AsyncRuntimeSessionActor {
                 } => (entries, path),
                 _ => return Ok(RuntimeTransition::default()),
             };
-            if !self
+            if attempt.is_some() {
+                let Some(store) = self
+                    .side_effect_routes
+                    .physical_transcript_claim_store(claim_id, entries, path)
+                else {
+                    return Ok(RuntimeTransition::default());
+                };
+                transcript_store = Some(store);
+            } else if !self
                 .side_effect_routes
                 .owns_claimed_transcript_id(claim_id, entries, path)
             {
@@ -2096,9 +2105,10 @@ impl AsyncRuntimeSessionActor {
             }
             _ => {}
         }
-        let mut transition = self
-            .service
-            .apply_persistence_transition(persistence_event)?;
+        let mut transition = self.service.apply_persistence_transition_from_store(
+            persistence_event,
+            transcript_store.as_ref(),
+        )?;
         if transition.applied
             && let Some((entries, path)) = completed_claim
         {

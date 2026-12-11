@@ -57,6 +57,26 @@ struct InFlightTranscriptBatch {
     batch: crate::storage::transcript::TranscriptAppendBatch,
 }
 
+impl InFlightTranscriptBatch {
+    /// Store provenance is supplied only after physical claim authentication.
+    /// Compatibility observations without a claim still use value matching.
+    fn matches(
+        &self,
+        path: &std::path::Path,
+        batch: &crate::storage::transcript::TranscriptAppendBatch,
+        store: Option<&AgentTranscriptStore>,
+    ) -> bool {
+        self.path == path
+            && match store {
+                Some(store) => {
+                    self.store.shares_handle_identity(store)
+                        && self.batch.shares_ordinary_proposal(batch)
+                }
+                None => self.batch == *batch,
+            }
+    }
+}
+
 /// Actor-issued ownership of one append, before worker-side coalescing.
 #[derive(Debug)]
 struct InFlightPresentationWrite {

@@ -1870,7 +1870,43 @@ async fn async_actor_permanent_failure_preserves_other_identical_claim() {
                 .applied,
             0
         );
-        handle.submit_runtime_events(retry.clone()).await.unwrap();
+        // A copied token and equal receipt data still cannot replace the
+        // immutable proposal. Rejection must not consume the real attempt.
+        let mut reconstructed = retry.clone();
+        let RuntimeEvent::Persistence(crate::runtime::PersistenceEvent::TranscriptClaim {
+            outcome,
+            ..
+        }) = &mut reconstructed.events[0]
+        else {
+            unreachable!("expected the original tagged failure");
+        };
+        let crate::runtime::PersistenceEvent::TranscriptFailed { batch, .. } = outcome.as_mut()
+        else {
+            unreachable!("expected a failed transcript append");
+        };
+        let substitute =
+            crate::storage::transcript::TranscriptAppendBatch::rows(batch.entries().to_vec())
+                .unwrap()
+                .with_row_accounting(batch.row_accounting().unwrap().clone())
+                .unwrap();
+        assert_eq!(*batch, substitute);
+        *batch = substitute;
+        assert_eq!(
+            handle
+                .submit_runtime_events(reconstructed)
+                .await
+                .unwrap()
+                .applied,
+            0
+        );
+        assert_eq!(
+            handle
+                .submit_runtime_events(retry.clone())
+                .await
+                .unwrap()
+                .applied,
+            1
+        );
         assert!(
             handle
                 .drain_persistence_side_effects(2)

@@ -1349,6 +1349,28 @@ impl RuntimeSideEffectRouter {
         true
     }
 
+    /// Resolves a physical callback's immutable proposal to the store the
+    /// actor actually issued. The caller must still authenticate the attempt.
+    pub(super) fn physical_transcript_claim_store(
+        &self,
+        id: u64,
+        batch: &crate::storage::transcript::TranscriptAppendBatch,
+        path: &std::path::Path,
+    ) -> Option<crate::storage::transcript::AgentTranscriptStore> {
+        let claim = self
+            .claimed_transcripts
+            .iter()
+            .find(|claim| claim.id == id && !claim.blocked && claim.attempt.is_some())?;
+        match &claim.effect {
+            RuntimeSideEffect::PersistTranscriptEntries {
+                store,
+                path: owned_path,
+                batch: owned,
+            } if owned_path == path && owned.shares_ordinary_proposal(batch) => Some(store.clone()),
+            _ => None,
+        }
+    }
+
     /// Reports whether a worker event still names an exact claimed append.
     pub(super) fn owns_claimed_transcript_id(
         &self,

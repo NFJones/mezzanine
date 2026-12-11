@@ -714,7 +714,28 @@ mod tests {
             Some(u64::MAX)
         );
         assert!(owner.take_transcript_effects().is_empty());
-        assert!(owner.settle_transcript_write_at_path("archive-owner", u64::MAX, &path, &entries));
+        for (proposed_store, proposed_batch) in [(&reopened, &entries), (&store, &reconstructed)] {
+            assert!(!owner.settle_transcript_write_from_store(
+                "archive-owner",
+                u64::MAX,
+                &path,
+                proposed_batch,
+                Some(proposed_store),
+            ));
+            assert_eq!(
+                owner
+                    .transcript_admission_committed_through(&stamp)
+                    .unwrap(),
+                0
+            );
+        }
+        assert!(owner.settle_transcript_write_from_store(
+            "archive-owner",
+            u64::MAX,
+            &path,
+            &entries,
+            Some(&store),
+        ));
         owner.cancel_queued_transcript_entries_for_conversation("archive-owner");
         let committed = owner.capture_transcript_admission_stamp(&path, "archive-owner");
         assert_eq!(committed.committed_through, u64::MAX);

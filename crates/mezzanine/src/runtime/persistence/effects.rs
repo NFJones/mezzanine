@@ -719,8 +719,8 @@ impl RuntimePersistenceComponent {
         effects
     }
 
-    /// Settles only a matching worker-owned immutable append, not a replacement
-    /// that happens to reuse its conversation and starting sequence.
+    /// Compatibility observation for fixtures without a physical writer claim.
+    #[cfg(test)]
     pub(crate) fn owns_transcript_write_at_path(
         &self,
         conversation_id: &str,
@@ -728,16 +728,29 @@ impl RuntimePersistenceComponent {
         path: &std::path::Path,
         entries: &crate::storage::transcript::TranscriptAppendBatch,
     ) -> bool {
+        self.owns_transcript_write_from_store(conversation_id, first_sequence, path, entries, None)
+    }
+
+    /// Checks the exact live store and immutable proposal for physical outcomes.
+    pub(crate) fn owns_transcript_write_from_store(
+        &self,
+        conversation_id: &str,
+        first_sequence: u64,
+        path: &std::path::Path,
+        entries: &crate::storage::transcript::TranscriptAppendBatch,
+        store: Option<&super::AgentTranscriptStore>,
+    ) -> bool {
         self.in_flight_transcript_entries
             .get(&(conversation_id.to_string(), first_sequence))
             .is_some_and(|batches| {
                 batches
                     .iter()
-                    .any(|owned| owned.path == path && owned.batch == *entries)
+                    .any(|owned| owned.matches(path, entries, store))
             })
     }
 
-    /// Retires an exact worker-owned append after its completion is accepted.
+    /// Compatibility settlement for fixtures without a physical writer claim.
+    #[cfg(test)]
     pub(crate) fn settle_transcript_write_at_path(
         &mut self,
         conversation_id: &str,
@@ -745,23 +758,40 @@ impl RuntimePersistenceComponent {
         path: &std::path::Path,
         entries: &crate::storage::transcript::TranscriptAppendBatch,
     ) -> bool {
+        self.settle_transcript_write_from_store(
+            conversation_id,
+            first_sequence,
+            path,
+            entries,
+            None,
+        )
+    }
+
+    /// Retires only the in-flight owner selected by the same match as adoption.
+    pub(crate) fn settle_transcript_write_from_store(
+        &mut self,
+        conversation_id: &str,
+        first_sequence: u64,
+        path: &std::path::Path,
+        entries: &crate::storage::transcript::TranscriptAppendBatch,
+        store: Option<&super::AgentTranscriptStore>,
+    ) -> bool {
         let key = (conversation_id.to_string(), first_sequence);
-        if !self.owns_transcript_write_at_path(conversation_id, first_sequence, path, entries) {
+        let Some(batches) = self.in_flight_transcript_entries.get_mut(&key) else {
             return false;
+        };
+        let Some(position) = batches
+            .iter()
+            .position(|owned| owned.matches(path, entries, store))
+        else {
+            return false;
+        };
+        batches.remove(position);
+        if batches.is_empty() {
+            self.in_flight_transcript_entries.remove(&key);
         }
         if let Some(last) = entries.entries().last() {
             self.observe_committed_transcript_at_path(path, conversation_id, last.sequence);
-        }
-        if let Some(batches) = self.in_flight_transcript_entries.get_mut(&key) {
-            if let Some(position) = batches
-                .iter()
-                .position(|owned| owned.path == path && owned.batch == *entries)
-            {
-                batches.remove(position);
-            }
-            if batches.is_empty() {
-                self.in_flight_transcript_entries.remove(&key);
-            }
         }
         self.settle_terminal_bookkeeping_append(path, entries);
         true

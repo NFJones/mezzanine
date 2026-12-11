@@ -168,6 +168,16 @@ impl RuntimeSessionService {
         &mut self,
         event: crate::runtime::PersistenceEvent,
     ) -> Result<crate::runtime::RuntimeTransition> {
+        self.apply_persistence_transition_from_store(event, None)
+    }
+
+    /// A physical ordinary callback carries the store of the actor-authenticated
+    /// writer claim. Unqualified events use the existing compatibility path.
+    pub(crate) fn apply_persistence_transition_from_store(
+        &mut self,
+        event: crate::runtime::PersistenceEvent,
+        transcript_store: Option<&crate::storage::transcript::AgentTranscriptStore>,
+    ) -> Result<crate::runtime::RuntimeTransition> {
         let completed_transcript = match &event {
             crate::runtime::PersistenceEvent::TranscriptCompleted {
                 conversation_id,
@@ -214,11 +224,12 @@ impl RuntimeSessionService {
                 path,
                 bytes,
             } => {
-                if !self.persistence.owns_transcript_write_at_path(
+                if !self.persistence.owns_transcript_write_from_store(
                     &conversation_id,
                     first_sequence,
                     &path,
                     &entries,
+                    transcript_store,
                 ) {
                     return Ok(crate::runtime::RuntimeTransition::default());
                 }
@@ -241,11 +252,12 @@ impl RuntimeSessionService {
                 evidence,
                 retryable,
             } => {
-                if !self.persistence.owns_transcript_write_at_path(
+                if !self.persistence.owns_transcript_write_from_store(
                     &conversation_id,
                     first_sequence,
                     &path,
                     &entries,
+                    transcript_store,
                 ) {
                     return Ok(crate::runtime::RuntimeTransition::default());
                 }
@@ -657,11 +669,12 @@ impl RuntimeSessionService {
             self.append_runtime_diagnostic_event(payload)?;
         }
         if let Some((conversation_id, first_sequence, path, entries)) = completed_transcript
-            && self.persistence.settle_transcript_write_at_path(
+            && self.persistence.settle_transcript_write_from_store(
                 &conversation_id,
                 first_sequence,
                 &path,
                 &entries,
+                transcript_store,
             )
         {
             self.retire_archived_detached_action_receipts();
