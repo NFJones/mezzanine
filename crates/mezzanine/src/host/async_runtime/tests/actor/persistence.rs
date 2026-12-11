@@ -927,90 +927,93 @@ async fn independent_transcript_append_while_held(hold_write: bool, cancel_write
                 handle.shutdown().await.unwrap();
                 return;
             }
-            let stop = std::cell::Cell::new(false);
-            let writer = run_async_persistence_side_effect_service(
-                &handle,
-                AsyncRuntimeSideEffectServiceConfig {
-                    max_polls: 10_000,
-                    drain_limit: 8,
-                    idle_interval: Duration::from_millis(1),
-                },
-                |_, _| stop.get(),
-            );
-            let observer = async {
-                tokio::task::spawn_blocking(move || entered.recv_timeout(Duration::from_secs(5)))
-                    .await
-                    .unwrap()
-                    .unwrap();
+        }
+        let entered =
+            tokio::task::spawn_blocking(move || entered.recv_timeout(Duration::from_secs(5)));
+        let writer_gate = if hold_write {
+            Some(entered)
+        } else {
+            // The next gate belongs to A, not either newly queued producer.
+            entered.await.unwrap().unwrap();
+            None
+        };
+        let stop = std::cell::Cell::new(false);
+        let writer = run_async_persistence_side_effect_service(
+            &handle,
+            AsyncRuntimeSideEffectServiceConfig {
+                max_polls: 10_000,
+                drain_limit: 8,
+                idle_interval: Duration::from_millis(1),
+            },
+            |_, _| stop.get(),
+        );
+        let drive = async {
+            let submit = async {
+                if !hold_write {
+                    let (dependent, independent) = tokio::join!(
+                        handle.queue_runtime_side_effects(vec![effect(&follower)]),
+                        handle.queue_runtime_side_effects(vec![effect(&b)]),
+                    );
+                    assert_eq!(dependent.unwrap(), 1);
+                    assert_eq!(independent.unwrap(), 1);
+                }
+            };
+            let observe = async {
+                if let Some(gate) = writer_gate {
+                    gate.await.unwrap().unwrap();
+                }
                 let b_path = store.transcript_path(&b.conversation_id).unwrap();
+                let b_batch = TranscriptAppendBatch::owned_rows(vec![b.clone()]).unwrap();
+                let mut events = handle.event_delivery_watcher();
                 let progress = tokio::time::timeout(Duration::from_secs(3), async {
-                    while !b_path.exists()
-                        || store
-                            .has_unsettled_append_receipts(&b.conversation_id)
-                            .unwrap()
-                    {
-                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    loop {
+                        events.borrow_and_update();
+                        // A revision only wakes us. The fresh store and exact
+                        // immutable batch/path identify which claim retired.
+                        if b_path.exists()
+                            && !handle
+                                .owns_transcript_claim_for_tests(b_batch.clone(), b_path.clone())
+                                .await
+                                .unwrap()
+                        {
+                            break (
+                                store.inspect(&b.conversation_id).unwrap(),
+                                store
+                                    .has_unsettled_append_receipts(&b.conversation_id)
+                                    .unwrap(),
+                            );
+                        }
+                        events.changed().await.unwrap();
                     }
-                    assert_eq!(store.inspect(&b.conversation_id).unwrap(), vec![b.clone()]);
                 })
                 .await;
                 let a_appeared = store.transcript_path(&a.conversation_id).unwrap().exists();
                 release.send(()).unwrap();
-                stop.set(true);
                 (progress, a_appeared)
             };
-            let (report, (progress, a_appeared)) = tokio::join!(writer, observer);
-            handle.shutdown().await.unwrap();
-            assert!(!a_appeared, "held conversation reached disk before release");
-            progress.expect("independent append stalled behind the active writer");
-            assert_eq!(report.unwrap().completed, 3);
-            assert_eq!(
-                store.inspect(&a.conversation_id).unwrap(),
-                vec![a.clone(), follower.clone()]
-            );
-            assert_eq!(store.inspect(&b.conversation_id).unwrap(), vec![b.clone()]);
-            return;
-        }
-        tokio::task::spawn_blocking(move || entered.recv_timeout(Duration::from_secs(5)))
-            .await
-            .unwrap()
-            .unwrap();
-        let dependent = handle.queue_runtime_side_effects(vec![effect(&follower)]);
-        let independent = async {
-            assert_eq!(
-                handle
-                    .queue_runtime_side_effects(vec![effect(&b)])
-                    .await
-                    .unwrap(),
-                1
-            );
-            run_async_persistence_side_effect_service(
-                &handle,
-                AsyncRuntimeSideEffectServiceConfig {
-                    max_polls: 10_000,
-                    drain_limit: 8,
-                    idle_interval: Duration::from_millis(1),
-                },
-                |_, _| store.transcript_path(&b.conversation_id).unwrap().exists(),
-            )
-            .await
+            let ((), result) = tokio::join!(submit, observe);
+            stop.set(true);
+            result
         };
-        let observe = async {
-            let result = tokio::time::timeout(Duration::from_secs(3), independent).await;
-            let a_appeared = store.transcript_path(&a.conversation_id).unwrap().exists();
-            release.send(()).unwrap();
-            (result, a_appeared)
-        };
-        let (dependent, (independent, a_appeared)) = tokio::join!(dependent, observe);
-        assert_eq!(dependent.unwrap(), 1);
+        let (report, (progress, a_appeared)) = tokio::join!(writer, drive);
         handle.shutdown().await.unwrap();
-        assert!(!a_appeared, "held conversation reached disk before release");
-        let report = independent
-            .expect("independent append stalled behind a held receipt")
-            .unwrap();
-        assert_eq!(report.completed, 1);
+        let report = report.unwrap();
+        assert_eq!(report.completed, 3);
         assert_eq!(report.failed, 0);
+        assert_eq!(
+            store.inspect(&a.conversation_id).unwrap(),
+            vec![a.clone(), follower.clone()]
+        );
         assert_eq!(store.inspect(&b.conversation_id).unwrap(), vec![b.clone()]);
+        assert!(store.pending_append_receipts().unwrap().is_empty());
+        assert!(!a_appeared, "held conversation reached disk before release");
+        let (rows, unsettled) = progress.expect(if hold_write {
+            "independent append was not adopted while the writer was held"
+        } else {
+            "independent append was not adopted while receipt admission was held"
+        });
+        assert_eq!(rows, vec![b.clone()]);
+        assert!(!unsettled, "independent store receipt was not retired");
     };
     let ((), _) = tokio::join!(client, actor.run());
 }
