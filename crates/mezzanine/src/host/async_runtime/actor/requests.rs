@@ -4188,12 +4188,15 @@ impl AsyncRuntimeSessionActor {
                                 .service
                                 .fail_configured_agent_provider_task(&turn_id, &error);
                             if retained_suffix && rejected {
-                                if settlement.is_ok()
-                                    && self
+                                if settlement.is_ok() {
+                                    match self
                                         .service
                                         .accept_local_completion_provider_pressure(&handoff)
-                                {
-                                    return Ok(None);
+                                    {
+                                        Some(true) => return Ok(None),
+                                        Some(false) => return Err(error),
+                                        None => {}
+                                    }
                                 }
                                 self.service.fence_unsettled_provider_pressure(&error);
                                 return Err(error);

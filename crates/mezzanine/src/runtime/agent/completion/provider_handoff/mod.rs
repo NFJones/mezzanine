@@ -44,6 +44,9 @@ pub(super) struct ProviderHandoffOwner {
     pub(super) rejection: Option<ProviderHandoffRejection>,
     pub(super) local_pressure_reserved: bool,
     pub(super) local_pressure_settled: bool,
+    /// The exact retained suffix exhausted the local reserve at rejection.
+    /// This records capacity provenance, not successful negative settlement.
+    pub(super) local_pressure_overflow: bool,
     pub(super) settlement: CompletionMilestone,
     pub(super) context_consumers_open: bool,
     pub(super) task_disposition: Option<crate::runtime::agent::TerminalResultDisposition>,
@@ -927,6 +930,7 @@ impl RuntimeSessionService {
                 rejection: None,
                 local_pressure_reserved: false,
                 local_pressure_settled: false,
+                local_pressure_overflow: false,
                 settlement: CompletionMilestone::NotEntered,
                 context_consumers_open: false,
                 task_disposition: None,
@@ -1083,27 +1087,18 @@ impl RuntimeSessionService {
         {
             return false;
         }
-        let reserve_local = rejection == ProviderHandoffRejection::AdmittedLeaseRetainedSuffix
+        let local_pressure_eligible = rejection
+            == ProviderHandoffRejection::AdmittedLeaseRetainedSuffix
             && group.primary_failure.is_none()
-            && !self.completion_admission_is_inhibited()
-            && self
-                .agent
-                .completion_settlements
-                .groups
-                .values()
-                .filter(|group| {
-                    group
-                        .provider_handoff
-                        .as_ref()
-                        .is_some_and(|owner| owner.local_pressure_reserved)
-                })
-                .count()
-                < MAX_LOCAL_PRESSURE_REFUSALS;
+            && !self.completion_admission_is_inhibited();
+        let reserve_local = local_pressure_eligible
+            && self.local_provider_pressure_reservations() < MAX_LOCAL_PRESSURE_REFUSALS;
         if let Some(group) = self.agent.completion_settlements.groups.get_mut(turn_id)
             && let Some(owner) = group.provider_handoff.as_mut()
         {
             owner.rejection = Some(rejection);
             owner.local_pressure_reserved = reserve_local;
+            owner.local_pressure_overflow = local_pressure_eligible && !reserve_local;
         }
         self.record_completion_required_failure(
             turn_id,
@@ -1115,15 +1110,50 @@ impl RuntimeSessionService {
         true
     }
 
+    fn local_provider_pressure_reservations(&self) -> usize {
+        self.agent
+            .completion_settlements
+            .groups
+            .values()
+            .filter(|group| {
+                group
+                    .provider_handoff
+                    .as_ref()
+                    .is_some_and(|owner| owner.local_pressure_reserved)
+            })
+            .count()
+    }
+
+    /// Transfers the existing overflow owner into a reservation vacated by
+    /// exact retirement. The refused turn remains failed and is never reoffered.
+    pub(super) fn fill_retired_provider_pressure_slot(&mut self) {
+        if self.agent.completion_settlements.critical_failure.is_some()
+            || self.local_provider_pressure_reservations() >= MAX_LOCAL_PRESSURE_REFUSALS
+        {
+            return;
+        }
+        if let Some(owner) = self
+            .agent
+            .completion_settlements
+            .groups
+            .values_mut()
+            .filter_map(|group| group.provider_handoff.as_mut())
+            .find(|owner| owner.local_pressure_overflow && owner.local_pressure_settled)
+        {
+            owner.local_pressure_reserved = true;
+            owner.local_pressure_overflow = false;
+        }
+    }
+
     /// A reservation alone cannot turn a failure into a no-dispatch result.
     /// This check runs after the entire synchronous negative suffix closed.
+    /// `Some(false)` is a settled overflow, which still fences new admission.
     pub(crate) fn accept_local_completion_provider_pressure(
         &mut self,
         permit: &CompletionProviderHandoff,
-    ) -> bool {
+    ) -> Option<bool> {
         let turn_id = &permit.turn.turn_id;
-        // The reservation still holds provisional admission here. Only a
-        // sticky failure disqualifies this exact release of the provisional hold.
+        // Either reservation or overflow holds admission through settlement.
         let qualified = self.provider_handoff_group_matches(permit)
             && self.agent.completion_settlements.critical_failure.is_none()
             && !self.agent_provider_task_is_owned(turn_id)
@@ -1146,7 +1176,7 @@ impl RuntimeSessionService {
                                 && backing.context.as_ref().is_some()
                         })
                         && group.provider_handoff.as_ref().is_some_and(|owner| {
-                            owner.local_pressure_reserved
+                            (owner.local_pressure_reserved || owner.local_pressure_overflow)
                                 && !owner.local_pressure_settled
                                 && owner.source_frozen
                                 && owner.settlement == CompletionMilestone::Accepted
@@ -1162,9 +1192,9 @@ impl RuntimeSessionService {
                 .and_then(|group| group.provider_handoff.as_mut())
         {
             owner.local_pressure_settled = true;
-            return true;
+            return Some(owner.local_pressure_reserved);
         }
-        false
+        None
     }
 
     /// A still-prepared permit is never negative cleanup authority.

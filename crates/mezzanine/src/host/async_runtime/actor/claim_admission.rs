@@ -605,6 +605,7 @@ mod tests {
             Some(
                 "pressure_ceiling"
                     | "pressure_slot_reuse"
+                    | "pressure_overflow_recovery"
                     | "pressure_pane_close"
                     | "pressure_pane_cleanup_failure"
                     | "pressure_pane_pending_output"
@@ -1554,6 +1555,16 @@ mod tests {
         .await;
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn provider_post_lease_pressure_reopens_after_exact_retirement_at_overflow() {
+        Box::pin(run_completion_handoff(
+            false,
+            Some("pressure_overflow_recovery"),
+            HandoffSource::RuntimeOnly,
+        ))
+        .await;
+    }
+
     /// Each refusal owns a distinct original execution and crosses the real
     /// preparation, lease, and claim boundaries. Drain progress returns queue
     /// space between turns, but is not permission to evict refusal backing.
@@ -1569,8 +1580,14 @@ mod tests {
         let mut retained = Vec::new();
         let (attempts, local_refusals) = match mode {
             "pressure_slot_reuse" => (18, 17),
+            "pressure_overflow_recovery" => (18, 16),
             "pressure_ceiling" => (17, 16),
             _ => (1, 1),
+        };
+        let close_generation = match mode {
+            "pressure_slot_reuse" => Some(16),
+            "pressure_overflow_recovery" => Some(17),
+            _ => None,
         };
         let mut pane_id = "%1".to_string();
         let mut retired = None;
@@ -1670,7 +1687,7 @@ mod tests {
                 assert!(actor.service.ensure_completion_admission_open().is_ok());
             }
             retained.push((turn.turn_id, group, execution, context));
-            if mode == "pressure_slot_reuse" && generation == 1 {
+            if close_generation.is_some() && generation == 1 {
                 let sibling = actor
                     .service
                     .session_mut_for_tests()
@@ -1683,7 +1700,7 @@ mod tests {
                     .enter_or_resume(&pane_id)
                     .unwrap();
             }
-            if mode == "pressure_slot_reuse" && generation == 16 {
+            if close_generation == Some(generation) {
                 let (old_turn, old_group, old_execution, old_context) = retained.remove(0);
                 let (actual, backing, _) = actor
                     .service
@@ -1701,17 +1718,29 @@ mod tests {
                 let result: serde_json::Value = serde_json::from_str(&result).unwrap();
                 assert_eq!(result["closed"], true);
                 assert_eq!(result["session_empty"], false);
-                assert!(actor.service.ensure_completion_admission_open().is_ok());
                 assert!(
                     actor
                         .service
                         .original_completion_source_for_tests(&old_turn, &old_group)
                         .is_none()
                 );
+                assert!(
+                    actor.service.ensure_completion_admission_open().is_ok(),
+                    "exact retirement must release the capacity hold without replaying the overflow turn"
+                );
+                if mode == "pressure_overflow_recovery" {
+                    assert!(actor.service.pending_agent_provider_tasks().is_empty());
+                    assert!(
+                        actor
+                            .drain_agent_provider_dispatch_side_effects(1024)
+                            .unwrap()
+                            .is_empty()
+                    );
+                }
                 retired = Some((old_turn, old_group));
             }
         }
-        if mode == "pressure_slot_reuse" {
+        if close_generation.is_some() {
             let (turn, group) = retired.expect("original pane must close at the ceiling");
             assert!(
                 actor
@@ -1722,8 +1751,8 @@ mod tests {
             assert!(!actor.service.agent_provider_task_is_owned(&turn));
             assert_eq!(
                 retained.len(),
-                17,
-                "15 original, one reused, and one overflow owner"
+                usize::try_from(attempts - 1).unwrap(),
+                "exactly the closed pane's refusal is retired"
             );
         }
         for (turn, group, execution, context) in retained {

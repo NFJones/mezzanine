@@ -506,7 +506,9 @@ impl RuntimeSessionService {
         settlements.critical_failure.as_deref().or_else(|| {
             settlements.groups.values().find_map(|group| {
                 let owner = group.provider_handoff.as_ref()?;
-                if !owner.local_pressure_reserved || owner.local_pressure_settled {
+                if !(owner.local_pressure_overflow
+                    || owner.local_pressure_reserved && !owner.local_pressure_settled)
+                {
                     return None;
                 }
                 group
@@ -753,10 +755,9 @@ impl RuntimeSessionService {
             error: cause.clone(),
         };
         let reserved_pressure = stage == "provider_handoff_rejected"
-            && group
-                .provider_handoff
-                .as_ref()
-                .is_some_and(|owner| owner.local_pressure_reserved);
+            && group.provider_handoff.as_ref().is_some_and(|owner| {
+                owner.local_pressure_reserved || owner.local_pressure_overflow
+            });
         if group.primary_failure.is_none() {
             group.primary_failure = Some(Box::new(failure));
         } else {
@@ -2372,6 +2373,7 @@ impl RuntimeSessionService {
             .messages
             .retain(|_, receipt| receipt.owner.turn_id != turn_id);
         self.agent.completion_settlements.groups.remove(turn_id);
+        self.fill_retired_provider_pressure_slot();
     }
 
     /// Begins an outer retention boundary only after its caller validated the
