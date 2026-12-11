@@ -8,6 +8,43 @@ use super::*;
 use std::sync::mpsc;
 use std::time::Duration;
 
+/// An exact row match on an unlinked descriptor does not qualify the selected
+/// archive, even if its replacement contains the same bytes.
+#[test]
+fn receipt_overlap_refuses_raw_replacement_during_scan() {
+    let root = temp_root("receipt-overlap-replacement");
+    let store = AgentTranscriptStore::new(&root);
+    let row = entry("overlap-replacement", 1, TranscriptRole::User);
+    let path = store.transcript_path(&row.conversation_id).unwrap();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let bytes = format!("{}\n", encode_transcript_entry(&row).unwrap());
+    fs::write(&path, &bytes).unwrap();
+    let replacement = path.with_extension("replacement");
+    fs::write(&replacement, &bytes).unwrap();
+    let lease = store
+        .acquire_conversation_lock(&row.conversation_id)
+        .unwrap();
+    assert_eq!(
+        store
+            .inspect_claimed_transcript_rows_locked(&row.conversation_id, |_| Some(&row))
+            .unwrap(),
+        (1, true)
+    );
+    let mut replaced = false;
+    let observed = store.inspect_claimed_transcript_rows_locked(&row.conversation_id, |_| {
+        fs::rename(&replacement, &path).unwrap();
+        replaced = true;
+        Some(&row)
+    });
+    drop(lease);
+    fs::remove_dir_all(root).unwrap();
+    assert!(replaced);
+    assert_eq!(
+        observed.unwrap_err().kind(),
+        crate::TranscriptStoreErrorKind::Conflict
+    );
+}
+
 /// A different lock name is not proof that two payload destinations are disjoint.
 #[cfg(unix)]
 #[test]

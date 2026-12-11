@@ -4616,29 +4616,44 @@ impl AgentTranscriptStore {
     }
 
     /// Checks a sparse set of original row claims against the strict archive
-    /// scan. Scan errors take precedence over overlaps that do not match.
+    /// scan on a single qualified RAW descriptor. Scan and source-change
+    /// errors take precedence over overlaps that do not match.
     pub(super) fn inspect_claimed_transcript_rows_locked<'a>(
         &self,
         conversation_id: &str,
         mut expected: impl FnMut(u64) -> Option<&'a TranscriptEntry>,
     ) -> Result<(u64, bool)> {
         let path = self.existing_transcript_path_for(conversation_id)?;
-        let file = std_fs::File::open(path).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                TranscriptStoreError::new(
-                    TranscriptStoreErrorKind::NotFound,
-                    "conversation transcript not found",
-                )
-            } else {
-                error.into()
-            }
-        })?;
+        let file = Self::open_checked_raw_transcript(&path, OpenOptions::new().read(true))
+            .map_err(|error| {
+                if error.io_kind() == Some(std::io::ErrorKind::NotFound) {
+                    TranscriptStoreError::new(
+                        TranscriptStoreErrorKind::NotFound,
+                        "conversation transcript not found",
+                    )
+                } else {
+                    error
+                }
+            })?;
+        self.check_selected_raw_transcript(conversation_id, &path, &file)?;
+        let before = file.metadata()?;
         let mut matches = true;
-        let count = Self::visit_validated_transcript(conversation_id, file, |durable| {
+        let count = Self::visit_validated_transcript(conversation_id, &file, |durable| {
             if let Some(expected) = expected(durable.sequence) {
                 matches &= &durable == expected;
             }
         })?;
+        self.check_selected_raw_transcript(conversation_id, &path, &file)?;
+        if !crate::prefix_seal::raw_observation_unchanged(&before, &file.metadata()?)
+            || !crate::prefix_seal::raw_observation_unchanged(
+                &before,
+                &std_fs::symlink_metadata(&path)?,
+            )
+        {
+            return Err(TranscriptStoreError::conflict(
+                "transcript raw file changed during receipt overlap observation",
+            ));
+        }
         Ok((count, matches))
     }
 

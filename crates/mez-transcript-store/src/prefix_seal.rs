@@ -104,7 +104,10 @@ impl TranscriptPrefixSeal {
 
 /// Full open-file observation detects replacement, truncation and mutation
 /// around read/sync under the cooperating append lock, including inode ABA.
-fn unchanged(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
+pub(super) fn raw_observation_unchanged(
+    left: &std::fs::Metadata,
+    right: &std::fs::Metadata,
+) -> bool {
     left.is_file()
         && right.is_file()
         && left.dev() == right.dev()
@@ -181,7 +184,8 @@ impl AgentTranscriptStore {
         }
         let actual: [u8; 32] = digest.finalize().into();
         self.check_selected_raw_transcript(&source.conversation_id, &path, &file)?;
-        if !unchanged(&before, &file.metadata()?) || !unchanged(&before, &std::fs::metadata(&path)?)
+        if !raw_observation_unchanged(&before, &file.metadata()?)
+            || !raw_observation_unchanged(&before, &std::fs::metadata(&path)?)
         {
             return Err(TranscriptStoreError::conflict(
                 "physical archive source changed during verification",
@@ -202,7 +206,8 @@ impl AgentTranscriptStore {
             File::open(&self.root)?.sync_all()?;
         }
         self.check_selected_raw_transcript(&source.conversation_id, &path, &file)?;
-        if !unchanged(&before, &file.metadata()?) || !unchanged(&before, &std::fs::metadata(&path)?)
+        if !raw_observation_unchanged(&before, &file.metadata()?)
+            || !raw_observation_unchanged(&before, &std::fs::metadata(&path)?)
         {
             return Err(TranscriptStoreError::conflict(
                 "physical archive source changed during synchronization",
