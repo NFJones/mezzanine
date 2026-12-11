@@ -554,6 +554,38 @@ fn replay_epoch_history_worker_preserves_exact_canonical_source() {
     }
 }
 
+/// The projection and retained prompt history share the checked store image,
+/// while a separate read must still qualify its own snapshot.
+#[test]
+fn replay_epoch_projection_shares_one_checked_snapshot() {
+    use crate::runtime::control::context::runtime_agent_history_epoch_from_snapshot;
+    use crate::storage::transcript::replay_epoch::ReplayEpochSnapshot;
+
+    let fixture = Fixture::new();
+    let inputs = work(&fixture, "original-pane").inputs;
+    let snapshot = fixture
+        .store
+        .conversation_replay_snapshot(CONVERSATION, &[], |_| None)
+        .unwrap();
+    let checked: &ReplayEpochSnapshot = snapshot.replay.as_ref().unwrap();
+    let history = runtime_agent_history_epoch_from_snapshot(
+        inputs,
+        snapshot.epoch.clone(),
+        snapshot.view.logical.as_slice(),
+        Some(&snapshot),
+    );
+    let retained = history.records.replay_snapshot().unwrap();
+    assert!(std::ptr::eq(checked, retained.as_ref()));
+
+    let next = fixture
+        .store
+        .conversation_replay_snapshot(CONVERSATION, &[], |_| None)
+        .unwrap();
+    let checked_again: &ReplayEpochSnapshot = next.replay.as_ref().unwrap();
+    assert_eq!(checked_again.identity(), checked.identity());
+    assert!(!std::ptr::eq(checked_again, checked));
+}
+
 /// Explicit new-task admission retires old task instructions before appending a
 /// new prelude and prompt. It preserves old bytes/IDs/sequences and the native
 /// group's original owner and protection; a readonly history import does not

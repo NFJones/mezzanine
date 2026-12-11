@@ -40,8 +40,9 @@ pub struct ResumeReplaySnapshot {
 pub struct ConversationReplaySnapshot {
     /// Validated durable prefix/selective projection from this exact read.
     pub epoch: Option<AgentCompactionEpoch>,
-    /// Checked one-head source; mutually exclusive with a legacy projection.
-    pub replay: Option<super::replay_epoch::ReplayEpochSnapshot>,
+    /// Checked one-head source shared with consumers of this exact read;
+    /// mutually exclusive with a legacy projection.
+    pub replay: Option<std::sync::Arc<super::replay_epoch::ReplayEpochSnapshot>>,
     /// Checked archive and logical rows selected using the captured epoch.
     pub view: ConversationTranscriptView,
     /// Legacy origins captured with the same physical/logical row window.
@@ -393,7 +394,7 @@ impl AgentTranscriptStore {
         let row_records = self.transcript_row_records_locked(conversation_id, &row_origins)?;
         let snapshot = ConversationReplaySnapshot {
             epoch,
-            replay,
+            replay: replay.map(std::sync::Arc::new),
             view,
             row_origins,
             row_records,
