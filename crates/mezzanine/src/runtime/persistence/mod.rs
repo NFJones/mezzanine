@@ -119,8 +119,8 @@ pub(crate) struct RuntimePersistenceComponent {
     queued_transcript_effects: Vec<RuntimeSideEffect>,
     /// Unchecked chronology candidates; never exposed as accepted transcript rows.
     bookkeeping_candidates: Vec<crate::runtime::RuntimeBookkeepingCandidate>,
-    /// Ordinary checked append receipts; no captured history prefix or read job.
-    budget_completion_appends: Vec<bookkeeping::BudgetCompletionAppend>,
+    /// Ordinary completion appends with optional budget attribution.
+    completion_appends: Vec<bookkeeping::CompletionAppend>,
     /// Exact worker generations currently checking candidates.
     bookkeeping_claims: BTreeMap<u64, RuntimeBookkeepingClaimIdentity>,
     next_bookkeeping_generation: u64,

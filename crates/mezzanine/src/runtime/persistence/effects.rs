@@ -786,14 +786,14 @@ impl RuntimePersistenceComponent {
         else {
             return false;
         };
-        batches.remove(position);
+        let owner = batches.remove(position);
         if batches.is_empty() {
             self.in_flight_transcript_entries.remove(&key);
         }
         if let Some(last) = entries.entries().last() {
             self.observe_committed_transcript_at_path(path, conversation_id, last.sequence);
         }
-        self.settle_terminal_bookkeeping_append(path, entries);
+        self.settle_terminal_bookkeeping_append(path, entries, &owner.store);
         true
     }
 

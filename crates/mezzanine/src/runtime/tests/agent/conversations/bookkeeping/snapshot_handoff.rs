@@ -206,19 +206,34 @@ fn native_free_frozen_candidate(
 /// not acquire the stronger typed terminal history fence.
 #[test]
 fn runtime_completion_handoff_budget_archive_waits_for_original_append_ack() {
+    checked_archive_waits_for_original_append_ack(true);
+}
+
+/// The original checked source needs the same physical ACK with no budget root.
+#[test]
+fn runtime_completion_handoff_unbudgeted_archive_waits_for_original_append_ack() {
+    checked_archive_waits_for_original_append_ack(false);
+}
+
+fn checked_archive_waits_for_original_append_ack(budgeted: bool) {
     use crate::runtime::RuntimeSideEffect;
 
-    let fixture = NativeFreeBookkeepingRoot::new("completion-budget-append-ack");
+    let fixture = NativeFreeBookkeepingRoot::new("completion-append-ack");
     let (mut service, mut candidate) = native_free_frozen_candidate(&fixture);
     let conversation = candidate.turn.conversation_id.clone();
     let root = ("fixture-namespace".to_owned(), "original-root".to_owned());
-    candidate.read.set_budget_root_for_tests(root.clone());
+    if budgeted {
+        candidate.read.set_budget_root_for_tests(root.clone());
+    }
     let retained = service
         .persistence
         .retain_completion_bookkeeping_candidate(candidate)
         .unwrap();
     let source = retained.witness().checked_source();
-    assert!(service.persistence.required_terminal_archive_pending(&root));
+    assert_eq!(
+        service.persistence.required_terminal_archive_pending(&root),
+        budgeted
+    );
     let work = service.claim_bookkeeping_candidates().pop().unwrap();
     let checked = work.execute();
     assert!(
@@ -228,7 +243,10 @@ fn runtime_completion_handoff_budget_archive_waits_for_original_append_ack() {
     );
     assert!(source.accepted());
     assert!(!source.append_settled());
-    assert!(service.persistence.required_terminal_archive_pending(&root));
+    assert_eq!(
+        service.persistence.required_terminal_archive_pending(&root),
+        budgeted
+    );
     assert!(!service.persistence.bookkeeping_pending(&conversation));
     assert!(service.claim_bookkeeping_candidates().is_empty());
 
@@ -250,10 +268,16 @@ fn runtime_completion_handoff_budget_archive_waits_for_original_append_ack() {
     service
         .persistence
         .cancel_queued_transcript_entries_for_conversation(&conversation);
-    assert!(service.persistence.required_terminal_archive_pending(&root));
+    assert_eq!(
+        service.persistence.required_terminal_archive_pending(&root),
+        budgeted
+    );
     store.commit_accounted_transcript_batch(&batch, 1).unwrap();
     assert_eq!(store.inspect(&conversation).unwrap(), batch.entries());
-    assert!(service.persistence.required_terminal_archive_pending(&root));
+    assert_eq!(
+        service.persistence.required_terminal_archive_pending(&root),
+        budgeted
+    );
     assert!(!source.append_settled());
     assert!(!service.persistence.settle_transcript_write_at_path(
         &conversation,
@@ -261,12 +285,17 @@ fn runtime_completion_handoff_budget_archive_waits_for_original_append_ack() {
         &path.with_extension("foreign"),
         &batch,
     ));
-    assert!(service.persistence.required_terminal_archive_pending(&root));
-    assert!(service.persistence.settle_transcript_write_at_path(
+    assert_eq!(
+        service.persistence.required_terminal_archive_pending(&root),
+        budgeted
+    );
+    assert!(!source.append_settled());
+    assert!(service.persistence.settle_transcript_write_from_store(
         &conversation,
         first,
         &path,
         &batch,
+        Some(&store),
     ));
     assert!(source.append_settled());
     assert!(!service.persistence.required_terminal_archive_pending(&root));

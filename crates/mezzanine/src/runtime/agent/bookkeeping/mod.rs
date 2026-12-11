@@ -943,18 +943,22 @@ impl RuntimeSessionService {
                 }
             };
             let receipt = (!candidate.terminal_append_required)
-                .then(|| candidate.required_terminal_archive_root())
+                .then_some(candidate.checked_source.as_ref())
                 .flatten()
-                .zip(candidate.checked_source.as_ref())
-                .map(|(root, source)| (root.clone(), source.clone(), path.clone(), batch.clone()));
+                .map(|source| (source.clone(), store.clone(), path.clone(), batch.clone()));
             if let Err(error) = self.persistence.queue_checked_completion_transcript(
                 RuntimeSideEffect::PersistTranscriptEntries { path, store, batch },
             ) {
                 return self.block_bookkeeping_after_error(candidate, error);
             }
-            if let Some((root, source, path, batch)) = receipt {
-                self.persistence
-                    .retain_budget_completion_append(root, Some(source), path, batch);
+            if let Some((source, store, path, batch)) = receipt {
+                self.persistence.retain_completion_append(
+                    candidate.required_terminal_archive_root().cloned(),
+                    Some(source),
+                    store,
+                    path,
+                    batch,
+                );
             }
         } else {
             let batch = match candidate.append_proposal_for(&entries) {
@@ -967,9 +971,10 @@ impl RuntimeSessionService {
                 && !candidate.terminal_append_required
                 && let Some(root) = candidate.required_terminal_archive_root()
             {
-                self.persistence.retain_budget_completion_append(
-                    root.clone(),
+                self.persistence.retain_completion_append(
+                    Some(root.clone()),
                     None,
+                    store.clone(),
                     path.clone(),
                     batch.clone(),
                 );
@@ -1874,9 +1879,10 @@ impl RuntimeSessionService {
                 // This ordinary append needs no replay-head fence. Keep its
                 // descriptive charge until the exact writer ACK, using both the
                 // saved read's writer qualification and the join's issued root.
-                self.persistence.retain_budget_completion_append(
-                    root.clone(),
+                self.persistence.retain_completion_append(
+                    Some(root.clone()),
                     None,
+                    store.clone(),
                     path.clone(),
                     batch.clone(),
                 );

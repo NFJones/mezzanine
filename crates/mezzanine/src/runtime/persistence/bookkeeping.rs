@@ -4,7 +4,7 @@
 //! Only one candidate per conversation may be checked at a time; a failed read
 //! retains its candidate and fences subsequent history admission fail-closed.
 
-use super::RuntimePersistenceComponent;
+use super::{AgentTranscriptStore, RuntimePersistenceComponent};
 use crate::error::{MezError, Result};
 use crate::runtime::RuntimeBookkeepingCandidate;
 use crate::runtime::agent::RuntimeCompletionCheckedSource;
@@ -36,16 +36,17 @@ impl BookkeepingOrder {
 
 /// Only the new append's exact batch and bounded provenance survive the
 /// checked read. This receipt neither selects a worker nor fences history.
-pub(super) struct BudgetCompletionAppend {
-    root: (String, String),
+pub(super) struct CompletionAppend {
+    root: Option<(String, String)>,
     source: Option<RuntimeCompletionCheckedSource>,
+    store: AgentTranscriptStore,
     path: PathBuf,
     batch: TranscriptAppendBatch,
 }
 
-impl std::fmt::Debug for BudgetCompletionAppend {
+impl std::fmt::Debug for CompletionAppend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("BudgetCompletionAppend")
+        f.write_str("CompletionAppend")
     }
 }
 
@@ -289,9 +290,9 @@ impl RuntimePersistenceComponent {
         path: &Path,
         batch: &TranscriptAppendBatch,
     ) -> bool {
-        self.budget_completion_appends
-            .iter()
-            .any(|receipt| &receipt.root == root && receipt.path == path && &receipt.batch == batch)
+        self.completion_appends.iter().any(|receipt| {
+            receipt.root.as_ref() == Some(root) && receipt.path == path && &receipt.batch == batch
+        })
     }
 
     /// Ordinary joined-child receipts have no checked-source witness. Their
@@ -301,7 +302,7 @@ impl RuntimePersistenceComponent {
         path: &Path,
         batch: &TranscriptAppendBatch,
     ) -> bool {
-        self.budget_completion_appends.iter().any(|receipt| {
+        self.completion_appends.iter().any(|receipt| {
             receipt.source.is_none() && receipt.path == path && &receipt.batch == batch
         })
     }
@@ -314,23 +315,25 @@ impl RuntimePersistenceComponent {
             .iter()
             .filter_map(RuntimeBookkeepingCandidate::required_terminal_archive_root)
             .chain(
-                self.budget_completion_appends
+                self.completion_appends
                     .iter()
-                    .map(|receipt| &receipt.root),
+                    .filter_map(|receipt| receipt.root.as_ref()),
             )
     }
 
     /// Called after the exact checked append has an accepted queue owner.
-    pub(crate) fn retain_budget_completion_append(
+    pub(crate) fn retain_completion_append(
         &mut self,
-        root: (String, String),
+        root: Option<(String, String)>,
         source: Option<RuntimeCompletionCheckedSource>,
+        store: AgentTranscriptStore,
         path: PathBuf,
         batch: TranscriptAppendBatch,
     ) {
-        self.budget_completion_appends.push(BudgetCompletionAppend {
+        self.completion_appends.push(CompletionAppend {
             root,
             source,
+            store,
             path,
             batch,
         });
@@ -496,9 +499,13 @@ impl RuntimePersistenceComponent {
         &mut self,
         path: &Path,
         batch: &TranscriptAppendBatch,
+        store: &AgentTranscriptStore,
     ) {
-        self.budget_completion_appends.retain(|receipt| {
-            if receipt.path == path && receipt.batch == *batch {
+        self.completion_appends.retain(|receipt| {
+            if receipt.path == path
+                && receipt.store.shares_handle_identity(store)
+                && receipt.batch.shares_ordinary_proposal(batch)
+            {
                 if let Some(source) = &receipt.source {
                     source.observe_append_settlement();
                 }
@@ -510,9 +517,10 @@ impl RuntimePersistenceComponent {
         self.bookkeeping_candidates.retain(|candidate| {
             let settled = candidate
                 .terminal_append_proposal()
-                .is_some_and(|(store, proposal)| {
-                    proposal == batch
-                        && store
+                .is_some_and(|(owner, proposal)| {
+                    proposal.shares_ordinary_proposal(batch)
+                        && owner.shares_handle_identity(store)
+                        && owner
                             .transcript_path(batch.conversation_id())
                             .is_ok_and(|owned| owned == path)
                 });
@@ -528,12 +536,16 @@ impl RuntimePersistenceComponent {
     pub(super) fn cancel_unissued_terminal_bookkeeping(&mut self, cid: &str) {
         // The caller has already discarded explicitly rolled-back queued work.
         // Issued appends, including refused writes, remain in the in-flight owner.
-        let mut receipts = std::mem::take(&mut self.budget_completion_appends);
+        let mut receipts = std::mem::take(&mut self.completion_appends);
         receipts.retain(|receipt| {
             receipt.batch.conversation_id() != cid
-                || self.pending_transcript_proposal_matches(&receipt.path, &receipt.batch)
+                || self.pending_checked_transcript_matches(
+                    &receipt.store,
+                    &receipt.path,
+                    &receipt.batch,
+                )
         });
-        self.budget_completion_appends = receipts;
+        self.completion_appends = receipts;
         let removable = self
             .bookkeeping_candidates
             .iter()
