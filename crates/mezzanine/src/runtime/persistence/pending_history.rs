@@ -260,23 +260,6 @@ impl RuntimePersistenceComponent {
             })
     }
 
-    /// Value-based compatibility query; not authority for a checked live retry.
-    pub(super) fn pending_transcript_proposal_matches(
-        &self,
-        path: &Path,
-        batch: &TranscriptAppendBatch,
-    ) -> bool {
-        self.in_flight_transcript_entries
-            .values()
-            .flatten()
-            .any(|owned| owned.path == path && owned.batch == *batch)
-            || self.queued_transcript_effects.iter().any(|effect| {
-                matches!(effect,
-                RuntimeSideEffect::PersistTranscriptEntries { path: owner_path, batch: owner, .. }
-                    if owner_path == path && owner == batch)
-            })
-    }
-
     /// Captures canonical metadata from the exact same original-target queues
     /// as raw bookkeeping, retaining original values before asynchronous work.
     pub(crate) fn pending_transcript_context_at_path(

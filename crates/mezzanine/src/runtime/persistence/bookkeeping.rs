@@ -473,16 +473,24 @@ impl RuntimePersistenceComponent {
         &mut self,
         path: &std::path::Path,
         batch: &crate::storage::transcript::TranscriptAppendBatch,
+        issued_store: Option<&AgentTranscriptStore>,
         error: &str,
     ) {
         for candidate in &mut self.bookkeeping_candidates {
+            let checked = candidate.checked_source.is_some();
             if candidate
                 .terminal_append_proposal()
                 .is_some_and(|(store, proposal)| {
-                    proposal == batch
-                        && store
-                            .transcript_path(batch.conversation_id())
-                            .is_ok_and(|owned| owned == path)
+                    store
+                        .transcript_path(batch.conversation_id())
+                        .is_ok_and(|owned| owned == path)
+                        && match issued_store {
+                            Some(issued) => {
+                                store.shares_handle_identity(issued)
+                                    && proposal.shares_ordinary_proposal(batch)
+                            }
+                            None => !checked && proposal == batch,
+                        }
                 })
             {
                 candidate.failure.get_or_insert_with(|| {
@@ -553,9 +561,9 @@ impl RuntimePersistenceComponent {
             .filter_map(|(index, candidate)| {
                 let (store, batch) = candidate.terminal_append_proposal()?;
                 (batch.conversation_id() == cid
-                    && store
-                        .transcript_path(cid)
-                        .is_ok_and(|path| !self.pending_transcript_proposal_matches(&path, batch)))
+                    && store.transcript_path(cid).is_ok_and(|path| {
+                        !self.pending_checked_transcript_matches(store, &path, batch)
+                    }))
                 .then_some(index)
             })
             .collect::<Vec<_>>();

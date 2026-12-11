@@ -265,8 +265,12 @@ impl RuntimeSessionService {
                 // the worker-owned rows for checked logical replay; only a
                 // verified completion can retire their visibility.
                 if !retryable {
-                    self.persistence
-                        .fail_terminal_bookkeeping_append(&path, &entries, &error);
+                    self.persistence.fail_terminal_bookkeeping_append(
+                        &path,
+                        &entries,
+                        transcript_store,
+                        &error,
+                    );
                 }
                 self.persistence
                     .invalidate_transcript_admission_at_path(&path, &conversation_id);
