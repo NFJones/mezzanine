@@ -411,11 +411,18 @@ async fn async_control_prompt_disk_trust_revocation_rejects_late_history() {
     }
 }
 
-/// An overlay edit alone does not advance the actor's config generation.
+/// Disk-only changes do not advance the actor's config generation.
 #[tokio::test(flavor = "current_thread")]
 async fn async_control_prompt_disk_overlay_change_rejects_late_history() {
-    for snapshots in [false, true] {
-        qualify_prompt_history_worker(true, snapshots, HeldPromptChange::DiskOverlay).await;
+    for (before, after) in [(Some(700), Some(900)), (None, Some(900)), (Some(700), None)] {
+        for snapshots in [false, true] {
+            qualify_prompt_history_worker(
+                true,
+                snapshots,
+                HeldPromptChange::DiskOverlay { before, after },
+            )
+            .await;
+        }
     }
 }
 
@@ -425,7 +432,22 @@ enum HeldPromptChange {
     StopAndRebind,
     Config,
     TrustRevocation,
-    DiskOverlay,
+    DiskOverlay {
+        before: Option<u32>,
+        after: Option<u32>,
+    },
+}
+
+fn write_held_prompt_overlay(project: &std::path::Path, lines: u32) {
+    std::fs::create_dir_all(project.join(".mezzanine")).unwrap();
+    std::fs::write(
+        project.join(".mezzanine/config.toml"),
+        format!(
+            "version = {}\n[history]\nlines = {lines}\n",
+            crate::config::CURRENT_CONFIG_SCHEMA_VERSION
+        ),
+    )
+    .unwrap();
 }
 
 /// Diagnostic timing only: there is no wall-clock performance threshold.
@@ -493,21 +515,17 @@ async fn qualify_prompt_history_worker_with_archive(
         .unwrap();
     let trust_fixture = matches!(
         change,
-        HeldPromptChange::TrustRevocation | HeldPromptChange::DiskOverlay
+        HeldPromptChange::TrustRevocation | HeldPromptChange::DiskOverlay { .. }
     )
     .then(|| {
         let project = transcript_root.join("project");
         std::fs::create_dir_all(project.join(".git")).unwrap();
-        if change == HeldPromptChange::DiskOverlay {
-            std::fs::create_dir(project.join(".mezzanine")).unwrap();
-            std::fs::write(
-                project.join(".mezzanine/config.toml"),
-                format!(
-                    "version = {}\n[history]\nlines = 700\n",
-                    crate::config::CURRENT_CONFIG_SCHEMA_VERSION
-                ),
-            )
-            .unwrap();
+        if let HeldPromptChange::DiskOverlay {
+            before: Some(lines),
+            ..
+        } = change
+        {
+            write_held_prompt_overlay(&project, lines);
         }
         let path = transcript_root.join("trust.json");
         let mut trusted = ProjectTrustStore::default();
@@ -858,16 +876,13 @@ async fn qualify_prompt_history_worker_with_archive(
                 let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
                 assert_eq!(parsed["result"]["applied"], true, "{body}");
                 mutation.connection
-            } else if change == HeldPromptChange::DiskOverlay {
+            } else if let HeldPromptChange::DiskOverlay { after, .. } = change {
                 let (project, _, _) = trust_fixture.as_ref().unwrap();
-                std::fs::write(
-                    project.join(".mezzanine/config.toml"),
-                    format!(
-                        "version = {}\n[history]\nlines = 900\n",
-                        crate::config::CURRENT_CONFIG_SCHEMA_VERSION
-                    ),
-                )
-                .unwrap();
+                if let Some(lines) = after {
+                    write_held_prompt_overlay(project, lines);
+                } else {
+                    std::fs::remove_file(project.join(".mezzanine/config.toml")).unwrap();
+                }
                 original.connection.clone()
             } else if let Some((project, path, trusted)) = &trust_fixture {
                 let mut revoked = trusted.clone();
