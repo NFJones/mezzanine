@@ -175,6 +175,28 @@ impl AgentTranscriptStore {
     /// Callers exposing IDs or acknowledging raw source explicitly require the
     /// marker after the database is durable; interrupted marker writes retry it.
     pub(super) fn open_row_origins_locked(&self, conversation: &str) -> Result<Connection> {
+        self.open_row_origins_impl(conversation, false)
+            .map(|(connection, _)| connection)
+    }
+
+    /// Retains the selected file across accounting and receipt retirement.
+    /// This observes pathname selection; it does not bind SQLite's VFS I/O.
+    pub(super) fn open_row_origins_with_selection_locked(
+        &self,
+        conversation: &str,
+    ) -> Result<(Connection, fs::File)> {
+        let (connection, selected) = self.open_row_origins_impl(conversation, true)?;
+        let selected = selected.ok_or_else(|| {
+            TranscriptStoreError::invalid_state("row origins selection was not retained")
+        })?;
+        Ok((connection, selected))
+    }
+
+    fn open_row_origins_impl(
+        &self,
+        conversation: &str,
+        retain_selection: bool,
+    ) -> Result<(Connection, Option<fs::File>)> {
         let directory = self.row_origins_directory_locked(conversation)?;
         let path = directory.join(FILE_NAME);
         let published = if !path.exists() {
@@ -269,13 +291,29 @@ impl AgentTranscriptStore {
         } else {
             None
         };
+        let selected = if retain_selection && published.is_none() {
+            let file = fs::File::from(
+                rustix::fs::open(
+                    &path,
+                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(std::io::Error::from)?,
+            );
+            check_initialized_row_origins_name(&path, &file)?;
+            Some(file)
+        } else {
+            None
+        };
         let connection = Connection::open_with_flags(
             &path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        if let Some((parent, staging)) = published {
-            check_row_origins_directory(&directory, &parent)?;
-            check_initialized_row_origins_name(&path, &staging)?;
+        if let Some((parent, staging)) = &published {
+            check_row_origins_directory(&directory, parent)?;
+            check_initialized_row_origins_name(&path, staging)?;
+        } else if let Some(file) = &selected {
+            check_initialized_row_origins_name(&path, file)?;
         }
         let version: u32 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if !matches!(version, 1..=5) {
@@ -327,7 +365,12 @@ impl AgentTranscriptStore {
             |row| row.get(0),
         )?;
         ContextBlockOccurrenceId::for_legacy_archive_row(&namespace, 1, 0)?;
-        Ok(connection)
+        let selected = if retain_selection {
+            selected.or_else(|| published.map(|(_, staging)| staging))
+        } else {
+            None
+        };
+        Ok((connection, selected))
     }
 
     /// Resolves only the checked logical window. Unmapped rows use the durable

@@ -20,6 +20,12 @@ impl AgentTranscriptStore {
     /// Ordinary lock/recovery validation accepts v1 without changing its bytes.
     fn open_row_costs_locked(&self, conversation: &str) -> Result<Connection> {
         let mut connection = self.open_row_origins_locked(conversation)?;
+        Self::ensure_row_cost_schema(&mut connection)?;
+        Ok(connection)
+    }
+
+    /// Prepares the already selected connection for access to row costs.
+    pub(crate) fn ensure_row_cost_schema(connection: &mut Connection) -> Result<()> {
         let version: u32 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version == 1 {
             let transaction = connection.transaction()?;
@@ -29,7 +35,7 @@ impl AgentTranscriptStore {
             )?;
             transaction.commit()?;
         }
-        Ok(connection)
+        Ok(())
     }
 
     /// Loads only selected occurrence records. This validates format and origin,
@@ -43,6 +49,14 @@ impl AgentTranscriptStore {
             return Ok(BTreeMap::new());
         }
         let connection = self.open_row_costs_locked(conversation)?;
+        Self::read_row_costs(&connection, origins)
+    }
+
+    /// Reads costs from the caller's selected connection or transaction.
+    pub(crate) fn read_row_costs(
+        connection: &Connection,
+        origins: &TranscriptRowOrigins,
+    ) -> Result<TranscriptRowRecords> {
         let mut select =
             connection.prepare_cached("SELECT record FROM row_costs WHERE origin=?1")?;
         let mut records = BTreeMap::new();

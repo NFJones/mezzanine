@@ -12,7 +12,6 @@ use super::{
 use crate::OrdinaryAppendFailureStage as Stage;
 use mez_agent::{ContextBlockOccurrenceId, TranscriptEntry};
 use rusqlite::{OptionalExtension, params};
-use rustix::fs::{Mode, OFlags, open};
 use std::os::unix::fs::MetadataExt;
 use std::{collections::BTreeMap, fs::File, path::PathBuf};
 
@@ -39,21 +38,6 @@ struct PlacementSelection {
 }
 
 impl PlacementSelection {
-    fn observe(path: PathBuf) -> Result<Self> {
-        let file = open(
-            &path,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(std::io::Error::from)?;
-        let selection = Self {
-            path,
-            file: File::from(file),
-        };
-        selection.check()?;
-        Ok(selection)
-    }
-
     fn check(&self) -> Result<()> {
         let changed = || {
             TranscriptStoreError::conflict("transcript placement changed during ordinary append")
@@ -327,15 +311,17 @@ impl AgentTranscriptStore {
         source: &crate::store::ReconciledRawTranscript,
     ) -> Result<PlacementSelection> {
         self.check_reconciled_raw_source_locked(batch.conversation_id(), source)?;
-        let existing =
-            self.transcript_row_records_locked(batch.conversation_id(), accounting.origins())?;
-        let placement = PlacementSelection::observe(
-            self.session_dir_path(batch.conversation_id())?
-                .join("row-origins.sqlite3"),
-        )?;
-        let mut connection = self.open_row_origins_locked(batch.conversation_id())?;
+        let path = self
+            .session_dir_path(batch.conversation_id())?
+            .join("row-origins.sqlite3");
+        let (mut connection, file) =
+            self.open_row_origins_with_selection_locked(batch.conversation_id())?;
+        let placement = PlacementSelection { path, file };
+        placement.check()?;
+        Self::ensure_row_cost_schema(&mut connection)?;
         placement.check()?;
         let transaction = connection.transaction()?;
+        let existing = Self::read_row_costs(&transaction, accounting.origins())?;
         for (sequence, origin) in accounting.origins() {
             transaction.execute(
                 "INSERT INTO origins VALUES (?1, ?2) ON CONFLICT(sequence) DO NOTHING",
