@@ -235,7 +235,32 @@ impl RuntimePendingTranscriptContext {
 }
 
 impl RuntimePersistenceComponent {
-    /// Retry must retain the same complete actual proposal at its original path.
+    /// A live checked retry is a clone of the original store and immutable
+    /// proposal. Content-equal durable records do not establish that provenance.
+    pub(super) fn pending_checked_transcript_matches(
+        &self,
+        store: &crate::storage::transcript::AgentTranscriptStore,
+        path: &Path,
+        batch: &TranscriptAppendBatch,
+    ) -> bool {
+        self.in_flight_transcript_entries
+            .values()
+            .flatten()
+            .any(|owned| {
+                owned.path == path
+                    && owned.store.shares_handle_identity(store)
+                    && owned.batch.shares_ordinary_proposal(batch)
+            })
+            || self.queued_transcript_effects.iter().any(|effect| {
+                matches!(effect,
+                    RuntimeSideEffect::PersistTranscriptEntries {
+                        store: owner_store, path: owner_path, batch: owner,
+                    } if owner_path == path && owner_store.shares_handle_identity(store)
+                        && owner.shares_ordinary_proposal(batch))
+            })
+    }
+
+    /// Value-based compatibility query; not authority for a checked live retry.
     pub(super) fn pending_transcript_proposal_matches(
         &self,
         path: &Path,
@@ -244,7 +269,7 @@ impl RuntimePersistenceComponent {
         self.in_flight_transcript_entries
             .values()
             .flatten()
-            .any(|(owner_path, owner)| owner_path == path && owner == batch)
+            .any(|owned| owned.path == path && owned.batch == *batch)
             || self.queued_transcript_effects.iter().any(|effect| {
                 matches!(effect,
                 RuntimeSideEffect::PersistTranscriptEntries { path: owner_path, batch: owner, .. }
@@ -265,9 +290,9 @@ impl RuntimePersistenceComponent {
         };
         for ((owner, _), batches) in &self.in_flight_transcript_entries {
             if owner == cid {
-                for (owned_path, batch) in batches {
-                    if owned_path == path {
-                        context.include_ordinary(batch)?;
+                for owned in batches {
+                    if owned.path == path {
+                        context.include_ordinary(&owned.batch)?;
                     }
                 }
             }

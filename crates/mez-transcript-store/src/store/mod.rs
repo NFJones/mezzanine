@@ -910,6 +910,7 @@ impl AgentTranscriptStore {
     /// Creates a store under the standard config-root agent-session directory.
     pub fn under_config_root(config_root: impl Into<PathBuf>) -> Self {
         Self {
+            handle_identity: Arc::new(()),
             root: config_root.into().join("agent-sessions"),
             saved_session_retention: default_saved_session_retention_policy(),
             presentation_compaction_threshold: PRESENTATION_CLEAR_TAIL_COMPACT_BYTES,
@@ -1000,6 +1001,7 @@ impl AgentTranscriptStore {
     #[cfg(any(test, feature = "test-support"))]
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
+            handle_identity: Arc::new(()),
             root: root.into(),
             saved_session_retention: default_saved_session_retention_policy(),
             presentation_compaction_threshold: PRESENTATION_CLEAR_TAIL_COMPACT_BYTES,
@@ -1263,6 +1265,13 @@ impl AgentTranscriptStore {
     /// match destinations independently of retention and compaction settings.
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Tests live handle provenance without I/O. A separately opened store at
+    /// the same path does not share this identity. It is not physical path or
+    /// descriptor evidence and must not be used to infer disjoint storage.
+    pub fn shares_handle_identity(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.handle_identity, &other.handle_identity)
     }
 
     /// Initializes and validates the rebuildable saved-conversation catalog.

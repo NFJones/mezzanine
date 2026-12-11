@@ -21,6 +21,27 @@ fn batch(cid: &str) -> TranscriptAppendBatch {
     TranscriptAppendBatch::owned_rows(rows).unwrap()
 }
 
+/// Live ownership and persisted value equality answer different questions.
+#[test]
+fn ordinary_append_live_identity_survives_only_original_clones() {
+    let store = AgentTranscriptStore::new("append-identity");
+    let reopened = AgentTranscriptStore::new(store.root());
+    assert_eq!(store, reopened);
+    assert!(store.shares_handle_identity(&store.clone()));
+    assert!(!store.shares_handle_identity(&reopened));
+
+    let original = batch("append-identity");
+    let raw = TranscriptAppendBatch::rows(original.entries().to_vec()).unwrap();
+    let reconstructed = raw
+        .clone()
+        .with_row_accounting(original.row_accounting().unwrap().clone())
+        .unwrap();
+    assert_eq!(original, reconstructed);
+    assert!(original.shares_ordinary_proposal(&original.clone()));
+    assert!(!original.shares_ordinary_proposal(&reconstructed));
+    assert!(!raw.shares_ordinary_proposal(&raw.clone()));
+}
+
 /// Receipt checks must validate the whole unsealed prefix without decoding it
 /// twice to verify the exact overlap. Measure both short and longer archives.
 #[test]

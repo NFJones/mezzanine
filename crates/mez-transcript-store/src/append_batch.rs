@@ -215,6 +215,16 @@ impl TranscriptAppendBatch {
         self.row_accounting.as_deref()
     }
 
+    /// Tests whether two live ordinary batches retain the same accounting
+    /// allocation. Cloning the batch preserves the allocation; reconstructing
+    /// an equal value from a durable receipt does not. This is not a disk ACK.
+    pub fn shares_ordinary_proposal(&self, other: &Self) -> bool {
+        self.row_accounting
+            .as_ref()
+            .zip(other.row_accounting.as_ref())
+            .is_some_and(|(left, right)| std::sync::Arc::ptr_eq(left, right))
+    }
+
     /// Borrows the exact initial raw record proposal without resampling storage.
     pub fn initial_row_accounting(&self) -> Option<&super::InitialTranscriptRowAccounting> {
         self.initial_row_accounting.as_deref()

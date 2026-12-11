@@ -506,7 +506,9 @@ impl RuntimePersistenceComponent {
                 .iter()
                 .any(|((owner, _), batches)| {
                     owner == conversation_id
-                        && batches.iter().any(|(_, batch)| !batch.entries().is_empty())
+                        && batches
+                            .iter()
+                            .any(|owned| !owned.batch.entries().is_empty())
                 })
             || self
                 .queued_transcript_effects
@@ -542,7 +544,7 @@ impl RuntimePersistenceComponent {
         self.in_flight_transcript_entries
             .iter()
             .filter(move |((owner, _), _)| owner == conversation_id)
-            .flat_map(|(_, batches)| batches.iter().flat_map(|(_, batch)| batch.entries()))
+            .flat_map(|(_, batches)| batches.iter().flat_map(|owned| owned.batch.entries()))
             .chain(
                 self.queued_transcript_effects
                     .iter()
@@ -700,14 +702,18 @@ impl RuntimePersistenceComponent {
                     },
                 );
             }
-            if let RuntimeSideEffect::PersistTranscriptEntries { batch, path, .. } = effect
+            if let RuntimeSideEffect::PersistTranscriptEntries { store, batch, path } = effect
                 && let Some(first) = batch.entries().first()
             {
                 let batches = self
                     .in_flight_transcript_entries
                     .entry((first.conversation_id.clone(), first.sequence))
                     .or_default();
-                batches.push((path.clone(), batch.clone()));
+                batches.push(super::InFlightTranscriptBatch {
+                    store: store.clone(),
+                    path: path.clone(),
+                    batch: batch.clone(),
+                });
             }
         }
         effects
@@ -727,7 +733,7 @@ impl RuntimePersistenceComponent {
             .is_some_and(|batches| {
                 batches
                     .iter()
-                    .any(|(owner_path, batch)| owner_path == path && batch == entries)
+                    .any(|owned| owned.path == path && owned.batch == *entries)
             })
     }
 
@@ -749,7 +755,7 @@ impl RuntimePersistenceComponent {
         if let Some(batches) = self.in_flight_transcript_entries.get_mut(&key) {
             if let Some(position) = batches
                 .iter()
-                .position(|(owner_path, batch)| owner_path == path && batch == entries)
+                .position(|owned| owned.path == path && owned.batch == *entries)
             {
                 batches.remove(position);
             }

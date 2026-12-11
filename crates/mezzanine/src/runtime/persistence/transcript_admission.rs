@@ -125,8 +125,8 @@ impl RuntimePersistenceComponent {
         }
         let mut rows = BTreeMap::new();
         for ((owner, _), batches) in &self.in_flight_transcript_entries {
-            for (owned_path, batch) in batches {
-                if owned_path != path {
+            for owned in batches {
+                if owned.path != path {
                     continue;
                 }
                 if owner != conversation_id {
@@ -134,7 +134,7 @@ impl RuntimePersistenceComponent {
                         "original transcript in-flight owner changed",
                     ));
                 }
-                insert(&mut rows, batch.entries(), conversation_id)?;
+                insert(&mut rows, owned.batch.entries(), conversation_id)?;
             }
         }
         for effect in &self.queued_transcript_effects {
@@ -162,8 +162,8 @@ impl RuntimePersistenceComponent {
     }
 
     /// Validates new completion allocation before any reservation/queue mutation.
-    /// False means identical rows already have an actual pending owner, not a
-    /// manufactured transport acknowledgement or disk-durability statement.
+    /// False means the original store and proposal already have a pending owner,
+    /// not a transport acknowledgement or disk-durability statement.
     pub(crate) fn queue_checked_completion_transcript(
         &mut self,
         effect: RuntimeSideEffect,
@@ -221,11 +221,11 @@ impl RuntimePersistenceComponent {
             }
         }
         if already_owned == entries.len() {
-            return if self.pending_transcript_proposal_matches(path, batch) {
+            return if self.pending_checked_transcript_matches(store, path, batch) {
                 Ok(false)
             } else {
                 Err(MezError::conflict(
-                    "equal pending rows belong to a different append proposal",
+                    "equal pending rows belong to a different live store or append proposal",
                 ))
             };
         }
@@ -459,9 +459,9 @@ impl RuntimePersistenceComponent {
             if owner != conversation_id {
                 continue;
             }
-            for (path, entries) in batches {
-                if let Some(last) = entries.entries().last() {
-                    let frontier = active_paths.entry(path.clone()).or_insert(0);
+            for owned in batches {
+                if let Some(last) = owned.batch.entries().last() {
+                    let frontier = active_paths.entry(owned.path.clone()).or_insert(0);
                     *frontier = (*frontier).max(last.sequence);
                 }
             }
@@ -642,9 +642,9 @@ mod tests {
         assert_eq!(cancelled.committed_through, 0);
     }
 
-    /// Identical pending MAX bytes dedup without a successor; conflicting bytes
-    /// reject before mutation. Confirmed MAX remains explicitly exhausted even
-    /// after cancellation, while the legacy CID cursor still saturates to MAX.
+    /// Exact pending MAX clones dedup without a successor. Equal substitutes
+    /// and conflicting bytes reject without moving the frontier. Confirmed MAX
+    /// stays exhausted after cancellation, even with the legacy MAX cursor.
     #[test]
     fn transcript_admission_checked_max_dedup_conflict_and_exhaustion_are_distinct() {
         let mut owner = RuntimePersistenceComponent::default();
@@ -655,16 +655,47 @@ mod tests {
             "last row",
         )])
         .unwrap();
+        let reopened = AgentTranscriptStore::new(store.root());
+        let reconstructed =
+            crate::storage::transcript::TranscriptAppendBatch::rows(entries.entries().to_vec())
+                .unwrap()
+                .with_row_accounting(entries.row_accounting().unwrap().clone())
+                .unwrap();
+        assert_eq!(store, reopened);
+        assert_eq!(entries, reconstructed);
         assert!(
             owner
                 .queue_checked_completion_transcript(effect(&store, entries.clone()))
                 .unwrap()
         );
-        assert!(
-            !owner
-                .queue_checked_completion_transcript(effect(&store, entries.clone()))
-                .unwrap()
-        );
+        let stamp = owner.capture_transcript_admission_stamp(&path, "archive-owner");
+        for in_flight in [false, true] {
+            if in_flight {
+                assert_eq!(owner.take_transcript_effects().len(), 1);
+            }
+            assert!(
+                !owner
+                    .queue_checked_completion_transcript(effect(&store, entries.clone()))
+                    .unwrap()
+            );
+            for substitute in [
+                effect(&reopened, entries.clone()),
+                effect(&store, reconstructed.clone()),
+            ] {
+                assert!(
+                    owner
+                        .queue_checked_completion_transcript(substitute)
+                        .is_err()
+                );
+            }
+            assert!(owner.transcript_admission_matches(&stamp));
+            assert_eq!(
+                owner
+                    .transcript_admission_committed_through(&stamp)
+                    .unwrap(),
+                0
+            );
+        }
         assert!(
             owner
                 .queue_checked_completion_transcript(effect(
@@ -677,13 +708,12 @@ mod tests {
                 ))
                 .is_err()
         );
-        let stamp = owner.capture_transcript_admission_stamp(&path, "archive-owner");
         assert_eq!(stamp.next, RuntimeTranscriptNextSequence::Exhausted);
         assert_eq!(
             owner.legacy_deferred_transcript_next_sequence("archive-owner"),
             Some(u64::MAX)
         );
-        assert_eq!(owner.take_transcript_effects().len(), 1);
+        assert!(owner.take_transcript_effects().is_empty());
         assert!(owner.settle_transcript_write_at_path("archive-owner", u64::MAX, &path, &entries));
         owner.cancel_queued_transcript_entries_for_conversation("archive-owner");
         let committed = owner.capture_transcript_admission_stamp(&path, "archive-owner");

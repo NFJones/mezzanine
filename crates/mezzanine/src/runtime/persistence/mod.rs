@@ -49,11 +49,13 @@ pub(crate) use static_presentation::{
 mod steering;
 mod stores;
 
-/// One worker-owned transcript append awaiting exact-path settlement.
-type InFlightTranscriptBatch = (
-    std::path::PathBuf,
-    crate::storage::transcript::TranscriptAppendBatch,
-);
+/// One worker-owned transcript append with its original live store retained.
+#[derive(Debug)]
+struct InFlightTranscriptBatch {
+    store: AgentTranscriptStore,
+    path: std::path::PathBuf,
+    batch: crate::storage::transcript::TranscriptAppendBatch,
+}
 
 /// Actor-issued ownership of one append, before worker-side coalescing.
 #[derive(Debug)]
