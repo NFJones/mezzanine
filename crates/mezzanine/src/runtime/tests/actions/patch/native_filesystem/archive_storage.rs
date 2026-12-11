@@ -51,6 +51,30 @@ pub(super) async fn persist(actor: &ActorFixture) {
     assert_eq!(report.failed, 0);
 }
 
+/// Uses the actual writer and diverts its first successful transcript callback.
+async fn write_archive_with_lost_callback(
+    actor: &ActorFixture,
+) -> crate::runtime::PersistenceEvent {
+    use crate::host::async_runtime::{
+        WithheldPersistenceAck, run_persistence_with_withheld_ack_for_tests,
+    };
+    let (send, lost) = tokio::sync::oneshot::channel();
+    let report = run_persistence_with_withheld_ack_for_tests(
+        &actor.handle,
+        AsyncRuntimeSideEffectServiceConfig {
+            max_polls: 2,
+            drain_limit: 64,
+            idle_interval: Duration::from_millis(1),
+        },
+        WithheldPersistenceAck::Transcript,
+        send,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.failed, 0);
+    lost.await.unwrap()
+}
+
 /// Saved logical admission cannot substitute for physical rows or observed join.
 /// The real writer unblocks the original root-held verifier; a lookalike producer
 /// with identical attempt labels cannot register that source. Lost storage replies
@@ -181,24 +205,7 @@ async fn native_filesystem_physical_archive_requires_real_writer_and_root_join()
 
     // Let the original physical writer commit and retire its disk receipt,
     // but keep the real callback outside the actor until recovery requeues it.
-    use crate::host::async_runtime::{
-        WithheldPersistenceAck, run_persistence_with_withheld_ack_for_tests,
-    };
-    let (send, lost) = tokio::sync::oneshot::channel();
-    let report = run_persistence_with_withheld_ack_for_tests(
-        &actor.handle,
-        AsyncRuntimeSideEffectServiceConfig {
-            max_polls: 2,
-            drain_limit: 64,
-            idle_interval: Duration::from_millis(1),
-        },
-        WithheldPersistenceAck::Transcript,
-        send,
-    )
-    .await
-    .unwrap();
-    assert_eq!(report.failed, 0);
-    let lost = lost.await.unwrap();
+    let lost = write_archive_with_lost_callback(&actor).await;
     assert!(
         matches!(&lost, PersistenceEvent::TranscriptClaim { outcome, .. }
         if matches!(outcome.as_ref(), PersistenceEvent::TranscriptCompleted { path: target, bytes, .. }
@@ -389,13 +396,19 @@ async fn native_filesystem_physical_archive_mismatch_is_retained_locally() {
 /// Its failure is not a verifier result, a disk ACK, or permission to retry.
 #[tokio::test(flavor = "current_thread")]
 async fn native_filesystem_writer_overlap_refusal_retains_original_owner() {
-    qualify_native_filesystem_writer_overlap(false, false).await;
+    qualify_native_filesystem_writer_overlap(PriorWrite::None, false).await;
 }
 
 /// A later refusal before RAW reconciliation cannot erase an earlier partial write.
 #[tokio::test(flavor = "current_thread")]
 async fn native_filesystem_writer_overlap_after_partial_write_is_not_local_refusal() {
-    qualify_native_filesystem_writer_overlap(true, false).await;
+    qualify_native_filesystem_writer_overlap(PriorWrite::ObservedPartial, false).await;
+}
+
+/// A lost callback adds RAW uncertainty but cannot supply a first writer error.
+#[tokio::test(flavor = "current_thread")]
+async fn native_filesystem_writer_overlap_after_lost_callback_is_not_local_refusal() {
+    qualify_native_filesystem_writer_overlap(PriorWrite::UnobservedCommit, false).await;
 }
 
 /// A persistent writer fault stops redispatch without releasing the original
@@ -467,10 +480,17 @@ async fn native_filesystem_writer_exhaustion_preserves_original_owner() {
 /// escalating it. A new conversation remains fenced by the active binding.
 #[tokio::test(flavor = "current_thread")]
 async fn native_filesystem_writer_overlap_refusal_stays_local_on_stop() {
-    qualify_native_filesystem_writer_overlap(false, true).await;
+    qualify_native_filesystem_writer_overlap(PriorWrite::None, true).await;
 }
 
-async fn qualify_native_filesystem_writer_overlap(prior_partial_write: bool, stop_and_new: bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PriorWrite {
+    None,
+    ObservedPartial,
+    UnobservedCommit,
+}
+
+async fn qualify_native_filesystem_writer_overlap(prior_write: PriorWrite, stop_and_new: bool) {
     use crate::host::async_runtime::native_filesystem::JoinedFilesystemSettlement;
 
     let mut fixture = Fixture::with_transcript_store("archive");
@@ -505,7 +525,7 @@ async fn qualify_native_filesystem_writer_overlap(prior_partial_write: bool, sto
     let mut rows = read_archive_bytes_if_present(&path)
         .map_or_else(Vec::new, |_| store.inspect(&conversation).unwrap());
     let prefix_len = rows.len();
-    if prior_partial_write {
+    if prior_write == PriorWrite::ObservedPartial {
         store.fail_transcript_append_attempts(1);
         store.fail_transcript_append_after_first();
         let report = run_async_persistence_side_effect_service(
@@ -527,6 +547,15 @@ async fn qualify_native_filesystem_writer_overlap(prior_partial_write: bool, sto
         assert_eq!(store.pending_append_receipts().unwrap(), pending);
     }
     rows.extend(pending[0].iter().cloned());
+    let expected_receipts = if prior_write == PriorWrite::UnobservedCommit {
+        let _lost = write_archive_with_lost_callback(&actor).await;
+        assert_eq!(store.inspect(&conversation).unwrap(), rows);
+        assert!(store.pending_append_receipts().unwrap().is_empty());
+        assert_eq!(actor.handle.recover_claimed_transcripts().await.unwrap(), 1);
+        Vec::new()
+    } else {
+        pending
+    };
     rows[prefix_len].created_at_unix_seconds ^= 1;
     let changed = rows
         .iter()
@@ -582,12 +611,12 @@ async fn qualify_native_filesystem_writer_overlap(prior_partial_write: bool, sto
             );
         }
         let result = observe_joined_filesystem_settlement(&actor.handle, &producer).await;
-        let error = match (prior_partial_write, result) {
+        let error = match (prior_write != PriorWrite::None, result) {
             (false, Ok(JoinedFilesystemSettlement::RetainedArchiveAppendRefusal(error)))
             | (true, Err(error)) => error,
             _ => panic!("unexpected joined writer settlement disposition"),
         };
-        if prior_partial_write {
+        if prior_write == PriorWrite::ObservedPartial {
             let message = error.message();
             let first = message
                 .find("injected consecutive transcript append failure")
@@ -609,7 +638,7 @@ async fn qualify_native_filesystem_writer_overlap(prior_partial_write: bool, sto
     }
     assert!(!receipt.observed().unwrap().unwrap());
     assert!(producer.transfer_acknowledgement().unwrap().is_none());
-    assert_eq!(store.pending_append_receipts().unwrap(), pending);
+    assert_eq!(store.pending_append_receipts().unwrap(), expected_receipts);
     assert_eq!(fs::read(path).unwrap(), changed.as_bytes());
     assert_eq!(actor.handle.recover_claimed_transcripts().await.unwrap(), 0);
     let fixture = actor.finish().await;
@@ -623,7 +652,7 @@ async fn qualify_native_filesystem_writer_overlap(prior_partial_write: bool, sto
     }
     assert_eq!(
         fixture.service.completion_admission_is_inhibited(),
-        prior_partial_write
+        prior_write != PriorWrite::None
     );
     assert!(
         fixture
