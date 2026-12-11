@@ -29,6 +29,11 @@ fn fix_issues_parallel_builtin_is_discoverable_and_loadable() {
     assert!(summary.description.contains("isolated worktrees"));
     for contract in [
         "Act as the coordinator, not the primary implementer.",
+        "Use the plan in the issue body; do not write a second plan",
+        "not a review trigger",
+        "all blocking findings in one verdict",
+        "Repair all applicable findings together",
+        "submit the updated candidate once",
         "`role: worker`, `lifetime: persistent`, `size: medium`",
         "`role: explorer`, `lifetime: persistent`, `size: large`",
         "exact base and head commits",

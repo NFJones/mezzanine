@@ -5,13 +5,19 @@ description: Use when recent findings should be turned into mez issue tracker en
 
 Review all recent findings and relevant evidence available in the current task context before drafting issues. Group related findings into the smallest useful set of issues.
 
-Query the mez issue tracker for obvious duplicates before adding new issues.
+Query the mez issue tracker for obvious duplicates before adding new issues. Group work by independently verifiable outcome, not by file or implementation step. Batch independent filings; separate dependent filings only when they need an id from an earlier result.
 
 Use the local issue-tracker MAAP actions directly when they are available in the current action surface: `issue_add` creates an issue, `issue_query` searches existing issues, `issue_update` refreshes issue metadata such as dependencies, and `issue_delete` removes an issue record.
 
-If the current action surface does not include issue actions, request the `issues` capability before proceeding. Do not guess at shell or MCP substitutes for local mez issue-tracker work.
+If issue actions are unavailable, report the missing action rather than negotiating capabilities or guessing shell or MCP substitutes.
 
-Create concise issue titles. In each issue body, capture enough context for a future agent to complete the work without rereading the original transcript: the observed symptom or desired follow-up, impacted area, current-turn evidence or source, reproduction steps or trigger when known, a full implementation plan, relevant constraints and validation expectations, and any context needed to avoid redundant rediscovery. Do not create an issue from a vague memory of a finding; if the current context does not contain concrete evidence, first inspect or ask for the missing evidence instead of filing a low-context issue.
+## Write the implementation handoff in the issue body
+
+The filer owns the plan. Write for a smaller model that will have the issue and repository, not the conversation. Inspect the relevant owners, existing patterns and tests before filing. Size the plan to the work: a local fix may need only a few sentences, but a ready issue must not leave design or integration to a second planning pass.
+
+- **Outcome and evidence:** Give the observed and intended behavior, source or repro/trigger when known, acceptance criteria, and scope boundaries. Do not invent facts.
+- **Implementation plan:** Name the owning paths/symbols and affected contracts. Give ordered changes from entry point through integration, including necessary test and doc changes. State actual constraints and hard prerequisites. Distinguish required behavior from a suggested technique; prefer the simplest compatible repository pattern.
+- **Verification:** For each outcome, identify a feasible check and expected result (including relevant failure cases). Name required gates or known verification limits. A smaller model should be able to locate the work, execute it and recognize completion without reconstructing the design.
 
 ## Completion readiness
 

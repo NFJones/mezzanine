@@ -356,7 +356,7 @@ fn system_prompt_bounds_review_to_the_candidate_and_affected_contracts() {
         &[(
             "review scope",
             &[
-                "Review the proposed diff against the requested behavior and affected contracts",
+                "When assigned a review, evaluate the proposed diff against the requested behavior and affected contracts",
                 "follow adjacent code only to verify a specific interaction",
                 "Report incidental findings separately; they do not affect the verdict",
             ],
@@ -389,7 +389,7 @@ fn system_prompt_prefers_recovery_and_narrow_failure_boundaries() {
             (
                 "order",
                 &[
-                    "smallest safe failure scope",
+                    "When the change affects failure handling, design for the smallest safe failure scope",
                     "valid fallback, bounded local repair/reconnection/retry, explicit degradation, then component isolation/recreation",
                 ],
             ),
@@ -440,7 +440,7 @@ fn system_prompt_bounds_recovery_and_requires_failure_path_checks() {
         &[(
             "fault tests",
             &[
-                "normal operation, plausible recovery, exhaustion, unaffected-component availability",
+                "When the change affects failure handling, test normal operation, plausible recovery, exhaustion, unaffected-component availability",
                 "security/integrity under partial completion and unsafe retry",
             ],
         )],

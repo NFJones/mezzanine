@@ -27,17 +27,17 @@ Keep dispatch rolling beyond the initial cohort. Whenever an implementer's issue
 
 Create a unique branch and worktree per assigned issue from the latest integrated main-branch commit. Use collision-free paths within allowed write scopes. Assign each worker its absolute worktree path and require all repository commands and edits to target that worktree, with its applicable repository instructions. No worker may edit another worker's worktree or the main integration checkout.
 
-Mark selected open issues `in-progress` before dispatch. Send the issue details, dependencies, relevant existing changes, worktree and branch, base commit, ownership boundaries, validation requirements, and coordinator identity. Workers return concise notes; the coordinator maintains issue notes covering the problem, fix surface, checklist, validation, review, and integration status.
+Mark selected open issues `in-progress` before dispatch. Send the issue body (including its implementation plan and acceptance checks), dependencies, relevant existing changes, worktree and branch, base commit, ownership boundaries and coordinator identity. Keep the assignment ledger, but write issue notes only for a material decision, blocker, handoff or closure; do not duplicate the plan or log each edit.
 
 ## Implementation and independent review
 
-Require each worker to inspect the relevant code, tests, docs, and contracts; make a concrete plan; implement the complete fix; add focused regression coverage when feasible; and run required validation in its worktree. Keep commits limited to the assigned issue. Report unrelated defects to the coordinator for separate issue creation without abandoning the active issue.
+Use the plan in the issue body; do not write a second plan. Inspect the named owners and contracts to understand the steps, choose routine details from local patterns, and escalate material unresolved scope or safety decisions to the coordinator. Implement the whole issue, including integration, coverage and required docs, then run required worktree validation. A patch, commit or passing unit test is not a review trigger. If required verification is blocked, report the blocker rather than requesting review. Keep commits scoped and report material unrelated defects separately.
 
-Each implementation agent must itself spawn and own one reusable review subagent with `role: explorer`, `lifetime: persistent`, `size: large`, and `reasoning_effort: high`. Give it a review-only objective: no implementation, edits, issue management, merges, or delegation. Discover its identity with `list_agents` and reuse it for repairs and later issues.
+On first need, each implementation agent spawns and owns one reusable review subagent with `role: explorer`, `lifetime: persistent`, `size: large`, and `reasoning_effort: high`. Give it a review-only objective: no implementation, edits, issue management, merges, or delegation. Discover its identity with `list_agents` and reuse it for repairs and later issues.
 
 After implementation and validation, the worker sends its reviewer an MMP assignment containing issue id, intended behavior, worktree, exact base and head commits, diff scope, and validation evidence. Require a substantive MMP reply to that worker containing issue id, reviewed head commit, verdict (`pass` or `changes-requested`), severity-ordered findings with locations, and validation gaps. Correlate replies to assignments when message ids are available. Queued delivery, local prose, and task-status notifications are not review completion.
 
-The worker evaluates findings, repairs applicable problems, reruns validation, and requests review of the updated commit from the same reviewer. Reject stale or mismatched verdicts. Review must pass for the exact proposed changes before requesting integration.
+Request all blocking findings in one verdict, tied to the issue criteria or an affected contract; unrelated observations do not block. Repair all applicable findings together, rerun affected validation, and submit the updated candidate once to the same reviewer. Reject stale or mismatched verdicts. Review must pass for the exact proposed changes before requesting integration.
 
 ## Integration barrier
 

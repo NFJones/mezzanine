@@ -892,6 +892,12 @@ mod tests {
     /// Checks the working and review boundaries in both representations.
     fn assert_fix_issues_scope_contract(text: &str) {
         for contract in [
+            "Use the plan in the issue body; do not write a second plan",
+            "not a review trigger",
+            "all blocking findings in one verdict",
+            "Repair all applicable findings together",
+            "submit the updated candidate once",
+            "material decision, blocker, handoff or closure",
             "before expanding the plan",
             "exact candidate diff or base/head reference",
             "exclude unrelated dirty changes",
@@ -986,6 +992,12 @@ mod tests {
         assert_eq!(managed.summary.source, SkillSource::User);
         for text in [&builtin.text, &managed.text] {
             for requirement in [
+                "The filer owns the plan",
+                "Write for a smaller model",
+                "Name the owning paths/symbols and affected contracts",
+                "Give ordered changes from entry point through integration",
+                "identify a feasible check and expected result",
+                "Batch independent filings",
                 "Every filed issue must have a clear objective",
                 "observable acceptance criteria",
                 "workable to completion by an agent",
@@ -1086,11 +1098,7 @@ mod tests {
             fs::read_to_string(user_root.join("skills/add-issues/SKILL.md")).unwrap();
         assert!(add_issues_text.contains("mez_managed_version:"));
         assert!(add_issues_text.contains("name: add-issues"));
-        assert!(add_issues_text.contains("future agent to complete the work"));
-        assert!(add_issues_text.contains("current-turn evidence or source"));
-        assert!(add_issues_text.contains("a full implementation plan"));
-        assert!(add_issues_text.contains("relevant constraints and validation expectations"));
-        assert!(add_issues_text.contains("Do not create an issue from a vague memory"));
+        assert_eq!(add_issues_text, managed_builtin_skill_text("add-issues"));
         let project_text =
             fs::read_to_string(project_root.join(".mezzanine/skills/add-doc/SKILL.md")).unwrap();
         assert!(project_text.contains("Project skill must remain untouched."));
@@ -1304,27 +1312,12 @@ mod tests {
         assert!(
             add_issues_document
                 .text
-                .contains("future agent to complete the work")
-        );
-        assert!(
-            add_issues_document
-                .text
-                .contains("a full implementation plan")
-        );
-        assert!(
-            add_issues_document
-                .text
-                .contains("relevant constraints and validation expectations")
-        );
-        assert!(
-            add_issues_document
-                .text
                 .contains("Use the local issue-tracker MAAP actions directly")
         );
         assert!(
             add_issues_document
                 .text
-                .contains("request the `issues` capability before proceeding")
+                .contains("If issue actions are unavailable, report the missing action")
         );
         assert!(add_issues_document.text.contains(
             "add the prerequisite issue first with an empty or already-known `depends_on` list"
@@ -1361,61 +1354,23 @@ mod tests {
         assert!(
             fix_issues_document
                 .text
-                .contains("Query `in-progress` issues first, then `open` issues")
+                .contains("batch these native queries at each selection boundary")
         );
         assert!(
             fix_issues_document
                 .text
                 .contains("in-progress issues related to uncommitted changes")
         );
-        assert!(
-            fix_issues_document
-                .text
-                .contains("validation steps and results")
-        );
-        assert!(
-            fix_issues_document
-                .text
-                .contains("Provision exactly one reusable review subagent")
-        );
-        assert!(
-            fix_issues_document
-                .text
-                .contains("The review subagent must always use a large model")
-        );
-        assert!(
-            fix_issues_document
-                .text
-                .contains("send it one review assignment via MMP `send_message`")
-        );
-        assert!(
-            fix_issues_document
-                .text
-                .contains("The reviewer must return its verdict to the requesting main agent via MMP `send_message`")
-        );
-        assert!(
-            fix_issues_document
-                .text
-                .contains("A successful send only means the assignment was queued")
-        );
-        assert!(
-            fix_issues_document.text.contains(
-                "correlated to the assignment when an assignment message id is available"
-            )
-        );
-        assert!(
-            fix_issues_document
-                .text
-                .contains("only while that required substantive reviewer MMP reply is outstanding")
-        );
-        assert!(fix_issues_document.text.contains(
-            "Runtime task-status notifications are not substitutes for reviewer messages"
-        ));
-        assert!(
-            fix_issues_document
-                .text
-                .contains("close the persistent review agent before producing the final report")
-        );
+        for contract in [
+            "On first need, spawn one persistent `explorer` (`size: large`, `reasoning_effort: high`)",
+            "one MMP `send_message` per complete candidate",
+            "sends the main agent a correlated MMP reply",
+            "task-status notifications are not verdicts",
+            "only while a substantive reply is outstanding",
+            "close the reviewer if provisioned",
+        ] {
+            assert!(fix_issues_document.text.contains(contract), "{contract}");
+        }
         let reference_document =
             load_skill_document(catalog.get(BUILTIN_MEZ_REFERENCE_SKILL_NAME).unwrap()).unwrap();
         assert!(reference_document.text.contains("name: mez-reference"));

@@ -177,7 +177,11 @@ $create-skill Create a user skill for read-only release-checklist reviews.
 ```
 
 For issue filing, `$add-issues` requires a clear objective, bounded scope,
-observable completion criteria, and a plan an agent can work to completion.
+observable completion criteria, and an executable plan in the issue body. The
+filer identifies the owning paths, ordered changes, constraints, and checks
+with expected outcomes so a smaller model can implement without the transcript
+or another design pass. Independent issues can be filed in one batch; a new
+dependent issue waits for its prerequisite's real ID.
 Concrete findings may still be filed when decisions, information, access, or
 external dependencies remain unresolved, but the agent must mark those issues
 **Needs user clarification**, explain the blockers, and ask you specific
@@ -186,7 +190,13 @@ objective, plan, prerequisites, and acceptance criteria; filing alone does not
 make an unresolved issue ready for implementation.
 
 For issue work, `$fix-issues` keeps implementation in the main agent with an
-independent reviewer. The built-in `$fix-issues-parallel` instead coordinates
+independent reviewer. A named issue is worked on its own. Implementers inspect
+the named code to understand the filed plan, not to write another one. They
+request review only after completing and validating the whole candidate. The
+reviewer returns all blocking findings together; the implementer fixes them
+together and resubmits until the exact final candidate passes. Tracker notes
+capture material decisions, blockers, handoffs and closure, not every edit.
+The built-in `$fix-issues-parallel` uses the same review cadence and coordinates
 medium implementation agents in isolated worktrees, each with a large independent
 reviewer. Its coordinator serializes integration and validates the main branch
 before resolving an issue, reassigning its worker, or cleaning up its worktree.

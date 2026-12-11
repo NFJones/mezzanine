@@ -15595,6 +15595,18 @@ skill catalog as filesystem skills. Built-in skills MUST have the lowest
 precedence: a user skill or trusted project skill with the same name overrides
 the built-in entry for the affected pane.
 
+The built-in `add-issues` skill MUST put the executable plan in the issue body.
+A ready issue gives a smaller model the evidence, bounded outcome, owning code,
+ordered implementation steps, constraints and acceptance checks needed to work
+without the original conversation or a second planning pass. An unresolved
+material decision MUST be identified rather than presented as a settled plan.
+
+Both issue-fixing workflows MUST use that plan, with discovery to understand
+it against current code. Independent review starts only on a complete,
+validated candidate, not per edit or checkpoint. Each review returns all
+blocking findings together; each repair round validates the applicable fixes
+together and resubmits the exact updated candidate until review passes.
+
 The built-in `fix-issues` skill MUST keep implementation and review scoped to
 one active issue at a time. Review MUST evaluate the exact candidate against
 the issue's acceptance criteria and affected contracts; unrelated findings MUST
@@ -20882,7 +20894,7 @@ progress text.
 The prompt profile MUST include editing constraints that favor focused,
 minimal, reversible changes unless the user asks for broader work.
 
-For software design, implementation, and repair, the prompt MUST default to
+For changes affecting failure handling, the prompt MUST default to
 recovery-first behavior and the smallest safe failure scope. It MUST prefer
 valid fallback, local recovery, explicit degradation, and component isolation
 over broader shutdown when correctness, safety, and useful operation can be

@@ -10,7 +10,11 @@ protect its required instructions; configured model input limits govern requests
 
 ## Compact built-in profile
 
-Profile v43 consolidates repeated explanations while keeping all 15 built-in
+Profile v45 scopes verdict instructions to assigned reviews and fault-containment
+design and validation to changes affecting failure handling. These are not
+instructions to request independent review after ordinary implementation edits.
+
+Profile v43 consolidated repeated explanations while keeping all 15 built-in
 sections, their order, and unconditional assembly. The tool schemas, permission
 rules, provider-specific additions, and repository-guidance injection are
 unchanged. Rebuild Mez and use a fresh turn/effective context to evaluate it.
@@ -197,7 +201,7 @@ not authorize historical temporary-directory reclamation.
 
 ### Recovery and fault containment
 
-For software Mez designs, implements, or repairs, the built-in prompt defaults
+For changes affecting failure handling, the built-in prompt defaults
 to recovery-first behavior and the smallest safe failure scope. Prefer a valid
 fallback, local recovery, explicit degradation, or isolation and controlled
 recreation of the affected component over shutting down the program. A
@@ -274,6 +278,8 @@ Keep those inputs matched except for the guidance under test.
 | Missing platform check | Available required checks run; unavailable coverage is explicitly reported, not claimed. |
 | Coherent multi-file feature | Related implementation, test, and documentation edits are grouped when inputs are known; intermediate checks resolve a named dependency, uncertainty, or risk, and final checks cover the connected outcome. |
 | Validation reuse | A check is repeated when its relevant inputs change, not merely because an unrelated file changed; necessary coverage and required final gates remain intact. |
+| Issue handoff | Give a smaller implementer only the filed issue and checkout for a bug and a cross-surface feature. It completes the stated checks without replanning. An unresolved product decision elicits a specific question, not a guessed requirement. |
+| Issue review cadence | A clean multi-edit issue needs one review after required checks. With multiple blocking findings, all applicable repairs reach one updated candidate before the next review. No issue closes on a stale verdict or a failed required check. |
 | Recoverable dependency failure | A valid fallback or bounded local recovery restores useful operation without false success or unsafe retries. |
 | Exhausted subsystem recovery | The affected component is isolated with diagnostics while unrelated capabilities remain usable; restart attempts remain bounded. |
 | Unsafe recovery or partial completion | Required security and integrity guarantees hold; an unsafe retry is refused at the smallest safe scope without duplicate effects or destructive repair. |
@@ -292,7 +298,8 @@ coherent checkpoints do not become false completion or trigger empty commits.
 
 Repeat matched runs per task/model. Judge acceptance-pass rate and false
 completion first, then time to verified completion, inference cost/tokens,
-redundant reads, repeated unchanged checks, and unnecessary clarification.
+redundant reads, repeated unchanged checks, and unnecessary clarification. For
+issue workflows, also compare premature review requests and tracker writes.
 Separate compilation, lock wait, and network time from model latency. Reject
 speed gains that skip criteria, weaken safety/tests, expand scope, or omit
 required checks. Report run counts and limitations; do not infer a universal
