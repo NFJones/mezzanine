@@ -238,6 +238,7 @@ impl RuntimeSessionService {
                 batch: entries,
                 path,
                 error,
+                evidence,
                 retryable,
             } => {
                 if !self.persistence.owns_transcript_write_at_path(
@@ -265,6 +266,7 @@ impl RuntimeSessionService {
                     "path": path.to_string_lossy(),
                     "state": "failed",
                     "error": error,
+                    "write_evidence": evidence.map(|evidence| format!("{evidence:?}")),
                     "retryable": retryable,
                 })
                 .to_string()
@@ -1079,6 +1081,7 @@ mod transcript_settlement_tests {
                 batch: batch.clone(),
                 path: path.clone(),
                 error: "uncertain write".to_string(),
+                evidence: None,
                 retryable: true,
             })
             .unwrap();
@@ -1149,6 +1152,7 @@ mod transcript_settlement_tests {
                 .unwrap(),
                 path: path.with_extension("wrong"),
                 error: "foreign destination".to_string(),
+                evidence: None,
                 retryable: false,
             })
             .unwrap();
@@ -1289,6 +1293,7 @@ mod transcript_settlement_tests {
                         .unwrap(),
                     path: std::path::PathBuf::from("/tmp/unowned-transcript"),
                     error: "late failure".to_string(),
+                    evidence: None,
                     retryable: true,
                 },)
                 .unwrap()

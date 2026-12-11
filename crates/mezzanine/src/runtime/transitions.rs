@@ -757,6 +757,22 @@ impl PresentationAppendFailureStage {
     }
 }
 
+/// Failure evidence for one dispatched ordinary append. Stages describe only
+/// those physical calls, not effects from any earlier dispatch of the claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranscriptWriteFailureEvidence {
+    /// Path or claim validation failed before entering the blocking worker.
+    NotDispatched,
+    /// The blocking worker did not return a result; effects are unknown.
+    JoinUncertain,
+    /// The store returned an error from each issued call. None denotes a stage
+    /// the store did not classify, not proof of an untouched archive.
+    Store {
+        first: Option<mez_transcript_store::OrdinaryAppendFailureStage>,
+        retry: Option<Option<mez_transcript_store::OrdinaryAppendFailureStage>>,
+    },
+}
+
 /// Event emitted by an async persistence worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PersistenceEvent {
@@ -809,6 +825,8 @@ pub enum PersistenceEvent {
         path: PathBuf,
         /// Human-readable write failure.
         error: String,
+        /// Observed worker stages, absent on legacy or synthetic callbacks.
+        evidence: Option<TranscriptWriteFailureEvidence>,
         /// Whether a later checked attempt may repair an uncertain write.
         retryable: bool,
     },

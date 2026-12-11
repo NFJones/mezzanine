@@ -112,6 +112,7 @@ fn runtime_peer_receive_defers_terminal_compaction_handoff_receipt() {
                             batch: entries.clone(),
                             path: path.clone(),
                             error: failure.to_string(),
+                            evidence: None,
                             retryable: crate::error::MezErrorKind::from(failure.kind())
                                 == crate::MezErrorKind::Io,
                         }

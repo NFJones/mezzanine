@@ -29,8 +29,8 @@ use crate::integrations::hooks::{
     HookExecutionPlan, ProgramHookLaunchOutcome, execute_offered_program_hook,
 };
 use crate::runtime::{
-    MAX_CONCURRENT_PANE_STATUS_PROVIDERS, SessionArchiveOperation, apply_registry_update_async,
-    execute_pane_status_provider_launch,
+    MAX_CONCURRENT_PANE_STATUS_PROVIDERS, SessionArchiveOperation, TranscriptWriteFailureEvidence,
+    apply_registry_update_async, execute_pane_status_provider_launch,
     execute_runtime_status_pill_refresh_plan_with_cancellation,
 };
 use crate::security::audit::AuditRetentionPolicy;
@@ -1524,12 +1524,19 @@ where
                             )
                             .await
                         }
-                        (Some(_), Ok(_)) => Err(MezError::invalid_args(
-                            "ordinary transcript write target changed",
+                        (Some(_), Ok(_)) => Err((
+                            MezError::invalid_args("ordinary transcript write target changed"),
+                            TranscriptWriteFailureEvidence::NotDispatched,
                         )),
-                        (Some(_), Err(error)) => Err(MezError::from(error)),
-                        (None, _) => Err(MezError::invalid_state(
-                            "transcript worker received an unclaimed append",
+                        (Some(_), Err(error)) => Err((
+                            MezError::from(error),
+                            TranscriptWriteFailureEvidence::NotDispatched,
+                        )),
+                        (None, _) => Err((
+                            MezError::invalid_state(
+                                "transcript worker received an unclaimed append",
+                            ),
+                            TranscriptWriteFailureEvidence::NotDispatched,
                         )),
                     };
                     match result {
@@ -1553,7 +1560,7 @@ where
                             }
                             batch.push(RuntimeEvent::Persistence(event));
                         }
-                        Err(error) => {
+                        Err((error, evidence)) => {
                             report.failed = report.failed.saturating_add(1);
                             let retryable = !matches!(
                                 error.kind(),
@@ -1570,6 +1577,7 @@ where
                                         batch: append,
                                         path,
                                         error: error.message().to_string(),
+                                        evidence: Some(evidence),
                                         retryable,
                                     }),
                                 },
@@ -2747,29 +2755,42 @@ async fn persist_transcript_batch_with_generation(
     batch: crate::storage::transcript::TranscriptAppendBatch,
     generation: u64,
     reservation: std::sync::Arc<()>,
-) -> Result<usize> {
+) -> std::result::Result<usize, (MezError, TranscriptWriteFailureEvidence)> {
     tokio::task::spawn_blocking(move || {
         let _reservation = reservation;
-        let result = match store.commit_accounted_transcript_batch(&batch, generation) {
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    mez_transcript_store::TranscriptStoreErrorKind::Conflict
-                        | mez_transcript_store::TranscriptStoreErrorKind::InvalidArgs
-                ) =>
-            {
-                Err(error)
-            }
-            // An uncertain prefix is reconciled against the same original
-            // receipt under the mutation lease, never regenerated from rows.
-            Err(_) => store.commit_accounted_transcript_batch(&batch, generation),
-            result => result,
+        let first_error = match store.commit_accounted_transcript_batch(&batch, generation) {
+            Ok(bytes) => return Ok(bytes),
+            Err(error) => error,
         };
-        result.map_err(MezError::from)
+        let first = first_error.ordinary_append_stage();
+        if matches!(
+            first_error.kind(),
+            mez_transcript_store::TranscriptStoreErrorKind::Conflict
+                | mez_transcript_store::TranscriptStoreErrorKind::InvalidArgs
+        ) {
+            return Err((
+                MezError::from(first_error),
+                TranscriptWriteFailureEvidence::Store { first, retry: None },
+            ));
+        }
+        // Reconcile under the existing original receipt. Keep the first stage:
+        // the retry can stop earlier even though the first call changed rows.
+        store
+            .commit_accounted_transcript_batch(&batch, generation)
+            .map_err(|error| {
+                let retry = Some(error.ordinary_append_stage());
+                (
+                    MezError::from(error),
+                    TranscriptWriteFailureEvidence::Store { first, retry },
+                )
+            })
     })
     .await
     .map_err(|error| {
-        MezError::invalid_state(format!("transcript batch worker join failed: {error}"))
+        (
+            MezError::invalid_state(format!("transcript batch worker join failed: {error}")),
+            TranscriptWriteFailureEvidence::JoinUncertain,
+        )
     })?
 }
 

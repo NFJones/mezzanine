@@ -126,6 +126,83 @@ async fn async_actor_ordinary_batch_preserves_identity_through_worker_and_cold_c
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A worker dispatch can make two store calls against one receipt. The actor
+/// must observe both failure stages without retiring that receipt.
+#[tokio::test(flavor = "current_thread")]
+async fn async_actor_ordinary_write_observes_both_failure_stages() {
+    use mez_agent::transcript::{TranscriptEntry, TranscriptRole};
+
+    let root = std::env::temp_dir().join(format!("mez-append-stages-{}", rand::random::<u128>()));
+    let store = AgentTranscriptStore::new(&root);
+    let row = TranscriptEntry {
+        conversation_id: "failure-stages".into(),
+        sequence: 1,
+        created_at_unix_seconds: 1,
+        role: TranscriptRole::Assistant,
+        turn_id: "turn-1".into(),
+        agent_id: "agent-%1".into(),
+        pane_id: "%1".into(),
+        content: "original accepted row".into(),
+    };
+    let batch =
+        crate::storage::transcript::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+    let path = store.transcript_path(&row.conversation_id).unwrap();
+    let mut service = test_service_with_event_log();
+    service.queue_transcript_for_tests(RuntimeSideEffect::PersistTranscriptEntries {
+        store: store.clone(),
+        path: path.clone(),
+        batch,
+    });
+    let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
+        .build()
+        .unwrap();
+    let client = async {
+        wait_for_startup_transcript_receipts(&handle, &store, 1).await;
+        store.fail_transcript_append_attempts(1);
+        store.fail_transcript_append_after_first();
+        let report = run_async_persistence_side_effect_service(
+            &handle,
+            AsyncRuntimeSideEffectServiceConfig {
+                max_polls: 1,
+                drain_limit: 1,
+                idle_interval: Duration::from_millis(1),
+            },
+            |_, _| false,
+        )
+        .await;
+        handle.shutdown().await.unwrap();
+        report
+    };
+    let (report, exit) = tokio::join!(client, actor.run());
+    let persisted = store.inspect(&row.conversation_id).unwrap();
+    let receipts = store.pending_append_receipts().unwrap();
+    let observed = exit
+        .service
+        .event_log()
+        .unwrap()
+        .replay_for(&EventAudience::AllPrimaries)
+        .iter()
+        .filter_map(|event| serde_json::from_str::<serde_json::Value>(&event.payload).ok())
+        .filter(|event| event["target"] == "transcript" && event["state"] == "failed")
+        .collect::<Vec<_>>();
+    drop(exit);
+    drop(handle);
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+
+    let report = report.unwrap();
+    assert_eq!(report.failed, 1);
+    assert_eq!(report.completed, 0);
+    assert_eq!(report.applied_events, 1);
+    assert_eq!(persisted, vec![row.clone()]);
+    assert_eq!(receipts, vec![vec![row]]);
+    assert_eq!(observed.len(), 1);
+    assert_eq!(
+        observed[0]["write_evidence"],
+        "Store { first: Some(BeforeRawReconciliation), retry: Some(Some(RawReconciliation)) }"
+    );
+}
+
 /// Startup holds service-owned transcript work until its receipt has synced;
 /// a replacement store can recover it without a persistence worker drain.
 #[tokio::test(flavor = "current_thread")]
@@ -540,6 +617,7 @@ async fn async_actor_event_admission_journals_service_transcript_before_reply() 
                 batch: row_append.clone(),
                 path: store.transcript_path(&row.conversation_id).unwrap(),
                 error: "unclaimed".to_string(),
+                evidence: None,
                 retryable: true,
             },
         ));
@@ -1135,6 +1213,7 @@ async fn async_actor_recovers_unacknowledged_transcript_before_later_work() {
                 batch: row_append.clone(),
                 path: path.clone(),
                 error: "unclaimed failure".to_string(),
+                evidence: None,
                 retryable: true,
             },
         ));
@@ -1154,6 +1233,7 @@ async fn async_actor_recovers_unacknowledged_transcript_before_later_work() {
                 batch: row_append.clone(),
                 path: path.clone(),
                 error: "unclaimed permanent failure".to_string(),
+                evidence: None,
                 retryable: false,
             },
         ));
@@ -1211,6 +1291,7 @@ async fn async_actor_recovers_unacknowledged_transcript_before_later_work() {
                 batch: row_append.clone(),
                 path: path.with_extension("wrong"),
                 error: "foreign destination".to_string(),
+                evidence: None,
                 retryable: false,
             },
         ));
@@ -1607,6 +1688,7 @@ async fn async_actor_requeues_failed_transcript_before_later_work() {
                 batch: first_append.clone(),
                 path: path.clone(),
                 error: "transient".to_string(),
+                evidence: None,
                 retryable: true,
             },
         ));
@@ -1676,6 +1758,7 @@ async fn async_actor_does_not_requeue_permanent_transcript_failure() {
                     .unwrap(),
                 path,
                 error: "conflicting durable row".to_string(),
+                evidence: None,
                 retryable: false,
             },
         ));
@@ -1760,6 +1843,7 @@ async fn async_actor_permanent_failure_preserves_other_identical_claim() {
                     batch: row_append.clone(),
                     path: path.clone(),
                     error: "retryable write failure".to_string(),
+                    evidence: None,
                     retryable: true,
                 }),
             },
@@ -1825,6 +1909,7 @@ async fn async_actor_permanent_failure_preserves_other_identical_claim() {
                     batch: row_append.clone(),
                     path,
                     error: "permanent conflict".to_string(),
+                    evidence: None,
                     retryable: false,
                 }),
             },
@@ -1948,6 +2033,7 @@ async fn async_actor_mixed_transcript_failures_do_not_replay_permanent_claim() {
                     batch,
                     path: path.clone(),
                     error: "test failure".to_string(),
+                    evidence: None,
                     retryable,
                 })
             };
