@@ -254,6 +254,16 @@ impl AgentTranscriptStore {
             return Ok(TranscriptRowOrigins::new());
         }
         let connection = self.open_row_origins_locked(conversation)?;
+        self.read_indexed_row_origins(&connection, conversation, rows)
+    }
+
+    /// Verifies the selected row images on the caller's existing connection.
+    pub(crate) fn read_indexed_row_origins(
+        &self,
+        connection: &Connection,
+        conversation: &str,
+        rows: &[TranscriptEntry],
+    ) -> Result<TranscriptRowOrigins> {
         let version: u32 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version < 4 {
             return Ok(TranscriptRowOrigins::new());
@@ -264,7 +274,7 @@ impl AgentTranscriptStore {
                 return Err(invalid("foreign selected row"));
             }
             let digest = self.transcript_entry_revision(row)?;
-            if let Some((origin, expected)) = indexed_row(&connection, row.sequence)? {
+            if let Some((origin, expected)) = indexed_row(connection, row.sequence)? {
                 if super::authored_origin(row)?.is_some_and(|authored| authored != origin) {
                     return Err(invalid("indexed image changed its authored occurrence"));
                 }

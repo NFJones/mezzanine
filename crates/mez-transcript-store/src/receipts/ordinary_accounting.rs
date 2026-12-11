@@ -11,24 +11,33 @@ use super::{
 };
 use crate::OrdinaryAppendFailureStage as Stage;
 use mez_agent::{ContextBlockOccurrenceId, TranscriptEntry};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::os::unix::fs::MetadataExt;
 use std::{collections::BTreeMap, fs::File, path::PathBuf};
 
 type StoredReceipt = (PathBuf, AppendReceipt, Vec<TranscriptEntry>);
 type ReceiptRowClaims<'a> = BTreeMap<(&'a str, u64), &'a TranscriptEntry>;
 
-/// Original RAW source and observed placement identity for one accounted write.
-/// The placement descriptor prevents inode reuse during settlement. It does not
-/// bind SQLite's separate pathname and journal opens to this descriptor.
+/// Original RAW source and placement connection for one accounted write.
+/// The separate placement descriptor prevents inode reuse during settlement.
+/// It does not bind SQLite's VFS or journal I/O to a directory descriptor.
 pub(super) struct ReconciledOrdinaryAppend {
     pub(super) raw: crate::store::ReconciledRawTranscript,
+    connection: Connection,
     placement: PlacementSelection,
 }
 
 impl ReconciledOrdinaryAppend {
     pub(super) fn check_placement(&self) -> Result<()> {
         self.placement.check()
+    }
+
+    pub(super) fn verify_accounting(
+        &self,
+        store: &AgentTranscriptStore,
+        batch: &TranscriptAppendBatch,
+    ) -> Result<()> {
+        store.verify_ordinary_accounting_on_connection(batch, &self.connection)
     }
 }
 
@@ -138,6 +147,17 @@ impl AgentTranscriptStore {
             return Ok(BTreeMap::new());
         }
         let connection = self.open_row_origins_locked(cid)?;
+        let (placed, version) = Self::read_ordinary_placement(accounting, &connection)?;
+        if version >= 2 {
+            Self::read_row_costs(&connection, accounting.origins())?;
+        }
+        Ok(placed)
+    }
+
+    fn read_ordinary_placement(
+        accounting: &crate::TranscriptAppendAccounting,
+        connection: &Connection,
+    ) -> Result<(BTreeMap<u64, ContextBlockOccurrenceId>, u32)> {
         let version: u32 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         let (costs, inheritance): (bool, bool) = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='row_costs'), EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='initial_inheritance')",
@@ -192,10 +212,7 @@ impl AgentTranscriptStore {
                 placed.insert(*sequence, current);
             }
         }
-        if version >= 2 {
-            self.transcript_row_records_locked(cid, accounting.origins())?;
-        }
-        Ok(placed)
+        Ok((placed, version))
     }
 
     /// Rejects overlapping owners before a journal can create recovery rights.
@@ -291,13 +308,14 @@ impl AgentTranscriptStore {
                 })
             })
             .map_err(|error| error.at_ordinary_append_stage(Stage::RawReconciliation))?;
-        let placement = self
+        let (connection, placement) = self
             .publish_reconciled_ordinary_accounting_locked(batch, accounting, &source)
             .map_err(|error| error.at_ordinary_append_stage(Stage::RowAccounting))?;
         Ok((
             bytes,
             ReconciledOrdinaryAppend {
                 raw: source,
+                connection,
                 placement,
             },
         ))
@@ -309,7 +327,7 @@ impl AgentTranscriptStore {
         batch: &TranscriptAppendBatch,
         accounting: &crate::TranscriptAppendAccounting,
         source: &crate::store::ReconciledRawTranscript,
-    ) -> Result<PlacementSelection> {
+    ) -> Result<(Connection, PlacementSelection)> {
         self.check_reconciled_raw_source_locked(batch.conversation_id(), source)?;
         let path = self
             .session_dir_path(batch.conversation_id())?
@@ -344,7 +362,6 @@ impl AgentTranscriptStore {
         self.publish_row_digests_in_transaction(&transaction, batch)?;
         placement.check()?;
         transaction.commit()?;
-        drop(connection);
         placement.check()?;
         self.require_row_origins_for_reconciled_raw_locked(batch.conversation_id(), source)?;
         if batch.entries().iter().any(|entry| {
@@ -356,7 +373,32 @@ impl AgentTranscriptStore {
             self.validate_terminal_compaction_handoffs_locked(batch.conversation_id())?;
         }
         placement.check()?;
-        Ok(placement)
+        Ok((connection, placement))
+    }
+
+    /// Checks already-published accounting without resolving another database
+    /// name. The caller still checks that the original file remains selected.
+    fn verify_ordinary_accounting_on_connection(
+        &self,
+        batch: &TranscriptAppendBatch,
+        connection: &Connection,
+    ) -> Result<()> {
+        let accounting = batch.row_accounting().ok_or_else(|| {
+            TranscriptStoreError::invalid_state("reconciled append is missing row accounting")
+        })?;
+        accounting.validate(batch.entries())?;
+        let (placed, _) = Self::read_ordinary_placement(accounting, connection)?;
+        if placed != *accounting.origins()
+            || !self.row_origins_required_locked(batch.conversation_id())?
+        {
+            return Err(TranscriptStoreError::invalid_state(
+                "ordinary append occurrence publication is incomplete",
+            ));
+        }
+        let costs = Self::read_row_costs(connection, accounting.origins())?;
+        let images =
+            self.read_indexed_row_origins(connection, batch.conversation_id(), batch.entries())?;
+        Self::verify_ordinary_costs_and_images(batch, accounting, &costs, &images)
     }
 
     /// Requires original placement and available proposal costs before receipt
@@ -377,6 +419,17 @@ impl AgentTranscriptStore {
         }
         let costs =
             self.transcript_row_records_locked(batch.conversation_id(), accounting.origins())?;
+        let images =
+            self.available_indexed_row_origins_locked(batch.conversation_id(), batch.entries())?;
+        Self::verify_ordinary_costs_and_images(batch, accounting, &costs, &images)
+    }
+
+    fn verify_ordinary_costs_and_images(
+        batch: &TranscriptAppendBatch,
+        accounting: &crate::TranscriptAppendAccounting,
+        costs: &crate::row_origins::TranscriptRowRecords,
+        images: &crate::row_origins::TranscriptRowOrigins,
+    ) -> Result<()> {
         if accounting
             .records()
             .keys()
@@ -386,10 +439,7 @@ impl AgentTranscriptStore {
                 "ordinary append cost publication is incomplete",
             ));
         }
-        if self
-            .indexed_row_origins_locked(batch.conversation_id(), batch.entries())?
-            .is_some_and(|origins| origins != *accounting.origins())
-        {
+        if images.len() == batch.entries().len() && images != accounting.origins() {
             return Err(TranscriptStoreError::invalid_state(
                 "ordinary append fingerprint owner changed",
             ));

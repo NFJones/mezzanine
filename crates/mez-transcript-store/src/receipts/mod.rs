@@ -1522,10 +1522,12 @@ impl AgentTranscriptStore {
             }));
         }
         self.verify_initial_projection_committed_locked(batch)?;
-        self.verify_ordinary_accounting_committed_locked(batch)?;
         if let Some(source) = source {
+            source.verify_accounting(self, batch)?;
             self.check_reconciled_raw_source_locked(conversation_id, &source.raw)?;
             source.check_placement()?;
+        } else {
+            self.verify_ordinary_accounting_committed_locked(batch)?;
         }
         Ok(())
     }
