@@ -7552,6 +7552,11 @@ impl AgentTranscriptStore {
     /// Creates the private payload directory for row-origin state only under
     /// existing mutation ownership. No source transcript content is rewritten.
     pub(super) fn row_origins_directory_locked(&self, conversation_id: &str) -> Result<PathBuf> {
+        // Recovery and non-ordinary callers can reach the SQLite opener without
+        // passing through ordinary receipt admission. Check before mode repair.
+        super::row_origins::check_ordinary_placement_destination(
+            &self.session_dir_for(conversation_id)?,
+        )?;
         self.ensure_session_dir(conversation_id)
     }
 

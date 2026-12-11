@@ -1436,6 +1436,43 @@ fn accounted_receipt_refuses_hard_linked_placement_database() {
     assert_eq!(foreign_bytes, original_bytes);
 }
 
+/// The shared recovery opener must enforce placement ownership even when
+/// the caller did not pass through ordinary receipt preflight.
+#[cfg(unix)]
+#[test]
+fn conversation_recovery_refuses_aliased_placement_database() {
+    use std::os::unix::fs::symlink;
+
+    for hard_link in [false, true] {
+        let root = temp_root("recovery-placement-alias");
+        let store = AgentTranscriptStore::new(&root);
+        let lease = store.acquire_conversation_lock("conversation-a").unwrap();
+        drop(store.open_row_origins_locked("conversation-a").unwrap());
+        drop(lease);
+        let original = root.join("conversation-a/row-origins.sqlite3");
+        let before = fs::read(&original).unwrap();
+        let alias = root.join("conversation-b/row-origins.sqlite3");
+        fs::create_dir(alias.parent().unwrap()).unwrap();
+        if hard_link {
+            fs::hard_link(&original, &alias).unwrap();
+        } else {
+            symlink(&original, &alias).unwrap();
+        }
+
+        let refusal = store.acquire_conversation_lock("conversation-b");
+        let after = fs::read(&original).unwrap();
+        fs::remove_file(&alias).unwrap();
+        drop(store.acquire_conversation_lock("conversation-a").unwrap());
+        fs::remove_dir_all(root).unwrap();
+
+        assert_eq!(
+            refusal.unwrap_err().kind(),
+            crate::TranscriptStoreErrorKind::Conflict
+        );
+        assert_eq!(after, before);
+    }
+}
+
 /// A newly aliased SQLite companion must not advance the raw or receipt frontier.
 #[cfg(unix)]
 #[test]

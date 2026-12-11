@@ -124,9 +124,19 @@ fn check_row_origins_directory(path: &Path, directory: &fs::File) -> Result<()> 
 }
 
 /// Rejects pre-existing aliases before SQLite or its creation path opens them.
-/// Missing files are valid. The ordinary caller holds the conversation lease;
+/// Missing files are valid. The caller holds the conversation lease;
 /// this does not pin paths against out-of-band replacement.
 pub(super) fn check_ordinary_placement_destination(directory: &Path) -> Result<()> {
+    match fs::symlink_metadata(directory) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            return Err(TranscriptStoreError::conflict(
+                "transcript placement directory is not a real directory",
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
     for name in [FILE_NAME, STAGING_FILE_NAME] {
         for suffix in ["", "-journal", "-wal", "-shm"] {
             let path = directory.join(format!("{name}{suffix}"));
