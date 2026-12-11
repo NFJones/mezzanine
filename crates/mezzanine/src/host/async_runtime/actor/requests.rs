@@ -5037,15 +5037,26 @@ impl AsyncRuntimeSessionActor {
                 // in the same producer submission was rejected.
                 self.notify_side_effect_delivery();
                 // These producers have no error-bearing reply. Report only the
-                // stage and kind; neither storage paths nor payloads belong here.
-                if matches!(reply, TranscriptReceiptReply::Startup | TranscriptReceiptReply::Recovery(..))
-                    && let Some(error) = &failure
-                    && self.service.append_runtime_diagnostic_event(format!(
-                        r#"{{"kind":"transcript_receipt_admission_failed","error_kind":"{:?}"}}"#,
-                        error.kind(),
-                    )).is_ok()
+                // stage, kind and qualified mismatch; no storage paths or payloads.
+                if matches!(
+                    reply,
+                    TranscriptReceiptReply::Startup | TranscriptReceiptReply::Recovery(..)
+                ) && let Some(error) = &failure
                 {
-                    self.notify_event_delivery();
+                    let mut diagnostic = serde_json::json!({
+                        "kind": "transcript_receipt_admission_failed",
+                        "error_kind": format!("{:?}", error.kind()),
+                    });
+                    if error.is_verified_transcript_receipt_overlap_mismatch() {
+                        diagnostic["verified_overlap_mismatch"] = true.into();
+                    }
+                    if self
+                        .service
+                        .append_runtime_diagnostic_event(diagnostic.to_string())
+                        .is_ok()
+                    {
+                        self.notify_event_delivery();
+                    }
                 }
                 match reply {
                     TranscriptReceiptReply::Startup => {}

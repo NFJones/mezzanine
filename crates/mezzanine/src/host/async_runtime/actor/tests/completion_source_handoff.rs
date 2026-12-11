@@ -784,6 +784,119 @@ pub(super) async fn next_completion(actor: &mut AsyncRuntimeSessionActor) -> Asy
     .unwrap()
 }
 
+/// A real fresh receipt refusal retains typed evidence after dispatch validation,
+/// without publishing a receipt or releasing the original writer fence.
+#[tokio::test(flavor = "current_thread")]
+async fn fresh_receipt_overlap_reports_only_authenticated_worker_evidence() {
+    use crate::protocol::event::EventAudience;
+    use crate::storage::transcript::{AgentTranscriptStore, TranscriptAppendBatch};
+    use mez_agent::transcript::{TranscriptEntry, TranscriptRole};
+    use std::{fs, sync::Arc};
+
+    let root = FixtureRoot(std::env::temp_dir().join(format!(
+        "mez-receipt-overlap-{:032x}",
+        rand::random::<u128>()
+    )));
+    fs::create_dir(&root.0).unwrap();
+    let store = AgentTranscriptStore::new(&root.0);
+    let row = TranscriptEntry {
+        conversation_id: "receipt-overlap".into(),
+        sequence: 1,
+        created_at_unix_seconds: 1,
+        role: TranscriptRole::Tool,
+        turn_id: "turn-original".into(),
+        agent_id: "agent-%1".into(),
+        pane_id: "%1".into(),
+        content: "durable row".into(),
+    };
+    store.append_many(std::slice::from_ref(&row)).unwrap();
+    let path = store.transcript_path(&row.conversation_id).unwrap();
+    let before = fs::read(&path).unwrap();
+    let batch = TranscriptAppendBatch::owned_rows(vec![TranscriptEntry {
+        created_at_unix_seconds: 2,
+        ..row
+    }])
+    .unwrap();
+    let service = crate::test_support::runtime::RuntimeServiceFixture::new().build();
+    let (_handle, mut actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+    let previous_id = actor.side_effect_routes.next_transcript_claim_id();
+    actor
+        .side_effect_routes
+        .push_persistence(RuntimeSideEffect::PersistTranscriptEntries {
+            store: store.clone(),
+            path: path.clone(),
+            batch: batch.clone(),
+        });
+    let id = actor.side_effect_routes.next_transcript_claim_id();
+    assert!(
+        actor
+            .start_transcript_receipt_admission(previous_id, TranscriptReceiptReply::Startup)
+            .is_none()
+    );
+    let completion = next_completion(&mut actor).await;
+    let AsyncRuntimeRequest::CompleteTranscriptReceipts { results, .. } = &completion else {
+        panic!("expected real receipt worker completion");
+    };
+    let [(failed_id, Err(error))] = results.as_slice() else {
+        panic!("expected one failed receipt: {results:?}");
+    };
+    assert_eq!(*failed_id, id);
+    assert!(error.is_verified_transcript_receipt_overlap_mismatch());
+    assert!(!error.is_verified_transcript_prefix_mismatch());
+
+    let diagnostics = |actor: &AsyncRuntimeSessionActor| {
+        actor
+            .service
+            .event_log()
+            .unwrap()
+            .replay_for(&EventAudience::AllPrimaries)
+            .iter()
+            .filter_map(|event| serde_json::from_str::<serde_json::Value>(&event.payload).ok())
+            .filter(|event| event["kind"] == "transcript_receipt_admission_failed")
+            .collect::<Vec<_>>()
+    };
+    Box::pin(
+        actor.handle_request(AsyncRuntimeRequest::CompleteTranscriptReceipts {
+            results: results.clone(),
+            dispatch: Some(Arc::new(())),
+            reply: TranscriptReceiptReply::Startup,
+        }),
+    )
+    .await;
+    assert_eq!(
+        actor
+            .side_effect_routes
+            .held_transcript_receipt_for_tests(id, &path),
+        Some((&batch, false))
+    );
+    assert_eq!(
+        diagnostics(&actor),
+        [serde_json::json!({
+            "kind": "transcript_receipt_admission_failed",
+            "error_kind": "InvalidState",
+        })]
+    );
+
+    Box::pin(actor.handle_request(completion)).await;
+    assert_eq!(
+        actor
+            .side_effect_routes
+            .held_transcript_receipt_for_tests(id, &path),
+        Some((&batch, true))
+    );
+    assert_eq!(
+        diagnostics(&actor).last().unwrap(),
+        &serde_json::json!({
+            "kind": "transcript_receipt_admission_failed",
+            "error_kind": "Conflict",
+            "verified_overlap_mismatch": true,
+        })
+    );
+    assert!(actor.drain_persistence_claims(64).unwrap().is_empty());
+    assert!(store.pending_append_receipts().unwrap().is_empty());
+    assert_eq!(fs::read(path).unwrap(), before);
+}
+
 /// A completed MCP exchange must not be repeated to recover its archive receipt.
 #[test]
 fn ordinary_mcp_completion_recovers_original_archive_receipt() {
