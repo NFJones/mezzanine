@@ -153,6 +153,47 @@ fn indexed_replay_reuses_only_byte_matched_tail_rows() {
     }
 }
 
+/// A second conversation evicts a warm indexed tail even when both use the
+/// same archive frontier. Neither can reuse the other's decoded rows.
+#[test]
+fn indexed_replay_tail_cache_evicts_the_previous_conversation() {
+    let (fixture, template) = saved_raw();
+    let sibling = "indexed-tail-sibling";
+    fixture.store.fork(CID, sibling, 123).unwrap();
+    let mut first = template;
+    first.sequence = 4;
+    first.content = "original tail".into();
+    let second = mez_agent::TranscriptEntry {
+        conversation_id: sibling.into(),
+        content: "sibling tail".into(),
+        ..first.clone()
+    };
+    fixture.store.append(&first).unwrap();
+    fixture.store.append(&second).unwrap();
+
+    for (expected, expected_decodes) in [
+        (&first, 1),
+        (&first, 0),
+        (&second, 1),
+        (&second, 0),
+        (&first, 1),
+    ] {
+        let before = cursor::TAIL_ROW_DECODES.with(|count| count.get());
+        let snapshot = fixture
+            .store
+            .conversation_replay_snapshot(&expected.conversation_id, &[], |_| None)
+            .unwrap();
+        assert_eq!(
+            snapshot.view.committed.as_slice(),
+            std::slice::from_ref(expected)
+        );
+        assert_eq!(
+            cursor::TAIL_ROW_DECODES.with(|count| count.get()) - before,
+            expected_decodes
+        );
+    }
+}
+
 /// A verified, quiescent fixture image. Keep the generating fixture private
 /// and read-only after construction; each row opens a new store in a new root.
 pub(super) struct SavedRawPreimage {
