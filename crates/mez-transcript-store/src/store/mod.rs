@@ -959,6 +959,8 @@ impl AgentTranscriptStore {
             #[cfg(test)]
             receipt_settlement_scan_barrier: Arc::new(Mutex::new(None)),
             #[cfg(test)]
+            receipt_directory_creation_barrier: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
             receipt_publication_barrier: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             raw_extension_barrier: Arc::new(Mutex::new(None)),
@@ -1042,6 +1044,8 @@ impl AgentTranscriptStore {
             fail_compaction_epoch_write: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             receipt_settlement_scan_barrier: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            receipt_directory_creation_barrier: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             receipt_publication_barrier: Arc::new(Mutex::new(None)),
             #[cfg(test)]

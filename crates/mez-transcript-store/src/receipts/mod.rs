@@ -558,6 +558,129 @@ impl AgentTranscriptStore {
         self.root.join(".append-receipts")
     }
 
+    /// Opens an existing receipt directory or publishes a fully prepared one.
+    /// The single staging name contains no receipt data. A concurrent publisher
+    /// can finish preparing it, and a crash need not leave a new name per retry.
+    fn provision_append_receipt_directory(&self, root: &fs::File) -> Result<fs::File> {
+        use rustix::io::Errno;
+
+        const LIVE: &str = ".append-receipts";
+        const STAGING: &str = ".append-receipts.provisioning";
+        let open = |name| {
+            openat(
+                root,
+                name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+        };
+        let io = |error| TranscriptStoreError::from(std::io::Error::from(error));
+        let invalid = || {
+            TranscriptStoreError::invalid_state(
+                "transcript receipt directory is not a real directory",
+            )
+        };
+        let open_live = || match open(LIVE) {
+            Ok(file) => Ok(fs::File::from(file)),
+            Err(Errno::LOOP | Errno::NOTDIR) => Err(invalid()),
+            Err(error) => Err(io(error)),
+        };
+        let directory = match open_live() {
+            Ok(directory) => directory,
+            Err(error) if error.io_kind() == Some(std::io::ErrorKind::NotFound) => {
+                match mkdirat(root, STAGING, Mode::from_raw_mode(0o700)) {
+                    Ok(()) => {
+                        #[cfg(test)]
+                        {
+                            let barrier = self
+                                .receipt_directory_creation_barrier
+                                .lock()
+                                .unwrap()
+                                .take();
+                            if let Some(barrier) = barrier {
+                                barrier.observed.send(()).unwrap();
+                                barrier
+                                    .resume
+                                    .recv_timeout(std::time::Duration::from_secs(10))
+                                    .unwrap();
+                            }
+                        }
+                    }
+                    Err(Errno::EXIST) => {}
+                    Err(error) => return Err(io(error)),
+                }
+                let prepare = || -> Result<fs::File> {
+                    // The initial open may have missed a concurrent publication.
+                    // Recheck before attempting to recover the staging name.
+                    match open_live() {
+                        Ok(directory) => return Ok(directory),
+                        Err(error) if error.io_kind() == Some(std::io::ErrorKind::NotFound) => {}
+                        Err(error) => return Err(error),
+                    }
+                    let named = statat(root, STAGING, AtFlags::SYMLINK_NOFOLLOW).map_err(io)?;
+                    if FileType::from_raw_mode(named.st_mode) != FileType::Directory
+                        || named.st_uid != rustix::process::geteuid().as_raw()
+                        || named.st_mode & 0o077 != 0
+                    {
+                        return Err(invalid());
+                    }
+                    // As with initial directory creation elsewhere in this private
+                    // store, a restrictive umask may require mode repair before an
+                    // ordinary open. This check is not a lease against external edits.
+                    if named.st_mode & 0o700 != 0o700 {
+                        chmodat(root, STAGING, Mode::from_raw_mode(0o700), AtFlags::empty())
+                            .map_err(io)?;
+                    }
+                    let staged = fs::File::from(open(STAGING).map_err(io)?);
+                    let check_staged = || -> Result<()> {
+                        let current =
+                            statat(root, STAGING, AtFlags::SYMLINK_NOFOLLOW).map_err(io)?;
+                        if FileType::from_raw_mode(current.st_mode) != FileType::Directory
+                            || (current.st_dev, current.st_ino) != (named.st_dev, named.st_ino)
+                        {
+                            return Err(invalid());
+                        }
+                        Ok(())
+                    };
+                    let opened = fstat(&staged).map_err(io)?;
+                    if (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino)
+                        || opened.st_uid != named.st_uid
+                        || opened.st_mode & 0o777 != 0o700
+                    {
+                        return Err(invalid());
+                    }
+                    for entry in Dir::read_from(&staged).map_err(io)? {
+                        let entry = entry.map_err(io)?;
+                        if !matches!(entry.file_name().to_bytes(), b"." | b"..") {
+                            // A sibling may already be publishing receipts through this
+                            // descriptor; recognize that only if the staging name moved.
+                            check_staged()?;
+                            return Err(invalid());
+                        }
+                    }
+                    check_staged()?;
+                    renameat_with(root, STAGING, root, LIVE, RenameFlags::NOREPLACE).map_err(io)?;
+                    Ok(staged)
+                };
+                match prepare() {
+                    Ok(staged) => staged,
+                    Err(error)
+                        if matches!(
+                            error.io_kind(),
+                            Some(std::io::ErrorKind::NotFound | std::io::ErrorKind::AlreadyExists)
+                        ) =>
+                    {
+                        open_live()?
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
+        };
+        check_receipt_directory_selection(&self.append_receipt_directory(), &directory)?;
+        Ok(directory)
+    }
+
     /// Recheck the exact names relative to the selected inventory after the
     /// RAW scan. An occupied leaf (even if unreadable), changed directory or
     /// uncertain stat cannot prove absence. No receipt is opened or changed.
@@ -1146,67 +1269,11 @@ impl AgentTranscriptStore {
             .read(true)
             .custom_flags(libc::O_DIRECTORY)
             .open(&self.root)?;
-        let directory_name = ".append-receipts";
-        let created = if inventory_directory.is_some() {
-            false
-        } else {
-            match mkdirat(&root, directory_name, Mode::from_raw_mode(0o700)) {
-                Ok(()) => true,
-                Err(rustix::io::Errno::EXIST) => false,
-                Err(error) => return Err(std::io::Error::from(error).into()),
-            }
-        };
-        // A restrictive umask can remove read permission before we can open
-        // the new directory. Preserve owner mode repair at provisioning time.
-        // This name-based step is not a lease; receipt I/O starts only after
-        // the no-follow open and identity checks below.
-        let created_identity = if created {
-            let stat = statat(&root, directory_name, AtFlags::SYMLINK_NOFOLLOW)
-                .map_err(std::io::Error::from)?;
-            if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
-                return Err(TranscriptStoreError::invalid_state(
-                    "transcript receipt directory is not a real directory",
-                ));
-            }
-            if stat.st_mode & 0o700 != 0o700 {
-                chmodat(
-                    &root,
-                    directory_name,
-                    Mode::from_raw_mode(0o700),
-                    AtFlags::empty(),
-                )
-                .map_err(std::io::Error::from)?;
-            }
-            Some((stat.st_dev, stat.st_ino))
-        } else {
-            None
-        };
         let directory = if let Some(original) = inventory_directory {
             original.try_clone()?
         } else {
-            match openat(
-                &root,
-                directory_name,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            ) {
-                Ok(directory) => fs::File::from(directory),
-                Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
-                    return Err(TranscriptStoreError::invalid_state(
-                        "transcript receipt directory is not a real directory",
-                    ));
-                }
-                Err(error) => return Err(std::io::Error::from(error).into()),
-            }
+            self.provision_append_receipt_directory(&root)?
         };
-        if let Some(expected) = created_identity {
-            let opened = fstat(&directory).map_err(std::io::Error::from)?;
-            if (opened.st_dev, opened.st_ino) != expected {
-                return Err(TranscriptStoreError::conflict(
-                    "transcript receipt directory selection changed",
-                ));
-            }
-        }
         check_receipt_directory_selection(&directory_path, &directory)?;
         directory.set_permissions(fs::Permissions::from_mode(0o700))?;
         let name = receipt.filename();

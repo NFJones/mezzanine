@@ -12,7 +12,7 @@ mod staging;
 use crate::custody::{MAX_CUSTODY_APPEND_BYTES, MAX_CUSTODY_APPEND_ROWS};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 
 /// JSON escaping can double the already encoded canonical TSV; metadata is small.
@@ -251,14 +251,10 @@ impl AgentTranscriptStore {
         if fault == CustodyReceiptPublicationFault::BeforeStage as u8 {
             return Err(publication_fault());
         }
-        let _root = directory(&self.root)?;
+        let root = directory(&self.root)?;
         let parent_path = self.append_receipt_directory();
-        match fs::DirBuilder::new().mode(0o700).create(&parent_path) {
-            Ok(()) => (),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
-            Err(error) => return Err(error.into()),
-        }
-        let parent = directory(&parent_path)?;
+        let parent = self.provision_append_receipt_directory(&root)?;
+        validate_private_directory(&parent)?;
         let native = data.custody_plan().ok_or_else(invalid)?;
         if let Some(existing) = self.custody_append_receipt_locked(
             &data.conversation_id,
@@ -328,7 +324,7 @@ impl AgentTranscriptStore {
         }
         fs::remove_file(&temporary)?;
         parent.sync_all()?;
-        _root.sync_all()?;
+        root.sync_all()?;
         self.custody_append_receipt_locked(
             &data.conversation_id,
             native.source().kind(),
@@ -404,6 +400,11 @@ fn directory(path: &Path) -> Result<File> {
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
         .open(path)?;
+    validate_private_directory(&file)?;
+    Ok(file)
+}
+
+fn validate_private_directory(file: &File) -> Result<()> {
     let metadata = file.metadata()?;
     if !metadata.is_dir()
         || metadata.uid() != rustix::process::geteuid().as_raw()
@@ -411,7 +412,7 @@ fn directory(path: &Path) -> Result<File> {
     {
         return Err(invalid());
     }
-    Ok(file)
+    Ok(())
 }
 
 /// Opens a bounded private file without following a replacement symlink.

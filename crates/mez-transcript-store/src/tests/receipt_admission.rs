@@ -1037,16 +1037,47 @@ fn first_receipt_publication_repairs_directory_mode() {
     if let Some(root) = std::env::var_os(ROOT) {
         let root = std::path::PathBuf::from(root);
         let store = AgentTranscriptStore::new(&root);
-        let row = entry("conversation-b", 1, TranscriptRole::User);
-        let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+        let a = entry("conversation-a", 1, TranscriptRole::User);
+        let b = entry("conversation-b", 1, TranscriptRole::User);
+        let a_batch = crate::TranscriptAppendBatch::owned_rows(vec![a.clone()]).unwrap();
+        let b_batch = crate::TranscriptAppendBatch::owned_rows(vec![b.clone()]).unwrap();
         let directory = root.join(".append-receipts");
         assert!(!directory.exists());
-        store.accept_transcript_append_receipt(&batch, 1).unwrap();
+        let (observed, entered) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        *store.receipt_directory_creation_barrier.lock().unwrap() =
+            Some(crate::types::ArchiveRecoveryReadBarrier { observed, resume });
+        let first = thread::spawn({
+            let store = store.clone();
+            move || store.accept_transcript_append_receipt(&a_batch, 1)
+        });
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (finished, result) = mpsc::channel();
+        let second = thread::spawn({
+            let store = store.clone();
+            move || {
+                let result = store.accept_transcript_append_receipt(&b_batch, 2);
+                let _ = finished.send(result);
+            }
+        });
+        let admitted_before_release = result.recv_timeout(Duration::from_secs(5));
+        let receipts_before_release = store.pending_append_receipts();
+        release.send(()).unwrap();
+        first.join().unwrap().unwrap();
+        second.join().unwrap();
+        admitted_before_release
+            .expect("independent admission waited on cold directory creation")
+            .expect("independent admission observed an unusable receipt directory");
+        assert_eq!(receipts_before_release.unwrap(), vec![vec![b.clone()]]);
+        assert!(!root.join(".append-receipts.provisioning").exists());
         assert_eq!(
             fs::metadata(directory).unwrap().permissions().mode() & 0o777,
             0o700
         );
-        assert_eq!(store.pending_append_receipts().unwrap(), vec![vec![row]]);
+        assert_eq!(
+            store.pending_append_receipts().unwrap(),
+            vec![vec![a], vec![b]]
+        );
         return;
     }
 
@@ -1062,9 +1093,11 @@ fn first_receipt_publication_repairs_directory_mode() {
         .env(ROOT, &root)
         .output();
     // A failing child can leave the generated directory without read access.
-    let directory = root.join(".append-receipts");
-    if fs::symlink_metadata(&directory).is_ok_and(|metadata| metadata.is_dir()) {
-        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    for name in [".append-receipts", ".append-receipts.provisioning"] {
+        let directory = root.join(name);
+        if fs::symlink_metadata(&directory).is_ok_and(|metadata| metadata.is_dir()) {
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        }
     }
     fs::remove_dir_all(root).unwrap();
     let output = result.unwrap();
@@ -1074,6 +1107,46 @@ fn first_receipt_publication_repairs_directory_mode() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// Cold provisioning may reuse an empty private stage, not adopt foreign data.
+#[test]
+fn receipt_directory_provisioning_refuses_foreign_staging_contents() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let root = temp_root("receipt-directory-occupied-staging");
+    let store = AgentTranscriptStore::new(&root);
+    let row = entry("conversation-b", 1, TranscriptRole::User);
+    let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+    let staging = root.join(".append-receipts.provisioning");
+    let target = root.join("alias-target");
+    fs::create_dir_all(&target).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o500)).unwrap();
+    symlink(&target, &staging).unwrap();
+    let aliased = store.accept_transcript_append_receipt(&batch, 1);
+    assert!(aliased.is_err());
+    assert_eq!(fs::read_link(&staging).unwrap(), target);
+    assert_eq!(
+        fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o500
+    );
+    assert!(!root.join(".append-receipts").exists());
+    fs::remove_file(&staging).unwrap();
+
+    fs::create_dir(&staging).unwrap();
+    fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).unwrap();
+    let occupant = staging.join("do-not-publish");
+    fs::write(&occupant, b"unrelated").unwrap();
+    assert!(store.accept_transcript_append_receipt(&batch, 1).is_err());
+    assert_eq!(fs::read(&occupant).unwrap(), b"unrelated");
+    assert!(!root.join(".append-receipts").exists());
+
+    // An empty stage left by an interrupted creator can be reused.
+    fs::remove_file(occupant).unwrap();
+    store.accept_transcript_append_receipt(&batch, 1).unwrap();
+    assert!(!staging.exists());
+    assert_eq!(store.pending_append_receipts().unwrap(), vec![vec![row]]);
+    fs::remove_dir_all(root).unwrap();
 }
 
 /// Retry may repair the original private receipt, but not a shared file.
