@@ -552,7 +552,8 @@ impl AgentTranscriptStore {
     /// Reconciles an interrupted rename without creating identity state for an
     /// untouched conversation. Unexpected images refuse only this conversation;
     /// they cannot be repaired by reassigning IDs or silently deleting the intent.
-    pub(super) fn recover_row_origins_rewrite_locked(&self, conversation: &str) -> Result<()> {
+    /// Returns whether the caller settled an earlier rewrite intent.
+    pub(super) fn recover_row_origins_rewrite_locked(&self, conversation: &str) -> Result<bool> {
         let path = self.root.join(conversation).join(FILE_NAME);
         if !path.exists() {
             if self.row_origins_required_locked(conversation)? {
@@ -560,7 +561,7 @@ impl AgentTranscriptStore {
                     "required transcript row origins are missing",
                 ));
             }
-            return Ok(());
+            return Ok(false);
         }
         let mut connection = self.open_row_origins_locked(conversation)?;
         let intent: Option<(Vec<u8>, Vec<u8>, String)> = connection
@@ -571,7 +572,7 @@ impl AgentTranscriptStore {
             )
             .optional()?;
         let Some((old, new, namespace)) = intent else {
-            return Ok(());
+            return Ok(false);
         };
         ContextBlockOccurrenceId::for_legacy_archive_row(&namespace, 1, 0)?;
         let actual = file_digest(&self.existing_transcript_path_for(conversation)?)?;
@@ -601,7 +602,7 @@ impl AgentTranscriptStore {
         }
         transaction.execute_batch("DELETE FROM rewrite_origins; DELETE FROM rewrite_intent;")?;
         transaction.commit()?;
-        Ok(())
+        Ok(true)
     }
 }
 

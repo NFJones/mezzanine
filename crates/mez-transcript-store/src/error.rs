@@ -48,7 +48,7 @@ pub struct TranscriptStoreError {
     /// visible, so the same immutable original batch may be retried once.
     local_transcript_precommit_retryable: bool,
     ordinary_append_stage: Option<OrdinaryAppendFailureStage>,
-    recovered_raw_revision: bool,
+    recovered_prior_history: bool,
     verified_prefix_mismatch: bool,
     verified_receipt_overlap_mismatch: bool,
 }
@@ -65,7 +65,7 @@ impl TranscriptStoreError {
             raw_row_decode: false,
             local_transcript_precommit_retryable: false,
             ordinary_append_stage: None,
-            recovered_raw_revision: false,
+            recovered_prior_history: false,
             verified_prefix_mismatch: false,
             verified_receipt_overlap_mismatch: false,
         }
@@ -131,7 +131,7 @@ impl TranscriptStoreError {
             raw_row_decode: false,
             local_transcript_precommit_retryable: false,
             ordinary_append_stage: None,
-            recovered_raw_revision: false,
+            recovered_prior_history: false,
             verified_prefix_mismatch: false,
             verified_receipt_overlap_mismatch: false,
         }
@@ -167,14 +167,15 @@ impl TranscriptStoreError {
         self
     }
 
-    /// Whether this ordinary append settled an earlier RAW edit before failing.
+    /// Whether this ordinary append settled an earlier RAW edit or row-origin
+    /// rewrite before failing.
     /// False does not rule out interrupted recovery or other earlier effects.
-    pub fn recovered_raw_revision(&self) -> bool {
-        self.recovered_raw_revision
+    pub fn recovered_prior_history(&self) -> bool {
+        self.recovered_prior_history
     }
 
-    pub(super) fn after_raw_revision_recovery(mut self, recovered: bool) -> Self {
-        self.recovered_raw_revision |= recovered;
+    pub(super) fn after_prior_history_recovery(mut self, recovered: bool) -> Self {
+        self.recovered_prior_history |= recovered;
         self
     }
 
@@ -211,7 +212,7 @@ impl From<io::Error> for TranscriptStoreError {
             raw_row_decode: false,
             local_transcript_precommit_retryable: false,
             ordinary_append_stage: None,
-            recovered_raw_revision: false,
+            recovered_prior_history: false,
             verified_prefix_mismatch: false,
             verified_receipt_overlap_mismatch: false,
         }

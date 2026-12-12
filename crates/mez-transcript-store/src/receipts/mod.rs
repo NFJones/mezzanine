@@ -878,7 +878,7 @@ impl AgentTranscriptStore {
     ) -> Result<()> {
         initial_projection::require_supported_initial_projection(batch.initial_compaction_epoch())?;
         let receipt = AppendReceipt::from_batch(batch, generation)?;
-        let (lease, recovered_raw) = if batch.row_accounting().is_some() {
+        let (lease, recovered_history) = if batch.row_accounting().is_some() {
             self.acquire_ordinary_transcript_lock(&receipt.conversation_id)?
         } else {
             (
@@ -888,11 +888,11 @@ impl AgentTranscriptStore {
         };
         self.accept_prepared_transcript_receipt_locked(batch, &receipt, &lease, false)
             .map(drop)
-            .map_err(|error| error.after_raw_revision_recovery(recovered_raw))
+            .map_err(|error| error.after_prior_history_recovery(recovered_history))
     }
 
     /// Checks raw and placement destinations before recovery opens either.
-    /// Retains whether this acquisition finished settling an older RAW edit.
+    /// Retains whether the acquisition settled an earlier edit or rewrite.
     fn acquire_ordinary_transcript_lock(&self, conversation_id: &str) -> Result<(fs::File, bool)> {
         use crate::OrdinaryAppendFailureStage::{PreAdmissionRecovery, Prepare};
         let prepare = |error: TranscriptStoreError| error.at_ordinary_append_stage(Prepare);
@@ -906,9 +906,10 @@ impl AgentTranscriptStore {
         let recovered_raw = self
             .reconcile_raw_revision_intent_locked(conversation_id)
             .map_err(recovery)?;
-        self.recover_row_origins_rewrite_locked(conversation_id)
-            .map_err(|error| recovery(error).after_raw_revision_recovery(recovered_raw))?;
-        Ok((lease, recovered_raw))
+        let recovered_origins = self
+            .recover_row_origins_rewrite_locked(conversation_id)
+            .map_err(|error| recovery(error).after_prior_history_recovery(recovered_raw))?;
+        Ok((lease, recovered_raw || recovered_origins))
     }
 
     /// Rejects aliases already present in the payload directory, raw file or

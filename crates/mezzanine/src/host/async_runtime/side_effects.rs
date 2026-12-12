@@ -2883,13 +2883,13 @@ async fn persist_transcript_batch_with_generation(
             Err(error) => error,
         };
         let first = first_error.ordinary_append_stage();
-        let recovered_raw_revision = first_error.recovered_raw_revision();
+        let recovered_prior_history = first_error.recovered_prior_history();
         // Only a first-call refusal qualifies here. A retry's overlap mismatch
         // cannot classify what the first call did or why it failed. A completed
-        // prior edit recovery can also change RAW before the overlap scan.
+        // prior recovery can change RAW or placement before the overlap scan.
         if first == Some(mez_transcript_store::OrdinaryAppendFailureStage::ReceiptAdmission)
             && first_error.is_verified_receipt_overlap_mismatch()
-            && !recovered_raw_revision
+            && !recovered_prior_history
         {
             return Err((
                 MezError::from(first_error),
@@ -2906,7 +2906,7 @@ async fn persist_transcript_batch_with_generation(
                 TranscriptWriteFailureEvidence::Store {
                     first,
                     retry: None,
-                    recovered_raw_revision,
+                    recovered_prior_history,
                 },
             ));
         }
@@ -2916,8 +2916,8 @@ async fn persist_transcript_batch_with_generation(
             .commit_accounted_transcript_batch(&batch, generation)
             .map_err(|error| {
                 let retry = Some(error.ordinary_append_stage());
-                let recovered_raw_revision =
-                    recovered_raw_revision || error.recovered_raw_revision();
+                let recovered_prior_history =
+                    recovered_prior_history || error.recovered_prior_history();
                 (
                     MezError::from(error).with_context(format!(
                         "original transcript append failed: {}; same-receipt retry failed",
@@ -2926,7 +2926,7 @@ async fn persist_transcript_batch_with_generation(
                     TranscriptWriteFailureEvidence::Store {
                         first,
                         retry,
-                        recovered_raw_revision,
+                        recovered_prior_history,
                     },
                 )
             })

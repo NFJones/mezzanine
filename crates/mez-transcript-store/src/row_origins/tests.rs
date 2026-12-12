@@ -67,6 +67,67 @@ fn interrupted_resequence_recovers_old_or_new_exact_image() {
     }
 }
 
+/// A different proposed row does not erase evidence that admission changed
+/// placement by settling an older, independently owned rewrite intent.
+#[test]
+fn accounted_overlap_refusal_reports_prior_row_origin_recovery() {
+    let (store, rows) = fixture("receipt-after-resequence");
+    let lease = store.acquire_conversation_lock("source").unwrap();
+    let original = store
+        .transcript_row_origins_locked("source", &rows)
+        .unwrap();
+    let raw = store.existing_transcript_path_for("source").unwrap();
+    let mut retained = rows[1..].to_vec();
+    for (index, row) in retained.iter_mut().enumerate() {
+        row.sequence = index as u64 + 1;
+    }
+    let expected = BTreeMap::from([(1, original[&2]), (2, original[&3])]);
+    store
+        .prepare_row_origins_rewrite_locked("source", &raw, &retained, &expected)
+        .unwrap();
+    let mut bytes = String::new();
+    for row in &retained {
+        bytes.push_str(&encode_transcript_entry(row).unwrap());
+        bytes.push('\n');
+    }
+    fs::write(&raw, &bytes).unwrap();
+    drop(lease);
+
+    let mut conflicting = retained[0].clone();
+    conflicting.content = "not the retained row".into();
+    let batch = crate::TranscriptAppendBatch::owned_rows(vec![conflicting]).unwrap();
+    let first = store
+        .commit_accounted_transcript_batch(&batch, 1)
+        .unwrap_err();
+    let lease = store
+        .acquire_conversation_lock_without_recovery("source")
+        .unwrap();
+    let recovered = store
+        .transcript_row_origins_locked("source", &retained)
+        .unwrap();
+    let connection = store.open_row_origins_locked("source").unwrap();
+    let pending: i64 = connection
+        .query_row("SELECT count(*) FROM rewrite_intent", [], |row| row.get(0))
+        .unwrap();
+    drop(connection);
+    drop(lease);
+    let later = store
+        .commit_accounted_transcript_batch(&batch, 1)
+        .unwrap_err();
+    let final_raw = fs::read_to_string(&raw).unwrap();
+    let receipts = store.pending_append_receipts().unwrap();
+    fs::remove_dir_all(store.root()).unwrap();
+
+    assert!(first.is_verified_receipt_overlap_mismatch());
+    assert!(first.recovered_prior_history());
+    assert_eq!(recovered, expected);
+    assert_eq!(pending, 0);
+    assert!(later.is_verified_receipt_overlap_mismatch());
+    assert!(!later.recovered_prior_history());
+    assert_eq!(final_raw, bytes);
+    assert!(receipts.is_empty());
+}
+
 /// Observing a missing presentation suffix must not consume a real pending
 /// transcript rewrite. A normal mutation lease still recovers it afterward.
 #[test]

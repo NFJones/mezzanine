@@ -712,7 +712,7 @@ fn accounted_receipt_overlap_refusal_can_follow_raw_edit_recovery() {
         .accept_transcript_append_receipt(&batch, 1)
         .unwrap_err();
     assert!(error.is_verified_receipt_overlap_mismatch());
-    assert!(error.recovered_raw_revision());
+    assert!(error.recovered_prior_history());
     assert!(!intent.exists());
     assert_eq!(fs::read(&raw_path).unwrap(), staged);
     assert!(fixture.store.pending_append_receipts().unwrap().is_empty());
@@ -721,7 +721,7 @@ fn accounted_receipt_overlap_refusal_can_follow_raw_edit_recovery() {
         .commit_accounted_transcript_batch(&batch, 1)
         .unwrap_err();
     assert!(later.is_verified_receipt_overlap_mismatch());
-    assert!(!later.recovered_raw_revision());
+    assert!(!later.recovered_prior_history());
     let (identity, current) = load(&fixture);
     assert_eq!(identity.revision, old_identity.revision + 1);
     assert_eq!(current.context().chronology()[1].block().content, edited);
@@ -766,7 +766,7 @@ fn accounted_append_distinguishes_interrupted_raw_recovery_from_preparation() {
         error.ordinary_append_stage(),
         Some(crate::OrdinaryAppendFailureStage::PreAdmissionRecovery)
     );
-    assert!(!error.recovered_raw_revision());
+    assert!(!error.recovered_prior_history());
 
     let later = fixture
         .store
@@ -777,7 +777,7 @@ fn accounted_append_distinguishes_interrupted_raw_recovery_from_preparation() {
         Some(crate::OrdinaryAppendFailureStage::ReceiptAdmission)
     );
     assert!(later.is_verified_receipt_overlap_mismatch());
-    assert!(later.recovered_raw_revision());
+    assert!(later.recovered_prior_history());
     let (_, current) = load(&fixture);
     assert_eq!(current.context().chronology()[1].block().content, edited);
     assert!(!intent.exists());

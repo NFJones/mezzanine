@@ -485,10 +485,10 @@ impl AgentTranscriptStore {
             )));
         }
         let receipt = AppendReceipt::from_batch(batch, generation).map_err(prepare)?;
-        let (lease, recovered_raw) =
+        let (lease, recovered_history) =
             self.acquire_ordinary_transcript_lock(batch.conversation_id())?;
         let recovered =
-            |error: TranscriptStoreError| error.after_raw_revision_recovery(recovered_raw);
+            |error: TranscriptStoreError| error.after_prior_history_recovery(recovered_history);
         let admitted = self
             .accept_prepared_transcript_receipt_locked(batch, &receipt, &lease, true)
             .map_err(|error| recovered(error.at_ordinary_append_stage(Stage::ReceiptAdmission)))?;
