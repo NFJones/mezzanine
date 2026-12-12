@@ -544,6 +544,14 @@ fn open_selected_receipt(path: &Path, directory: Option<&fs::File>) -> Result<fs
     Ok(file)
 }
 
+/// Live receipt ownership under the caller's conversation lock. Keeping the
+/// file open prevents inode reuse; it does not make name checks and unlink
+/// atomic against out-of-band changes.
+pub(super) struct AdmittedAppendReceipt {
+    directory: fs::File,
+    file: fs::File,
+}
+
 impl AgentTranscriptStore {
     fn append_receipt_directory(&self) -> PathBuf {
         self.root.join(".append-receipts")
@@ -943,11 +951,11 @@ impl AgentTranscriptStore {
         batch: &TranscriptAppendBatch,
         receipt: &AppendReceipt,
         lease: &fs::File,
-    ) -> Result<fs::File> {
+    ) -> Result<AdmittedAppendReceipt> {
         initial_projection::require_supported_initial_projection(batch.initial_compaction_epoch())?;
-        let directory = self.retain_prepared_transcript_receipt_locked(batch, receipt, lease)?;
+        let admitted = self.retain_prepared_transcript_receipt_locked(batch, receipt, lease)?;
         self.reconcile_initial_projection_locked(batch, lease)?;
-        Ok(directory)
+        Ok(admitted)
     }
 
     /// Retains only the original immutable intent under its caller's lease.
@@ -957,7 +965,7 @@ impl AgentTranscriptStore {
         batch: &TranscriptAppendBatch,
         receipt: &AppendReceipt,
         _lease: &fs::File,
-    ) -> Result<fs::File> {
+    ) -> Result<AdmittedAppendReceipt> {
         if batch.row_accounting().is_some() {
             self.check_ordinary_transcript_destination(&receipt.conversation_id)?;
         }
@@ -1031,8 +1039,11 @@ impl AgentTranscriptStore {
                             "receipt missing its inventory directory",
                         )
                     })?;
-                    self.sync_existing_append_receipt(batch, existing, directory)?;
-                    return Ok(directory.try_clone()?);
+                    let file = self.sync_existing_append_receipt(batch, existing, directory)?;
+                    return Ok(AdmittedAppendReceipt {
+                        directory: directory.try_clone()?,
+                        file,
+                    });
                 }
                 return Err(TranscriptStoreError::conflict(
                     "transcript receipt identity changed",
@@ -1201,7 +1212,14 @@ impl AgentTranscriptStore {
         directory.sync_all()?;
         root.sync_all()?;
         check_receipt_directory_selection(&directory_path, &directory)?;
-        Ok(directory)
+        let selected = statat(&directory, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(std::io::Error::from)?;
+        if (selected.st_dev, selected.st_ino) != (opened.st_dev, opened.st_ino) {
+            return Err(TranscriptStoreError::conflict(
+                "transcript receipt changed during admission",
+            ));
+        }
+        Ok(AdmittedAppendReceipt { directory, file })
     }
 
     /// Requalifies the retained payload before repairing mode and durability.
@@ -1211,7 +1229,7 @@ impl AgentTranscriptStore {
         batch: &TranscriptAppendBatch,
         expected: &AppendReceipt,
         directory: &fs::File,
-    ) -> Result<()> {
+    ) -> Result<fs::File> {
         let root = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY)
@@ -1277,7 +1295,8 @@ impl AgentTranscriptStore {
         directory.set_permissions(fs::Permissions::from_mode(0o700))?;
         directory.sync_all()?;
         root.sync_all()?;
-        check_selection()
+        check_selection()?;
+        Ok(file)
     }
 
     /// Seeds a genuine historical selective intent through the original journal
@@ -1488,21 +1507,25 @@ impl AgentTranscriptStore {
             }
             Err(error) => return Err(error.into()),
         };
-        self.settle_append_receipt_in_directory(batch, receipt, source, &directory_path, &directory)
+        self.settle_append_receipt_in_directory(batch, receipt, source, &directory, None)
     }
 
-    /// Uses the directory retained by the caller instead of resolving a new
-    /// retirement destination after raw and placement reconciliation.
+    /// Live settlement uses the admitted directory and file; standalone
+    /// recovery may instead qualify the currently selected receipt or prove
+    /// that the exact batch has already settled.
     fn settle_append_receipt_in_directory(
         &self,
         batch: &TranscriptAppendBatch,
         receipt: &AppendReceipt,
         source: Option<&ordinary_accounting::ReconciledOrdinaryAppend>,
-        directory_path: &Path,
         directory: &fs::File,
+        admitted_file: Option<&fs::File>,
     ) -> Result<()> {
+        let directory_path = &self.append_receipt_directory();
         check_receipt_directory_selection(directory_path, directory)?;
         let name = receipt.filename();
+        let changed =
+            || TranscriptStoreError::conflict("transcript receipt file changed during settlement");
         // Reject existing special entries before opening them. Keep the
         // descriptor check below: the name can change after this inspection.
         let inspected = match statat(directory, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
@@ -1512,12 +1535,19 @@ impl AgentTranscriptStore {
                     "transcript receipt is not a regular file",
                 ));
             }
+            Err(rustix::io::Errno::NOENT) if admitted_file.is_some() => return Err(changed()),
             Err(rustix::io::Errno::NOENT) => {
                 self.verify_settling_append_receipt(batch, source, false)?;
                 return check_receipt_directory_selection(directory_path, directory);
             }
             Err(error) => return Err(std::io::Error::from(error).into()),
         };
+        if let Some(admitted) = admitted_file {
+            let admitted = fstat(admitted).map_err(std::io::Error::from)?;
+            if (inspected.st_dev, inspected.st_ino) != (admitted.st_dev, admitted.st_ino) {
+                return Err(changed());
+            }
+        }
         let mut file = match openat(
             directory,
             name.as_str(),

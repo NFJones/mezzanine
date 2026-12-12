@@ -1961,11 +1961,14 @@ fn accounted_commit_leaves_rebound_placement_directory_untouched() {
     assert!(remaining.unwrap().is_empty());
 }
 
-/// Receipt settlement must retain admission's directory across placement work.
+/// Receipt settlement must retain both the directory and its admitted file
+/// across placement work, even if a replacement carries the same bytes.
 #[test]
-fn accounted_commit_settles_only_in_its_admission_receipt_directory() {
-    for preadmitted in [false, true] {
-        let root = temp_root("accounted-admission-directory-through-settlement");
+fn accounted_commit_settles_only_its_admitted_receipt() {
+    for (preadmitted, replace_directory) in
+        [(false, true), (true, true), (false, false), (true, false)]
+    {
+        let root = temp_root("accounted-admission-through-settlement");
         fs::create_dir_all(&root).unwrap();
         let store = AgentTranscriptStore::new(&root);
         let row = entry("conversation-b", 1, TranscriptRole::User);
@@ -1991,9 +1994,15 @@ fn accounted_commit_settles_only_in_its_admission_receipt_directory() {
             let receipt = fs::read_dir(&directory)?.next().unwrap()?;
             let name = receipt.file_name();
             let bytes = fs::read(receipt.path())?;
-            fs::copy(receipt.path(), replacement.join(&name))?;
-            fs::rename(&directory, &original)?;
-            fs::rename(&replacement, &directory)?;
+            if replace_directory {
+                fs::copy(receipt.path(), replacement.join(&name))?;
+                fs::rename(&directory, &original)?;
+                fs::rename(&replacement, &directory)?;
+            } else {
+                fs::create_dir(&original)?;
+                fs::rename(receipt.path(), original.join(&name))?;
+                fs::copy(original.join(&name), receipt.path())?;
+            }
             Ok((name, bytes))
         });
         let released = release.send(());
@@ -2004,14 +2013,18 @@ fn accounted_commit_settles_only_in_its_admission_receipt_directory() {
 
         let held = fs::read(original.join(&name));
         let untouched = fs::read(directory.join(&name));
-        fs::rename(&directory, &replacement).unwrap();
-        fs::rename(&original, &directory).unwrap();
+        if replace_directory {
+            fs::rename(&directory, &replacement).unwrap();
+            fs::rename(&original, &directory).unwrap();
+        } else {
+            fs::rename(original.join(&name), directory.join(&name)).unwrap();
+        }
         let recovered = store.commit_accounted_transcript_batch(&batch, 1);
         let rows = store.inspect(batch.conversation_id());
         let remaining = store.pending_append_receipts();
         fs::remove_dir_all(root).unwrap();
 
-        let error = outcome.expect_err("writer settled without its admission directory");
+        let error = outcome.expect_err("writer settled without its admitted receipt");
         assert_eq!(error.kind(), crate::TranscriptStoreErrorKind::Conflict);
         assert_eq!(
             error.ordinary_append_stage(),
