@@ -536,13 +536,46 @@ fn retained_steering_does_not_dispatch_submit_hooks_while_paused() {
         original
     );
 
+    let other = service
+        .attach_primary("other", true, Size::new(80, 24).unwrap(), 121)
+        .unwrap();
+    let other_target = service
+        .capture_agent_lifecycle_target(&other, "%1")
+        .unwrap();
+    assert!(
+        service
+            .resume_agent_lifecycle_target(&other, &other_target, pause)
+            .unwrap()
+    );
+    assert!(
+        service
+            .drain_program_hook_transition()
+            .side_effects
+            .is_empty()
+    );
+    assert!(
+        service
+            .take_pending_agent_prompt_history_for_tests()
+            .is_empty()
+    );
+    assert_eq!(
+        service.steering_presentation_receipts("%1").unwrap(),
+        original
+    );
+
+    let pause = service
+        .pause_agent_lifecycle_target(&primary, &target)
+        .unwrap();
     assert!(
         service
             .resume_agent_lifecycle_target(&primary, &target, pause)
             .unwrap()
     );
-    assert!(service.resume_agent_compaction_steering("%1").unwrap());
-    assert!(!service.resume_agent_compaction_steering("%1").unwrap());
+    assert!(
+        !service
+            .resume_agent_lifecycle_target(&primary, &target, pause)
+            .unwrap()
+    );
     let dispatches = service.take_pending_agent_prompt_history_for_tests();
     let [dispatch] = dispatches.as_slice() else {
         panic!("expected one history dispatch, got {}", dispatches.len());

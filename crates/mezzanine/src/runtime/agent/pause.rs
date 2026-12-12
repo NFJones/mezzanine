@@ -289,7 +289,29 @@ impl RuntimeSessionService {
             self.resume_agent_turn_deadline(&turn_id, super::current_unix_millis())?;
             self.admit_completion_provider_continuation(&turn_id)?;
         }
-        self.start_ready_agent_turns()?;
+        // Only the original submitting client can release this idle batch
+        // into prompt admission. Resume never adopts another client's input.
+        let steering = if target.turn_id.is_none()
+            && self
+                .agent
+                .agent_compaction_steering
+                .get(&target.pane_id)
+                .is_some_and(|entries| {
+                    !entries.is_empty()
+                        && entries.iter().all(|entry| {
+                            entry.client == *client
+                                && entry.conversation == target.conversation_id
+                                && entry.epoch == self.agent_compaction_epoch(&target.pane_id)
+                        })
+                }) {
+            self.resume_agent_compaction_steering(&target.pane_id)
+                .map(|_| ())
+        } else {
+            Ok(())
+        };
+        // Resume already removed the pause; attempt both handoffs even when
+        // retained steering fails. Report the scheduler's error if it fails.
+        self.start_ready_agent_turns().and(steering)?;
         Ok(true)
     }
 

@@ -16348,6 +16348,10 @@ The baseline command capabilities are:
   A failed compactor MUST settle independently of retained steering admission.
   Pending project trust or a pane-local overlay refusal before submit hooks
   run MUST preserve the original steering owner without scheduling a retry.
+  Human Pause MUST inhibit retained steering admission before submit hooks.
+  An explicit Resume by the original submitting client MAY offer that idle
+  pane's original conversation and compaction batch to checked admission;
+  Resume MUST NOT transfer another client's retained input.
   A terminal submit-hook refusal MUST preserve bounded NotSent evidence and
   MUST NOT requeue the input or replay earlier hooks. An adapter-backed blocking
   hook without a prompt continuation fails closed. None of these dispositions
