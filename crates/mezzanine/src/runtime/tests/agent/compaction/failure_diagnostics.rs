@@ -420,6 +420,125 @@ fn retained_steering_waits_for_history_capacity_before_submit_hooks() {
     assert!(service.reserve_agent_source_preparation().is_err());
 }
 
+/// A different command on the pane must prevent hook entry, not cause the
+/// same retained input to dispatch the observer again when the pane frees up.
+#[test]
+fn retained_steering_waits_for_pane_claim_before_submit_hooks() {
+    let (mut service, _, _) = queued_source(true);
+    let primary = service.session.layout_owner_client_id().unwrap().clone();
+    let accepted = service
+        .execute_agent_shell_command(&primary, "steering behind a pane command")
+        .unwrap();
+    assert!(
+        accepted.contains("\"command\":\"compacting\""),
+        "{accepted}"
+    );
+    let original = service.steering_presentation_receipts("%1").unwrap();
+    assert_eq!(original.len(), 1);
+    service.cancel_current_agent_compaction_task("%1");
+
+    let mut layers = service.config_layers().to_vec();
+    layers[0].text.push_str("\n[hooks.pane_observer]\nevent = 'user_prompt_submit'\nprogram = '/bin/true'\non_failure = 'warn'\n");
+    service.replace_config_layers(layers).unwrap();
+    service.use_hook_effect_adapter();
+    let conversation = service
+        .agent_shell_store()
+        .get("%1")
+        .unwrap()
+        .session_id
+        .clone();
+    let busy = service
+        .begin_agent_command_claim("%1", &conversation)
+        .unwrap();
+
+    let refused = service.resume_agent_compaction_steering("%1");
+    assert!(
+        service
+            .drain_program_hook_transition()
+            .side_effects
+            .is_empty()
+    );
+    assert!(!refused.unwrap());
+    assert!(
+        service
+            .agent
+            .agent_command_is_queued("%1", &conversation, busy)
+    );
+    assert!(
+        service
+            .take_pending_agent_prompt_history_for_tests()
+            .is_empty()
+    );
+    assert_eq!(
+        service.steering_presentation_receipts("%1").unwrap(),
+        original
+    );
+
+    assert!(
+        service
+            .agent
+            .cancel_matching_agent_command("%1", &conversation, busy)
+    );
+    assert!(service.resume_agent_compaction_steering("%1").unwrap());
+    assert!(!service.resume_agent_compaction_steering("%1").unwrap());
+    let dispatches = service.take_pending_agent_prompt_history_for_tests();
+    let [dispatch] = dispatches.as_slice() else {
+        panic!("expected one history dispatch, got {}", dispatches.len());
+    };
+    assert_eq!(dispatch.steering_receipts[0].id, original[0].id);
+    assert_eq!(dispatch.prompt, "steering behind a pane command");
+    assert_eq!(
+        service.drain_program_hook_transition().side_effects.len(),
+        1
+    );
+}
+
+/// A diagnostic failure after a real submit hook must not requeue the input.
+#[test]
+fn retained_steering_does_not_replay_after_hook_diagnostic_failure() {
+    let (mut service, store, _) = queued_source(true);
+    let primary = service.session.layout_owner_client_id().unwrap().clone();
+    let accepted = service
+        .execute_agent_shell_command(&primary, "retain the original input")
+        .unwrap();
+    assert!(
+        accepted.contains("\"command\":\"compacting\""),
+        "{accepted}"
+    );
+    let original = service.steering_presentation_receipts("%1").unwrap();
+    assert_eq!(original.len(), 1);
+    service.cancel_current_agent_compaction_task("%1");
+
+    let marker = store.root().join("retained-submit-hook-count");
+    let mut layers = service.config_layers().to_vec();
+    layers[0].text.push_str(&format!(
+        "\n[hooks.counted_submit]\nevent = 'user_prompt_submit'\nprogram = '/bin/sh'\nargs = ['-c', 'printf x >> \"$1\"; exit 1', 'hook', {}]\non_failure = 'block'\n",
+        serde_json::to_string(&marker).unwrap(),
+    ));
+    service.replace_config_layers(layers).unwrap();
+    service.replace_event_log_for_tests(crate::protocol::event::EventLog::new(16, 1).unwrap());
+    let error = service.resume_agent_compaction_steering("%1").unwrap_err();
+    assert_eq!(error.message(), "event payload exceeds configured limit");
+    assert_eq!(std::fs::read(&marker).unwrap(), b"x");
+    assert!(!service.agent_command_is_active("%1"));
+
+    service.replace_event_log_for_tests(crate::protocol::event::EventLog::new(16, 8192).unwrap());
+    assert!(!service.resume_agent_compaction_steering("%1").unwrap());
+    assert_eq!(std::fs::read(&marker).unwrap(), b"x");
+    assert!(
+        service
+            .take_pending_agent_prompt_history_for_tests()
+            .is_empty()
+    );
+    let mut expected = original;
+    expected[0].status = mez_agent::transcript::SteeringRecoveryStatus::NotSent;
+    assert_eq!(
+        service.steering_presentation_receipts("%1").unwrap(),
+        expected
+    );
+    std::fs::remove_file(marker).unwrap();
+}
+
 #[test]
 fn retained_steering_keeps_its_owner_when_project_overlay_is_refused() {
     let (mut service, store, _) = queued_source(true);

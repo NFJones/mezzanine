@@ -66,6 +66,7 @@ enum DeferredPromptAdmission {
     Stale,
     HeldBeforeHooks(MezError),
     Blocked(MezError),
+    HookPipelineFailed(MezError),
 }
 
 mod activity;
@@ -1983,7 +1984,8 @@ impl RuntimeSessionService {
         .and_then(|admission| match admission {
             DeferredPromptAdmission::Queued | DeferredPromptAdmission::Stale => Ok(()),
             DeferredPromptAdmission::HeldBeforeHooks(error)
-            | DeferredPromptAdmission::Blocked(error) => Err(error),
+            | DeferredPromptAdmission::Blocked(error)
+            | DeferredPromptAdmission::HookPipelineFailed(error) => Err(error),
         })
     }
 
@@ -2012,25 +2014,39 @@ impl RuntimeSessionService {
         } else {
             None
         };
-        if let Some(error) =
-            self.deferred_prompt_block(pane_id, prompt, !steering_receipts.is_empty())?
-        {
+        let retained = !steering_receipts.is_empty();
+        if !retained && let Some(error) = self.deferred_prompt_block(pane_id, prompt, false)? {
             return Ok(DeferredPromptAdmission::Blocked(error));
         }
-        self.queue_agent_prompt_history(
+        let dispatch = match self.reserve_agent_prompt_history(
             primary_client_id,
             pane_id,
             prompt,
             steering_receipts,
             permit,
-        )
-        .map(|queued| {
-            if queued {
-                DeferredPromptAdmission::Queued
-            } else {
-                DeferredPromptAdmission::Stale
+        ) {
+            Ok(Some(dispatch)) => dispatch,
+            Ok(None) => return Ok(DeferredPromptAdmission::Stale),
+            Err(error) if retained => return Ok(DeferredPromptAdmission::HeldBeforeHooks(error)),
+            Err(error) => return Err(error),
+        };
+        if retained {
+            let refusal = match self.deferred_prompt_block(pane_id, prompt, true) {
+                Ok(None) => None,
+                Ok(Some(error)) => Some(DeferredPromptAdmission::Blocked(error)),
+                Err(error) => Some(DeferredPromptAdmission::HookPipelineFailed(error)),
+            };
+            if let Some(refusal) = refusal {
+                self.agent.cancel_matching_agent_command(
+                    pane_id,
+                    &dispatch.conversation_id,
+                    dispatch.claim_generation,
+                );
+                return Ok(refusal);
             }
-        })
+        }
+        self.publish_agent_prompt_history(dispatch);
+        Ok(DeferredPromptAdmission::Queued)
     }
 
     fn check_deferred_prompt_preconditions(&self, pane_id: &str) -> Result<()> {
@@ -2099,6 +2115,30 @@ impl RuntimeSessionService {
         steering_receipts: Vec<crate::runtime::agent::RuntimeSteeringReceipt>,
         permit: Option<std::sync::Arc<tokio::sync::OwnedSemaphorePermit>>,
     ) -> Result<bool> {
+        let Some(dispatch) = self.reserve_agent_prompt_history(
+            primary_client_id,
+            pane_id,
+            prompt,
+            steering_receipts,
+            permit,
+        )?
+        else {
+            return Ok(false);
+        };
+        self.publish_agent_prompt_history(dispatch);
+        Ok(true)
+    }
+
+    /// Reserves the pane and checks receipt capacity without publishing work.
+    /// Retained prompts do this before any submit hook may take effect.
+    fn reserve_agent_prompt_history(
+        &mut self,
+        primary_client_id: mez_core::ids::ClientId,
+        pane_id: &str,
+        prompt: &str,
+        steering_receipts: Vec<crate::runtime::agent::RuntimeSteeringReceipt>,
+        permit: Option<std::sync::Arc<tokio::sync::OwnedSemaphorePermit>>,
+    ) -> Result<Option<crate::runtime::RuntimeAgentPromptHistoryDispatch>> {
         let session = self
             .agent_shell_store()
             .get(pane_id)
@@ -2112,51 +2152,55 @@ impl RuntimeSessionService {
         if !self.deferred_steering_roots_are_current(pane_id, &steering_receipts) {
             // Terminal rejection, distinct from retryable trust/hook/capacity
             // errors: the caller must settle rather than restore these IDs.
-            return Ok(false);
+            return Ok(None);
         }
         self.check_deferred_history_owner_capacity(&steering_receipts)?;
         let claim_generation = self.begin_agent_command_claim(pane_id, &conversation_id)?;
-        self.retain_deferred_history_receipts(
-            pane_id,
-            &conversation_id,
-            claim_generation,
-            &steering_receipts,
-        );
         #[cfg(test)]
         let (prompt_history_preparation_started, prompt_history_preparation_release) =
             self.integration.prompt_history_preparation_probe();
+        Ok(Some(crate::runtime::RuntimeAgentPromptHistoryDispatch {
+            primary_client_id,
+            pane_id: pane_id.to_string(),
+            conversation_id,
+            config_generation: self.session.config_generation,
+            working_directory: self.agent_effective_working_directory(pane_id),
+            compaction_epoch: self.agent_compaction_epoch(pane_id),
+            transcript_entries,
+            claim_generation,
+            prompt: prompt.to_string(),
+            steering_receipts,
+            // The drain captures current history only after bookkeeping
+            // releases this exact conversation.
+            history_work: Default::default(),
+            history_admission: None,
+            permit,
+            #[cfg(test)]
+            prompt_history_preparation_started,
+            #[cfg(test)]
+            prompt_history_preparation_release,
+        }))
+    }
+
+    fn publish_agent_prompt_history(
+        &mut self,
+        dispatch: crate::runtime::RuntimeAgentPromptHistoryDispatch,
+    ) {
+        self.retain_deferred_history_receipts(
+            &dispatch.pane_id,
+            &dispatch.conversation_id,
+            dispatch.claim_generation,
+            &dispatch.steering_receipts,
+        );
         // Once queued, this exact command owns the receipts. Optional display
         // failure must not return them to the compaction queue for duplication.
         let _ = self.append_agent_status_text_to_terminal_buffer(
-            pane_id,
+            &dispatch.pane_id,
             "agent: preparing conversation history",
         );
         self.presentation.push_pending_agent_prompt_history(
-            crate::runtime::RuntimeAgentHistoryPreparationDispatch::Prompt(Box::new(
-                crate::runtime::RuntimeAgentPromptHistoryDispatch {
-                    primary_client_id,
-                    pane_id: pane_id.to_string(),
-                    conversation_id,
-                    config_generation: self.session.config_generation,
-                    working_directory: self.agent_effective_working_directory(pane_id),
-                    compaction_epoch: self.agent_compaction_epoch(pane_id),
-                    transcript_entries,
-                    claim_generation,
-                    prompt: prompt.to_string(),
-                    steering_receipts,
-                    // The drain captures current history only after bookkeeping
-                    // releases this exact conversation.
-                    history_work: Default::default(),
-                    history_admission: None,
-                    permit,
-                    #[cfg(test)]
-                    prompt_history_preparation_started,
-                    #[cfg(test)]
-                    prompt_history_preparation_release,
-                },
-            )),
+            crate::runtime::RuntimeAgentHistoryPreparationDispatch::Prompt(Box::new(dispatch)),
         );
-        Ok(true)
     }
 
     /// Resumes authenticated prompts retained while manual compaction owned a pane.
@@ -2221,6 +2265,14 @@ impl RuntimeSessionService {
                     .settle_compaction_steering_entries(pane_id, steering);
                 self.report_retained_steering_refusal(pane_id, &error);
                 Ok(false)
+            }
+            Ok(DeferredPromptAdmission::HookPipelineFailed(error)) => {
+                // A failed pipeline may have entered a hook or audit append.
+                // Keep its error and original input, but never offer it again.
+                self.agent
+                    .settle_compaction_steering_entries(pane_id, steering);
+                self.report_retained_steering_refusal(pane_id, &error);
+                Err(error)
             }
             Err(error) => {
                 self.restore_agent_compaction_steering(pane_id, steering);
