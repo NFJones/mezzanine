@@ -5024,21 +5024,25 @@ impl AsyncRuntimeSessionActor {
                 let mut admitted = 0;
                 for (id, result) in results {
                     let accepted = result.is_ok();
-                    if !self
+                    let Some(first_service_admission) = self
                         .side_effect_routes
                         .finish_dispatched_transcript_receipt(id, dispatch.as_ref(), accepted)
-                    {
+                    else {
                         failure.get_or_insert_with(|| {
-                            MezError::invalid_state(
-                                "transcript receipt dispatch is no longer current",
+                            (
+                                false,
+                                MezError::invalid_state(
+                                    "transcript receipt dispatch is no longer current",
+                                ),
                             )
                         });
                         continue;
-                    } else if accepted {
+                    };
+                    if accepted {
                         admitted += 1;
                     }
                     if let Err(error) = result {
-                        failure.get_or_insert(error);
+                        failure.get_or_insert((first_service_admission, error));
                     }
                 }
                 // A successful prefix may be ready even when a later receipt
@@ -5049,7 +5053,7 @@ impl AsyncRuntimeSessionActor {
                 if matches!(
                     reply,
                     TranscriptReceiptReply::Startup | TranscriptReceiptReply::Recovery(..)
-                ) && let Some(error) = &failure
+                ) && let Some((first_service_admission, error)) = &failure
                 {
                     let mut diagnostic = serde_json::json!({
                         "kind": "transcript_receipt_admission_failed",
@@ -5062,6 +5066,7 @@ impl AsyncRuntimeSessionActor {
                         diagnostic["receipt_artifacts_observed_absent"] =
                             artifacts_observed_absent.into();
                         diagnostic["recovered_prior_history"] = recovered_prior_history.into();
+                        diagnostic["first_service_admission"] = (*first_service_admission).into();
                     }
                     if self
                         .service
@@ -5071,6 +5076,7 @@ impl AsyncRuntimeSessionActor {
                         self.notify_event_delivery();
                     }
                 }
+                let failure = failure.map(|(_, error)| error);
                 match reply {
                     TranscriptReceiptReply::Startup => {}
                     TranscriptReceiptReply::Recovery(sender, already_recovered) => {

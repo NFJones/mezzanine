@@ -896,7 +896,30 @@ async fn fresh_receipt_overlap_reports_only_authenticated_worker_evidence() {
             "verified_overlap_mismatch": true,
             "receipt_artifacts_observed_absent": true,
             "recovered_prior_history": false,
+            "first_service_admission": true,
         })
+    );
+    let (reply, recovered) = tokio::sync::oneshot::channel();
+    Box::pin(actor.handle_request(AsyncRuntimeRequest::RecoverClaimedTranscripts { reply })).await;
+    let completion = next_completion(&mut actor).await;
+    Box::pin(actor.handle_request(completion)).await;
+    assert_eq!(recovered.await.unwrap().unwrap(), 0);
+    assert_eq!(
+        diagnostics(&actor).last().unwrap(),
+        &serde_json::json!({
+            "kind": "transcript_receipt_admission_failed",
+            "error_kind": "Conflict",
+            "verified_overlap_mismatch": true,
+            "receipt_artifacts_observed_absent": true,
+            "recovered_prior_history": false,
+            "first_service_admission": false,
+        })
+    );
+    assert_eq!(
+        actor
+            .side_effect_routes
+            .held_transcript_receipt_for_tests(id, &path),
+        Some((&batch, true))
     );
     assert!(actor.drain_persistence_claims(64).unwrap().is_empty());
     assert!(store.pending_append_receipts().unwrap().is_empty());

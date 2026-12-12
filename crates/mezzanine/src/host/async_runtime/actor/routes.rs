@@ -101,6 +101,8 @@ struct QueuedPersistence {
     receipt_held: bool,
     receipt_failed: bool,
     direct_submission: bool,
+    /// Sticky across explicit failed-receipt recovery, even before redispatch.
+    receipt_recovery_requested: bool,
 }
 
 /// One worker-owned transcript claim and its permanent-failure fence.
@@ -632,6 +634,7 @@ impl RuntimeSideEffectRouter {
             receipt_held: claim_id.is_some(),
             receipt_failed: false,
             direct_submission: false,
+            receipt_recovery_requested: false,
         });
     }
 
@@ -692,22 +695,35 @@ impl RuntimeSideEffectRouter {
     }
 
     /// Consumes only the issued dispatch, not a scalar ID or an older retry.
+    /// Returns whether it was a first ordinary service-owned admission. This
+    /// is routing provenance, not evidence about writes made by the store.
     pub(super) fn finish_dispatched_transcript_receipt(
         &mut self,
         id: u64,
         dispatch: Option<&Arc<()>>,
         accepted: bool,
-    ) -> bool {
+    ) -> Option<bool> {
         if !self
             .transcript_receipt_dispatches
             .get(&id)
             .zip(dispatch)
             .is_some_and(|(expected, actual)| Arc::ptr_eq(expected, actual))
         {
-            return false;
+            return None;
         }
+        let first_service_admission = self.persistence.iter().any(|queued| {
+            queued.claim_id == Some(id)
+                && queued.receipt_held
+                && !queued.direct_submission
+                && !queued.receipt_recovery_requested
+                && matches!(
+                    queued.effect,
+                    RuntimeSideEffect::PersistTranscriptEntries { .. }
+                )
+        });
         self.transcript_receipt_dispatches.remove(&id);
         self.finish_transcript_receipt(id, accepted)
+            .then_some(first_service_admission)
     }
 
     /// Releases an exact fsynced receipt; a failed service append stays held
@@ -743,6 +759,7 @@ impl RuntimeSideEffectRouter {
                 && let Some(id) = queued.claim_id
             {
                 queued.receipt_failed = false;
+                queued.receipt_recovery_requested = true;
                 self.unscheduled_transcript_receipts
                     .insert(id, queued.effect.clone());
                 count += 1;
@@ -1473,6 +1490,7 @@ impl RuntimeSideEffectRouter {
                         receipt_held: false,
                         receipt_failed: false,
                         direct_submission: false,
+                        receipt_recovery_requested: true,
                     },
                 );
                 self.bookkeeping_writer_cursor = 0;
@@ -2136,16 +2154,14 @@ mod transcript_claim_tests {
             route.dispatch_transcript_receipts_after(0, &first_dispatch)[0].0,
             rejected_id
         );
-        assert!(route.finish_dispatched_transcript_receipt(
-            rejected_id,
-            Some(&first_dispatch),
-            false
-        ));
-        assert!(!route.finish_dispatched_transcript_receipt(
-            rejected_id,
-            Some(&first_dispatch),
-            true
-        ));
+        assert_eq!(
+            route.finish_dispatched_transcript_receipt(rejected_id, Some(&first_dispatch), false),
+            Some(true)
+        );
+        assert_eq!(
+            route.finish_dispatched_transcript_receipt(rejected_id, Some(&first_dispatch), true),
+            None
+        );
         assert!(route.drain_persistence_claims(1).is_empty());
         assert_eq!(route.retry_failed_transcript_receipts(), 1);
         let retry_dispatch = Arc::new(());
@@ -2153,18 +2169,19 @@ mod transcript_claim_tests {
             route.dispatch_transcript_receipts_after(0, &retry_dispatch)[0].0,
             rejected_id
         );
-        assert!(!route.finish_dispatched_transcript_receipt(rejected_id, None, true));
-        assert!(!route.finish_dispatched_transcript_receipt(
-            rejected_id,
-            Some(&first_dispatch),
-            true
-        ));
+        assert_eq!(
+            route.finish_dispatched_transcript_receipt(rejected_id, None, true),
+            None
+        );
+        assert_eq!(
+            route.finish_dispatched_transcript_receipt(rejected_id, Some(&first_dispatch), true),
+            None
+        );
         assert!(route.drain_persistence_claims(1).is_empty());
-        assert!(route.finish_dispatched_transcript_receipt(
-            rejected_id,
-            Some(&retry_dispatch),
-            true
-        ));
+        assert_eq!(
+            route.finish_dispatched_transcript_receipt(rejected_id, Some(&retry_dispatch), true),
+            Some(false)
+        );
         assert_eq!(route.drain_persistence_claims(1).len(), 1);
         let _ = std::fs::remove_dir_all(root);
     }
