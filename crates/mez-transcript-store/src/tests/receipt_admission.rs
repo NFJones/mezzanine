@@ -2778,6 +2778,103 @@ fn accounted_receipt_admission_refuses_replaced_inventory_directory() {
     );
 }
 
+/// A valid receipt inventory does not authorize rebinding the payload parent
+/// while the original conversation lock is still held.
+#[test]
+fn accounted_receipt_refuses_replaced_payload_directory_after_inventory() {
+    refuse_replaced_ordinary_owner_after_inventory(false);
+}
+
+/// A descriptor locked before inventory cannot authorize work once the
+/// live name selects a different advisory lock.
+#[test]
+fn accounted_receipt_refuses_replaced_lock_after_inventory() {
+    refuse_replaced_ordinary_owner_after_inventory(true);
+}
+
+fn refuse_replaced_ordinary_owner_after_inventory(replace_lock: bool) {
+    for committing in [false, true] {
+        let root = temp_root("accounted-replaced-payload-parent");
+        let store = AgentTranscriptStore::new(&root);
+        let row = entry("conversation-a", 1, TranscriptRole::User);
+        let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+        let raw = store.transcript_path(batch.conversation_id()).unwrap();
+        let directory = raw.parent().unwrap();
+        let original = root.join("original-payload");
+        fs::create_dir_all(directory).unwrap();
+        fs::create_dir(root.join(".append-receipts")).unwrap();
+        if committing {
+            store.accept_transcript_append_receipt(&batch, 1).unwrap();
+        }
+
+        let (observed, entered) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        store.gate_conversation_receipt_enumeration_for_tests(
+            batch.conversation_id(),
+            observed,
+            resume,
+        );
+        let worker = thread::spawn({
+            let store = store.clone();
+            let batch = batch.clone();
+            move || {
+                if committing {
+                    store.commit_accounted_transcript_batch(&batch, 1).map(drop)
+                } else {
+                    store.accept_transcript_append_receipt(&batch, 1)
+                }
+            }
+        });
+        let reached = entered.recv_timeout(Duration::from_secs(5));
+        let replaced = reached.is_ok().then(|| {
+            if replace_lock {
+                let lock = root.join(".conversation-locks/conversation-a.lock");
+                fs::rename(&lock, root.join("original.lock"))?;
+                fs::write(lock, b"replacement lock")
+            } else {
+                fs::rename(directory, &original)?;
+                fs::create_dir(directory)
+            }
+        });
+        let released = release.send(());
+        let result = worker.join().unwrap();
+        reached.unwrap();
+        replaced.unwrap().unwrap();
+        released.unwrap();
+
+        let replacement_count = fs::read_dir(directory).unwrap().count();
+        let retained = store.pending_append_receipts();
+        if replace_lock {
+            let lock = root.join(".conversation-locks/conversation-a.lock");
+            assert_eq!(fs::read(&lock).unwrap(), b"replacement lock");
+            fs::rename(root.join("original.lock"), lock).unwrap();
+        } else {
+            fs::remove_dir(directory).unwrap();
+            fs::rename(&original, directory).unwrap();
+        }
+        let recovered = store.commit_accounted_transcript_batch(&batch, 1);
+        let rows = store.inspect(batch.conversation_id());
+        let remaining = store.pending_append_receipts();
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(
+            result.unwrap_err().kind(),
+            crate::TranscriptStoreErrorKind::Conflict
+        );
+        assert_eq!(replacement_count, 0);
+        assert_eq!(
+            retained.unwrap(),
+            if committing {
+                vec![vec![row.clone()]]
+            } else {
+                vec![]
+            }
+        );
+        assert!(recovered.unwrap() > 0);
+        assert_eq!(rows.unwrap(), vec![row]);
+        assert!(remaining.unwrap().is_empty());
+    }
+}
+
 /// A selected receipt disappearing while A's lock is held is not cooperative
 /// retirement. Simulated external loss must still fail admission; this guards
 /// against fixing the unrelated B race by broadly suppressing NotFound errors.

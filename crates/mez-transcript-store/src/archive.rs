@@ -335,10 +335,15 @@ impl AgentTranscriptStore {
         Ok(file)
     }
 
-    /// Requalifies the selected leaf after flock grants the lease. Another
-    /// worker could otherwise lock a replacement while this waiter owns the
-    /// old descriptor. This does not pin the namespace against later edits.
-    fn check_acquired_conversation_lock(&self, conversation_id: &str, file: &File) -> Result<()> {
+    /// Requalifies the selected leaf after acquiring the lease or resuming
+    /// after receipt inventory. Another worker could otherwise lock a
+    /// replacement while this worker owns the old descriptor. This does not
+    /// pin the namespace against later edits.
+    pub(super) fn check_acquired_conversation_lock(
+        &self,
+        conversation_id: &str,
+        file: &File,
+    ) -> Result<()> {
         let directory = self.root.join(".conversation-locks");
         let changed =
             || TranscriptStoreError::conflict("conversation lock changed during acquisition");

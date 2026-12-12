@@ -1170,15 +1170,54 @@ impl AgentTranscriptStore {
         &self,
         batch: &TranscriptAppendBatch,
         receipt: &AppendReceipt,
-        _lease: &fs::File,
+        lease: &fs::File,
         capture_extension: bool,
     ) -> Result<AdmittedAppendReceipt> {
-        if batch.row_accounting().is_some() {
+        let payload = if batch.row_accounting().is_some() {
             self.check_ordinary_transcript_destination(&receipt.conversation_id)?;
-        }
+            let path = self.root.join(&receipt.conversation_id);
+            let selected = match OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(&path)
+            {
+                Ok(directory) => Some(directory),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            };
+            Some((path, selected))
+        } else {
+            None
+        };
         let entries = batch.entries();
         let (inventory_directory, paths) =
             self.append_receipt_inventory(Some(&receipt.conversation_id))?;
+        if let Some((path, selected)) = &payload {
+            // Inventory may wait on I/O. Do not use that observation with a
+            // different payload parent, even if the conversation lock and
+            // receipt directory themselves still match. This recheck is not
+            // a namespace lease or a binding for later SQLite opens.
+            let unchanged = match (fs::symlink_metadata(path), selected) {
+                (Ok(named), Some(directory)) => {
+                    let opened = directory.metadata()?;
+                    named.is_dir() && (named.dev(), named.ino()) == (opened.dev(), opened.ino())
+                }
+                (Err(error), None) if error.kind() == std::io::ErrorKind::NotFound => true,
+                (Err(error), _) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error.into());
+                }
+                _ => false,
+            };
+            if !unchanged {
+                return Err(TranscriptStoreError::conflict(
+                    "ordinary transcript payload directory changed during receipt inventory",
+                ));
+            }
+            self.check_acquired_conversation_lock(&receipt.conversation_id, lease)?;
+            // Check the placement family before SQLite can consume a journal.
+            // The RAW inspection below independently qualifies its opened file.
+            super::row_origins::check_ordinary_placement_destination(path)?;
+        }
         let inventory_directory = inventory_directory.as_ref();
         let names = batch.row_accounting().map(|_| {
             let published = receipt.filename();
