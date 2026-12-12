@@ -2558,6 +2558,83 @@ fn accounted_transcript_commit_retains_receipt_during_catalog_contention() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// The store can commit an independent accounted append while A is paused
+/// under its real conversation lease, in either admission or writer recheck.
+/// This is the storage control for the actor's held-receipt regressions.
+#[test]
+fn accounted_append_commits_while_other_conversation_inventory_is_held() {
+    for at_write in [false, true] {
+        let root = temp_root("accounted-held-conversation");
+        let store = AgentTranscriptStore::new(&root);
+        fs::create_dir_all(root.join(".append-receipts")).unwrap();
+        let batch = |id| {
+            crate::TranscriptAppendBatch::owned_rows(vec![entry(id, 1, TranscriptRole::User)])
+                .unwrap()
+        };
+        let a = batch("conversation-a");
+        let b = batch("conversation-b");
+        if at_write {
+            store.accept_transcript_append_receipt(&a, 1).unwrap();
+        }
+
+        let (observed, entered) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        store.gate_conversation_receipt_enumeration_for_tests(
+            a.conversation_id(),
+            observed,
+            resume,
+        );
+        let a_worker = thread::spawn({
+            let store = store.clone();
+            let a = a.clone();
+            move || {
+                if at_write {
+                    store.commit_accounted_transcript_batch(&a, 1).map(drop)
+                } else {
+                    store.accept_transcript_append_receipt(&a, 1)
+                }
+            }
+        });
+        let gate = entered.recv_timeout(Duration::from_secs(5));
+        let (committed, observed_commit) = mpsc::channel();
+        let b_worker = thread::spawn({
+            let store = store.clone();
+            let b = b.clone();
+            move || {
+                let result = store.commit_accounted_transcript_batch(&b, 2);
+                let _ = committed.send(result);
+            }
+        });
+        let b_result = observed_commit.recv_timeout(Duration::from_secs(5));
+        // Only inspect B after its writer has returned: a timed-out writer
+        // could still own B's lease while waiting for the gate held by A.
+        let b_before_release = matches!(&b_result, Ok(Ok(_))).then(|| {
+            (
+                store.inspect(b.conversation_id()),
+                store.has_unsettled_append_receipts(b.conversation_id()),
+            )
+        });
+        let a_written = store.transcript_path(a.conversation_id()).unwrap().exists();
+        let released = release.send(());
+        let a_result = a_worker.join();
+        b_worker.join().unwrap();
+        gate.unwrap();
+        released.unwrap();
+        a_result.unwrap().unwrap();
+        assert!(b_result.unwrap().unwrap() > 0);
+        let (b_before_release, b_pending) = b_before_release.unwrap();
+        assert_eq!(b_before_release.unwrap(), b.entries());
+        assert!(!b_pending.unwrap());
+        assert!(!a_written);
+        if !at_write {
+            store.commit_accounted_transcript_batch(&a, 1).unwrap();
+        }
+        assert_eq!(store.inspect(a.conversation_id()).unwrap(), a.entries());
+        assert!(store.pending_append_receipts().unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
 /// A's lock cannot protect B's receipt pathname. Retire B after A enumerates
 /// it, then require A's unrelated valid admission to succeed without a retry.
 /// This forces the historical stat/open NotFound rather than hoping for a race.

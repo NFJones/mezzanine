@@ -918,7 +918,7 @@ async fn independent_transcript_append_while_held(hold_write: bool, cancel_write
     let mut service = test_service_with_event_log();
     if !hold_write {
         let (observed, held) = barrier.take().unwrap();
-        store.gate_next_receipt_enumeration_for_tests(observed, held);
+        store.gate_conversation_receipt_enumeration_for_tests(&a.conversation_id, observed, held);
         service.queue_transcript_for_tests(effect(&a));
     }
     let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
@@ -937,7 +937,11 @@ async fn independent_transcript_append_while_held(hold_write: bool, cancel_write
             }
             assert_eq!(store.pending_append_receipts().unwrap().len(), 3);
             let (observed, held) = barrier.take().unwrap();
-            store.gate_next_receipt_enumeration_for_tests(observed, held);
+            store.gate_conversation_receipt_enumeration_for_tests(
+                &a.conversation_id,
+                observed,
+                held,
+            );
             if cancel_writer {
                 let config = AsyncRuntimeSideEffectServiceConfig {
                     max_polls: 10_000,

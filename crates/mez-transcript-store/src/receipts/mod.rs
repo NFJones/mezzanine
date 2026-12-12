@@ -74,6 +74,8 @@ const TYPED_INITIAL_RECEIPT_VERSION: u64 = 7;
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Debug)]
 pub(super) struct ReceiptEnumerationBarrier {
+    /// If set, only an inventory for this exact conversation consumes the gate.
+    conversation_id: Option<String>,
     /// Reports that the path snapshot has been captured.
     observed: std::sync::mpsc::Sender<()>,
     /// Releases the scan after a competing conversation finishes settlement.
@@ -707,11 +709,14 @@ impl AgentTranscriptStore {
 
     /// Enumerates paths only, without claiming any conversation's receipt content.
     fn append_receipt_paths(&self) -> Result<Vec<PathBuf>> {
-        self.append_receipt_inventory().map(|(_, paths)| paths)
+        self.append_receipt_inventory(None).map(|(_, paths)| paths)
     }
 
     /// Captures names under an open directory, without opening unrelated files.
-    fn append_receipt_inventory(&self) -> Result<(Option<fs::File>, Vec<PathBuf>)> {
+    fn append_receipt_inventory(
+        &self,
+        _conversation_id: Option<&str>,
+    ) -> Result<(Option<fs::File>, Vec<PathBuf>)> {
         let path = self.append_receipt_directory();
         let directory = match OpenOptions::new()
             .read(true)
@@ -739,7 +744,7 @@ impl AgentTranscriptStore {
         }
         paths.sort();
         #[cfg(any(test, feature = "test-support"))]
-        self.wait_at_receipt_enumeration_barrier()?;
+        self.wait_at_receipt_enumeration_barrier(_conversation_id)?;
         check_receipt_directory_selection(&path, &directory)?;
         Ok((Some(directory), paths))
     }
@@ -832,20 +837,51 @@ impl AgentTranscriptStore {
         observed: std::sync::mpsc::Sender<()>,
         resume: std::sync::mpsc::Receiver<()>,
     ) {
-        *self.receipt_enumeration_barrier.lock().unwrap() =
-            Some(ReceiptEnumerationBarrier { observed, resume });
+        self.install_receipt_enumeration_gate(None, observed, resume);
+    }
+
+    /// Gates only a receipt inventory captured for this conversation. Store-wide
+    /// observers and other conversations cannot consume the one-shot handshake.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn gate_conversation_receipt_enumeration_for_tests(
+        &self,
+        conversation_id: &str,
+        observed: std::sync::mpsc::Sender<()>,
+        resume: std::sync::mpsc::Receiver<()>,
+    ) {
+        self.install_receipt_enumeration_gate(Some(conversation_id.to_owned()), observed, resume);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn install_receipt_enumeration_gate(
+        &self,
+        conversation_id: Option<String>,
+        observed: std::sync::mpsc::Sender<()>,
+        resume: std::sync::mpsc::Receiver<()>,
+    ) {
+        *self.receipt_enumeration_barrier.lock().unwrap() = Some(ReceiptEnumerationBarrier {
+            conversation_id,
+            observed,
+            resume,
+        });
     }
 
     /// Consumes the per-store handshake without retaining its mutex while paused.
     #[cfg(any(test, feature = "test-support"))]
-    fn wait_at_receipt_enumeration_barrier(&self) -> Result<()> {
-        let barrier = self
-            .receipt_enumeration_barrier
-            .lock()
-            .map_err(|_| {
+    fn wait_at_receipt_enumeration_barrier(&self, conversation_id: Option<&str>) -> Result<()> {
+        let barrier = {
+            let mut slot = self.receipt_enumeration_barrier.lock().map_err(|_| {
                 TranscriptStoreError::invalid_state("receipt enumeration test barrier poisoned")
-            })?
-            .take();
+            })?;
+            if slot.as_ref().is_some_and(|barrier| {
+                barrier.conversation_id.is_none()
+                    || barrier.conversation_id.as_deref() == conversation_id
+            }) {
+                slot.take()
+            } else {
+                None
+            }
+        };
         if let Some(barrier) = barrier {
             barrier.observed.send(()).map_err(|_| {
                 TranscriptStoreError::invalid_state(
@@ -918,7 +954,7 @@ impl AgentTranscriptStore {
         &self,
         conversation_id: &str,
     ) -> Result<()> {
-        let (directory, paths) = self.append_receipt_inventory()?;
+        let (directory, paths) = self.append_receipt_inventory(Some(conversation_id))?;
         self.read_append_admission_receipts_locked(conversation_id, directory.as_ref(), paths)
             .map(|_| ())
     }
@@ -1141,7 +1177,8 @@ impl AgentTranscriptStore {
             self.check_ordinary_transcript_destination(&receipt.conversation_id)?;
         }
         let entries = batch.entries();
-        let (inventory_directory, paths) = self.append_receipt_inventory()?;
+        let (inventory_directory, paths) =
+            self.append_receipt_inventory(Some(&receipt.conversation_id))?;
         let inventory_directory = inventory_directory.as_ref();
         let names = batch.row_accounting().map(|_| {
             let published = receipt.filename();
