@@ -682,6 +682,69 @@ fn accounted_matched_settlement_preserves_receipt_when_raw_is_replaced() {
     assert!(remaining.unwrap().is_empty());
 }
 
+/// The new rows still match, but a valid-looking edit to the earlier prefix
+/// must not make the original live write eligible for receipt retirement.
+#[test]
+fn accounted_extension_settlement_refuses_changed_prefix() {
+    let root = temp_root("accounted-changed-prefix-at-settlement");
+    let store = AgentTranscriptStore::new(&root);
+    let cid = "conversation-b";
+    let first = entry(cid, 1, TranscriptRole::User);
+    let last = entry(cid, 2, TranscriptRole::Assistant);
+    let prefix = crate::TranscriptAppendBatch::owned_rows(vec![first.clone()]).unwrap();
+    let batch = crate::TranscriptAppendBatch::owned_rows(vec![last.clone()]).unwrap();
+    store.commit_accounted_transcript_batch(&prefix, 1).unwrap();
+    store.accept_transcript_append_receipt(&batch, 2).unwrap();
+    let path = store.transcript_path(cid).unwrap();
+    let (observed, entered) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    *store.receipt_settlement_scan_barrier.lock().unwrap() =
+        Some(crate::types::ArchiveRecoveryReadBarrier { observed, resume });
+    let writer = thread::spawn({
+        let store = store.clone();
+        let batch = batch.clone();
+        move || store.commit_accounted_transcript_batch(&batch, 2)
+    });
+    let reached = entered.recv_timeout(Duration::from_secs(5));
+    let changed = reached.is_ok().then(|| {
+        let original = fs::read(&path).unwrap();
+        let mut changed = first.clone();
+        changed.content = "content X".into();
+        let changed = format!(
+            "{}\n{}\n",
+            encode_transcript_entry(&changed).unwrap(),
+            encode_transcript_entry(&last).unwrap()
+        );
+        assert_eq!(original.len(), changed.len());
+        fs::write(&path, changed.as_bytes()).unwrap();
+        (original, changed)
+    });
+    let released = release.send(());
+    let refused = writer.join().unwrap();
+    reached.expect("commit did not reach receipt settlement");
+    released.unwrap();
+    let (original, changed) = changed.unwrap();
+    let after = fs::read(&path).unwrap();
+    let held = store.pending_append_receipts().unwrap();
+    fs::write(&path, &original).unwrap();
+    let recovered = store.commit_accounted_transcript_batch(&batch, 2);
+    let final_bytes = fs::read(&path).unwrap();
+    let remaining = store.pending_append_receipts().unwrap();
+    fs::remove_dir_all(root).unwrap();
+
+    let error = refused.unwrap_err();
+    assert_eq!(error.kind(), crate::TranscriptStoreErrorKind::Conflict);
+    assert_eq!(
+        error.ordinary_append_stage(),
+        Some(crate::OrdinaryAppendFailureStage::ReceiptSettlement)
+    );
+    assert_eq!(after, changed.as_bytes());
+    assert_eq!(held, [vec![last]]);
+    assert_eq!(recovered.unwrap(), 0);
+    assert_eq!(final_bytes, original);
+    assert!(remaining.is_empty());
+}
+
 /// An equivalent placement database is not the file the writer published to.
 #[test]
 fn accounted_settlement_preserves_receipt_when_placement_is_replaced() {

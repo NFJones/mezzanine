@@ -83,9 +83,8 @@ fn ordinary_receipt_admission_and_late_settlement_decode_each_row_once() {
             "receipt admission decoded prior rows twice"
         );
         assert_eq!(
-            commit,
-            count + count + 1,
-            "commit should decode the prefix at admission and the complete archive at settlement, not during extension"
+            commit, count,
+            "new suffix commit should decode the prior rows only at admission"
         );
         assert_eq!(late, count + 1, "late ACK decoded committed rows twice");
     }

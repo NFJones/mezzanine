@@ -49,6 +49,7 @@ thread_local! {
 pub(super) struct ReconciledRawTranscript {
     path: PathBuf,
     file: std_fs::File,
+    appended_image: Option<(u64, [u8; 32])>,
 }
 
 /// A checked admission image for an entirely new suffix under the same lease.
@@ -56,7 +57,7 @@ pub(super) struct ReconciledRawTranscript {
 pub(super) struct ValidatedRawExtension {
     source: ReconciledRawTranscript,
     committed: u64,
-    digest: [u8; 32],
+    digest: Sha256,
 }
 
 /// Placement observed on the original append descriptor immediately before writing.
@@ -1670,6 +1671,7 @@ impl AgentTranscriptStore {
             return Ok((0, None));
         }
         let mut bytes = 0usize;
+        let verify_appended_image = extension.is_some();
         let (mut path, mut source, committed, matched, validated_raw) =
             if let Some(extension) = extension {
                 if entries[0].sequence <= extension.committed {
@@ -1722,13 +1724,7 @@ impl AgentTranscriptStore {
                         "transcript append sequence conflicts with durable contents",
                     ));
                 }
-                (
-                    path,
-                    source,
-                    committed,
-                    matched,
-                    validated_raw.finalize().into(),
-                )
+                (path, source, committed, matched, validated_raw)
             };
         #[cfg(test)]
         if matched < entries.len() {
@@ -1742,6 +1738,8 @@ impl AgentTranscriptStore {
             }
         }
         let mut next_sequence = committed.saturating_add(1);
+        let prefix_digest = validated_raw.clone().finalize().into();
+        let mut appended_digest = verify_appended_image.then_some(validated_raw);
         for &entry in &entries[matched..] {
             if entry.sequence != next_sequence {
                 return Err(if entry.sequence > next_sequence {
@@ -1758,7 +1756,12 @@ impl AgentTranscriptStore {
                 let writer =
                     self.open_reconciled_raw_writer(conversation_id, &path, source.as_ref())?;
                 if source.is_some() {
-                    self.check_raw_before_extension(conversation_id, &writer, validated_raw)?;
+                    self.check_raw_image(
+                        conversation_id,
+                        &writer,
+                        prefix_digest,
+                        "transcript raw bytes changed before extension",
+                    )?;
                 }
                 path = writer.path;
                 source = Some(writer.file);
@@ -1767,7 +1770,11 @@ impl AgentTranscriptStore {
                 TranscriptStoreError::invalid_state("transcript extension has no raw writer")
             })?;
             self.check_selected_raw_transcript(conversation_id, &path, file)?;
-            bytes = bytes.saturating_add(self.write_transcript_row_locked(entry, file)?);
+            bytes = bytes.saturating_add(self.write_transcript_row_locked(
+                entry,
+                file,
+                appended_digest.as_mut(),
+            )?);
             if !publish_catalog_at_batch_end {
                 self.publish_transcript_append_catalog(conversation_id)?;
             }
@@ -1828,9 +1835,16 @@ impl AgentTranscriptStore {
             self.publish_transcript_append_catalog(conversation_id)?;
             self.check_selected_raw_transcript(conversation_id, &path, file)?;
         }
+        let appended_image = appended_digest
+            .zip(entries.last())
+            .map(|(digest, row)| (row.sequence, digest.finalize().into()));
         Ok((
             bytes,
-            source.map(|file| ReconciledRawTranscript { path, file }),
+            source.map(|file| ReconciledRawTranscript {
+                path,
+                file,
+                appended_image,
+            }),
         ))
     }
 
@@ -3901,18 +3915,23 @@ impl AgentTranscriptStore {
             };
             (path, writer)
         };
-        Ok(ReconciledRawTranscript { path, file })
+        Ok(ReconciledRawTranscript {
+            path,
+            file,
+            appended_image: None,
+        })
     }
 
-    /// Rechecks the bytes validated for this append on the selected writer.
+    /// Checks an expected byte image on the selected writer without decoding it.
     /// Setup can rename or chmod legacy RAW, so comparing timestamps across
     /// setup would reject a legitimate promotion. This is a point-in-time
     /// check; the conversation lease only excludes cooperating writers.
-    fn check_raw_before_extension(
+    fn check_raw_image(
         &self,
         conversation_id: &str,
         writer: &ReconciledRawTranscript,
         expected: [u8; 32],
+        changed_message: &'static str,
     ) -> Result<()> {
         let mut file = &writer.file;
         self.check_selected_raw_transcript(conversation_id, &writer.path, file)?;
@@ -3937,9 +3956,7 @@ impl AgentTranscriptStore {
             || actual != expected
             || !crate::prefix_seal::raw_observation_unchanged(&before, &file.metadata()?)
         {
-            return Err(TranscriptStoreError::conflict(
-                "transcript raw bytes changed before extension",
-            ));
+            return Err(TranscriptStoreError::conflict(changed_message));
         }
         Ok(())
     }
@@ -3969,7 +3986,7 @@ impl AgentTranscriptStore {
             &path,
             OpenOptions::new().create(true).append(true).mode(0o600),
         )?;
-        let bytes = self.write_transcript_row_locked(entry, &mut file)?;
+        let bytes = self.write_transcript_row_locked(entry, &mut file, None)?;
         self.publish_transcript_append_catalog(&entry.conversation_id)?;
         Ok(bytes)
     }
@@ -3979,6 +3996,7 @@ impl AgentTranscriptStore {
         &self,
         entry: &TranscriptEntry,
         file: &mut std_fs::File,
+        appended_digest: Option<&mut Sha256>,
     ) -> Result<usize> {
         let encoded = encode_transcript_entry(entry)?;
         file.write_all(encoded.as_bytes())?;
@@ -4006,6 +4024,10 @@ impl AgentTranscriptStore {
             )));
         }
         self.update_summary_after_append(entry)?;
+        if let Some(digest) = appended_digest {
+            digest.update(encoded.as_bytes());
+            digest.update(b"\n");
+        }
         Ok(encoded.len().saturating_add(1))
     }
 
@@ -4698,7 +4720,7 @@ impl AgentTranscriptStore {
             .then(|| ValidatedRawExtension {
                 source,
                 committed: count,
-                digest: digest.finalize().into(),
+                digest,
             });
         Ok((count, matches, extension))
     }
@@ -4710,6 +4732,15 @@ impl AgentTranscriptStore {
         entries: &[TranscriptEntry],
         source: &ReconciledRawTranscript,
     ) -> Result<(u64, bool)> {
+        if let Some((count, digest)) = source.appended_image {
+            self.check_raw_image(
+                conversation_id,
+                source,
+                digest,
+                "transcript raw bytes changed before receipt settlement",
+            )?;
+            return Ok((count, true));
+        }
         self.check_reconciled_raw_source_locked(conversation_id, source)?;
         let mut file = &source.file;
         file.rewind()?;
@@ -4796,7 +4827,15 @@ impl AgentTranscriptStore {
                 "transcript raw file changed during receipt overlap observation",
             ));
         }
-        Ok((count, matches, ReconciledRawTranscript { path, file }))
+        Ok((
+            count,
+            matches,
+            ReconciledRawTranscript {
+                path,
+                file,
+                appended_image: None,
+            },
+        ))
     }
 
     /// Streams raw rows from an already selected and opened archive. The
