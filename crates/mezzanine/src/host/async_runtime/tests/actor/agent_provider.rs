@@ -1253,7 +1253,10 @@ async fn async_actor_expires_lost_provider_persistence_result() {
         .join("\n");
     assert!(pane.contains("stage=awaiting_worker"), "{pane}");
     let text = pane.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(text.contains("committed and must not be replayed"), "{pane}");
+    assert!(
+        text.contains("committed and must not be replayed"),
+        "{pane}"
+    );
 }
 
 /// Verifies that provider completions queue durable transcript entries for the
