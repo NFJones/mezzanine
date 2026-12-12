@@ -128,6 +128,83 @@ fn accounted_overlap_refusal_reports_prior_row_origin_recovery() {
     assert!(receipts.is_empty());
 }
 
+/// SQLite can restore a hot rollback journal before the application finds
+/// that there is no row-origin rewrite intent. An overlap refusal still does
+/// not prove that the admission left placement storage untouched.
+#[test]
+fn accounted_overlap_refusal_can_follow_sqlite_rollback() {
+    const CHILD_DB: &str = "MEZ_TEST_ROW_ORIGINS_HOT_JOURNAL_DB";
+    if let Some(path) = std::env::var_os(CHILD_DB) {
+        let connection = Connection::open(path).unwrap();
+        // A tiny cache makes the uncommitted changes spill to the main file.
+        // Exit without dropping the connection so SQLite leaves real recovery
+        // work for the next owner rather than rolling back in this process.
+        connection
+            .execute_batch(
+                "PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;
+                 PRAGMA cache_size=1; PRAGMA cache_spill=ON;
+                 BEGIN IMMEDIATE; UPDATE spill_fixture SET body=randomblob(8192);",
+            )
+            .unwrap();
+        std::process::exit(0);
+    }
+
+    let (store, rows) = fixture("hot-journal");
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(store.root().to_path_buf());
+    let db = store.root().join("source").join(FILE_NAME);
+    let lease = store.acquire_conversation_lock("source").unwrap();
+    let connection = store.open_row_origins_locked("source").unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE spill_fixture(body BLOB NOT NULL);
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<32)
+             INSERT INTO spill_fixture SELECT zeroblob(8192) FROM n;",
+        )
+        .unwrap();
+    drop(connection);
+    drop(lease);
+    let original_db = fs::read(&db).unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "row_origins::tests::accounted_overlap_refusal_can_follow_sqlite_rollback",
+        ])
+        .env(CHILD_DB, &db)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let journal = db.with_extension("sqlite3-journal");
+    assert!(journal.is_file(), "child must leave an unfinished journal");
+    assert_ne!(
+        fs::read(&db).unwrap(),
+        original_db,
+        "transaction must spill"
+    );
+
+    let raw = store.existing_transcript_path_for("source").unwrap();
+    let original_raw = fs::read(&raw).unwrap();
+    let mut conflicting = rows[0].clone();
+    conflicting.content = "conflicts after SQLite rollback".into();
+    let batch = crate::TranscriptAppendBatch::owned_rows(vec![conflicting]).unwrap();
+    let refusal = store
+        .accept_transcript_append_receipt(&batch, 1)
+        .unwrap_err();
+    // Inspect bytes before any other SQLite call can recover the journal.
+    assert_eq!(fs::read(&db).unwrap(), original_db);
+    assert!(!journal.exists());
+    assert_eq!(fs::read(raw).unwrap(), original_raw);
+    assert!(refusal.is_verified_receipt_overlap_mismatch());
+    assert!(refusal.overlap_receipt_artifacts_observed_absent());
+    assert!(!refusal.recovered_prior_history());
+    assert!(store.pending_append_receipts().unwrap().is_empty());
+}
+
 /// Observing a missing presentation suffix must not consume a real pending
 /// transcript rewrite. A normal mutation lease still recovers it afterward.
 #[test]
