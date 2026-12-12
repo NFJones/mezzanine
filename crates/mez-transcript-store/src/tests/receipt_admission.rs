@@ -2101,6 +2101,76 @@ fn transcript_receipt_recovery_survives_retirement_before_lock() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// A captured receipt inventory cannot authorize an append in another directory,
+/// even when the replacement starts with byte-identical receipts.
+#[test]
+fn accounted_receipt_admission_refuses_replaced_inventory_directory() {
+    let root = temp_root("accounted-replaced-inventory");
+    let store = AgentTranscriptStore::new(&root);
+    let first = crate::TranscriptAppendBatch::owned_rows(vec![entry(
+        "conversation-a",
+        1,
+        TranscriptRole::User,
+    )])
+    .unwrap();
+    let second = crate::TranscriptAppendBatch::owned_rows(vec![entry(
+        "conversation-a",
+        2,
+        TranscriptRole::Assistant,
+    )])
+    .unwrap();
+    store.accept_transcript_append_receipt(&first, 1).unwrap();
+    let directory = root.join(".append-receipts");
+    let original = root.join("original-receipts");
+    let substitute = root.join("substitute-receipts");
+    fs::create_dir(&substitute).unwrap();
+    let receipt = fs::read_dir(&directory).unwrap().next().unwrap().unwrap();
+    let name = receipt.file_name();
+    let bytes = fs::read(receipt.path()).unwrap();
+    fs::copy(receipt.path(), substitute.join(&name)).unwrap();
+
+    let (observed, entered) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    store.gate_next_receipt_enumeration_for_tests(observed, resume);
+    let admission = thread::spawn({
+        let store = store.clone();
+        let second = second.clone();
+        move || store.accept_transcript_append_receipt(&second, 2)
+    });
+    let reached = entered.recv_timeout(Duration::from_secs(5));
+    let swapped = reached.is_ok().then(|| {
+        fs::rename(&directory, &original)?;
+        fs::rename(&substitute, &directory)
+    });
+    let released = release.send(());
+    let refused = admission.join().unwrap();
+    reached.unwrap();
+    swapped.unwrap().unwrap();
+    released.unwrap();
+
+    let replacement_count = fs::read_dir(&directory).unwrap().count();
+    let replacement_bytes = fs::read(directory.join(&name)).unwrap();
+    let original_bytes = fs::read(original.join(&name)).unwrap();
+    fs::rename(&directory, &substitute).unwrap();
+    fs::rename(&original, &directory).unwrap();
+    let retried = store.accept_transcript_append_receipt(&second, 2);
+    let pending = store.pending_append_receipts().unwrap();
+    fs::remove_dir_all(root).unwrap();
+
+    assert_eq!(
+        refused.unwrap_err().kind(),
+        crate::TranscriptStoreErrorKind::Conflict
+    );
+    assert_eq!(replacement_count, 1);
+    assert_eq!(replacement_bytes, bytes);
+    assert_eq!(original_bytes, bytes);
+    retried.unwrap();
+    assert_eq!(
+        pending,
+        vec![first.entries().to_vec(), second.entries().to_vec()]
+    );
+}
+
 /// A selected receipt disappearing while A's lock is held is not cooperative
 /// retirement. Simulated external loss must still fail admission; this guards
 /// against fixing the unrelated B race by broadly suppressing NotFound errors.

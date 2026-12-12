@@ -358,8 +358,9 @@ pub(super) fn is_custody_filename(path: &Path) -> bool {
 
 /// Generic receipt discovery validates native data with the same expansion
 /// limits, while leaving original-root completion and retirement untouched.
-pub(super) fn read_data(path: &Path) -> Result<AppendReceipt> {
-    decode(&read_bytes(&private_file(path)?)?)
+pub(super) fn read_data(file: &File) -> Result<AppendReceipt> {
+    validate_private_file(file)?;
+    decode(&read_bytes(file)?)
 }
 
 fn read_bytes(file: &File) -> Result<Vec<u8>> {

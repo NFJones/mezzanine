@@ -22,16 +22,20 @@
 //! codec and ownership. Recovery may settle an already complete historical
 //! promise; incomplete incompatible projection stays retained without replay.
 
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::{
+    ffi::OsStrExt,
+    fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+};
 use std::path::{Path, PathBuf};
 
 use mez_agent::transcript::{TranscriptEntry, validate_conversation_id};
 use rustix::fs::{
-    AtFlags, FileType, Mode, OFlags, RenameFlags, chmodat, fstat, mkdirat, openat, renameat_with,
-    statat, unlinkat,
+    AtFlags, Dir, FileType, Mode, OFlags, RenameFlags, chmodat, fstat, mkdirat, openat,
+    renameat_with, statat, unlinkat,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -497,6 +501,49 @@ fn check_receipt_directory_selection(path: &Path, directory: &fs::File) -> Resul
     Ok(())
 }
 
+/// Opens the selected receipt without following a leaf symlink. When the
+/// caller owns an inventory descriptor, both observations use that directory.
+fn open_selected_receipt(path: &Path, directory: Option<&fs::File>) -> Result<fs::File> {
+    let not_regular =
+        || TranscriptStoreError::invalid_state("transcript receipt is not a regular file");
+    let file = if let Some(directory) = directory {
+        let name = path.file_name().ok_or_else(not_regular)?;
+        let selected =
+            statat(directory, name, AtFlags::SYMLINK_NOFOLLOW).map_err(std::io::Error::from)?;
+        if FileType::from_raw_mode(selected.st_mode) != FileType::RegularFile {
+            return Err(not_regular());
+        }
+        let file = fs::File::from(
+            openat(
+                directory,
+                name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(std::io::Error::from)?,
+        );
+        let opened = fstat(&file).map_err(std::io::Error::from)?;
+        if (opened.st_dev, opened.st_ino) != (selected.st_dev, selected.st_ino) {
+            return Err(TranscriptStoreError::conflict(
+                "selected transcript receipt changed during open",
+            ));
+        }
+        file
+    } else {
+        if !fs::symlink_metadata(path)?.is_file() {
+            return Err(not_regular());
+        }
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?
+    };
+    if !file.metadata()?.is_file() {
+        return Err(not_regular());
+    }
+    Ok(file)
+}
+
 impl AgentTranscriptStore {
     fn append_receipt_directory(&self) -> PathBuf {
         self.root.join(".append-receipts")
@@ -504,24 +551,41 @@ impl AgentTranscriptStore {
 
     /// Enumerates paths only, without claiming any conversation's receipt content.
     fn append_receipt_paths(&self) -> Result<Vec<PathBuf>> {
-        let directory = self.append_receipt_directory();
-        match fs::symlink_metadata(&directory) {
-            Ok(metadata) if metadata.file_type().is_dir() => {}
-            Ok(_) => {
+        self.append_receipt_inventory().map(|(_, paths)| paths)
+    }
+
+    /// Captures names under an open directory, without opening unrelated files.
+    fn append_receipt_inventory(&self) -> Result<(Option<fs::File>, Vec<PathBuf>)> {
+        let path = self.append_receipt_directory();
+        let directory = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&path)
+        {
+            Ok(directory) => directory,
+            Err(error) if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
                 return Err(TranscriptStoreError::invalid_state(
                     "transcript receipt directory is not a real directory",
                 ));
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((None, Vec::new()));
+            }
             Err(error) => return Err(error.into()),
+        };
+        let mut paths = Vec::new();
+        for entry in Dir::read_from(&directory).map_err(std::io::Error::from)? {
+            let entry = entry.map_err(std::io::Error::from)?;
+            let name = entry.file_name().to_bytes();
+            if name != b"." && name != b".." {
+                paths.push(path.join(OsStr::from_bytes(name)));
+            }
         }
-        let mut paths = fs::read_dir(&directory)?
-            .map(|result| result.map(|entry| entry.path()))
-            .collect::<std::io::Result<Vec<_>>>()?;
         paths.sort();
         #[cfg(any(test, feature = "test-support"))]
         self.wait_at_receipt_enumeration_barrier()?;
-        Ok(paths)
+        check_receipt_directory_selection(&path, &directory)?;
+        Ok((Some(directory), paths))
     }
 
     /// Reads only identities whose exact append locks the caller already owns.
@@ -541,6 +605,15 @@ impl AgentTranscriptStore {
         conversation_ids: &[&str],
         paths: Vec<PathBuf>,
     ) -> Result<Vec<(PathBuf, AppendReceipt, Vec<TranscriptEntry>)>> {
+        self.read_selected_append_receipts(conversation_ids, paths, None)
+    }
+
+    fn read_selected_append_receipts(
+        &self,
+        conversation_ids: &[&str],
+        paths: Vec<PathBuf>,
+        directory: Option<&fs::File>,
+    ) -> Result<Vec<(PathBuf, AppendReceipt, Vec<TranscriptEntry>)>> {
         paths
             .into_iter()
             .filter_map(|path| match receipt_conversation_id(&path) {
@@ -550,15 +623,13 @@ impl AgentTranscriptStore {
             })
             .map(|path| {
                 let path = path?;
-                if !fs::symlink_metadata(&path)?.file_type().is_file() {
-                    return Err(TranscriptStoreError::invalid_state(
-                        "transcript receipt is not a regular file",
-                    ));
-                }
+                let mut file = open_selected_receipt(&path, directory)?;
                 let receipt: AppendReceipt = if custody::is_custody_filename(&path) {
-                    custody::read_data(&path)?
+                    custody::read_data(&file)?
                 } else {
-                    serde_json::from_slice(&fs::read(&path)?).map_err(|error| {
+                    let mut bytes = Vec::new();
+                    file.read_to_end(&mut bytes)?;
+                    serde_json::from_slice(&bytes).map_err(|error| {
                         TranscriptStoreError::invalid_state(format!(
                             "transcript receipt decode failed: {error}"
                         ))
@@ -691,7 +762,8 @@ impl AgentTranscriptStore {
         &self,
         conversation_id: &str,
     ) -> Result<()> {
-        self.read_append_admission_receipts_locked(conversation_id)
+        let (directory, paths) = self.append_receipt_inventory()?;
+        self.read_append_admission_receipts_locked(conversation_id, directory.as_ref(), paths)
             .map(|_| ())
     }
 
@@ -700,16 +772,20 @@ impl AgentTranscriptStore {
     fn read_append_admission_receipts_locked(
         &self,
         conversation_id: &str,
+        directory: Option<&fs::File>,
+        paths: Vec<PathBuf>,
     ) -> Result<Vec<(PathBuf, AppendReceipt, Vec<TranscriptEntry>)>> {
-        let paths = self.append_receipt_paths()?;
         let unsettled = || {
             TranscriptStoreError::conflict("canonical native input append remains unsettled")
                 .mark_local_transcript_precommit_retryable()
         };
-        if self.has_custody_staging_paths(conversation_id, None, &paths)? {
+        if self.has_custody_staging_in_inventory(conversation_id, None, &paths, directory)? {
             return Err(unsettled());
         }
-        let pending = self.read_locked_append_receipts_at(&[conversation_id], paths)?;
+        let pending = self.read_selected_append_receipts(&[conversation_id], paths, directory)?;
+        if let Some(directory) = directory {
+            check_receipt_directory_selection(&self.append_receipt_directory(), directory)?;
+        }
         if pending
             .iter()
             .any(|(_, receipt, _)| receipt.custody_plan().is_some())
@@ -884,7 +960,13 @@ impl AgentTranscriptStore {
             self.check_ordinary_transcript_destination(&receipt.conversation_id)?;
         }
         let entries = batch.entries();
-        let pending = self.read_append_admission_receipts_locked(&receipt.conversation_id)?;
+        let (inventory_directory, paths) = self.append_receipt_inventory()?;
+        let inventory_directory = inventory_directory.as_ref();
+        let pending = self.read_append_admission_receipts_locked(
+            &receipt.conversation_id,
+            inventory_directory,
+            paths,
+        )?;
         // Admission must not leave a replayable receipt for a sequence that
         // already belongs to different durable content. Check the complete
         // archive off-actor so an older batch cannot hide behind a long tail.
@@ -942,7 +1024,12 @@ impl AgentTranscriptStore {
                     && existing.row_accounting == receipt.row_accounting
                     && existing.initial_replay_epoch == receipt.initial_replay_epoch
                 {
-                    return self.sync_existing_append_receipt(batch, existing);
+                    let directory = inventory_directory.ok_or_else(|| {
+                        TranscriptStoreError::invalid_state(
+                            "receipt missing its inventory directory",
+                        )
+                    })?;
+                    return self.sync_existing_append_receipt(batch, existing, directory);
                 }
                 return Err(TranscriptStoreError::conflict(
                     "transcript receipt identity changed",
@@ -977,10 +1064,14 @@ impl AgentTranscriptStore {
             .custom_flags(libc::O_DIRECTORY)
             .open(&self.root)?;
         let directory_name = ".append-receipts";
-        let created = match mkdirat(&root, directory_name, Mode::from_raw_mode(0o700)) {
-            Ok(()) => true,
-            Err(rustix::io::Errno::EXIST) => false,
-            Err(error) => return Err(std::io::Error::from(error).into()),
+        let created = if inventory_directory.is_some() {
+            false
+        } else {
+            match mkdirat(&root, directory_name, Mode::from_raw_mode(0o700)) {
+                Ok(()) => true,
+                Err(rustix::io::Errno::EXIST) => false,
+                Err(error) => return Err(std::io::Error::from(error).into()),
+            }
         };
         // A restrictive umask can remove read permission before we can open
         // the new directory. Preserve owner mode repair at provisioning time.
@@ -1007,19 +1098,23 @@ impl AgentTranscriptStore {
         } else {
             None
         };
-        let directory = match openat(
-            &root,
-            directory_name,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
-            Ok(directory) => fs::File::from(directory),
-            Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
-                return Err(TranscriptStoreError::invalid_state(
-                    "transcript receipt directory is not a real directory",
-                ));
+        let directory = if let Some(original) = inventory_directory {
+            original.try_clone()?
+        } else {
+            match openat(
+                &root,
+                directory_name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(directory) => fs::File::from(directory),
+                Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+                    return Err(TranscriptStoreError::invalid_state(
+                        "transcript receipt directory is not a real directory",
+                    ));
+                }
+                Err(error) => return Err(std::io::Error::from(error).into()),
             }
-            Err(error) => return Err(std::io::Error::from(error).into()),
         };
         if let Some(expected) = created_identity {
             let opened = fstat(&directory).map_err(std::io::Error::from)?;
@@ -1111,26 +1206,19 @@ impl AgentTranscriptStore {
         &self,
         batch: &TranscriptAppendBatch,
         expected: &AppendReceipt,
+        directory: &fs::File,
     ) -> Result<()> {
         let root = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY)
             .open(&self.root)?;
-        let directory = fs::File::from(
-            openat(
-                &root,
-                ".append-receipts",
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(std::io::Error::from)?,
-        );
         let directory_path = self.append_receipt_directory();
+        check_receipt_directory_selection(&directory_path, directory)?;
         let name = expected.filename();
         let changed =
             || TranscriptStoreError::conflict("transcript receipt changed during admission");
         let inspect = || {
-            statat(&directory, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+            statat(directory, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
                 .map_err(std::io::Error::from)
                 .map_err(TranscriptStoreError::from)
         };
@@ -1142,7 +1230,7 @@ impl AgentTranscriptStore {
         }
         let mut file = fs::File::from(
             openat(
-                &directory,
+                directory,
                 name.as_str(),
                 OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
                 Mode::empty(),
@@ -1173,7 +1261,7 @@ impl AgentTranscriptStore {
             return Err(changed());
         }
         let check_selection = || -> Result<()> {
-            check_receipt_directory_selection(&directory_path, &directory)?;
+            check_receipt_directory_selection(&directory_path, directory)?;
             if !same_entry(inspect()?) {
                 return Err(changed());
             }

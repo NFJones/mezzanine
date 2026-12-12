@@ -184,6 +184,17 @@ impl AgentTranscriptStore {
         except: Option<(CustodyReceiptKind, &[u8; 32])>,
         paths: &[PathBuf],
     ) -> Result<bool> {
+        self.has_custody_staging_in_inventory(conversation, except, paths, None)
+    }
+
+    /// Preserves staging qualification when admission owns an open inventory.
+    pub(in crate::receipts) fn has_custody_staging_in_inventory(
+        &self,
+        conversation: &str,
+        except: Option<(CustodyReceiptKind, &[u8; 32])>,
+        paths: &[PathBuf],
+        directory: Option<&File>,
+    ) -> Result<bool> {
         let own = except
             .map(|(kind, occurrence)| format!("{}.tmp", filename(conversation, kind, occurrence)));
         for path in paths {
@@ -197,7 +208,13 @@ impl AgentTranscriptStore {
             if receipt_conversation_id(&final_path)? != Some(conversation) {
                 continue;
             }
-            let file = private_file(path)?;
+            let file = if let Some(directory) = directory {
+                let file = open_selected_receipt(path, Some(directory))?;
+                validate_private_file(&file)?;
+                file
+            } else {
+                private_file(path)?
+            };
             if file.metadata()?.len() > MAX_RECEIPT_BYTES as u64 {
                 return Err(invalid());
             }
