@@ -644,6 +644,18 @@ impl HookCompletionReceipt {
     }
 }
 
+/// The exact actor-owned admission phase gated by a program hook.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProgramHookContinuation {
+    Shell(crate::runtime::service_state::PendingProgramHookContinuation),
+    RetainedPrompt {
+        pane: String,
+        conversation: String,
+        command: u64,
+        plan_index: usize,
+    },
+}
+
 /// Event emitted by an async hook worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AsyncHookEvent {
@@ -657,12 +669,17 @@ pub enum AsyncHookEvent {
         result: Box<HookExecutionResult>,
         /// Whether the hook was triggered by a completed lifecycle event.
         triggering_event_completed: bool,
-        /// Stored shell action to resume or deny after a blocking hook.
-        continuation: Option<crate::runtime::service_state::PendingProgramHookContinuation>,
+        /// Stored admission phase to resume or deny after a blocking hook.
+        continuation: Option<ProgramHookContinuation>,
     },
     /// Cancellation signalled the process group and reaped the direct child.
     ProgramCancelled {
         /// Original actor-issued hook receipt.
+        receipt: HookCompletionReceipt,
+    },
+    /// The retained prompt worker proved it did not issue a spawn.
+    RetainedPromptHookNotIssued {
+        /// Original actor-issued hook receipt, not a result audit ACK.
         receipt: HookCompletionReceipt,
     },
     /// Required-disabled audit revoked the offer before the worker issued a spawn.
@@ -1429,8 +1446,8 @@ pub enum RuntimeSideEffect {
         plan: Box<HookExecutionPlan>,
         /// Whether the hook was triggered by a completed lifecycle event.
         triggering_event_completed: bool,
-        /// Stored shell action to resume or deny after a blocking hook.
-        continuation: Option<crate::runtime::service_state::PendingProgramHookContinuation>,
+        /// Stored admission phase to resume or deny after a blocking hook.
+        continuation: Option<ProgramHookContinuation>,
     },
     /// Write data through a persistence worker.
     PersistConfig {

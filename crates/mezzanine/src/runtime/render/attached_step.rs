@@ -446,9 +446,26 @@ impl RuntimeSessionService {
     pub(crate) fn take_pending_agent_history_preparations(
         &mut self,
     ) -> Vec<crate::runtime::RuntimeAgentHistoryPreparationDispatch> {
+        self.take_matching_agent_history_preparations(None)
+    }
+
+    /// A retained hook can transfer its original prompt, not other queued work.
+    pub(crate) fn take_matching_agent_history_preparations(
+        &mut self,
+        owner: Option<(&str, &str, u64)>,
+    ) -> Vec<crate::runtime::RuntimeAgentHistoryPreparationDispatch> {
+        use crate::runtime::RuntimeAgentHistoryPreparationDispatch::Prompt;
         let pending = std::mem::take(&mut self.presentation.pending_agent_prompt_history);
         let mut ready = Vec::new();
         for item in pending {
+            if let Some((pane, conversation, generation)) = owner
+                && !matches!(&item, Prompt(dispatch)
+                    if dispatch.pane_id == pane && dispatch.conversation_id == conversation
+                        && dispatch.claim_generation == generation)
+            {
+                self.presentation.pending_agent_prompt_history.push(item);
+                continue;
+            }
             let crate::runtime::RuntimeAgentHistoryPreparationDispatch::Prompt(mut dispatch) = item
             else {
                 // Loop snapshots retain their actual controller/source owner.

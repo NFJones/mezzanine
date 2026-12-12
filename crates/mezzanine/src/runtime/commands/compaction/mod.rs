@@ -862,9 +862,8 @@ impl RuntimeSessionService {
     }
 
     /// Reports exact bounded terminal observations independently of surviving
-    /// expense producers. The caller owns logical settlement. All terminal,
-    /// presentation and eligible steering obligations are attempted, with the
-    /// first error retained; diagnostics grant no work or publication authority.
+    /// expense producers. The caller owns logical settlement. Optional status
+    /// paint cannot replace the original cause or mask a settlement error.
     fn report_compaction_failure(
         &mut self,
         task: &RuntimeAgentCompactionTask,
@@ -875,14 +874,28 @@ impl RuntimeSessionService {
         // Routed recovery may remove the child pane. Paint its bounded status
         // while that original presentation target still exists; recovery and
         // steering must still run independently if presentation fails.
-        let presentation = self.append_compaction_failure_status(&task.pane_id, status, &error);
+        if let Err(paint_error) =
+            self.append_compaction_failure_status(&task.pane_id, status, &error)
+        {
+            let _ = self.append_runtime_diagnostic_event(
+                serde_json::json!({
+                    "kind": "compaction_failure_presentation_failed",
+                    "pane_id": task.pane_id,
+                    "task_generation": task.task_generation,
+                    "status": status,
+                    "cause": error.message().chars().take(256).collect::<String>(),
+                    "presentation_error_kind": format!("{:?}", paint_error.kind()),
+                })
+                .to_string(),
+            );
+        }
         let terminal = if let Some(turn) = task.resume_turn_id.as_deref() {
             self.fail_running_turn_after_compaction_error(turn, &task.source, &error)
         } else {
             Ok(())
         };
         let steering = self.resume_agent_compaction_steering(&task.pane_id);
-        presentation.and(terminal).and(steering)?;
+        terminal.and(steering)?;
         Ok(())
     }
 

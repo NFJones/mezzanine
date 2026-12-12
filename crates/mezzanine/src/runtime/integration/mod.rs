@@ -838,6 +838,16 @@ impl RuntimeIntegrationComponent {
         self.hooks.pending_program_continuations_mut()
     }
 
+    /// Exact prompt owners waiting on their current program hook.
+    pub(super) fn retained_prompt_hook_owners(&self) -> &BTreeMap<String, super::hook_pipeline::RetainedPromptHook> {
+        &self.hooks.retained_prompt_hooks
+    }
+
+    /// Mutable custody for reserved prompts; not a source of launch authority.
+    pub(super) fn retained_prompt_hooks(&mut self) -> &mut BTreeMap<String, super::hook_pipeline::RetainedPromptHook> {
+        &mut self.hooks.retained_prompt_hooks
+    }
+
     /// One refused result from the serial worker, retained independently of the turn.
     pub(super) fn audit_refused_program_result(
         &mut self,

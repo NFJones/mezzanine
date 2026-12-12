@@ -414,9 +414,9 @@ impl AsyncRuntimeSessionActor {
     /// Offers one original hook only when its settlement slot is available.
     pub(super) fn offer_program_hook(&mut self) -> Result<Option<super::routes::ProgramHookOffer>> {
         if !self.service.has_retained_program_hook_result()
-            && let Some(refusal) = self.side_effect_routes.dropped_revoked_program_hook()
+            && let Some(retirement) = self.side_effect_routes.dropped_program_hook_retirement()
         {
-            self.apply_runtime_hook_event(refusal)?;
+            self.apply_runtime_hook_event(retirement)?;
         }
         if !self.service.program_hook_worker_can_drain()? {
             return Ok(None);

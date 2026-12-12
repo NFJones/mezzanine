@@ -16358,16 +16358,24 @@ The baseline command capabilities are:
   An explicit Resume by the original submitting client MAY offer that idle
   pane's original conversation and compaction batch to checked admission;
   Resume MUST NOT transfer another client's retained input.
-  A terminal submit-hook refusal MUST preserve bounded NotSent evidence and
-  MUST NOT requeue the input or replay earlier hooks. An adapter-backed blocking
-  hook without a prompt continuation fails closed. None of these dispositions
-  grants authority to retry the compactor or bypass trust, hooks, or audit.
-  Captured source/history reads MUST run outside the actor under finite preparation capacity;
   A retained batch admitted as one prompt MUST have one attached submitting
   primary. A detached or mixed-client batch MUST NOT be issued under a
   replacement or partial owner. Pause after reservation MUST invalidate the
   exact retained submission so a late history read cannot publish a turn
   after Resume. Unconsumed receipts remain NotSent evidence.
+  A terminal submit-hook refusal MUST preserve bounded NotSent evidence and
+  MUST NOT requeue the input or replay earlier hooks. While an adapter-backed
+  blocking submit hook is pending, its continuation MUST retain the original
+  prompt history reservation and ordered receipts. A worker result MUST be
+  authenticated and audited before it can advance that continuation. A stale
+  result MUST NOT admit input, even when the result itself still requires audit.
+  Proven non-issuance is distinct from cancellation and reap. A missing
+  continuation fails closed. Prompt-local refusals MUST NOT fail the shared
+  provider service; loss of shared authority or mandatory audit uncertainty
+  MUST NOT be reported as an ordinary prompt-local refusal. None of these
+  dispositions grants authority to retry the compactor or bypass trust, hooks,
+  or audit.
+  Captured source/history reads MUST run outside the actor under finite preparation capacity;
   logical cancellation MUST NOT free capacity still owned by actual blocking I/O.
   Source adoption MUST validate the exact operation generation, conversation,
   configuration, installed store and pane incarnation before queuing the existing

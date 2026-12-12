@@ -1865,8 +1865,11 @@ impl AsyncRuntimeSessionActor {
         &mut self,
         hook_event: AsyncHookEvent,
     ) -> Result<RuntimeTransition> {
-        let cancelled = matches!(hook_event, AsyncHookEvent::ProgramCancelled { .. });
-        if (cancelled
+        let retired_without_result = matches!(
+            hook_event,
+            AsyncHookEvent::ProgramCancelled { .. } | AsyncHookEvent::RetainedPromptHookNotIssued { .. }
+        );
+        if (retired_without_result
             || matches!(
                 hook_event,
                 AsyncHookEvent::ProgramCompleted { .. }
@@ -1879,12 +1882,34 @@ impl AsyncRuntimeSessionActor {
         {
             return Ok(RuntimeTransition::default());
         }
-        if cancelled && self.service.has_retained_program_hook_result() {
+        if retired_without_result && self.service.has_retained_program_hook_result() {
             return Ok(RuntimeTransition::default());
         }
+        if let AsyncHookEvent::RetainedPromptHookNotIssued { receipt } = &hook_event
+            && let Some(owner) = self.side_effect_routes.retained_prompt_hook_owner(receipt)
+        {
+            self.service.cancel_retained_prompt_hook(owner);
+        }
+        let retained_owner = match &hook_event {
+            AsyncHookEvent::ProgramCompleted {
+                continuation: Some(crate::runtime::ProgramHookContinuation::RetainedPrompt {
+                    pane, conversation, command, ..
+                }),
+                ..
+            } => Some((pane.clone(), conversation.clone(), *command)),
+            _ => None,
+        };
         let result = self.service.apply_hook_transition(hook_event);
-        if result.is_ok() && !self.service.has_retained_program_hook_result() {
-            self.side_effect_routes.retire_program_hook_claim(cancelled);
+        if (result.is_ok() || retained_owner.is_some()) && !self.service.has_retained_program_hook_result() {
+            self.side_effect_routes.retire_program_hook_claim(retired_without_result);
+            if let Some((pane, conversation, command)) = retained_owner
+                && result.as_ref().is_ok_and(|transition| transition.applied)
+            {
+                let preparations = self.service.take_matching_agent_history_preparations(
+                    Some((&pane, &conversation, command)),
+                );
+                self.dispatch_agent_history_preparations(preparations);
+            }
         }
         result
     }

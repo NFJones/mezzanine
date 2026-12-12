@@ -15,7 +15,9 @@ use super::{
     HookEvent, RuntimeFocusedShellHookRun, RuntimeFocusedShellPaneExecutor, plan_event,
     runtime_hook_target_pane_id,
 };
-use crate::runtime::{AsyncHookEvent, RuntimeSideEffect, RuntimeTransition};
+use crate::runtime::{
+    AsyncHookEvent, ProgramHookContinuation, RuntimeSideEffect, RuntimeTransition,
+};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -125,6 +127,25 @@ impl RuntimeSessionService {
                     return Err(error);
                 }
                 receipt.mark_adopted();
+                if matches!(
+                    continuation,
+                    Some(ProgramHookContinuation::RetainedPrompt { .. })
+                ) {
+                    // The worker result is already audited. A later authority
+                    // or audit failure belongs to the next admission phase,
+                    // not to recovery of this completed append.
+                    return self
+                        .apply_async_program_hook_result(
+                            *plan,
+                            *result,
+                            triggering_event_completed,
+                            continuation,
+                        )
+                        .map(|applied| RuntimeTransition {
+                            applied,
+                            side_effects: Vec::new(),
+                        });
+                }
                 match self.apply_async_program_hook_result(
                     (*plan).clone(),
                     (*result).clone(),
@@ -147,7 +168,8 @@ impl RuntimeSessionService {
                     }
                 }
             }
-            AsyncHookEvent::ProgramCancelled { .. } => false,
+            AsyncHookEvent::ProgramCancelled { .. }
+            | AsyncHookEvent::RetainedPromptHookNotIssued { .. } => false,
             refused @ AsyncHookEvent::ProgramLaunchRefused { .. } => {
                 let slot = self.integration.audit_refused_program_result();
                 if slot.is_none() {
@@ -285,7 +307,7 @@ impl RuntimeSessionService {
             .queue_program_hook(RuntimeSideEffect::RunProgramHook {
                 plan: Box::new(plan),
                 triggering_event_completed,
-                continuation,
+                continuation: continuation.map(ProgramHookContinuation::Shell),
             });
     }
 
@@ -429,9 +451,9 @@ impl RuntimeSessionService {
         plan: HookExecutionPlan,
         result: HookExecutionResult,
         triggering_event_completed: bool,
-        continuation: Option<PendingProgramHookContinuation>,
+        continuation: Option<ProgramHookContinuation>,
     ) -> Result<bool> {
-        if let Some(continuation) = continuation {
+        if let Some(ProgramHookContinuation::Shell(continuation)) = continuation {
             let pending = self
                 .integration
                 .pending_program_hook_continuations_mut()
@@ -453,6 +475,21 @@ impl RuntimeSessionService {
                 self.record_agent_pre_shell_hook_completed(&shell_continuation, &plan.hook_id);
                 let _ = self.dispatch_stored_running_shell_actions(&continuation.turn_id)?;
             }
+        } else if let Some(ProgramHookContinuation::RetainedPrompt {
+            pane,
+            conversation,
+            command,
+            plan_index,
+        }) = continuation
+        {
+            return self.complete_retained_prompt_submit_hook(
+                &pane,
+                &conversation,
+                command,
+                plan_index,
+                &plan,
+                &result,
+            );
         } else {
             let _ = self.record_async_program_hook_diagnostic(
                 &plan,

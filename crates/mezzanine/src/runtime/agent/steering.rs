@@ -10,9 +10,12 @@
 //! evidence and converts abandoned pending ownership to admission uncertainty.
 
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 use super::{AgentTurnRecord, RuntimeAgentProviderDispatch, RuntimeSessionService};
 use crate::error::{MezError, Result};
+use crate::security::audit::{AuditAppendReceipt, AuditAppendStatus};
+use crate::security::project::{ProjectTrustRecord, ProjectTrustRevision};
 
 /// Finite receipt/source retention for one active ordinary turn.
 const CAPACITY: usize = 128;
@@ -60,6 +63,38 @@ pub(crate) struct Deferred {
     pub(crate) conversation: String,
     pub(crate) epoch: u64,
     pub(crate) receipt: Receipt,
+}
+
+/// Non-executable wake evidence for a pre-hook batch; source stays in steering custody.
+#[derive(Debug)]
+pub(super) struct TrustHold {
+    client: mez_core::ids::ClientId,
+    conversation: String,
+    epoch: u64,
+    cwd: Option<PathBuf>,
+    occurrences: Vec<u64>,
+    publication: TrustPublication,
+}
+
+/// A decision may change live policy before its audit can be admitted.
+#[derive(Debug)]
+enum TrustPublication {
+    WaitingForDecision,
+    Publishing,
+    /// This decision cannot authorize admission. Only a fresh publication
+    /// may release the fence; the old receipt is no longer a wake source.
+    Fenced,
+    AwaitingAudit {
+        decision: Box<PublishedTrustDecision>,
+        receipt: AuditAppendReceipt,
+    },
+}
+
+/// Exact trust evidence, independent of unrelated session configuration edits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PublishedTrustDecision {
+    record: ProjectTrustRecord,
+    revision: Option<ProjectTrustRevision>,
 }
 
 impl Receipt {
@@ -187,9 +222,259 @@ impl RuntimeSessionService {
     }
 
     /// Consumes pre-history occurrences without replaying accepted guidance.
-    pub(crate) fn discard_agent_compaction_steering(&mut self, pane: &str) {
+    pub(crate) fn discard_agent_compaction_steering(&mut self, pane: &str) -> bool {
         let entries = self.take_agent_compaction_steering(pane);
+        let discarded = !entries.is_empty();
         self.agent.settle_compaction_steering_entries(pane, entries);
+        discarded
+    }
+
+    /// Registers only a batch that stopped before any submit hook entered.
+    pub(in crate::runtime) fn remember_retained_steering_trust_hold(
+        &mut self,
+        pane: &str,
+        root: PathBuf,
+        entries: &[Deferred],
+    ) {
+        let Some(first) = entries.first() else { return };
+        let hold = TrustHold {
+            client: first.client.clone(),
+            conversation: first.conversation.clone(),
+            epoch: first.epoch,
+            cwd: self.agent_effective_working_directory(pane),
+            occurrences: entries
+                .iter()
+                .map(|entry| entry.receipt.acceptance_order)
+                .collect(),
+            publication: TrustPublication::WaitingForDecision,
+        };
+        self.agent
+            .retained_steering_trust_holds
+            .entry(root)
+            .or_default()
+            .insert(pane.into(), hold);
+    }
+
+    /// Fence existing holds before a decision can change the live trust store.
+    pub(in crate::runtime) fn begin_retained_steering_trust_publication(&mut self, root: &Path) {
+        if let Some(holds) = self.agent.retained_steering_trust_holds.get_mut(root) {
+            for hold in holds.values_mut() {
+                hold.publication = TrustPublication::Publishing;
+            }
+        }
+    }
+
+    /// Settle only holds that did not receive a publication receipt. Never
+    /// release them based on an error from a possibly entered publication.
+    pub(in crate::runtime) fn fence_failed_retained_trust_publication(
+        &mut self,
+        root: &Path,
+        error: &MezError,
+    ) {
+        let panes: Vec<_> = self
+            .agent
+            .retained_steering_trust_holds
+            .get_mut(root)
+            .into_iter()
+            .flat_map(|holds| holds.iter_mut())
+            .filter_map(|(pane, hold)| {
+                if !matches!(hold.publication, TrustPublication::Publishing) {
+                    return None;
+                }
+                hold.publication = TrustPublication::Fenced;
+                Some((pane.clone(), hold.conversation.clone()))
+            })
+            .collect();
+        for (pane, conversation) in panes {
+            if self
+                .agent_shell_store()
+                .get(&pane)
+                .is_some_and(|session| session.session_id == conversation)
+            {
+                self.report_retained_steering_refusal(&pane, error);
+            }
+        }
+    }
+
+    /// Resume may not bypass incomplete publication or its physical audit.
+    pub(in crate::runtime) fn retained_steering_trust_audit_pending(&self, pane: &str) -> bool {
+        self.agent
+            .retained_steering_trust_holds
+            .values()
+            .any(|holds| {
+                holds.get(pane).is_some_and(|hold| {
+                    !matches!(hold.publication, TrustPublication::WaitingForDecision)
+                })
+            })
+    }
+
+    /// Called after authorized config publication and successful audit admission.
+    pub(in crate::runtime) fn publish_retained_steering_trust_wake(
+        &mut self,
+        root: &Path,
+        receipt: Option<AuditAppendReceipt>,
+    ) -> Result<()> {
+        if let Some(receipt) = receipt {
+            if !self.agent.retained_steering_trust_holds.contains_key(root) {
+                return Ok(());
+            }
+            let decision = self
+                .published_retained_trust_decision(root)
+                .ok_or_else(|| {
+                    MezError::invalid_state("retained steering trust publication has no decision")
+                })?;
+            if let Some(holds) = self.agent.retained_steering_trust_holds.get_mut(root) {
+                for hold in holds.values_mut() {
+                    hold.publication = TrustPublication::AwaitingAudit {
+                        decision: decision.clone(),
+                        receipt: receipt.clone(),
+                    };
+                }
+            }
+            return self.observe_retained_steering_trust_audit(&receipt);
+        }
+        self.wake_retained_steering_for_trust(root, None)
+    }
+
+    fn published_retained_trust_decision(
+        &self,
+        root: &Path,
+    ) -> Option<Box<PublishedTrustDecision>> {
+        Some(Box::new(PublishedTrustDecision {
+            record: self.integration.project_trust_store()?.get(root)?.clone(),
+            revision: self.integration.project_trust_revision().cloned(),
+        }))
+    }
+
+    /// A joined receipt is evidence for its original decision only. Do not
+    /// retry the audit or resume from a failed or superseded publication.
+    pub(in crate::runtime) fn observe_retained_steering_trust_audit(
+        &mut self,
+        receipt: &AuditAppendReceipt,
+    ) -> Result<()> {
+        if !receipt.worker_joined() {
+            return Ok(());
+        }
+        let root = self.agent.retained_steering_trust_holds.iter().find_map(|(root, holds)| {
+            holds.values().any(|hold| matches!(&hold.publication, TrustPublication::AwaitingAudit { receipt: original, .. } if original == receipt)).then(|| root.clone())
+        });
+        let Some(root) = root else { return Ok(()) };
+        match receipt.status() {
+            AuditAppendStatus::Accepted => {
+                self.wake_retained_steering_for_trust(&root, Some(receipt))?
+            }
+            AuditAppendStatus::ReturnedFailure(error) | AuditAppendStatus::Failed(error) => {
+                // Mark the exact observation once. A fresh authorized decision
+                // can publish a new record; this failed append is never retried.
+                let panes = self.agent.retained_steering_trust_holds.get_mut(&root)
+                    .into_iter().flat_map(|holds| holds.iter_mut())
+                    .filter_map(|(pane, hold)| {
+                        if matches!(&hold.publication, TrustPublication::AwaitingAudit { receipt: original, .. } if original == receipt) {
+                            hold.publication = TrustPublication::Fenced;
+                            Some((pane.clone(), hold.conversation.clone()))
+                        } else {
+                            None
+                        }
+                    }).collect::<Vec<_>>();
+                for (pane, conversation) in panes {
+                    if self
+                        .agent_shell_store()
+                        .get(&pane)
+                        .is_some_and(|session| session.session_id == conversation)
+                    {
+                        self.report_retained_steering_refusal(&pane, &error);
+                    }
+                }
+            }
+            AuditAppendStatus::Queued | AuditAppendStatus::InFlight => {}
+        }
+        Ok(())
+    }
+
+    fn wake_retained_steering_for_trust(
+        &mut self,
+        root: &Path,
+        receipt: Option<&AuditAppendReceipt>,
+    ) -> Result<()> {
+        if receipt.is_some() {
+            // Force any external trust change to become visible before the
+            // accepted append can release this prompt's publication fence.
+            self.refresh_project_trust_store_from_disk_if_changed()?;
+        }
+        let decision = receipt.and_then(|_| self.published_retained_trust_decision(root));
+        let Some(holds) = self.agent.retained_steering_trust_holds.remove(root) else {
+            return Ok(());
+        };
+        let mut first_error = Ok(());
+        for (pane, mut hold) in holds {
+            let superseded = if let Some(receipt) = receipt {
+                match &hold.publication {
+                    TrustPublication::AwaitingAudit {
+                        decision: published,
+                        receipt: original,
+                    } if original == receipt => decision.as_ref() != Some(published),
+                    _ => {
+                        self.agent
+                            .retained_steering_trust_holds
+                            .entry(root.into())
+                            .or_default()
+                            .insert(pane, hold);
+                        continue;
+                    }
+                }
+            } else {
+                false
+            };
+            let matches = self
+                .agent
+                .agent_compaction_steering
+                .get(&pane)
+                .is_some_and(|entries| {
+                    entries.len() == hold.occurrences.len()
+                        && entries.iter().zip(&hold.occurrences).all(|(entry, order)| {
+                            entry.client == hold.client
+                                && entry.conversation == hold.conversation
+                                && entry.epoch == hold.epoch
+                                && entry.receipt.acceptance_order == *order
+                        })
+                });
+            if !matches {
+                continue;
+            }
+            if self.agent_effective_working_directory(&pane) != hold.cwd {
+                let entries = self.take_agent_compaction_steering(&pane);
+                self.agent
+                    .settle_compaction_steering_entries(&pane, entries);
+                continue;
+            }
+            if superseded {
+                if self
+                    .agent_shell_store()
+                    .get(&pane)
+                    .is_some_and(|session| session.session_id == hold.conversation)
+                {
+                    self.report_retained_steering_refusal(
+                        &pane,
+                        &MezError::conflict(
+                            "project trust changed before the retained prompt's audit settled",
+                        ),
+                    );
+                }
+                hold.publication = TrustPublication::Fenced;
+                self.agent
+                    .retained_steering_trust_holds
+                    .entry(root.into())
+                    .or_default()
+                    .insert(pane, hold);
+                continue;
+            }
+            if self.agent_is_human_paused(&pane) || self.agent_is_compacting(&pane) {
+                continue;
+            }
+            let result = self.resume_agent_compaction_steering(&pane);
+            first_error = first_error.and(result.map(|_| ()));
+        }
+        first_error
     }
 
     /// Revalidates original receipt roots without granting fresh binding.
@@ -620,6 +905,22 @@ impl super::RuntimeAgentComponent {
         }
     }
 
+    /// Records the grant on the command that must revoke it at settlement.
+    pub(in crate::runtime) fn bind_retained_hook_launch_permit(
+        &mut self,
+        pane: &str,
+        conversation: &str,
+        command: u64,
+        permit: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        if let Some(previous) = self
+            .retained_hook_launch_permits
+            .insert((pane.into(), conversation.into(), command), permit)
+        {
+            previous.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     /// Releases only an actor-retained command copy. Late callbacks cannot
     /// recreate evidence after transfer, settlement or bounded eviction.
     pub(super) fn finish_deferred_steering_command(
@@ -630,6 +931,9 @@ impl super::RuntimeAgentComponent {
         phase: crate::runtime::RuntimeAgentCommandLifecyclePhase,
     ) {
         let key = (pane.into(), conversation.into(), command);
+        if let Some(permit) = self.retained_hook_launch_permits.remove(&key) {
+            permit.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
         let Some(mut entries) = self.pending_deferred_steering.remove(&key) else {
             return;
         };

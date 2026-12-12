@@ -6,6 +6,7 @@
 //! their existing boundaries. Runtime action and approval ownership distinguish
 //! semantic operations from legacy shell-shaped payloads before admission.
 
+use super::commands::DeferredPromptAdmission;
 use super::{
     AuditActor, BTreeSet, DEFAULT_PTY_READ_LIMIT_BYTES, Duration, EventKind, EventVisibility,
     HookEvent, HookExecutionPlan, HookExecutionResult, HookExecutionStatus, HookFailure,
@@ -29,6 +30,14 @@ enum HookAdmissionDomain {
     NativeFilesystem,
     /// This autonomous phase has no separate executable hook claim.
     StagedUnclaimed,
+}
+
+/// One reserved submission waiting for the result of exactly one program plan.
+#[derive(Debug)]
+pub(super) struct RetainedPromptHook {
+    dispatch: super::RuntimeAgentPromptHistoryDispatch,
+    plans: Vec<HookExecutionPlan>,
+    plan_index: usize,
 }
 
 // Configured pre-action and completion hook execution.
@@ -341,6 +350,317 @@ impl RuntimeSessionService {
         )
     }
 
+    pub(super) fn start_retained_prompt_hook_pipeline(
+        &mut self,
+        dispatch: super::RuntimeAgentPromptHistoryDispatch,
+    ) -> Result<DeferredPromptAdmission> {
+        let payload = super::runtime_user_prompt_hook_payload(&dispatch.pane_id, &dispatch.prompt);
+        match plan_event(
+            self.integration.hook_definitions(),
+            HookEvent::UserPromptSubmit,
+            &payload,
+        ) {
+            Ok(planned) => self.advance_retained_prompt_hooks(dispatch, planned.plans, 0),
+            Err(error) => {
+                self.cancel_retained_hook_dispatch(&dispatch);
+                Ok(DeferredPromptAdmission::Blocked(error))
+            }
+        }
+    }
+
+    /// Continue from the frozen position, never from the start of the event.
+    fn advance_retained_prompt_hooks(
+        &mut self,
+        dispatch: super::RuntimeAgentPromptHistoryDispatch,
+        plans: Vec<HookExecutionPlan>,
+        start: usize,
+    ) -> Result<DeferredPromptAdmission> {
+        let mut pending_index = None;
+        let decision = self.run_pre_action_hook_plans(
+            HookEvent::UserPromptSubmit,
+            plans.iter().cloned().enumerate().skip(start),
+            None,
+            HookAdmissionDomain::RetainedPrompt,
+            Some((&dispatch, &mut pending_index)),
+        );
+        match decision {
+            Ok(RuntimeHookPipelineDecision::Continue) => {
+                self.publish_agent_prompt_history(dispatch);
+                Ok(DeferredPromptAdmission::Queued)
+            }
+            Ok(RuntimeHookPipelineDecision::Pending) if pending_index.is_some() => {
+                let _ = self.append_agent_status_text_to_terminal_buffer(
+                    &dispatch.pane_id,
+                    "agent: waiting for a submit hook",
+                );
+                self.integration.retained_prompt_hooks().insert(
+                    dispatch.pane_id.clone(),
+                    RetainedPromptHook {
+                        dispatch,
+                        plans,
+                        plan_index: pending_index.unwrap_or_default(),
+                    },
+                );
+                Ok(DeferredPromptAdmission::HookPending)
+            }
+            other => {
+                self.cancel_retained_hook_dispatch(&dispatch);
+                Ok(match other {
+                    Ok(RuntimeHookPipelineDecision::Block(block)) => {
+                        DeferredPromptAdmission::Blocked(MezError::forbidden(format!(
+                            "user prompt blocked by hook `{}`: {}",
+                            block.hook_id, block.message
+                        )))
+                    }
+                    Err(error) => DeferredPromptAdmission::HookPipelineFailed(error),
+                    _ => DeferredPromptAdmission::HookPipelineFailed(MezError::invalid_state(
+                        "retained submit hook did not claim its position",
+                    )),
+                })
+            }
+        }
+    }
+
+    fn cancel_retained_hook_dispatch(
+        &mut self,
+        dispatch: &super::RuntimeAgentPromptHistoryDispatch,
+    ) {
+        self.agent.cancel_matching_agent_command(
+            &dispatch.pane_id,
+            &dispatch.conversation_id,
+            dispatch.claim_generation,
+        );
+    }
+
+    fn retained_hook_dispatch_is_current(
+        &self,
+        dispatch: &super::RuntimeAgentPromptHistoryDispatch,
+    ) -> bool {
+        self.agent.agent_command_is_queued(
+            &dispatch.pane_id,
+            &dispatch.conversation_id,
+            dispatch.claim_generation,
+        ) && self.retained_prompt_history_owner_is_current(dispatch)
+            && self.session.config_generation == dispatch.config_generation
+            && self.agent_compaction_epoch(&dispatch.pane_id) == dispatch.compaction_epoch
+            && !self.agent_is_compacting(&dispatch.pane_id)
+            && self.agent_effective_working_directory(&dispatch.pane_id)
+                == dispatch.working_directory
+            && self
+                .agent_shell_store()
+                .get(&dispatch.pane_id)
+                .is_some_and(|session| session.session_id == dispatch.conversation_id)
+            && self
+                .deferred_steering_roots_are_current(&dispatch.pane_id, &dispatch.steering_receipts)
+    }
+
+    /// Recheck actor-owned and external policy before advancing an exact prompt.
+    /// Local refusal is evidence about this prompt; a shared trust refresh
+    /// can change runtime policy and remains in the outer error channel.
+    fn check_retained_hook_authority(
+        &mut self,
+        dispatch: &super::RuntimeAgentPromptHistoryDispatch,
+    ) -> Result<Option<MezError>> {
+        if self.require_live().is_err() || !self.retained_hook_dispatch_is_current(dispatch) {
+            return Ok(Some(MezError::conflict(
+                "retained submit hook owner changed",
+            )));
+        }
+        self.refresh_project_trust_store_from_disk_if_changed()?;
+        if !self.retained_hook_dispatch_is_current(dispatch)
+            || self.deferred_prompt_trust_pending().is_some()
+        {
+            return Ok(Some(MezError::conflict(
+                "project trust changed during retained submission",
+            )));
+        }
+        if let Some(cwd) = dispatch.working_directory.as_deref() {
+            return Ok(self.check_prompt_overlay_is_current(cwd).err());
+        }
+        Ok(None)
+    }
+
+    fn matching_retained_prompt_hook(
+        &self,
+        continuation: &super::ProgramHookContinuation,
+    ) -> Option<&RetainedPromptHook> {
+        let super::ProgramHookContinuation::RetainedPrompt {
+            pane,
+            conversation,
+            command,
+            plan_index,
+        } = continuation
+        else {
+            return None;
+        };
+        self.integration
+            .retained_prompt_hook_owners()
+            .get(pane)
+            .filter(|owner| {
+                owner.dispatch.conversation_id == *conversation
+                    && owner.dispatch.claim_generation == *command
+                    && owner.plan_index == *plan_index
+            })
+    }
+
+    /// Checks the live owner of a granted, still unconsumed launch permit.
+    pub(crate) fn retained_prompt_hook_owner_is_current(
+        &self,
+        continuation: &super::ProgramHookContinuation,
+    ) -> bool {
+        self.require_live().is_ok()
+            && self
+                .matching_retained_prompt_hook(continuation)
+                .is_some_and(|owner| self.retained_hook_dispatch_is_current(&owner.dispatch))
+    }
+
+    /// Retires only matching prompt custody on a proven no-launch or reap.
+    pub(crate) fn cancel_retained_prompt_hook(
+        &mut self,
+        continuation: &super::ProgramHookContinuation,
+    ) {
+        let Some(pane) = self
+            .matching_retained_prompt_hook(continuation)
+            .map(|owner| owner.dispatch.pane_id.clone())
+        else {
+            return;
+        };
+        if let Some(owner) = self.integration.retained_prompt_hooks().remove(&pane) {
+            self.cancel_retained_hook_dispatch(&owner.dispatch);
+        }
+    }
+
+    /// An already offered effect still needs its original prompt owner to issue.
+    pub(crate) fn authorize_retained_prompt_hook(
+        &mut self,
+        continuation: &super::ProgramHookContinuation,
+    ) -> Result<bool> {
+        let super::ProgramHookContinuation::RetainedPrompt {
+            pane,
+            conversation,
+            command,
+            plan_index,
+        } = continuation
+        else {
+            return Ok(false);
+        };
+        let Some(owner) = self.integration.retained_prompt_hooks().get(pane) else {
+            return Ok(false);
+        };
+        if owner.dispatch.conversation_id != *conversation
+            || owner.dispatch.claim_generation != *command
+            || owner.plan_index != *plan_index
+        {
+            return Ok(false);
+        }
+        let dispatch = owner.dispatch.clone();
+        match self.check_retained_hook_authority(&dispatch) {
+            Ok(None) => Ok(true),
+            refusal => {
+                self.integration.retained_prompt_hooks().remove(pane);
+                self.cancel_retained_hook_dispatch(&dispatch);
+                if let Some(error) = refusal? {
+                    self.report_retained_hook_refusal(&dispatch, &error);
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    /// Binds the actor-issued grant before it is returned to the worker.
+    pub(crate) fn bind_retained_hook_launch_permit(
+        &mut self,
+        owner: &super::ProgramHookContinuation,
+        permit: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> bool {
+        let super::ProgramHookContinuation::RetainedPrompt {
+            pane,
+            conversation,
+            command,
+            ..
+        } = owner
+        else {
+            return false;
+        };
+        if !self.retained_prompt_hook_owner_is_current(owner) {
+            return false;
+        }
+        self.agent
+            .bind_retained_hook_launch_permit(pane, conversation, *command, permit);
+        true
+    }
+
+    /// A late callback is audited, but cannot paint a replacement conversation.
+    fn report_retained_hook_refusal(
+        &mut self,
+        dispatch: &super::RuntimeAgentPromptHistoryDispatch,
+        error: &MezError,
+    ) {
+        if self
+            .agent_shell_store()
+            .get(&dispatch.pane_id)
+            .is_some_and(|session| session.session_id == dispatch.conversation_id)
+            && self
+                .deferred_steering_roots_are_current(&dispatch.pane_id, &dispatch.steering_receipts)
+        {
+            self.report_retained_steering_refusal(&dispatch.pane_id, error);
+        }
+    }
+
+    /// Called only after the actor has authenticated and audited the worker result.
+    pub(super) fn complete_retained_prompt_submit_hook(
+        &mut self,
+        pane: &str,
+        conversation: &str,
+        command: u64,
+        plan_index: usize,
+        plan: &HookExecutionPlan,
+        result: &HookExecutionResult,
+    ) -> Result<bool> {
+        let hooks = self.integration.retained_prompt_hooks();
+        if !hooks.get(pane).is_some_and(|owner| {
+            owner.dispatch.conversation_id == conversation
+                && owner.dispatch.claim_generation == command
+                && owner.plan_index == plan_index
+        }) {
+            return Ok(false);
+        }
+        let Some(owner) = hooks.remove(pane) else {
+            return Ok(false);
+        };
+        let dispatch = owner.dispatch;
+        let authority = self.check_retained_hook_authority(&dispatch);
+        if !matches!(authority, Ok(None)) {
+            self.cancel_retained_hook_dispatch(&dispatch);
+            if let Some(error) = authority? {
+                self.report_retained_hook_refusal(&dispatch, &error);
+            }
+            return Ok(false);
+        }
+        if let Some(failure) = result.failure.as_ref() {
+            let _ = self.record_async_program_hook_diagnostic(plan, result, false);
+            if decide_hook_failure(plan, failure, false) == HookFailureDecision::Block {
+                self.cancel_retained_hook_dispatch(&dispatch);
+                self.report_retained_steering_refusal(
+                    pane,
+                    &MezError::forbidden(format!(
+                        "user prompt blocked by hook `{}`: {}",
+                        plan.hook_id, failure.message,
+                    )),
+                );
+                return Ok(true);
+            }
+        }
+        match self.advance_retained_prompt_hooks(dispatch, owner.plans, plan_index + 1)? {
+            DeferredPromptAdmission::Blocked(error) => {
+                self.report_retained_steering_refusal(pane, &error)
+            }
+            DeferredPromptAdmission::HookPipelineFailed(error) => return Err(error),
+            _ => {}
+        }
+        Ok(true)
+    }
+
     /// A blocked autonomous action can request approval, but in staged mode
     /// its hooks need their own writer admission. Human decisions use a
     /// separate ingress and are not subject to this unsupported-phase fence.
@@ -464,7 +784,28 @@ impl RuntimeSessionService {
             event,
             event_payload_json,
         )?;
-        for mut plan in event_plan.plans {
+        self.run_pre_action_hook_plans(
+            event,
+            event_plan.plans.into_iter().enumerate(),
+            continuation,
+            domain,
+            None,
+        )
+    }
+
+    fn run_pre_action_hook_plans(
+        &mut self,
+        event: HookEvent,
+        plans: impl Iterator<Item = (usize, HookExecutionPlan)>,
+        continuation: Option<PendingFocusedShellHookContinuation>,
+        domain: HookAdmissionDomain,
+        mut retained_prompt: Option<(
+            &super::RuntimeAgentPromptHistoryDispatch,
+            &mut Option<usize>,
+        )>,
+    ) -> Result<RuntimeHookPipelineDecision> {
+        for (index, mut plan) in plans {
+            let event_payload_json = &plan.event_payload_json;
             plan.target_pane_id = runtime_hook_target_pane_id(event_payload_json);
             let native_incompatible = matches!(domain, HookAdmissionDomain::NativeFilesystem)
                 || self.native_basic_hook_path(event, event_payload_json);
@@ -544,9 +885,42 @@ impl RuntimeSessionService {
                 continue;
             }
             if matches!(domain, HookAdmissionDomain::RetainedPrompt)
+                && let Some(error) = self
+                    .persistence
+                    .audit_log()
+                    .and_then(crate::security::audit::AuditLog::required_disabled_refusal)
+            {
+                // This policy check proves no audit append or child launch
+                // entered. An error from an entered append remains shared.
+                return Ok(RuntimeHookPipelineDecision::Block(
+                    RuntimeHookPipelineBlock {
+                        hook_id: plan.hook_id,
+                        event,
+                        failure_kind: HookFailureKind::PolicyDenied,
+                        message: error.message().to_owned(),
+                    },
+                ));
+            }
+            if matches!(domain, HookAdmissionDomain::RetainedPrompt)
                 && self.persistence.hook_uses_adapter()
                 && plan.on_failure == HookOnFailure::Block
             {
+                if let Some((dispatch, pending_index)) = retained_prompt.as_mut() {
+                    self.append_program_hook_start_audit(&plan)?;
+                    self.persistence
+                        .queue_program_hook(super::RuntimeSideEffect::RunProgramHook {
+                            plan: Box::new(plan),
+                            triggering_event_completed: false,
+                            continuation: Some(super::ProgramHookContinuation::RetainedPrompt {
+                                pane: dispatch.pane_id.clone(),
+                                conversation: dispatch.conversation_id.clone(),
+                                command: dispatch.claim_generation,
+                                plan_index: index,
+                            }),
+                        });
+                    **pending_index = Some(index);
+                    return Ok(RuntimeHookPipelineDecision::Pending);
+                }
                 return Ok(RuntimeHookPipelineDecision::Block(
                     RuntimeHookPipelineBlock {
                         hook_id: plan.hook_id,
@@ -632,7 +1006,13 @@ impl RuntimeSessionService {
             let decision = if matches!(domain, HookAdmissionDomain::RetainedPrompt) {
                 // A diagnostic cannot replace the actual submit decision.
                 // The required audit above remains a separate, fallible gate.
-                self.record_async_program_hook_diagnostic(&plan, &result, false)?
+                let _ = self.record_async_program_hook_diagnostic(&plan, &result, false);
+                result
+                    .failure
+                    .as_ref()
+                    .map_or(HookFailureDecision::Ignore, |failure| {
+                        decide_hook_failure(&plan, failure, false)
+                    })
             } else {
                 self.record_hook_result(&plan, &result, false)?
             };

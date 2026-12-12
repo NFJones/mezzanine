@@ -1026,6 +1026,26 @@ impl RuntimeSessionService {
         } else {
             runtime_trust_decision_param(params)?
         };
+        self.begin_retained_steering_trust_publication(&project_root);
+        let publication = self.publish_runtime_project_trust_mutation(
+            method,
+            caller_client_id,
+            &project_root,
+            decision,
+        );
+        if let Err(error) = &publication {
+            self.fence_failed_retained_trust_publication(&project_root, error);
+        }
+        publication
+    }
+
+    fn publish_runtime_project_trust_mutation(
+        &mut self,
+        method: &str,
+        caller_client_id: &mez_core::ids::ClientId,
+        project_root: &Path,
+        decision: TrustDecision,
+    ) -> Result<String> {
         let database_path = self
             .integration
             .project_trust_database_path()
@@ -1042,13 +1062,18 @@ impl RuntimeSessionService {
         let changed_layers = if let Some(path) = database_path.as_ref() {
             let client_id = caller_client_id.to_string();
             let snapshot = ProjectTrustStore::update_file(path, |store| {
-                store.decide_with_client(project_root.clone(), decision, None, Some(client_id))
+                store.decide_with_client(
+                    project_root.to_path_buf(),
+                    decision,
+                    None,
+                    Some(client_id),
+                )
             })?;
             self.reconcile_project_trust_snapshot(snapshot)?
                 .unwrap_or_default()
         } else {
             self.runtime_project_trust_store_mut()?.decide_with_client(
-                project_root.clone(),
+                project_root.to_path_buf(),
                 decision,
                 None,
                 Some(caller_client_id.to_string()),
@@ -1061,26 +1086,24 @@ impl RuntimeSessionService {
         };
         let record = self
             .runtime_project_trust_store()?
-            .get(&project_root)
+            .get(project_root)
             .cloned()
             .ok_or_else(|| MezError::invalid_state("project trust record was not retained"))?;
         self.integration
-            .clear_project_trust_root_announcement(&project_root);
+            .clear_project_trust_root_announcement(project_root);
         let report = self.apply_project_trust_config()?;
         if database_path.is_none()
             && decision != TrustDecision::Trusted
             && let Some(config_root) = self.integration.config_root()
         {
-            let _ = crate::security::sandbox::remove_bubblewrap_managed_home(
-                config_root,
-                &project_root,
-            );
+            let _ =
+                crate::security::sandbox::remove_bubblewrap_managed_home(config_root, project_root);
         }
         self.append_lifecycle_event(
             EventKind::ConfigChanged,
             runtime_config_apply_event_payload(method, &report),
         )?;
-        if let Some(audit_log) = self.persistence.audit_log_mut() {
+        let audit_receipt = if let Some(audit_log) = self.persistence.audit_log_mut() {
             let operation = method.replace('/', "_");
             let record = AuditRecord::config_change(
                 self.session.id.to_string(),
@@ -1095,7 +1118,19 @@ impl RuntimeSessionService {
             )
             .with_metadata("decision", runtime_trust_decision_name(decision))
             .with_metadata("project_root", project_root.to_string_lossy().to_string());
-            let _ = audit_log.append(record)?;
+            audit_log
+                .append_tracked(record)?
+                .and_then(|write| write.receipt)
+        } else {
+            None
+        };
+        if decision == TrustDecision::Trusted {
+            self.publish_retained_steering_trust_wake(project_root, audit_receipt)?;
+        } else {
+            self.fence_failed_retained_trust_publication(
+                project_root,
+                &MezError::forbidden("project trust was denied or revoked"),
+            );
         }
         Ok(format!(
             r#"{{"project":{},"changed_layers":{},"config":{}}}"#,

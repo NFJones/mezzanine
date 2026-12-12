@@ -61,9 +61,11 @@ use mez_agent::{
 };
 
 /// Admission of an original prompt, independent of compactor settlement.
-enum DeferredPromptAdmission {
+pub(super) enum DeferredPromptAdmission {
     Queued,
+    HookPending,
     Stale,
+    HeldForTrust(PathBuf, MezError),
     HeldBeforeHooks(MezError),
     Blocked(MezError),
     HookPipelineFailed(MezError),
@@ -1982,8 +1984,9 @@ impl RuntimeSessionService {
             Vec::new(),
         )
         .and_then(|admission| match admission {
-            DeferredPromptAdmission::Queued | DeferredPromptAdmission::Stale => Ok(()),
-            DeferredPromptAdmission::HeldBeforeHooks(error)
+            DeferredPromptAdmission::Queued | DeferredPromptAdmission::HookPending | DeferredPromptAdmission::Stale => Ok(()),
+            DeferredPromptAdmission::HeldForTrust(_, error)
+            | DeferredPromptAdmission::HeldBeforeHooks(error)
             | DeferredPromptAdmission::Blocked(error)
             | DeferredPromptAdmission::HookPipelineFailed(error) => Err(error),
         })
@@ -2003,8 +2006,9 @@ impl RuntimeSessionService {
         {
             return Ok(DeferredPromptAdmission::HeldBeforeHooks(error));
         }
-        if let Some(error) = self.deferred_prompt_trust_pending() {
-            return Ok(DeferredPromptAdmission::HeldBeforeHooks(error));
+        if let Some(request) = self.pending_project_trust_requests_for_agent_work().into_iter().next() {
+            let error = Self::deferred_prompt_trust_error(&request.project_root);
+            return Ok(DeferredPromptAdmission::HeldForTrust(request.project_root, error));
         }
         let permit = if self.agent_source_preparation_uses_adapter() {
             match self.reserve_agent_source_preparation() {
@@ -2031,6 +2035,9 @@ impl RuntimeSessionService {
             Err(error) => return Err(error),
         };
         if retained {
+            if self.persistence.hook_uses_adapter() {
+                return self.start_retained_prompt_hook_pipeline(dispatch);
+            }
             let refusal = match self.deferred_prompt_block(pane_id, prompt, true) {
                 Ok(None) => None,
                 Ok(Some(error)) => Some(DeferredPromptAdmission::Blocked(error)),
@@ -2074,16 +2081,15 @@ impl RuntimeSessionService {
     }
 
     /// Holds admission before any submit hook can enter.
-    fn deferred_prompt_trust_pending(&self) -> Option<MezError> {
+    pub(super) fn deferred_prompt_trust_pending(&self) -> Option<MezError> {
         self.pending_project_trust_requests_for_agent_work()
             .into_iter()
             .next()
-            .map(|request| {
-                MezError::conflict(format!(
-                    "project trust decision pending for {}",
-                    request.project_root.display()
-                ))
-            })
+            .map(|request| Self::deferred_prompt_trust_error(&request.project_root))
+    }
+
+    fn deferred_prompt_trust_error(root: &std::path::Path) -> MezError {
+        MezError::conflict(format!("project trust decision pending for {}", root.display()))
     }
 
     /// Planning, auditing, and runtime failures still use the outer error channel.
@@ -2156,6 +2162,12 @@ impl RuntimeSessionService {
         }
         self.check_deferred_history_owner_capacity(&steering_receipts)?;
         let claim_generation = self.begin_agent_command_claim(pane_id, &conversation_id)?;
+        self.retain_deferred_history_receipts(
+            pane_id,
+            &conversation_id,
+            claim_generation,
+            &steering_receipts,
+        );
         #[cfg(test)]
         let (prompt_history_preparation_started, prompt_history_preparation_release) =
             self.integration.prompt_history_preparation_probe();
@@ -2182,16 +2194,10 @@ impl RuntimeSessionService {
         }))
     }
 
-    fn publish_agent_prompt_history(
+    pub(super) fn publish_agent_prompt_history(
         &mut self,
         dispatch: crate::runtime::RuntimeAgentPromptHistoryDispatch,
     ) {
-        self.retain_deferred_history_receipts(
-            &dispatch.pane_id,
-            &dispatch.conversation_id,
-            dispatch.claim_generation,
-            &dispatch.steering_receipts,
-        );
         // Once queued, this exact command owns the receipts. Optional display
         // failure must not return them to the compaction queue for duplication.
         let _ = self.append_agent_status_text_to_terminal_buffer(
@@ -2211,7 +2217,9 @@ impl RuntimeSessionService {
     pub(crate) fn resume_agent_compaction_steering(&mut self, pane_id: &str) -> Result<bool> {
         // Pause also fences submit hooks: they can run before a provider turn
         // exists, so provider scheduling alone cannot enforce this boundary.
-        if self.agent_is_compacting(pane_id) || self.agent_is_human_paused(pane_id) {
+        if self.agent_is_compacting(pane_id) || self.agent_is_human_paused(pane_id)
+            || self.retained_steering_trust_audit_pending(pane_id)
+        {
             return Ok(false);
         }
         let steering = self.take_agent_compaction_steering(pane_id);
@@ -2265,10 +2273,16 @@ impl RuntimeSessionService {
             &prompt,
             steering.iter().map(|entry| entry.receipt.clone()).collect(),
         ) {
-            Ok(DeferredPromptAdmission::Queued) => Ok(true),
+            Ok(DeferredPromptAdmission::Queued | DeferredPromptAdmission::HookPending) => Ok(true),
             Ok(DeferredPromptAdmission::Stale) => {
                 self.agent
                     .settle_compaction_steering_entries(pane_id, steering);
+                Ok(false)
+            }
+            Ok(DeferredPromptAdmission::HeldForTrust(root, error)) => {
+                self.remember_retained_steering_trust_hold(pane_id, root, &steering);
+                self.restore_agent_compaction_steering(pane_id, steering);
+                self.report_retained_steering_refusal(pane_id, &error);
                 Ok(false)
             }
             Ok(DeferredPromptAdmission::HeldBeforeHooks(error)) => {
@@ -2281,16 +2295,12 @@ impl RuntimeSessionService {
                 // A refusal is terminal for this admission attempt. Retain
                 // the original occurrences as evidence, not executable work:
                 // earlier matching hooks may already have entered.
-                self.agent
-                    .settle_compaction_steering_entries(pane_id, steering);
                 self.report_retained_steering_refusal(pane_id, &error);
                 Ok(false)
             }
             Ok(DeferredPromptAdmission::HookPipelineFailed(error)) => {
                 // A failed pipeline may have entered a hook or audit append.
                 // Keep its error and original input, but never offer it again.
-                self.agent
-                    .settle_compaction_steering_entries(pane_id, steering);
                 self.report_retained_steering_refusal(pane_id, &error);
                 Err(error)
             }
@@ -2301,7 +2311,7 @@ impl RuntimeSessionService {
         }
     }
 
-    fn report_retained_steering_refusal(&mut self, pane_id: &str, error: &MezError) {
+    pub(super) fn report_retained_steering_refusal(&mut self, pane_id: &str, error: &MezError) {
         let reason: String = error.message().chars().take(256).collect();
         let _ = self.append_agent_error_text_to_terminal_buffer(
             pane_id,
@@ -2323,7 +2333,7 @@ impl RuntimeSessionService {
         }
     }
 
-    fn retained_prompt_history_owner_is_current(
+    pub(super) fn retained_prompt_history_owner_is_current(
         &self,
         dispatch: &crate::runtime::RuntimeAgentPromptHistoryDispatch,
     ) -> bool {

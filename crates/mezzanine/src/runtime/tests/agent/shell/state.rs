@@ -4540,7 +4540,7 @@ fn runtime_oversized_hook_diagnostic_preserves_terminal_denial() {
         plan: Box::new(plan),
         result: Box::new(result),
         triggering_event_completed: false,
-        continuation: Some(pending),
+        continuation: Some(crate::runtime::ProgramHookContinuation::Shell(pending)),
     };
     assert!(
         service

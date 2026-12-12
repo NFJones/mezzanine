@@ -268,8 +268,40 @@ fn runtime_failed_compaction_keeps_blocked_steering_local() {
     assert_eq!(duplicate.unwrap(), 0);
 }
 
-#[test]
-fn retained_steering_keeps_its_owner_while_project_trust_is_pending() {
+#[tokio::test]
+async fn retained_steering_keeps_its_owner_while_project_trust_is_pending() {
+    qualify_retained_trust_wake(false, false, false, false).await;
+}
+
+#[tokio::test]
+async fn retained_steering_requires_joined_trust_audit_before_waking() {
+    qualify_retained_trust_wake(true, false, false, false).await;
+}
+
+#[tokio::test]
+async fn retained_steering_stays_held_after_trust_audit_write_failure() {
+    qualify_retained_trust_wake(true, true, false, false).await;
+}
+
+#[tokio::test]
+async fn retained_steering_requires_fresh_trust_publication_after_audit_refusal() {
+    qualify_retained_trust_wake(true, false, true, false).await;
+}
+
+/// Physical acceptance of the audit does not revive steering cancelled before join.
+#[tokio::test]
+async fn retained_steering_stop_fences_joined_trust_audit() {
+    qualify_retained_trust_wake(true, false, false, true).await;
+}
+
+async fn qualify_retained_trust_wake(
+    deferred_audit: bool,
+    fail_audit: bool,
+    refuse_audit: bool,
+    stop_before_join: bool,
+) {
+    use crate::security::audit::{AuditConfig, AuditLog};
+
     let (mut service, store, _) = queued_source(true);
     let primary = service.session.layout_owner_client_id().unwrap().clone();
     let accepted = service
@@ -299,22 +331,35 @@ fn retained_steering_keeps_its_owner_while_project_trust_is_pending() {
 
     assert!(!service.resume_agent_compaction_steering("%1").unwrap());
     assert!(visible(&service).contains("projecttrustdecisionpending"));
-    let held = service.take_agent_compaction_steering("%1");
-    assert_eq!(held.len(), 1, "pending trust must retain the live owner");
-    assert_eq!(held[0].receipt.id, original[0].id);
-    assert_eq!(held[0].receipt.input, "wait for this trust decision");
+    assert_eq!(
+        service.steering_presentation_receipts("%1").unwrap(),
+        original
+    );
     assert!(
         service
             .take_pending_agent_prompt_history_for_tests()
             .is_empty()
     );
-    let receipt = held[0].receipt.clone();
-    let conversation = held[0].conversation.clone();
-    let epoch = held[0].epoch;
-    service.restore_agent_compaction_steering("%1", held);
+    let conversation = service
+        .agent_shell_store()
+        .get("%1")
+        .unwrap()
+        .session_id
+        .clone();
+    let epoch = service.agent_compaction_epoch("%1");
 
+    let audit_path = store.root().join("retained-trust-audit.jsonl");
+    if deferred_audit {
+        service.use_audit_effect_adapter();
+        service.set_audit_log(AuditLog::new(AuditConfig {
+            enabled: !refuse_audit,
+            path: audit_path.clone(),
+            hash_chain: false,
+            required: true,
+        }));
+    }
     let root = crate::security::project::discover_project_root(&overlay);
-    let request = serde_json::json!({
+    let mut request = serde_json::json!({
         "jsonrpc": "2.0",
         "id": "trust",
         "method": "project/trust/decide",
@@ -324,9 +369,128 @@ fn retained_steering_keeps_its_owner_while_project_trust_is_pending() {
             "idempotency_key": "trust-retained-steering",
         },
     });
+    if refuse_audit {
+        let refused = service.dispatch_runtime_control_body(&request.to_string(), &primary);
+        assert!(
+            refused.contains("audit logging is required but disabled"),
+            "{refused}"
+        );
+        assert!(
+            service
+                .drain_audit_persistence_transition()
+                .side_effects
+                .is_empty()
+        );
+        assert!(!service.resume_agent_compaction_steering("%1").unwrap());
+        assert!(
+            service
+                .take_pending_agent_prompt_history_for_tests()
+                .is_empty()
+        );
+        assert_eq!(
+            service.steering_presentation_receipts("%1").unwrap(),
+            original
+        );
+
+        service.set_audit_log(AuditLog::new(AuditConfig {
+            enabled: true,
+            path: audit_path.clone(),
+            hash_chain: false,
+            required: true,
+        }));
+        assert!(!service.resume_agent_compaction_steering("%1").unwrap());
+        request["params"]["idempotency_key"] = "fresh-trust-retained-steering".into();
+    }
     let trust = service.dispatch_runtime_control_body(&request.to_string(), &primary);
     assert!(trust.contains(r#""state":"trusted""#), "{trust}");
-    assert!(service.resume_agent_compaction_steering("%1").unwrap());
+    let mut observed = None;
+    if deferred_audit {
+        use crate::runtime::{PersistenceEvent, RuntimeSideEffect};
+        use crate::security::audit::AuditAppendStatus;
+        let effects = service.drain_audit_persistence_transition().side_effects;
+        let [RuntimeSideEffect::PersistTrackedAuditLog { work }] = effects.as_slice() else {
+            panic!("expected exactly one tracked trust audit effect");
+        };
+        let receipt = work.receipt().unwrap();
+        let observation = PersistenceEvent::AuditAppendObserved {
+            receipt: receipt.clone(),
+        };
+        assert!(!service.resume_agent_compaction_steering("%1").unwrap());
+        if fail_audit {
+            // The decision committed in memory; fail its exact deferred write
+            // independently of test UID, without touching the real audit store.
+            std::fs::create_dir(&audit_path).unwrap();
+            assert!(matches!(
+                work.execute_owned().await.unwrap(),
+                (AuditAppendStatus::ReturnedFailure(_), true)
+            ));
+            service
+                .apply_persistence_transition(observation.clone())
+                .unwrap();
+            let after_failure = visible(&service);
+            assert!(
+                after_failure.contains("steeringretained,notsubmitted"),
+                "{after_failure}"
+            );
+            service.apply_persistence_transition(observation).unwrap();
+            assert_eq!(visible(&service), after_failure);
+            assert!(!service.resume_agent_compaction_steering("%1").unwrap());
+            assert!(
+                service
+                    .take_pending_agent_prompt_history_for_tests()
+                    .is_empty()
+            );
+            assert_eq!(
+                service.steering_presentation_receipts("%1").unwrap(),
+                original
+            );
+            return;
+        }
+        work.run_before_join_for_tests().await;
+        assert!(matches!(receipt.status(), AuditAppendStatus::Accepted));
+        assert!(!receipt.worker_joined());
+        service
+            .apply_persistence_transition(observation.clone())
+            .unwrap();
+        assert!(
+            service
+                .take_pending_agent_prompt_history_for_tests()
+                .is_empty()
+        );
+        assert!(!service.resume_agent_compaction_steering("%1").unwrap());
+
+        if stop_before_join {
+            let stopped = service
+                .execute_agent_shell_command(&primary, "/stop")
+                .unwrap();
+            assert!(stopped.contains("steering_cancelled=true"), "{stopped}");
+        }
+        // An unrelated publication doesn't supersede this trust decision.
+        service.session.advance_config_generation();
+        assert!(matches!(
+            work.execute_owned().await.unwrap(),
+            (AuditAppendStatus::Accepted, true)
+        ));
+        service
+            .apply_persistence_transition(observation.clone())
+            .unwrap();
+        if stop_before_join {
+            service.apply_persistence_transition(observation).unwrap();
+            assert!(
+                service
+                    .take_pending_agent_prompt_history_for_tests()
+                    .is_empty()
+            );
+            let mut expected = original;
+            expected[0].status = mez_agent::transcript::SteeringRecoveryStatus::NotSent;
+            assert_eq!(
+                service.steering_presentation_receipts("%1").unwrap(),
+                expected
+            );
+            return;
+        }
+        observed = Some(observation);
+    }
     assert!(!service.resume_agent_compaction_steering("%1").unwrap());
     let dispatches = service.take_pending_agent_prompt_history_for_tests();
     let [dispatch] = dispatches.as_slice() else {
@@ -336,8 +500,17 @@ fn retained_steering_keeps_its_owner_while_project_trust_is_pending() {
     assert_eq!(dispatch.pane_id, "%1");
     assert_eq!(dispatch.conversation_id, conversation);
     assert_eq!(dispatch.compaction_epoch, epoch);
-    assert_eq!(dispatch.prompt, receipt.input);
-    assert_eq!(dispatch.steering_receipts, vec![receipt]);
+    assert_eq!(dispatch.prompt, "wait for this trust decision");
+    assert_eq!(dispatch.steering_receipts.len(), 1);
+    assert_eq!(dispatch.steering_receipts[0].id, original[0].id);
+    if let Some(observation) = observed {
+        service.apply_persistence_transition(observation).unwrap();
+        assert!(
+            service
+                .take_pending_agent_prompt_history_for_tests()
+                .is_empty()
+        );
+    }
 }
 
 /// Capacity refusal must preserve the original queue without entering submit
@@ -724,10 +897,47 @@ fn retained_steering_does_not_offer_mixed_submission() {
 /// Browser Resume must dispatch the original history without a later input.
 #[tokio::test(flavor = "current_thread")]
 async fn retained_steering_browser_resume_starts_the_history_worker() {
-    use crate::host::async_runtime::AsyncRuntimeSessionActor;
+    Box::pin(qualify_browser_resume(false, false, false, false)).await;
+}
+
+/// The adapter must execute a blocking submit hook before resuming history.
+#[tokio::test(flavor = "current_thread")]
+async fn retained_steering_browser_resume_waits_for_blocking_hook() {
+    Box::pin(qualify_browser_resume(true, false, false, false)).await;
+}
+
+/// A held offer is not authority to spawn after a second browser Pause.
+#[tokio::test(flavor = "current_thread")]
+async fn retained_steering_browser_pause_revokes_held_hook() {
+    Box::pin(qualify_browser_resume(true, true, false, false)).await;
+}
+
+/// A grant cannot be consumed after Pause invalidates its exact prompt owner.
+#[tokio::test(flavor = "current_thread")]
+async fn retained_steering_browser_pause_revokes_granted_hook() {
+    Box::pin(qualify_browser_resume(true, true, true, false)).await;
+}
+
+/// Dropping the worker before it consumes its grant retires the original claim.
+#[tokio::test(flavor = "current_thread")]
+async fn retained_steering_browser_retires_dropped_grant() {
+    Box::pin(qualify_browser_resume(true, false, true, true)).await;
+}
+
+async fn qualify_browser_resume(
+    blocking_hook: bool,
+    pause_again: bool,
+    hold_after_grant: bool,
+    drop_after_grant: bool,
+) {
+    use crate::host::async_runtime::{
+        AsyncRuntimeSessionActor, AsyncRuntimeSideEffectServiceConfig,
+        run_async_hook_side_effect_service, run_async_hook_worker_with_held_grant_for_tests,
+        run_async_hook_worker_with_held_offer_for_tests,
+    };
     use crate::host::terminal::{AttachedTerminalClientStepPlan, TerminalClientLoopAction};
     use std::{sync::Arc, time::Duration};
-    use tokio::sync::Notify;
+    use tokio::sync::{Notify, oneshot};
 
     let mut service = test_runtime_service();
     service
@@ -752,6 +962,15 @@ async fn retained_steering_browser_resume_starts_the_history_worker() {
         .unwrap();
     service.cancel_current_agent_compaction_task("%1");
     assert!(!service.resume_agent_compaction_steering("%1").unwrap());
+    let marker = store.root().join("browser-submit-hook-count");
+    if blocking_hook {
+        let mut layers = service.config_layers().to_vec();
+        layers[0].text.push_str(&format!(
+            "\n[hooks.browser_submit]\nevent = 'user_prompt_submit'\nprogram = '/bin/sh'\nargs = ['-c', 'printf x >> \"$1\"', 'hook', {}]\non_failure = 'block'\n",
+            serde_json::to_string(&marker).unwrap(),
+        ));
+        service.replace_config_layers(layers).unwrap();
+    }
     service
         .execute_attached_display_command(&primary, "list-agents")
         .unwrap();
@@ -760,7 +979,7 @@ async fn retained_steering_browser_resume_starts_the_history_worker() {
     service.set_prompt_history_preparation_probe_for_tests(started.clone(), release.clone());
     let (handle, actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
     let client = async {
-        for bytes in [b"/agent-%1\r".as_slice(), b"p".as_slice()] {
+        let send = |bytes: &'static [u8]| async {
             handle
                 .apply_attached_terminal_step_plan(
                     primary.clone(),
@@ -775,8 +994,82 @@ async fn retained_steering_browser_resume_starts_the_history_worker() {
                 )
                 .await
                 .unwrap();
-        }
-        let observed = tokio::time::timeout(Duration::from_secs(5), started.notified()).await;
+        };
+        send(b"/agent-%1\r").await;
+        send(b"p").await;
+        let hook_report = if drop_after_grant {
+            let (held, observe) = oneshot::channel();
+            let (_release, proceed) = oneshot::channel();
+            {
+                let worker =
+                    run_async_hook_worker_with_held_grant_for_tests(&handle, held, proceed);
+                tokio::pin!(worker);
+                tokio::select! {
+                    grant = tokio::time::timeout(Duration::from_secs(5), observe) => {
+                        grant.unwrap().expect("retained hook must receive a grant");
+                    }
+                    result = &mut worker => panic!("worker finished before the grant barrier: {result:?}"),
+                }
+            }
+            // A fresh worker poll observes non-issuance on the original claim.
+            Some(
+                run_async_hook_side_effect_service(
+                    &handle,
+                    AsyncRuntimeSideEffectServiceConfig {
+                        max_polls: 1,
+                        drain_limit: 1,
+                        idle_interval: Duration::from_millis(1),
+                    },
+                    |_, _| false,
+                )
+                .await,
+            )
+        } else if blocking_hook {
+            let (held, observe) = oneshot::channel();
+            let (resume, proceed) = oneshot::channel();
+            let verify_held = async {
+                tokio::time::timeout(Duration::from_secs(5), observe)
+                    .await
+                    .unwrap()
+                    .expect("blocking hook offer");
+                assert!(
+                    handle
+                        .pending_agent_provider_tasks()
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(20), started.notified())
+                        .await
+                        .is_err()
+                );
+                if pause_again {
+                    send(b"p").await;
+                }
+                resume.send(()).unwrap();
+            };
+            let run_hook = async {
+                if hold_after_grant {
+                    run_async_hook_worker_with_held_grant_for_tests(&handle, held, proceed).await
+                } else {
+                    run_async_hook_worker_with_held_offer_for_tests(&handle, held, proceed).await
+                }
+            };
+            let (report, ()) = tokio::join!(run_hook, verify_held);
+            Some(report)
+        } else {
+            None
+        };
+        let observed = tokio::time::timeout(
+            if pause_again || drop_after_grant {
+                Duration::from_millis(20)
+            } else {
+                Duration::from_secs(5)
+            },
+            started.notified(),
+        )
+        .await;
         let before_release = handle.pending_agent_provider_tasks().await;
         release.notify_one();
         let pending = if observed.is_ok() {
@@ -795,12 +1088,33 @@ async fn retained_steering_browser_resume_starts_the_history_worker() {
             None
         };
         handle.shutdown().await.unwrap();
-        (observed, before_release, pending)
+        (hook_report, observed, before_release, pending)
     };
-    let ((observed, before_release, pending), mut exit) =
+    let ((hook_report, observed, before_release, pending), mut exit) =
         tokio::join!(Box::pin(client), actor.run());
     exit.service.terminate_all_pane_processes().unwrap();
+    let marker_bytes = blocking_hook.then(|| std::fs::read(&marker));
     std::fs::remove_dir_all(store.root()).unwrap();
+    if pause_again || drop_after_grant {
+        assert_eq!(exit.service.agent_is_human_paused("%1"), pause_again);
+        let report = hook_report.unwrap().unwrap();
+        assert_eq!(report.drained, u64::from(!drop_after_grant));
+        assert_eq!(report.completed, 0);
+        assert_eq!(report.submitted_events, usize::from(!drop_after_grant));
+        assert_eq!(
+            marker_bytes.unwrap().unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert!(observed.is_err());
+        assert!(before_release.unwrap().is_empty());
+        let mut expected = original;
+        expected[0].status = mez_agent::transcript::SteeringRecoveryStatus::NotSent;
+        assert_eq!(
+            exit.service.steering_presentation_receipts("%1").unwrap(),
+            expected
+        );
+        return;
+    }
     assert!(
         !exit.service.agent_is_human_paused("%1"),
         "browser did not clear Pause: {:?}",
@@ -808,6 +1122,13 @@ async fn retained_steering_browser_resume_starts_the_history_worker() {
             .primary_display_overlay()
             .and_then(|overlay| overlay.lines.first())
     );
+    if let Some(report) = hook_report {
+        let report = report.unwrap();
+        assert_eq!(report.drained, 1, "blocking submit hook was not offered");
+        assert_eq!(report.completed, 1);
+        assert_eq!(report.applied_events, 1);
+        assert_eq!(marker_bytes.unwrap().unwrap(), b"x");
+    }
     observed.expect("browser Resume did not dispatch the retained history worker");
     assert!(before_release.unwrap().is_empty());
     let pending = pending.expect("history worker did not admit the retained prompt");
@@ -903,6 +1224,19 @@ fn retained_steering_keeps_its_owner_when_project_overlay_is_refused() {
         service
             .take_pending_agent_prompt_history_for_tests()
             .is_empty()
+    );
+
+    let stopped = service
+        .execute_agent_shell_command(&primary, "/stop")
+        .unwrap();
+    assert!(stopped.contains("steering_cancelled=true"), "{stopped}");
+    std::fs::remove_file(overlay.join("config.toml")).unwrap();
+    assert!(!service.resume_agent_compaction_steering("%1").unwrap());
+    let mut expected = original;
+    expected[0].status = mez_agent::transcript::SteeringRecoveryStatus::NotSent;
+    assert_eq!(
+        service.steering_presentation_receipts("%1").unwrap(),
+        expected
     );
 }
 

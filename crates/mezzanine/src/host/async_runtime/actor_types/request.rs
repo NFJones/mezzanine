@@ -1913,6 +1913,11 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
             Result<Option<crate::host::async_runtime::actor::routes::ProgramHookOffer>>,
         >,
     },
+    /// Validate the original retained prompt immediately before hook issuance.
+    AuthorizeRetainedPromptHook {
+        receipt: crate::runtime::HookCompletionReceipt,
+        reply: oneshot::Sender<Result<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>>,
+    },
     /// Drains bounded host-clipboard read requests for the external worker.
     DrainHostClipboardSideEffects {
         /// Maximum effects returned in one request.
@@ -2220,6 +2225,7 @@ impl AsyncRuntimeRequest {
             | Self::PollObjectiveMirror { .. }
             | Self::RecoverClaimedTranscripts { .. }
             | Self::OfferProgramHook { .. }
+            | Self::AuthorizeRetainedPromptHook { .. }
             | Self::DrainHostClipboardSideEffects { .. }
             | Self::DrainStatusPillSideEffects { .. }
             | Self::DrainPaneIoSideEffects { .. }

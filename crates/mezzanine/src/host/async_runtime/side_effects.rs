@@ -474,12 +474,14 @@ where
         None,
         #[cfg(test)]
         None,
+        #[cfg(test)]
+        None,
     )
     .await
 }
 
 #[cfg(test)]
-pub(super) async fn run_async_hook_worker_with_held_offer_for_tests(
+pub(crate) async fn run_async_hook_worker_with_held_offer_for_tests(
     handle: &AsyncRuntimeSessionHandle,
     held: tokio::sync::oneshot::Sender<()>,
     release: tokio::sync::oneshot::Receiver<()>,
@@ -494,6 +496,29 @@ pub(super) async fn run_async_hook_worker_with_held_offer_for_tests(
         |_, _| false,
         Some((held, release)),
         None,
+        None,
+    )
+    .await
+}
+
+/// Holds an authorized retained hook before its last launch check.
+#[cfg(test)]
+pub(crate) async fn run_async_hook_worker_with_held_grant_for_tests(
+    handle: &AsyncRuntimeSessionHandle,
+    held: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+) -> Result<AsyncHookSideEffectServiceReport> {
+    run_async_hook_side_effect_service_inner(
+        handle,
+        AsyncRuntimeSideEffectServiceConfig {
+            max_polls: 1,
+            drain_limit: 1,
+            idle_interval: Duration::from_millis(1),
+        },
+        |_, _| false,
+        None,
+        Some((held, release)),
+        None,
     )
     .await
 }
@@ -505,8 +530,15 @@ pub(super) async fn run_async_hook_worker_with_event_observer_for_tests(
     config: AsyncRuntimeSideEffectServiceConfig,
     observer: tokio::sync::oneshot::Sender<AsyncHookEvent>,
 ) -> Result<AsyncHookSideEffectServiceReport> {
-    run_async_hook_side_effect_service_inner(handle, config, |_, _| false, None, Some(observer))
-        .await
+    run_async_hook_side_effect_service_inner(
+        handle,
+        config,
+        |_, _| false,
+        None,
+        None,
+        Some(observer),
+    )
+    .await
 }
 
 async fn run_async_hook_side_effect_service_inner<S>(
@@ -514,6 +546,10 @@ async fn run_async_hook_side_effect_service_inner<S>(
     config: AsyncRuntimeSideEffectServiceConfig,
     mut should_stop: S,
     #[cfg(test)] mut held_offer: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
+    #[cfg(test)] mut held_grant: Option<(
         tokio::sync::oneshot::Sender<()>,
         tokio::sync::oneshot::Receiver<()>,
     )>,
@@ -566,6 +602,7 @@ where
         }
 
         let authority = offer.launch_authority();
+        let mut prelaunch = offer.retain_prelaunch_proof();
         let Some((
             receipt,
             RuntimeSideEffect::RunProgramHook {
@@ -578,12 +615,48 @@ where
             return Err(MezError::invalid_state("invalid program hook offer"));
         };
         report.drained = report.drained.saturating_add(1);
-        let cancellation_turn_id = continuation
-            .as_ref()
-            .map(|continuation| continuation.turn_id.as_str());
-        let event =
+        let cancellation_turn_id = match continuation.as_ref() {
+            Some(crate::runtime::ProgramHookContinuation::Shell(owner)) => {
+                Some(owner.turn_id.as_str())
+            }
+            _ => None,
+        };
+        let retained_prompt = matches!(
+            continuation.as_ref(),
+            Some(crate::runtime::ProgramHookContinuation::RetainedPrompt { .. })
+        );
+        let (permit, authorization_error) = if retained_prompt {
+            match handle.authorize_retained_prompt_hook(receipt.clone()).await {
+                Ok(permit) => (permit, None),
+                Err(error) => (None, Some(error)),
+            }
+        } else {
+            (None, None)
+        };
+        #[cfg(test)]
+        if let Some((held, release)) = held_grant.take() {
+            assert!(permit.is_some(), "fixture requires a granted retained hook");
+            held.send(()).expect("fixture still observing grant");
+            release.await.expect("fixture releases held grant");
+        }
+        let mut prompt_refused = false;
+        let event = if retained_prompt && permit.is_none() {
+            // No launch was attempted. This is not a required-audit refusal.
+            AsyncHookEvent::RetainedPromptHookNotIssued { receipt }
+        } else {
             match execute_program_hook_on_async_worker(handle, &plan, cancellation_turn_id, || {
-                authority.load(std::sync::atomic::Ordering::SeqCst)
+                use std::sync::atomic::Ordering::SeqCst;
+                if !authority.load(SeqCst) {
+                    return false;
+                }
+                if let Some(permit) = &permit {
+                    prompt_refused = !permit.swap(false, SeqCst);
+                }
+                if prompt_refused || !authority.load(SeqCst) {
+                    return false;
+                }
+                prelaunch.commit_issuance();
+                true
             })
             .await
             {
@@ -600,6 +673,9 @@ where
                 Ok(ProgramHookLaunchOutcome::Executed(None)) => {
                     AsyncHookEvent::ProgramCancelled { receipt }
                 }
+                Ok(ProgramHookLaunchOutcome::Refused) if prompt_refused => {
+                    AsyncHookEvent::RetainedPromptHookNotIssued { receipt }
+                }
                 Ok(ProgramHookLaunchOutcome::Refused) => {
                     report.failed = report.failed.saturating_add(1);
                     AsyncHookEvent::ProgramLaunchRefused { receipt }
@@ -611,14 +687,21 @@ where
                         error: error.to_string(),
                     }
                 }
-            };
+            }
+        };
         #[cfg(test)]
         let observation = event_observer
             .take()
             .map(|observer| (observer, event.clone()));
         let mut batch = RuntimeEventBatch::new();
         batch.push(RuntimeEvent::Hook(event));
-        let ingress = super::pane_io::submit_pane_runtime_events_bounded(handle, batch).await?;
+        let ingress = super::pane_io::submit_pane_runtime_events_bounded(handle, batch).await;
+        // Retire this known unissued claim if the actor is reachable, but
+        // never convert a shared authorization error into local success.
+        if let Some(error) = authorization_error {
+            return Err(error);
+        }
+        let ingress = ingress?;
         #[cfg(test)]
         if let Some((observer, event)) = observation {
             observer

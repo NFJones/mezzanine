@@ -1066,7 +1066,7 @@ fn steering_receipts_compaction_queue_teardown_preserves_occurrences() {
             .map(|entry| entry.receipt.id.clone())
             .collect::<Vec<_>>();
         match mode {
-            "discard" => service.discard_agent_compaction_steering("%1"),
+            "discard" => assert!(service.discard_agent_compaction_steering("%1")),
             "stale" => assert!(!service.resume_agent_compaction_steering("%1").unwrap()),
             _ => {
                 service.agent.cancel_all_agent_commands();

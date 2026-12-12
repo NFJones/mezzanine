@@ -727,8 +727,16 @@ impl AsyncRuntimeSessionActor {
     }
 
     /// Transfers already accepted history work without reconciling waiting loops.
-    fn dispatch_queued_agent_history_preparations(&mut self) {
-        for preparation in self.service.take_pending_agent_history_preparations() {
+    pub(super) fn dispatch_queued_agent_history_preparations(&mut self) {
+        let preparations = self.service.take_pending_agent_history_preparations();
+        self.dispatch_agent_history_preparations(preparations);
+    }
+
+    pub(super) fn dispatch_agent_history_preparations(
+        &mut self,
+        preparations: Vec<crate::runtime::RuntimeAgentHistoryPreparationDispatch>,
+    ) {
+        for preparation in preparations {
             let mut dispatch = match preparation {
                 crate::runtime::RuntimeAgentHistoryPreparationDispatch::PromptOverlay(
                     mut dispatch,
@@ -5287,6 +5295,28 @@ impl AsyncRuntimeSessionActor {
             AsyncRuntimeRequest::OfferProgramHook { reply } => {
                 if !reply.is_closed() {
                     let _ = reply.send(self.offer_program_hook());
+                }
+                false
+            }
+            AsyncRuntimeRequest::AuthorizeRetainedPromptHook { receipt, reply } => {
+                if !reply.is_closed() {
+                    let result = (|| {
+                        let Some(owner) = self.side_effect_routes.retained_prompt_hook_owner(&receipt).cloned() else {
+                            return Ok(None);
+                        };
+                        if !self.service.authorize_retained_prompt_hook(&owner)? {
+                            return Ok(None);
+                        }
+                        let Some(permit) = self.side_effect_routes.grant_retained_hook_launch(&receipt) else {
+                            return Ok(None);
+                        };
+                        if !self.service.bind_retained_hook_launch_permit(&owner, permit.clone()) {
+                            permit.store(false, std::sync::atomic::Ordering::SeqCst);
+                            return Ok(None);
+                        }
+                        Ok(Some(permit))
+                    })();
+                    let _ = reply.send(result);
                 }
                 false
             }

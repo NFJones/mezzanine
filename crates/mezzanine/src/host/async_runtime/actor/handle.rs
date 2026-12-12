@@ -2796,6 +2796,15 @@ impl AsyncRuntimeSessionHandle {
             .await?
     }
 
+    /// Checks the original prompt owner at the serialized issuance boundary.
+    pub(in crate::host::async_runtime) async fn authorize_retained_prompt_hook(
+        &self,
+        receipt: crate::runtime::HookCompletionReceipt,
+    ) -> Result<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> {
+        self.request(|reply| AsyncRuntimeRequest::AuthorizeRetainedPromptHook { receipt, reply })
+            .await?
+    }
+
     /// Drains bounded host-clipboard reads for the supervised external worker.
     pub async fn drain_host_clipboard_side_effects(
         &self,

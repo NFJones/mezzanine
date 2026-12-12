@@ -217,6 +217,7 @@ impl RuntimeSessionService {
                     Ok(false) => "unchanged_or_unowned",
                     Err(_) => "failed",
                 };
+                self.observe_retained_steering_trust_audit(&receipt)?;
                 serde_json::json!({"worker":"async-persistence", "target":"tracked-audit", "state":state}).to_string()
             }
 

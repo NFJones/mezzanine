@@ -15,12 +15,30 @@ use std::sync::{
 const BOOKKEEPING_SCAN_LIMIT: usize = 64;
 
 /// One unstarted worker offer. Dropping it before `begin` proves no child
-/// was issued. After `begin` only a matching completion/reap can retire it.
+/// was issued. Retained prompts extend that proof through authorization.
 #[derive(Debug)]
 pub(in crate::host::async_runtime) struct ProgramHookOffer {
     work: Option<(HookCompletionReceipt, RuntimeSideEffect)>,
     unstarted_drop: Arc<AtomicBool>,
     launch_authority: Arc<AtomicBool>,
+}
+
+/// A retained worker may be dropped while awaiting its one-shot grant.
+/// Once it commits to spawn, only an authenticated outcome may retire it.
+pub(in crate::host::async_runtime) struct RetainedHookPrelaunch(Option<Arc<AtomicBool>>);
+
+impl RetainedHookPrelaunch {
+    pub(in crate::host::async_runtime) fn commit_issuance(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for RetainedHookPrelaunch {
+    fn drop(&mut self) {
+        if let Some(unstarted) = &self.0 {
+            unstarted.store(true, Ordering::Release);
+        }
+    }
 }
 
 impl ProgramHookOffer {
@@ -31,6 +49,23 @@ impl ProgramHookOffer {
 
     pub(in crate::host::async_runtime) fn launch_authority(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.launch_authority)
+    }
+
+    pub(in crate::host::async_runtime) fn retain_prelaunch_proof(&self) -> RetainedHookPrelaunch {
+        let unstarted = matches!(
+            self.work.as_ref(),
+            Some((
+                _,
+                RuntimeSideEffect::RunProgramHook {
+                    continuation: Some(
+                        crate::runtime::ProgramHookContinuation::RetainedPrompt { .. }
+                    ),
+                    ..
+                }
+            ))
+        )
+        .then(|| Arc::clone(&self.unstarted_drop));
+        RetainedHookPrelaunch(unstarted)
     }
 
     pub(in crate::host::async_runtime) fn begin(
@@ -54,6 +89,7 @@ struct ClaimedProgramHook {
     effect: RuntimeSideEffect,
     unstarted_drop: Arc<AtomicBool>,
     launch_authority: Arc<AtomicBool>,
+    prompt_launch: Option<Arc<AtomicBool>>,
 }
 
 /// One ordered persistence effect; recovered claims keep their original owner.
@@ -830,10 +866,12 @@ impl RuntimeSideEffectRouter {
         let newly_drained = self.claimed_hook.is_none();
         if let Some(claim) = &self.claimed_hook
             && (!claim.unstarted_drop.load(Ordering::Acquire)
-                || !claim.launch_authority.load(Ordering::SeqCst))
+                || !claim.launch_authority.load(Ordering::SeqCst)
+                || self.retained_prompt_hook_owner(&claim.receipt).is_some())
         {
             // A concurrent drop may become visible after the actor checked
-            // for refusal. Never replace a revoked receipt on that poll.
+            // for retirement. Never replace a retained or audit-revoked
+            // receipt on that poll.
             return (None, false);
         }
         let (effect, launch_authority) = if let Some(claim) = self.claimed_hook.take() {
@@ -855,19 +893,29 @@ impl RuntimeSideEffectRouter {
             effect,
             unstarted_drop,
             launch_authority,
+            prompt_launch: None,
         });
         (Some(offer), newly_drained)
     }
 
-    /// A dropped, revoked offer proves no spawn was issued. Keep the original
-    /// claim in place so the actor can record refusal against its original receipt.
-    pub(super) fn dropped_revoked_program_hook(&self) -> Option<AsyncHookEvent> {
+    /// A dropped offer proves no spawn was issued. Retained prompts settle
+    /// that exact reservation; ordinary unrevoked hooks keep their reoffer path.
+    pub(super) fn dropped_program_hook_retirement(&self) -> Option<AsyncHookEvent> {
         let claim = self.claimed_hook.as_ref()?;
-        (claim.unstarted_drop.load(Ordering::Acquire)
-            && !claim.launch_authority.load(Ordering::SeqCst))
-        .then(|| AsyncHookEvent::ProgramLaunchRefused {
-            receipt: claim.receipt.clone(),
-        })
+        if !claim.unstarted_drop.load(Ordering::Acquire) {
+            return None;
+        }
+        if !claim.launch_authority.load(Ordering::SeqCst) {
+            Some(AsyncHookEvent::ProgramLaunchRefused {
+                receipt: claim.receipt.clone(),
+            })
+        } else if self.retained_prompt_hook_owner(&claim.receipt).is_some() {
+            Some(AsyncHookEvent::RetainedPromptHookNotIssued {
+                receipt: claim.receipt.clone(),
+            })
+        } else {
+            None
+        }
     }
 
     /// A receipt alone does not substitute a new plan or continuation for the
@@ -903,6 +951,9 @@ impl RuntimeSideEffectRouter {
                 | AsyncHookEvent::ProgramRetirementUnproven { receipt, .. },
                 _,
             ) => *receipt == claim.receipt,
+            (AsyncHookEvent::RetainedPromptHookNotIssued { receipt }, _) => {
+                self.retained_prompt_hook_owner(receipt).is_some()
+            }
             (AsyncHookEvent::ProgramLaunchRefused { receipt }, _) => {
                 *receipt == claim.receipt && !claim.launch_authority.load(Ordering::SeqCst)
             }
@@ -910,9 +961,60 @@ impl RuntimeSideEffectRouter {
         }
     }
 
-    /// Release the slot only after append acceptance or a proven process reap.
-    pub(super) fn retire_program_hook_claim(&mut self, cancelled: bool) {
-        if cancelled
+    /// Resolve only the original retained-prompt offer, never a continuation
+    /// supplied independently by the worker.
+    pub(super) fn retained_prompt_hook_owner(
+        &self,
+        receipt: &HookCompletionReceipt,
+    ) -> Option<&crate::runtime::ProgramHookContinuation> {
+        let claim = self.claimed_hook.as_ref()?;
+        if &claim.receipt != receipt {
+            return None;
+        }
+        match &claim.effect {
+            RuntimeSideEffect::RunProgramHook {
+                continuation:
+                    Some(owner @ crate::runtime::ProgramHookContinuation::RetainedPrompt { .. }),
+                ..
+            } => Some(owner),
+            _ => None,
+        }
+    }
+
+    /// Issue a single grant for this claim. Consuming the grant immediately
+    /// before spawn competes with actor-side revocation of the same permit.
+    pub(super) fn grant_retained_hook_launch(
+        &mut self,
+        receipt: &HookCompletionReceipt,
+    ) -> Option<Arc<AtomicBool>> {
+        let claim = self.claimed_hook.as_mut()?;
+        if claim.receipt != *receipt || claim.prompt_launch.is_some() {
+            return None;
+        }
+        let permit = Arc::new(AtomicBool::new(true));
+        claim.prompt_launch = Some(Arc::clone(&permit));
+        Some(permit)
+    }
+
+    /// Revoke only an unconsumed prompt permit. The route keeps the claim
+    /// until the worker proves non-issuance, reap, or audited completion.
+    pub(super) fn reconcile_retained_hook_launch(
+        &self,
+        still_current: impl FnOnce(&crate::runtime::ProgramHookContinuation) -> bool,
+    ) {
+        if let Some(claim) = self.claimed_hook.as_ref()
+            && let Some(permit) = claim.prompt_launch.as_ref()
+            && permit.load(Ordering::SeqCst)
+            && let Some(owner) = self.retained_prompt_hook_owner(&claim.receipt)
+            && !still_current(owner)
+        {
+            permit.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Release the slot only after append acceptance or proven non-issuance/reap.
+    pub(super) fn retire_program_hook_claim(&mut self, retired_without_result: bool) {
+        if retired_without_result
             || self
                 .claimed_hook
                 .as_ref()

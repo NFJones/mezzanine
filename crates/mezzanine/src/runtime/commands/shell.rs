@@ -896,6 +896,10 @@ impl RuntimeSessionService {
                     self.retire_cancelled_prompt_preparations(&pane_id);
                 }
                 let remember_cancelled = self.fail_agent_remember_task(&pane_id);
+                // Stop during active manual compaction still resumes steering.
+                // After compaction, Stop retires any prompt still held at admission.
+                let steering_cancelled = !self.agent_is_compacting(&pane_id)
+                    && self.discard_agent_compaction_steering(&pane_id);
                 if self.agent_is_compacting(&pane_id) {
                     let cancelled = self.cancel_current_agent_compaction_task(&pane_id);
                     if self.agent_shell_pane_has_live_turn(&pane_id) {
@@ -918,14 +922,21 @@ impl RuntimeSessionService {
                             Some(&stop_outcome),
                         )
                     }
-                } else if (remember_cancelled || command_cancelled || title_cancelled)
+                } else if (remember_cancelled
+                    || command_cancelled
+                    || title_cancelled
+                    || steering_cancelled)
                     && !self.agent_shell_pane_has_live_turn(&pane_id)
                 {
                     let stop_outcome = AgentShellCommandOutcome::Mutated {
                         command: "stop".to_string(),
                         body: format!(
-                            "pane={} remember_cancelled={} command_cancelled={} title_cancelled={}",
-                            pane_id, remember_cancelled, command_cancelled, title_cancelled
+                            "pane={} remember_cancelled={} command_cancelled={} title_cancelled={} steering_cancelled={}",
+                            pane_id,
+                            remember_cancelled,
+                            command_cancelled,
+                            title_cancelled,
+                            steering_cancelled
                         ),
                         visibility: self.agent_shell_visibility_for_pane(&pane_id)?,
                     };
