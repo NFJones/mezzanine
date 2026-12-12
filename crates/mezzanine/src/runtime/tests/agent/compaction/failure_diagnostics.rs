@@ -897,31 +897,38 @@ fn retained_steering_does_not_offer_mixed_submission() {
 /// Browser Resume must dispatch the original history without a later input.
 #[tokio::test(flavor = "current_thread")]
 async fn retained_steering_browser_resume_starts_the_history_worker() {
-    Box::pin(qualify_browser_resume(false, false, false, false)).await;
+    Box::pin(qualify_browser_resume(false, false, false, false, false)).await;
 }
 
 /// The adapter must execute a blocking submit hook before resuming history.
 #[tokio::test(flavor = "current_thread")]
 async fn retained_steering_browser_resume_waits_for_blocking_hook() {
-    Box::pin(qualify_browser_resume(true, false, false, false)).await;
+    Box::pin(qualify_browser_resume(true, false, false, false, false)).await;
+}
+
+/// Repair alone does not enqueue a second submission; the original client's
+/// Resume revalidates the overlay before entering the original submit hook.
+#[tokio::test(flavor = "current_thread")]
+async fn retained_steering_browser_resume_after_overlay_repair() {
+    Box::pin(qualify_browser_resume(true, false, false, false, true)).await;
 }
 
 /// A held offer is not authority to spawn after a second browser Pause.
 #[tokio::test(flavor = "current_thread")]
 async fn retained_steering_browser_pause_revokes_held_hook() {
-    Box::pin(qualify_browser_resume(true, true, false, false)).await;
+    Box::pin(qualify_browser_resume(true, true, false, false, false)).await;
 }
 
 /// A grant cannot be consumed after Pause invalidates its exact prompt owner.
 #[tokio::test(flavor = "current_thread")]
 async fn retained_steering_browser_pause_revokes_granted_hook() {
-    Box::pin(qualify_browser_resume(true, true, true, false)).await;
+    Box::pin(qualify_browser_resume(true, true, true, false, false)).await;
 }
 
 /// Dropping the worker before it consumes its grant retires the original claim.
 #[tokio::test(flavor = "current_thread")]
 async fn retained_steering_browser_retires_dropped_grant() {
-    Box::pin(qualify_browser_resume(true, false, true, true)).await;
+    Box::pin(qualify_browser_resume(true, false, true, true, false)).await;
 }
 
 async fn qualify_browser_resume(
@@ -929,6 +936,7 @@ async fn qualify_browser_resume(
     pause_again: bool,
     hold_after_grant: bool,
     drop_after_grant: bool,
+    repair_overlay: bool,
 ) {
     use crate::host::async_runtime::{
         AsyncRuntimeSessionActor, AsyncRuntimeSideEffectServiceConfig,
@@ -954,6 +962,21 @@ async fn qualify_browser_resume(
     );
     let original = service.steering_presentation_receipts("%1").unwrap();
     assert_eq!(original.len(), 1);
+    if repair_overlay {
+        service.cancel_current_agent_compaction_task("%1");
+        let project = store.root().join("browser-overlay-repair");
+        let overlay = project.join(".mezzanine/config.toml");
+        std::fs::create_dir_all(overlay.parent().unwrap()).unwrap();
+        std::fs::write(&overlay, "[unterminated\n").unwrap();
+        service.set_pane_current_working_directory("%1", project);
+        assert!(!service.resume_agent_compaction_steering("%1").unwrap());
+        assert!(visible(&service).contains("steeringretained,notsubmitted:"));
+        assert_eq!(
+            service.steering_presentation_receipts("%1").unwrap(),
+            original
+        );
+        std::fs::remove_file(overlay).unwrap();
+    }
     let target = service
         .capture_agent_lifecycle_target(&primary, "%1")
         .unwrap();

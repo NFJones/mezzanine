@@ -377,6 +377,15 @@ async fn failed_manual_compaction_stop_fences_entered_retained_hook() {
     .await;
 }
 
+/// Pause revokes admission without losing settlement of an entered hook.
+#[tokio::test]
+async fn failed_manual_compaction_pause_fences_entered_retained_hook() {
+    Box::pin(qualify_failed_manual_compaction_hook(
+        RetainedHookCase::PauseEnteredHook,
+    ))
+    .await;
+}
+
 /// The live audit worker releases the original batch after an authorized grant.
 #[tokio::test]
 async fn failed_manual_compaction_resumes_after_audited_trust_grant() {
@@ -404,8 +413,19 @@ enum RetainedHookCase {
     ActorLoss,
     StatusPaintFailure,
     StopEnteredHook,
+    PauseEnteredHook,
     RebindEnteredHook,
+    CloseEnteredHook,
     TrustGrant,
+}
+
+/// Closing the pane does not give an entered hook authority to admit a turn.
+#[tokio::test]
+async fn failed_manual_compaction_close_fences_entered_retained_hook() {
+    Box::pin(qualify_failed_manual_compaction_hook(
+        RetainedHookCase::CloseEnteredHook,
+    ))
+    .await;
 }
 
 async fn qualify_failed_manual_compaction_hook(case: RetainedHookCase) {
@@ -468,7 +488,10 @@ async fn qualify_failed_manual_compaction_hook(case: RetainedHookCase) {
     let trust_grant = matches!(case, RetainedHookCase::TrustGrant);
     let admits_original = trust_grant || matches!(case, RetainedHookCase::Success);
     let rebind = matches!(case, RetainedHookCase::RebindEnteredHook);
-    let hold_entered_hook = rebind || matches!(case, RetainedHookCase::StopEnteredHook);
+    let close = matches!(case, RetainedHookCase::CloseEnteredHook);
+    let pause = matches!(case, RetainedHookCase::PauseEnteredHook);
+    let hold_entered_hook =
+        rebind || close || pause || matches!(case, RetainedHookCase::StopEnteredHook);
     let hook_release = root.path().join("release-steering-hook");
     let exit_code = if admits_original || hold_entered_hook {
         0
@@ -816,23 +839,48 @@ async fn qualify_failed_manual_compaction_hook(case: RetainedHookCase) {
         })
         .await
         .expect("retained hook did not enter");
-        handle
-            .execute_terminal_command(primary.clone(), "select-pane -t %1".into())
-            .await
-            .unwrap();
-        let command = if rebind { "/new" } else { "/stop" };
-        let transition = handle
-            .execute_agent_shell_command(primary.clone(), command.into())
-            .await;
-        std::fs::write(&hook_release, b"release").unwrap();
-        let transition = transition.unwrap();
-        if rebind {
-            assert!(transition.contains("\"command\":\"new\""), "{transition}");
+        if close {
+            let closed = handle
+                .execute_terminal_command(primary.clone(), "kill-pane --force -t %1".into())
+                .await;
+            std::fs::write(&hook_release, b"release").unwrap();
+            closed.unwrap();
+        } else if pause {
+            use crate::host::terminal::{AttachedTerminalClientStepPlan, TerminalClientLoopAction};
+            for bytes in [b"/list-agents --all\r".as_slice(), b"/agent-%1\r", b"p"] {
+                handle
+                    .apply_attached_terminal_step_plan(
+                        primary.clone(),
+                        AttachedTerminalClientStepPlan {
+                            actions: vec![TerminalClientLoopAction::ForwardToPane(bytes.to_vec())],
+                            output_lines: Vec::new(),
+                            output_line_style_spans: Vec::new(),
+                            input_hangup: false,
+                            output_hangup: false,
+                            error_roles: Vec::new(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+            std::fs::write(&hook_release, b"release").unwrap();
         } else {
-            assert!(
-                transition.contains("command_cancelled=true"),
-                "{transition}"
-            );
+            handle
+                .execute_terminal_command(primary.clone(), "select-pane -t %1".into())
+                .await
+                .unwrap();
+            let command = if rebind { "/new" } else { "/stop" };
+            let transition = handle
+                .execute_agent_shell_command(primary.clone(), command.into())
+                .await;
+            std::fs::write(&hook_release, b"release").unwrap();
+            let transition = transition.unwrap();
+            let expected = if rebind {
+                "\"command\":\"new\""
+            } else {
+                "command_cancelled=true"
+            };
+            assert!(transition.contains(expected), "{transition}");
         }
         handle
             .execute_terminal_command(primary.clone(), format!("select-pane -t {other}"))
@@ -1048,7 +1096,13 @@ async fn qualify_failed_manual_compaction_hook(case: RetainedHookCase) {
                 .is_empty()
         );
     }
-    let retained = if rebind {
+    if close {
+        assert!(exit.service.pane_screen("%1").is_none());
+    }
+    if pause {
+        assert!(exit.service.agent_is_human_paused("%1"));
+    }
+    let retained = if rebind || close {
         exit.service
             .steering_recovery_checkpoint("%1", &conversation)
             .unwrap()
