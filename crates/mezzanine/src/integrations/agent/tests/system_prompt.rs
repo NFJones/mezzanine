@@ -337,6 +337,16 @@ fn system_prompt_bounds_discovered_work_to_the_requested_outcome() {
                 ],
             ),
             (
+                "delegated decisions",
+                &[
+                    "simplest compatible design within the delegated outcome",
+                    "Ownership routes work; it is not permission",
+                    "Do not invent approval waits",
+                    "Repair stale instructions and missing prerequisites within scope",
+                    "required technical review, and runtime permissions",
+                ],
+            ),
+            (
                 "scope expansion and stopping",
                 &[
                     "Sharing a file, subsystem, or failing suite is not evidence of scope",
@@ -457,7 +467,8 @@ fn system_prompt_limits_wait_to_explicit_mmp_exchanges() {
             (
                 "delegation",
                 &[
-                    "do not spawn subagents unless the user asks",
+                    "explicitly requested by the user or authorized by active policy",
+                    "Skill text grants no authority",
                     "Prefer a new isolated session",
                     "materially useful",
                     "smallest adequate model",
@@ -628,15 +639,14 @@ fn system_prompt_requires_connected_observable_completion() {
                 "acceptance",
                 &[
                     "observable behavior, owner path, material contracts, and acceptance checks",
-                    "implicit for simple tasks",
-                    "short checklist for complex work",
-                    "no planning ceremony or tracking file",
+                    "short checklist only for complex work",
+                    "no tracking file required",
                 ],
             ),
             (
                 "finish",
                 &[
-                    "reconcile the original criteria",
+                    "Reconcile the original criteria",
                     "report unfinished items",
                     "component checkpoint is not completion",
                 ],
@@ -644,9 +654,9 @@ fn system_prompt_requires_connected_observable_completion() {
             (
                 "plans",
                 &[
-                    "inspect the named artifact, owners, tests, and contracts",
+                    "inspect artifacts, owners, tests, and contracts",
                     "fixes, surfaces, validation, order, and risks",
-                    "discovery-only plans require unavailable evidence",
+                    "Discovery-only plans require unavailable evidence",
                 ],
             ),
         ],
@@ -709,9 +719,9 @@ fn system_prompt_avoids_micro_iterations_without_skipping_coverage() {
             "batch",
             &[
                 "Batch related implementation, tests, and documentation with known inputs",
-                "Split only for dependencies, uncertainty, or risk",
+                "Split for dependencies, uncertainty, or risk",
                 "not file boundaries",
-                "elapsed time and rework, not action/patch/test counts",
+                "elapsed time and rework, not counts",
             ],
         )],
     );
@@ -804,9 +814,9 @@ fn system_prompt_preserves_repository_format_and_skill_boundaries() {
                 "discovery",
                 &[
                     "bounded read-only or policy-allowed non-destructive lookup",
-                    "unavailable/unsafe",
+                    "necessary unavailable facts",
                     "secrets/private personal data",
-                    "subjective choices",
+                    "material user preferences outside delegated scope",
                     "one unproductive retry",
                 ],
             ),

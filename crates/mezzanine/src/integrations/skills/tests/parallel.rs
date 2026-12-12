@@ -38,6 +38,10 @@ fn fix_issues_parallel_builtin_is_discoverable_and_loadable() {
         "`role: explorer`, `lifetime: persistent`, `size: large`",
         "exact base and head commits",
         "main-branch validation",
+        "Check affected prerequisite links before filtering out blocked work",
+        "dispatch ready prerequisites and revisit consumers in the same run",
+        "without extra human confirmation",
+        "observable retry condition",
         "The main agent (coordinator) owns worktree cleanup",
         "without force",
     ] {

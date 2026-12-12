@@ -907,6 +907,11 @@ mod tests {
             "only when material and supported by evidence already in hand",
             "Creating an incidental issue does not interrupt the active issue",
             "stop after resolving or deferring that issue",
+            "Check affected prerequisite links before filtering out blocked work",
+            "find or file the producer and link the exact result",
+            "revisit their consumers in the same run",
+            "without extra human confirmation",
+            "observable retry condition",
         ] {
             assert!(
                 text.contains(contract),
@@ -1003,10 +1008,14 @@ mod tests {
                 "workable to completion by an agent",
                 "may still file an issue",
                 "Needs user clarification",
-                "ask the user specific questions",
-                "unresolved decisions, information, access or external dependencies",
+                "Ask the user specific questions",
+                "missing code is not user clarification",
+                "material outcome or preference outside delegated scope",
+                "Read back affected records",
+                "only if it delivered the required result",
+                "observable retry condition",
                 "update the filed issue",
-                "Do not describe the issue as ready",
+                "do not describe the issue as ready",
             ] {
                 assert!(
                     text.contains(requirement),
@@ -1328,12 +1337,12 @@ mod tests {
         assert!(
             add_issues_document
                 .text
-                .contains("correct the dependency list, and retry `issue_add`")
+                .contains("verify the reference and retry only with a corrected list")
         );
         assert!(
             add_issues_document
                 .text
-                .contains("query for a matching issue if the prior result was ambiguous")
+                .contains("After an ambiguous result, query for a matching issue before retrying")
         );
 
         let add_research_document =
@@ -1359,10 +1368,11 @@ mod tests {
         assert!(
             fix_issues_document
                 .text
-                .contains("in-progress issues related to uncommitted changes")
+                .contains("prefer work that unlocks other in-scope issues")
         );
         for contract in [
-            "On first need, spawn one persistent `explorer` (`size: large`, `reasoning_effort: high`)",
+            "use one persistent `explorer` (`size: large`, `reasoning_effort: high`)",
+            "when delegation is requested or explicitly authorized by active policy",
             "one MMP `send_message` per complete candidate",
             "sends the main agent a correlated MMP reply",
             "task-status notifications are not verdicts",

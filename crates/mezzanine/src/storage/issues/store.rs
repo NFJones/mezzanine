@@ -109,6 +109,9 @@ impl IssueStore {
             &record.depends_on,
         )?;
         ensure_no_issue_dependency_cycle(&transaction, &record.project, &record.id)?;
+        if record.state == IssueState::Resolved {
+            ensure_issue_prerequisites_resolved(&transaction, &record.project, &record.id)?;
+        }
         transaction.commit()?;
         Ok(record)
     }
@@ -399,7 +402,7 @@ impl IssueStore {
         }
         update.validate()?;
         let mut connection = self.open()?;
-        let transaction = connection.transaction()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some(mut record) = select_issue(&transaction, &project, &id)? else {
             return Ok(UpdateIssueResult {
                 project,
@@ -430,6 +433,9 @@ impl IssueStore {
         } else if let Some(notes) = update.notes {
             record.notes = Some(notes);
         }
+        let check_resolution = update.state == Some(IssueState::Resolved)
+            || update.clear_depends_on
+            || update.depends_on.is_some();
         if update.clear_depends_on {
             record.depends_on = Vec::new();
         } else if let Some(depends_on) = update.depends_on {
@@ -441,6 +447,9 @@ impl IssueStore {
         update_issue_row(&transaction, &record)?;
         replace_issue_dependencies(&transaction, &project, &id, &record.depends_on)?;
         ensure_no_issue_dependency_cycle(&transaction, &project, &id)?;
+        if check_resolution && record.state == IssueState::Resolved {
+            ensure_issue_prerequisites_resolved(&transaction, &project, &id)?;
+        }
         transaction.commit()?;
         Ok(UpdateIssueResult {
             project,
@@ -831,6 +840,35 @@ fn validate_issue_dependency_targets(
                 "issue dependency `{dependency_id}` does not exist in this project"
             )));
         }
+    }
+    Ok(())
+}
+
+/// Checks the final graph inside the write transaction. Follow resolved
+/// intermediates too: a prerequisite farther upstream may have been reopened.
+fn ensure_issue_prerequisites_resolved(
+    connection: &Connection,
+    project: &str,
+    issue_id: &str,
+) -> Result<()> {
+    let mut statement = connection.prepare(
+        "WITH RECURSIVE prerequisites(id) AS (
+             SELECT depends_on_id FROM issue_dependencies WHERE project = ?1 AND issue_id = ?2
+             UNION
+             SELECT edge.depends_on_id FROM issue_dependencies AS edge
+             JOIN prerequisites ON edge.issue_id = prerequisites.id WHERE edge.project = ?1
+         )
+         SELECT prerequisites.id FROM prerequisites
+         JOIN issues ON issues.id = prerequisites.id AND issues.project = ?1
+         WHERE issues.state <> 'resolved' ORDER BY prerequisites.id",
+    )?;
+    let rows = statement.query_map(params![project, issue_id], |row| row.get::<_, String>(0))?;
+    let unresolved = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    if !unresolved.is_empty() {
+        return Err(MezError::invalid_args(format!(
+            "issue `{issue_id}` cannot be resolved while prerequisites are unresolved: {}",
+            unresolved.join(", ")
+        )));
     }
     Ok(())
 }

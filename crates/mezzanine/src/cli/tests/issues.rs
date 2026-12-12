@@ -147,24 +147,34 @@ fn issue_cli_adds_queries_and_deletes_project_records() {
             .contains(r#""notes":"reproduced in narrow pane""#)
     );
 
-    let mut resolve_stdout = Vec::new();
-    run_with(
-        vec![
-            "mez".to_string(),
-            "issue".to_string(),
-            "--project".to_string(),
-            "/work/repo".to_string(),
-            "update".to_string(),
-            dependent_id,
-            "--state".to_string(),
-            "resolved".to_string(),
-        ],
-        env.clone(),
-        false,
-        &mut resolve_stdout,
-        &mut stderr,
-    )
-    .unwrap();
+    let mut resolve = |issue_id: &str| {
+        let mut stdout = Vec::new();
+        run_with(
+            [
+                "mez",
+                "issue",
+                "--project",
+                "/work/repo",
+                "update",
+                issue_id,
+                "--state",
+                "resolved",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+            env.clone(),
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .map(|()| stdout)
+    };
+    let refusal = resolve(&dependent_id).unwrap_err();
+    assert!(refusal.message().contains("prerequisites are unresolved"));
+    assert!(refusal.message().contains(&id));
+    resolve(&id).unwrap();
+    let resolve_stdout = resolve(&dependent_id).unwrap();
     assert!(
         String::from_utf8(resolve_stdout)
             .unwrap()

@@ -3913,6 +3913,17 @@ fn runtime_agent_shell_show_issues_blocks_open_dependents_then_deletes() {
     store
         .update_issue(
             project.clone(),
+            prerequisite.id.clone(),
+            mez_agent::issues::IssueUpdate {
+                state: Some(mez_agent::issues::IssueState::Resolved),
+                ..mez_agent::issues::IssueUpdate::default()
+            },
+            25,
+        )
+        .unwrap();
+    store
+        .update_issue(
+            project.clone(),
             dependent.id,
             mez_agent::issues::IssueUpdate {
                 state: Some(mez_agent::issues::IssueState::Resolved),

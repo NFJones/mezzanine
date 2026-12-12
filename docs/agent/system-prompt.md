@@ -10,6 +10,11 @@ protect its required instructions; configured model input limits govern requests
 
 ## Compact built-in profile
 
+Profile v46 distinguishes delegated engineering decisions from real external
+blockers, and technical review from discretionary sign-off. It permits
+delegation only on explicit user request or under active policy, not on the
+authority of skill text.
+
 Profile v45 scopes verdict instructions to assigned reviews and fault-containment
 design and validation to changes affecting failure handling. These are not
 instructions to request independent review after ordinary implementation edits.

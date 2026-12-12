@@ -129,6 +129,14 @@ also starts fresh and clears the view; it does not undo file changes. See
 [Context and continuity](context-and-continuity.md) for retention, archives,
 context documents, and the difference between history and persistent memory.
 
+Input accepted while `/compact` is running is held for the original
+conversation. If compaction fails, that failure is reported separately from
+the held prompt’s submission status. A prompt waiting for a submit hook or a
+trust decision has not been sent to the model; do not resubmit it while it is
+pending. A terminal hook refusal leaves the original input as **Not sent**
+evidence. It does not rerun the hook or the compactor, and does not stop
+unrelated panes.
+
 `/objective <text>` sets a published objective for the current conversation;
 it takes precedence over generated objectives until `/objective --clear`.
 `/directive <text>` supplies pane-session guidance for future turns. Neither
@@ -180,18 +188,17 @@ For issue filing, `$add-issues` requires a clear objective, bounded scope,
 observable completion criteria, and an executable plan in the issue body. The
 filer identifies the owning paths, ordered changes, constraints, and checks
 with expected outcomes so a smaller model can implement without the transcript
-or another design pass. Independent issues can be filed in one batch; a new
-dependent issue waits for its prerequisite's real ID.
-Concrete findings may still be filed when decisions, information, access, or
-external dependencies remain unresolved, but the agent must mark those issues
-**Needs user clarification**, explain the blockers, and ask you specific
-questions with the affected issue IDs. Answers are then used to update the
-objective, plan, prerequisites, and acceptance criteria; filing alone does not
-make an unresolved issue ready for implementation.
+or another design pass. Each hard dependency names the result it supplies.
+File a missing producer first, link its real ID, and read back the affected
+graph. Record external blockers with their affected criterion and retry
+condition. **Needs user clarification** is for material choices outside
+delegated scope that cannot be settled from available evidence, not missing
+code or routine implementation choices.
 
 For issue work, `$fix-issues` keeps implementation in the main agent with an
-independent reviewer. A named issue is worked on its own. Implementers inspect
-the named code to understand the filed plan, not to write another one. They
+independent reviewer. A named issue is worked on its own. Project-wide runs
+advance ready prerequisites and return to their consumers. Implementers repair
+stale plans and make compatible decisions without owner sign-off. They
 request review only after completing and validating the whole candidate. The
 reviewer returns all blocking findings together; the implementer fixes them
 together and resubmits until the exact final candidate passes. Tracker notes
@@ -200,7 +207,21 @@ The built-in `$fix-issues-parallel` uses the same review cadence and coordinates
 medium implementation agents in isolated worktrees, each with a large independent
 reviewer. Its coordinator serializes integration and validates the main branch
 before resolving an issue, reassigning its worker, or cleaning up its worktree.
-It respects configured agent limits and does not automatically push changes.
+Both workflows require explicitly requested or policy-authorized delegation
+for subagents. Technical review and runtime permissions still apply; no
+additional human sign-off is required. The tracker rejects resolution with
+unresolved direct or transitive prerequisites. The parallel workflow respects
+configured agent limits and does not automatically push changes.
+
+For example, request a whole-project run and its reviewer together:
+
+```text
+$fix-issues Resolve this project's ready issues. Use a subagent for independent review.
+```
+
+For the parallel workflow, explicitly request the workers and their review
+subagents in the same way. This requests delegation for the run, not a change
+to the configured permissions or limits.
 
 User skills live under `~/.config/mezzanine/skills/<name>/SKILL.md`; trusted
 project skills live under `.mezzanine/skills/<name>/SKILL.md`, with additive shared

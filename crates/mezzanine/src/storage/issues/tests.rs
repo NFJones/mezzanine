@@ -927,6 +927,115 @@ fn issue_store_persists_dependencies_and_rejects_cycles() {
     );
 }
 
+/// Closure checks the final graph and leaves rejected writes unapplied.
+#[test]
+fn issue_store_resolution_requires_all_prerequisites() {
+    let store = temp_store("resolve-dependencies");
+    let project = "/repo".to_string();
+    let create = |title: &str, state, depends_on| {
+        store.add_issue_with_dependencies(
+            NewIssueRecord {
+                project: project.clone(),
+                kind: IssueKind::Task,
+                state,
+                priority: mez_agent::issues::DEFAULT_ISSUE_PRIORITY,
+                title: title.to_string(),
+                body: None,
+                notes: None,
+                depends_on,
+            },
+            10,
+        )
+    };
+    let root = create("Producer", None, vec![]).unwrap();
+    let change = |id: &str, state| {
+        store.update_issue(
+            project.clone(),
+            id.to_string(),
+            IssueUpdate {
+                state: Some(state),
+                ..IssueUpdate::default()
+            },
+            20,
+        )
+    };
+    let refused = create(
+        "Rejected creation",
+        Some(IssueState::Resolved),
+        vec![root.id.clone()],
+    )
+    .unwrap_err();
+    assert!(refused.message().contains(&root.id), "{refused}");
+    let records = store
+        .query_issues(
+            &IssueQuery::new_with_state(project.clone(), None, None, None, Some(10)).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(records, vec![root.clone()]);
+
+    let middle = create("Intermediate", None, vec![root.id.clone()]).unwrap();
+    change(&middle.id, IssueState::InProgress).unwrap();
+    let refused = change(&middle.id, IssueState::Resolved).unwrap_err();
+    assert!(refused.message().contains(&root.id), "{refused}");
+    assert_eq!(
+        store
+            .get_issue(project.clone(), middle.id.clone())
+            .unwrap()
+            .unwrap()
+            .state,
+        IssueState::InProgress
+    );
+
+    change(&root.id, IssueState::Resolved).unwrap();
+    change(&middle.id, IssueState::Resolved).unwrap();
+    let leaf = create(
+        "Consumer",
+        Some(IssueState::Resolved),
+        vec![middle.id.clone()],
+    )
+    .unwrap();
+    change(&root.id, IssueState::Open).unwrap();
+    let refused = change(&leaf.id, IssueState::Resolved).unwrap_err();
+    assert!(refused.message().contains(&root.id), "{refused}");
+    assert_eq!(
+        store.get_issue(project.clone(), leaf.id.clone()).unwrap(),
+        Some(leaf.clone())
+    );
+
+    let replacement = create("Replacement", None, vec![]).unwrap();
+    let refused = store
+        .update_issue(
+            project.clone(),
+            leaf.id.clone(),
+            IssueUpdate {
+                title: Some("Must roll back".to_string()),
+                depends_on: Some(vec![replacement.id.clone()]),
+                ..IssueUpdate::default()
+            },
+            30,
+        )
+        .unwrap_err();
+    assert!(refused.message().contains(&replacement.id), "{refused}");
+    assert_eq!(
+        store.get_issue(project.clone(), leaf.id.clone()).unwrap(),
+        Some(leaf)
+    );
+
+    let independent = create("Independent", None, vec![root.id.clone()]).unwrap();
+    store
+        .update_issue(
+            project,
+            independent.id,
+            IssueUpdate {
+                state: Some(IssueState::Resolved),
+                clear_depends_on: true,
+                ..IssueUpdate::default()
+            },
+            40,
+        )
+        .unwrap();
+}
+
 /// Verifies an open dependent protects its prerequisite from deletion while a
 /// resolved dependent no longer blocks cleanup of the prerequisite record.
 #[test]
@@ -967,6 +1076,17 @@ fn issue_store_delete_rejects_open_dependents_and_allows_resolved_dependents() {
             .contains(dependent.id.as_str())
     );
 
+    store
+        .update_issue(
+            "/repo".to_string(),
+            prerequisite.id.clone(),
+            IssueUpdate {
+                state: Some(IssueState::Resolved),
+                ..IssueUpdate::default()
+            },
+            25,
+        )
+        .unwrap();
     store
         .update_issue(
             "/repo".to_string(),

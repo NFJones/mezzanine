@@ -15642,11 +15642,17 @@ the built-in entry for the affected pane.
 The built-in `add-issues` skill MUST put the executable plan in the issue body.
 A ready issue gives a smaller model the evidence, bounded outcome, owning code,
 ordered implementation steps, constraints and acceptance checks needed to work
-without the original conversation or a second planning pass. An unresolved
-material decision MUST be identified rather than presented as a settled plan.
+without the original conversation or a second planning pass. The body MUST
+identify what completed result each hard prerequisite supplies. Missing
+in-project work MUST be included or linked to its producer. External blockers
+and material decisions outside delegated scope MUST name the affected criterion
+and retry condition; neither is a substitute for a routine engineering decision.
 
 Both issue-fixing workflows MUST use that plan, with discovery to understand
-it against current code. Independent review starts only on a complete,
+it against current code. Agents MUST make compatible decisions within the
+delegated outcome, repair evidenced prerequisite gaps, and not invent sign-off
+requirements. Project-wide runs MUST advance ready prerequisites and reconsider
+their consumers in the same run. Independent review starts only on a complete,
 validated candidate, not per edit or checkpoint. Each review returns all
 blocking findings together; each repair round validates the applicable fixes
 together and resubmits the exact updated candidate until review passes.
@@ -23534,8 +23540,14 @@ only after verification. Reopening MUST use open. `issue_add` and
 `issue_update` MAY set dependency issue ids through a `depends_on` list;
 `issue_update` MAY also mutate body text, title, kind, notes, state, priority, and
 dependencies. Dependencies MUST reference existing same-project issues and
-MUST NOT introduce cycles. Notes are the intended field for model working
-progress and handoff state.
+MUST NOT introduce cycles. When creating a resolved issue, explicitly setting
+its state to resolved, or replacing dependencies on a resolved issue, the store
+MUST check the resulting direct and transitive prerequisites in the same write
+transaction. Any unresolved prerequisite MUST reject the mutation without
+partial writes and be identified by issue ID. Work MAY start before prerequisites
+resolve. Reopening a producer MUST NOT rewrite existing consumer history; later
+resolution checks account for the reopened prerequisite. Notes are the intended
+field for model working progress and handoff state.
 `issue_query` MUST carry a Boolean `refresh` field in compact provider-native
 schemas; compatibility inputs that omit it MUST behave as `false`. A successful
 query result MUST include the normalized query descriptor and a deterministic

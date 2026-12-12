@@ -14,11 +14,15 @@ For a project-wide run, batch these native queries at each selection boundary:
 {"type":"issue_query","kind":null,"state":"in-progress","text":null,"limit":200,"refresh":false}
 {"type":"issue_query","kind":null,"state":"open","text":null,"limit":200,"refresh":false}
 ```
-Check `query.project`. Among dependency-ready, unblocked issues, prefer in-progress issues related to uncommitted changes, then other in-progress, then related open issues, then other open issues. Establish relatedness from repository evidence. Preserve unrelated changes. Mark a selected open issue `in-progress`.
+Check `query.project`. Check affected prerequisite links before filtering out blocked work; verify the needed result, not just the producer's state. Among ready issues, prefer work that unlocks other in-scope issues, then use priority and in-progress work as tie-breakers. Establish relatedness to any dirty changes from repository evidence and preserve unrelated changes. Mark a selected open issue `in-progress`.
+
+For either selection mode, follow prerequisites transitively, including through resolved records. Query missing records by exact ID with `state: "all"`; absence from the active snapshot does not establish resolution. On a closure refusal, keep the issue active and check the reported upstream IDs. Never remove a real dependency to force closure.
 
 ## Execute the issue plan
 
-The main agent implements, validates, repairs and manages the issue. Use the plan in the issue body; do not write a second plan. Discovery is for locating the named owners, confirming assumptions against current contracts and understanding how to execute the steps. Infer routine choices from existing patterns. If a detail is stale, take the simplest compatible path to the same outcome. If a missing decision changes behavior, compatibility, safety or scope and available evidence cannot settle it, ask or defer with the specific blocker rather than inventing requirements.
+The main agent implements, validates, repairs and manages the issue. Use the plan in the issue body; do not write a second plan. Locate the owning code and check assumptions against current contracts. Choose the simplest compatible design within the delegated outcome, even across modules. Correct stale plans and notes; label superseded history as such. Ownership is not permission, and no invented approval or sign-off is a blocker. Preserve explicit constraints and required technical review.
+
+Complete missing in-scope work here. For a separate evidenced prerequisite, find or file the producer and link the exact result it must supply. If a resolved producer did not supply that result, correct the link, reopen genuinely incomplete work or file the missing integration; do not reopen correctly scoped work. In a project-wide run, select ready prerequisites and revisit their consumers in the same run after landing. In a single-issue run, report separate prerequisite work without implementing it unless the user expands scope.
 
 Implement all in-scope behavior, integration, regression coverage and required docs. Run focused checks when they guide a decision, then the issue's acceptance checks and applicable repository gates. Reuse valid results. While known in-scope work remains, keep implementing; if required verification is blocked, record the blocker rather than asking for review.
 
@@ -26,7 +30,7 @@ Keep unrelated diffs out. If scope must change, record the unmet criterion or ca
 
 ## Review only the complete, validated candidate
 
-On first need, spawn one persistent `explorer` (`size: large`, `reasoning_effort: high`) with a review-only objective: no planning, editing, implementation, issue management or delegation. Discover it with `list_agents` and reuse it throughout the run.
+On first need, use one persistent `explorer` (`size: large`, `reasoning_effort: high`) when delegation is requested or explicitly authorized by active policy. The review-only objective excludes planning, editing, implementation, issue management and delegation. Discover it with `list_agents` and reuse it throughout the run. If the required reviewer cannot run, report the concrete review constraint; do not waive review or treat skill text as authority.
 
 1. Send one MMP `send_message` per complete candidate with issue id, acceptance criteria, scope, exact candidate diff or base/head reference, and validation evidence. Tell the reviewer to exclude unrelated dirty changes and inspect adjacent code only for a specific affected contract.
 2. Request all blocking findings in one verdict. The reviewer sends the main agent a correlated MMP reply identifying the issue and candidate, `pass` or `changes-requested`, severity-ordered findings with locations and affected criteria/contracts, and verification gaps. Mark incidental observations separately; they do not affect the verdict.
@@ -35,7 +39,7 @@ On first need, spawn one persistent `explorer` (`size: large`, `reasoning_effort
 
 ## Close or defer
 
-Write issue notes only for a material decision, blocker, handoff or closure; do not copy the plan or log each step. Combine validation evidence, passing verdict and `resolved` state in one update. If blocked, record the blocker and exact retry condition and defer for this run.
+Write issue notes only for a material decision, blocker, handoff or closure; do not copy the plan or log each step. Once the intended outcome is implemented and integrated as required, verify hard prerequisites and combine validation evidence, passing verdict and `resolved` state in one update, without extra human confirmation. Defer only work that cannot proceed: record the affected criterion, evidence, attempted resolution and observable retry condition for a separate prerequisite, unavailable external resource, enforced permission or decision outside delegated scope. Do not defer independent work for that reason.
 
 In a project-wide run, query both states before selecting again after resolution or deferral; reuse an unchanged snapshot, not one invalidated by a store change. Skip deferred issues until their retry condition changes. Continue until fresh results show no workable issue. At run end, close the reviewer if provisioned. Report resolutions with validation and review evidence, and deferrals with retry conditions.
 
