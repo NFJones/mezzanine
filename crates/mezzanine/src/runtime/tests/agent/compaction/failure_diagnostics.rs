@@ -5,7 +5,14 @@
 use super::*;
 
 fn queued_source(manual: bool) -> (RuntimeSessionService, AgentTranscriptStore, String) {
-    let (mut service, store, turn) = replay_observed::queued();
+    queued_source_with_service(test_runtime_service(), manual)
+}
+
+fn queued_source_with_service(
+    service: RuntimeSessionService,
+    manual: bool,
+) -> (RuntimeSessionService, AgentTranscriptStore, String) {
+    let (mut service, store, turn) = replay_observed::queued_with_service(service);
     if manual {
         service.cancel_current_agent_compaction_task("%1");
         crate::test_support::compaction_source::complete_task(
@@ -586,6 +593,112 @@ fn retained_steering_does_not_dispatch_submit_hooks_while_paused() {
         service.drain_program_hook_transition().side_effects.len(),
         1
     );
+}
+
+/// Browser Resume must dispatch the original history without a later input.
+#[tokio::test(flavor = "current_thread")]
+async fn retained_steering_browser_resume_starts_the_history_worker() {
+    use crate::host::async_runtime::AsyncRuntimeSessionActor;
+    use crate::host::terminal::{AttachedTerminalClientStepPlan, TerminalClientLoopAction};
+    use std::{sync::Arc, time::Duration};
+    use tokio::sync::Notify;
+
+    let mut service = test_runtime_service();
+    service
+        .start_initial_pane_process(Some("cat >/dev/null"))
+        .unwrap();
+    let (mut service, store, _) = queued_source_with_service(service, true);
+    let primary = service.session.layout_owner_client_id().unwrap().clone();
+    let accepted = service
+        .execute_agent_shell_command(&primary, "original paused steering")
+        .unwrap();
+    assert!(
+        accepted.contains("\"command\":\"compacting\""),
+        "{accepted}"
+    );
+    let original = service.steering_presentation_receipts("%1").unwrap();
+    assert_eq!(original.len(), 1);
+    let target = service
+        .capture_agent_lifecycle_target(&primary, "%1")
+        .unwrap();
+    service
+        .pause_agent_lifecycle_target(&primary, &target)
+        .unwrap();
+    service.cancel_current_agent_compaction_task("%1");
+    assert!(!service.resume_agent_compaction_steering("%1").unwrap());
+    service
+        .execute_attached_display_command(&primary, "list-agents")
+        .unwrap();
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    service.set_prompt_history_preparation_probe_for_tests(started.clone(), release.clone());
+    let (handle, actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+    let client = async {
+        for bytes in [b"/agent-%1\r".as_slice(), b"p".as_slice()] {
+            handle
+                .apply_attached_terminal_step_plan(
+                    primary.clone(),
+                    AttachedTerminalClientStepPlan {
+                        actions: vec![TerminalClientLoopAction::ForwardToPane(bytes.to_vec())],
+                        output_lines: Vec::new(),
+                        output_line_style_spans: Vec::new(),
+                        input_hangup: false,
+                        output_hangup: false,
+                        error_roles: Vec::new(),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let observed = tokio::time::timeout(Duration::from_secs(5), started.notified()).await;
+        let before_release = handle.pending_agent_provider_tasks().await;
+        release.notify_one();
+        let pending = if observed.is_ok() {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let tasks = handle.pending_agent_provider_tasks().await.unwrap();
+                    if !tasks.is_empty() {
+                        break tasks;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .ok()
+        } else {
+            None
+        };
+        handle.shutdown().await.unwrap();
+        (observed, before_release, pending)
+    };
+    let ((observed, before_release, pending), mut exit) =
+        tokio::join!(Box::pin(client), actor.run());
+    exit.service.terminate_all_pane_processes().unwrap();
+    std::fs::remove_dir_all(store.root()).unwrap();
+    assert!(
+        !exit.service.agent_is_human_paused("%1"),
+        "browser did not clear Pause: {:?}",
+        exit.service
+            .primary_display_overlay()
+            .and_then(|overlay| overlay.lines.first())
+    );
+    observed.expect("browser Resume did not dispatch the retained history worker");
+    assert!(before_release.unwrap().is_empty());
+    let pending = pending.expect("history worker did not admit the retained prompt");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].pane_id, "%1");
+    let turn = exit
+        .service
+        .agent_turn_ledger()
+        .turn(&pending[0].turn_id)
+        .unwrap();
+    assert_eq!(turn.conversation_id, target.conversation_id);
+    let receipts = exit
+        .service
+        .steering_receipts_for_tests(&pending[0].turn_id);
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].id, original[0].id);
+    assert_eq!(receipts[0].input, "original paused steering");
 }
 
 /// A diagnostic failure after a real submit hook must not requeue the input.
