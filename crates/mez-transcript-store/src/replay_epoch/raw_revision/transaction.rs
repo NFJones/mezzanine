@@ -387,10 +387,18 @@ impl AgentTranscriptStore {
     /// held. A complete old/new image is mandatory; unknown substitutions retain
     /// the intent and refuse, without repairing IDs or generating another head.
     pub fn recover_replay_raw_revision_locked(&self, cid: &str) -> Result<()> {
+        self.reconcile_raw_revision_intent_locked(cid).map(drop)
+    }
+
+    /// Reports whether a durable edit intent was settled, including when its
+    /// RAW image had already been installed by an earlier interrupted attempt.
+    pub(crate) fn reconcile_raw_revision_intent_locked(&self, cid: &str) -> Result<bool> {
         let directory = self.root.join(cid);
         let bytes = match bounded_read(&directory.join(INTENT_NAME), INTENT_LIMIT) {
             Ok(bytes) => bytes,
-            Err(error) if error.io_kind() == Some(std::io::ErrorKind::NotFound) => return Ok(()),
+            Err(error) if error.io_kind() == Some(std::io::ErrorKind::NotFound) => {
+                return Ok(false);
+            }
             Err(error) => return Err(error),
         };
         let sealed: SealedIntent =
@@ -541,7 +549,7 @@ impl AgentTranscriptStore {
         self.finish_content_edit_metadata_locked(cid, &rows)?;
         fs::remove_file(directory.join(INTENT_NAME))?;
         sync_directory(&directory)?;
-        Ok(())
+        Ok(true)
     }
 
     fn raw_edit_phase(&self, _phase: Phase) -> Result<()> {

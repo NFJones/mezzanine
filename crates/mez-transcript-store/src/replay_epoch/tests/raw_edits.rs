@@ -712,12 +712,75 @@ fn accounted_receipt_overlap_refusal_can_follow_raw_edit_recovery() {
         .accept_transcript_append_receipt(&batch, 1)
         .unwrap_err();
     assert!(error.is_verified_receipt_overlap_mismatch());
+    assert!(error.recovered_raw_revision());
     assert!(!intent.exists());
     assert_eq!(fs::read(&raw_path).unwrap(), staged);
     assert!(fixture.store.pending_append_receipts().unwrap().is_empty());
+    let later = fixture
+        .store
+        .commit_accounted_transcript_batch(&batch, 1)
+        .unwrap_err();
+    assert!(later.is_verified_receipt_overlap_mismatch());
+    assert!(!later.recovered_raw_revision());
     let (identity, current) = load(&fixture);
     assert_eq!(identity.revision, old_identity.revision + 1);
     assert_eq!(current.context().chronology()[1].block().content, edited);
+}
+
+/// A fault after installing a prior edit's RAW image cannot be reported as
+/// append preparation that never entered history mutation.
+#[test]
+fn accounted_append_distinguishes_interrupted_raw_recovery_from_preparation() {
+    let (fixture, row) = saved_raw();
+    let directory = fixture.root.join(CID);
+    let raw_path = fixture.store.existing_transcript_path_for(CID).unwrap();
+    let before = fs::read(&raw_path).unwrap();
+    let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+
+    fixture
+        .store
+        .inject_replay_epoch_fault(Phase::AfterRawEditIntent, 1, false);
+    let edited = "recovery interrupted after installing the accepted edit";
+    assert!(save(&fixture, &row, edited).is_err());
+    let intent = directory.join(".raw-content-edit.json");
+    let staged = fs::read(directory.join(".raw-content-edit.tsv")).unwrap();
+    assert_ne!(staged, before);
+    assert_eq!(fs::read(&raw_path).unwrap(), before);
+
+    fixture
+        .store
+        .inject_replay_epoch_fault(Phase::AfterRawEditArchive, 1, false);
+    let error = fixture
+        .store
+        .commit_accounted_transcript_batch(&batch, 1)
+        .unwrap_err();
+    assert_eq!(fs::read(&raw_path).unwrap(), staged);
+    assert!(intent.is_file());
+    assert_eq!(
+        fs::read_dir(fixture.root.join(".append-receipts"))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert_eq!(
+        error.ordinary_append_stage(),
+        Some(crate::OrdinaryAppendFailureStage::PreAdmissionRecovery)
+    );
+    assert!(!error.recovered_raw_revision());
+
+    let later = fixture
+        .store
+        .commit_accounted_transcript_batch(&batch, 1)
+        .unwrap_err();
+    assert_eq!(
+        later.ordinary_append_stage(),
+        Some(crate::OrdinaryAppendFailureStage::ReceiptAdmission)
+    );
+    assert!(later.is_verified_receipt_overlap_mismatch());
+    assert!(later.recovered_raw_revision());
+    let (_, current) = load(&fixture);
+    assert_eq!(current.context().chronology()[1].block().content, edited);
+    assert!(!intent.exists());
 }
 
 /// A damaged staged or active archive cannot be recertified from the manifest.

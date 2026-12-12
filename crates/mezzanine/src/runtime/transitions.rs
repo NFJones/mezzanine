@@ -790,12 +790,15 @@ pub enum TranscriptWriteFailureEvidence {
     Store {
         first: Option<mez_transcript_store::OrdinaryAppendFailureStage>,
         retry: Option<Option<mez_transcript_store::OrdinaryAppendFailureStage>>,
+        /// At least one call finished recovery of an earlier RAW edit.
+        recovered_raw_revision: bool,
     },
 }
 
 impl TranscriptWriteFailureEvidence {
-    /// Whether this dispatch could have entered RAW reconciliation. This says
-    /// nothing about receipt publication or effects from earlier dispatches.
+    /// Whether this dispatch could have entered RAW reconciliation or stopped
+    /// during recovery of earlier history. This says nothing about receipt
+    /// publication or effects from earlier dispatches.
     pub(crate) fn may_have_entered_raw(self) -> bool {
         use mez_transcript_store::OrdinaryAppendFailureStage::{
             BeforeRawReconciliation, Prepare, ReceiptAdmission,
@@ -809,8 +812,14 @@ impl TranscriptWriteFailureEvidence {
         match self {
             Self::NotDispatched | Self::VerifiedReceiptOverlapMismatch => false,
             Self::JoinUncertain => true,
-            Self::Store { first, retry } => {
-                !before_raw(first) || retry.is_some_and(|stage| !before_raw(stage))
+            Self::Store {
+                first,
+                retry,
+                recovered_raw_revision,
+            } => {
+                recovered_raw_revision
+                    || !before_raw(first)
+                    || retry.is_some_and(|stage| !before_raw(stage))
             }
         }
     }

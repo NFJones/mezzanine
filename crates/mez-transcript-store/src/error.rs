@@ -20,6 +20,9 @@ pub enum TranscriptStoreErrorKind {
 pub enum OrdinaryAppendFailureStage {
     /// Proposal construction or lane acquisition; receipt admission was not entered.
     Prepare,
+    /// Recovery of an earlier edit or placement rewrite failed before receipt
+    /// admission. The original recovery owner may already have changed history.
+    PreAdmissionRecovery,
     /// The receipt may have changed; raw reconciliation was not entered.
     ReceiptAdmission,
     /// The receipt was admitted; this attempt did not enter raw reconciliation.
@@ -45,6 +48,7 @@ pub struct TranscriptStoreError {
     /// visible, so the same immutable original batch may be retried once.
     local_transcript_precommit_retryable: bool,
     ordinary_append_stage: Option<OrdinaryAppendFailureStage>,
+    recovered_raw_revision: bool,
     verified_prefix_mismatch: bool,
     verified_receipt_overlap_mismatch: bool,
 }
@@ -61,6 +65,7 @@ impl TranscriptStoreError {
             raw_row_decode: false,
             local_transcript_precommit_retryable: false,
             ordinary_append_stage: None,
+            recovered_raw_revision: false,
             verified_prefix_mismatch: false,
             verified_receipt_overlap_mismatch: false,
         }
@@ -126,6 +131,7 @@ impl TranscriptStoreError {
             raw_row_decode: false,
             local_transcript_precommit_retryable: false,
             ordinary_append_stage: None,
+            recovered_raw_revision: false,
             verified_prefix_mismatch: false,
             verified_receipt_overlap_mismatch: false,
         }
@@ -158,6 +164,17 @@ impl TranscriptStoreError {
 
     pub(super) fn at_ordinary_append_stage(mut self, stage: OrdinaryAppendFailureStage) -> Self {
         self.ordinary_append_stage = Some(stage);
+        self
+    }
+
+    /// Whether this ordinary append settled an earlier RAW edit before failing.
+    /// False does not rule out interrupted recovery or other earlier effects.
+    pub fn recovered_raw_revision(&self) -> bool {
+        self.recovered_raw_revision
+    }
+
+    pub(super) fn after_raw_revision_recovery(mut self, recovered: bool) -> Self {
+        self.recovered_raw_revision |= recovered;
         self
     }
 
@@ -194,6 +211,7 @@ impl From<io::Error> for TranscriptStoreError {
             raw_row_decode: false,
             local_transcript_precommit_retryable: false,
             ordinary_append_stage: None,
+            recovered_raw_revision: false,
             verified_prefix_mismatch: false,
             verified_receipt_overlap_mismatch: false,
         }

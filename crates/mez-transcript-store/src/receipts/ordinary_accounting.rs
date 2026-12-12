@@ -485,14 +485,16 @@ impl AgentTranscriptStore {
             )));
         }
         let receipt = AppendReceipt::from_batch(batch, generation).map_err(prepare)?;
-        let _lease = self
-            .acquire_ordinary_transcript_lock(batch.conversation_id())
-            .map_err(prepare)?;
+        let (lease, recovered_raw) =
+            self.acquire_ordinary_transcript_lock(batch.conversation_id())?;
+        let recovered =
+            |error: TranscriptStoreError| error.after_raw_revision_recovery(recovered_raw);
         let admitted = self
-            .accept_prepared_transcript_receipt_locked(batch, &receipt, &_lease, true)
-            .map_err(|error| error.at_ordinary_append_stage(Stage::ReceiptAdmission))?;
-        let (bytes, source) =
-            self.reconcile_ordinary_accounting_locked(batch, &_lease, admitted.extension)?;
+            .accept_prepared_transcript_receipt_locked(batch, &receipt, &lease, true)
+            .map_err(|error| recovered(error.at_ordinary_append_stage(Stage::ReceiptAdmission)))?;
+        let (bytes, source) = self
+            .reconcile_ordinary_accounting_locked(batch, &lease, admitted.extension)
+            .map_err(recovered)?;
         self.settle_append_receipt_in_directory(
             batch,
             &receipt,
@@ -500,7 +502,7 @@ impl AgentTranscriptStore {
             &admitted.directory,
             Some(&admitted.file),
         )
-        .map_err(|error| error.at_ordinary_append_stage(Stage::ReceiptSettlement))?;
+        .map_err(|error| recovered(error.at_ordinary_append_stage(Stage::ReceiptSettlement)))?;
         Ok(bytes)
     }
 
