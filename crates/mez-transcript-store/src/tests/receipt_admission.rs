@@ -821,6 +821,16 @@ fn accounted_settlement_preserves_receipt_when_placement_is_replaced() {
 /// Settlement must not delete a receipt in a directory other than the one read.
 #[test]
 fn accounted_settlement_preserves_receipts_when_directory_changes() {
+    accounted_settlement_preserves_receipt_after_rebinding(false);
+}
+
+/// A returned RAW write does not let a displaced lock retire its receipt.
+#[test]
+fn accounted_settlement_preserves_receipt_when_lock_changes() {
+    accounted_settlement_preserves_receipt_after_rebinding(true);
+}
+
+fn accounted_settlement_preserves_receipt_after_rebinding(replace_lock: bool) {
     let root = temp_root("accounted-replaced-receipt-directory");
     let store = AgentTranscriptStore::new(&root);
     let row = entry("conversation-b", 1, TranscriptRole::User);
@@ -847,9 +857,16 @@ fn accounted_settlement_preserves_receipts_when_directory_changes() {
         move || store.commit_accounted_transcript_batch(&batch, 1)
     });
     let reached = entered.recv_timeout(Duration::from_secs(5));
+    let lock = root.join(".conversation-locks/conversation-b.lock");
+    let original_lock = root.join("original.lock");
     let swapped = reached.is_ok().then(|| {
-        fs::rename(&directory, &original)?;
-        fs::rename(&substitute, &directory)
+        if replace_lock {
+            fs::rename(&lock, &original_lock)?;
+            fs::write(&lock, b"replacement lock")
+        } else {
+            fs::rename(&directory, &original)?;
+            fs::rename(&substitute, &directory)
+        }
     });
     let released = release.send(());
     let refused = writer.join().unwrap();
@@ -857,22 +874,33 @@ fn accounted_settlement_preserves_receipts_when_directory_changes() {
     swapped.unwrap().unwrap();
     released.unwrap();
 
-    let held = fs::read(original.join(&name));
-    let untouched = fs::read(directory.join(&name));
-    fs::rename(&directory, &substitute).unwrap();
-    fs::rename(&original, &directory).unwrap();
+    let held = if replace_lock {
+        assert_eq!(fs::read(&lock).unwrap(), b"replacement lock");
+        fs::rename(&original_lock, &lock).unwrap();
+        fs::read(directory.join(&name))
+    } else {
+        let held = fs::read(original.join(&name));
+        let untouched = fs::read(directory.join(&name));
+        fs::rename(&directory, &substitute).unwrap();
+        fs::rename(&original, &directory).unwrap();
+        assert_eq!(untouched.expect("settlement removed the substitute"), bytes);
+        held
+    };
+    let raw = store.transcript_path(batch.conversation_id()).unwrap();
+    let before = fs::read(&raw).unwrap();
     let recovered = store.commit_accounted_transcript_batch(&batch, 1);
+    let after = fs::read(&raw).unwrap();
     let rows = store.inspect(batch.conversation_id());
     let remaining = store.pending_append_receipts();
     fs::remove_dir_all(root).unwrap();
 
-    assert_eq!(untouched.expect("settlement removed the substitute"), bytes);
     assert_eq!(held.unwrap(), bytes);
     assert_eq!(
         refused.unwrap_err().kind(),
         crate::TranscriptStoreErrorKind::Conflict
     );
     assert_eq!(recovered.unwrap(), 0);
+    assert_eq!(after, before);
     assert_eq!(rows.unwrap(), vec![row]);
     assert!(remaining.unwrap().is_empty());
 }
@@ -2782,17 +2810,25 @@ fn accounted_receipt_admission_refuses_replaced_inventory_directory() {
 /// while the original conversation lock is still held.
 #[test]
 fn accounted_receipt_refuses_replaced_payload_directory_after_inventory() {
-    refuse_replaced_ordinary_owner_after_inventory(false);
+    refuse_replaced_ordinary_owner(false, false);
 }
 
 /// A descriptor locked before inventory cannot authorize work once the
 /// live name selects a different advisory lock.
 #[test]
 fn accounted_receipt_refuses_replaced_lock_after_inventory() {
-    refuse_replaced_ordinary_owner_after_inventory(true);
+    refuse_replaced_ordinary_owner(true, false);
 }
 
-fn refuse_replaced_ordinary_owner_after_inventory(replace_lock: bool) {
+/// Synced staging bytes must not be published under a displaced owner.
+#[test]
+fn accounted_receipt_refuses_replaced_owner_before_publication() {
+    for replace_lock in [false, true] {
+        refuse_replaced_ordinary_owner(replace_lock, true);
+    }
+}
+
+fn refuse_replaced_ordinary_owner(replace_lock: bool, before_publication: bool) {
     for committing in [false, true] {
         let root = temp_root("accounted-replaced-payload-parent");
         let store = AgentTranscriptStore::new(&root);
@@ -2802,18 +2838,24 @@ fn refuse_replaced_ordinary_owner_after_inventory(replace_lock: bool) {
         let directory = raw.parent().unwrap();
         let original = root.join("original-payload");
         fs::create_dir_all(directory).unwrap();
-        fs::create_dir(root.join(".append-receipts")).unwrap();
-        if committing {
+        let receipt_dir = root.join(".append-receipts");
+        fs::create_dir(&receipt_dir).unwrap();
+        if committing && !before_publication {
             store.accept_transcript_append_receipt(&batch, 1).unwrap();
         }
 
         let (observed, entered) = mpsc::channel();
         let (release, resume) = mpsc::channel();
-        store.gate_conversation_receipt_enumeration_for_tests(
-            batch.conversation_id(),
-            observed,
-            resume,
-        );
+        if before_publication {
+            *store.receipt_publication_barrier.lock().unwrap() =
+                Some(crate::types::ArchiveRecoveryReadBarrier { observed, resume });
+        } else {
+            store.gate_conversation_receipt_enumeration_for_tests(
+                batch.conversation_id(),
+                observed,
+                resume,
+            );
+        }
         let worker = thread::spawn({
             let store = store.clone();
             let batch = batch.clone();
@@ -2844,6 +2886,15 @@ fn refuse_replaced_ordinary_owner_after_inventory(replace_lock: bool) {
 
         let replacement_count = fs::read_dir(directory).unwrap().count();
         let retained = store.pending_append_receipts();
+        if before_publication {
+            let mut files = fs::read_dir(&receipt_dir).unwrap();
+            let staged = files.next().unwrap().unwrap().path();
+            assert_eq!(
+                staged.extension().and_then(|suffix| suffix.to_str()),
+                Some("tmp")
+            );
+            assert!(files.next().is_none());
+        }
         if replace_lock {
             let lock = root.join(".conversation-locks/conversation-a.lock");
             assert_eq!(fs::read(&lock).unwrap(), b"replacement lock");
@@ -2863,7 +2914,7 @@ fn refuse_replaced_ordinary_owner_after_inventory(replace_lock: bool) {
         assert_eq!(replacement_count, 0);
         assert_eq!(
             retained.unwrap(),
-            if committing {
+            if committing && !before_publication {
                 vec![vec![row.clone()]]
             } else {
                 vec![]

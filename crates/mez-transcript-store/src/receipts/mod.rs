@@ -1189,14 +1189,13 @@ impl AgentTranscriptStore {
         } else {
             None
         };
-        let entries = batch.entries();
-        let (inventory_directory, paths) =
-            self.append_receipt_inventory(Some(&receipt.conversation_id))?;
-        if let Some((path, selected)) = &payload {
-            // Inventory may wait on I/O. Do not use that observation with a
-            // different payload parent, even if the conversation lock and
-            // receipt directory themselves still match. This recheck is not
-            // a namespace lease or a binding for later SQLite opens.
+        // Inventory and receipt sync may wait on I/O. A retained descriptor
+        // detects a changed owner at each boundary, but does not pin the
+        // namespace or bind SQLite's later pathname-based I/O.
+        let check_payload_owner = || -> Result<()> {
+            let Some((path, selected)) = &payload else {
+                return Ok(());
+            };
             let unchanged = match (fs::symlink_metadata(path), selected) {
                 (Ok(named), Some(directory)) => {
                     let opened = directory.metadata()?;
@@ -1210,10 +1209,16 @@ impl AgentTranscriptStore {
             };
             if !unchanged {
                 return Err(TranscriptStoreError::conflict(
-                    "ordinary transcript payload directory changed during receipt inventory",
+                    "ordinary transcript payload directory changed during receipt admission",
                 ));
             }
-            self.check_acquired_conversation_lock(&receipt.conversation_id, lease)?;
+            self.check_acquired_conversation_lock(&receipt.conversation_id, lease)
+        };
+        let entries = batch.entries();
+        let (inventory_directory, paths) =
+            self.append_receipt_inventory(Some(&receipt.conversation_id))?;
+        check_payload_owner()?;
+        if let Some((path, _)) = &payload {
             // Check the placement family before SQLite can consume a journal.
             // The RAW inspection below independently qualifies its opened file.
             super::row_origins::check_ordinary_placement_destination(path)?;
@@ -1306,7 +1311,9 @@ impl AgentTranscriptStore {
                             "receipt missing its inventory directory",
                         )
                     })?;
+                    check_payload_owner()?;
                     let file = self.sync_existing_append_receipt(batch, existing, directory)?;
+                    check_payload_owner()?;
                     return Ok(AdmittedAppendReceipt {
                         directory: directory.try_clone()?,
                         file,
@@ -1395,6 +1402,7 @@ impl AgentTranscriptStore {
                     .unwrap();
             }
         }
+        check_payload_owner()?;
         check_receipt_directory_selection(&directory_path, &directory)?;
         // Recheck the staged entry before moving it. Source qualification and
         // rename are distinct operations under the conversation lease.
@@ -1423,6 +1431,7 @@ impl AgentTranscriptStore {
         }
         directory.sync_all()?;
         root.sync_all()?;
+        check_payload_owner()?;
         check_receipt_directory_selection(&directory_path, &directory)?;
         let selected = statat(&directory, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
             .map_err(std::io::Error::from)?;
@@ -1701,7 +1710,7 @@ impl AgentTranscriptStore {
         &self,
         batch: &TranscriptAppendBatch,
         receipt: &AppendReceipt,
-        _lease: &fs::File,
+        lease: &fs::File,
         source: Option<&ordinary_accounting::ReconciledOrdinaryAppend>,
     ) -> Result<()> {
         let directory_path = self.append_receipt_directory();
@@ -1721,7 +1730,7 @@ impl AgentTranscriptStore {
             }
             Err(error) => return Err(error.into()),
         };
-        self.settle_append_receipt_in_directory(batch, receipt, source, &directory, None)
+        self.settle_append_receipt_in_directory(batch, receipt, lease, source, &directory, None)
     }
 
     /// Live settlement uses the admitted directory and file; standalone
@@ -1731,6 +1740,7 @@ impl AgentTranscriptStore {
         &self,
         batch: &TranscriptAppendBatch,
         receipt: &AppendReceipt,
+        lease: &fs::File,
         source: Option<&ordinary_accounting::ReconciledOrdinaryAppend>,
         directory: &fs::File,
         admitted_file: Option<&fs::File>,
@@ -1823,6 +1833,9 @@ impl AgentTranscriptStore {
                     .unwrap();
             }
         }
+        if batch.row_accounting().is_some() {
+            self.check_acquired_conversation_lock(&receipt.conversation_id, lease)?;
+        }
         self.verify_settling_append_receipt(batch, source, true)?;
         check_receipt_directory_selection(directory_path, directory)?;
         let selected = statat(directory, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
@@ -1831,6 +1844,9 @@ impl AgentTranscriptStore {
             return Err(TranscriptStoreError::conflict(
                 "transcript receipt file changed during settlement",
             ));
+        }
+        if batch.row_accounting().is_some() {
+            self.check_acquired_conversation_lock(&receipt.conversation_id, lease)?;
         }
         unlinkat(directory, name.as_str(), AtFlags::empty()).map_err(std::io::Error::from)?;
         directory.sync_all()?;

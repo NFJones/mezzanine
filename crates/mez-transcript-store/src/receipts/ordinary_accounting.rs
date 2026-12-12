@@ -498,6 +498,7 @@ impl AgentTranscriptStore {
         self.settle_append_receipt_in_directory(
             batch,
             &receipt,
+            &lease,
             Some(&source),
             &admitted.directory,
             Some(&admitted.file),
