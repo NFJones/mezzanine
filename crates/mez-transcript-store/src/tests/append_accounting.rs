@@ -77,10 +77,15 @@ fn ordinary_receipt_admission_and_late_settlement_decode_each_row_once() {
     }
     fs::remove_dir_all(root).unwrap();
     eprintln!("(prefix, admission, accounted commit, late ACK) = {measurements:?}");
-    for (count, admission, _, late) in measurements {
+    for (count, admission, commit, late) in measurements {
         assert_eq!(
             admission, count,
             "receipt admission decoded prior rows twice"
+        );
+        assert_eq!(
+            commit,
+            count + count + 1,
+            "commit should decode the prefix at admission and the complete archive at settlement, not during extension"
         );
         assert_eq!(late, count + 1, "late ACK decoded committed rows twice");
     }

@@ -280,6 +280,7 @@ impl AgentTranscriptStore {
         &self,
         batch: &TranscriptAppendBatch,
         lease: &File,
+        extension: Option<crate::store::ValidatedRawExtension>,
     ) -> Result<(usize, ReconciledOrdinaryAppend)> {
         let Some(accounting) = batch.row_accounting() else {
             return Err(TranscriptStoreError::invalid_args(
@@ -299,7 +300,13 @@ impl AgentTranscriptStore {
             .map_err(before_raw)?;
         let rows = batch.entries().iter().collect::<Vec<_>>();
         let (bytes, source) = self
-            .reconcile_conversation_rows_locked(batch.conversation_id(), &rows, lease, true)
+            .reconcile_conversation_rows_locked(
+                batch.conversation_id(),
+                &rows,
+                lease,
+                true,
+                extension,
+            )
             .and_then(|(bytes, source)| {
                 source.map(|source| (bytes, source)).ok_or_else(|| {
                     TranscriptStoreError::invalid_state(
@@ -482,9 +489,10 @@ impl AgentTranscriptStore {
             .acquire_ordinary_transcript_lock(batch.conversation_id())
             .map_err(prepare)?;
         let admitted = self
-            .accept_prepared_transcript_receipt_locked(batch, &receipt, &_lease)
+            .accept_prepared_transcript_receipt_locked(batch, &receipt, &_lease, true)
             .map_err(|error| error.at_ordinary_append_stage(Stage::ReceiptAdmission))?;
-        let (bytes, source) = self.reconcile_ordinary_accounting_locked(batch, &_lease)?;
+        let (bytes, source) =
+            self.reconcile_ordinary_accounting_locked(batch, &_lease, admitted.extension)?;
         self.settle_append_receipt_in_directory(
             batch,
             &receipt,
@@ -564,7 +572,7 @@ impl AgentTranscriptStore {
                 self.settle_prepared_transcript_receipt_locked(&batch, &receipt, lease, None)?;
             } else if receipt.row_accounting.is_some() {
                 let batch = receipt.batch()?;
-                let (_, source) = self.reconcile_ordinary_accounting_locked(&batch, lease)?;
+                let (_, source) = self.reconcile_ordinary_accounting_locked(&batch, lease, None)?;
                 self.settle_prepared_transcript_receipt_locked(
                     &batch,
                     &receipt,

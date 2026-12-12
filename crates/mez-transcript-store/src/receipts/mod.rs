@@ -550,6 +550,7 @@ fn open_selected_receipt(path: &Path, directory: Option<&fs::File>) -> Result<fs
 pub(super) struct AdmittedAppendReceipt {
     directory: fs::File,
     file: fs::File,
+    extension: Option<crate::store::ValidatedRawExtension>,
 }
 
 impl AgentTranscriptStore {
@@ -882,7 +883,7 @@ impl AgentTranscriptStore {
         } else {
             self.acquire_conversation_lock(&receipt.conversation_id)?
         };
-        self.accept_prepared_transcript_receipt_locked(batch, &receipt, &_lock)
+        self.accept_prepared_transcript_receipt_locked(batch, &receipt, &_lock, false)
             .map(drop)
     }
 
@@ -951,9 +952,15 @@ impl AgentTranscriptStore {
         batch: &TranscriptAppendBatch,
         receipt: &AppendReceipt,
         lease: &fs::File,
+        capture_extension: bool,
     ) -> Result<AdmittedAppendReceipt> {
         initial_projection::require_supported_initial_projection(batch.initial_compaction_epoch())?;
-        let admitted = self.retain_prepared_transcript_receipt_locked(batch, receipt, lease)?;
+        let admitted = self.retain_prepared_transcript_receipt_locked(
+            batch,
+            receipt,
+            lease,
+            capture_extension,
+        )?;
         self.reconcile_initial_projection_locked(batch, lease)?;
         Ok(admitted)
     }
@@ -965,6 +972,7 @@ impl AgentTranscriptStore {
         batch: &TranscriptAppendBatch,
         receipt: &AppendReceipt,
         _lease: &fs::File,
+        capture_extension: bool,
     ) -> Result<AdmittedAppendReceipt> {
         if batch.row_accounting().is_some() {
             self.check_ordinary_transcript_destination(&receipt.conversation_id)?;
@@ -980,22 +988,25 @@ impl AgentTranscriptStore {
         // Admission must not leave a replayable receipt for a sequence that
         // already belongs to different durable content. Check the complete
         // archive off-actor so an older batch cannot hide behind a long tail.
-        let committed_count =
-            match self.inspect_receipt_overlap_locked(&receipt.conversation_id, entries) {
-                Ok((count, true)) => count,
-                Ok((_, false)) => {
-                    let error = TranscriptStoreError::conflict(
-                        "transcript receipt conflicts with durable contents",
-                    );
-                    return Err(if batch.row_accounting().is_some() {
-                        error.mark_verified_receipt_overlap_mismatch()
-                    } else {
-                        error
-                    });
-                }
-                Err(error) if error.kind() == TranscriptStoreErrorKind::NotFound => 0,
-                Err(error) => return Err(error),
-            };
+        let (committed_count, extension) = match self.inspect_receipt_overlap_for_append_locked(
+            &receipt.conversation_id,
+            entries,
+            capture_extension,
+        ) {
+            Ok((count, true, extension)) => (count, extension),
+            Ok((_, false, _)) => {
+                let error = TranscriptStoreError::conflict(
+                    "transcript receipt conflicts with durable contents",
+                );
+                return Err(if batch.row_accounting().is_some() {
+                    error.mark_verified_receipt_overlap_mismatch()
+                } else {
+                    error
+                });
+            }
+            Err(error) if error.kind() == TranscriptStoreErrorKind::NotFound => (0, None),
+            Err(error) => return Err(error),
+        };
         self.check_initial_projection_admission_locked(batch, &pending, committed_count)?;
         self.check_ordinary_accounting_admission_locked(batch, &pending, committed_count)?;
         let mut next_sequence = committed_count.checked_add(1).ok_or_else(|| {
@@ -1043,6 +1054,7 @@ impl AgentTranscriptStore {
                     return Ok(AdmittedAppendReceipt {
                         directory: directory.try_clone()?,
                         file,
+                        extension,
                     });
                 }
                 return Err(TranscriptStoreError::conflict(
@@ -1219,7 +1231,11 @@ impl AgentTranscriptStore {
                 "transcript receipt changed during admission",
             ));
         }
-        Ok(AdmittedAppendReceipt { directory, file })
+        Ok(AdmittedAppendReceipt {
+            directory,
+            file,
+            extension,
+        })
     }
 
     /// Requalifies the retained payload before repairing mode and durability.
@@ -1319,7 +1335,7 @@ impl AgentTranscriptStore {
         }
         let receipt = AppendReceipt::from_batch(batch, generation)?;
         let lease = self.acquire_conversation_lock(&receipt.conversation_id)?;
-        self.retain_prepared_transcript_receipt_locked(batch, &receipt, &lease)
+        self.retain_prepared_transcript_receipt_locked(batch, &receipt, &lease, false)
             .map(drop)
     }
 

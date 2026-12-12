@@ -51,6 +51,14 @@ pub(super) struct ReconciledRawTranscript {
     file: std_fs::File,
 }
 
+/// A checked admission image for an entirely new suffix under the same lease.
+/// The selected writer must still recheck the original bytes before extension.
+pub(super) struct ValidatedRawExtension {
+    source: ReconciledRawTranscript,
+    committed: u64,
+    digest: [u8; 32],
+}
+
 /// Placement observed on the original append descriptor immediately before writing.
 /// This is not proof of durability, file identity across reopen, or retry safety.
 /// Compaction may have moved the bytes by the time a failure is reported.
@@ -1642,7 +1650,7 @@ impl AgentTranscriptStore {
         entries: &[&TranscriptEntry],
         _lease: &std_fs::File,
     ) -> Result<usize> {
-        self.reconcile_conversation_rows_locked(conversation_id, entries, _lease, false)
+        self.reconcile_conversation_rows_locked(conversation_id, entries, _lease, false, None)
             .map(|(bytes, _)| bytes)
     }
 
@@ -1656,48 +1664,72 @@ impl AgentTranscriptStore {
         entries: &[&TranscriptEntry],
         _lease: &std_fs::File,
         publish_catalog_at_batch_end: bool,
+        extension: Option<ValidatedRawExtension>,
     ) -> Result<(usize, Option<ReconciledRawTranscript>)> {
         if entries.is_empty() {
             return Ok((0, None));
         }
         let mut bytes = 0usize;
-        let mut path = self.existing_transcript_path_for(conversation_id)?;
-        let mut source = match std_fs::symlink_metadata(&path) {
-            Ok(_) => Some(Self::open_checked_raw_transcript(
-                &path,
-                OpenOptions::new().read(true),
-            )?),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error.into()),
-        };
-        // Validate the entire chronology, even for a receipt entirely inside
-        // the archive. Compare only the claimed span, without retaining old rows.
-        let mut matched = 0;
-        let mut conflict = false;
-        let mut validated_raw = Sha256::new();
-        let committed = if let Some(file) = source.as_mut() {
-            Self::visit_validated_transcript_rows(
-                conversation_id,
-                file,
-                0,
-                Some(&mut validated_raw),
-                |row| {
-                    if let Some(expected) = entries.get(matched)
-                        && expected.sequence == row.sequence
-                    {
-                        conflict |= *expected != &row;
-                        matched += 1;
-                    }
-                },
-            )?
-        } else {
-            0
-        };
-        if conflict {
-            return Err(TranscriptStoreError::conflict(
-                "transcript append sequence conflicts with durable contents",
-            ));
-        }
+        let (mut path, mut source, committed, matched, validated_raw) =
+            if let Some(extension) = extension {
+                if entries[0].sequence <= extension.committed {
+                    return Err(TranscriptStoreError::invalid_state(
+                        "validated transcript extension overlaps its admission prefix",
+                    ));
+                }
+                (
+                    extension.source.path,
+                    Some(extension.source.file),
+                    extension.committed,
+                    0,
+                    extension.digest,
+                )
+            } else {
+                let path = self.existing_transcript_path_for(conversation_id)?;
+                let mut source = match std_fs::symlink_metadata(&path) {
+                    Ok(_) => Some(Self::open_checked_raw_transcript(
+                        &path,
+                        OpenOptions::new().read(true),
+                    )?),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(error) => return Err(error.into()),
+                };
+                // Validate the entire chronology, even for a receipt entirely inside
+                // the archive. Compare only the claimed span, without retaining old rows.
+                let mut matched = 0;
+                let mut conflict = false;
+                let mut validated_raw = Sha256::new();
+                let committed = if let Some(file) = source.as_mut() {
+                    Self::visit_validated_transcript_rows(
+                        conversation_id,
+                        file,
+                        0,
+                        Some(&mut validated_raw),
+                        |row| {
+                            if let Some(expected) = entries.get(matched)
+                                && expected.sequence == row.sequence
+                            {
+                                conflict |= *expected != &row;
+                                matched += 1;
+                            }
+                        },
+                    )?
+                } else {
+                    0
+                };
+                if conflict {
+                    return Err(TranscriptStoreError::conflict(
+                        "transcript append sequence conflicts with durable contents",
+                    ));
+                }
+                (
+                    path,
+                    source,
+                    committed,
+                    matched,
+                    validated_raw.finalize().into(),
+                )
+            };
         #[cfg(test)]
         if matched < entries.len() {
             let barrier = self.raw_extension_barrier.lock().unwrap().take();
@@ -1710,7 +1742,6 @@ impl AgentTranscriptStore {
             }
         }
         let mut next_sequence = committed.saturating_add(1);
-        let validated_raw: [u8; 32] = validated_raw.finalize().into();
         for &entry in &entries[matched..] {
             if entry.sequence != next_sequence {
                 return Err(if entry.sequence > next_sequence {
@@ -4640,13 +4671,36 @@ impl AgentTranscriptStore {
         conversation_id: &str,
         entries: &[TranscriptEntry],
     ) -> Result<(u64, bool)> {
+        self.inspect_receipt_overlap_for_append_locked(conversation_id, entries, false)
+            .map(|(count, matches, _)| (count, matches))
+    }
+
+    /// Retains the observed source only for immediate same-lease extension.
+    pub(super) fn inspect_receipt_overlap_for_append_locked(
+        &self,
+        conversation_id: &str,
+        entries: &[TranscriptEntry],
+        capture_extension: bool,
+    ) -> Result<(u64, bool, Option<ValidatedRawExtension>)> {
         let first = entries.first().map(|entry| entry.sequence);
-        self.inspect_claimed_transcript_rows_locked(conversation_id, |sequence| {
-            first
-                .and_then(|start| sequence.checked_sub(start))
-                .and_then(|index| usize::try_from(index).ok())
-                .and_then(|index| entries.get(index))
-        })
+        let mut digest = Sha256::new();
+        let (count, matches, source) = self.scan_claimed_transcript_rows_locked(
+            conversation_id,
+            capture_extension.then_some(&mut digest),
+            |sequence| {
+                first
+                    .and_then(|start| sequence.checked_sub(start))
+                    .and_then(|index| usize::try_from(index).ok())
+                    .and_then(|index| entries.get(index))
+            },
+        )?;
+        let extension = (capture_extension && matches && first.is_some_and(|first| first > count))
+            .then(|| ValidatedRawExtension {
+                source,
+                committed: count,
+                digest: digest.finalize().into(),
+            });
+        Ok((count, matches, extension))
     }
 
     /// Checks overlap on the file actually synced, not a fresh path open.
@@ -4698,8 +4752,18 @@ impl AgentTranscriptStore {
     pub(super) fn inspect_claimed_transcript_rows_locked<'a>(
         &self,
         conversation_id: &str,
-        mut expected: impl FnMut(u64) -> Option<&'a TranscriptEntry>,
+        expected: impl FnMut(u64) -> Option<&'a TranscriptEntry>,
     ) -> Result<(u64, bool)> {
+        self.scan_claimed_transcript_rows_locked(conversation_id, None, expected)
+            .map(|(count, matches, _)| (count, matches))
+    }
+
+    fn scan_claimed_transcript_rows_locked<'a>(
+        &self,
+        conversation_id: &str,
+        digest: Option<&mut Sha256>,
+        mut expected: impl FnMut(u64) -> Option<&'a TranscriptEntry>,
+    ) -> Result<(u64, bool, ReconciledRawTranscript)> {
         let path = self.existing_transcript_path_for(conversation_id)?;
         let file = Self::open_checked_raw_transcript(&path, OpenOptions::new().read(true))
             .map_err(|error| {
@@ -4715,11 +4779,12 @@ impl AgentTranscriptStore {
         self.check_selected_raw_transcript(conversation_id, &path, &file)?;
         let before = file.metadata()?;
         let mut matches = true;
-        let count = Self::visit_validated_transcript(conversation_id, &file, |durable| {
-            if let Some(expected) = expected(durable.sequence) {
-                matches &= &durable == expected;
-            }
-        })?;
+        let count =
+            Self::visit_validated_transcript_rows(conversation_id, &file, 0, digest, |durable| {
+                if let Some(expected) = expected(durable.sequence) {
+                    matches &= &durable == expected;
+                }
+            })?;
         self.check_selected_raw_transcript(conversation_id, &path, &file)?;
         if !crate::prefix_seal::raw_observation_unchanged(&before, &file.metadata()?)
             || !crate::prefix_seal::raw_observation_unchanged(
@@ -4731,7 +4796,7 @@ impl AgentTranscriptStore {
                 "transcript raw file changed during receipt overlap observation",
             ));
         }
-        Ok((count, matches))
+        Ok((count, matches, ReconciledRawTranscript { path, file }))
     }
 
     /// Streams raw rows from an already selected and opened archive. The
