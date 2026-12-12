@@ -32,37 +32,57 @@ pub struct ConversationSummary {
     pub latest_user_prompt: Option<String>,
 }
 
-/// Runs the summarize conversation operation for this subsystem.
-///
-/// The function keeps parsing, state changes, and error propagation in
-/// the owning module so callers receive typed results instead of relying
-/// on duplicated control-flow logic.
+/// Summarizes rows in the supplied order.
 pub fn summarize_conversation(entries: Vec<TranscriptEntry>) -> Option<ConversationSummary> {
-    let first = entries.first()?;
-    let last = entries.last()?;
-    let directory = conversation_directory(&entries);
-    let initial_prompt = entries
-        .iter()
-        .find_map(transcript_entry_user_content)
-        .map(|content| bounded_summary_text(&content, 120));
-    let latest_user_prompt = entries
-        .iter()
-        .rev()
-        .find_map(transcript_entry_user_content)
-        .map(|content| bounded_summary_text(&content, 120));
-    Some(ConversationSummary {
-        conversation_id: first.conversation_id.clone(),
-        entries: entries.len(),
-        first_created_at_unix_seconds: first.created_at_unix_seconds,
-        last_created_at_unix_seconds: last.created_at_unix_seconds,
-        last_turn_id: last.turn_id.clone(),
-        agent_id: last.agent_id.clone(),
-        pane_id: last.pane_id.clone(),
-        directory,
-        project_root: None,
-        initial_prompt,
-        latest_user_prompt,
-    })
+    let mut summary = ConversationSummaryAccumulator::default();
+    for entry in &entries {
+        summary.observe(entry);
+    }
+    summary.finish()
+}
+
+/// Derives the canonical summary without retaining the source rows.
+/// Callers supply rows in archive order and own validation of the source.
+#[derive(Default)]
+pub struct ConversationSummaryAccumulator(Option<ConversationSummary>);
+
+impl ConversationSummaryAccumulator {
+    /// Updates the retained summary fields from the next row.
+    pub fn observe(&mut self, entry: &TranscriptEntry) {
+        let summary = self.0.get_or_insert_with(|| ConversationSummary {
+            conversation_id: entry.conversation_id.clone(),
+            entries: 0,
+            first_created_at_unix_seconds: entry.created_at_unix_seconds,
+            last_created_at_unix_seconds: 0,
+            last_turn_id: String::new(),
+            agent_id: String::new(),
+            pane_id: String::new(),
+            directory: None,
+            project_root: None,
+            initial_prompt: None,
+            latest_user_prompt: None,
+        });
+        summary.entries = summary.entries.saturating_add(1);
+        summary.last_created_at_unix_seconds = entry.created_at_unix_seconds;
+        summary.last_turn_id.clone_from(&entry.turn_id);
+        summary.agent_id.clone_from(&entry.agent_id);
+        summary.pane_id.clone_from(&entry.pane_id);
+        if summary.directory.is_none() {
+            summary.directory = summary_entry_directory(entry);
+        }
+        if let Some(content) = transcript_entry_user_content(entry) {
+            let preview = bounded_summary_text(&content, 120);
+            if summary.initial_prompt.is_none() {
+                summary.initial_prompt = Some(preview.clone());
+            }
+            summary.latest_user_prompt = Some(preview);
+        }
+    }
+
+    /// Returns the derived summary, or `None` when no rows were observed.
+    pub fn finish(self) -> Option<ConversationSummary> {
+        self.0
+    }
 }
 
 /// Returns user-authored text from legacy rows or typed canonical user events.
@@ -85,25 +105,18 @@ pub fn transcript_entry_user_content(entry: &TranscriptEntry) -> Option<String> 
     }
 }
 
-/// Returns the best-known working directory from transcript context entries.
-fn conversation_directory(entries: &[TranscriptEntry]) -> Option<String> {
-    let mut cwd = None;
-    for entry in entries {
-        if entry.role != TranscriptRole::System {
-            continue;
-        }
-        for line in entry.content.lines() {
-            if cwd.is_none()
-                && let Some(value) = line
-                    .strip_prefix("cwd=")
-                    .or_else(|| line.strip_prefix("working_directory="))
-                && !value.trim().is_empty()
-            {
-                cwd = Some(value.trim().to_string());
-            }
-        }
+/// Returns the first nonempty working directory from a system row.
+fn summary_entry_directory(entry: &TranscriptEntry) -> Option<String> {
+    if entry.role != TranscriptRole::System {
+        return None;
     }
-    cwd
+    entry.content.lines().find_map(|line| {
+        let value = line
+            .strip_prefix("cwd=")
+            .or_else(|| line.strip_prefix("working_directory="))?
+            .trim();
+        (!value.is_empty()).then(|| value.to_string())
+    })
 }
 
 /// Collapses whitespace and bounds a conversation prompt preview without

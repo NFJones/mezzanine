@@ -36,8 +36,8 @@ pub use steering::{
     SteeringRecoveryStatus, validate_steering_recovery,
 };
 pub use summary::{
-    ConversationSummary, bounded_summary_text, summarize_conversation,
-    transcript_entry_user_content,
+    ConversationSummary, ConversationSummaryAccumulator, bounded_summary_text,
+    summarize_conversation, transcript_entry_user_content,
 };
 pub use terminal_handoff::{
     TranscriptTerminalHandoffEvent, TranscriptTerminalHandoffSource, terminal_outcome_reference,

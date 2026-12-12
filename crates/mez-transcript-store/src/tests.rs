@@ -3851,8 +3851,12 @@ fn transcript_store_replayed_receipt_preserves_middle_prompt_summary() {
         before.latest_user_prompt.as_deref(),
         Some("latest middle prompt")
     );
+    let raw_path = store.transcript_path("conv1").unwrap();
+    let raw_before = fs::read(&raw_path).unwrap();
+    fs::remove_file(root.join("conv1").join("summary.json")).unwrap();
     assert_eq!(store.append_many(std::slice::from_ref(&first)).unwrap(), 0);
     assert_eq!(store.summary("conv1").unwrap().unwrap(), before);
+    assert_eq!(fs::read(raw_path).unwrap(), raw_before);
     let _ = fs::remove_dir_all(root);
 }
 

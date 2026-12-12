@@ -222,8 +222,9 @@ use crate::{
     SavedSessionRetentionPolicy, SavedSessionRetentionReport,
 };
 use mez_agent::transcript::{
-    AgentSessionMetadata, ConversationSummary, TranscriptEntry, bounded_summary_text,
-    summarize_conversation, transcript_entry_user_content, validate_conversation_id,
+    AgentSessionMetadata, ConversationSummary, ConversationSummaryAccumulator, TranscriptEntry,
+    bounded_summary_text, summarize_conversation, transcript_entry_user_content,
+    validate_conversation_id,
 };
 use mez_agent::{AgentConversationKind, AllowedActionSet};
 use mez_mux::readline::ReadlineHistoryEntry;
@@ -1757,10 +1758,12 @@ impl AgentTranscriptStore {
             file.sync_all()?;
             file.set_permissions(std_fs::Permissions::from_mode(0o600))?;
             file.rewind()?;
-            let mut rows = Vec::new();
-            Self::visit_validated_transcript(conversation_id, &mut *file, |row| rows.push(row))?;
+            let mut summary = ConversationSummaryAccumulator::default();
+            Self::visit_validated_transcript(conversation_id, &mut *file, |row| {
+                summary.observe(&row);
+            })?;
             self.check_selected_raw_transcript(conversation_id, &path, file)?;
-            if let Some(mut summary) = summarize_conversation(rows) {
+            if let Some(mut summary) = summary.finish() {
                 summary.project_root = saved_session_project_root(summary.directory.as_deref());
                 self.write_summary_sidecar(&summary)?;
             }
