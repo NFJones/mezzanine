@@ -573,7 +573,18 @@ impl MezError {
         converted.verified_transcript_mismatch = if error.is_verified_prefix_mismatch() {
             Some(VerifiedTranscriptMismatch::Prefix)
         } else if error.is_verified_receipt_overlap_mismatch() {
-            Some(VerifiedTranscriptMismatch::ReceiptOverlap)
+            use VerifiedTranscriptMismatch::*;
+            Some(
+                match (
+                    error.overlap_receipt_artifacts_observed_absent(),
+                    error.recovered_prior_history(),
+                ) {
+                    (false, false) => ReceiptOverlap,
+                    (true, false) => ReceiptOverlapArtifactsAbsent,
+                    (false, true) => ReceiptOverlapAfterRecovery,
+                    (true, true) => ReceiptOverlapArtifactsAbsentAfterRecovery,
+                },
+            )
         } else {
             None
         };
@@ -588,8 +599,23 @@ impl MezError {
 
     /// Storage verified an overlap mismatch at receipt admission. This
     /// evidence does not authenticate a runtime owner or grant queue authority.
+    #[cfg(test)]
     pub(crate) fn is_verified_transcript_receipt_overlap_mismatch(&self) -> bool {
-        self.verified_transcript_mismatch == Some(VerifiedTranscriptMismatch::ReceiptOverlap)
+        self.transcript_receipt_overlap_observations().is_some()
+    }
+
+    /// Returns the store's exact-artifact absence observation and whether it
+    /// settled prior history. These describe this call, not first dispatch or
+    /// the absence of older effects.
+    pub(crate) fn transcript_receipt_overlap_observations(&self) -> Option<(bool, bool)> {
+        use VerifiedTranscriptMismatch::*;
+        match self.verified_transcript_mismatch {
+            Some(ReceiptOverlap) => Some((false, false)),
+            Some(ReceiptOverlapArtifactsAbsent) => Some((true, false)),
+            Some(ReceiptOverlapAfterRecovery) => Some((false, true)),
+            Some(ReceiptOverlapArtifactsAbsentAfterRecovery) => Some((true, true)),
+            Some(Prefix) | None => None,
+        }
     }
 }
 
@@ -795,6 +821,9 @@ pub(crate) struct ConfigMutationFailureEvidence {
 enum VerifiedTranscriptMismatch {
     Prefix,
     ReceiptOverlap,
+    ReceiptOverlapArtifactsAbsent,
+    ReceiptOverlapAfterRecovery,
+    ReceiptOverlapArtifactsAbsentAfterRecovery,
 }
 
 /// Carries Mez Error state for this subsystem.

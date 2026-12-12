@@ -843,6 +843,10 @@ async fn fresh_receipt_overlap_reports_only_authenticated_worker_evidence() {
     assert_eq!(*failed_id, id);
     assert!(error.is_verified_transcript_receipt_overlap_mismatch());
     assert!(!error.is_verified_transcript_prefix_mismatch());
+    assert_eq!(
+        error.transcript_receipt_overlap_observations(),
+        Some((true, false))
+    );
 
     let diagnostics = |actor: &AsyncRuntimeSessionActor| {
         actor
@@ -890,6 +894,8 @@ async fn fresh_receipt_overlap_reports_only_authenticated_worker_evidence() {
             "kind": "transcript_receipt_admission_failed",
             "error_kind": "Conflict",
             "verified_overlap_mismatch": true,
+            "receipt_artifacts_observed_absent": true,
+            "recovered_prior_history": false,
         })
     );
     assert!(actor.drain_persistence_claims(64).unwrap().is_empty());

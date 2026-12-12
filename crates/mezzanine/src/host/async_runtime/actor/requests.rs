@@ -5055,8 +5055,13 @@ impl AsyncRuntimeSessionActor {
                         "kind": "transcript_receipt_admission_failed",
                         "error_kind": format!("{:?}", error.kind()),
                     });
-                    if error.is_verified_transcript_receipt_overlap_mismatch() {
+                    if let Some((artifacts_observed_absent, recovered_prior_history)) =
+                        error.transcript_receipt_overlap_observations()
+                    {
                         diagnostic["verified_overlap_mismatch"] = true.into();
+                        diagnostic["receipt_artifacts_observed_absent"] =
+                            artifacts_observed_absent.into();
+                        diagnostic["recovered_prior_history"] = recovered_prior_history.into();
                     }
                     if self
                         .service
