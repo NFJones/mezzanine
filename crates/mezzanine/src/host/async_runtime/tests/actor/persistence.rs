@@ -214,7 +214,7 @@ async fn async_actor_ordinary_write_observes_both_failure_stages() {
     assert_eq!(observed.len(), 2);
     assert_eq!(
         observed[0]["write_evidence"],
-        "Store { first: Some(BeforeRawReconciliation), retry: Some(Some(RawReconciliation)) }"
+        "Store { first: Some(BeforeRawReconciliation), retry: Some(Some(RawReconciliation)), recovered_prior_history: false }"
     );
     let diagnostic = observed[0]["error"].as_str().unwrap();
     let first = diagnostic
@@ -230,7 +230,7 @@ async fn async_actor_ordinary_write_observes_both_failure_stages() {
     assert_eq!(observed[0]["prior_raw_possible"], false);
     assert_eq!(
         observed[1]["write_evidence"],
-        "Store { first: Some(BeforeRawReconciliation), retry: Some(Some(BeforeRawReconciliation)) }"
+        "Store { first: Some(BeforeRawReconciliation), retry: Some(Some(BeforeRawReconciliation)), recovered_prior_history: false }"
     );
     assert_eq!(observed[1]["prior_raw_possible"], true);
 }
