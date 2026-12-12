@@ -2105,6 +2105,78 @@ fn assert_accounted_commit_progresses_during_other_conversation_write(hold_place
     assert!(receipts.unwrap().is_empty());
 }
 
+/// An independent writer may reach the shared catalog barrier after syncing
+/// RAW, but cannot acknowledge or retire its receipt before publication.
+#[test]
+#[ignore = "exercises the full five-second production catalog lock budget"]
+fn accounted_transcript_commit_retains_receipt_during_catalog_contention() {
+    let root = temp_root("accounted-catalog-contention");
+    let store = AgentTranscriptStore::new(&root);
+    store.initialize(100).unwrap();
+    let cid = "conversation-b";
+    let row = entry(cid, 1, TranscriptRole::User);
+    let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+    store.accept_transcript_append_receipt(&batch, 1).unwrap();
+    let receipt = fs::read_dir(root.join(".append-receipts"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let original_receipt = fs::read(&receipt).unwrap();
+
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(root.join(".catalog-migration.lock"))
+        .unwrap();
+    // Allow candidate lookup under a shared lock, but deny the exclusive upsert.
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockShared).unwrap();
+    let error = store
+        .commit_accounted_transcript_batch(&batch, 1)
+        .unwrap_err();
+    assert!(error.message().contains("catalog migration lock is busy"));
+    assert_eq!(
+        error.ordinary_append_stage(),
+        Some(crate::OrdinaryAppendFailureStage::RawReconciliation)
+    );
+    let path = store.transcript_path(cid).unwrap();
+    let raw = fs::read(&path).unwrap();
+    assert_eq!(store.inspect(cid).unwrap(), batch.entries());
+    assert_eq!(store.summary(cid).unwrap().unwrap().entries, 1);
+    assert!(store.catalog_saved_session(cid).unwrap().is_none());
+    assert_eq!(fs::read(&receipt).unwrap(), original_receipt);
+    assert_eq!(store.pending_append_receipts().unwrap(), [vec![row]]);
+    drop(lock);
+    drop(store);
+
+    let cold = AgentTranscriptStore::new(&root);
+    cold.recover_append_receipts().unwrap();
+    assert_eq!(fs::read(path).unwrap(), raw);
+    assert_eq!(cold.inspect(cid).unwrap(), batch.entries());
+    assert_eq!(cold.summary(cid).unwrap().unwrap().entries, 1);
+    assert_eq!(
+        cold.catalog_saved_session(cid)
+            .unwrap()
+            .unwrap()
+            .summary
+            .entries,
+        1
+    );
+    {
+        let _lease = cold.acquire_conversation_lock(cid).unwrap();
+        assert_eq!(
+            cold.indexed_row_origins_locked(cid, batch.entries())
+                .unwrap()
+                .as_ref(),
+            Some(batch.row_accounting().unwrap().origins())
+        );
+    }
+    assert!(!receipt.exists());
+    assert!(cold.pending_append_receipts().unwrap().is_empty());
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// A's lock cannot protect B's receipt pathname. Retire B after A enumerates
 /// it, then require A's unrelated valid admission to succeed without a retry.
 /// This forces the historical stat/open NotFound rather than hoping for a race.
