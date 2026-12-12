@@ -16354,6 +16354,11 @@ The baseline command capabilities are:
   A failed compactor MUST settle independently of retained steering admission.
   Pending project trust or a pane-local overlay refusal before submit hooks
   run MUST preserve the original steering owner without scheduling a retry.
+  Resume MUST NOT release a trust-held batch merely because trust changed
+  externally or the pending overlay disappeared. Release requires the matching
+  authorized decision publication, including acceptance and physical join of
+  its audit append when auditing is enabled. A policy that permits operation
+  without audit does not require an audit receipt.
   Human Pause MUST inhibit retained steering admission before submit hooks.
   An explicit Resume by the original submitting client MAY offer that idle
   pane's original conversation and compaction batch to checked admission;

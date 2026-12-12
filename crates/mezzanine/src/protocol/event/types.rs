@@ -93,6 +93,8 @@ pub struct EventLog {
     /// The field is part of the structured state exchanged across this module
     /// boundary and should remain aligned with the owning type invariant.
     pub(super) next_id: u64,
+    #[cfg(test)]
+    pub(super) refuse_kind_once: Option<EventKind>,
     /// Stores the events value for this data structure.
     ///
     /// The field is part of structured state exchanged across this module

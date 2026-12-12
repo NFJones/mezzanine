@@ -296,16 +296,12 @@ impl RuntimeSessionService {
         }
     }
 
-    /// Resume may not bypass incomplete publication or its physical audit.
+    /// Resume may not bypass the original trust decision, its publication, or its audit.
     pub(in crate::runtime) fn retained_steering_trust_audit_pending(&self, pane: &str) -> bool {
         self.agent
             .retained_steering_trust_holds
             .values()
-            .any(|holds| {
-                holds.get(pane).is_some_and(|hold| {
-                    !matches!(hold.publication, TrustPublication::WaitingForDecision)
-                })
-            })
+            .any(|holds| holds.contains_key(pane))
     }
 
     /// Called after authorized config publication and successful audit admission.

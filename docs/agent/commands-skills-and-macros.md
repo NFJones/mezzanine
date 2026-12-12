@@ -134,9 +134,11 @@ conversation. If compaction fails, that failure is reported separately from
 the held prompt’s submission status. A prompt waiting for a submit hook or a
 trust decision has not been sent to the model; do not resubmit it while it is
 pending. If a project configuration error held the prompt before its hooks ran,
-repair the configuration, then use **Resume** on the original pane in the agent
-browser from the same attached client. Repair, reload, and browsing alone do
-not send the prompt. A terminal hook refusal leaves the original input as
+repair the configuration. From the same attached client, select the original
+pane in the agent browser, choose **Pause** if it is not already paused, then
+choose **Resume**. Repair, reload, and browsing alone do not send the prompt.
+A prompt already held for a trust decision still needs that decision; Resume
+does not replace it. A terminal hook refusal leaves the original input as
 **Not sent** evidence. It does not rerun the hook or the compactor, and does not
 stop unrelated panes.
 

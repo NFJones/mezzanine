@@ -412,11 +412,21 @@ enum RetainedHookCase {
     CompactorSuccess,
     ActorLoss,
     StatusPaintFailure,
+    FocusedHookDiagnosticRefusal,
     StopEnteredHook,
     PauseEnteredHook,
     RebindEnteredHook,
     CloseEnteredHook,
     TrustGrant,
+}
+
+/// A focused-shell prelaunch refusal remains local even if its diagnostic cannot fit.
+#[tokio::test]
+async fn failed_manual_compaction_contains_focused_hook_diagnostic_refusal() {
+    Box::pin(qualify_failed_manual_compaction_hook(
+        RetainedHookCase::FocusedHookDiagnosticRefusal,
+    ))
+    .await;
 }
 
 /// Closing the pane does not give an entered hook authority to admit a turn.
@@ -482,6 +492,7 @@ async fn qualify_failed_manual_compaction_hook(case: RetainedHookCase) {
         .unwrap(),
     );
     let marker = root.path().join("steering-hook-count");
+    let focused_hook = matches!(case, RetainedHookCase::FocusedHookDiagnosticRefusal);
     let compactor_succeeds = matches!(case, RetainedHookCase::CompactorSuccess);
     let has_steering = !compactor_succeeds && !matches!(case, RetainedHookCase::NoSteering);
     let missing_program = matches!(case, RetainedHookCase::Missing);
@@ -513,13 +524,19 @@ async fn qualify_failed_manual_compaction_hook(case: RetainedHookCase) {
     layers[0].text = layers[0]
         .text
         .replace("http://127.0.0.1:9/v1", &format!("http://{address}/v1"));
-    layers[0].text.push_str(&format!(
+    if focused_hook {
+        layers[0].text.push_str(
+            "\n[hooks.steering_guard]\nevent = 'user_prompt_submit'\ncommand = 'false'\nagent_hook = true\non_failure = 'block'\n[hooks.steering_guard.match]\npath = 'pane_id'\nequals = '%1'\n",
+        );
+    } else {
+        layers[0].text.push_str(&format!(
         "\n[hooks.steering_guard]\nevent = 'user_prompt_submit'\nprogram = {}\nargs = ['-c', {}, 'hook', {}, {}]\non_failure = 'block'\n[hooks.steering_guard.match]\npath = 'pane_id'\nequals = '%1'\n",
         serde_json::to_string(&program).unwrap(),
         serde_json::to_string(&script).unwrap(),
         serde_json::to_string(&marker).unwrap(),
         serde_json::to_string(&hook_release).unwrap(),
     ));
+    }
     if trust_grant {
         layers[0].text.push_str(
             "\n[audit]\nenabled = true\nrequired = true\npath = 'retained-audit.jsonl'\n",
@@ -604,6 +621,12 @@ async fn qualify_failed_manual_compaction_hook(case: RetainedHookCase) {
         service
             .replace_event_log_for_tests(crate::protocol::event::EventLog::new(512, 8192).unwrap());
         service.fail_agent_presentation_install_for_tests(0);
+    }
+    if focused_hook {
+        use crate::protocol::event::{EventKind, EventLog};
+        let mut log = EventLog::new(512, 8192).unwrap();
+        log.refuse_kind_once_for_tests(EventKind::HookFailed);
+        service.replace_event_log_for_tests(log);
     }
     let (handle, actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
     let actor = tokio::spawn(actor.run());
@@ -893,7 +916,7 @@ async fn qualify_failed_manual_compaction_hook(case: RetainedHookCase) {
     }
 
     let mut hook_event = hook_event;
-    if has_steering {
+    if has_steering && !focused_hook {
         let completion = match tokio::time::timeout(Duration::from_secs(10), &mut hook_event).await
         {
             Ok(Ok(completion)) => completion,
@@ -1004,7 +1027,7 @@ async fn qualify_failed_manual_compaction_hook(case: RetainedHookCase) {
     .await;
     assert_eq!(after["id"], "after");
     assert!(after.get("error").is_none(), "{after}");
-    if !has_steering {
+    if !has_steering || focused_hook {
         assert!(matches!(
             hook_event.try_recv(),
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
@@ -1060,7 +1083,17 @@ async fn qualify_failed_manual_compaction_hook(case: RetainedHookCase) {
         assert_eq!(failures[0]["task_generation"], generation);
         assert_eq!(failures[0]["cause"], "offline compactor refused");
     }
-    if missing_program || !has_steering {
+    if focused_hook {
+        assert_eq!(
+            exit.service
+                .event_log()
+                .unwrap()
+                .pending_refusal_for_tests(),
+            None,
+            "the focused-hook diagnostic must have reached the injected refusal"
+        );
+    }
+    if missing_program || !has_steering || focused_hook {
         assert_eq!(
             std::fs::read(&marker).unwrap_err().kind(),
             std::io::ErrorKind::NotFound

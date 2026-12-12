@@ -32,8 +32,21 @@ impl EventLog {
             max_events,
             max_payload_bytes,
             next_id: 1,
+            #[cfg(test)]
+            refuse_kind_once: None,
             events: VecDeque::new(),
         })
+    }
+
+    /// Refuse the next append of this kind without affecting other events.
+    #[cfg(test)]
+    pub(crate) fn refuse_kind_once_for_tests(&mut self, kind: EventKind) {
+        self.refuse_kind_once = Some(kind);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_refusal_for_tests(&self) -> Option<EventKind> {
+        self.refuse_kind_once
     }
 
     /// Appends an event and returns its assigned id.
@@ -47,6 +60,11 @@ impl EventLog {
         visibility: EventVisibility,
         payload: impl Into<String>,
     ) -> Result<u64> {
+        #[cfg(test)]
+        if self.refuse_kind_once == Some(kind) {
+            self.refuse_kind_once = None;
+            return Err(MezError::invalid_args("injected event append refusal"));
+        }
         let payload = payload.into();
         if payload.len() > self.max_payload_bytes {
             return Err(MezError::invalid_args(

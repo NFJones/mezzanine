@@ -865,7 +865,11 @@ impl RuntimeSessionService {
                     if result.status == HookExecutionStatus::Queued {
                         return Ok(RuntimeHookPipelineDecision::Pending);
                     }
-                    let decision = self.record_hook_result(&plan, &result, false)?;
+                    let decision = if matches!(domain, HookAdmissionDomain::RetainedPrompt) {
+                        self.retained_prompt_hook_decision(&plan, &result)
+                    } else {
+                        self.record_hook_result(&plan, &result, false)?
+                    };
                     if decision != HookFailureDecision::Block
                         && let Some(continuation) = continuation.as_ref()
                     {
@@ -1004,15 +1008,7 @@ impl RuntimeSessionService {
             };
             self.append_program_hook_audit(&plan, &result)?;
             let decision = if matches!(domain, HookAdmissionDomain::RetainedPrompt) {
-                // A diagnostic cannot replace the actual submit decision.
-                // The required audit above remains a separate, fallible gate.
-                let _ = self.record_async_program_hook_diagnostic(&plan, &result, false);
-                result
-                    .failure
-                    .as_ref()
-                    .map_or(HookFailureDecision::Ignore, |failure| {
-                        decide_hook_failure(&plan, failure, false)
-                    })
+                self.retained_prompt_hook_decision(&plan, &result)
             } else {
                 self.record_hook_result(&plan, &result, false)?
             };
@@ -1268,6 +1264,22 @@ impl RuntimeSessionService {
             failure,
             triggering_event_completed,
         ))
+    }
+
+    /// Preserve the known admission decision even if its optional diagnostic
+    /// fails. Execution and required auditing remain separately fallible.
+    fn retained_prompt_hook_decision(
+        &mut self,
+        plan: &HookExecutionPlan,
+        result: &HookExecutionResult,
+    ) -> HookFailureDecision {
+        let _ = self.record_async_program_hook_diagnostic(plan, result, false);
+        result
+            .failure
+            .as_ref()
+            .map_or(HookFailureDecision::Ignore, |failure| {
+                decide_hook_failure(plan, failure, false)
+            })
     }
 
     /// Reports a worker result without letting diagnostic capacity change the

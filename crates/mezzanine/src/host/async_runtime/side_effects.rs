@@ -641,8 +641,12 @@ where
         }
         let mut prompt_refused = false;
         let event = if retained_prompt && permit.is_none() {
-            // No launch was attempted. This is not a required-audit refusal.
-            AsyncHookEvent::RetainedPromptHookNotIssued { receipt }
+            if authority.load(std::sync::atomic::Ordering::SeqCst) {
+                AsyncHookEvent::RetainedPromptHookNotIssued { receipt }
+            } else {
+                report.failed = report.failed.saturating_add(1);
+                AsyncHookEvent::ProgramLaunchRefused { receipt }
+            }
         } else {
             match execute_program_hook_on_async_worker(handle, &plan, cancellation_turn_id, || {
                 use std::sync::atomic::Ordering::SeqCst;
@@ -673,7 +677,9 @@ where
                 Ok(ProgramHookLaunchOutcome::Executed(None)) => {
                     AsyncHookEvent::ProgramCancelled { receipt }
                 }
-                Ok(ProgramHookLaunchOutcome::Refused) if prompt_refused => {
+                Ok(ProgramHookLaunchOutcome::Refused)
+                    if prompt_refused && authority.load(std::sync::atomic::Ordering::SeqCst) =>
+                {
                     AsyncHookEvent::RetainedPromptHookNotIssued { receipt }
                 }
                 Ok(ProgramHookLaunchOutcome::Refused) => {

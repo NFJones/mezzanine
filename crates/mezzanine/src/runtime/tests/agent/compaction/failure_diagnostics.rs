@@ -340,6 +340,22 @@ async fn qualify_retained_trust_wake(
             .take_pending_agent_prompt_history_for_tests()
             .is_empty()
     );
+    // Removing the pending overlay is not an authorized trust publication.
+    // Resume must not take the batch and discard the original trust hold.
+    let config = overlay.join("config.toml");
+    let original_config = std::fs::read(&config).unwrap();
+    std::fs::remove_file(&config).unwrap();
+    assert!(!service.resume_agent_compaction_steering("%1").unwrap());
+    assert_eq!(
+        service.steering_presentation_receipts("%1").unwrap(),
+        original
+    );
+    assert!(
+        service
+            .take_pending_agent_prompt_history_for_tests()
+            .is_empty()
+    );
+    std::fs::write(config, original_config).unwrap();
     let conversation = service
         .agent_shell_store()
         .get("%1")
@@ -897,38 +913,65 @@ fn retained_steering_does_not_offer_mixed_submission() {
 /// Browser Resume must dispatch the original history without a later input.
 #[tokio::test(flavor = "current_thread")]
 async fn retained_steering_browser_resume_starts_the_history_worker() {
-    Box::pin(qualify_browser_resume(false, false, false, false, false)).await;
+    Box::pin(qualify_browser_resume(
+        false, false, false, false, false, false,
+    ))
+    .await;
 }
 
 /// The adapter must execute a blocking submit hook before resuming history.
 #[tokio::test(flavor = "current_thread")]
 async fn retained_steering_browser_resume_waits_for_blocking_hook() {
-    Box::pin(qualify_browser_resume(true, false, false, false, false)).await;
+    Box::pin(qualify_browser_resume(
+        true, false, false, false, false, false,
+    ))
+    .await;
 }
 
 /// Repair alone does not enqueue a second submission; the original client's
 /// Resume revalidates the overlay before entering the original submit hook.
 #[tokio::test(flavor = "current_thread")]
 async fn retained_steering_browser_resume_after_overlay_repair() {
-    Box::pin(qualify_browser_resume(true, false, false, false, true)).await;
+    Box::pin(qualify_browser_resume(
+        true, false, false, false, true, false,
+    ))
+    .await;
 }
 
 /// A held offer is not authority to spawn after a second browser Pause.
 #[tokio::test(flavor = "current_thread")]
 async fn retained_steering_browser_pause_revokes_held_hook() {
-    Box::pin(qualify_browser_resume(true, true, false, false, false)).await;
+    Box::pin(qualify_browser_resume(
+        true, true, false, false, false, false,
+    ))
+    .await;
 }
 
 /// A grant cannot be consumed after Pause invalidates its exact prompt owner.
 #[tokio::test(flavor = "current_thread")]
 async fn retained_steering_browser_pause_revokes_granted_hook() {
-    Box::pin(qualify_browser_resume(true, true, true, false, false)).await;
+    Box::pin(qualify_browser_resume(
+        true, true, true, false, false, false,
+    ))
+    .await;
 }
 
 /// Dropping the worker before it consumes its grant retires the original claim.
 #[tokio::test(flavor = "current_thread")]
 async fn retained_steering_browser_retires_dropped_grant() {
-    Box::pin(qualify_browser_resume(true, false, true, true, false)).await;
+    Box::pin(qualify_browser_resume(
+        true, false, true, true, false, false,
+    ))
+    .await;
+}
+
+/// Revoked required audit takes precedence over a now-stale prompt owner.
+#[tokio::test(flavor = "current_thread")]
+async fn retained_steering_held_hook_keeps_audit_launch_refusal() {
+    Box::pin(qualify_browser_resume(
+        true, false, false, false, false, true,
+    ))
+    .await;
 }
 
 async fn qualify_browser_resume(
@@ -937,6 +980,7 @@ async fn qualify_browser_resume(
     hold_after_grant: bool,
     drop_after_grant: bool,
     repair_overlay: bool,
+    revoke_audit: bool,
 ) {
     use crate::host::async_runtime::{
         AsyncRuntimeSessionActor, AsyncRuntimeSideEffectServiceConfig,
@@ -980,18 +1024,35 @@ async fn qualify_browser_resume(
     let target = service
         .capture_agent_lifecycle_target(&primary, "%1")
         .unwrap();
-    service
-        .pause_agent_lifecycle_target(&primary, &target)
-        .unwrap();
-    service.cancel_current_agent_compaction_task("%1");
-    assert!(!service.resume_agent_compaction_steering("%1").unwrap());
+    if !repair_overlay {
+        service
+            .pause_agent_lifecycle_target(&primary, &target)
+            .unwrap();
+        service.cancel_current_agent_compaction_task("%1");
+        assert!(!service.resume_agent_compaction_steering("%1").unwrap());
+    }
     let marker = store.root().join("browser-submit-hook-count");
+    let config = store.root().join("browser-hook-config.toml");
+    let mut revoked = None;
     if blocking_hook {
         let mut layers = service.config_layers().to_vec();
         layers[0].text.push_str(&format!(
             "\n[hooks.browser_submit]\nevent = 'user_prompt_submit'\nprogram = '/bin/sh'\nargs = ['-c', 'printf x >> \"$1\"', 'hook', {}]\non_failure = 'block'\n",
             serde_json::to_string(&marker).unwrap(),
         ));
+        if revoke_audit {
+            let audit = store.root().join("browser-hook-audit.jsonl");
+            layers[0].text.push_str(&format!(
+                "\n[audit]\nenabled=true\nrequired=true\npath={}\n",
+                serde_json::to_string(&audit).unwrap(),
+            ));
+            layers[0].path = Some(config.clone());
+            std::fs::write(&config, &layers[0].text).unwrap();
+            revoked = Some(layers[0].text.replace(
+                "enabled=true\nrequired=true",
+                "enabled=false\nrequired=true",
+            ));
+        }
         service.replace_config_layers(layers).unwrap();
     }
     service
@@ -1019,6 +1080,26 @@ async fn qualify_browser_resume(
                 .unwrap();
         };
         send(b"/agent-%1\r").await;
+        if repair_overlay {
+            // An overlay refusal does not itself install a human pause.
+            for pause in [false, true] {
+                if pause {
+                    send(b"p").await;
+                }
+                let report = run_async_hook_side_effect_service(
+                    &handle,
+                    AsyncRuntimeSideEffectServiceConfig {
+                        max_polls: 1,
+                        drain_limit: 1,
+                        idle_interval: Duration::from_millis(1),
+                    },
+                    |_, _| false,
+                )
+                .await
+                .unwrap();
+                assert_eq!(report.drained, 0, "only Resume can offer the hook");
+            }
+        }
         send(b"p").await;
         let hook_report = if drop_after_grant {
             let (held, observe) = oneshot::channel();
@@ -1070,6 +1151,27 @@ async fn qualify_browser_resume(
                 if pause_again {
                     send(b"p").await;
                 }
+                if let Some(revoked) = &revoked {
+                    use crate::control::{
+                        ControlConnectionState, decode_control_frame, encode_control_body,
+                    };
+                    std::fs::write(&config, revoked).unwrap();
+                    let reload = handle
+                        .handle_control_input_for_connection_with_snapshots(
+                            encode_control_body(r#"{"jsonrpc":"2.0","id":"retained-reload","method":"config/reload","params":{"idempotency_key":"revoke-retained-hook-audit"}}"#),
+                            4096,
+                            ControlConnectionState::trusted_existing_client(primary.clone()),
+                            crate::storage::snapshot::SnapshotRepository::new(store.root().join("snapshots")),
+                        )
+                        .await
+                        .unwrap();
+                    let (body, _) = decode_control_frame(&reload.output, 4096).unwrap();
+                    assert!(
+                        body.contains("audit logging is required but disabled")
+                            || body.contains(r#""operation":"reload""#),
+                        "{body}"
+                    );
+                }
                 resume.send(()).unwrap();
             };
             let run_hook = async {
@@ -1085,7 +1187,7 @@ async fn qualify_browser_resume(
             None
         };
         let observed = tokio::time::timeout(
-            if pause_again || drop_after_grant {
+            if pause_again || drop_after_grant || revoke_audit {
                 Duration::from_millis(20)
             } else {
                 Duration::from_secs(5)
@@ -1118,6 +1220,21 @@ async fn qualify_browser_resume(
     exit.service.terminate_all_pane_processes().unwrap();
     let marker_bytes = blocking_hook.then(|| std::fs::read(&marker));
     std::fs::remove_dir_all(store.root()).unwrap();
+    if revoke_audit {
+        let report = hook_report.unwrap().unwrap();
+        assert_eq!((report.drained, report.completed, report.failed), (1, 0, 1));
+        assert_eq!((report.submitted_events, report.applied_events), (1, 0));
+        assert!(
+            matches!(exit.service.refused_program_hook_for_test(), Some(crate::runtime::AsyncHookEvent::ProgramLaunchRefused { receipt }) if !receipt.is_adopted())
+        );
+        assert_eq!(
+            marker_bytes.unwrap().unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert!(observed.is_err());
+        assert!(before_release.unwrap().is_empty());
+        return;
+    }
     if pause_again || drop_after_grant {
         assert_eq!(exit.service.agent_is_human_paused("%1"), pause_again);
         let report = hook_report.unwrap().unwrap();

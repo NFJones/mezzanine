@@ -1865,6 +1865,26 @@ impl AsyncRuntimeSessionActor {
         &mut self,
         hook_event: AsyncHookEvent,
     ) -> Result<RuntimeTransition> {
+        // Required audit can revoke launch after the worker observed
+        // nonissuance. Keep that exact claim fenced, not locally retired.
+        let hook_event = if let AsyncHookEvent::RetainedPromptHookNotIssued { receipt } =
+            &hook_event
+            && self
+                .side_effect_routes
+                .retained_prompt_hook_owner(receipt)
+                .is_some()
+        {
+            let refused = AsyncHookEvent::ProgramLaunchRefused {
+                receipt: receipt.clone(),
+            };
+            if self.side_effect_routes.matches_program_hook_claim(&refused) {
+                refused
+            } else {
+                hook_event
+            }
+        } else {
+            hook_event
+        };
         let retired_without_result = matches!(
             hook_event,
             AsyncHookEvent::ProgramCancelled { .. }
