@@ -1080,7 +1080,7 @@ impl RuntimeSessionService {
             )?;
             self.integration.set_project_trust_revision(None);
             self.integration
-                .clear_project_trust_root_announcement(&project_root);
+                .clear_project_trust_root_announcement(project_root);
             self.session.advance_config_generation();
             self.reconcile_project_overlay_trust()
         };

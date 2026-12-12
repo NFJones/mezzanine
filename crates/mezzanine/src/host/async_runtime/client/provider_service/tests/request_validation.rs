@@ -386,6 +386,15 @@ async fn failed_manual_compaction_resumes_after_audited_trust_grant() {
     .await;
 }
 
+/// Replacing the pane conversation must not adopt the old hook's result there.
+#[tokio::test]
+async fn failed_manual_compaction_rebind_fences_entered_retained_hook() {
+    Box::pin(qualify_failed_manual_compaction_hook(
+        RetainedHookCase::RebindEnteredHook,
+    ))
+    .await;
+}
+
 enum RetainedHookCase {
     Success,
     Denial,
@@ -395,6 +404,7 @@ enum RetainedHookCase {
     ActorLoss,
     StatusPaintFailure,
     StopEnteredHook,
+    RebindEnteredHook,
     TrustGrant,
 }
 
@@ -457,14 +467,15 @@ async fn qualify_failed_manual_compaction_hook(case: RetainedHookCase) {
     let missing_program = matches!(case, RetainedHookCase::Missing);
     let trust_grant = matches!(case, RetainedHookCase::TrustGrant);
     let admits_original = trust_grant || matches!(case, RetainedHookCase::Success);
-    let stop_entered_hook = matches!(case, RetainedHookCase::StopEnteredHook);
+    let rebind = matches!(case, RetainedHookCase::RebindEnteredHook);
+    let hold_entered_hook = rebind || matches!(case, RetainedHookCase::StopEnteredHook);
     let hook_release = root.path().join("release-steering-hook");
-    let exit_code = if admits_original || stop_entered_hook {
+    let exit_code = if admits_original || hold_entered_hook {
         0
     } else {
         7
     };
-    let script = if stop_entered_hook {
+    let script = if hold_entered_hook {
         "printf x >> \"$1\"; while [ ! -f \"$2\" ]; do sleep 0.02; done; exit 0".to_owned()
     } else {
         format!("printf x >> \"$1\"; exit {exit_code}")
@@ -797,7 +808,7 @@ async fn qualify_failed_manual_compaction_hook(case: RetainedHookCase) {
         );
     }
 
-    if stop_entered_hook {
+    if hold_entered_hook {
         tokio::time::timeout(Duration::from_secs(5), async {
             while !marker.exists() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -809,12 +820,20 @@ async fn qualify_failed_manual_compaction_hook(case: RetainedHookCase) {
             .execute_terminal_command(primary.clone(), "select-pane -t %1".into())
             .await
             .unwrap();
-        let stopped = handle
-            .execute_agent_shell_command(primary.clone(), "/stop".into())
+        let command = if rebind { "/new" } else { "/stop" };
+        let transition = handle
+            .execute_agent_shell_command(primary.clone(), command.into())
             .await;
         std::fs::write(&hook_release, b"release").unwrap();
-        let stopped = stopped.unwrap();
-        assert!(stopped.contains("command_cancelled=true"), "{stopped}");
+        let transition = transition.unwrap();
+        if rebind {
+            assert!(transition.contains("\"command\":\"new\""), "{transition}");
+        } else {
+            assert!(
+                transition.contains("command_cancelled=true"),
+                "{transition}"
+            );
+        }
         handle
             .execute_terminal_command(primary.clone(), format!("select-pane -t {other}"))
             .await
@@ -858,14 +877,14 @@ async fn qualify_failed_manual_compaction_hook(case: RetainedHookCase) {
         use crate::integrations::hooks::HookFailureKind;
         let expected = if missing_program {
             (None, Some(HookFailureKind::Spawn))
-        } else if admits_original || stop_entered_hook {
+        } else if admits_original || hold_entered_hook {
             (Some(0), None)
         } else {
             (Some(7), Some(HookFailureKind::ExitNonZero))
         };
         assert_eq!(result.exit_code, expected.0);
         assert_eq!(
-            result.failure.as_ref().map(|failure| failure.kind.clone()),
+            result.failure.as_ref().map(|failure| failure.kind),
             expected.1
         );
         assert!(receipt.is_adopted());
@@ -1018,7 +1037,24 @@ async fn qualify_failed_manual_compaction_hook(case: RetainedHookCase) {
             .is_err(),
         "unexpected extra provider request"
     );
-    let retained = exit.service.steering_presentation_receipts("%1").unwrap();
+    if rebind {
+        let replacement = exit.service.agent_shell_store().get("%1").unwrap();
+        assert_ne!(replacement.session_id, conversation);
+        assert!(replacement.running_turn_id.is_none());
+        assert!(
+            exit.service
+                .steering_presentation_receipts("%1")
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let retained = if rebind {
+        exit.service
+            .steering_recovery_checkpoint("%1", &conversation)
+            .unwrap()
+    } else {
+        exit.service.steering_presentation_receipts("%1").unwrap()
+    };
     assert_eq!(retained.len(), original.len());
     if has_steering {
         assert_eq!(retained[0].id, original[0].id);
