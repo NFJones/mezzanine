@@ -148,6 +148,11 @@ impl AuditAppendReceipt {
         self.0.worker_joined.load(Ordering::Acquire)
     }
 
+    /// Original configured destination, even after its runtime owner retires.
+    pub(crate) fn destination(&self) -> &Path {
+        &self.0.path
+    }
+
     /// Enters once after exact payload validation. Existing results/in-flight
     /// ownership are observed without issuing another physical write.
     pub(super) fn begin(

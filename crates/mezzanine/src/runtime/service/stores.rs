@@ -212,13 +212,30 @@ impl RuntimeSessionService {
                 return self.apply_replay_epoch_completion(completion);
             }
             crate::runtime::PersistenceEvent::AuditAppendObserved { receipt } => {
+                use crate::security::audit::AuditAppendStatus;
                 let state = match self.observe_native_filesystem_audit(&receipt) {
                     Ok(true) => "accepted",
                     Ok(false) => "unchanged_or_unowned",
                     Err(_) => "failed",
                 };
                 self.observe_retained_steering_trust_audit(&receipt)?;
-                serde_json::json!({"worker":"async-persistence", "target":"tracked-audit", "state":state}).to_string()
+                // The physical failure is evidence in its own right. A Stop
+                // can retire the prompt's wake claim, not its audit result.
+                if receipt.worker_joined()
+                    && let AuditAppendStatus::ReturnedFailure(error)
+                    | AuditAppendStatus::Failed(error) = receipt.status()
+                {
+                    serde_json::json!({
+                        "worker": "async-persistence",
+                        "target": crate::runtime::PersistenceTarget::AuditLog.as_str(),
+                        "path": receipt.destination().to_string_lossy(),
+                        "state": "failed",
+                        "error": error.message(),
+                    })
+                    .to_string()
+                } else {
+                    serde_json::json!({"worker":"async-persistence", "target":"tracked-audit", "state":state}).to_string()
+                }
             }
 
             crate::runtime::PersistenceEvent::TranscriptCompleted {

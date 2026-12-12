@@ -283,6 +283,12 @@ async fn retained_steering_stays_held_after_trust_audit_write_failure() {
     qualify_retained_trust_wake(true, true, false, false).await;
 }
 
+/// Stop cancels the wake, not the operator evidence for the original audit.
+#[tokio::test]
+async fn retained_steering_stop_keeps_failed_trust_audit_diagnostic() {
+    qualify_retained_trust_wake(true, true, false, true).await;
+}
+
 #[tokio::test]
 async fn retained_steering_requires_fresh_trust_publication_after_audit_refusal() {
     qualify_retained_trust_wake(true, false, true, false).await;
@@ -435,14 +441,43 @@ async fn qualify_retained_trust_wake(
         if fail_audit {
             // The decision committed in memory; fail its exact deferred write
             // independently of test UID, without touching the real audit store.
+            if stop_before_join {
+                let stopped = service
+                    .execute_agent_shell_command(&primary, "/stop")
+                    .unwrap();
+                assert!(stopped.contains("steering_cancelled=true"), "{stopped}");
+            }
+            service.replace_event_log_for_tests(
+                crate::protocol::event::EventLog::new(16, 8192).unwrap(),
+            );
             std::fs::create_dir(&audit_path).unwrap();
-            assert!(matches!(
-                work.execute_owned().await.unwrap(),
-                (AuditAppendStatus::ReturnedFailure(_), true)
-            ));
+            let (AuditAppendStatus::ReturnedFailure(error), true) =
+                work.execute_owned().await.unwrap()
+            else {
+                panic!("expected the original audit worker to return a write failure");
+            };
             service
                 .apply_persistence_transition(observation.clone())
                 .unwrap();
+            use crate::protocol::event::{EventAudience, EventKind};
+            let events = service
+                .event_log()
+                .unwrap()
+                .replay_for(&EventAudience::SessionView);
+            assert!(
+                events.iter().any(|event| {
+                    event.kind == EventKind::Diagnostic
+                        && serde_json::from_str::<serde_json::Value>(&event.payload).is_ok_and(
+                            |row| {
+                                row["target"] == "audit_log"
+                                    && row["path"].as_str() == audit_path.to_str()
+                                    && row["state"] == "failed"
+                                    && row["error"] == error.message()
+                            },
+                        )
+                }),
+                "missing diagnostic for the original audit failure: {events:?}"
+            );
             let after_failure = visible(&service);
             assert!(
                 after_failure.contains("steeringretained,notsubmitted"),
@@ -456,9 +491,13 @@ async fn qualify_retained_trust_wake(
                     .take_pending_agent_prompt_history_for_tests()
                     .is_empty()
             );
+            let mut expected = original;
+            if stop_before_join {
+                expected[0].status = mez_agent::transcript::SteeringRecoveryStatus::NotSent;
+            }
             assert_eq!(
                 service.steering_presentation_receipts("%1").unwrap(),
-                original
+                expected
             );
             return;
         }
