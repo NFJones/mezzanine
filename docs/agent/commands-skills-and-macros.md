@@ -133,9 +133,12 @@ Input accepted while `/compact` is running is held for the original
 conversation. If compaction fails, that failure is reported separately from
 the held prompt’s submission status. A prompt waiting for a submit hook or a
 trust decision has not been sent to the model; do not resubmit it while it is
-pending. A terminal hook refusal leaves the original input as **Not sent**
-evidence. It does not rerun the hook or the compactor, and does not stop
-unrelated panes.
+pending. If a project configuration error held the prompt before its hooks ran,
+repair the configuration, then use **Resume** on the original pane in the agent
+browser from the same attached client. Repair, reload, and browsing alone do
+not send the prompt. A terminal hook refusal leaves the original input as
+**Not sent** evidence. It does not rerun the hook or the compactor, and does not
+stop unrelated panes.
 
 `/objective <text>` sets a published objective for the current conversation;
 it takes precedence over generated objectives until `/objective --clear`.

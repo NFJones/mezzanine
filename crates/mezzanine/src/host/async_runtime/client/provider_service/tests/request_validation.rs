@@ -548,14 +548,18 @@ async fn qualify_failed_manual_compaction_hook(case: RetainedHookCase) {
         .execute_agent_shell_command(&primary, "/compact")
         .unwrap();
     assert!(command.contains("state=queued"), "{command}");
+    let inputs = ["retain original steering", "retain the second occurrence"];
+    let expected_batch = inputs.join("\n\n");
     if has_steering {
-        let command = service
-            .execute_agent_shell_command(&primary, "retain original steering")
-            .unwrap();
-        assert!(command.contains("\"command\":\"compacting\""), "{command}");
+        for input in inputs {
+            let command = service
+                .execute_agent_shell_command(&primary, input)
+                .unwrap();
+            assert!(command.contains("\"command\":\"compacting\""), "{command}");
+        }
     }
     let original = service.steering_presentation_receipts("%1").unwrap();
-    assert_eq!(original.len(), usize::from(has_steering));
+    assert_eq!(original.len(), inputs.len() * usize::from(has_steering));
     let generation = service
         .pending_agent_compaction_task_generation("%1")
         .unwrap();
@@ -1110,8 +1114,11 @@ async fn qualify_failed_manual_compaction_hook(case: RetainedHookCase) {
         exit.service.steering_presentation_receipts("%1").unwrap()
     };
     assert_eq!(retained.len(), original.len());
-    if has_steering {
-        assert_eq!(retained[0].id, original[0].id);
+    for (receipt, original) in retained.iter().zip(&original) {
+        assert_eq!(receipt.id, original.id);
+        assert_eq!(receipt.acceptance_order, original.acceptance_order);
+        assert_eq!(receipt.occurrence, original.occurrence);
+        assert_eq!(receipt.display, original.display);
     }
     use mez_agent::transcript::{SteeringRecoveryStatus, TranscriptContextEvent};
     let rows = store.inspect(&conversation).unwrap();
@@ -1122,16 +1129,20 @@ async fn qualify_failed_manual_compaction_hook(case: RetainedHookCase) {
                 TranscriptContextEvent::from_transcript_content(&row.content),
                 Some(TranscriptContextEvent::UserEvent { ref content, .. }
                     | TranscriptContextEvent::TaskAdmission { ref content, .. })
-                    if content == "retain original steering"
+                    if inputs.iter().any(|input| content.contains(input))
             )
         })
         .collect::<Vec<_>>();
     if admits_original {
-        assert!(
-            matches!(retained[0].status, SteeringRecoveryStatus::Admitted(generation) if generation > 0)
-        );
         let owning_turn = retained[0].turn_id.as_deref().unwrap();
         let sequence = retained[0].event_sequence.unwrap();
+        for receipt in &retained {
+            assert!(
+                matches!(receipt.status, SteeringRecoveryStatus::Admitted(generation) if generation > 0)
+            );
+            assert_eq!(receipt.turn_id.as_deref(), Some(owning_turn));
+            assert_eq!(receipt.event_sequence, Some(sequence));
+        }
         let [row] = matching.as_slice() else {
             panic!(
                 "expected one durable retained user event, got {}",
@@ -1141,9 +1152,9 @@ async fn qualify_failed_manual_compaction_hook(case: RetainedHookCase) {
         assert_eq!(row.turn_id, owning_turn);
         assert!(matches!(
             TranscriptContextEvent::from_transcript_content(&row.content),
-            Some(TranscriptContextEvent::UserEvent { event_sequence, .. }
-                | TranscriptContextEvent::TaskAdmission { event_sequence, .. })
-                if event_sequence == sequence
+            Some(TranscriptContextEvent::UserEvent { event_sequence, content, .. }
+                | TranscriptContextEvent::TaskAdmission { event_sequence, content, .. })
+                if event_sequence == sequence && content == expected_batch
         ));
         assert_eq!(
             exit.service
@@ -1155,7 +1166,11 @@ async fn qualify_failed_manual_compaction_hook(case: RetainedHookCase) {
         );
         assert_one_fixture_result(&rows, owning_turn, true);
     } else if has_steering {
-        assert_eq!(retained[0].status, SteeringRecoveryStatus::NotSent);
+        assert!(
+            retained
+                .iter()
+                .all(|receipt| receipt.status == SteeringRecoveryStatus::NotSent)
+        );
         assert!(
             matching.is_empty(),
             "unadmitted steering became a durable user event"
