@@ -481,11 +481,18 @@ impl AgentTranscriptStore {
         let _lease = self
             .acquire_ordinary_transcript_lock(batch.conversation_id())
             .map_err(prepare)?;
-        self.accept_prepared_transcript_receipt_locked(batch, &receipt, &_lease)
+        let directory = self
+            .accept_prepared_transcript_receipt_locked(batch, &receipt, &_lease)
             .map_err(|error| error.at_ordinary_append_stage(Stage::ReceiptAdmission))?;
         let (bytes, source) = self.reconcile_ordinary_accounting_locked(batch, &_lease)?;
-        self.settle_prepared_transcript_receipt_locked(batch, &receipt, &_lease, Some(&source))
-            .map_err(|error| error.at_ordinary_append_stage(Stage::ReceiptSettlement))?;
+        self.settle_append_receipt_in_directory(
+            batch,
+            &receipt,
+            Some(&source),
+            &self.append_receipt_directory(),
+            &directory,
+        )
+        .map_err(|error| error.at_ordinary_append_stage(Stage::ReceiptSettlement))?;
         Ok(bytes)
     }
 

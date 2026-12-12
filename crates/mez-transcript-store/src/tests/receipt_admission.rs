@@ -1961,6 +1961,70 @@ fn accounted_commit_leaves_rebound_placement_directory_untouched() {
     assert!(remaining.unwrap().is_empty());
 }
 
+/// Receipt settlement must retain admission's directory across placement work.
+#[test]
+fn accounted_commit_settles_only_in_its_admission_receipt_directory() {
+    for preadmitted in [false, true] {
+        let root = temp_root("accounted-admission-directory-through-settlement");
+        fs::create_dir_all(&root).unwrap();
+        let store = AgentTranscriptStore::new(&root);
+        let row = entry("conversation-b", 1, TranscriptRole::User);
+        let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+        if preadmitted {
+            store.accept_transcript_append_receipt(&batch, 1).unwrap();
+        }
+        let directory = root.join(".append-receipts");
+        let original = root.join("original-receipts");
+        let replacement = root.join("replacement-receipts");
+        fs::create_dir(&replacement).unwrap();
+        let (observed, entered) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        *store.row_origins_creation_barrier.lock().unwrap() =
+            Some(crate::types::ArchiveRecoveryReadBarrier { observed, resume });
+        let writer = thread::spawn({
+            let store = store.clone();
+            let batch = batch.clone();
+            move || store.commit_accounted_transcript_batch(&batch, 1)
+        });
+        let reached = entered.recv_timeout(Duration::from_secs(5));
+        let substituted = reached.is_ok().then(|| -> std::io::Result<_> {
+            let receipt = fs::read_dir(&directory)?.next().unwrap()?;
+            let name = receipt.file_name();
+            let bytes = fs::read(receipt.path())?;
+            fs::copy(receipt.path(), replacement.join(&name))?;
+            fs::rename(&directory, &original)?;
+            fs::rename(&replacement, &directory)?;
+            Ok((name, bytes))
+        });
+        let released = release.send(());
+        let outcome = writer.join().unwrap();
+        reached.expect("writer did not reach placement initialization");
+        let (name, bytes) = substituted.unwrap().unwrap();
+        released.unwrap();
+
+        let held = fs::read(original.join(&name));
+        let untouched = fs::read(directory.join(&name));
+        fs::rename(&directory, &replacement).unwrap();
+        fs::rename(&original, &directory).unwrap();
+        let recovered = store.commit_accounted_transcript_batch(&batch, 1);
+        let rows = store.inspect(batch.conversation_id());
+        let remaining = store.pending_append_receipts();
+        fs::remove_dir_all(root).unwrap();
+
+        let error = outcome.expect_err("writer settled without its admission directory");
+        assert_eq!(error.kind(), crate::TranscriptStoreErrorKind::Conflict);
+        assert_eq!(
+            error.ordinary_append_stage(),
+            Some(crate::OrdinaryAppendFailureStage::ReceiptSettlement)
+        );
+        assert_eq!(held.unwrap(), bytes);
+        assert_eq!(untouched.unwrap(), bytes);
+        assert_eq!(recovered.unwrap(), 0);
+        assert_eq!(rows.unwrap(), vec![row]);
+        assert!(remaining.unwrap().is_empty());
+    }
+}
+
 /// The ordinary accounted path must retire B's own receipt even while A's
 /// writer holds its conversation mutation lease inside the same store.
 #[test]

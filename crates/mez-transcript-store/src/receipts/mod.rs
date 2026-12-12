@@ -875,6 +875,7 @@ impl AgentTranscriptStore {
             self.acquire_conversation_lock(&receipt.conversation_id)?
         };
         self.accept_prepared_transcript_receipt_locked(batch, &receipt, &_lock)
+            .map(drop)
     }
 
     /// Checks raw and placement destinations before recovery opens either.
@@ -942,10 +943,11 @@ impl AgentTranscriptStore {
         batch: &TranscriptAppendBatch,
         receipt: &AppendReceipt,
         lease: &fs::File,
-    ) -> Result<()> {
+    ) -> Result<fs::File> {
         initial_projection::require_supported_initial_projection(batch.initial_compaction_epoch())?;
-        self.retain_prepared_transcript_receipt_locked(batch, receipt, lease)?;
-        self.reconcile_initial_projection_locked(batch, lease)
+        let directory = self.retain_prepared_transcript_receipt_locked(batch, receipt, lease)?;
+        self.reconcile_initial_projection_locked(batch, lease)?;
+        Ok(directory)
     }
 
     /// Retains only the original immutable intent under its caller's lease.
@@ -955,7 +957,7 @@ impl AgentTranscriptStore {
         batch: &TranscriptAppendBatch,
         receipt: &AppendReceipt,
         _lease: &fs::File,
-    ) -> Result<()> {
+    ) -> Result<fs::File> {
         if batch.row_accounting().is_some() {
             self.check_ordinary_transcript_destination(&receipt.conversation_id)?;
         }
@@ -1029,7 +1031,8 @@ impl AgentTranscriptStore {
                             "receipt missing its inventory directory",
                         )
                     })?;
-                    return self.sync_existing_append_receipt(batch, existing, directory);
+                    self.sync_existing_append_receipt(batch, existing, directory)?;
+                    return Ok(directory.try_clone()?);
                 }
                 return Err(TranscriptStoreError::conflict(
                     "transcript receipt identity changed",
@@ -1197,7 +1200,8 @@ impl AgentTranscriptStore {
         }
         directory.sync_all()?;
         root.sync_all()?;
-        check_receipt_directory_selection(&directory_path, &directory)
+        check_receipt_directory_selection(&directory_path, &directory)?;
+        Ok(directory)
     }
 
     /// Requalifies the retained payload before repairing mode and durability.
@@ -1297,6 +1301,7 @@ impl AgentTranscriptStore {
         let receipt = AppendReceipt::from_batch(batch, generation)?;
         let lease = self.acquire_conversation_lock(&receipt.conversation_id)?;
         self.retain_prepared_transcript_receipt_locked(batch, &receipt, &lease)
+            .map(drop)
     }
 
     /// Returns exact pending rows in chronological order for recovery tests.
@@ -1483,10 +1488,24 @@ impl AgentTranscriptStore {
             }
             Err(error) => return Err(error.into()),
         };
+        self.settle_append_receipt_in_directory(batch, receipt, source, &directory_path, &directory)
+    }
+
+    /// Uses the directory retained by the caller instead of resolving a new
+    /// retirement destination after raw and placement reconciliation.
+    fn settle_append_receipt_in_directory(
+        &self,
+        batch: &TranscriptAppendBatch,
+        receipt: &AppendReceipt,
+        source: Option<&ordinary_accounting::ReconciledOrdinaryAppend>,
+        directory_path: &Path,
+        directory: &fs::File,
+    ) -> Result<()> {
+        check_receipt_directory_selection(directory_path, directory)?;
         let name = receipt.filename();
         // Reject existing special entries before opening them. Keep the
         // descriptor check below: the name can change after this inspection.
-        let inspected = match statat(&directory, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+        let inspected = match statat(directory, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
             Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => stat,
             Ok(_) => {
                 return Err(TranscriptStoreError::invalid_state(
@@ -1495,12 +1514,12 @@ impl AgentTranscriptStore {
             }
             Err(rustix::io::Errno::NOENT) => {
                 self.verify_settling_append_receipt(batch, source, false)?;
-                return check_receipt_directory_selection(&directory_path, &directory);
+                return check_receipt_directory_selection(directory_path, directory);
             }
             Err(error) => return Err(std::io::Error::from(error).into()),
         };
         let mut file = match openat(
-            &directory,
+            directory,
             name.as_str(),
             OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::empty(),
@@ -1561,17 +1580,17 @@ impl AgentTranscriptStore {
             }
         }
         self.verify_settling_append_receipt(batch, source, true)?;
-        check_receipt_directory_selection(&directory_path, &directory)?;
-        let selected = statat(&directory, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+        check_receipt_directory_selection(directory_path, directory)?;
+        let selected = statat(directory, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
             .map_err(std::io::Error::from)?;
         if (selected.st_dev, selected.st_ino) != (opened.st_dev, opened.st_ino) {
             return Err(TranscriptStoreError::conflict(
                 "transcript receipt file changed during settlement",
             ));
         }
-        unlinkat(&directory, name.as_str(), AtFlags::empty()).map_err(std::io::Error::from)?;
+        unlinkat(directory, name.as_str(), AtFlags::empty()).map_err(std::io::Error::from)?;
         directory.sync_all()?;
-        check_receipt_directory_selection(&directory_path, &directory)?;
+        check_receipt_directory_selection(directory_path, directory)?;
         Ok(())
     }
 
