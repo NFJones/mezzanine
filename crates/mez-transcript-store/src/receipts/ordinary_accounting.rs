@@ -299,7 +299,7 @@ impl AgentTranscriptStore {
             .map_err(before_raw)?;
         let rows = batch.entries().iter().collect::<Vec<_>>();
         let (bytes, source) = self
-            .reconcile_conversation_rows_locked(batch.conversation_id(), &rows, lease)
+            .reconcile_conversation_rows_locked(batch.conversation_id(), &rows, lease, true)
             .and_then(|(bytes, source)| {
                 source.map(|source| (bytes, source)).ok_or_else(|| {
                     TranscriptStoreError::invalid_state(

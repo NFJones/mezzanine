@@ -1642,17 +1642,20 @@ impl AgentTranscriptStore {
         entries: &[&TranscriptEntry],
         _lease: &std_fs::File,
     ) -> Result<usize> {
-        self.reconcile_conversation_rows_locked(conversation_id, entries, _lease)
+        self.reconcile_conversation_rows_locked(conversation_id, entries, _lease, false)
             .map(|(bytes, _)| bytes)
     }
 
     /// Retains the checked descriptor used to sync or write every nonempty
     /// span so ordinary settlement can verify that same physical source.
+    /// Accounted batches retain their receipt until the final catalog update;
+    /// other callers keep the per-row publication boundary.
     pub(super) fn reconcile_conversation_rows_locked(
         &self,
         conversation_id: &str,
         entries: &[&TranscriptEntry],
         _lease: &std_fs::File,
+        publish_catalog_at_batch_end: bool,
     ) -> Result<(usize, Option<ReconciledRawTranscript>)> {
         if entries.is_empty() {
             return Ok((0, None));
@@ -1723,6 +1726,9 @@ impl AgentTranscriptStore {
             })?;
             self.check_selected_raw_transcript(conversation_id, &path, file)?;
             bytes = bytes.saturating_add(self.write_transcript_row_locked(entry, file)?);
+            if !publish_catalog_at_batch_end {
+                self.publish_transcript_append_catalog(conversation_id)?;
+            }
             self.check_selected_raw_transcript(conversation_id, &path, file)?;
             next_sequence = next_sequence.saturating_add(1);
             #[cfg(any(test, feature = "test-support"))]
@@ -1767,7 +1773,17 @@ impl AgentTranscriptStore {
                 summary.project_root = saved_session_project_root(summary.directory.as_deref());
                 self.write_summary_sidecar(&summary)?;
             }
-            self.upsert_catalog_from_files(conversation_id, None)?;
+            if !publish_catalog_at_batch_end {
+                self.upsert_catalog_from_files(conversation_id, None)?;
+                self.check_selected_raw_transcript(conversation_id, &path, file)?;
+            }
+        }
+        if publish_catalog_at_batch_end {
+            let file = source.as_ref().ok_or_else(|| {
+                TranscriptStoreError::invalid_state("transcript catalog update has no raw source")
+            })?;
+            self.check_selected_raw_transcript(conversation_id, &path, file)?;
+            self.publish_transcript_append_catalog(conversation_id)?;
             self.check_selected_raw_transcript(conversation_id, &path, file)?;
         }
         Ok((
@@ -3871,10 +3887,12 @@ impl AgentTranscriptStore {
             &path,
             OpenOptions::new().create(true).append(true).mode(0o600),
         )?;
-        self.write_transcript_row_locked(entry, &mut file)
+        let bytes = self.write_transcript_row_locked(entry, &mut file)?;
+        self.publish_transcript_append_catalog(&entry.conversation_id)?;
+        Ok(bytes)
     }
 
-    /// Writes and syncs a row on the caller's checked append descriptor.
+    /// Writes and syncs a row and updates the summary, without publishing the catalog.
     fn write_transcript_row_locked(
         &self,
         entry: &TranscriptEntry,
@@ -3906,6 +3924,11 @@ impl AgentTranscriptStore {
             )));
         }
         self.update_summary_after_append(entry)?;
+        Ok(encoded.len().saturating_add(1))
+    }
+
+    /// Publishes the required catalog update after the RAW and summary writes.
+    fn publish_transcript_append_catalog(&self, conversation_id: &str) -> Result<()> {
         #[cfg(any(test, feature = "test-support"))]
         if self
             .fail_transcript_append_before_catalog
@@ -3916,8 +3939,8 @@ impl AgentTranscriptStore {
                 "injected transcript append failure before catalog",
             )));
         }
-        self.upsert_catalog_from_files(&entry.conversation_id, None)?;
-        Ok(encoded.len().saturating_add(1))
+        self.upsert_catalog_from_files(conversation_id, None)?;
+        Ok(())
     }
 
     /// Reads and decodes the latest cleartext presentation entries without

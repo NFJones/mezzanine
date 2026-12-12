@@ -382,6 +382,60 @@ fn accounted_failure_stage_distinguishes_prewrite_and_partial_append() {
     assert!(pending_recovered.is_empty());
 }
 
+/// Catalog publication must follow the complete synced ordinary batch. If it
+/// fails, cold recovery must settle the original receipt without extending RAW.
+#[test]
+fn accounted_batch_recovers_after_catalog_publication_failure() {
+    let root = temp_root("accounted-batch-catalog-failure");
+    let store = AgentTranscriptStore::new(&root);
+    store.initialize(100).unwrap();
+    let cid = "conversation-a";
+    let rows = vec![
+        entry(cid, 1, TranscriptRole::User),
+        entry(cid, 2, TranscriptRole::Assistant),
+    ];
+    let batch = crate::TranscriptAppendBatch::owned_rows(rows.clone()).unwrap();
+    let path = store.transcript_path(cid).unwrap();
+    store.fail_transcript_append_before_catalog();
+    let error = store
+        .commit_accounted_transcript_batch(&batch, 1)
+        .unwrap_err();
+    assert_eq!(
+        error.ordinary_append_stage(),
+        Some(crate::OrdinaryAppendFailureStage::RawReconciliation)
+    );
+    assert!(error.message().contains("before catalog"));
+    let written = store.inspect(cid).unwrap();
+    let raw = fs::read(&path).unwrap();
+    let summary = store.summary(cid).unwrap().unwrap();
+    assert!(store.catalog_saved_session(cid).unwrap().is_none());
+    assert_eq!(
+        store.pending_append_receipts().unwrap(),
+        std::slice::from_ref(&rows)
+    );
+    drop(store);
+
+    let cold = AgentTranscriptStore::new(&root);
+    cold.recover_append_receipts().unwrap();
+    let recovered = fs::read(path).unwrap();
+    let recovered_summary = cold.catalog_saved_session(cid).unwrap().unwrap().summary;
+    {
+        let _lease = cold.acquire_conversation_lock(cid).unwrap();
+        assert_eq!(
+            cold.indexed_row_origins_locked(cid, &rows)
+                .unwrap()
+                .as_ref(),
+            Some(batch.row_accounting().unwrap().origins())
+        );
+    }
+    assert!(cold.pending_append_receipts().unwrap().is_empty());
+    fs::remove_dir_all(root).unwrap();
+    assert_eq!(written, rows);
+    assert_eq!(summary.entries, rows.len());
+    assert_eq!(recovered_summary, summary);
+    assert_eq!(recovered, raw);
+}
+
 /// An already-written row still needs a checked descriptor before its receipt
 /// can retire. Add a second link after preflight, without replacing the row.
 #[cfg(unix)]
