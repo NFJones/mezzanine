@@ -258,8 +258,8 @@ fn runtime_failed_compaction_keeps_blocked_steering_local() {
     assert_eq!(charged.output_tokens, before.output_tokens + 3);
     assert!(visible(&service).contains("steeringretained,notsubmitted:"));
     assert_eq!(
-        hook_dispatches, 1,
-        "only the nonblocking observer may dispatch, once"
+        hook_dispatches, 2,
+        "the observer and blocking guard each dispatch once"
     );
     assert_eq!(
         applied.expect("steering refusal escaped compaction settlement"),
@@ -1272,7 +1272,10 @@ async fn qualify_failed_compaction_ingress(
     crate::Result<usize>,
     usize,
 ) {
-    use crate::host::async_runtime::AsyncRuntimeSessionActor;
+    use crate::host::async_runtime::{
+        AsyncRuntimeSessionActor, AsyncRuntimeSideEffectServiceConfig,
+        run_async_hook_side_effect_service,
+    };
     use crate::runtime::{RuntimeEvent, RuntimeEventBatch};
 
     let (handle, actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
@@ -1289,9 +1292,22 @@ async fn qualify_failed_compaction_ingress(
             .submit_runtime_events(repeated)
             .await
             .map(|report| report.applied);
-        let hook_dispatches = handle.drain_hook_side_effects(8).await.unwrap().len();
+        let hooks = run_async_hook_side_effect_service(
+            &handle,
+            AsyncRuntimeSideEffectServiceConfig {
+                max_polls: 4,
+                drain_limit: 8,
+                idle_interval: std::time::Duration::from_millis(1),
+            },
+            |_, _| false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hooks.completed, 2);
+        assert_eq!(hooks.failed, 0, "both programs must return a result");
+        assert_eq!(hooks.applied_events, 2);
         handle.shutdown().await.unwrap();
-        (applied, duplicate, hook_dispatches)
+        (applied, duplicate, hooks.drained as usize)
     };
     let ((applied, duplicate, hook_dispatches), exit) = tokio::join!(client, actor.run());
     (exit.service, applied, duplicate, hook_dispatches)
