@@ -685,6 +685,41 @@ fn raw_edit_recovers_exact_result_at_each_durability_boundary() {
     }
 }
 
+/// An overlap refusal does not mean receipt admission performed no writes:
+/// the ordinary lease first recovers a previously accepted edit intent.
+#[test]
+fn accounted_receipt_overlap_refusal_can_follow_raw_edit_recovery() {
+    let (fixture, row) = saved_raw();
+    let directory = fixture.root.join(CID);
+    let raw_path = fixture.store.existing_transcript_path_for(CID).unwrap();
+    let before = fs::read(&raw_path).unwrap();
+    let (old_identity, _) = load(&fixture);
+    let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+
+    fixture
+        .store
+        .inject_replay_epoch_fault(Phase::AfterRawEditIntent, 1, false);
+    let edited = "original edit recovered before receipt refusal";
+    assert!(save(&fixture, &row, edited).is_err());
+    let intent = directory.join(".raw-content-edit.json");
+    assert!(intent.is_file());
+    assert_eq!(fs::read(&raw_path).unwrap(), before);
+    let staged = fs::read(directory.join(".raw-content-edit.tsv")).unwrap();
+    assert_ne!(staged, before);
+
+    let error = fixture
+        .store
+        .accept_transcript_append_receipt(&batch, 1)
+        .unwrap_err();
+    assert!(error.is_verified_receipt_overlap_mismatch());
+    assert!(!intent.exists());
+    assert_eq!(fs::read(&raw_path).unwrap(), staged);
+    assert!(fixture.store.pending_append_receipts().unwrap().is_empty());
+    let (identity, current) = load(&fixture);
+    assert_eq!(identity.revision, old_identity.revision + 1);
+    assert_eq!(current.context().chronology()[1].block().content, edited);
+}
+
 /// A damaged staged or active archive cannot be recertified from the manifest.
 /// Keep the exact intent and recover only after the original image is restored.
 #[test]
