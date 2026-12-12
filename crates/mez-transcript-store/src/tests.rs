@@ -3331,6 +3331,42 @@ fn transcript_store_preflights_durable_conflicts_across_conversations() {
     let _ = fs::remove_dir_all(root);
 }
 
+/// Matching bytes through a hard link are not a checked recovery source.
+/// Refuse the selected inventory before replay changes an earlier archive.
+#[test]
+fn transcript_store_preflights_aliased_raw_across_conversations() {
+    let root = temp_root("receipt-cross-conversation-raw-alias");
+    let store = AgentTranscriptStore::new(&root);
+    let first = entry("aaa", 1, TranscriptRole::User);
+    let later = entry("zzz", 1, TranscriptRole::User);
+    for row in [&first, &later] {
+        store
+            .accept_append_receipt(std::slice::from_ref(row), 1)
+            .unwrap();
+    }
+    store.append(&later).unwrap();
+    let raw = store.transcript_path("zzz").unwrap();
+    let before = fs::read(&raw).unwrap();
+    let alias = root.join("raw-alias");
+    fs::hard_link(&raw, &alias).unwrap();
+
+    let error = store.recover_append_receipts().unwrap_err();
+    let earlier_written = store.transcript_path("aaa").unwrap().exists();
+    let pending = store.pending_append_receipts().unwrap();
+    let raw_after = fs::read(&raw).unwrap();
+    let alias_after = fs::read(&alias).unwrap();
+    fs::remove_dir_all(root).unwrap();
+
+    assert_eq!(error.kind(), crate::TranscriptStoreErrorKind::Conflict);
+    assert!(
+        !earlier_written,
+        "recovery wrote before checking the later RAW source"
+    );
+    assert_eq!(pending, [vec![first], vec![later]]);
+    assert_eq!(raw_after, before);
+    assert_eq!(alias_after, before);
+}
+
 /// A gap in a later conversation's retained receipts must be detected before
 /// recovery writes an unrelated earlier conversation's accepted batch.
 #[test]

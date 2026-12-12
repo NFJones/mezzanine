@@ -1372,20 +1372,18 @@ impl AgentTranscriptStore {
             .map(|(_, receipt, _)| receipt.conversation_id.as_str())
             .collect::<std::collections::BTreeSet<_>>()
         {
-            let committed_count = match self.inspect(conversation_id) {
-                Ok(durable) => {
-                    let count = self.validate_restored_transcript(conversation_id)?;
-                    for row in durable {
-                        if claimed
-                            .get(&(conversation_id, row.sequence))
-                            .is_some_and(|expected| **expected != row)
-                        {
-                            return Err(TranscriptStoreError::conflict(
-                                "transcript recovery receipt conflicts with durable contents",
-                            ));
-                        }
-                    }
-                    count
+            // The scan must observe the selected source without entering edit
+            // recovery here. Replay acquires its own lease and rechecks it.
+            let _lease = self.acquire_conversation_lock_without_recovery(conversation_id)?;
+            let committed_count = match self
+                .inspect_claimed_transcript_rows_locked(conversation_id, |sequence| {
+                    claimed.get(&(conversation_id, sequence)).copied()
+                }) {
+                Ok((count, true)) => count,
+                Ok((_, false)) => {
+                    return Err(TranscriptStoreError::conflict(
+                        "transcript recovery receipt conflicts with durable contents",
+                    ));
                 }
                 Err(error) if error.kind() == TranscriptStoreErrorKind::NotFound => 0,
                 Err(error) => return Err(error),
