@@ -2209,7 +2209,9 @@ impl RuntimeSessionService {
     /// epoch; stale compaction generations never call this path while a newer
     /// compaction still owns the pane.
     pub(crate) fn resume_agent_compaction_steering(&mut self, pane_id: &str) -> Result<bool> {
-        if self.agent_is_compacting(pane_id) {
+        // Pause also fences submit hooks: they can run before a provider turn
+        // exists, so provider scheduling alone cannot enforce this boundary.
+        if self.agent_is_compacting(pane_id) || self.agent_is_human_paused(pane_id) {
             return Ok(false);
         }
         let steering = self.take_agent_compaction_steering(pane_id);

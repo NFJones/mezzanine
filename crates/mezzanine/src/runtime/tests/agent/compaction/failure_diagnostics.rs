@@ -493,6 +493,68 @@ fn retained_steering_waits_for_pane_claim_before_submit_hooks() {
     );
 }
 
+/// Human pause inhibits retained prompt admission, not just provider claims.
+#[test]
+fn retained_steering_does_not_dispatch_submit_hooks_while_paused() {
+    let (mut service, _, _) = queued_source(true);
+    // This fixture has no process to authenticate as a live pane root.
+    service.session.set_pane_live_state("%1", false).unwrap();
+    let primary = service.session.layout_owner_client_id().unwrap().clone();
+    let accepted = service
+        .execute_agent_shell_command(&primary, "hold this steering during pause")
+        .unwrap();
+    assert!(
+        accepted.contains("\"command\":\"compacting\""),
+        "{accepted}"
+    );
+    let original = service.steering_presentation_receipts("%1").unwrap();
+    assert_eq!(original.len(), 1);
+
+    let mut layers = service.config_layers().to_vec();
+    layers[0].text.push_str("\n[hooks.pause_observer]\nevent = 'user_prompt_submit'\nprogram = '/bin/true'\non_failure = 'warn'\n");
+    service.replace_config_layers(layers).unwrap();
+    service.use_hook_effect_adapter();
+    let target = service
+        .capture_agent_lifecycle_target(&primary, "%1")
+        .unwrap();
+    let pause = service
+        .pause_agent_lifecycle_target(&primary, &target)
+        .unwrap();
+    service.cancel_current_agent_compaction_task("%1");
+    assert!(service.agent_is_human_paused("%1"));
+    let admitted = service.resume_agent_compaction_steering("%1").unwrap();
+    assert!(
+        service
+            .drain_program_hook_transition()
+            .side_effects
+            .is_empty()
+    );
+    assert!(!admitted);
+    assert!(!service.agent_command_is_active("%1"));
+    assert_eq!(
+        service.steering_presentation_receipts("%1").unwrap(),
+        original
+    );
+
+    assert!(
+        service
+            .resume_agent_lifecycle_target(&primary, &target, pause)
+            .unwrap()
+    );
+    assert!(service.resume_agent_compaction_steering("%1").unwrap());
+    assert!(!service.resume_agent_compaction_steering("%1").unwrap());
+    let dispatches = service.take_pending_agent_prompt_history_for_tests();
+    let [dispatch] = dispatches.as_slice() else {
+        panic!("expected one history dispatch, got {}", dispatches.len());
+    };
+    assert_eq!(dispatch.steering_receipts[0].id, original[0].id);
+    assert_eq!(dispatch.prompt, "hold this steering during pause");
+    assert_eq!(
+        service.drain_program_hook_transition().side_effects.len(),
+        1
+    );
+}
+
 /// A diagnostic failure after a real submit hook must not requeue the input.
 #[test]
 fn retained_steering_does_not_replay_after_hook_diagnostic_failure() {
