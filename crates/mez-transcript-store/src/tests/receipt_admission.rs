@@ -2211,17 +2211,37 @@ fn accounted_commit_settles_only_its_admitted_receipt() {
 /// writer holds its conversation mutation lease inside the same store.
 #[test]
 fn accounted_transcript_commit_progresses_during_other_conversation_write() {
-    assert_accounted_commit_progresses_during_other_conversation_write(false);
+    assert_accounted_commit_progresses_during_other_conversation_write(
+        IndependentWriteGate::Inventory,
+    );
 }
 
 /// The same guarantee must hold once A reaches actual placement creation,
 /// not only while it enumerates receipts before reconciling the append.
 #[test]
 fn accounted_transcript_commit_progresses_during_other_placement_creation() {
-    assert_accounted_commit_progresses_during_other_conversation_write(true);
+    assert_accounted_commit_progresses_during_other_conversation_write(
+        IndependentWriteGate::Placement,
+    );
 }
 
-fn assert_accounted_commit_progresses_during_other_conversation_write(hold_placement: bool) {
+/// Even after A has published RAW and placement, B can retire its own
+/// receipt without retiring A's still-held receipt in the shared directory.
+#[test]
+fn accounted_transcript_commit_progresses_during_other_receipt_settlement() {
+    assert_accounted_commit_progresses_during_other_conversation_write(
+        IndependentWriteGate::Settlement,
+    );
+}
+
+#[derive(Clone, Copy)]
+enum IndependentWriteGate {
+    Inventory,
+    Placement,
+    Settlement,
+}
+
+fn assert_accounted_commit_progresses_during_other_conversation_write(gate: IndependentWriteGate) {
     let root = temp_root("accounted-independent-write");
     let store = AgentTranscriptStore::new(root.clone());
     let a = entry("conversation-a", 1, TranscriptRole::User);
@@ -2229,16 +2249,29 @@ fn assert_accounted_commit_progresses_during_other_conversation_write(hold_place
     let a_batch = crate::TranscriptAppendBatch::owned_rows(vec![a.clone()]).unwrap();
     let b_batch = crate::TranscriptAppendBatch::owned_rows(vec![b.clone()]).unwrap();
     store.accept_transcript_append_receipt(&a_batch, 1).unwrap();
+    let receipt = fs::read_dir(root.join(".append-receipts"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let original_receipt = fs::read(&receipt).unwrap();
     let (observed_tx, observed_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
-    if hold_placement {
-        *store.row_origins_creation_barrier.lock().unwrap() =
-            Some(crate::types::ArchiveRecoveryReadBarrier {
+    match gate {
+        IndependentWriteGate::Inventory => {
+            store.gate_next_receipt_enumeration_for_tests(observed_tx, release_rx);
+        }
+        IndependentWriteGate::Placement | IndependentWriteGate::Settlement => {
+            let barrier = match gate {
+                IndependentWriteGate::Placement => &store.row_origins_creation_barrier,
+                _ => &store.receipt_settlement_scan_barrier,
+            };
+            *barrier.lock().unwrap() = Some(crate::types::ArchiveRecoveryReadBarrier {
                 observed: observed_tx,
                 resume: release_rx,
             });
-    } else {
-        store.gate_next_receipt_enumeration_for_tests(observed_tx, release_rx);
+        }
     }
     let writer = thread::spawn({
         let store = store.clone();
@@ -2261,14 +2294,16 @@ fn assert_accounted_commit_progresses_during_other_conversation_write(hold_place
     });
     let before_release = done_rx.recv_timeout(Duration::from_secs(5));
     let a_appeared = store.transcript_path(&a.conversation_id).unwrap().exists();
+    let held_receipt = fs::read(&receipt);
     release_tx.send(()).unwrap();
     let written = writer.join().unwrap();
     sibling.join().unwrap();
     let final_a = store.inspect(&a.conversation_id);
     let receipts = store.pending_append_receipts();
     fs::remove_dir_all(root).unwrap();
-    assert!(!a_appeared, "A wrote past its physical gate");
+    assert_eq!(a_appeared, matches!(gate, IndependentWriteGate::Settlement));
     assert!(before_release.expect("B stalled behind A").unwrap());
+    assert_eq!(held_receipt.unwrap(), original_receipt);
     assert!(written.unwrap() > 0);
     assert_eq!(final_a.unwrap(), vec![a]);
     assert!(receipts.unwrap().is_empty());
