@@ -2309,6 +2309,89 @@ fn assert_accounted_commit_progresses_during_other_conversation_write(gate: Inde
     assert!(receipts.unwrap().is_empty());
 }
 
+/// A staged first receipt in a newly created shared directory is not a
+/// dependency of another conversation's ordinary admission or settlement.
+#[test]
+fn accounted_transcript_commit_progresses_during_first_receipt_publication() {
+    let root = temp_root("accounted-independent-first-publication");
+    let store = AgentTranscriptStore::new(&root);
+    store.initialize(100).unwrap();
+    let directory = root.join(".append-receipts");
+    assert!(!directory.exists());
+    let a = entry("conversation-a", 1, TranscriptRole::User);
+    let b = entry("conversation-b", 1, TranscriptRole::User);
+    let a_batch = crate::TranscriptAppendBatch::owned_rows(vec![a.clone()]).unwrap();
+    let b_batch = crate::TranscriptAppendBatch::owned_rows(vec![b.clone()]).unwrap();
+    let a_path = store.transcript_path(&a.conversation_id).unwrap();
+    let (observed, entered) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    *store.receipt_publication_barrier.lock().unwrap() =
+        Some(crate::types::ArchiveRecoveryReadBarrier { observed, resume });
+    let writer = thread::spawn({
+        let store = store.clone();
+        move || store.accept_transcript_append_receipt(&a_batch, 1)
+    });
+    let reached = entered.recv_timeout(Duration::from_secs(5));
+    let before = fs::read_dir(&directory).and_then(|paths| {
+        paths
+            .map(|path| {
+                let path = path?.path();
+                Ok((path.clone(), fs::read(path)?))
+            })
+            .collect::<std::io::Result<Vec<_>>>()
+    });
+    let (done, completed) = mpsc::channel();
+    let sibling = thread::spawn({
+        let store = store.clone();
+        let b = b.clone();
+        move || {
+            let result = (|| -> crate::Result<_> {
+                store.accept_transcript_append_receipt(&b_batch, 2)?;
+                let bytes = store.commit_accounted_transcript_batch(&b_batch, 2)?;
+                let published = store.catalog_saved_session(&b.conversation_id)?;
+                Ok((bytes, store.inspect(&b.conversation_id)?, published))
+            })();
+            let _ = done.send(result);
+        }
+    });
+    let progress = completed.recv_timeout(Duration::from_secs(3));
+    let a_visible = a_path.exists();
+    let pending = fs::read_dir(&directory).and_then(|paths| {
+        paths
+            .map(|path| path.map(|path| path.path()))
+            .collect::<std::io::Result<Vec<_>>>()
+    });
+    let staged = before
+        .as_ref()
+        .ok()
+        .and_then(|files| files.first())
+        .map(|(path, _)| fs::read(path));
+    let released = release.send(());
+    let admitted = writer.join();
+    sibling.join().unwrap();
+    let left = store.pending_append_receipts();
+    fs::remove_dir_all(root).unwrap();
+
+    reached.expect("A did not stage its first receipt");
+    released.unwrap();
+    admitted.unwrap().unwrap();
+    let [(path, original)] = before.as_ref().unwrap().as_slice() else {
+        panic!("expected exactly one staged receipt");
+    };
+    assert_eq!(
+        path.extension().and_then(|value| value.to_str()),
+        Some("tmp")
+    );
+    let (bytes, rows, published) = progress.expect("B stalled behind A's publication").unwrap();
+    assert!(bytes > 0);
+    assert_eq!(rows, [b]);
+    assert_eq!(published.unwrap().summary.entries, 1);
+    assert_eq!(pending.unwrap().as_slice(), std::slice::from_ref(path));
+    assert_eq!(&staged.unwrap().unwrap(), original);
+    assert!(!a_visible);
+    assert_eq!(left.unwrap(), [vec![a]]);
+}
+
 /// An independent writer may reach the shared catalog barrier after syncing
 /// RAW, but cannot acknowledge or retire its receipt before publication.
 #[test]
