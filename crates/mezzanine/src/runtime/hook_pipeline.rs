@@ -629,7 +629,13 @@ impl RuntimeSessionService {
                 },
             };
             self.append_program_hook_audit(&plan, &result)?;
-            let decision = self.record_hook_result(&plan, &result, false)?;
+            let decision = if matches!(domain, HookAdmissionDomain::RetainedPrompt) {
+                // A diagnostic cannot replace the actual submit decision.
+                // The required audit above remains a separate, fallible gate.
+                self.record_async_program_hook_diagnostic(&plan, &result, false)?
+            } else {
+                self.record_hook_result(&plan, &result, false)?
+            };
             if decision != HookFailureDecision::Block
                 && let Some(continuation) = continuation.as_ref()
             {

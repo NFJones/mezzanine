@@ -517,8 +517,7 @@ fn retained_steering_does_not_replay_after_hook_diagnostic_failure() {
     ));
     service.replace_config_layers(layers).unwrap();
     service.replace_event_log_for_tests(crate::protocol::event::EventLog::new(16, 1).unwrap());
-    let error = service.resume_agent_compaction_steering("%1").unwrap_err();
-    assert_eq!(error.message(), "event payload exceeds configured limit");
+    assert!(!service.resume_agent_compaction_steering("%1").unwrap());
     assert_eq!(std::fs::read(&marker).unwrap(), b"x");
     assert!(!service.agent_command_is_active("%1"));
 
