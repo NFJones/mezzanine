@@ -231,6 +231,9 @@ impl AgentTranscriptStore {
                 }
             }
             check_row_origins_directory(&directory, &parent)?;
+            // A companion can appear after the initial directory check. Refuse
+            // it before creating the staging image or starting SQLite I/O.
+            check_ordinary_placement_destination(&directory)?;
             let staging = create_row_origins_staging(&parent)?;
             check_row_origins_directory(&directory, &parent)?;
             check_initialized_row_origins_name(&temporary, &staging)?;
@@ -269,6 +272,7 @@ impl AgentTranscriptStore {
             // path rather than silently replacing the live database.
             check_row_origins_directory(&directory, &parent)?;
             check_initialized_row_origins_name(&temporary, &staging)?;
+            check_ordinary_placement_destination(&directory)?;
             match rustix::fs::renameat_with(
                 &parent,
                 STAGING_FILE_NAME,

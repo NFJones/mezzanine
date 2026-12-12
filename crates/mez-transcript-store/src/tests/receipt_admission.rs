@@ -1613,6 +1613,72 @@ fn accounted_commit_preserves_receipt_when_placement_companion_is_aliased() {
     assert!(remaining.unwrap().is_empty());
 }
 
+/// A companion can appear after preflight while initialization is in flight.
+/// Keep the original receipt and do not let the live database become visible.
+#[test]
+fn accounted_commit_preserves_receipt_when_placement_companion_appears_during_initialization() {
+    for during_creation in [true, false] {
+        let root = temp_root("accounted-late-placement-companion");
+        let store = AgentTranscriptStore::new(&root);
+        let row = entry("conversation-b", 1, TranscriptRole::User);
+        let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+        let conversation = batch.conversation_id();
+        store.accept_transcript_append_receipt(&batch, 1).unwrap();
+        let raw = store.transcript_path(conversation).unwrap();
+        let placement = raw.with_file_name("row-origins.sqlite3");
+        let staging = raw.with_file_name(".row-origins.sqlite3.new");
+        let obstruction = if during_creation {
+            raw.with_file_name(".row-origins.sqlite3.new-journal")
+        } else {
+            raw.with_file_name("row-origins.sqlite3-journal")
+        };
+        let (observed, entered) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let gate = if during_creation {
+            &store.row_origins_creation_barrier
+        } else {
+            &store.row_origins_publication_barrier
+        };
+        *gate.lock().unwrap() = Some(crate::types::ArchiveRecoveryReadBarrier { observed, resume });
+        let writer = thread::spawn({
+            let store = store.clone();
+            let batch = batch.clone();
+            move || store.commit_accounted_transcript_batch(&batch, 1)
+        });
+        let reached = entered.recv_timeout(Duration::from_secs(5));
+        let installed = reached.is_ok().then(|| fs::create_dir(&obstruction));
+        let released = release.send(());
+        let refused = writer.join().unwrap();
+        reached.unwrap();
+        installed.unwrap().unwrap();
+        released.unwrap();
+
+        let raw_exists = raw.exists();
+        let placement_exists = placement.exists();
+        let staging_exists = staging.exists();
+        let obstruction_was_preserved = obstruction.is_dir();
+        fs::remove_dir(&obstruction).unwrap();
+        let held = store.pending_append_receipts();
+        let recovered = store.commit_accounted_transcript_batch(&batch, 1);
+        let rows = store.inspect(conversation);
+        let remaining = store.pending_append_receipts();
+        fs::remove_dir_all(root).unwrap();
+
+        assert_eq!(
+            refused.unwrap_err().kind(),
+            crate::TranscriptStoreErrorKind::Conflict
+        );
+        assert!(!raw_exists);
+        assert!(!placement_exists);
+        assert_eq!(staging_exists, !during_creation);
+        assert!(obstruction_was_preserved);
+        assert_eq!(held.unwrap(), vec![vec![row.clone()]]);
+        assert!(recovered.unwrap() > 0);
+        assert_eq!(rows.unwrap(), vec![row]);
+        assert!(remaining.unwrap().is_empty());
+    }
+}
+
 /// The final placement entry can become occupied while its database is staged.
 #[test]
 fn accounted_commit_preserves_late_placement_destination() {
