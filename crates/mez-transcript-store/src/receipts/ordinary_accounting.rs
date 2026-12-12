@@ -316,7 +316,7 @@ impl AgentTranscriptStore {
             })
             .map_err(|error| error.at_ordinary_append_stage(Stage::RawReconciliation))?;
         let (connection, placement) = self
-            .publish_reconciled_ordinary_accounting_locked(batch, accounting, &source)
+            .publish_reconciled_ordinary_accounting_locked(batch, accounting, &source, lease)
             .map_err(|error| error.at_ordinary_append_stage(Stage::RowAccounting))?;
         Ok((
             bytes,
@@ -334,13 +334,14 @@ impl AgentTranscriptStore {
         batch: &TranscriptAppendBatch,
         accounting: &crate::TranscriptAppendAccounting,
         source: &crate::store::ReconciledRawTranscript,
+        lease: &File,
     ) -> Result<(Connection, PlacementSelection)> {
         self.check_reconciled_raw_source_locked(batch.conversation_id(), source)?;
         let path = self
             .session_dir_path(batch.conversation_id())?
             .join("row-origins.sqlite3");
         let (mut connection, file) =
-            self.open_row_origins_with_selection_locked(batch.conversation_id())?;
+            self.open_row_origins_with_selection_locked(batch.conversation_id(), lease)?;
         let placement = PlacementSelection { path, file };
         placement.check()?;
         Self::ensure_row_cost_schema(&mut connection)?;
@@ -368,6 +369,7 @@ impl AgentTranscriptStore {
         }
         self.publish_row_digests_in_transaction(&transaction, batch)?;
         placement.check()?;
+        self.check_acquired_conversation_lock(batch.conversation_id(), lease)?;
         transaction.commit()?;
         placement.check()?;
         self.require_row_origins_for_reconciled_raw_locked(batch.conversation_id(), source)?;

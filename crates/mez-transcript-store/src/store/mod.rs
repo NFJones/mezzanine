@@ -1667,7 +1667,7 @@ impl AgentTranscriptStore {
         &self,
         conversation_id: &str,
         entries: &[&TranscriptEntry],
-        _lease: &std_fs::File,
+        lease: &std_fs::File,
         publish_catalog_at_batch_end: bool,
         extension: Option<ValidatedRawExtension>,
     ) -> Result<(usize, Option<ReconciledRawTranscript>)> {
@@ -1741,6 +1741,9 @@ impl AgentTranscriptStore {
                     .unwrap();
             }
         }
+        // Source inspection may have outlasted the original lock selection.
+        // Refuse an observed change before opening a writer or repairing RAW.
+        self.check_acquired_conversation_lock(conversation_id, lease)?;
         let mut next_sequence = committed.saturating_add(1);
         let prefix_digest = validated_raw.clone().finalize().into();
         let mut appended_digest = verify_appended_image.then_some(validated_raw);
@@ -1757,8 +1760,12 @@ impl AgentTranscriptStore {
                 });
             }
             if bytes == 0 {
-                let writer =
-                    self.open_reconciled_raw_writer(conversation_id, &path, source.as_ref())?;
+                let writer = self.open_reconciled_raw_writer(
+                    conversation_id,
+                    &path,
+                    source.as_ref(),
+                    lease,
+                )?;
                 if source.is_some() {
                     self.check_raw_image(
                         conversation_id,
@@ -1813,6 +1820,7 @@ impl AgentTranscriptStore {
             let file = source.as_mut().ok_or_else(|| {
                 TranscriptStoreError::invalid_state("matched transcript rows have no raw source")
             })?;
+            self.check_acquired_conversation_lock(conversation_id, lease)?;
             self.check_selected_raw_transcript(conversation_id, &path, file)?;
             file.sync_all()?;
             file.set_permissions(std_fs::Permissions::from_mode(0o600))?;
@@ -1835,6 +1843,7 @@ impl AgentTranscriptStore {
             let file = source.as_ref().ok_or_else(|| {
                 TranscriptStoreError::invalid_state("transcript catalog update has no raw source")
             })?;
+            self.check_acquired_conversation_lock(conversation_id, lease)?;
             self.check_selected_raw_transcript(conversation_id, &path, file)?;
             self.publish_transcript_append_catalog(conversation_id)?;
             self.check_selected_raw_transcript(conversation_id, &path, file)?;
@@ -3876,13 +3885,15 @@ impl AgentTranscriptStore {
         conversation_id: &str,
         original_path: &Path,
         original: Option<&std_fs::File>,
+        lease: &std_fs::File,
     ) -> Result<ReconciledRawTranscript> {
         let mut options = OpenOptions::new();
         options.read(true).append(true).mode(0o600);
         let (path, file) = if let Some(original) = original {
             self.check_selected_raw_transcript(conversation_id, original_path, original)?;
             self.retire_stale_active_delete_journal(conversation_id)?;
-            self.open_row_origins_locked(conversation_id)?;
+            self.open_row_origins_for_raw_writer(conversation_id, lease)?;
+            self.check_acquired_conversation_lock(conversation_id, lease)?;
             self.require_row_origins_for_raw_locked(conversation_id, original_path, original)?;
             let path = self.transcript_path_for(conversation_id)?;
             // Preparing placement can promote a legacy archive by rename.
@@ -3902,7 +3913,8 @@ impl AgentTranscriptStore {
             Self::check_raw_transcript_absent(&path)?;
             Self::check_raw_transcript_absent(&legacy)?;
             self.retire_stale_active_delete_journal(conversation_id)?;
-            self.open_row_origins_locked(conversation_id)?;
+            self.open_row_origins_for_raw_writer(conversation_id, lease)?;
+            self.check_acquired_conversation_lock(conversation_id, lease)?;
             // An absence observation never authorizes promoting a raw file.
             self.require_row_origins_with_promotion_locked(
                 conversation_id,

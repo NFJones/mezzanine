@@ -1238,6 +1238,85 @@ fn accounted_receipt_retry_repairs_only_an_exclusive_receipt() {
     assert!(remaining.unwrap().is_empty());
 }
 
+/// A durable receipt is not permission to append after the conversation
+/// lease has stopped selecting the current lock file.
+#[test]
+fn accounted_extension_refuses_replaced_lease_before_raw_write() {
+    refuse_replaced_lease_during_accounted_commit(false);
+}
+
+/// RAW writer setup must not publish its staged placement database after
+/// the original lease stops selecting the current lock.
+#[test]
+fn accounted_commit_refuses_replaced_lease_before_placement_publication() {
+    refuse_replaced_lease_during_accounted_commit(true);
+}
+
+fn refuse_replaced_lease_during_accounted_commit(during_placement_setup: bool) {
+    let root = temp_root("accounted-replaced-extension-lease");
+    let store = AgentTranscriptStore::new(&root);
+    let row = entry("conversation-b", 1, TranscriptRole::User);
+    let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+    store.accept_transcript_append_receipt(&batch, 1).unwrap();
+    let path = store.transcript_path(batch.conversation_id()).unwrap();
+    let lock = root.join(".conversation-locks/conversation-b.lock");
+    let original = root.join("original.lock");
+    let receipt = fs::read_dir(root.join(".append-receipts"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let admitted = fs::read(&receipt).unwrap();
+    let (observed, entered) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let gate = if during_placement_setup {
+        &store.row_origins_publication_barrier
+    } else {
+        &store.raw_extension_barrier
+    };
+    *gate.lock().unwrap() = Some(crate::types::ArchiveRecoveryReadBarrier { observed, resume });
+    let writer = thread::spawn({
+        let store = store.clone();
+        let batch = batch.clone();
+        move || store.commit_accounted_transcript_batch(&batch, 1)
+    });
+    let reached = entered.recv_timeout(Duration::from_secs(5));
+    let replaced = reached.is_ok().then(|| {
+        fs::rename(&lock, &original)?;
+        fs::write(&lock, b"replacement lock")
+    });
+    let released = release.send(());
+    let result = writer.join().unwrap();
+    reached.unwrap();
+    replaced.unwrap().unwrap();
+    released.unwrap();
+
+    let raw_appeared = path.exists();
+    let placement_appeared = path.with_file_name("row-origins.sqlite3").exists();
+    let retained = fs::read(&receipt);
+    let replacement = fs::read(&lock);
+    fs::rename(&original, &lock).unwrap();
+    let recovered = store.commit_accounted_transcript_batch(&batch, 1);
+    let rows = store.inspect(batch.conversation_id());
+    let retired = !receipt.exists();
+    fs::remove_dir_all(root).unwrap();
+
+    let error = result.unwrap_err();
+    assert_eq!(error.kind(), crate::TranscriptStoreErrorKind::Conflict);
+    assert_eq!(
+        error.ordinary_append_stage(),
+        Some(crate::OrdinaryAppendFailureStage::RawReconciliation)
+    );
+    assert!(!raw_appeared);
+    assert!(!placement_appeared);
+    assert_eq!(retained.unwrap(), admitted);
+    assert_eq!(replacement.unwrap(), b"replacement lock");
+    assert!(recovered.unwrap() > 0);
+    assert_eq!(rows.unwrap(), vec![row]);
+    assert!(retired);
+}
+
 /// Extending an archive must not write into a substitute for the validated prefix.
 #[test]
 fn accounted_extension_refuses_replaced_raw_prefix() {
