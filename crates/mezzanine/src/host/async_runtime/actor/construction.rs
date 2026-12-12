@@ -340,6 +340,8 @@ impl AsyncRuntimeSessionActor {
             refused_dispatch_sources: Default::default(),
             source_refill_cursor: 0,
             transcript_receipt_predecessor: None,
+            transcript_receipt_workers: Vec::new(),
+            transcript_receipt_join_error: None,
             #[cfg(test)]
             history_workers_for_tests: None,
             side_effect_queue_nonempty_since: None,
@@ -483,6 +485,7 @@ impl AsyncRuntimeSessionActor {
         // Hold its claims until receipt sync completes off actor ownership.
         let _ = self.start_transcript_receipt_admission(0, super::TranscriptReceiptReply::Startup);
         loop {
+            self.join_transcript_receipt_workers(false).await;
             // Poll owned storage once even while ordinary ingress stays busy.
             // Observation is cancellable; its actual handle remains in the root.
             if self.poll_message_custody() {
@@ -594,6 +597,14 @@ impl AsyncRuntimeSessionActor {
         }
 
         self.sender.close();
+        // A worker can be waiting for ingress capacity. Close admission first;
+        // the durable receipt, not a discarded callback, owns restart recovery.
+        self.join_transcript_receipt_workers(true).await;
+        if let Some(error) = self.transcript_receipt_join_error.take()
+            && !matches!(self.message_state.shutdown_result, Some(Err(_)))
+        {
+            self.message_state.shutdown_result = Some(Err(error));
+        }
 
         AsyncRuntimeActorExit {
             shutdown_result: self.message_state.shutdown_result.take(),

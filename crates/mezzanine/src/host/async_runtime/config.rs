@@ -964,6 +964,10 @@ pub struct AsyncRuntimeSessionActor {
     pub(super) source_refill_cursor: u8,
     /// Completion of the preceding off-actor receipt write, preserving actor enqueue order.
     pub(super) transcript_receipt_predecessor: Option<tokio::sync::oneshot::Receiver<()>>,
+    /// Original admission tasks, retained until reaped or joined on orderly exit.
+    pub(super) transcript_receipt_workers: Vec<tokio::task::JoinHandle<()>>,
+    /// First wrapper join failure, independent of later successful admissions.
+    pub(super) transcript_receipt_join_error: Option<MezError>,
     /// Opt-in test cleanup custody; never changes production shutdown behavior.
     #[cfg(test)]
     pub(super) history_workers_for_tests: Option<super::actor::HistoryWorkerFixture>,

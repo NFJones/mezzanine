@@ -284,6 +284,73 @@ async fn async_actor_construction_journals_before_worker_drain() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// Shutdown closes ingress promptly, but the actor cannot return its service
+/// until the original receipt task has joined, even without callback adoption.
+#[tokio::test(flavor = "current_thread")]
+async fn async_actor_exit_joins_held_transcript_receipt_admission() {
+    use crate::storage::transcript::TranscriptAppendBatch;
+    use mez_agent::transcript::{TranscriptEntry, TranscriptRole};
+
+    let root = std::env::temp_dir().join(format!("mez-receipt-exit-{}", rand::random::<u64>()));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(root.join(".append-receipts")).unwrap();
+    let store = AgentTranscriptStore::new(&root);
+    let row = TranscriptEntry {
+        conversation_id: "held-at-exit".into(),
+        sequence: 1,
+        created_at_unix_seconds: 1,
+        role: TranscriptRole::User,
+        turn_id: "turn-1".into(),
+        agent_id: "agent-%1".into(),
+        pane_id: "%1".into(),
+        content: "original startup receipt".into(),
+    };
+    let mut service = test_service_with_event_log();
+    let path = store.transcript_path(&row.conversation_id).unwrap();
+    service.queue_transcript_for_tests(RuntimeSideEffect::PersistTranscriptEntries {
+        path: path.clone(),
+        store: store.clone(),
+        batch: TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap(),
+    });
+    let (observed, entered) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    store.gate_next_receipt_enumeration_for_tests(observed, held);
+    let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
+        .build()
+        .unwrap();
+    let mut run = Box::pin(actor.run());
+    let close = async {
+        tokio::task::spawn_blocking(move || entered.recv_timeout(Duration::from_secs(5)))
+            .await
+            .unwrap()
+            .unwrap();
+        handle.shutdown().await.unwrap();
+    };
+    let early_exit = tokio::select! {
+        biased;
+        exit = &mut run => Some(exit),
+        () = close => None,
+    };
+    let exited_before_release = early_exit.is_some();
+    release.send(()).unwrap();
+    let exit = match early_exit {
+        Some(exit) => exit,
+        None => tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .unwrap(),
+    };
+    let receipts = store.pending_append_receipts().unwrap();
+    let raw_exists = path.exists();
+    drop(exit);
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(
+        !exited_before_release,
+        "actor returned while receipt worker was held"
+    );
+    assert_eq!(receipts, vec![vec![row]]);
+    assert!(!raw_exists, "receipt admission alone must not append RAW");
+}
+
 /// Direct actor admission must journal the accepted append before replying,
 /// even when the persistence worker has not drained it.
 #[tokio::test(flavor = "current_thread")]

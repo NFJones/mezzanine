@@ -1,5 +1,6 @@
-//! History task spawning. Production tasks retain their existing detached
-//! lifetime; isolated tests may opt into an original-handle cleanup owner.
+//! History task spawning and orderly receipt-worker retirement. Other history
+//! tasks keep their detached lifetime. Fixtures that manually drive the actor
+//! can take original handle custody instead of running the actor exit path.
 
 use super::AsyncRuntimeSessionActor;
 
@@ -144,6 +145,41 @@ impl AsyncRuntimeSessionActor {
             return;
         }
         std::mem::drop(handle);
+    }
+
+    pub(super) fn spawn_transcript_receipt_worker(
+        &mut self,
+        work: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        let handle = tokio::spawn(work);
+        #[cfg(test)]
+        if let Some(owner) = &self.history_workers_for_tests {
+            owner.retain(handle);
+            return;
+        }
+        self.transcript_receipt_workers.push(handle);
+    }
+
+    /// Reaps only finished tasks during ingress. On orderly exit joins all
+    /// original handles after admission is closed; a dropped actor is not a join.
+    pub(super) async fn join_transcript_receipt_workers(&mut self, exiting: bool) {
+        let mut index = 0;
+        while index < self.transcript_receipt_workers.len() {
+            let handle = &mut self.transcript_receipt_workers[index];
+            if !exiting && !handle.is_finished() {
+                index += 1;
+                continue;
+            }
+            let result = handle.await;
+            self.transcript_receipt_workers.swap_remove(index);
+            if let Err(error) = result {
+                self.transcript_receipt_join_error.get_or_insert_with(|| {
+                    crate::MezError::invalid_state(format!(
+                        "transcript receipt admission task did not exit normally: {error}"
+                    ))
+                });
+            }
+        }
     }
 }
 

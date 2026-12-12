@@ -627,7 +627,7 @@ impl AsyncRuntimeSessionActor {
         let predecessor = self.transcript_receipt_predecessor.take();
         let (finished, successor) = tokio::sync::oneshot::channel();
         self.transcript_receipt_predecessor = Some(successor);
-        self.spawn_history_worker(async move {
+        self.spawn_transcript_receipt_worker(async move {
             if let Some(predecessor) = predecessor {
                 let _ = predecessor.await;
             }
