@@ -1114,6 +1114,58 @@ fn accounted_extension_refuses_replaced_raw_prefix() {
     assert!(remaining.unwrap().is_empty());
 }
 
+/// Inode identity alone does not preserve the validated chronology. Refuse
+/// a same-length edit after the scan before extending the damaged prefix.
+#[test]
+fn accounted_extension_refuses_in_place_raw_damage() {
+    let root = temp_root("accounted-in-place-prefix-damage");
+    let store = AgentTranscriptStore::new(&root);
+    let cid = "conversation-b";
+    let prefix = entry(cid, 1, TranscriptRole::User);
+    let row = entry(cid, 2, TranscriptRole::Assistant);
+    let first = crate::TranscriptAppendBatch::owned_rows(vec![prefix.clone()]).unwrap();
+    let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+    store.commit_accounted_transcript_batch(&first, 1).unwrap();
+    store.accept_transcript_append_receipt(&batch, 2).unwrap();
+    let path = store.transcript_path(cid).unwrap();
+    let before = fs::read(&path).unwrap();
+    let mut damaged = before.clone();
+    *damaged.last_mut().unwrap() = b'x';
+    let (observed, entered) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    *store.raw_extension_barrier.lock().unwrap() =
+        Some(crate::types::ArchiveRecoveryReadBarrier { observed, resume });
+    let writer = thread::spawn({
+        let store = store.clone();
+        let batch = batch.clone();
+        move || store.commit_accounted_transcript_batch(&batch, 2)
+    });
+    let reached = entered.recv_timeout(Duration::from_secs(5));
+    let changed = reached.is_ok().then(|| fs::write(&path, &damaged));
+    let released = release.send(());
+    let refused = writer.join().unwrap();
+    reached.expect("commit did not reach the raw extension boundary");
+    changed.unwrap().unwrap();
+    released.unwrap();
+    let after = fs::read(&path).unwrap();
+    let pending = store.pending_append_receipts().unwrap();
+    fs::write(&path, &before).unwrap();
+    let recovered = store.commit_accounted_transcript_batch(&batch, 2);
+    let rows = store.inspect(cid).unwrap();
+    let remaining = store.pending_append_receipts().unwrap();
+    fs::remove_dir_all(root).unwrap();
+
+    assert_eq!(after, damaged, "writer extended a damaged prefix");
+    assert_eq!(
+        refused.unwrap_err().kind(),
+        crate::TranscriptStoreErrorKind::Conflict
+    );
+    assert_eq!(pending, [vec![row.clone()]]);
+    assert!(recovered.unwrap() > 0);
+    assert_eq!(rows, [prefix, row]);
+    assert!(remaining.is_empty());
+}
+
 /// Writer setup must not promote or extend a raw file that appeared after
 /// reconciliation observed an empty destination.
 #[test]

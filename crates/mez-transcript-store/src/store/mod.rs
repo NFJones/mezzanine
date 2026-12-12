@@ -1674,15 +1674,22 @@ impl AgentTranscriptStore {
         // the archive. Compare only the claimed span, without retaining old rows.
         let mut matched = 0;
         let mut conflict = false;
+        let mut validated_raw = Sha256::new();
         let committed = if let Some(file) = source.as_mut() {
-            Self::visit_validated_transcript(conversation_id, file, |row| {
-                if let Some(expected) = entries.get(matched)
-                    && expected.sequence == row.sequence
-                {
-                    conflict |= *expected != &row;
-                    matched += 1;
-                }
-            })?
+            Self::visit_validated_transcript_rows(
+                conversation_id,
+                file,
+                0,
+                Some(&mut validated_raw),
+                |row| {
+                    if let Some(expected) = entries.get(matched)
+                        && expected.sequence == row.sequence
+                    {
+                        conflict |= *expected != &row;
+                        matched += 1;
+                    }
+                },
+            )?
         } else {
             0
         };
@@ -1703,6 +1710,7 @@ impl AgentTranscriptStore {
             }
         }
         let mut next_sequence = committed.saturating_add(1);
+        let validated_raw: [u8; 32] = validated_raw.finalize().into();
         for &entry in &entries[matched..] {
             if entry.sequence != next_sequence {
                 return Err(if entry.sequence > next_sequence {
@@ -1718,6 +1726,9 @@ impl AgentTranscriptStore {
             if bytes == 0 {
                 let writer =
                     self.open_reconciled_raw_writer(conversation_id, &path, source.as_ref())?;
+                if source.is_some() {
+                    self.check_raw_before_extension(conversation_id, &writer, validated_raw)?;
+                }
                 path = writer.path;
                 source = Some(writer.file);
             }
@@ -3862,6 +3873,46 @@ impl AgentTranscriptStore {
         Ok(ReconciledRawTranscript { path, file })
     }
 
+    /// Rechecks the bytes validated for this append on the selected writer.
+    /// Setup can rename or chmod legacy RAW, so comparing timestamps across
+    /// setup would reject a legitimate promotion. This is a point-in-time
+    /// check; the conversation lease only excludes cooperating writers.
+    fn check_raw_before_extension(
+        &self,
+        conversation_id: &str,
+        writer: &ReconciledRawTranscript,
+        expected: [u8; 32],
+    ) -> Result<()> {
+        let mut file = &writer.file;
+        self.check_selected_raw_transcript(conversation_id, &writer.path, file)?;
+        let before = file.metadata()?;
+        file.rewind()?;
+        let mut digest = Sha256::new();
+        let mut scratch = [0; 8192];
+        let complete = {
+            let mut prefix = file.take(before.len());
+            while prefix.limit() != 0 {
+                let read = prefix.read(&mut scratch)?;
+                if read == 0 {
+                    break;
+                }
+                digest.update(&scratch[..read]);
+            }
+            prefix.limit() == 0
+        };
+        self.check_selected_raw_transcript(conversation_id, &writer.path, file)?;
+        let actual: [u8; 32] = digest.finalize().into();
+        if !complete
+            || actual != expected
+            || !crate::prefix_seal::raw_observation_unchanged(&before, &file.metadata()?)
+        {
+            return Err(TranscriptStoreError::conflict(
+                "transcript raw bytes changed before extension",
+            ));
+        }
+        Ok(())
+    }
+
     /// Checks both regular entries and dangling links without following them.
     fn check_raw_transcript_absent(path: &Path) -> Result<()> {
         match std_fs::symlink_metadata(path) {
@@ -4697,7 +4748,18 @@ impl AgentTranscriptStore {
     pub(super) fn visit_validated_transcript_suffix(
         conversation_id: &str,
         file: impl Read,
+        count: u64,
+        observe: impl FnMut(TranscriptEntry),
+    ) -> Result<u64> {
+        Self::visit_validated_transcript_rows(conversation_id, file, count, None, observe)
+    }
+
+    /// Optionally hashes the original framed bytes in the same validation pass.
+    fn visit_validated_transcript_rows(
+        conversation_id: &str,
+        file: impl Read,
         mut count: u64,
+        mut digest: Option<&mut Sha256>,
         mut observe: impl FnMut(TranscriptEntry),
     ) -> Result<u64> {
         let mut reader = BufReader::new(file);
@@ -4716,6 +4778,9 @@ impl AgentTranscriptStore {
                 return Err(TranscriptStoreError::invalid_state(
                     "restored transcript contains missing, reordered, or foreign rows",
                 ));
+            }
+            if let Some(digest) = digest.as_deref_mut() {
+                digest.update(line.as_bytes());
             }
             observe(entry);
             line.clear();
