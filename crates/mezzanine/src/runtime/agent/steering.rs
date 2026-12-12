@@ -236,6 +236,22 @@ impl RuntimeSessionService {
         }
     }
 
+    /// Revokes the live retained prompt command, without touching the pre-hook
+    /// compaction queue or a different command on this pane.
+    pub(in crate::runtime) fn cancel_retained_prompt_command(&mut self, pane: &str) -> bool {
+        let Some((_, conversation, generation)) = self
+            .agent
+            .pending_deferred_steering
+            .keys()
+            .find(|(owner, _, _)| owner == pane)
+            .cloned()
+        else {
+            return false;
+        };
+        self.agent
+            .cancel_matching_agent_command(pane, &conversation, generation)
+    }
+
     /// Settles exact pre-turn occurrences once without changing transferred IDs.
     /// Bounded terminal evidence is not a queue and cannot redispatch input.
     pub(crate) fn settle_deferred_history_receipts(

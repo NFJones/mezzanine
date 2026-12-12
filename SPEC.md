@@ -16357,6 +16357,11 @@ The baseline command capabilities are:
   hook without a prompt continuation fails closed. None of these dispositions
   grants authority to retry the compactor or bypass trust, hooks, or audit.
   Captured source/history reads MUST run outside the actor under finite preparation capacity;
+  A retained batch admitted as one prompt MUST have one attached submitting
+  primary. A detached or mixed-client batch MUST NOT be issued under a
+  replacement or partial owner. Pause after reservation MUST invalidate the
+  exact retained submission so a late history read cannot publish a turn
+  after Resume. Unconsumed receipts remain NotSent evidence.
   logical cancellation MUST NOT free capacity still owned by actual blocking I/O.
   Source adoption MUST validate the exact operation generation, conversation,
   configuration, installed store and pane incarnation before queuing the existing

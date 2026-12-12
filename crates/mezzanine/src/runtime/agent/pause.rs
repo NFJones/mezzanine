@@ -419,6 +419,7 @@ impl RuntimeSessionService {
                 generation,
             },
         );
+        self.cancel_retained_prompt_for_pause(&target.pane_id);
         if let Some(turn) = &target.turn_id {
             self.agent.agent_scheduler.set_human_paused(turn, true);
         }

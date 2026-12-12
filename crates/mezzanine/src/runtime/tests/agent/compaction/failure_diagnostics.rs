@@ -595,6 +595,132 @@ fn retained_steering_does_not_dispatch_submit_hooks_while_paused() {
     );
 }
 
+/// Pause must invalidate an issued read even if Resume clears the gate
+/// before that worker returns. The accepted occurrence remains NotSent.
+#[test]
+fn retained_steering_pause_fences_issued_history_after_resume() {
+    let (mut service, _, _) = queued_source(true);
+    service.session.set_pane_live_state("%1", false).unwrap();
+    let primary = service.session.layout_owner_client_id().unwrap().clone();
+    service
+        .execute_agent_shell_command(&primary, "steering before issued pause")
+        .unwrap();
+    let original = service.steering_presentation_receipts("%1").unwrap();
+    assert_eq!(original.len(), 1);
+    service.cancel_current_agent_compaction_task("%1");
+    assert!(service.resume_agent_compaction_steering("%1").unwrap());
+    let mut work = service.take_pending_agent_prompt_history_for_tests();
+    assert_eq!(work.len(), 1);
+    let mut dispatch = work.pop().unwrap();
+    assert!(service.claim_agent_prompt_history_preparation(&dispatch));
+
+    let target = service
+        .capture_agent_lifecycle_target(&primary, "%1")
+        .unwrap();
+    let pause = service
+        .pause_agent_lifecycle_target(&primary, &target)
+        .unwrap();
+    assert!(
+        service
+            .resume_agent_lifecycle_target(&primary, &target, pause)
+            .unwrap()
+    );
+    let history = crate::runtime::execute_runtime_agent_prompt_history_work(std::mem::take(
+        &mut dispatch.history_work,
+    ));
+    assert!(
+        !service
+            .complete_agent_prompt_history_preparation(&dispatch, history)
+            .unwrap()
+    );
+    assert!(!service.agent_command_is_active("%1"));
+    assert!(!service.agent_shell_pane_has_active_turn("%1"));
+    let settled = service.steering_presentation_receipts("%1").unwrap();
+    assert_eq!(settled.len(), 1);
+    assert_eq!(settled[0].id, original[0].id);
+    assert_eq!(
+        settled[0].status,
+        mez_agent::transcript::SteeringRecoveryStatus::NotSent
+    );
+}
+
+/// A replacement primary must not launch hooks on behalf of detached input.
+#[test]
+fn retained_steering_does_not_offer_detached_submission() {
+    let (mut service, _, _) = queued_source(true);
+    let primary = service.session.layout_owner_client_id().unwrap().clone();
+    service
+        .execute_agent_shell_command(&primary, "steering before detach")
+        .unwrap();
+    let original = service.steering_presentation_receipts("%1").unwrap();
+    assert_eq!(original.len(), 1);
+    service
+        .detach_primary(&primary, Size::new(80, 24).unwrap())
+        .unwrap();
+    service
+        .attach_primary("replacement", true, Size::new(80, 24).unwrap(), 121)
+        .unwrap();
+    service.cancel_current_agent_compaction_task("%1");
+    assert!(!service.resume_agent_compaction_steering("%1").unwrap());
+    assert!(
+        service
+            .take_pending_agent_prompt_history_for_tests()
+            .is_empty()
+    );
+    assert!(!service.agent_command_is_active("%1"));
+    let settled = service.steering_presentation_receipts("%1").unwrap();
+    assert_eq!(settled.len(), 1);
+    assert_eq!(settled[0].id, original[0].id);
+    assert_eq!(
+        settled[0].status,
+        mez_agent::transcript::SteeringRecoveryStatus::NotSent
+    );
+}
+
+/// Two attached submitters cannot lend each other authority for one batch.
+#[test]
+fn retained_steering_does_not_offer_mixed_submission() {
+    let (mut service, _, _) = queued_source(true);
+    let primary = service.session.layout_owner_client_id().unwrap().clone();
+    let other = service
+        .attach_primary("other", true, Size::new(80, 24).unwrap(), 121)
+        .unwrap();
+    for (client, input) in [(&primary, "first owner"), (&other, "second owner")] {
+        let accepted = service.execute_agent_shell_command(client, input).unwrap();
+        assert!(
+            accepted.contains("\"command\":\"compacting\""),
+            "{accepted}"
+        );
+    }
+    let mut expected = service.steering_presentation_receipts("%1").unwrap();
+    assert_eq!(expected.len(), 2);
+    for entry in &mut expected {
+        entry.status = mez_agent::transcript::SteeringRecoveryStatus::NotSent;
+    }
+    let mut layers = service.config_layers().to_vec();
+    layers[0].text.push_str("\n[hooks.mixed_observer]\nevent = 'user_prompt_submit'\nprogram = '/bin/true'\non_failure = 'warn'\n");
+    service.replace_config_layers(layers).unwrap();
+    service.use_hook_effect_adapter();
+    service.cancel_current_agent_compaction_task("%1");
+
+    assert!(!service.resume_agent_compaction_steering("%1").unwrap());
+    assert!(
+        service
+            .drain_program_hook_transition()
+            .side_effects
+            .is_empty()
+    );
+    assert!(
+        service
+            .take_pending_agent_prompt_history_for_tests()
+            .is_empty()
+    );
+    assert_eq!(
+        service.steering_presentation_receipts("%1").unwrap(),
+        expected
+    );
+}
+
 /// Browser Resume must dispatch the original history without a later input.
 #[tokio::test(flavor = "current_thread")]
 async fn retained_steering_browser_resume_starts_the_history_worker() {

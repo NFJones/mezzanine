@@ -2236,6 +2236,24 @@ impl RuntimeSessionService {
             return Ok(false);
         };
         let primary_client_id = first.client.clone();
+        if !self.session.is_attached_primary(&primary_client_id)
+            || steering
+                .iter()
+                .any(|entry| entry.client != primary_client_id)
+        {
+            // The aggregated prompt has one admission owner. Do not attach
+            // another client's input to that owner, or let a replacement
+            // primary adopt input from a detached client.
+            self.agent
+                .settle_compaction_steering_entries(pane_id, steering);
+            self.report_retained_steering_refusal(
+                pane_id,
+                &MezError::conflict(
+                    "retained steering no longer has one attached submission owner",
+                ),
+            );
+            return Ok(false);
+        }
         let prompt = steering
             .iter()
             .map(|entry| entry.receipt.input.as_str())
@@ -2291,6 +2309,32 @@ impl RuntimeSessionService {
         );
     }
 
+    /// An idle Pause invalidates an already reserved retained submission, not
+    /// the pre-hook batch still owned by compaction. Cancel the exact command
+    /// even if Resume runs before a worker reports its result. An issued read
+    /// still owns its worker permit until it retires.
+    pub(super) fn cancel_retained_prompt_for_pause(&mut self, pane_id: &str) {
+        if self.cancel_retained_prompt_command(pane_id) {
+            self.retire_cancelled_prompt_preparations(pane_id);
+            self.report_retained_steering_refusal(
+                pane_id,
+                &MezError::conflict("submission paused"),
+            );
+        }
+    }
+
+    fn retained_prompt_history_owner_is_current(
+        &self,
+        dispatch: &crate::runtime::RuntimeAgentPromptHistoryDispatch,
+    ) -> bool {
+        dispatch.steering_receipts.is_empty()
+            || (self
+                .session
+                .is_attached_primary(&dispatch.primary_client_id)
+                && !self.agent_is_human_paused(&dispatch.pane_id)
+                && !self.pane_is_closing(&dispatch.pane_id))
+    }
+
     /// Claims a queued prompt-history preparation while its actor snapshot remains current.
     pub(crate) fn claim_agent_prompt_history_preparation(
         &mut self,
@@ -2312,6 +2356,7 @@ impl RuntimeSessionService {
                 == dispatch.working_directory
             && self.agent_compaction_epoch(&dispatch.pane_id) == dispatch.compaction_epoch
             && !self.agent_is_compacting(&dispatch.pane_id)
+            && self.retained_prompt_history_owner_is_current(dispatch)
             && self.deferred_steering_roots_are_current(
                 &dispatch.pane_id,
                 &dispatch.steering_receipts,
@@ -2355,6 +2400,7 @@ impl RuntimeSessionService {
                 != dispatch.working_directory
             || self.agent_compaction_epoch(&dispatch.pane_id) != dispatch.compaction_epoch
             || self.agent_is_compacting(&dispatch.pane_id)
+            || !self.retained_prompt_history_owner_is_current(dispatch)
             || !self
                 .deferred_steering_roots_are_current(&dispatch.pane_id, &dispatch.steering_receipts)
             || !self.agent.agent_command_is_claimed(
