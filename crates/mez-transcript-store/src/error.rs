@@ -51,6 +51,7 @@ pub struct TranscriptStoreError {
     recovered_prior_history: bool,
     verified_prefix_mismatch: bool,
     verified_receipt_overlap_mismatch: bool,
+    overlap_receipt_artifacts_observed_absent: bool,
 }
 
 /// Result of a transcript store operation.
@@ -68,6 +69,7 @@ impl TranscriptStoreError {
             recovered_prior_history: false,
             verified_prefix_mismatch: false,
             verified_receipt_overlap_mismatch: false,
+            overlap_receipt_artifacts_observed_absent: false,
         }
     }
 
@@ -134,6 +136,7 @@ impl TranscriptStoreError {
             recovered_prior_history: false,
             verified_prefix_mismatch: false,
             verified_receipt_overlap_mismatch: false,
+            overlap_receipt_artifacts_observed_absent: false,
         }
     }
 
@@ -197,8 +200,17 @@ impl TranscriptStoreError {
         self.verified_receipt_overlap_mismatch
     }
 
-    pub(super) fn mark_verified_receipt_overlap_mismatch(mut self) -> Self {
+    /// Whether, on a verified overlap refusal, the ordinary append observed
+    /// neither its exact receipt name nor its staging name under the mutation
+    /// lease. This is not proof of first dispatch, absence of other receipts,
+    /// or absence of prior writes. False includes an unqualified observation.
+    pub fn overlap_receipt_artifacts_observed_absent(&self) -> bool {
+        self.overlap_receipt_artifacts_observed_absent
+    }
+
+    pub(super) fn mark_verified_receipt_overlap_mismatch(mut self, artifacts_absent: bool) -> Self {
         self.verified_receipt_overlap_mismatch = true;
+        self.overlap_receipt_artifacts_observed_absent = artifacts_absent;
         self
     }
 }
@@ -215,6 +227,7 @@ impl From<io::Error> for TranscriptStoreError {
             recovered_prior_history: false,
             verified_prefix_mismatch: false,
             verified_receipt_overlap_mismatch: false,
+            overlap_receipt_artifacts_observed_absent: false,
         }
     }
 }

@@ -29,6 +29,7 @@ fn accounted_receipt_distinguishes_verified_overlap_from_unqualified_failure() {
         .unwrap_err();
     assert_eq!(admission.kind(), crate::TranscriptStoreErrorKind::Conflict);
     assert!(admission.is_verified_receipt_overlap_mismatch());
+    assert!(admission.overlap_receipt_artifacts_observed_absent());
     assert!(store.pending_append_receipts().unwrap().is_empty());
     assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
 
@@ -39,11 +40,31 @@ fn accounted_receipt_distinguishes_verified_overlap_from_unqualified_failure() {
         .commit_accounted_transcript_batch(&batch, 1)
         .unwrap_err();
     assert!(append.is_verified_receipt_overlap_mismatch());
+    assert!(!append.overlap_receipt_artifacts_observed_absent());
     assert_eq!(
         append.ordinary_append_stage(),
         Some(crate::OrdinaryAppendFailureStage::ReceiptAdmission)
     );
     assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
+
+    let directory = root.join(".append-receipts");
+    let receipt = fs::read_dir(&directory)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let original_receipt = fs::read(&receipt).unwrap();
+    let staged = receipt.with_extension("json.tmp");
+    fs::rename(&receipt, &staged).unwrap();
+    let staged_refusal = store
+        .accept_transcript_append_receipt(&batch, 1)
+        .unwrap_err();
+    assert!(staged_refusal.is_verified_receipt_overlap_mismatch());
+    assert!(!staged_refusal.overlap_receipt_artifacts_observed_absent());
+    assert_eq!(fs::read(&staged).unwrap(), original_receipt);
+    assert!(!receipt.exists());
+    fs::rename(&staged, &receipt).unwrap();
 
     let alias = path.with_extension("alias");
     fs::hard_link(&path, &alias).unwrap();

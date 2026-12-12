@@ -558,6 +558,30 @@ impl AgentTranscriptStore {
         self.root.join(".append-receipts")
     }
 
+    /// Recheck the exact names relative to the selected inventory after the
+    /// RAW scan. An occupied leaf (even if unreadable), changed directory or
+    /// uncertain stat cannot prove absence. No receipt is opened or changed.
+    fn observe_overlap_receipt_artifacts_absent(
+        &self,
+        directory: Option<&fs::File>,
+        published: &str,
+        staging: &str,
+    ) -> bool {
+        let path = self.append_receipt_directory();
+        let Some(directory) = directory else {
+            return fs::symlink_metadata(path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+        };
+        check_receipt_directory_selection(&path, directory).is_ok()
+            && [published, staging].into_iter().all(|name| {
+                matches!(
+                    statat(directory, name, AtFlags::SYMLINK_NOFOLLOW),
+                    Err(rustix::io::Errno::NOENT)
+                )
+            })
+            && check_receipt_directory_selection(&path, directory).is_ok()
+    }
+
     /// Enumerates paths only, without claiming any conversation's receipt content.
     fn append_receipt_paths(&self) -> Result<Vec<PathBuf>> {
         self.append_receipt_inventory().map(|(_, paths)| paths)
@@ -996,6 +1020,16 @@ impl AgentTranscriptStore {
         let entries = batch.entries();
         let (inventory_directory, paths) = self.append_receipt_inventory()?;
         let inventory_directory = inventory_directory.as_ref();
+        let names = batch.row_accounting().map(|_| {
+            let published = receipt.filename();
+            let staging = format!("{published}.tmp");
+            let observed = paths.iter().any(|path| {
+                path.file_name().is_some_and(|name| {
+                    name == OsStr::new(&published) || name == OsStr::new(&staging)
+                })
+            });
+            (published, staging, observed)
+        });
         let pending = self.read_append_admission_receipts_locked(
             &receipt.conversation_id,
             inventory_directory,
@@ -1014,8 +1048,15 @@ impl AgentTranscriptStore {
                 let error = TranscriptStoreError::conflict(
                     "transcript receipt conflicts with durable contents",
                 );
-                return Err(if batch.row_accounting().is_some() {
-                    error.mark_verified_receipt_overlap_mismatch()
+                return Err(if let Some((published, staging, observed)) = names {
+                    error.mark_verified_receipt_overlap_mismatch(
+                        !observed
+                            && self.observe_overlap_receipt_artifacts_absent(
+                                inventory_directory,
+                                &published,
+                                &staging,
+                            ),
+                    )
                 } else {
                     error
                 });
