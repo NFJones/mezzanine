@@ -1984,7 +1984,9 @@ impl RuntimeSessionService {
             Vec::new(),
         )
         .and_then(|admission| match admission {
-            DeferredPromptAdmission::Queued | DeferredPromptAdmission::HookPending | DeferredPromptAdmission::Stale => Ok(()),
+            DeferredPromptAdmission::Queued
+            | DeferredPromptAdmission::HookPending
+            | DeferredPromptAdmission::Stale => Ok(()),
             DeferredPromptAdmission::HeldForTrust(_, error)
             | DeferredPromptAdmission::HeldBeforeHooks(error)
             | DeferredPromptAdmission::Blocked(error)
@@ -2006,9 +2008,16 @@ impl RuntimeSessionService {
         {
             return Ok(DeferredPromptAdmission::HeldBeforeHooks(error));
         }
-        if let Some(request) = self.pending_project_trust_requests_for_agent_work().into_iter().next() {
+        if let Some(request) = self
+            .pending_project_trust_requests_for_agent_work()
+            .into_iter()
+            .next()
+        {
             let error = Self::deferred_prompt_trust_error(&request.project_root);
-            return Ok(DeferredPromptAdmission::HeldForTrust(request.project_root, error));
+            return Ok(DeferredPromptAdmission::HeldForTrust(
+                request.project_root,
+                error,
+            ));
         }
         let permit = if self.agent_source_preparation_uses_adapter() {
             match self.reserve_agent_source_preparation() {
@@ -2089,7 +2098,10 @@ impl RuntimeSessionService {
     }
 
     fn deferred_prompt_trust_error(root: &std::path::Path) -> MezError {
-        MezError::conflict(format!("project trust decision pending for {}", root.display()))
+        MezError::conflict(format!(
+            "project trust decision pending for {}",
+            root.display()
+        ))
     }
 
     /// Planning, auditing, and runtime failures still use the outer error channel.
@@ -2217,7 +2229,8 @@ impl RuntimeSessionService {
     pub(crate) fn resume_agent_compaction_steering(&mut self, pane_id: &str) -> Result<bool> {
         // Pause also fences submit hooks: they can run before a provider turn
         // exists, so provider scheduling alone cannot enforce this boundary.
-        if self.agent_is_compacting(pane_id) || self.agent_is_human_paused(pane_id)
+        if self.agent_is_compacting(pane_id)
+            || self.agent_is_human_paused(pane_id)
             || self.retained_steering_trust_audit_pending(pane_id)
         {
             return Ok(false);

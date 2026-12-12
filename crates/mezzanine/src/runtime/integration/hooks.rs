@@ -17,7 +17,8 @@ pub(super) struct RuntimeHookState {
     next_focused_shell_marker: u64,
     focused_shell_transactions: BTreeMap<String, PendingFocusedShellHookTransaction>,
     pending_program_continuations: BTreeSet<PendingProgramHookContinuation>,
-    pub(super) retained_prompt_hooks: BTreeMap<String, crate::runtime::hook_pipeline::RetainedPromptHook>,
+    pub(super) retained_prompt_hooks:
+        BTreeMap<String, crate::runtime::hook_pipeline::RetainedPromptHook>,
     audit_refused_program_result: Option<(AsyncHookEvent, Option<crate::MezError>)>,
     program_hook_launch_authority: Arc<AtomicBool>,
     focused_shell_results: Vec<HookExecutionResult>,

@@ -271,8 +271,7 @@ pub use side_effects::{
 #[cfg(test)]
 pub(crate) use side_effects::{
     WithheldPersistenceAck, run_async_hook_worker_with_held_grant_for_tests,
-    run_async_hook_worker_with_held_offer_for_tests,
-    run_persistence_with_withheld_ack_for_tests,
+    run_async_hook_worker_with_held_offer_for_tests, run_persistence_with_withheld_ack_for_tests,
 };
 #[cfg(test)]
 pub use side_effects::{

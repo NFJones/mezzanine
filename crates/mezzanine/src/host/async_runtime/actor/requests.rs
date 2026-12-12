@@ -5301,16 +5301,25 @@ impl AsyncRuntimeSessionActor {
             AsyncRuntimeRequest::AuthorizeRetainedPromptHook { receipt, reply } => {
                 if !reply.is_closed() {
                     let result = (|| {
-                        let Some(owner) = self.side_effect_routes.retained_prompt_hook_owner(&receipt).cloned() else {
+                        let Some(owner) = self
+                            .side_effect_routes
+                            .retained_prompt_hook_owner(&receipt)
+                            .cloned()
+                        else {
                             return Ok(None);
                         };
                         if !self.service.authorize_retained_prompt_hook(&owner)? {
                             return Ok(None);
                         }
-                        let Some(permit) = self.side_effect_routes.grant_retained_hook_launch(&receipt) else {
+                        let Some(permit) =
+                            self.side_effect_routes.grant_retained_hook_launch(&receipt)
+                        else {
                             return Ok(None);
                         };
-                        if !self.service.bind_retained_hook_launch_permit(&owner, permit.clone()) {
+                        if !self
+                            .service
+                            .bind_retained_hook_launch_permit(&owner, permit.clone())
+                        {
                             permit.store(false, std::sync::atomic::Ordering::SeqCst);
                             return Ok(None);
                         }

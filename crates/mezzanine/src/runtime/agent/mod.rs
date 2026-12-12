@@ -739,11 +739,13 @@ pub(crate) struct RuntimeAgentComponent {
     /// Exact actor-owned receipts while a history command is queued or claimed.
     pending_deferred_steering: BTreeMap<(String, String, u64), Vec<steering::Receipt>>,
     /// One-shot launch permission revoked by settlement of the exact command.
-    retained_hook_launch_permits: BTreeMap<(String, String, u64), std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    retained_hook_launch_permits:
+        BTreeMap<(String, String, u64), std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Authenticated plain-text prompts accepted during manual compaction.
     agent_compaction_steering: BTreeMap<String, Vec<steering::Deferred>>,
     /// Exact pre-hook continuation index, not a second source of prompt text.
-    retained_steering_trust_holds: BTreeMap<std::path::PathBuf, BTreeMap<String, steering::TrustHold>>,
+    retained_steering_trust_holds:
+        BTreeMap<std::path::PathBuf, BTreeMap<String, steering::TrustHold>>,
     /// Bounded terminal evidence for pre-history compaction occurrences.
     settled_compaction_steering: BTreeMap<(String, String, u64), Vec<steering::Receipt>>,
     /// Model-backed compaction tasks waiting for provider dispatch.

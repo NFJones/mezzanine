@@ -603,7 +603,6 @@ pub use status_pills::{
     RuntimePaneStatusProviderEvent, RuntimePaneStatusProviderRefreshPlan, RuntimeStatusPillEvent,
     RuntimeStatusPillRefreshPlan, execute_runtime_status_pill_refresh_plan_with_cancellation,
 };
-pub(crate) use transitions::{HookCompletionReceipt, ProgramHookContinuation};
 #[cfg(test)]
 pub(crate) use transitions::MAX_CLIENT_CLIPBOARD_BYTES;
 pub(crate) use transitions::MAX_RUNTIME_EVENT_BATCH_EVENTS;
@@ -618,6 +617,7 @@ pub use transitions::{
     RuntimeTimerKey, RuntimeTimerKind, RuntimeTransition, SessionArchiveOperation, ShutdownEvent,
     TimerEvent, TranscriptWriteFailureEvidence,
 };
+pub(crate) use transitions::{HookCompletionReceipt, ProgramHookContinuation};
 
 pub(crate) use auto_sizing::runtime_execute_auto_sizing_with_async_provider;
 #[cfg(test)]

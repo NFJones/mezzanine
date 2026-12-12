@@ -570,9 +570,10 @@ impl AsyncRuntimeSessionActor {
                 Box::pin(self.handle_request(envelope.request)).await
             };
             let _ = self.service.reconcile_human_pauses();
-            self.side_effect_routes.reconcile_retained_hook_launch(|owner| {
-                !should_shutdown && self.service.retained_prompt_hook_owner_is_current(owner)
-            });
+            self.side_effect_routes
+                .reconcile_retained_hook_launch(|owner| {
+                    !should_shutdown && self.service.retained_prompt_hook_owner_is_current(owner)
+                });
             // Internal command paths may queue transcript effects without a
             // dedicated producer callback. Schedule their held claims before
             // the next request can drain the ordered persistence lane.

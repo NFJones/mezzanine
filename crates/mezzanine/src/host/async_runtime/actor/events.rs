@@ -1867,7 +1867,8 @@ impl AsyncRuntimeSessionActor {
     ) -> Result<RuntimeTransition> {
         let retired_without_result = matches!(
             hook_event,
-            AsyncHookEvent::ProgramCancelled { .. } | AsyncHookEvent::RetainedPromptHookNotIssued { .. }
+            AsyncHookEvent::ProgramCancelled { .. }
+                | AsyncHookEvent::RetainedPromptHookNotIssued { .. }
         );
         if (retired_without_result
             || matches!(
@@ -1892,22 +1893,31 @@ impl AsyncRuntimeSessionActor {
         }
         let retained_owner = match &hook_event {
             AsyncHookEvent::ProgramCompleted {
-                continuation: Some(crate::runtime::ProgramHookContinuation::RetainedPrompt {
-                    pane, conversation, command, ..
-                }),
+                continuation:
+                    Some(crate::runtime::ProgramHookContinuation::RetainedPrompt {
+                        pane,
+                        conversation,
+                        command,
+                        ..
+                    }),
                 ..
             } => Some((pane.clone(), conversation.clone(), *command)),
             _ => None,
         };
         let result = self.service.apply_hook_transition(hook_event);
-        if (result.is_ok() || retained_owner.is_some()) && !self.service.has_retained_program_hook_result() {
-            self.side_effect_routes.retire_program_hook_claim(retired_without_result);
+        if (result.is_ok() || retained_owner.is_some())
+            && !self.service.has_retained_program_hook_result()
+        {
+            self.side_effect_routes
+                .retire_program_hook_claim(retired_without_result);
             if let Some((pane, conversation, command)) = retained_owner
                 && result.as_ref().is_ok_and(|transition| transition.applied)
             {
-                let preparations = self.service.take_matching_agent_history_preparations(
-                    Some((&pane, &conversation, command)),
-                );
+                let preparations = self.service.take_matching_agent_history_preparations(Some((
+                    &pane,
+                    &conversation,
+                    command,
+                )));
                 self.dispatch_agent_history_preparations(preparations);
             }
         }
