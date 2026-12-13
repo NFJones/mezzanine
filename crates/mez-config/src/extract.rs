@@ -691,7 +691,7 @@ pub fn validate_provider_path(segments: &[&str]) -> Option<String> {
     if !PROVIDER_KEYS.contains(&key) {
         return Some("unknown provider configuration key".to_string());
     }
-    if key == "options" {
+    if matches!(key, "options" | "access_support") {
         return None;
     }
     if key == "models" {

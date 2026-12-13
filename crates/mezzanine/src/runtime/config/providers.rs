@@ -61,6 +61,7 @@ pub(crate) fn runtime_provider_registry_from_config(
                     .collect(),
                 default_model: Some(runtime_recommended_model_for_provider("openai")?),
                 options: BTreeMap::new(),
+                access_support: BTreeMap::new(),
                 unknown_model_policy: "conservative".to_string(),
             },
         );
@@ -439,6 +440,8 @@ pub(crate) fn runtime_provider_config_from_config(
         models,
         default_model,
         options,
+        access_support: mez_config::validators::provider_access_support(provider_id, object)
+            .map_err(|error| MezError::config(format!("{}: {}", error.path, error.message)))?,
         unknown_model_policy: runtime_json_string(object.get("unknown_model_policy"))
             .unwrap_or("conservative")
             .to_string(),

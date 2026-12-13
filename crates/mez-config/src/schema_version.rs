@@ -7,7 +7,7 @@
 use crate::{MezConfigError as MezError, Result};
 
 /// Current configuration-document schema version accepted by this build.
-pub const CURRENT_CONFIG_SCHEMA_VERSION: u64 = 105;
+pub const CURRENT_CONFIG_SCHEMA_VERSION: u64 = 106;
 
 /// Parses an optional schema-version value from an extracted document.
 ///

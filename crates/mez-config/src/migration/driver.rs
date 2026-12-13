@@ -93,7 +93,7 @@ use super::v100_v101::migrate_v100_to_v101;
 use super::v101_v102::migrate_v101_to_v102;
 use super::v102_v103::migrate_v102_to_v103;
 use super::v103_v104::migrate_v103_to_v104;
-use super::v104_v105::migrate_v104_to_v105;
+use super::v104_v106::advance_version;
 use super::{ConfigFormat, MezError, Result, extract_config_values};
 
 /// The newest configuration schema version understood by this binary.
@@ -547,8 +547,12 @@ pub fn migrate_config_text(
                 current_version = 104;
             }
             104 => {
-                current_text = migrate_v104_to_v105(format, &current_text)?;
+                current_text = advance_version(format, &current_text, 105)?;
                 current_version = 105;
+            }
+            105 => {
+                current_text = advance_version(format, &current_text, 106)?;
+                current_version = 106;
             }
             unsupported => {
                 return Err(MezError::config(format!(

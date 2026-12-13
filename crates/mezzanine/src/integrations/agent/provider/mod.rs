@@ -1698,6 +1698,8 @@ pub struct OpenAiResponsesProvider<T> {
     /// The field is part of the structured state exchanged across this module
     /// boundary and should remain aligned with the owning type invariant.
     pub(super) timeout_ms: u64,
+    /// Provider-scoped access selections for Responses POST bodies only.
+    access_programs: BTreeMap<String, String>,
     /// Stores the current ChatGPT logical-turn routing state.
     ///
     /// The runtime shares this opaque handle across providers reconstructed
@@ -1879,6 +1881,7 @@ impl<T> OpenAiResponsesProvider<T> {
             extra_headers,
             stream,
             timeout_ms,
+            access_programs: BTreeMap::new(),
             chatgpt_turn_state: OpenAiChatGptTurnState::default(),
             cache_comparison_lineage: OpenAiCacheComparisonLineage::default(),
             transport,
@@ -2094,6 +2097,7 @@ pub fn openai_provider_from_auth_store_with_provider_options<T>(
         "openai",
         base_url_override,
         provider_options,
+        &BTreeMap::new(),
         timeout_ms,
         transport,
     )
@@ -2108,6 +2112,7 @@ pub fn openai_responses_provider_from_auth_store_with_provider_options<T>(
     provider_name: &str,
     base_url_override: Option<&str>,
     provider_options: &BTreeMap<String, String>,
+    access_support: &BTreeMap<String, String>,
     timeout_ms: u64,
     transport: T,
 ) -> Result<OpenAiResponsesProvider<T>> {
@@ -2116,51 +2121,51 @@ pub fn openai_responses_provider_from_auth_store_with_provider_options<T>(
         .map(openai_responses_endpoint_for_base_url)
         .transpose()?
         .unwrap_or_else(|| OPENAI_RESPONSES_ENDPOINT.to_string());
-    let Some(metadata) = auth_store.provider_auth_metadata(provider_name)? else {
-        return OpenAiResponsesProvider::without_auth(
+    let metadata = auth_store.provider_auth_metadata(provider_name)?;
+    let mut provider = match metadata {
+        None => OpenAiResponsesProvider::without_auth(
             endpoint,
             timeout_ms,
             BTreeMap::new(),
             false,
             transport,
-        )
-        .and_then(|provider| provider.with_provider_id(provider_name));
-    };
-    match metadata.credential_kind {
-        ProviderCredentialKind::ApiKey => {
-            let credential = auth_store.provider_credential(provider_name)?;
-            OpenAiResponsesProvider::with_endpoint_and_headers(
-                credential,
-                endpoint,
-                timeout_ms,
-                openai_direct_api_extra_headers(&metadata, provider_options),
-                transport,
-            )
-            .and_then(|provider| provider.with_provider_id(provider_name))
-        }
-        ProviderCredentialKind::ChatGpt => {
-            let credential = auth_store.provider_credential(provider_name)?;
-            let account_id = metadata.account_id.ok_or_else(|| {
+        ),
+        Some(metadata) => match metadata.credential_kind {
+            ProviderCredentialKind::ApiKey => {
+                let credential = auth_store.provider_credential(provider_name)?;
+                OpenAiResponsesProvider::with_endpoint_and_headers(
+                    credential,
+                    endpoint,
+                    timeout_ms,
+                    openai_direct_api_extra_headers(&metadata, provider_options),
+                    transport,
+                )
+            }
+            ProviderCredentialKind::ChatGpt => {
+                let credential = auth_store.provider_credential(provider_name)?;
+                let account_id = metadata.account_id.ok_or_else(|| {
                 MezError::invalid_state(
                     "OpenAI ChatGPT login is missing a ChatGPT account id; run `mez auth login` again",
                 )
             })?;
-            let endpoint = base_url_override
-                .filter(|endpoint| !endpoint.trim().is_empty())
-                .unwrap_or(CHATGPT_RESPONSES_ENDPOINT);
-            let mut extra_headers = BTreeMap::new();
-            extra_headers.insert(CHATGPT_ACCOUNT_ID_HEADER.to_string(), account_id);
-            OpenAiResponsesProvider::with_endpoint_headers_and_stream(
-                credential,
-                endpoint,
-                timeout_ms,
-                extra_headers,
-                true,
-                transport,
-            )
-            .and_then(|provider| provider.with_provider_id(provider_name))
-        }
-    }
+                let endpoint = base_url_override
+                    .filter(|endpoint| !endpoint.trim().is_empty())
+                    .unwrap_or(CHATGPT_RESPONSES_ENDPOINT);
+                let mut extra_headers = BTreeMap::new();
+                extra_headers.insert(CHATGPT_ACCOUNT_ID_HEADER.to_string(), account_id);
+                OpenAiResponsesProvider::with_endpoint_headers_and_stream(
+                    credential,
+                    endpoint,
+                    timeout_ms,
+                    extra_headers,
+                    true,
+                    transport,
+                )
+            }
+        },
+    }?;
+    provider.access_programs.clone_from(access_support);
+    provider.with_provider_id(provider_name)
 }
 
 /// Builds a DeepSeek Chat Completions provider from auth metadata.
@@ -2438,15 +2443,8 @@ impl<T: ProviderHttpTransport> ModelProvider for OpenAiResponsesProvider<T> {
             request,
             cache_namespace.as_deref(),
         );
-        let http_request = build_openai_responses_http_request_with_headers_and_cache_comparison(
-            request,
-            self.api_key.as_ref().map(|api_key| api_key.expose_secret()),
-            &self.endpoint,
-            &request_headers,
-            self.stream,
-            self.timeout_ms,
-            comparison_response_id.as_deref(),
-        )?;
+        let http_request =
+            self.responses_post(request, &request_headers, comparison_response_id.as_deref())?;
         let response = self.transport.send(&http_request)?;
         responses_wire::check_status("Responses", &response)?;
         self.capture_chatgpt_turn_state(request, &response.headers);
@@ -2719,15 +2717,7 @@ impl<T: AsyncProviderHttpTransport> AsyncModelProvider for OpenAiResponsesProvid
                 cache_namespace.as_deref(),
             );
             let http_request =
-                build_openai_responses_http_request_with_headers_and_cache_comparison(
-                    request,
-                    self.api_key.as_ref().map(|api_key| api_key.expose_secret()),
-                    &self.endpoint,
-                    &request_headers,
-                    self.stream,
-                    self.timeout_ms,
-                    comparison_response_id.as_deref(),
-                )?;
+                self.responses_post(request, &request_headers, comparison_response_id.as_deref())?;
             self.send_openai_responses_http_request_async(request, http_request, progress, None)
                 .await
                 .and_then(|(response, _)| response)
@@ -2754,15 +2744,7 @@ impl<T: AsyncProviderHttpTransport> AsyncModelProvider for OpenAiResponsesProvid
                 cache_namespace.as_deref(),
             );
             let http_request =
-                build_openai_responses_http_request_with_headers_and_cache_comparison(
-                    request,
-                    self.api_key.as_ref().map(|api_key| api_key.expose_secret()),
-                    &self.endpoint,
-                    &request_headers,
-                    self.stream,
-                    self.timeout_ms,
-                    comparison_response_id.as_deref(),
-                )?;
+                self.responses_post(request, &request_headers, comparison_response_id.as_deref())?;
             let final_wire_diagnostics = openai_final_wire_diagnostics(&http_request);
             let started_at = Instant::now();
             let mut usage_custody = observation
@@ -2862,8 +2844,6 @@ pub fn build_openai_responses_http_request_with_headers(
     .map_err(MezError::from)
 }
 
-/// Builds an OpenAI Responses request with an optional diagnostic-only cache
-/// comparison baseline.
 /// Custody that only reattaches a transport owner captured before the send.
 struct PreAuthorizedOwnerCustody {
     owner: std::sync::Mutex<Option<transport_custody::WireTransportOwner>>,
@@ -2887,25 +2867,28 @@ impl mez_inference::custody::WireCustody for PreAuthorizedOwnerCustody {
     }
 }
 
-fn build_openai_responses_http_request_with_headers_and_cache_comparison(
-    request: &ModelRequest,
-    api_key: Option<&str>,
-    endpoint: &str,
-    extra_headers: &BTreeMap<String, String>,
-    stream: bool,
-    timeout_ms: u64,
-    comparison_response_id: Option<&str>,
-) -> Result<ProviderHttpRequest> {
-    mez_inference::openai_responses::build_openai_responses_http_request_with_headers_and_cache_comparison(
-        request,
-        api_key,
-        endpoint,
-        extra_headers,
-        stream,
-        timeout_ms,
-        comparison_response_id,
-    )
-    .map_err(MezError::from)
+impl<T> OpenAiResponsesProvider<T> {
+    /// Share the same wire shape across synchronous, async and observed sends.
+    fn responses_post(
+        &self,
+        request: &ModelRequest,
+        headers: &BTreeMap<String, String>,
+        comparison_response_id: Option<&str>,
+    ) -> Result<ProviderHttpRequest> {
+        responses_wire::build_openai_responses_http_request_with_options(
+            request,
+            self.api_key.as_ref().map(|api_key| api_key.expose_secret()),
+            &self.endpoint,
+            headers,
+            self.stream,
+            self.timeout_ms,
+            responses_wire::ResponsesBodyOptions {
+                comparison_response_id,
+                access_programs: Some(&self.access_programs),
+            },
+        )
+        .map_err(MezError::from)
+    }
 }
 
 /// Runs the build openai models http request operation for this subsystem.

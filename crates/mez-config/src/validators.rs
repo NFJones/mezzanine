@@ -238,8 +238,57 @@ pub fn validate_external_editor_argv(
     }
 }
 
-/// Validates schema-v77 reusable provider-model metadata with value types and
-/// provider-local identity relationships intact.
+/// Read provider-scoped, non-secret program names without interpreting their
+/// values or allowing them to override unrelated request fields.
+pub fn provider_access_support(
+    provider_id: &str,
+    provider: &serde_json::Map<String, serde_json::Value>,
+) -> Result<std::collections::BTreeMap<String, String>, ConfigDiagnostic> {
+    let Some(value) = provider.get("access_support") else {
+        return Ok(Default::default());
+    };
+    let path = format!("providers.{provider_id}.access_support");
+    let kind = provider
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(provider_id);
+    let api = provider.get("api").and_then(serde_json::Value::as_str);
+    if kind != "openai"
+        || !matches!(
+            mez_agent::resolve_provider_api(kind, api),
+            Ok(mez_agent::ProviderApiCompatibility::OpenAiResponses)
+        )
+    {
+        return Err(ConfigDiagnostic {
+            path,
+            message: "access_support requires an OpenAI Responses provider".into(),
+        });
+    }
+    let entries = value.as_object().ok_or_else(|| ConfigDiagnostic {
+        path: path.clone(),
+        message: "access_support must be a table".into(),
+    })?;
+    let mut programs = std::collections::BTreeMap::new();
+    for (name, selection) in entries {
+        if !valid_provider_model_text(name) || provider_model_option_key_is_secret(name) {
+            return Err(ConfigDiagnostic {
+                path,
+                message: "access program names must be non-empty, printable and non-secret".into(),
+            });
+        }
+        let Some(selection) = selection.as_str().filter(|s| valid_provider_model_text(s)) else {
+            return Err(ConfigDiagnostic {
+                path: format!("{path}.{name}"),
+                message: "access program selections must be non-empty printable strings".into(),
+            });
+        };
+        programs.insert(name.clone(), selection.to_owned());
+    }
+    Ok(programs)
+}
+
+/// Validates provider settings and reusable provider-model metadata with value
+/// types and provider-local identity relationships intact.
 pub fn validate_provider_models_config(root: &serde_json::Value) -> Vec<ConfigDiagnostic> {
     let schema_version = root
         .get("version")
@@ -253,6 +302,9 @@ pub fn validate_provider_models_config(root: &serde_json::Value) -> Vec<ConfigDi
         let Some(provider) = provider.as_object() else {
             continue;
         };
+        if let Err(diagnostic) = provider_access_support(provider_id, provider) {
+            diagnostics.push(diagnostic);
+        }
         if provider.get("unknown_model_policy").is_some_and(|value| {
             value
                 .as_str()

@@ -1174,6 +1174,7 @@ impl RuntimeSessionService {
                                     default_models.first().cloned().unwrap_or_default(),
                                 ),
                                 options: BTreeMap::new(),
+                                access_support: Default::default(),
                                 unknown_model_policy: "conservative".to_string(),
                             },
                         );

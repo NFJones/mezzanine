@@ -6677,7 +6677,7 @@ The top-level configuration object MUST support the following keys:
 - `extensions`
 
 The `version` key MUST identify the configuration schema version. Mezzanine
-schema version 105 is the current implemented configuration schema version for this
+schema version 106 is the current implemented configuration schema version for this
 specification revision. Implementations MUST reject a configuration file whose
 declared schema version is greater than the newest schema version understood by
 the binary.
@@ -6697,6 +6697,9 @@ migration MUST NOT materialize a choice or normalize invalid authored values.
 
 The `104 -> 105` migration MUST advance the version without changing authored
 settings. An omitted `agents.maap_repair_attempt_limit` MUST inherit `5`.
+
+The `105 -> 106` migration MUST advance only the version, preserving authored
+settings without adding a `providers.<name>.access_support` table.
 
 The `91 -> 92` migration MUST remove every authored
 `frames.window.pills.<name>.style` leaf while preserving all other window-pill
@@ -9426,6 +9429,13 @@ When `providers.openai.options.organization_id` or
 documented `OpenAI-Organization` and `OpenAI-Project` headers on direct OpenAI
 API-key requests. These options MUST NOT be sent to ChatGPT browser/device
 credential backends.
+For `kind = "openai"` with the Responses API, the optional provider-scoped
+`providers.<name>.access_support` table maps non-secret, non-empty printable
+program names to non-empty printable strings. Other provider kinds and APIs
+MUST reject this setting. Responses POST bodies MUST include the non-empty
+map unchanged as the top-level `access_programs` object. Missing or empty
+tables MUST omit the field. Selections MUST NOT be placed in headers or model
+catalog requests or inherited by other providers sharing an auth profile.
 OpenAI Responses requests SHOULD include a stable, non-secret
 `prompt_cache_key` derived from Mezzanine's prompt profile, provider, lineage,
 agent session UUID, typed workload purpose, privacy-safe workload partition,

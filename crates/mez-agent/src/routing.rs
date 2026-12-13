@@ -184,6 +184,8 @@ pub struct ProviderConfig {
     pub default_model: Option<String>,
     /// Secret-free provider options used by request policy.
     pub options: BTreeMap<String, String>,
+    /// OpenAI Responses program selections, independent of model overrides.
+    pub access_support: BTreeMap<String, String>,
     /// Unknown-model capability policy: "conservative" or "api-default".
     pub unknown_model_policy: String,
 }

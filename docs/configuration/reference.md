@@ -65,7 +65,7 @@ copy/replace examples such as command-rule arrays, or provider catalog fields
 that are materialized only after authentication; they are not activation
 markers.
 
-The current config schema version is `105`. On launch, Mezzanine migrates an
+The current config schema version is `106`. On launch, Mezzanine migrates an
 older supported primary user config to the current schema before validation,
 backfilling missing defaults, rewriting renamed settings, and removing settings
 that no longer exist. Config files declaring a schema version newer than the
@@ -195,7 +195,7 @@ shown.
 
 | Field | Type | Default declaration | Description |
 | --- | --- | --- | --- |
-| `version` | integer | `105` | Config schema version. Do not change this. |
+| `version` | integer | `106` | Config schema version. Do not change this. |
 | `host` | table | see below | Disabled-by-default persistent host, recovery, and durable-lease policy. |
 | `runtime` | table | see below | Process runtime settings. |
 | `terminal` | table | see below | Terminal compatibility and presentation. |
@@ -1025,6 +1025,21 @@ rewrite YAML or JSON primary configurations.
 | `providers.anthropic.options.default_max_tokens` | integer | omitted | Fallback Anthropic `max_tokens` budget when the selected model profile omits `max_output_tokens`; `max_tokens` is accepted as an alias. |
 | `providers.openai.options.organization_id` | string | omitted | Optional OpenAI organization header for API-key requests. |
 | `providers.openai.options.project_id` | string | omitted | Optional OpenAI project header for API-key requests. |
+| `providers.<name>.access_support` | table of strings | omitted | OpenAI Responses only. Non-secret program selections sent as `access_programs` in the JSON body. |
+
+To select programs for an existing OpenAI Responses provider, add a table
+to `config.toml`, replacing `openai` with the provider's configured name:
+
+```toml
+[providers.openai.access_support]
+cyber = "daybreak_blue"
+```
+
+Use one entry per program. Names and values must be non-empty printable
+strings. Mez sends them on all Responses requests for that provider, including
+streaming requests and requests to a custom base URL. An empty or omitted table
+sends no `access_programs` field. This does not grant account access; the
+service decides which selections are supported. Do not put credentials here.
 
 Each `providers.<name>.models.<entry>` record requires `id` and may define
 `display_name`, `aliases`, `context_window_tokens`, `max_input_tokens`,

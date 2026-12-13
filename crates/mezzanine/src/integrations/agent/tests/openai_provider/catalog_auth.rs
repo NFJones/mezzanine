@@ -53,6 +53,8 @@ fn openai_provider_can_be_constructed_from_auth_store_secret_reference() {
 
     assert_eq!(response.raw_text, "ok");
     let sent = provider.transport.requests.borrow();
+    let body: serde_json::Value = serde_json::from_str(&sent[0].body).unwrap();
+    assert!(body.get("access_programs").is_none());
     assert_eq!(
         sent[0].headers.get("Authorization").map(String::as_str),
         Some("Bearer sk-provider-test")
@@ -109,11 +111,27 @@ fn openai_provider_uses_explicit_shared_auth_profile() {
         },
     };
 
+    let config = mez_config::parse_config_json_value(
+        mez_config::ConfigFormat::Toml,
+        r#"[providers.echo]
+kind = "openai"
+[providers.echo.access_support]
+cyber = "daybreak_blue"
+other = "custom"
+[providers.second]
+kind = "openai"
+access_support = {}"#,
+    )
+    .unwrap();
+    let echo =
+        crate::runtime::runtime_provider_config_from_config("echo", &config["providers"]["echo"])
+            .unwrap();
     let provider = openai_responses_provider_from_auth_store_with_provider_options(
         &credential_source,
-        "echo",
+        &echo.provider_id,
         None,
-        &std::collections::BTreeMap::new(),
+        &echo.options,
+        &echo.access_support,
         120_000,
         transport,
     )
@@ -121,13 +139,47 @@ fn openai_provider_uses_explicit_shared_auth_profile() {
     let response = provider.send_request(&request).unwrap();
 
     assert_eq!(response.provider, "echo");
+    let sent = provider.transport.requests.borrow();
+    let body: serde_json::Value = serde_json::from_str(&sent[0].body).unwrap();
     assert_eq!(
-        provider.transport.requests.borrow()[0]
+        body["access_programs"],
+        serde_json::json!({"cyber":"daybreak_blue", "other":"custom"})
+    );
+    assert!(body.get("access_support").is_none());
+    assert!(
+        !sent[0]
             .headers
-            .get("Authorization")
-            .map(String::as_str),
+            .values()
+            .any(|value| value.contains("daybreak_blue"))
+    );
+    assert_eq!(
+        sent[0].headers.get("Authorization").map(String::as_str),
         Some("Bearer sk-shared-profile")
     );
+    drop(sent);
+
+    // Reusing the credential source must not share program selections.
+    let second = crate::runtime::runtime_provider_config_from_config(
+        "second",
+        &config["providers"]["second"],
+    )
+    .unwrap();
+    let provider = openai_responses_provider_from_auth_store_with_provider_options(
+        &credential_source,
+        &second.provider_id,
+        None,
+        &second.options,
+        &second.access_support,
+        120_000,
+        provider.transport,
+    )
+    .unwrap();
+    let mut request = request;
+    request.provider = second.provider_id;
+    provider.send_request(&request).unwrap();
+    let sent = provider.transport.requests.borrow();
+    let body: serde_json::Value = serde_json::from_str(&sent[1].body).unwrap();
+    assert!(body.get("access_programs").is_none());
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -199,6 +251,7 @@ fn openai_provider_uses_shared_chatgpt_auth_profile() {
         "echo",
         None,
         &std::collections::BTreeMap::new(),
+        &std::collections::BTreeMap::from([("stream_test".into(), "selection".into())]),
         120_000,
         transport,
     )
@@ -208,6 +261,9 @@ fn openai_provider_uses_shared_chatgpt_auth_profile() {
     assert_eq!(response.provider, "echo");
     let sent = provider.transport.requests.borrow();
     assert_eq!(sent[0].url, CHATGPT_RESPONSES_ENDPOINT);
+    let body: serde_json::Value = serde_json::from_str(&sent[0].body).unwrap();
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["access_programs"]["stream_test"], "selection");
     assert_eq!(
         sent[0]
             .headers
@@ -918,10 +974,12 @@ fn openai_provider_model_catalog_uses_documented_accounting_headers() {
                 .to_string(),
         },
     };
-    let provider = openai_provider_from_auth_store_with_provider_options(
+    let provider = openai_responses_provider_from_auth_store_with_provider_options(
         &auth_store,
+        "openai",
         Some("https://api.openai.com/v1"),
         &provider_options,
+        &std::collections::BTreeMap::from([("test".into(), "post_only".into())]),
         120_000,
         transport,
     )
@@ -932,6 +990,13 @@ fn openai_provider_model_catalog_uses_documented_accounting_headers() {
     assert_eq!(catalog.models[0].id, "gpt-routed");
     let sent = provider.transport.requests.borrow();
     assert_eq!(sent[0].url, OPENAI_MODELS_ENDPOINT);
+    assert!(sent[0].body.is_empty());
+    assert!(
+        !sent[0]
+            .headers
+            .values()
+            .any(|value| value.contains("post_only"))
+    );
     assert_eq!(
         sent[0]
             .headers
@@ -1021,6 +1086,7 @@ fn openai_responses_compatible_provider_omits_auth_when_metadata_is_absent() {
         "lmstudio",
         Some("http://localhost:1234/v1"),
         &std::collections::BTreeMap::new(),
+        &std::collections::BTreeMap::new(),
         120_000,
         transport,
     )
@@ -1095,6 +1161,7 @@ fn openai_responses_compatible_provider_sends_required_tool_choice() {
         "lmstudio",
         Some("http://localhost:1234/v1"),
         &profile.provider_options,
+        &std::collections::BTreeMap::new(),
         120_000,
         FakeProviderHttpTransport {
             requests: RefCell::new(Vec::new()),

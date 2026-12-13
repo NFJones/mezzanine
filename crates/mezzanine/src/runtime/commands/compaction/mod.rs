@@ -515,6 +515,7 @@ impl RuntimeSessionService {
                     &task.model_profile.provider,
                     endpoint_override,
                     &provider_options,
+                    &provider_config.access_support,
                     DEFAULT_PROVIDER_TIMEOUT_MS,
                     ReqwestProviderHttpTransport,
                 )

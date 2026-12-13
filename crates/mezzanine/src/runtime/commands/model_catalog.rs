@@ -434,6 +434,7 @@ impl RuntimeSessionService {
                     provider_id,
                     endpoint_override,
                     &provider_config.options,
+                    &provider_config.access_support,
                     DEFAULT_PROVIDER_TIMEOUT_MS,
                     ReqwestProviderHttpTransport,
                 )
@@ -567,6 +568,7 @@ pub(crate) async fn fetch_raw_provider_model_catalog(
                     &provider_config.provider_id,
                     endpoint_override,
                     &provider_config.options,
+                    &provider_config.access_support,
                     DEFAULT_PROVIDER_TIMEOUT_MS,
                     ReqwestProviderHttpTransport,
                 )
@@ -1289,6 +1291,7 @@ mod tests {
             models: vec![mez_agent::ProviderModelConfig::named("claude-fable-5")],
             default_model: Some("claude-fable-5".to_string()),
             options: BTreeMap::from([("reasoning_effort".to_string(), "high".to_string())]),
+            access_support: Default::default(),
             unknown_model_policy: "conservative".to_string(),
         };
 

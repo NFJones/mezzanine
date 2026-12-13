@@ -649,6 +649,7 @@ impl RuntimeSessionService {
                         provider_name,
                         endpoint_override,
                         &provider_options,
+                        &provider_config.access_support,
                         DEFAULT_PROVIDER_TIMEOUT_MS,
                         ReqwestProviderHttpTransport,
                     )

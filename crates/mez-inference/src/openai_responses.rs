@@ -126,26 +126,35 @@ pub fn build_openai_responses_http_request_with_headers(
     stream: bool,
     timeout_ms: u64,
 ) -> Result<ProviderHttpRequest> {
-    build_openai_responses_http_request_with_headers_and_cache_comparison(
+    build_openai_responses_http_request_with_options(
         request,
         api_key,
         endpoint,
         extra_headers,
         stream,
         timeout_ms,
-        None,
+        ResponsesBodyOptions::default(),
     )
 }
 
-/// Builds an OpenAI Responses request with an optional cache comparison.
-pub fn build_openai_responses_http_request_with_headers_and_cache_comparison(
+/// Additional body fields owned by the provider, not the model or prompt.
+#[derive(Default)]
+pub struct ResponsesBodyOptions<'a> {
+    /// Optional diagnostic cache baseline for this request.
+    pub comparison_response_id: Option<&'a str>,
+    /// Non-secret program selections for this provider only.
+    pub access_programs: Option<&'a BTreeMap<String, String>>,
+}
+
+/// Builds a Responses POST with provider-specific body options.
+pub fn build_openai_responses_http_request_with_options(
     request: &mez_agent::ModelRequest,
     api_key: Option<&str>,
     endpoint: &str,
     extra_headers: &BTreeMap<String, String>,
     stream: bool,
     timeout_ms: u64,
-    comparison_response_id: Option<&str>,
+    options: ResponsesBodyOptions<'_>,
 ) -> Result<ProviderHttpRequest> {
     if let Some(api_key) = api_key {
         validate_non_empty("OpenAI provider bearer credential", api_key)?;
@@ -165,7 +174,7 @@ pub fn build_openai_responses_http_request_with_headers_and_cache_comparison(
         &openai_responses_request_body_with_stream_and_cache_comparison(
             request,
             stream,
-            comparison_response_id,
+            options.comparison_response_id,
         )?,
     )
     .map_err(|error| {
@@ -173,6 +182,9 @@ pub fn build_openai_responses_http_request_with_headers_and_cache_comparison(
             "OpenAI Responses request body was not JSON: {error}"
         ))
     })?;
+    if let Some(programs) = options.access_programs.filter(|map| !map.is_empty()) {
+        body["access_programs"] = serde_json::json!(programs);
+    }
     if extra_headers
         .keys()
         .any(|name| name.eq_ignore_ascii_case(CHATGPT_ACCOUNT_ID_HEADER))

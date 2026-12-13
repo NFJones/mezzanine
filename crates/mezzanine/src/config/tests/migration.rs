@@ -3902,7 +3902,7 @@ fn schema_105_preserves_maap_repair_attempt_limit() {
             let migrated = migrate_config_text(format, text).unwrap();
             let root = parse_config_json_value(format, &migrated.text).unwrap();
             assert_eq!(migrated.from_version, 104);
-            assert_eq!(root["version"], 105);
+            assert_eq!(root["version"], CURRENT_CONFIG_SCHEMA_VERSION);
             assert_eq!(
                 root.pointer("/agents/maap_repair_attempt_limit"),
                 expected.as_ref()

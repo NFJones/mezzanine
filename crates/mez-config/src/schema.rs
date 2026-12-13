@@ -313,7 +313,7 @@ pub fn config_change_setting_path_description() -> String {
         AGENT_KEYS.join(", "),
         AGENT_AUTO_SIZING_KEYS.join(", "),
         config_keys_except(MODEL_PROFILE_KEYS, &["provider_options"]),
-        config_keys_except(PROVIDER_KEYS, &["options", "models"]),
+        config_keys_except(PROVIDER_KEYS, &["options", "models", "access_support"]),
         config_keys_except(SUBAGENT_PROFILE_KEYS, &["shell_env"]),
         PERSONALITY_PROFILE_KEYS.join(", "),
         config_keys_except(
@@ -780,6 +780,7 @@ pub const PROVIDER_KEYS: &[&str] = &[
     "models",
     "default_model",
     "options",
+    "access_support",
     "unknown_model_policy",
 ];
 

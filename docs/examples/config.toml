@@ -32,7 +32,7 @@
 # `mez auth search login` is local-only and never adds provider/profile defaults.
 # Search credentials belong in their separate auth store, not this config file.
 # Schema version used for migrations. Change only through a supported migration.
-version = 105
+version = 106
 
 # Model-selected skills remain default-off when policy is absent. Explicit false
 # is a global veto; omission permits individual document/operator opt-ins.

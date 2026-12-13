@@ -1168,6 +1168,7 @@ mod tests {
             models: vec![crate::ProviderModelConfig::named("deepseek-v4-pro")],
             default_model: Some("deepseek-v4-pro".to_string()),
             options,
+            access_support: Default::default(),
             unknown_model_policy: "conservative".to_string(),
         };
         let profile = ModelProfile {

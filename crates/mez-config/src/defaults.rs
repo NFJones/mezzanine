@@ -158,7 +158,7 @@ pub const DEFAULT_CONFIG_TOML: &str = r##"# Mezzanine default configuration.
 # Provider connections, model profiles, and provider presets are intentionally
 # absent from first-launch output; `mez auth login` adds those after login.
 # Schema version used for migrations. Change only through a supported migration.
-version = 105
+version = 106
 
 # Model-selected skills remain default-off when policy is absent. Explicit false
 # is a global veto; omission permits individual document/operator opt-ins.
@@ -771,6 +771,7 @@ id = "gpt-5.4-mini"
 context_window_tokens = 400000
 reasoning_levels = ["low", "medium", "high", "xhigh"]
 
+# Optional `access_support` table: non-secret program selections for Responses requests.
 [providers.openai.options]
 # Optional documented OpenAI routing headers for multi-organization/project API keys.
 #? organization_id = "org_..."

@@ -55,6 +55,49 @@ fn hook_identifier_limit_counts_decoded_utf8_bytes_in_all_formats() {
     }
 }
 
+#[test]
+fn access_support_validates_provider_and_non_secret_string_entries() {
+    use crate::{ConfigFormat, ConfigScope, document::validate_config_text};
+    for (settings, valid) in [
+        ("access_support = {}", true),
+        ("access_support = { alpha = 'one', beta = 'two' }", true),
+        ("access_support = 'one'", false),
+        ("access_support = { alpha = false }", false),
+        ("access_support = { alpha = '  ' }", false),
+        ("access_support = { ' ' = 'one' }", false),
+        ("access_support = { api_key = 'one' }", false),
+        ("access_support = { alpha = { nested = 'one' } }", false),
+        (
+            "api = 'openai-chat-completions'\naccess_support.alpha = 'one'",
+            false,
+        ),
+    ] {
+        let text = format!("[providers.work]\nkind = 'openai'\n{settings}\n");
+        let result =
+            validate_config_text(ConfigFormat::Toml, &text, ConfigScope::Primary, |_| true);
+        assert_eq!(result.valid, valid, "{text}: {:?}", result.diagnostics);
+    }
+    let result = validate_config_text(
+        ConfigFormat::Toml,
+        "[providers.anthropic.access_support]\nalpha = 'one'\n",
+        ConfigScope::Primary,
+        |_| true,
+    );
+    assert!(!result.valid);
+}
+
+#[test]
+fn access_support_migration_keeps_authored_entries_and_omissions() {
+    let text = "version = 105\n[providers.openai.access_support]\nalpha = 'one'\n[providers.other]\nkind = 'openai'\n";
+    let migrated =
+        crate::migration::migrate_config_text(crate::ConfigFormat::Toml, text, 600).unwrap();
+    assert_eq!(migrated.from_version, 105);
+    assert_eq!(
+        migrated.text,
+        text.replacen("105", &crate::CURRENT_CONFIG_SCHEMA_VERSION.to_string(), 1)
+    );
+}
+
 /// A v104 document migrates to the current schema inside the leaf, and a
 /// second run is a no-op that reports no change.
 #[test]
@@ -66,7 +109,10 @@ fn versioned_text_migration_reaches_current_schema_and_is_idempotent() {
     assert_eq!(migrated.from_version, 104);
     assert_eq!(migrated.to_version, crate::CURRENT_CONFIG_SCHEMA_VERSION);
     assert!(migrated.changed);
-    assert!(migrated.text.contains("version = 105"));
+    assert!(migrated.text.contains(&format!(
+        "version = {}",
+        crate::CURRENT_CONFIG_SCHEMA_VERSION
+    )));
 
     let repeat =
         crate::migration::migrate_config_text(crate::ConfigFormat::Toml, &migrated.text, 600)

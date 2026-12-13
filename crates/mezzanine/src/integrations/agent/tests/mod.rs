@@ -24,9 +24,7 @@ use super::provider::{
     build_deepseek_chat_completions_http_request,
     deepseek_chat_completions_provider_from_auth_store_with_provider_options,
     openai_compatible_provider_from_auth_store_with_provider_options,
-    openai_provider_from_auth_store_with_options,
-    openai_provider_from_auth_store_with_provider_options,
-    openai_provider_from_auth_store_with_transport,
+    openai_provider_from_auth_store_with_options, openai_provider_from_auth_store_with_transport,
     openai_responses_provider_from_auth_store_with_provider_options,
 };
 use super::slash::{
