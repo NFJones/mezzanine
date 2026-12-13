@@ -710,20 +710,34 @@ impl AgentTranscriptStore {
 
     /// Enumerates paths only, without claiming any conversation's receipt content.
     fn append_receipt_paths(&self) -> Result<Vec<PathBuf>> {
-        self.append_receipt_inventory(None).map(|(_, paths)| paths)
+        self.append_receipt_inventory(None, None)
+            .map(|(_, paths)| paths)
     }
 
     /// Captures names under an open directory, without opening unrelated files.
+    /// Live admission resolves the directory relative to its retained root.
     fn append_receipt_inventory(
         &self,
         _conversation_id: Option<&str>,
+        root: Option<&fs::File>,
     ) -> Result<(Option<fs::File>, Vec<PathBuf>)> {
         let path = self.append_receipt_directory();
-        let directory = match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(&path)
-        {
+        let opened = if let Some(root) = root {
+            openat(
+                root,
+                ".append-receipts",
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map(fs::File::from)
+            .map_err(std::io::Error::from)
+        } else {
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(&path)
+        };
+        let directory = match opened {
             Ok(directory) => directory,
             Err(error) if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
                 return Err(TranscriptStoreError::invalid_state(
@@ -955,7 +969,7 @@ impl AgentTranscriptStore {
         &self,
         conversation_id: &str,
     ) -> Result<()> {
-        let (directory, paths) = self.append_receipt_inventory(Some(conversation_id))?;
+        let (directory, paths) = self.append_receipt_inventory(Some(conversation_id), None)?;
         self.read_append_admission_receipts_locked(conversation_id, directory.as_ref(), paths)
             .map(|_| ())
     }
@@ -1224,7 +1238,7 @@ impl AgentTranscriptStore {
         };
         let entries = batch.entries();
         let (inventory_directory, paths) =
-            self.append_receipt_inventory(Some(&receipt.conversation_id))?;
+            self.append_receipt_inventory(Some(&receipt.conversation_id), Some(&root))?;
         check_payload_owner()?;
         if let Some((path, _)) = &payload {
             // Check the placement family before SQLite can consume a journal.
