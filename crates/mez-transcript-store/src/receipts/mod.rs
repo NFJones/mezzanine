@@ -550,6 +550,7 @@ fn open_selected_receipt(path: &Path, directory: Option<&fs::File>) -> Result<fs
 /// file open prevents inode reuse; it does not make name checks and unlink
 /// atomic against out-of-band changes.
 pub(super) struct AdmittedAppendReceipt {
+    root: fs::File,
     directory: fs::File,
     file: fs::File,
     extension: Option<crate::store::ValidatedRawExtension>,
@@ -1323,6 +1324,7 @@ impl AgentTranscriptStore {
                         self.sync_existing_append_receipt(batch, existing, directory, &root)?;
                     check_payload_owner()?;
                     return Ok(AdmittedAppendReceipt {
+                        root,
                         directory: directory.try_clone()?,
                         file,
                         extension,
@@ -1447,6 +1449,7 @@ impl AgentTranscriptStore {
             ));
         }
         Ok(AdmittedAppendReceipt {
+            root,
             directory,
             file,
             extension,
@@ -1753,7 +1756,7 @@ impl AgentTranscriptStore {
         self.settle_append_receipt_in_directory(batch, receipt, lease, source, &directory, None)
     }
 
-    /// Live settlement uses the admitted directory and file; standalone
+    /// Live settlement uses the admitted root, directory and file; standalone
     /// recovery may instead qualify the currently selected receipt or prove
     /// that the exact batch has already settled.
     fn settle_append_receipt_in_directory(
@@ -1763,10 +1766,16 @@ impl AgentTranscriptStore {
         lease: &fs::File,
         source: Option<&ordinary_accounting::ReconciledOrdinaryAppend>,
         directory: &fs::File,
-        admitted_file: Option<&fs::File>,
+        admitted: Option<&AdmittedAppendReceipt>,
     ) -> Result<()> {
         let directory_path = &self.append_receipt_directory();
-        check_receipt_directory_selection(directory_path, directory)?;
+        let check_directory = || {
+            if let Some(admitted) = admitted {
+                self.check_append_receipt_root(&admitted.root)?;
+            }
+            check_receipt_directory_selection(directory_path, directory)
+        };
+        check_directory()?;
         let name = receipt.filename();
         let changed =
             || TranscriptStoreError::conflict("transcript receipt file changed during settlement");
@@ -1779,15 +1788,15 @@ impl AgentTranscriptStore {
                     "transcript receipt is not a regular file",
                 ));
             }
-            Err(rustix::io::Errno::NOENT) if admitted_file.is_some() => return Err(changed()),
+            Err(rustix::io::Errno::NOENT) if admitted.is_some() => return Err(changed()),
             Err(rustix::io::Errno::NOENT) => {
                 self.verify_settling_append_receipt(batch, source, false)?;
-                return check_receipt_directory_selection(directory_path, directory);
+                return check_directory();
             }
             Err(error) => return Err(std::io::Error::from(error).into()),
         };
-        if let Some(admitted) = admitted_file {
-            let admitted = fstat(admitted).map_err(std::io::Error::from)?;
+        if let Some(admitted) = admitted {
+            let admitted = fstat(&admitted.file).map_err(std::io::Error::from)?;
             if (inspected.st_dev, inspected.st_ino) != (admitted.st_dev, admitted.st_ino) {
                 return Err(changed());
             }
@@ -1856,8 +1865,9 @@ impl AgentTranscriptStore {
         if batch.row_accounting().is_some() {
             self.check_acquired_conversation_lock(&receipt.conversation_id, lease)?;
         }
+        check_directory()?;
         self.verify_settling_append_receipt(batch, source, true)?;
-        check_receipt_directory_selection(directory_path, directory)?;
+        check_directory()?;
         let selected = statat(directory, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
             .map_err(std::io::Error::from)?;
         if (selected.st_dev, selected.st_ino) != (opened.st_dev, opened.st_ino) {
@@ -1870,7 +1880,7 @@ impl AgentTranscriptStore {
         }
         unlinkat(directory, name.as_str(), AtFlags::empty()).map_err(std::io::Error::from)?;
         directory.sync_all()?;
-        check_receipt_directory_selection(directory_path, directory)?;
+        check_directory()?;
         Ok(())
     }
 

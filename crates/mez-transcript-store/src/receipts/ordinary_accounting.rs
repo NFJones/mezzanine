@@ -491,11 +491,11 @@ impl AgentTranscriptStore {
             self.acquire_ordinary_transcript_lock(batch.conversation_id())?;
         let recovered =
             |error: TranscriptStoreError| error.after_prior_history_recovery(recovered_history);
-        let admitted = self
+        let mut admitted = self
             .accept_prepared_transcript_receipt_locked(batch, &receipt, &lease, true)
             .map_err(|error| recovered(error.at_ordinary_append_stage(Stage::ReceiptAdmission)))?;
         let (bytes, source) = self
-            .reconcile_ordinary_accounting_locked(batch, &lease, admitted.extension)
+            .reconcile_ordinary_accounting_locked(batch, &lease, admitted.extension.take())
             .map_err(recovered)?;
         self.settle_append_receipt_in_directory(
             batch,
@@ -503,7 +503,7 @@ impl AgentTranscriptStore {
             &lease,
             Some(&source),
             &admitted.directory,
-            Some(&admitted.file),
+            Some(&admitted),
         )
         .map_err(|error| recovered(error.at_ordinary_append_stage(Stage::ReceiptSettlement)))?;
         Ok(bytes)

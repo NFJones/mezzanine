@@ -2890,6 +2890,17 @@ fn accounted_receipt_admission_refuses_replaced_inventory_directory() {
 /// durability owner of an admission that started before the move.
 #[test]
 fn accounted_receipt_admission_refuses_changed_store_root() {
+    refuse_changed_store_root(false);
+}
+
+/// Live settlement still owes the original receipt if its store root changes
+/// after RAW and placement have been synced.
+#[test]
+fn accounted_receipt_settlement_refuses_changed_store_root() {
+    refuse_changed_store_root(true);
+}
+
+fn refuse_changed_store_root(settling: bool) {
     let workspace = temp_root("receipt-root-selection");
     let root = workspace.join("store");
     let old_root = workspace.join("original");
@@ -2897,25 +2908,48 @@ fn accounted_receipt_admission_refuses_changed_store_root() {
     let row = entry("conversation-a", 1, TranscriptRole::User);
     let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
     fs::create_dir_all(root.join(".append-receipts")).unwrap();
+    let original_receipt = settling.then(|| {
+        store.accept_transcript_append_receipt(&batch, 1).unwrap();
+        let path = fs::read_dir(root.join(".append-receipts"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let bytes = fs::read(&path).unwrap();
+        (path, bytes)
+    });
 
     let (observed, entered) = mpsc::channel();
     let (release, resume) = mpsc::channel();
-    store.gate_conversation_receipt_enumeration_for_tests(
-        batch.conversation_id(),
-        observed,
-        resume,
-    );
+    if settling {
+        *store.receipt_settlement_scan_barrier.lock().unwrap() =
+            Some(crate::types::ArchiveRecoveryReadBarrier { observed, resume });
+    } else {
+        store.gate_conversation_receipt_enumeration_for_tests(
+            batch.conversation_id(),
+            observed,
+            resume,
+        );
+    }
     let worker = thread::spawn({
         let store = store.clone();
         let batch = batch.clone();
-        move || store.accept_transcript_append_receipt(&batch, 1)
+        move || {
+            if settling {
+                store.commit_accounted_transcript_batch(&batch, 1).map(drop)
+            } else {
+                store.accept_transcript_append_receipt(&batch, 1)
+            }
+        }
     });
     let reached = entered.recv_timeout(Duration::from_secs(5));
     let moved = reached.is_ok().then(|| -> std::io::Result<()> {
         fs::rename(&root, &old_root)?;
         fs::create_dir(&root)?;
-        for child in [".append-receipts", ".conversation-locks"] {
-            fs::rename(old_root.join(child), root.join(child))?;
+        for child in fs::read_dir(&old_root)? {
+            let child = child?;
+            fs::rename(child.path(), root.join(child.file_name()))?;
         }
         Ok(())
     });
@@ -2926,11 +2960,16 @@ fn accounted_receipt_admission_refuses_changed_store_root() {
     released.unwrap();
 
     let published = fs::read_dir(root.join(".append-receipts")).unwrap().count();
-    for child in [".append-receipts", ".conversation-locks"] {
-        fs::rename(root.join(child), old_root.join(child)).unwrap();
+    let retained = original_receipt.map(|(path, bytes)| (fs::read(path), bytes));
+    let raw = store.transcript_path(batch.conversation_id()).unwrap();
+    let before = settling.then(|| fs::read(&raw).unwrap());
+    for child in fs::read_dir(&root).unwrap() {
+        let child = child.unwrap();
+        fs::rename(child.path(), old_root.join(child.file_name())).unwrap();
     }
     fs::rename(&old_root, &root).unwrap();
     let recovered = store.commit_accounted_transcript_batch(&batch, 1);
+    let after = fs::read(&raw);
     let rows = store.inspect(batch.conversation_id());
     let remaining = store.pending_append_receipts();
     fs::remove_dir_all(workspace).unwrap();
@@ -2939,8 +2978,15 @@ fn accounted_receipt_admission_refuses_changed_store_root() {
         admission.unwrap_err().kind(),
         crate::TranscriptStoreErrorKind::Conflict
     );
-    assert_eq!(published, 0);
-    assert!(recovered.unwrap() > 0);
+    if let Some((actual, expected)) = retained {
+        assert_eq!(published, 1);
+        assert_eq!(actual.unwrap(), expected);
+        assert_eq!(recovered.unwrap(), 0);
+        assert_eq!(after.unwrap(), before.unwrap());
+    } else {
+        assert_eq!(published, 0);
+        assert!(recovered.unwrap() > 0);
+    }
     assert_eq!(rows.unwrap(), vec![row]);
     assert!(remaining.unwrap().is_empty());
 }
