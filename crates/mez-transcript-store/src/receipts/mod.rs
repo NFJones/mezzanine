@@ -1173,6 +1173,12 @@ impl AgentTranscriptStore {
         lease: &fs::File,
         capture_extension: bool,
     ) -> Result<AdmittedAppendReceipt> {
+        // Keep the durability parent chosen before inventory. Follow a configured
+        // root symlink as before, but don't switch roots during admission.
+        let root = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY)
+            .open(&self.root)?;
         let payload = if batch.row_accounting().is_some() {
             self.check_ordinary_transcript_destination(&receipt.conversation_id)?;
             let path = self.root.join(&receipt.conversation_id);
@@ -1193,6 +1199,7 @@ impl AgentTranscriptStore {
         // detects a changed owner at each boundary, but does not pin the
         // namespace or bind SQLite's later pathname-based I/O.
         let check_payload_owner = || -> Result<()> {
+            self.check_append_receipt_root(&root)?;
             let Some((path, selected)) = &payload else {
                 return Ok(());
             };
@@ -1312,7 +1319,8 @@ impl AgentTranscriptStore {
                         )
                     })?;
                     check_payload_owner()?;
-                    let file = self.sync_existing_append_receipt(batch, existing, directory)?;
+                    let file =
+                        self.sync_existing_append_receipt(batch, existing, directory, &root)?;
                     check_payload_owner()?;
                     return Ok(AdmittedAppendReceipt {
                         directory: directory.try_clone()?,
@@ -1348,15 +1356,13 @@ impl AgentTranscriptStore {
             pending.iter().flat_map(|(_, _, rows)| rows).chain(entries),
         )?;
         let directory_path = self.append_receipt_directory();
-        let root = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY)
-            .open(&self.root)?;
+        check_payload_owner()?;
         let directory = if let Some(original) = inventory_directory {
             original.try_clone()?
         } else {
             self.provision_append_receipt_directory(&root)?
         };
+        check_payload_owner()?;
         check_receipt_directory_selection(&directory_path, &directory)?;
         directory.set_permissions(fs::Permissions::from_mode(0o700))?;
         let name = receipt.filename();
@@ -1447,6 +1453,22 @@ impl AgentTranscriptStore {
         })
     }
 
+    /// Checks the configured root against the retained durability descriptor.
+    /// This observes selection, not a lease on the configured path.
+    fn check_append_receipt_root(&self, root: &fs::File) -> Result<()> {
+        let changed = || TranscriptStoreError::conflict("transcript receipt store root changed");
+        let named = match fs::metadata(&self.root) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(changed()),
+            Err(error) => return Err(error.into()),
+        };
+        let opened = root.metadata()?;
+        if !named.is_dir() || (named.dev(), named.ino()) != (opened.dev(), opened.ino()) {
+            return Err(changed());
+        }
+        Ok(())
+    }
+
     /// Requalifies the retained payload before repairing mode and durability.
     /// The inventory routes this lookup but does not authorize pathname writes.
     fn sync_existing_append_receipt(
@@ -1454,11 +1476,8 @@ impl AgentTranscriptStore {
         batch: &TranscriptAppendBatch,
         expected: &AppendReceipt,
         directory: &fs::File,
+        root: &fs::File,
     ) -> Result<fs::File> {
-        let root = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY)
-            .open(&self.root)?;
         let directory_path = self.append_receipt_directory();
         check_receipt_directory_selection(&directory_path, directory)?;
         let name = expected.filename();
@@ -1508,6 +1527,7 @@ impl AgentTranscriptStore {
             return Err(changed());
         }
         let check_selection = || -> Result<()> {
+            self.check_append_receipt_root(root)?;
             check_receipt_directory_selection(&directory_path, directory)?;
             if !same_entry(inspect()?) {
                 return Err(changed());

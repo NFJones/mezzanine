@@ -2885,6 +2885,66 @@ fn accounted_receipt_admission_refuses_replaced_inventory_directory() {
     );
 }
 
+/// The receipt directory and lock can still identify the original children
+/// after they move to a different root. That does not make the new root the
+/// durability owner of an admission that started before the move.
+#[test]
+fn accounted_receipt_admission_refuses_changed_store_root() {
+    let workspace = temp_root("receipt-root-selection");
+    let root = workspace.join("store");
+    let old_root = workspace.join("original");
+    let store = AgentTranscriptStore::new(&root);
+    let row = entry("conversation-a", 1, TranscriptRole::User);
+    let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+    fs::create_dir_all(root.join(".append-receipts")).unwrap();
+
+    let (observed, entered) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    store.gate_conversation_receipt_enumeration_for_tests(
+        batch.conversation_id(),
+        observed,
+        resume,
+    );
+    let worker = thread::spawn({
+        let store = store.clone();
+        let batch = batch.clone();
+        move || store.accept_transcript_append_receipt(&batch, 1)
+    });
+    let reached = entered.recv_timeout(Duration::from_secs(5));
+    let moved = reached.is_ok().then(|| -> std::io::Result<()> {
+        fs::rename(&root, &old_root)?;
+        fs::create_dir(&root)?;
+        for child in [".append-receipts", ".conversation-locks"] {
+            fs::rename(old_root.join(child), root.join(child))?;
+        }
+        Ok(())
+    });
+    let released = release.send(());
+    let admission = worker.join().unwrap();
+    reached.unwrap();
+    moved.unwrap().unwrap();
+    released.unwrap();
+
+    let published = fs::read_dir(root.join(".append-receipts")).unwrap().count();
+    for child in [".append-receipts", ".conversation-locks"] {
+        fs::rename(root.join(child), old_root.join(child)).unwrap();
+    }
+    fs::rename(&old_root, &root).unwrap();
+    let recovered = store.commit_accounted_transcript_batch(&batch, 1);
+    let rows = store.inspect(batch.conversation_id());
+    let remaining = store.pending_append_receipts();
+    fs::remove_dir_all(workspace).unwrap();
+
+    assert_eq!(
+        admission.unwrap_err().kind(),
+        crate::TranscriptStoreErrorKind::Conflict
+    );
+    assert_eq!(published, 0);
+    assert!(recovered.unwrap() > 0);
+    assert_eq!(rows.unwrap(), vec![row]);
+    assert!(remaining.unwrap().is_empty());
+}
+
 /// A valid receipt inventory does not authorize rebinding the payload parent
 /// while the original conversation lock is still held.
 #[test]
