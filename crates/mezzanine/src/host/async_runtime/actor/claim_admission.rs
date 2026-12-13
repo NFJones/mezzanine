@@ -2288,11 +2288,10 @@ mod tests {
             stage.set("actor shutdown");
             handle.shutdown().await.unwrap();
         };
+        // Keep the actor state machine out of the join's inline future state.
+        let actor_run = Box::pin(actor.run());
         let ((), exit) = tokio::time::timeout(Duration::from_secs(10), async {
-            tokio::join!(
-                Box::pin(client),
-                Box::pin(async move { Box::new(actor.run().await) })
-            )
+            tokio::join!(Box::pin(client), async move { Box::new(actor_run.await) })
         })
         .await
         .unwrap_or_else(|_| panic!("overflow recovery timed out at {}", stage.get()));
