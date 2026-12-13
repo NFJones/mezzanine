@@ -175,19 +175,23 @@ impl AgentTranscriptStore {
     /// Callers exposing IDs or acknowledging raw source explicitly require the
     /// marker after the database is durable; interrupted marker writes retry it.
     pub(super) fn open_row_origins_locked(&self, conversation: &str) -> Result<Connection> {
-        self.open_row_origins_impl(conversation, false, None)
+        self.open_row_origins_impl(conversation, false, || Ok(()))
             .map(|(connection, _)| connection)
     }
 
-    /// Opens placement during RAW writer setup, rechecking the original
-    /// lease before SQLite I/O and before publishing a staged database.
+    /// Opens placement during RAW writer setup, rechecking the original root
+    /// and lease before SQLite I/O and before publishing a staged database.
     pub(super) fn open_row_origins_for_raw_writer(
         &self,
         conversation: &str,
         lease: &fs::File,
+        check_root: &impl Fn() -> Result<()>,
     ) -> Result<()> {
-        self.open_row_origins_impl(conversation, false, Some(lease))
-            .map(drop)
+        self.open_row_origins_impl(conversation, false, || {
+            check_root()?;
+            self.check_acquired_conversation_lock(conversation, lease)
+        })
+        .map(drop)
     }
 
     /// Retains the selected file across accounting and receipt retirement.
@@ -197,7 +201,9 @@ impl AgentTranscriptStore {
         conversation: &str,
         lease: &fs::File,
     ) -> Result<(Connection, fs::File)> {
-        let (connection, selected) = self.open_row_origins_impl(conversation, true, Some(lease))?;
+        let (connection, selected) = self.open_row_origins_impl(conversation, true, || {
+            self.check_acquired_conversation_lock(conversation, lease)
+        })?;
         let selected = selected.ok_or_else(|| {
             TranscriptStoreError::invalid_state("row origins selection was not retained")
         })?;
@@ -208,13 +214,9 @@ impl AgentTranscriptStore {
         &self,
         conversation: &str,
         retain_selection: bool,
-        lease: Option<&fs::File>,
+        check_owner: impl Fn() -> Result<()>,
     ) -> Result<(Connection, Option<fs::File>)> {
-        let check_lease = || match lease {
-            Some(lease) => self.check_acquired_conversation_lock(conversation, lease),
-            None => Ok(()),
-        };
-        check_lease()?;
+        check_owner()?;
         let directory = self.row_origins_directory_locked(conversation)?;
         let path = directory.join(FILE_NAME);
         let published = if !path.exists() {
@@ -252,7 +254,7 @@ impl AgentTranscriptStore {
             // A companion can appear after the initial directory check. Refuse
             // it before creating the staging image or starting SQLite I/O.
             check_ordinary_placement_destination(&directory)?;
-            check_lease()?;
+            check_owner()?;
             let staging = create_row_origins_staging(&parent)?;
             check_row_origins_directory(&directory, &parent)?;
             check_initialized_row_origins_name(&temporary, &staging)?;
@@ -292,7 +294,7 @@ impl AgentTranscriptStore {
             check_row_origins_directory(&directory, &parent)?;
             check_initialized_row_origins_name(&temporary, &staging)?;
             check_ordinary_placement_destination(&directory)?;
-            check_lease()?;
+            check_owner()?;
             match rustix::fs::renameat_with(
                 &parent,
                 STAGING_FILE_NAME,
@@ -329,7 +331,7 @@ impl AgentTranscriptStore {
         } else {
             None
         };
-        check_lease()?;
+        check_owner()?;
         let connection = Connection::open_with_flags(
             &path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,

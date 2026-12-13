@@ -1774,6 +1774,7 @@ impl AgentTranscriptStore {
                     &path,
                     source.as_ref(),
                     lease,
+                    &check_admitted_root,
                 )?;
                 if source.is_some() {
                     self.check_raw_image(
@@ -1789,6 +1790,7 @@ impl AgentTranscriptStore {
             let file = source.as_mut().ok_or_else(|| {
                 TranscriptStoreError::invalid_state("transcript extension has no raw writer")
             })?;
+            check_admitted_root()?;
             self.check_selected_raw_transcript(conversation_id, &path, file)?;
             bytes = bytes.saturating_add(self.write_transcript_row_locked(
                 entry,
@@ -3897,13 +3899,15 @@ impl AgentTranscriptStore {
         original_path: &Path,
         original: Option<&std_fs::File>,
         lease: &std_fs::File,
+        check_root: &impl Fn() -> Result<()>,
     ) -> Result<ReconciledRawTranscript> {
         let mut options = OpenOptions::new();
         options.read(true).append(true).mode(0o600);
         let (path, file) = if let Some(original) = original {
             self.check_selected_raw_transcript(conversation_id, original_path, original)?;
             self.retire_stale_active_delete_journal(conversation_id)?;
-            self.open_row_origins_for_raw_writer(conversation_id, lease)?;
+            self.open_row_origins_for_raw_writer(conversation_id, lease, check_root)?;
+            check_root()?;
             self.check_acquired_conversation_lock(conversation_id, lease)?;
             self.require_row_origins_for_raw_locked(conversation_id, original_path, original)?;
             let path = self.transcript_path_for(conversation_id)?;
@@ -3924,7 +3928,8 @@ impl AgentTranscriptStore {
             Self::check_raw_transcript_absent(&path)?;
             Self::check_raw_transcript_absent(&legacy)?;
             self.retire_stale_active_delete_journal(conversation_id)?;
-            self.open_row_origins_for_raw_writer(conversation_id, lease)?;
+            self.open_row_origins_for_raw_writer(conversation_id, lease, check_root)?;
+            check_root()?;
             self.check_acquired_conversation_lock(conversation_id, lease)?;
             // An absence observation never authorizes promoting a raw file.
             self.require_row_origins_with_promotion_locked(

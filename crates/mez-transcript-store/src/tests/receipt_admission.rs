@@ -2899,6 +2899,13 @@ fn accounted_raw_append_refuses_changed_store_root() {
     refuse_changed_store_root(StoreRootCheck::BeforeRaw);
 }
 
+/// A valid conversation lease and staging directory do not authorize
+/// publication when both have been moved under a different store root.
+#[test]
+fn accounted_placement_publication_refuses_changed_store_root() {
+    refuse_changed_store_root(StoreRootCheck::BeforePlacement);
+}
+
 /// Live settlement still owes the original receipt if its store root changes
 /// after RAW and placement have been synced.
 #[test]
@@ -2910,12 +2917,14 @@ fn accounted_receipt_settlement_refuses_changed_store_root() {
 enum StoreRootCheck {
     Admission,
     BeforeRaw,
+    BeforePlacement,
     Settlement,
 }
 
 fn refuse_changed_store_root(check: StoreRootCheck) {
     let committing = !matches!(check, StoreRootCheck::Admission);
     let settling = matches!(check, StoreRootCheck::Settlement);
+    let publishing_placement = matches!(check, StoreRootCheck::BeforePlacement);
     let workspace = temp_root("receipt-root-selection");
     let root = workspace.join("store");
     let old_root = workspace.join("original");
@@ -2939,6 +2948,9 @@ fn refuse_changed_store_root(check: StoreRootCheck) {
     let (release, resume) = mpsc::channel();
     if settling {
         *store.receipt_settlement_scan_barrier.lock().unwrap() =
+            Some(crate::types::ArchiveRecoveryReadBarrier { observed, resume });
+    } else if publishing_placement {
+        *store.row_origins_publication_barrier.lock().unwrap() =
             Some(crate::types::ArchiveRecoveryReadBarrier { observed, resume });
     } else if committing {
         *store.raw_extension_barrier.lock().unwrap() =
@@ -2981,6 +2993,7 @@ fn refuse_changed_store_root(check: StoreRootCheck) {
     let retained = original_receipt.map(|(path, bytes)| (fs::read(path), bytes));
     let raw = store.transcript_path(batch.conversation_id()).unwrap();
     let before = fs::read(&raw);
+    let placement_published = raw.with_file_name("row-origins.sqlite3").exists();
     for child in fs::read_dir(&root).unwrap() {
         let child = child.unwrap();
         fs::rename(child.path(), old_root.join(child.file_name())).unwrap();
@@ -3008,6 +3021,9 @@ fn refuse_changed_store_root(check: StoreRootCheck) {
     } else {
         assert_eq!(before.unwrap_err().kind(), std::io::ErrorKind::NotFound);
         assert!(recovered.unwrap() > 0);
+    }
+    if publishing_placement {
+        assert!(!placement_published);
     }
     assert_eq!(rows.unwrap(), vec![row]);
     assert!(remaining.unwrap().is_empty());
