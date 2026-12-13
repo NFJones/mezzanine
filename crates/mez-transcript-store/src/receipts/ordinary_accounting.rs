@@ -281,7 +281,7 @@ impl AgentTranscriptStore {
         batch: &TranscriptAppendBatch,
         lease: &File,
         extension: Option<crate::store::ValidatedRawExtension>,
-        admitted_root: Option<&File>,
+        check_owner: impl Fn() -> Result<()>,
     ) -> Result<(usize, ReconciledOrdinaryAppend)> {
         let Some(accounting) = batch.row_accounting() else {
             return Err(TranscriptStoreError::invalid_args(
@@ -292,11 +292,7 @@ impl AgentTranscriptStore {
         let before_raw = |error: TranscriptStoreError| {
             error.at_ordinary_append_stage(Stage::BeforeRawReconciliation)
         };
-        let check_root = || match admitted_root {
-            Some(root) => self.check_append_receipt_root(root),
-            None => Ok(()),
-        };
-        check_root().map_err(before_raw)?;
+        check_owner().map_err(before_raw)?;
         self.ordinary_accounting_state_locked(batch)
             .map_err(before_raw)?;
         self.ensure_custody_receipts_settled_locked(batch.conversation_id())
@@ -312,7 +308,7 @@ impl AgentTranscriptStore {
                 lease,
                 true,
                 extension,
-                check_root,
+                &check_owner,
             )
             .and_then(|(bytes, source)| {
                 source.map(|source| (bytes, source)).ok_or_else(|| {
@@ -322,9 +318,15 @@ impl AgentTranscriptStore {
                 })
             })
             .map_err(|error| error.at_ordinary_append_stage(Stage::RawReconciliation))?;
-        check_root().map_err(|error| error.at_ordinary_append_stage(Stage::RowAccounting))?;
+        check_owner().map_err(|error| error.at_ordinary_append_stage(Stage::RowAccounting))?;
         let (connection, placement) = self
-            .publish_reconciled_ordinary_accounting_locked(batch, accounting, &source, lease)
+            .publish_reconciled_ordinary_accounting_locked(
+                batch,
+                accounting,
+                &source,
+                lease,
+                &check_owner,
+            )
             .map_err(|error| error.at_ordinary_append_stage(Stage::RowAccounting))?;
         Ok((
             bytes,
@@ -343,15 +345,20 @@ impl AgentTranscriptStore {
         accounting: &crate::TranscriptAppendAccounting,
         source: &crate::store::ReconciledRawTranscript,
         lease: &File,
+        check_owner: &impl Fn() -> Result<()>,
     ) -> Result<(Connection, PlacementSelection)> {
         self.check_reconciled_raw_source_locked(batch.conversation_id(), source)?;
         let path = self
             .session_dir_path(batch.conversation_id())?
             .join("row-origins.sqlite3");
-        let (mut connection, file) =
-            self.open_row_origins_with_selection_locked(batch.conversation_id(), lease)?;
+        let (mut connection, file) = self.open_row_origins_with_selection_locked(
+            batch.conversation_id(),
+            lease,
+            check_owner,
+        )?;
         let placement = PlacementSelection { path, file };
         placement.check()?;
+        check_owner()?;
         Self::ensure_row_cost_schema(&mut connection)?;
         placement.check()?;
         let transaction = connection.transaction()?;
@@ -377,9 +384,11 @@ impl AgentTranscriptStore {
         }
         self.publish_row_digests_in_transaction(&transaction, batch)?;
         placement.check()?;
+        check_owner()?;
         self.check_acquired_conversation_lock(batch.conversation_id(), lease)?;
         transaction.commit()?;
         placement.check()?;
+        check_owner()?;
         self.require_row_origins_for_reconciled_raw_locked(batch.conversation_id(), source)?;
         if batch.entries().iter().any(|entry| {
             entry.role == mez_agent::TranscriptRole::System
@@ -488,6 +497,26 @@ impl AgentTranscriptStore {
         batch: &TranscriptAppendBatch,
         generation: u64,
     ) -> Result<usize> {
+        self.commit_accounted_transcript_batch_inner(batch, generation, None)
+    }
+
+    /// Writes a live claim only at its admitted receipt selection. Recovery
+    /// without a live selection must use the standalone checked entry point.
+    pub fn commit_selected_ordinary_receipt(
+        &self,
+        batch: &TranscriptAppendBatch,
+        generation: u64,
+        selection: &super::OrdinaryReceiptSelection,
+    ) -> Result<usize> {
+        self.commit_accounted_transcript_batch_inner(batch, generation, Some(selection))
+    }
+
+    fn commit_accounted_transcript_batch_inner(
+        &self,
+        batch: &TranscriptAppendBatch,
+        generation: u64,
+        selection: Option<&super::OrdinaryReceiptSelection>,
+    ) -> Result<usize> {
         let prepare = |error: TranscriptStoreError| error.at_ordinary_append_stage(Stage::Prepare);
         if batch.row_accounting().is_none() {
             return Err(prepare(TranscriptStoreError::invalid_args(
@@ -495,20 +524,55 @@ impl AgentTranscriptStore {
             )));
         }
         let receipt = AppendReceipt::from_batch(batch, generation).map_err(prepare)?;
-        let (lease, recovered_history) =
-            self.acquire_ordinary_transcript_lock(batch.conversation_id())?;
+        if let Some(selection) = selection
+            && selection
+                .admitted
+                .settled
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.check_retired_ordinary_receipt(selection, &receipt)
+                .map_err(prepare)?;
+            let lease = self
+                .acquire_conversation_lock_without_recovery(batch.conversation_id())
+                .map_err(prepare)?;
+            let verify = || {
+                self.check_retired_ordinary_receipt(selection, &receipt)?;
+                self.check_acquired_conversation_lock(batch.conversation_id(), &lease)
+            };
+            let settlement = |error: TranscriptStoreError| {
+                error.at_ordinary_append_stage(Stage::ReceiptSettlement)
+            };
+            verify().map_err(settlement)?;
+            self.verify_missing_append_receipt(batch)
+                .map_err(settlement)?;
+            verify().map_err(settlement)?;
+            return Ok(0);
+        }
+        let check_selection = || {
+            if let Some(selection) = selection {
+                self.check_ordinary_receipt_selection(selection, &receipt)?;
+            }
+            Ok(())
+        };
+        let (lease, recovered_history) = self.acquire_ordinary_transcript_lock(
+            batch.conversation_id(),
+            selection.map(|_| &check_selection as &dyn Fn() -> Result<()>),
+        )?;
         let recovered =
             |error: TranscriptStoreError| error.after_prior_history_recovery(recovered_history);
-        let mut admitted = self
-            .accept_prepared_transcript_receipt_locked(batch, &receipt, &lease, true)
-            .map_err(|error| recovered(error.at_ordinary_append_stage(Stage::ReceiptAdmission)))?;
+        let mut admitted = match selection {
+            Some(selection) => {
+                self.retain_selected_ordinary_receipt_locked(batch, &receipt, &lease, selection)
+            }
+            None => self.accept_prepared_transcript_receipt_locked(batch, &receipt, &lease, true),
+        }
+        .map_err(|error| recovered(error.at_ordinary_append_stage(Stage::ReceiptAdmission)))?;
+        let extension = admitted.extension.take();
         let (bytes, source) = self
-            .reconcile_ordinary_accounting_locked(
-                batch,
-                &lease,
-                admitted.extension.take(),
-                Some(&admitted.root),
-            )
+            .reconcile_ordinary_accounting_locked(batch, &lease, extension, || {
+                self.check_append_receipt_root(&admitted.root)?;
+                check_selection()
+            })
             .map_err(recovered)?;
         self.settle_append_receipt_in_directory(
             batch,
@@ -519,6 +583,12 @@ impl AgentTranscriptStore {
             Some(&admitted),
         )
         .map_err(|error| recovered(error.at_ordinary_append_stage(Stage::ReceiptSettlement)))?;
+        if let Some(selection) = selection {
+            selection
+                .admitted
+                .settled
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         Ok(bytes)
     }
 
@@ -591,7 +661,7 @@ impl AgentTranscriptStore {
             } else if receipt.row_accounting.is_some() {
                 let batch = receipt.batch()?;
                 let (_, source) =
-                    self.reconcile_ordinary_accounting_locked(&batch, lease, None, None)?;
+                    self.reconcile_ordinary_accounting_locked(&batch, lease, None, || Ok(()))?;
                 self.settle_prepared_transcript_receipt_locked(
                     &batch,
                     &receipt,

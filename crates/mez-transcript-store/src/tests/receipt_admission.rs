@@ -2885,6 +2885,180 @@ fn accounted_receipt_admission_refuses_replaced_inventory_directory() {
     );
 }
 
+/// A live handoff cannot substitute a byte-identical journal or recreate a
+/// missing one. Recovery after restoring the original file writes exactly once.
+#[test]
+fn selected_ordinary_receipt_requires_original_journal() {
+    let root = temp_root("selected-ordinary-receipt-journal");
+    let store = AgentTranscriptStore::new(&root);
+    let row = entry("conversation-a", 1, TranscriptRole::User);
+    let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+    let selected = store.accept_ordinary_receipt_selection(&batch, 1).unwrap();
+    let journal = fs::read_dir(root.join(".append-receipts"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let original = root.join("original-journal");
+    let bytes = fs::read(&journal).unwrap();
+    let raw = store.transcript_path(batch.conversation_id()).unwrap();
+    fs::rename(&journal, &original).unwrap();
+
+    let absent = store.commit_selected_ordinary_receipt(&batch, 1, &selected);
+    let recreated = journal.exists();
+    fs::write(&journal, &bytes).unwrap();
+    let replaced = store.commit_selected_ordinary_receipt(&batch, 1, &selected);
+    let replacement_bytes = fs::read(&journal).unwrap();
+    let raw_appeared = raw.exists();
+    fs::rename(&original, &journal).unwrap();
+
+    let wrong_generation = store.commit_selected_ordinary_receipt(&batch, 2, &selected);
+    let recovered = store.commit_selected_ordinary_receipt(&batch, 1, &selected);
+    let original_raw = fs::read(&raw).unwrap();
+    let observed_again = store.commit_selected_ordinary_receipt(&batch, 1, &selected);
+    let raw_after_observation = fs::read(&raw).unwrap();
+    // Having observed retirement does not let an old claim consume a new
+    // file at its journal name, even when the payload is identical.
+    fs::write(&journal, &bytes).unwrap();
+    let reused_name = store.commit_selected_ordinary_receipt(&batch, 1, &selected);
+    let reused_bytes = fs::read(&journal).unwrap();
+    fs::remove_file(&journal).unwrap();
+    fs::write(&raw, []).unwrap();
+    let missing_rows = store.commit_selected_ordinary_receipt(&batch, 1, &selected);
+    let raw_after_refusal = fs::read(&raw).unwrap();
+    fs::write(&raw, &original_raw).unwrap();
+    let rows = store.inspect(batch.conversation_id());
+    let pending = store.pending_append_receipts();
+    fs::remove_dir_all(root).unwrap();
+
+    for result in [absent, replaced, wrong_generation, reused_name] {
+        assert_eq!(
+            result.unwrap_err().kind(),
+            crate::TranscriptStoreErrorKind::Conflict
+        );
+    }
+    assert!(!recreated);
+    assert!(!raw_appeared);
+    assert_eq!(replacement_bytes, bytes);
+    assert!(recovered.unwrap() > 0);
+    assert_eq!(observed_again.unwrap(), 0);
+    assert_eq!(raw_after_observation, original_raw);
+    assert_eq!(reused_bytes, bytes);
+    assert_eq!(
+        missing_rows.unwrap_err().ordinary_append_stage(),
+        Some(crate::OrdinaryAppendFailureStage::ReceiptSettlement)
+    );
+    assert!(raw_after_refusal.is_empty());
+    assert_eq!(rows.unwrap(), [row]);
+    assert!(pending.unwrap().is_empty());
+}
+
+/// The live handoff fences the admitted root even when the original journal
+/// and conversation lock were both moved into the replacement root.
+#[test]
+fn selected_ordinary_receipt_requires_original_root() {
+    let workspace = temp_root("selected-ordinary-receipt-root");
+    let root = workspace.join("store");
+    let original = workspace.join("original");
+    let store = AgentTranscriptStore::new(&root);
+    let row = entry("conversation-a", 1, TranscriptRole::User);
+    let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+    let selected = store.accept_ordinary_receipt_selection(&batch, 1).unwrap();
+    fs::rename(&root, &original).unwrap();
+    fs::create_dir(&root).unwrap();
+    for child in fs::read_dir(&original).unwrap() {
+        let child = child.unwrap();
+        fs::rename(child.path(), root.join(child.file_name())).unwrap();
+    }
+
+    let refused = store.commit_selected_ordinary_receipt(&batch, 1, &selected);
+    let raw_appeared = store
+        .transcript_path(batch.conversation_id())
+        .unwrap()
+        .exists();
+    let receipts = store.pending_append_receipts();
+    for child in fs::read_dir(&root).unwrap() {
+        let child = child.unwrap();
+        fs::rename(child.path(), original.join(child.file_name())).unwrap();
+    }
+    fs::rename(&original, &root).unwrap();
+    let recovered = store.commit_selected_ordinary_receipt(&batch, 1, &selected);
+    let rows = store.inspect(batch.conversation_id());
+    let pending = store.pending_append_receipts();
+    fs::remove_dir_all(workspace).unwrap();
+
+    assert_eq!(
+        refused.unwrap_err().kind(),
+        crate::TranscriptStoreErrorKind::Conflict
+    );
+    assert!(!raw_appeared);
+    assert_eq!(receipts.unwrap(), [vec![row.clone()]]);
+    assert!(recovered.unwrap() > 0);
+    assert_eq!(rows.unwrap(), [row]);
+    assert!(pending.unwrap().is_empty());
+}
+
+/// A live writer must still own the selected journal after the overlap scan,
+/// not just when it entered the conversation lease.
+#[test]
+fn selected_ordinary_receipt_refuses_replaced_journal_before_raw() {
+    let root = temp_root("selected-ordinary-receipt-before-raw");
+    let store = AgentTranscriptStore::new(&root);
+    let row = entry("conversation-a", 1, TranscriptRole::User);
+    let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+    let selected = store.accept_ordinary_receipt_selection(&batch, 1).unwrap();
+    let journal = fs::read_dir(root.join(".append-receipts"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let original = root.join("retained-journal");
+    let bytes = fs::read(&journal).unwrap();
+    let raw = store.transcript_path(batch.conversation_id()).unwrap();
+    let (observed, entered) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    *store.raw_extension_barrier.lock().unwrap() =
+        Some(crate::types::ArchiveRecoveryReadBarrier { observed, resume });
+    let writer = thread::spawn({
+        let store = store.clone();
+        let batch = batch.clone();
+        let selected = selected.clone();
+        move || store.commit_selected_ordinary_receipt(&batch, 1, &selected)
+    });
+    let reached = entered.recv_timeout(Duration::from_secs(5));
+    let replaced = reached.is_ok().then(|| {
+        fs::rename(&journal, &original)?;
+        fs::write(&journal, &bytes)
+    });
+    let released = release.send(());
+    let result = writer.join().unwrap();
+    reached.unwrap();
+    replaced.unwrap().unwrap();
+    released.unwrap();
+
+    let raw_appeared = raw.exists();
+    let replacement_bytes = fs::read(&journal).unwrap();
+    fs::rename(&original, &journal).unwrap();
+    let recovered = store.commit_selected_ordinary_receipt(&batch, 1, &selected);
+    let rows = store.inspect(batch.conversation_id());
+    let pending = store.pending_append_receipts();
+    fs::remove_dir_all(root).unwrap();
+
+    let error = result.unwrap_err();
+    assert_eq!(error.kind(), crate::TranscriptStoreErrorKind::Conflict);
+    assert_eq!(
+        error.ordinary_append_stage(),
+        Some(crate::OrdinaryAppendFailureStage::RawReconciliation)
+    );
+    assert!(!raw_appeared);
+    assert_eq!(replacement_bytes, bytes);
+    assert!(recovered.unwrap() > 0);
+    assert_eq!(rows.unwrap(), [row]);
+    assert!(pending.unwrap().is_empty());
+}
+
 /// The receipt directory and lock can still identify the original children
 /// after they move to a different root. That does not make the new root the
 /// durability owner of an admission that started before the move.

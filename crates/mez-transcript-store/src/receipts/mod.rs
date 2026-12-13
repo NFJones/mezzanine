@@ -556,6 +556,25 @@ pub(super) struct AdmittedAppendReceipt {
     extension: Option<crate::store::ValidatedRawExtension>,
 }
 
+/// Physical selection of an exact ordinary receipt across worker phases.
+/// This is not a held mutation lock, proof of RAW durability, or permission
+/// to recreate a missing journal. A live writer must requalify all names.
+#[derive(Debug, Clone)]
+pub struct OrdinaryReceiptSelection {
+    admitted: std::sync::Arc<OrdinaryReceiptFiles>,
+}
+
+#[derive(Debug)]
+struct OrdinaryReceiptFiles {
+    root: fs::File,
+    directory: fs::File,
+    file: fs::File,
+    receipt_name: String,
+    receipt_digest: String,
+    // Set only after the joined store operation has synced receipt retirement.
+    settled: std::sync::atomic::AtomicBool,
+}
+
 impl AgentTranscriptStore {
     fn append_receipt_directory(&self) -> PathBuf {
         self.root.join(".append-receipts")
@@ -1077,7 +1096,7 @@ impl AgentTranscriptStore {
         initial_projection::require_supported_initial_projection(batch.initial_compaction_epoch())?;
         let receipt = AppendReceipt::from_batch(batch, generation)?;
         let (lease, recovered_history) = if batch.row_accounting().is_some() {
-            self.acquire_ordinary_transcript_lock(&receipt.conversation_id)?
+            self.acquire_ordinary_transcript_lock(&receipt.conversation_id, None)?
         } else {
             (
                 self.acquire_conversation_lock(&receipt.conversation_id)?,
@@ -1089,21 +1108,136 @@ impl AgentTranscriptStore {
             .map_err(|error| error.after_prior_history_recovery(recovered_history))
     }
 
+    /// Syncs an ordinary receipt and returns its original physical selection.
+    /// The caller owns the selection until write settlement or explicit recovery.
+    pub fn accept_ordinary_receipt_selection(
+        &self,
+        batch: &TranscriptAppendBatch,
+        generation: u64,
+    ) -> Result<OrdinaryReceiptSelection> {
+        if batch.row_accounting().is_none() || batch.has_initial_authority() {
+            return Err(TranscriptStoreError::invalid_args(
+                "ordinary receipt selection requires ordinary row accounting",
+            ));
+        }
+        let receipt = AppendReceipt::from_batch(batch, generation)?;
+        let (lease, recovered_history) =
+            self.acquire_ordinary_transcript_lock(&receipt.conversation_id, None)?;
+        let admitted = self
+            .accept_prepared_transcript_receipt_locked(batch, &receipt, &lease, false)
+            .map_err(|error| error.after_prior_history_recovery(recovered_history))?;
+        Ok(OrdinaryReceiptSelection {
+            admitted: std::sync::Arc::new(OrdinaryReceiptFiles {
+                root: admitted.root,
+                directory: admitted.directory,
+                file: admitted.file,
+                receipt_name: receipt.filename(),
+                receipt_digest: receipt.digest,
+                settled: std::sync::atomic::AtomicBool::new(false),
+            }),
+        })
+    }
+
+    /// Checks the original proposal and retained parents independently of the
+    /// journal name, which is absent only after positively proven retirement.
+    fn check_ordinary_receipt_parent(
+        &self,
+        selection: &OrdinaryReceiptSelection,
+        receipt: &AppendReceipt,
+    ) -> Result<()> {
+        let selected = &selection.admitted;
+        if selected.receipt_name != receipt.filename() || selected.receipt_digest != receipt.digest
+        {
+            return Err(TranscriptStoreError::conflict(
+                "transcript receipt does not match its admitted proposal",
+            ));
+        }
+        self.check_append_receipt_root(&selected.root)?;
+        check_receipt_directory_selection(&self.append_receipt_directory(), &selected.directory)
+    }
+
+    /// Rejects a different root or replaced journal before live recovery.
+    fn check_ordinary_receipt_selection(
+        &self,
+        selection: &OrdinaryReceiptSelection,
+        receipt: &AppendReceipt,
+    ) -> Result<()> {
+        self.check_ordinary_receipt_parent(selection, receipt)?;
+        let selected = &selection.admitted;
+        let retained = fstat(&selected.file).map_err(std::io::Error::from)?;
+        let named = statat(
+            &selected.directory,
+            selected.receipt_name.as_str(),
+            AtFlags::SYMLINK_NOFOLLOW,
+        );
+        match named {
+            Ok(named)
+                if FileType::from_raw_mode(named.st_mode) == FileType::RegularFile
+                    && named.st_nlink == 1
+                    && (named.st_dev, named.st_ino) == (retained.st_dev, retained.st_ino) =>
+            {
+                Ok(())
+            }
+            Ok(_) | Err(rustix::io::Errno::NOENT) => Err(TranscriptStoreError::conflict(
+                "transcript receipt changed since original admission",
+            )),
+            Err(error) => Err(std::io::Error::from(error).into()),
+        }
+    }
+
+    /// Checks an already retired selection without acquiring recovery or
+    /// allowing a new write against a replacement receipt.
+    fn check_retired_ordinary_receipt(
+        &self,
+        selection: &OrdinaryReceiptSelection,
+        receipt: &AppendReceipt,
+    ) -> Result<()> {
+        self.check_ordinary_receipt_parent(selection, receipt)?;
+        let selected = &selection.admitted;
+        match statat(
+            &selected.directory,
+            selected.receipt_name.as_str(),
+            AtFlags::SYMLINK_NOFOLLOW,
+        ) {
+            Err(rustix::io::Errno::NOENT) => Ok(()),
+            Ok(_) => Err(TranscriptStoreError::conflict(
+                "retired transcript receipt name has been reused",
+            )),
+            Err(error) => Err(std::io::Error::from(error).into()),
+        }
+    }
+
     /// Checks raw and placement destinations before recovery opens either.
     /// Retains whether the acquisition settled an earlier edit or rewrite.
-    fn acquire_ordinary_transcript_lock(&self, conversation_id: &str) -> Result<(fs::File, bool)> {
+    fn acquire_ordinary_transcript_lock(
+        &self,
+        conversation_id: &str,
+        check_selection: Option<&dyn Fn() -> Result<()>>,
+    ) -> Result<(fs::File, bool)> {
         use crate::OrdinaryAppendFailureStage::{PreAdmissionRecovery, Prepare};
         let prepare = |error: TranscriptStoreError| error.at_ordinary_append_stage(Prepare);
         let recovery =
             |error: TranscriptStoreError| error.at_ordinary_append_stage(PreAdmissionRecovery);
+        if let Some(check) = check_selection {
+            check().map_err(prepare)?;
+        }
         let lease = self
             .acquire_conversation_lock_without_recovery(conversation_id)
             .map_err(prepare)?;
+        if let Some(check) = check_selection {
+            check().map_err(prepare)?;
+        }
         self.check_ordinary_transcript_destination(conversation_id)
             .map_err(prepare)?;
+        if let Some(check) = check_selection {
+            check().map_err(prepare)?;
+        }
         let recovered_raw = self
             .reconcile_raw_revision_intent_locked(conversation_id)
             .map_err(recovery)?;
+        if let Some(check) = check_selection {
+            check().map_err(|error| recovery(error).after_prior_history_recovery(recovered_raw))?;
+        }
         let recovered_origins = self
             .recover_row_origins_rewrite_locked(conversation_id)
             .map_err(|error| recovery(error).after_prior_history_recovery(recovered_raw))?;
@@ -1174,9 +1308,21 @@ impl AgentTranscriptStore {
             receipt,
             lease,
             capture_extension,
+            None,
         )?;
         self.reconcile_initial_projection_locked(batch, lease)?;
         Ok(admitted)
+    }
+
+    /// Reuses the exact journal while revalidating overlap under the current lease.
+    fn retain_selected_ordinary_receipt_locked(
+        &self,
+        batch: &TranscriptAppendBatch,
+        receipt: &AppendReceipt,
+        lease: &fs::File,
+        selection: &OrdinaryReceiptSelection,
+    ) -> Result<AdmittedAppendReceipt> {
+        self.retain_prepared_transcript_receipt_locked(batch, receipt, lease, true, Some(selection))
     }
 
     /// Retains only the original immutable intent under its caller's lease.
@@ -1187,13 +1333,17 @@ impl AgentTranscriptStore {
         receipt: &AppendReceipt,
         lease: &fs::File,
         capture_extension: bool,
+        selection: Option<&OrdinaryReceiptSelection>,
     ) -> Result<AdmittedAppendReceipt> {
         // Keep the durability parent chosen before inventory. Follow a configured
         // root symlink as before, but don't switch roots during admission.
-        let root = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY)
-            .open(&self.root)?;
+        let root = match selection {
+            Some(selection) => selection.admitted.root.try_clone()?,
+            None => OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY)
+                .open(&self.root)?,
+        };
         let payload = if batch.row_accounting().is_some() {
             self.check_ordinary_transcript_destination(&receipt.conversation_id)?;
             let path = self.root.join(&receipt.conversation_id);
@@ -1214,7 +1364,10 @@ impl AgentTranscriptStore {
         // detects a changed owner at each boundary, but does not pin the
         // namespace or bind SQLite's later pathname-based I/O.
         let check_payload_owner = || -> Result<()> {
-            self.check_append_receipt_root(&root)?;
+            match selection {
+                Some(selection) => self.check_ordinary_receipt_selection(selection, receipt)?,
+                None => self.check_append_receipt_root(&root)?,
+            }
             let Some((path, selected)) = &payload else {
                 return Ok(());
             };
@@ -1237,6 +1390,7 @@ impl AgentTranscriptStore {
             self.check_acquired_conversation_lock(&receipt.conversation_id, lease)
         };
         let entries = batch.entries();
+        check_payload_owner()?;
         let (inventory_directory, paths) =
             self.append_receipt_inventory(Some(&receipt.conversation_id), Some(&root))?;
         check_payload_owner()?;
@@ -1334,8 +1488,9 @@ impl AgentTranscriptStore {
                         )
                     })?;
                     check_payload_owner()?;
-                    let file =
-                        self.sync_existing_append_receipt(batch, existing, directory, &root)?;
+                    let file = self.sync_existing_append_receipt(
+                        batch, existing, directory, &root, selection,
+                    )?;
                     check_payload_owner()?;
                     return Ok(AdmittedAppendReceipt {
                         root,
@@ -1365,6 +1520,11 @@ impl AgentTranscriptStore {
                     "transcript receipt overlaps conflicting content",
                 ));
             }
+        }
+        if selection.is_some() {
+            return Err(TranscriptStoreError::conflict(
+                "selected ordinary transcript receipt is missing from inventory",
+            ));
         }
         self.check_peer_control_append_locked(
             &receipt.conversation_id,
@@ -1494,6 +1654,7 @@ impl AgentTranscriptStore {
         expected: &AppendReceipt,
         directory: &fs::File,
         root: &fs::File,
+        selection: Option<&OrdinaryReceiptSelection>,
     ) -> Result<fs::File> {
         let directory_path = self.append_receipt_directory();
         check_receipt_directory_selection(&directory_path, directory)?;
@@ -1528,6 +1689,12 @@ impl AgentTranscriptStore {
         };
         if !same_entry(opened) {
             return Err(changed());
+        }
+        if let Some(selection) = selection {
+            let original = fstat(&selection.admitted.file).map_err(std::io::Error::from)?;
+            if !same_entry(original) {
+                return Err(changed());
+            }
         }
         let mut stored = Vec::new();
         file.read_to_end(&mut stored)?;
@@ -1581,7 +1748,7 @@ impl AgentTranscriptStore {
         }
         let receipt = AppendReceipt::from_batch(batch, generation)?;
         let lease = self.acquire_conversation_lock(&receipt.conversation_id)?;
-        self.retain_prepared_transcript_receipt_locked(batch, &receipt, &lease, false)
+        self.retain_prepared_transcript_receipt_locked(batch, &receipt, &lease, false, None)
             .map(drop)
     }
 

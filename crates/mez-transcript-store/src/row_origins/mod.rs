@@ -200,8 +200,10 @@ impl AgentTranscriptStore {
         &self,
         conversation: &str,
         lease: &fs::File,
+        check_owner: &impl Fn() -> Result<()>,
     ) -> Result<(Connection, fs::File)> {
         let (connection, selected) = self.open_row_origins_impl(conversation, true, || {
+            check_owner()?;
             self.check_acquired_conversation_lock(conversation, lease)
         })?;
         let selected = selected.ok_or_else(|| {
