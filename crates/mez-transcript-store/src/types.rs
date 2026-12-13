@@ -278,6 +278,9 @@ pub struct AgentTranscriptStore {
     /// One-shot pause after validating raw history, before extending it.
     #[cfg(test)]
     pub(super) raw_extension_barrier: Arc<Mutex<Option<ArchiveRecoveryReadBarrier>>>,
+    /// One-shot pause with the catalog writer lock held, before opening SQLite.
+    #[cfg(test)]
+    pub(super) catalog_upsert_barrier: Arc<Mutex<Option<ArchiveRecoveryReadBarrier>>>,
     /// One-shot pause after legacy raw rename, before repairing its mode.
     #[cfg(test)]
     pub(super) legacy_promotion_barrier: Arc<Mutex<Option<ArchiveRecoveryReadBarrier>>>,

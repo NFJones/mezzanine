@@ -2906,6 +2906,13 @@ fn accounted_placement_publication_refuses_changed_store_root() {
     refuse_changed_store_root(StoreRootCheck::BeforePlacement);
 }
 
+/// Even when the original catalog lock still matches, a changed root must
+/// not receive catalog publication from the interrupted append.
+#[test]
+fn accounted_catalog_publication_refuses_changed_store_root() {
+    refuse_changed_store_root(StoreRootCheck::BeforeCatalog);
+}
+
 /// Live settlement still owes the original receipt if its store root changes
 /// after RAW and placement have been synced.
 #[test]
@@ -2918,12 +2925,14 @@ enum StoreRootCheck {
     Admission,
     BeforeRaw,
     BeforePlacement,
+    BeforeCatalog,
     Settlement,
 }
 
 fn refuse_changed_store_root(check: StoreRootCheck) {
     let committing = !matches!(check, StoreRootCheck::Admission);
     let settling = matches!(check, StoreRootCheck::Settlement);
+    let publishing_catalog = matches!(check, StoreRootCheck::BeforeCatalog);
     let publishing_placement = matches!(check, StoreRootCheck::BeforePlacement);
     let workspace = temp_root("receipt-root-selection");
     let root = workspace.join("store");
@@ -2951,6 +2960,9 @@ fn refuse_changed_store_root(check: StoreRootCheck) {
             Some(crate::types::ArchiveRecoveryReadBarrier { observed, resume });
     } else if publishing_placement {
         *store.row_origins_publication_barrier.lock().unwrap() =
+            Some(crate::types::ArchiveRecoveryReadBarrier { observed, resume });
+    } else if publishing_catalog {
+        *store.catalog_upsert_barrier.lock().unwrap() =
             Some(crate::types::ArchiveRecoveryReadBarrier { observed, resume });
     } else if committing {
         *store.raw_extension_barrier.lock().unwrap() =
@@ -2994,6 +3006,8 @@ fn refuse_changed_store_root(check: StoreRootCheck) {
     let raw = store.transcript_path(batch.conversation_id()).unwrap();
     let before = fs::read(&raw);
     let placement_published = raw.with_file_name("row-origins.sqlite3").exists();
+    let catalog_before =
+        publishing_catalog.then(|| store.catalog_saved_session(batch.conversation_id()));
     for child in fs::read_dir(&root).unwrap() {
         let child = child.unwrap();
         fs::rename(child.path(), old_root.join(child.file_name())).unwrap();
@@ -3003,6 +3017,8 @@ fn refuse_changed_store_root(check: StoreRootCheck) {
     let after = fs::read(&raw);
     let rows = store.inspect(batch.conversation_id());
     let remaining = store.pending_append_receipts();
+    let catalog_after =
+        publishing_catalog.then(|| store.catalog_saved_session(batch.conversation_id()));
     fs::remove_dir_all(workspace).unwrap();
 
     assert_eq!(
@@ -3015,7 +3031,7 @@ fn refuse_changed_store_root(check: StoreRootCheck) {
     } else {
         assert_eq!(published, 0);
     }
-    if settling {
+    if settling || publishing_catalog {
         assert_eq!(recovered.unwrap(), 0);
         assert_eq!(after.unwrap(), before.unwrap());
     } else {
@@ -3024,6 +3040,10 @@ fn refuse_changed_store_root(check: StoreRootCheck) {
     }
     if publishing_placement {
         assert!(!placement_published);
+    }
+    if let Some(catalog_before) = catalog_before {
+        assert!(catalog_before.unwrap().is_none());
+        assert_eq!(catalog_after.unwrap().unwrap().unwrap().summary.entries, 1);
     }
     assert_eq!(rows.unwrap(), vec![row]);
     assert!(remaining.unwrap().is_empty());

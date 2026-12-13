@@ -957,6 +957,8 @@ impl AgentTranscriptStore {
             #[cfg(any(test, feature = "test-support"))]
             fail_agent_session_metadata_write: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
+            catalog_upsert_barrier: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
             receipt_settlement_scan_barrier: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             receipt_directory_creation_barrier: Arc::new(Mutex::new(None)),
@@ -1042,6 +1044,8 @@ impl AgentTranscriptStore {
             matched_raw_repair_barrier: Arc::new(Mutex::new(None)),
             fail_agent_session_metadata_write: Arc::new(AtomicBool::new(false)),
             fail_compaction_epoch_write: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            catalog_upsert_barrier: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             receipt_settlement_scan_barrier: Arc::new(Mutex::new(None)),
             #[cfg(test)]
@@ -1448,8 +1452,21 @@ impl AgentTranscriptStore {
         conversation_id: &str,
         kind_override: Option<AgentConversationKind>,
     ) -> Result<bool> {
-        let Some(mut candidate) = self.catalog_candidate_for_conversation(conversation_id)? else {
-            catalog::delete(self, conversation_id)?;
+        self.upsert_catalog_from_files_checked(conversation_id, kind_override, &|| Ok(()))
+    }
+
+    /// Carries an existing producer's owner check across catalog waits.
+    fn upsert_catalog_from_files_checked(
+        &self,
+        conversation_id: &str,
+        kind_override: Option<AgentConversationKind>,
+        check_owner: &impl Fn() -> Result<()>,
+    ) -> Result<bool> {
+        check_owner()?;
+        let Some(mut candidate) =
+            self.catalog_candidate_for_conversation(conversation_id, check_owner)?
+        else {
+            catalog::delete_checked(self, conversation_id, check_owner)?;
             return Ok(false);
         };
         if let Some(kind) = kind_override {
@@ -1459,7 +1476,7 @@ impl AgentTranscriptStore {
             .named_at_unix_seconds
             .unwrap_or(candidate.summary.last_created_at_unix_seconds)
             .max(candidate.summary.last_created_at_unix_seconds);
-        catalog::upsert(self, &candidate, catalog_updated_at)?;
+        catalog::upsert_checked(self, &candidate, catalog_updated_at, check_owner)?;
         Ok(true)
     }
 
@@ -1467,12 +1484,13 @@ impl AgentTranscriptStore {
     fn catalog_candidate_for_conversation(
         &self,
         conversation_id: &str,
+        check_owner: &impl Fn() -> Result<()>,
     ) -> Result<Option<CatalogCandidate>> {
         validate_conversation_id(conversation_id)?;
         if self.active_delete_pending(conversation_id)? {
             return Ok(None);
         }
-        let existing = catalog::record_for_mutation(self, conversation_id)?;
+        let existing = catalog::record_for_mutation_checked(self, conversation_id, check_owner)?;
         let named = self.read_named_sessions_index()?.remove(conversation_id);
         let session_dir = self.session_dir_for(conversation_id)?;
         let directory_transcript = session_dir.join(SESSION_TRANSCRIPT_FILE_NAME).is_file();
@@ -1855,11 +1873,13 @@ impl AgentTranscriptStore {
             let file = source.as_ref().ok_or_else(|| {
                 TranscriptStoreError::invalid_state("transcript catalog update has no raw source")
             })?;
-            check_admitted_root()?;
-            self.check_acquired_conversation_lock(conversation_id, lease)?;
-            self.check_selected_raw_transcript(conversation_id, &path, file)?;
-            self.publish_transcript_append_catalog(conversation_id)?;
-            self.check_selected_raw_transcript(conversation_id, &path, file)?;
+            let check_owner = || {
+                check_admitted_root()?;
+                self.check_acquired_conversation_lock(conversation_id, lease)?;
+                self.check_selected_raw_transcript(conversation_id, &path, file)
+            };
+            self.publish_transcript_append_catalog_checked(conversation_id, &check_owner)?;
+            check_owner()?;
         }
         let appended_image = appended_digest
             .zip(entries.last())
@@ -4065,6 +4085,14 @@ impl AgentTranscriptStore {
 
     /// Publishes the required catalog update after the RAW and summary writes.
     fn publish_transcript_append_catalog(&self, conversation_id: &str) -> Result<()> {
+        self.publish_transcript_append_catalog_checked(conversation_id, &|| Ok(()))
+    }
+
+    fn publish_transcript_append_catalog_checked(
+        &self,
+        conversation_id: &str,
+        check_owner: &impl Fn() -> Result<()>,
+    ) -> Result<()> {
         #[cfg(any(test, feature = "test-support"))]
         if self
             .fail_transcript_append_before_catalog
@@ -4075,7 +4103,7 @@ impl AgentTranscriptStore {
                 "injected transcript append failure before catalog",
             )));
         }
-        self.upsert_catalog_from_files(conversation_id, None)?;
+        self.upsert_catalog_from_files_checked(conversation_id, None, check_owner)?;
         Ok(())
     }
 

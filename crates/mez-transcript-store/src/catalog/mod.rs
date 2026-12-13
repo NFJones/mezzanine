@@ -392,9 +392,33 @@ pub(super) fn upsert(
     candidate: &CatalogCandidate,
     now_unix_seconds: u64,
 ) -> Result<()> {
+    upsert_checked(store, candidate, now_unix_seconds, &|| Ok(()))
+}
+
+/// Rechecks the payload owner after the catalog wait, before opening SQLite.
+pub(super) fn upsert_checked(
+    store: &AgentTranscriptStore,
+    candidate: &CatalogCandidate,
+    now_unix_seconds: u64,
+    check_owner: &impl Fn() -> Result<()>,
+) -> Result<()> {
     let _lock = acquire_lock(store)?;
+    #[cfg(test)]
+    {
+        let barrier = store.catalog_upsert_barrier.lock().unwrap().take();
+        if let Some(barrier) = barrier {
+            barrier.observed.send(()).unwrap();
+            barrier
+                .resume
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+        }
+    }
+    check_owner()?;
     let connection = schema::open(&catalog_path(store))?;
+    check_owner()?;
     mutation::upsert(&connection, candidate, now_unix_seconds)?;
+    check_owner()?;
     set_catalog_permissions(store)
 }
 
@@ -448,9 +472,21 @@ pub(super) fn clear_name(store: &AgentTranscriptStore, conversation_id: &str) ->
 
 /// Deletes one discovery row after its filesystem payload is removed.
 pub(super) fn delete(store: &AgentTranscriptStore, conversation_id: &str) -> Result<()> {
+    delete_checked(store, conversation_id, &|| Ok(()))
+}
+
+/// Rechecks the payload owner before removing its catalog entry.
+pub(super) fn delete_checked(
+    store: &AgentTranscriptStore,
+    conversation_id: &str,
+    check_owner: &impl Fn() -> Result<()>,
+) -> Result<()> {
     let _lock = acquire_lock(store)?;
+    check_owner()?;
     let connection = schema::open(&catalog_path(store))?;
+    check_owner()?;
     mutation::delete(&connection, conversation_id)?;
+    check_owner()?;
     set_catalog_permissions(store)
 }
 
@@ -479,10 +515,23 @@ pub(super) fn record_for_mutation(
     store: &AgentTranscriptStore,
     conversation_id: &str,
 ) -> Result<Option<CatalogRecord>> {
+    record_for_mutation_checked(store, conversation_id, &|| Ok(()))
+}
+
+/// Does not read a replacement owner's catalog after waiting for the lock.
+pub(super) fn record_for_mutation_checked(
+    store: &AgentTranscriptStore,
+    conversation_id: &str,
+    check_owner: &impl Fn() -> Result<()>,
+) -> Result<Option<CatalogRecord>> {
     note_indexed_query();
     let _lock = acquire_shared_lock(store)?;
+    check_owner()?;
     let connection = schema::open(&catalog_path(store))?;
-    query::record(&connection, conversation_id)
+    check_owner()?;
+    let record = query::record(&connection, conversation_id)?;
+    check_owner()?;
+    Ok(record)
 }
 
 /// Keyset position for one walk of the latest-root ordering.
