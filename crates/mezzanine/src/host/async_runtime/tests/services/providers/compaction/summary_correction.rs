@@ -324,12 +324,14 @@ async fn qualify_completed_output(kind: &str) {
         .unwrap();
         handle.shutdown().await.unwrap();
     };
+    // Keep the actor future and its large exit value outside the inline join state.
+    let actor_run = Box::pin(actor.run());
     let ((), report, requests, mut exit) = tokio::time::timeout(Duration::from_secs(20), async {
         tokio::join!(
             Box::pin(client),
             Box::pin(provider),
             Box::pin(server),
-            actor.run()
+            async { Box::new(actor_run.await) }
         )
     })
     .await
