@@ -1655,8 +1655,15 @@ impl AgentTranscriptStore {
         entries: &[&TranscriptEntry],
         _lease: &std_fs::File,
     ) -> Result<usize> {
-        self.reconcile_conversation_rows_locked(conversation_id, entries, _lease, false, None)
-            .map(|(bytes, _)| bytes)
+        self.reconcile_conversation_rows_locked(
+            conversation_id,
+            entries,
+            _lease,
+            false,
+            None,
+            || Ok(()),
+        )
+        .map(|(bytes, _)| bytes)
     }
 
     /// Retains the checked descriptor used to sync or write every nonempty
@@ -1670,6 +1677,7 @@ impl AgentTranscriptStore {
         lease: &std_fs::File,
         publish_catalog_at_batch_end: bool,
         extension: Option<ValidatedRawExtension>,
+        check_admitted_root: impl Fn() -> Result<()>,
     ) -> Result<(usize, Option<ReconciledRawTranscript>)> {
         if entries.is_empty() {
             return Ok((0, None));
@@ -1743,6 +1751,7 @@ impl AgentTranscriptStore {
         }
         // Source inspection may have outlasted the original lock selection.
         // Refuse an observed change before opening a writer or repairing RAW.
+        check_admitted_root()?;
         self.check_acquired_conversation_lock(conversation_id, lease)?;
         let mut next_sequence = committed.saturating_add(1);
         let prefix_digest = validated_raw.clone().finalize().into();
@@ -1820,6 +1829,7 @@ impl AgentTranscriptStore {
             let file = source.as_mut().ok_or_else(|| {
                 TranscriptStoreError::invalid_state("matched transcript rows have no raw source")
             })?;
+            check_admitted_root()?;
             self.check_acquired_conversation_lock(conversation_id, lease)?;
             self.check_selected_raw_transcript(conversation_id, &path, file)?;
             file.sync_all()?;
@@ -1843,6 +1853,7 @@ impl AgentTranscriptStore {
             let file = source.as_ref().ok_or_else(|| {
                 TranscriptStoreError::invalid_state("transcript catalog update has no raw source")
             })?;
+            check_admitted_root()?;
             self.check_acquired_conversation_lock(conversation_id, lease)?;
             self.check_selected_raw_transcript(conversation_id, &path, file)?;
             self.publish_transcript_append_catalog(conversation_id)?;

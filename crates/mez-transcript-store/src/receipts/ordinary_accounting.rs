@@ -281,6 +281,7 @@ impl AgentTranscriptStore {
         batch: &TranscriptAppendBatch,
         lease: &File,
         extension: Option<crate::store::ValidatedRawExtension>,
+        admitted_root: Option<&File>,
     ) -> Result<(usize, ReconciledOrdinaryAppend)> {
         let Some(accounting) = batch.row_accounting() else {
             return Err(TranscriptStoreError::invalid_args(
@@ -291,6 +292,11 @@ impl AgentTranscriptStore {
         let before_raw = |error: TranscriptStoreError| {
             error.at_ordinary_append_stage(Stage::BeforeRawReconciliation)
         };
+        let check_root = || match admitted_root {
+            Some(root) => self.check_append_receipt_root(root),
+            None => Ok(()),
+        };
+        check_root().map_err(before_raw)?;
         self.ordinary_accounting_state_locked(batch)
             .map_err(before_raw)?;
         self.ensure_custody_receipts_settled_locked(batch.conversation_id())
@@ -306,6 +312,7 @@ impl AgentTranscriptStore {
                 lease,
                 true,
                 extension,
+                check_root,
             )
             .and_then(|(bytes, source)| {
                 source.map(|source| (bytes, source)).ok_or_else(|| {
@@ -315,6 +322,7 @@ impl AgentTranscriptStore {
                 })
             })
             .map_err(|error| error.at_ordinary_append_stage(Stage::RawReconciliation))?;
+        check_root().map_err(|error| error.at_ordinary_append_stage(Stage::RowAccounting))?;
         let (connection, placement) = self
             .publish_reconciled_ordinary_accounting_locked(batch, accounting, &source, lease)
             .map_err(|error| error.at_ordinary_append_stage(Stage::RowAccounting))?;
@@ -495,7 +503,12 @@ impl AgentTranscriptStore {
             .accept_prepared_transcript_receipt_locked(batch, &receipt, &lease, true)
             .map_err(|error| recovered(error.at_ordinary_append_stage(Stage::ReceiptAdmission)))?;
         let (bytes, source) = self
-            .reconcile_ordinary_accounting_locked(batch, &lease, admitted.extension.take())
+            .reconcile_ordinary_accounting_locked(
+                batch,
+                &lease,
+                admitted.extension.take(),
+                Some(&admitted.root),
+            )
             .map_err(recovered)?;
         self.settle_append_receipt_in_directory(
             batch,
@@ -577,7 +590,8 @@ impl AgentTranscriptStore {
                 self.settle_prepared_transcript_receipt_locked(&batch, &receipt, lease, None)?;
             } else if receipt.row_accounting.is_some() {
                 let batch = receipt.batch()?;
-                let (_, source) = self.reconcile_ordinary_accounting_locked(&batch, lease, None)?;
+                let (_, source) =
+                    self.reconcile_ordinary_accounting_locked(&batch, lease, None, None)?;
                 self.settle_prepared_transcript_receipt_locked(
                     &batch,
                     &receipt,

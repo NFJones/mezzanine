@@ -2890,17 +2890,32 @@ fn accounted_receipt_admission_refuses_replaced_inventory_directory() {
 /// durability owner of an admission that started before the move.
 #[test]
 fn accounted_receipt_admission_refuses_changed_store_root() {
-    refuse_changed_store_root(false);
+    refuse_changed_store_root(StoreRootCheck::Admission);
+}
+
+/// The live commit must recheck its admitted root before opening RAW for write.
+#[test]
+fn accounted_raw_append_refuses_changed_store_root() {
+    refuse_changed_store_root(StoreRootCheck::BeforeRaw);
 }
 
 /// Live settlement still owes the original receipt if its store root changes
 /// after RAW and placement have been synced.
 #[test]
 fn accounted_receipt_settlement_refuses_changed_store_root() {
-    refuse_changed_store_root(true);
+    refuse_changed_store_root(StoreRootCheck::Settlement);
 }
 
-fn refuse_changed_store_root(settling: bool) {
+#[derive(Clone, Copy)]
+enum StoreRootCheck {
+    Admission,
+    BeforeRaw,
+    Settlement,
+}
+
+fn refuse_changed_store_root(check: StoreRootCheck) {
+    let committing = !matches!(check, StoreRootCheck::Admission);
+    let settling = matches!(check, StoreRootCheck::Settlement);
     let workspace = temp_root("receipt-root-selection");
     let root = workspace.join("store");
     let old_root = workspace.join("original");
@@ -2908,7 +2923,7 @@ fn refuse_changed_store_root(settling: bool) {
     let row = entry("conversation-a", 1, TranscriptRole::User);
     let batch = crate::TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
     fs::create_dir_all(root.join(".append-receipts")).unwrap();
-    let original_receipt = settling.then(|| {
+    let original_receipt = committing.then(|| {
         store.accept_transcript_append_receipt(&batch, 1).unwrap();
         let path = fs::read_dir(root.join(".append-receipts"))
             .unwrap()
@@ -2925,6 +2940,9 @@ fn refuse_changed_store_root(settling: bool) {
     if settling {
         *store.receipt_settlement_scan_barrier.lock().unwrap() =
             Some(crate::types::ArchiveRecoveryReadBarrier { observed, resume });
+    } else if committing {
+        *store.raw_extension_barrier.lock().unwrap() =
+            Some(crate::types::ArchiveRecoveryReadBarrier { observed, resume });
     } else {
         store.gate_conversation_receipt_enumeration_for_tests(
             batch.conversation_id(),
@@ -2936,7 +2954,7 @@ fn refuse_changed_store_root(settling: bool) {
         let store = store.clone();
         let batch = batch.clone();
         move || {
-            if settling {
+            if committing {
                 store.commit_accounted_transcript_batch(&batch, 1).map(drop)
             } else {
                 store.accept_transcript_append_receipt(&batch, 1)
@@ -2962,7 +2980,7 @@ fn refuse_changed_store_root(settling: bool) {
     let published = fs::read_dir(root.join(".append-receipts")).unwrap().count();
     let retained = original_receipt.map(|(path, bytes)| (fs::read(path), bytes));
     let raw = store.transcript_path(batch.conversation_id()).unwrap();
-    let before = settling.then(|| fs::read(&raw).unwrap());
+    let before = fs::read(&raw);
     for child in fs::read_dir(&root).unwrap() {
         let child = child.unwrap();
         fs::rename(child.path(), old_root.join(child.file_name())).unwrap();
@@ -2981,10 +2999,14 @@ fn refuse_changed_store_root(settling: bool) {
     if let Some((actual, expected)) = retained {
         assert_eq!(published, 1);
         assert_eq!(actual.unwrap(), expected);
+    } else {
+        assert_eq!(published, 0);
+    }
+    if settling {
         assert_eq!(recovered.unwrap(), 0);
         assert_eq!(after.unwrap(), before.unwrap());
     } else {
-        assert_eq!(published, 0);
+        assert_eq!(before.unwrap_err().kind(), std::io::ErrorKind::NotFound);
         assert!(recovered.unwrap() > 0);
     }
     assert_eq!(rows.unwrap(), vec![row]);
