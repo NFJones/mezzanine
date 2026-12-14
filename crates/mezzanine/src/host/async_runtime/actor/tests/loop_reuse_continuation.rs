@@ -245,6 +245,7 @@ async fn hold_waiting_append(
     let mut candidates = actor.service.claim_bookkeeping_candidates();
     assert_eq!(candidates.len(), 1);
     let work = candidates.pop().unwrap();
+    let conversation = work.candidate.turn.conversation_id.clone();
     let history = work.execute();
     assert!(history.is_ok(), "{history:?}");
     Box::pin(
@@ -263,6 +264,7 @@ async fn hold_waiting_append(
             .take_pending_agent_history_preparations()
             .is_empty()
     );
+    super::replay_epoch_publication::settle_receipt_prerequisite_writes(actor, &conversation).await;
     let completion = super::completion_source_handoff::next_completion(actor).await;
     assert!(
         matches!(&completion, AsyncRuntimeRequest::CompleteTranscriptReceipts { results, .. }

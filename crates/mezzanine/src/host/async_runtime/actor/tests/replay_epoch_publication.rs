@@ -140,6 +140,7 @@ async fn case_with_mode(ephemeral: bool, raw: bool) -> Case {
         .unwrap();
     let (handle, mut actor) =
         AsyncRuntimeSessionActor::new(service, AsyncRuntimeActorConfig::default()).unwrap();
+    settle_startup_retention(&mut actor, CONVERSATION).await;
     let effects = actor.pending_provider_dispatch_side_effects().unwrap();
     actor.admit_committed_side_effects(effects).unwrap();
     let offered = actor
@@ -206,7 +207,12 @@ fn response() -> ModelResponse {
     }
 }
 
-async fn complete(case: &mut Case) -> crate::runtime::RuntimeReplayEpochAttempt {
+async fn complete(case: &mut Case) -> PublicationOffer {
+    queue_publication(case).await;
+    take_attempt(case)
+}
+
+async fn queue_publication(case: &mut Case) {
     let task = case
         .actor
         .service
@@ -216,7 +222,7 @@ async fn complete(case: &mut Case) -> crate::runtime::RuntimeReplayEpochAttempt 
     if task.request.is_none() {
         // Raw admission already queued the original publication; there is no
         // model event or dummy response to synthesize at this boundary.
-        return take_attempt(case);
+        return;
     }
     let (result, _) = crate::test_support::compaction_source::execute_wave(
         &case.actor.service,
@@ -234,19 +240,213 @@ async fn complete(case: &mut Case) -> crate::runtime::RuntimeReplayEpochAttempt 
             .agent_compaction_task_is_claimed("%1", case.generation)
     );
     assert!(case.actor.service.agent_is_compacting("%1"));
-    take_attempt(case)
 }
 
-fn take_attempt(case: &mut Case) -> crate::runtime::RuntimeReplayEpochAttempt {
+/// Settles the startup writer before a replay fixture manually drives subsequent offers.
+/// Protect the fixture's original source even in cases no longer bound to its pane.
+pub(super) async fn settle_startup_retention(actor: &mut AsyncRuntimeSessionActor, source: &str) {
+    let mut startup = actor.drain_persistence_attempts(1, false, true).unwrap();
+    let Some((
+        RuntimeSideEffect::PersistSavedSessionRetention {
+            store,
+            now_unix_seconds,
+            mut protected_conversation_ids,
+            schedule_next,
+        },
+        Some(attempt),
+    )) = startup.pop()
+    else {
+        panic!("expected startup retention before replay publication");
+    };
+    protected_conversation_ids.insert(source.to_owned());
+    let report = tokio::task::spawn_blocking(move || {
+        let _physical = attempt.physical;
+        let report = store
+            .enforce_saved_session_retention(now_unix_seconds, &protected_conversation_ids)
+            .unwrap();
+        PersistenceEvent::TranscriptClaim {
+            claim_id: attempt.claim_id,
+            attempt: Some(attempt.occurrence),
+            outcome: Box::new(PersistenceEvent::SavedSessionRetentionCompleted {
+                report,
+                schedule_next,
+            }),
+        }
+    })
+    .await
+    .unwrap();
+    let mut batch = RuntimeEventBatch::new();
+    batch.push(RuntimeEvent::Persistence(report));
+    actor.apply_runtime_event_batch(batch).await.unwrap();
+}
+
+/// The manual replay driver must not take an append or publication while
+/// settling presentation and checkpoint effects already ahead of it.
+pub(super) async fn settle_replay_prerequisite_writes(actor: &mut AsyncRuntimeSessionActor) {
+    for _ in 0..64 {
+        if !matches!(
+            actor
+                .side_effect_routes
+                .inspect_queued_persistence_for_tests(1)
+                .as_slice(),
+            [RuntimeSideEffect::PersistAgentSessionMetadata { .. }
+                | RuntimeSideEffect::PersistPresentationEntries { .. }]
+        ) {
+            return;
+        }
+        let mut offers = actor.drain_persistence_attempts(1, false, true).unwrap();
+        let (effect, attempt) = offers.pop().expect("eligible replay prerequisite write");
+        let attempt = attempt.expect("prerequisite writer witness");
+        let outcome = match effect {
+            RuntimeSideEffect::PersistAgentSessionMetadata {
+                store,
+                mezzanine_session_id,
+                generation,
+                records,
+                ..
+            } => {
+                let path = store.agent_session_metadata_checkpoint_file(&mezzanine_session_id);
+                let count = records.len();
+                let session = mezzanine_session_id.clone();
+                let physical = attempt.physical;
+                let bytes = tokio::task::spawn_blocking(move || {
+                    let _physical = physical;
+                    store.save_agent_session_metadata_checkpoint(&session, &records)
+                })
+                .await
+                .unwrap()
+                .unwrap();
+                PersistenceEvent::AgentSessionMetadataCompleted {
+                    mezzanine_session_id,
+                    generation,
+                    path,
+                    records: count,
+                    bytes,
+                }
+            }
+            RuntimeSideEffect::PersistPresentationEntries {
+                store,
+                path,
+                entries,
+                attempt: presentation_attempt,
+                ..
+            } => {
+                let conversation_id = entries.first().unwrap().conversation_id.clone();
+                assert_eq!(store.presentation_path(&conversation_id).unwrap(), path);
+                let bytes = store
+                    .append_presentation_many_guarded_async(&entries, Some(attempt.physical))
+                    .await
+                    .unwrap();
+                PersistenceEvent::PresentationCompleted {
+                    conversation_id,
+                    path,
+                    attempts: vec![presentation_attempt],
+                    entries: entries.len(),
+                    bytes,
+                }
+            }
+            _ => unreachable!("ordered queue head changed before the drain"),
+        };
+        actor
+            .apply_runtime_event(RuntimeEvent::Persistence(
+                PersistenceEvent::TranscriptClaim {
+                    claim_id: attempt.claim_id,
+                    attempt: Some(attempt.occurrence),
+                    outcome: Box::new(outcome),
+                },
+            ))
+            .await
+            .unwrap();
+    }
+    panic!("replay prerequisites did not settle within the fixture bound");
+}
+
+/// Advances startup maintenance and subsequent checkpoints, leaving receipt
+/// admission and ordinary appends to the fixture that owns their assertions.
+pub(super) async fn settle_receipt_prerequisite_writes(
+    actor: &mut AsyncRuntimeSessionActor,
+    source: &str,
+) {
+    settle_replay_prerequisite_writes(actor).await;
+    if matches!(
+        actor
+            .side_effect_routes
+            .inspect_queued_persistence_for_tests(1)
+            .as_slice(),
+        [RuntimeSideEffect::PersistSavedSessionRetention { .. }]
+    ) {
+        settle_startup_retention(actor, source).await;
+        settle_replay_prerequisite_writes(actor).await;
+    }
+}
+
+pub(super) struct PublicationOffer(
+    pub(super) crate::runtime::RuntimeReplayEpochAttempt,
+    pub(super) Option<super::super::routes::TranscriptWriteAttempt>,
+);
+
+impl PublicationOffer {
+    fn number(&self) -> u8 {
+        self.0.number()
+    }
+
+    pub(super) fn execute(self) -> PublicationResult {
+        let witness = self.1.map(|attempt| {
+            attempt.begin_history_write();
+            (attempt.claim_id, attempt.occurrence, attempt.physical)
+        });
+        let completion = self.0.execute();
+        PublicationResult {
+            completion,
+            witness: witness.map(|(id, occurrence, _physical)| (id, occurrence)),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct PublicationResult {
+    completion: crate::runtime::RuntimeReplayEpochCompletion,
+    witness: Option<(u64, std::sync::Arc<()>)>,
+}
+
+impl PublicationResult {
+    pub(super) fn error(&self) -> Option<&MezError> {
+        self.completion.error()
+    }
+
+    pub(super) fn event(self) -> RuntimeEvent {
+        let outcome = PersistenceEvent::ReplayEpochCompleted {
+            completion: self.completion,
+        };
+        RuntimeEvent::Persistence(match self.witness {
+            Some((claim_id, occurrence)) => PersistenceEvent::TranscriptClaim {
+                claim_id,
+                attempt: Some(occurrence),
+                outcome: Box::new(outcome),
+            },
+            None => outcome,
+        })
+    }
+}
+
+fn take_attempt(case: &mut Case) -> PublicationOffer {
     let mut attempt = None;
     let mut other = Vec::new();
-    for (effect, claim) in case.actor.drain_persistence_claims(128).unwrap() {
+    for (effect, witness) in case
+        .actor
+        .drain_persistence_attempts(128, false, false)
+        .unwrap()
+    {
         match effect {
             RuntimeSideEffect::PersistReplayEpoch { attempt: actual } => {
-                assert!(claim.is_none());
-                assert!(attempt.replace(actual).is_none());
+                assert!(attempt.replace(PublicationOffer(actual, witness)).is_none());
             }
             effect => {
+                assert!(
+                    witness.is_none(),
+                    "fixture cannot skip a witnessed predecessor: {:?}",
+                    std::mem::discriminant(&effect),
+                );
                 assert!(
                     !matches!(
                         effect,
@@ -260,7 +460,12 @@ fn take_attempt(case: &mut Case) -> crate::runtime::RuntimeReplayEpochAttempt {
         }
     }
     case.actor.admit_committed_side_effects(other).unwrap();
-    attempt.expect("actual canonical worker effect")
+    attempt.unwrap_or_else(|| {
+        panic!(
+            "actual canonical worker effect (persistence head: {:?})",
+            case.actor.side_effect_routes.persistence_queue_head(),
+        )
+    })
 }
 
 fn timer(case: &mut Case) -> crate::Result<RuntimeTransition> {
@@ -271,21 +476,20 @@ fn timer(case: &mut Case) -> crate::Result<RuntimeTransition> {
         })
 }
 
-async fn retry(case: &mut Case) -> crate::runtime::RuntimeReplayEpochAttempt {
+async fn retry(case: &mut Case) -> PublicationOffer {
     let mut batch = RuntimeEventBatch::default();
     batch.push(RuntimeEvent::Timer(crate::runtime::TimerEvent {
         key: RuntimeTimerKey::new(RuntimeTimerKind::CompactionClaim, "%1", case.generation),
         now_ms: 1000,
     }));
     case.actor.apply_runtime_event_batch(batch).await.unwrap();
+    settle_replay_prerequisite_writes(&mut case.actor).await;
     take_attempt(case)
 }
 
-async fn deliver(case: &mut Case, completion: crate::runtime::RuntimeReplayEpochCompletion) {
+async fn deliver(case: &mut Case, completion: PublicationResult) {
     case.actor
-        .apply_runtime_event(RuntimeEvent::Persistence(
-            PersistenceEvent::ReplayEpochCompleted { completion },
-        ))
+        .apply_runtime_event(completion.event())
         .await
         .unwrap();
 }
@@ -667,10 +871,7 @@ async fn async_replay_epoch_publication_persistence_service_recovers_joined_pani
     case.fixture
         .store
         .inject_replay_epoch_fault(Phase::AfterManifestSwap, 1, true);
-    let attempt = complete(&mut case).await;
-    case.actor
-        .admit_committed_side_effects(vec![RuntimeSideEffect::PersistReplayEpoch { attempt }])
-        .unwrap();
+    queue_publication(&mut case).await;
     let Case {
         actor,
         handle,
@@ -700,9 +901,18 @@ async fn async_replay_epoch_publication_persistence_service_recovers_joined_pani
             now_ms: 1000,
         }));
         handle.submit_runtime_events(batch).await.unwrap();
-        let next = run_async_persistence_side_effect_service(&handle, config, |_, _| false)
-            .await
-            .unwrap();
+        // The retry is a separate ordered offer, not necessarily part of the
+        // batch that drains effects queued by the first failure.
+        let next = run_async_persistence_side_effect_service(
+            &handle,
+            AsyncRuntimeSideEffectServiceConfig {
+                max_polls: 64,
+                ..config
+            },
+            |_, _| true,
+        )
+        .await
+        .unwrap();
         let shutdown = handle.shutdown().await;
         (identity, next, shutdown)
     };
@@ -864,9 +1074,7 @@ async fn async_replay_epoch_publication_retains_claim_through_physical_write_and
     let duplicate = completion.clone();
     let transition = case
         .actor
-        .apply_runtime_event(RuntimeEvent::Persistence(
-            PersistenceEvent::ReplayEpochCompleted { completion },
-        ))
+        .apply_runtime_event(completion.event())
         .await
         .unwrap();
     assert!(transition.applied);
@@ -884,11 +1092,7 @@ async fn async_replay_epoch_publication_retains_claim_through_physical_write_and
     assert!(
         !case
             .actor
-            .apply_runtime_event(RuntimeEvent::Persistence(
-                PersistenceEvent::ReplayEpochCompleted {
-                    completion: duplicate
-                }
-            ))
+            .apply_runtime_event(duplicate.event())
             .await
             .unwrap()
             .applied
@@ -924,9 +1128,7 @@ async fn async_replay_epoch_publication_recovers_lost_ack_without_regenerating_h
     assert!(
         !case
             .actor
-            .apply_runtime_event(RuntimeEvent::Persistence(
-                PersistenceEvent::ReplayEpochCompleted { completion }
-            ))
+            .apply_runtime_event(completion.event())
             .await
             .unwrap()
             .applied
@@ -940,6 +1142,69 @@ async fn async_replay_epoch_publication_recovers_lost_ack_without_regenerating_h
             .unwrap()
             .0,
         identity
+    );
+}
+
+/// A replacement writer executes the original prepared publication even when the
+/// first receiver dropped the whole offer without starting its worker.
+#[tokio::test(flavor = "current_thread")]
+async fn async_replay_epoch_publication_restores_dropped_unstarted_offer() {
+    use crate::host::async_runtime::{
+        AsyncRuntimeSideEffectServiceConfig, run_async_persistence_side_effect_service,
+    };
+
+    let mut case = case(false).await;
+    queue_publication(&mut case).await;
+    let Case {
+        actor,
+        handle,
+        fixture,
+        ..
+    } = case;
+    let client = async {
+        let (offers, drained) = handle
+            .drain_ordered_persistence_attempts(1, false, false)
+            .await
+            .unwrap();
+        assert!(!drained);
+        let [(RuntimeSideEffect::PersistReplayEpoch { attempt }, Some(_))] = offers.as_slice()
+        else {
+            panic!("expected the original durable replay offer");
+        };
+        let original_work = attempt.work().clone();
+        let number = attempt.number();
+        drop(offers);
+        assert!(original_work.completed().is_none());
+
+        let report = run_async_persistence_side_effect_service(
+            &handle,
+            AsyncRuntimeSideEffectServiceConfig {
+                max_polls: 64,
+                ..Default::default()
+            },
+            |_, _| true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.failed, 0);
+        let outcome = original_work
+            .completed()
+            .expect("original publication executed");
+        assert_eq!(outcome.attempt_number(), number);
+        assert!(outcome.error().is_none());
+        handle.shutdown().await.unwrap();
+    };
+    let ((), exit) = tokio::join!(Box::pin(client), Box::pin(actor.run()));
+    assert!(!exit.service.agent_is_compacting("%1"));
+    let (_, cold) = fixture
+        .store
+        .load_replay_epoch(CONVERSATION, AgentContext::empty())
+        .unwrap()
+        .unwrap();
+    assert_eq!(cold.revision().get(), 4);
+    assert_eq!(
+        cold.context().chronology()[0].block().content,
+        "accepted canonical head"
     );
 }
 
@@ -960,9 +1225,7 @@ async fn async_replay_epoch_publication_no_store_adopts_without_durable_authorit
     assert!(completion.error().is_none());
     assert!(
         case.actor
-            .apply_runtime_event(RuntimeEvent::Persistence(
-                PersistenceEvent::ReplayEpochCompleted { completion }
-            ))
+            .apply_runtime_event(completion.event())
             .await
             .unwrap()
             .applied
@@ -1126,9 +1389,7 @@ async fn frozen_source_ignores_later_parent_and_store(raw: bool) {
         .unwrap();
     assert!(completion.error().is_none());
     case.actor
-        .apply_runtime_event(RuntimeEvent::Persistence(
-            PersistenceEvent::ReplayEpochCompleted { completion },
-        ))
+        .apply_runtime_event(completion.event())
         .await
         .unwrap();
     assert_adopted(&mut case);

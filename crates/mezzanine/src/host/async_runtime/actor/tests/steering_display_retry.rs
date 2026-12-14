@@ -167,7 +167,10 @@ async fn steering_display_retry_optional_wake_preserves_full_queue_durable_admis
             .steering_presentation_retry_timer_needed()
     );
     assert!(fixture.actor.timers.idle_cleanup.is_none());
-    let durable = fixture.actor.drain_persistence_side_effects(32).unwrap();
+    let durable = fixture
+        .actor
+        .side_effect_routes
+        .inspect_queued_persistence_for_tests(32);
     assert!(matches!(
         durable.as_slice(),
         [RuntimeSideEffect::PersistAgentSessionMetadata { .. }]
@@ -177,6 +180,7 @@ async fn steering_display_retry_optional_wake_preserves_full_queue_durable_admis
     assert!(
         matches!(released.as_slice(), [RuntimeSideEffect::ScheduleTimer { key, .. }] if key == &filler)
     );
+    super::replay_epoch_publication::settle_replay_prerequisite_writes(&mut fixture.actor).await;
     for _ in 0..3 {
         fixture.actor.queue_steering_presentation_retry_idle_wake();
     }
@@ -189,7 +193,10 @@ async fn steering_display_retry_optional_wake_preserves_full_queue_durable_admis
             .is_empty()
     );
     fixture.idle(key, false).await;
-    let published = fixture.actor.drain_persistence_side_effects(32).unwrap();
+    let published = fixture
+        .actor
+        .side_effect_routes
+        .inspect_queued_persistence_for_tests(32);
     assert!(matches!(
         published.as_slice(),
         [RuntimeSideEffect::PersistSteeringPresentation { .. }]
@@ -311,14 +318,17 @@ async fn steering_display_retry_indefinite_idle_callbacks_eventually_install_onc
         assert!(
             fixture
                 .actor
-                .drain_persistence_side_effects(32)
-                .unwrap()
+                .side_effect_routes
+                .inspect_queued_persistence_for_tests(32)
                 .is_empty()
         );
     }
     let key = fixture.take_idle();
     fixture.idle(key, false).await;
-    let effects = fixture.actor.drain_persistence_side_effects(32).unwrap();
+    let effects = fixture
+        .actor
+        .side_effect_routes
+        .inspect_queued_persistence_for_tests(32);
     assert!(matches!(
         effects.as_slice(),
         [RuntimeSideEffect::PersistSteeringPresentation { .. }]

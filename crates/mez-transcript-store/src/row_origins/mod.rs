@@ -574,6 +574,17 @@ impl AgentTranscriptStore {
         Ok(())
     }
 
+    /// Stages an interrupted rewrite before RAW replacement in a generated store.
+    #[cfg(feature = "test-support")]
+    pub fn stage_uninstalled_row_origins_rewrite_for_tests(
+        &self,
+        conversation: &str,
+    ) -> Result<()> {
+        let _lease = self.acquire_conversation_lock(conversation)?;
+        let raw = self.existing_transcript_path_for(conversation)?;
+        self.prepare_row_origins_rewrite_locked(conversation, &raw, &[], &BTreeMap::new())
+    }
+
     /// Reconciles an interrupted rename without creating identity state for an
     /// untouched conversation. Unexpected images refuse only this conversation;
     /// they cannot be repaired by reassigning IDs or silently deleting the intent.

@@ -1216,6 +1216,10 @@ async fn qualify_actor_claim(expire: bool, replace: bool) {
     let (handle, actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
     let control = async {
         let result = std::panic::AssertUnwindSafe(async {
+            use crate::host::async_runtime::tests::actor_fixture::{
+                drain_after_metadata, settle_startup_retention,
+            };
+            settle_startup_retention(&handle).await;
             let mut batch = RuntimeEventBatch::new();
             batch.push(RuntimeEvent::AgentProvider(AgentProviderEvent::Completed {
                 agent_id: AgentId::opaque(dispatch.turn.agent_id.clone()).unwrap(),
@@ -1227,10 +1231,8 @@ async fn qualify_actor_claim(expire: bool, replace: bool) {
                 handle.submit_runtime_events(batch).await.unwrap().applied,
                 1
             );
-            let first = handle
-                .drain_persistence_side_effects(128)
+            let first = drain_after_metadata(&handle)
                 .await
-                .unwrap()
                 .into_iter()
                 .find_map(|effect| match effect {
                     RuntimeSideEffect::SettleAgentProviderPersistence { work } => Some(work),
@@ -1297,10 +1299,8 @@ async fn qualify_actor_claim(expire: bool, replace: bool) {
                 handle.submit_runtime_events(timer).await.unwrap().applied,
                 1
             );
-            let reoffered: Vec<_> = handle
-                .drain_persistence_side_effects(128)
+            let reoffered: Vec<_> = drain_after_metadata(&handle)
                 .await
-                .unwrap()
                 .into_iter()
                 .filter_map(|effect| match effect {
                     RuntimeSideEffect::SettleAgentProviderPersistence { work } => Some(work),
@@ -1493,10 +1493,8 @@ async fn qualify_actor_claim(expire: bool, replace: bool) {
                 assert!(!original_root.join("issues.sqlite").exists());
                 tokio::time::resume();
             } else {
-                let successor = handle
-                    .drain_persistence_side_effects(128)
+                let successor = drain_after_metadata(&handle)
                     .await
-                    .unwrap()
                     .into_iter()
                     .find_map(|effect| match effect {
                         RuntimeSideEffect::SettleAgentProviderPersistence { work } => Some(work),

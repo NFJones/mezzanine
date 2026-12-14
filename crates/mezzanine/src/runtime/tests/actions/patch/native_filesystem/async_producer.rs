@@ -40,6 +40,27 @@ impl ActorFixture {
         }
     }
 
+    /// Runs only the initial saved-session retention offer before a saved archive test.
+    pub(super) async fn with_startup_retention(fixture: Fixture) -> Self {
+        use crate::host::async_runtime::{
+            AsyncRuntimeSideEffectServiceConfig, run_async_persistence_side_effect_service,
+        };
+        let actor = Self::new(fixture);
+        let report = run_async_persistence_side_effect_service(
+            &actor.handle,
+            AsyncRuntimeSideEffectServiceConfig {
+                max_polls: 1,
+                drain_limit: 1,
+                ..Default::default()
+            },
+            |_, _| false,
+        )
+        .await
+        .unwrap();
+        assert_eq!((report.drained, report.completed, report.failed), (1, 1, 0));
+        actor
+    }
+
     /// Returns the original canonical fixture directory without changing ownership.
     fn root(&self) -> &std::path::Path {
         &self.fixture.as_ref().unwrap().root

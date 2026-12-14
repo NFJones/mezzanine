@@ -69,6 +69,10 @@ async fn qualify_spawn_creation_hooks(submit_policy: Option<&str>) {
     let history = actor.retain_history_workers_for_tests();
     let control = async {
         let observed = std::panic::AssertUnwindSafe(async {
+            use crate::host::async_runtime::tests::actor_fixture::{
+                drain_after_metadata, settle_startup_retention,
+            };
+            settle_startup_retention(&handle).await;
             let mut batch = RuntimeEventBatch::new();
             batch.push(RuntimeEvent::AgentProvider(AgentProviderEvent::Completed {
                 agent_id,
@@ -80,10 +84,8 @@ async fn qualify_spawn_creation_hooks(submit_policy: Option<&str>) {
                 handle.submit_runtime_events(batch).await.unwrap().applied,
                 1
             );
-            let spawn = handle
-                .drain_persistence_side_effects(128)
+            let spawn = drain_after_metadata(&handle)
                 .await
-                .unwrap()
                 .into_iter()
                 .find_map(|effect| match effect {
                     RuntimeSideEffect::SettleAgentProviderPersistence { work }

@@ -2924,6 +2924,27 @@ fn selected_ordinary_receipt_requires_original_journal() {
     let reused_name = store.commit_selected_ordinary_receipt(&batch, 1, &selected);
     let reused_bytes = fs::read(&journal).unwrap();
     fs::remove_file(&journal).unwrap();
+    let mut conflicting_row = row.clone();
+    conflicting_row.created_at_unix_seconds ^= 1;
+    let conflicting_raw = format!(
+        "{}\n",
+        crate::encode_transcript_entry(&conflicting_row).unwrap()
+    );
+    fs::write(&raw, &conflicting_raw).unwrap();
+    let conflicting_rows = store
+        .commit_selected_ordinary_receipt(&batch, 1, &selected)
+        .unwrap_err();
+    assert_eq!(
+        conflicting_rows.kind(),
+        crate::TranscriptStoreErrorKind::Conflict
+    );
+    assert_eq!(
+        conflicting_rows.ordinary_append_stage(),
+        Some(crate::OrdinaryAppendFailureStage::ReceiptSettlement)
+    );
+    assert!(!conflicting_rows.is_verified_receipt_overlap_mismatch());
+    assert_eq!(fs::read(&raw).unwrap(), conflicting_raw.as_bytes());
+    assert!(!journal.exists());
     fs::write(&raw, []).unwrap();
     let missing_rows = store.commit_selected_ordinary_receipt(&batch, 1, &selected);
     let raw_after_refusal = fs::read(&raw).unwrap();

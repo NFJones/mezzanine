@@ -246,6 +246,7 @@ async fn qualify_transport_retry(sse: bool) {
         stopped.notified().await;
         handle.shutdown().await.unwrap();
     };
+    // Keep the actor state and exit out of the fixture's inline join frame.
     let actor_run = Box::pin(actor.run());
     let ((), report, requests, mut exit) = tokio::time::timeout(Duration::from_secs(15), async {
         tokio::join!(

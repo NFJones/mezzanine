@@ -331,23 +331,18 @@ async fn async_actor_peer_presentation_retry_timer_waits_for_write_and_settles()
         "peer-message recipient={} sequence=1 id=actor-presentation-retry",
         recipient.agent_id
     );
-    let pending_effects = service
+    let mut pending_effects = service
         .drain_transcript_persistence_transition()
         .side_effects
         .into_iter()
-        .filter_map(|effect| match effect {
-            RuntimeSideEffect::PersistPresentationEntries {
-                path,
-                entries,
-                attempt,
-                ..
-            } => Some((path, entries, attempt)),
-            _ => None,
-        })
+        .filter(|effect| matches!(effect, RuntimeSideEffect::PersistPresentationEntries { .. }))
         .collect::<Vec<_>>();
     let receipt_effect_index = pending_effects
         .iter()
-        .position(|(_, entries, _)| {
+        .position(|effect| {
+            let RuntimeSideEffect::PersistPresentationEntries { entries, .. } = effect else {
+                unreachable!("only presentation writes were retained");
+            };
             entries.iter().any(|entry| {
                 entry
                     .source_text
@@ -356,10 +351,17 @@ async fn async_actor_peer_presentation_retry_timer_waits_for_write_and_settles()
             })
         })
         .expect("receipt presentation must be in flight before actor startup");
-    for (index, (path, entries, attempt)) in pending_effects.iter().enumerate() {
-        if index == receipt_effect_index {
-            continue;
-        }
+    let receipt_effect = pending_effects.remove(receipt_effect_index);
+    for effect in &pending_effects {
+        let RuntimeSideEffect::PersistPresentationEntries {
+            path,
+            entries,
+            attempt,
+            ..
+        } = effect
+        else {
+            unreachable!("only presentation writes were retained");
+        };
         let bytes = store.append_presentation_many(entries).unwrap();
         service
             .apply_persistence_transition(PersistenceEvent::PresentationCompleted {
@@ -371,12 +373,38 @@ async fn async_actor_peer_presentation_retry_timer_waits_for_write_and_settles()
             })
             .unwrap();
     }
-    let (path, entries, attempt) = pending_effects[receipt_effect_index].clone();
-
     let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
         .build()
         .unwrap();
     let client = async {
+        let startup = run_async_persistence_side_effect_service(
+            &handle,
+            AsyncRuntimeSideEffectServiceConfig {
+                max_polls: 1,
+                ..Default::default()
+            },
+            |_, _| false,
+        )
+        .await
+        .unwrap();
+        assert_eq!((startup.completed, startup.failed), (1, 0));
+        handle
+            .queue_runtime_side_effects(vec![receipt_effect])
+            .await
+            .unwrap();
+        let mut offered = handle.drain_persistence_attempts(1).await.unwrap();
+        let Some((
+            RuntimeSideEffect::PersistPresentationEntries {
+                path,
+                entries,
+                attempt,
+                ..
+            },
+            Some(witness),
+        )) = offered.pop()
+        else {
+            panic!("expected the original witnessed peer presentation write");
+        };
         assert!(
             handle
                 .drain_timer_side_effects(8)
@@ -390,16 +418,21 @@ async fn async_actor_peer_presentation_retry_timer_waits_for_write_and_settles()
                 )),
             "an in-flight presentation write must not arm peer delivery"
         );
+        drop(witness.physical);
         let mut failed = RuntimeEventBatch::new();
         failed.push(RuntimeEvent::Persistence(
-            PersistenceEvent::PresentationFailed {
-                conversation_id: conversation_id.clone(),
-                path,
-                attempts: vec![attempt],
-                entries: entries.len(),
-                stage: crate::runtime::PresentationAppendFailureStage::Uncertain,
-                evidence: None,
-                error: "injected write failure".to_string(),
+            PersistenceEvent::TranscriptClaim {
+                claim_id: witness.claim_id,
+                attempt: Some(witness.occurrence),
+                outcome: Box::new(PersistenceEvent::PresentationFailed {
+                    conversation_id: conversation_id.clone(),
+                    path,
+                    attempts: vec![attempt],
+                    entries: entries.len(),
+                    stage: crate::runtime::PresentationAppendFailureStage::Uncertain,
+                    evidence: None,
+                    error: "injected write failure".to_string(),
+                }),
             },
         ));
         assert_eq!(
@@ -434,39 +467,24 @@ async fn async_actor_peer_presentation_retry_timer_waits_for_write_and_settles()
             handle.drain_timer_side_effects(8).await.unwrap().is_empty(),
             "the retry write is in flight and must not re-arm delivery"
         );
-        let retry_effect = handle
-            .drain_persistence_side_effects(8)
-            .await
-            .unwrap()
-            .into_iter()
-            .find_map(|effect| match effect {
-                RuntimeSideEffect::PersistPresentationEntries {
-                    path,
-                    entries,
-                    attempt,
-                    ..
-                } => Some((path, entries, attempt)),
-                _ => None,
-            })
-            .expect("retry timer must queue one presentation write");
-        let bytes = store.append_presentation_many(&retry_effect.1).unwrap();
-        let mut completed = RuntimeEventBatch::new();
-        completed.push(RuntimeEvent::Persistence(
-            PersistenceEvent::PresentationCompleted {
-                conversation_id: conversation_id.clone(),
-                path: retry_effect.0,
-                attempts: vec![retry_effect.2],
-                entries: retry_effect.1.len(),
-                bytes,
+        let report = run_async_persistence_side_effect_service(
+            &handle,
+            AsyncRuntimeSideEffectServiceConfig {
+                max_polls: 1,
+                ..Default::default()
             },
-        ));
+            |_, _| false,
+        )
+        .await
+        .unwrap();
         assert_eq!(
-            handle
-                .submit_runtime_events(completed)
-                .await
-                .unwrap()
-                .applied,
-            1
+            (
+                report.drained,
+                report.completed,
+                report.failed,
+                report.applied_events
+            ),
+            (1, 1, 0, 1)
         );
         assert!(
             handle.drain_timer_side_effects(8).await.unwrap().is_empty(),
@@ -1823,6 +1841,7 @@ async fn async_actor_fork_spawn_reads_history_and_reuses_cached_response() {
         let input = encode_control_body(
             r#"{"jsonrpc":"2.0","id":"fork","method":"agent/spawn","params":{"parent_agent":{"agent_id":"agent-%1"},"placement":{"mode":"new-pane"},"role":"explorer","session":"fork","prompt":"inspect inherited history","skip_initial_turn":true,"idempotency_key":"fork-once"}}"#,
         );
+        super::super::actor_fixture::settle_startup_retention(&handle).await;
         let connection = ControlConnectionState::trusted_existing_client(primary);
         let first = handle
             .handle_control_input_for_connection_with_snapshots(
@@ -1934,11 +1953,12 @@ async fn async_actor_fork_history_lock_does_not_block_lifecycle() {
         .write(true)
         .open(lock_path)
         .unwrap();
-    rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
     let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
         .build()
         .unwrap();
     let client = async {
+        super::super::actor_fixture::settle_startup_retention(&handle).await;
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
         let fork_handle = handle.clone();
         let fork = tokio::spawn(async move {
             fork_handle.handle_control_input_for_connection_with_snapshots(

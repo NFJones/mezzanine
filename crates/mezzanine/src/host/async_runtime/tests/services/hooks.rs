@@ -362,8 +362,13 @@ async fn assert_required_audit_reload_preserves_older_write(lose_predecessor: bo
         assert!(!restored.exists());
         let predecessor = if lose_predecessor {
             let observation = handle.observe_ordered_audit_batch();
-            let drained = handle
-                .drain_ordered_persistence_attempts(64, false, observation.witness())
+            let (drained, _) = handle
+                .drain_ordered_persistence_attempts_observed(
+                    64,
+                    false,
+                    false,
+                    observation.witness(),
+                )
                 .await
                 .unwrap();
             assert!(drained.iter().any(|(effect, _)| matches!(effect,
@@ -488,7 +493,12 @@ async fn assert_required_audit_reload_preserves_older_write(lose_predecessor: bo
 /// without exposing the proposed policy while the join is outstanding.
 #[tokio::test(flavor = "current_thread")]
 async fn required_audit_reload_waits_for_original_worker_join() {
-    assert_audit_reload_waits_for_join(AuditReloadOutcome::Installed).await;
+    for separate_bookkeeping in [false, true] {
+        assert_audit_reload_waits_for_join(AuditReloadOutcome::Installed {
+            separate_bookkeeping,
+        })
+        .await;
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -518,7 +528,7 @@ async fn required_audit_reload_rechecks_original_caller_after_join() {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AuditReloadOutcome {
-    Installed,
+    Installed { separate_bookkeeping: bool },
     WriteFailure,
     DirectorySyncFailure,
     Shutdown,
@@ -529,7 +539,16 @@ enum AuditReloadOutcome {
 async fn assert_audit_reload_waits_for_join(outcome: AuditReloadOutcome) {
     use crate::control::{decode_control_frame, encode_control_body};
     use crate::security::audit::AuditAppendStatus;
+    use crate::storage::transcript::{AgentTranscriptStore, TranscriptAppendBatch};
+    use mez_agent::transcript::{TranscriptEntry, TranscriptRole};
 
+    let installed = matches!(outcome, AuditReloadOutcome::Installed { .. });
+    let separate_bookkeeping = matches!(
+        outcome,
+        AuditReloadOutcome::Installed {
+            separate_bookkeeping: true
+        }
+    );
     let fail_write = outcome == AuditReloadOutcome::WriteFailure;
     let fail_sync = matches!(
         outcome,
@@ -608,7 +627,17 @@ async fn assert_audit_reload_waits_for_join(outcome: AuditReloadOutcome) {
         ));
         let first_offer = async {
             loop {
-                for (effect, _) in handle.drain_persistence_attempts(16).await.unwrap() {
+                let observation = handle.observe_ordered_audit_batch();
+                let (attempts, _) = handle
+                    .drain_ordered_persistence_attempts_observed(
+                        16,
+                        false,
+                        false,
+                        observation.witness(),
+                    )
+                    .await
+                    .unwrap();
+                for (effect, _) in attempts {
                     if let RuntimeSideEffect::PersistTrackedAuditLog { work } = effect {
                         return work;
                     }
@@ -657,6 +686,52 @@ async fn assert_audit_reload_waits_for_join(outcome: AuditReloadOutcome) {
             result = read => result.unwrap(),
         };
         assert_eq!(parse(&state.output)["result"]["value"], false);
+        let later = if installed {
+            let store = AgentTranscriptStore::new(root.join("transcripts"));
+            let row = TranscriptEntry {
+                conversation_id: "after-audit-restore".into(),
+                sequence: 1,
+                created_at_unix_seconds: 1,
+                role: TranscriptRole::User,
+                turn_id: "after-audit-restore-turn".into(),
+                agent_id: "agent-%1".into(),
+                pane_id: "%1".into(),
+                content: "persist after restoration joins".into(),
+            };
+            let path = store.transcript_path(&row.conversation_id).unwrap();
+            let batch = TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+            assert_eq!(
+                handle
+                    .queue_service_transcript_for_tests(
+                        RuntimeSideEffect::PersistTranscriptEntries {
+                            store: store.clone(),
+                            path: path.clone(),
+                            batch: batch.clone(),
+                        }
+                    )
+                    .await
+                    .unwrap(),
+                1
+            );
+            assert!(
+                store
+                    .has_unsettled_append_receipts(&row.conversation_id)
+                    .unwrap()
+            );
+            assert!(handle.drain_parallel_append(false).await.unwrap().is_none());
+            assert!(
+                handle
+                    .drain_persistence_attempts(16)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(!path.exists());
+            assert!(!receipt.worker_joined());
+            Some((store, row, batch, path))
+        } else {
+            None
+        };
         if matches!(
             outcome,
             AuditReloadOutcome::Shutdown | AuditReloadOutcome::ShutdownAfterSyncFailure
@@ -689,7 +764,16 @@ async fn assert_audit_reload_waits_for_join(outcome: AuditReloadOutcome) {
                 .unwrap();
             assert_eq!(parse(&detach.output)["result"]["detached"], true);
         }
-        let attempts = handle.drain_persistence_attempts(16).await.unwrap();
+        let observation = handle.observe_ordered_audit_batch();
+        let (attempts, _) = handle
+            .drain_ordered_persistence_attempts_observed(
+                16,
+                separate_bookkeeping,
+                false,
+                observation.witness(),
+            )
+            .await
+            .unwrap();
         let [(RuntimeSideEffect::PersistTrackedAuditLog { work }, None)] = attempts.as_slice()
         else {
             panic!("expected the original restoration as the only replacement offer");
@@ -724,6 +808,33 @@ async fn assert_audit_reload_waits_for_join(outcome: AuditReloadOutcome) {
             assert!(result.get("error").is_some(), "{result}");
             assert!(!audit.exists());
         }
+        if let Some((store, row, batch, path)) = later {
+            assert!(
+                !path.exists(),
+                "writer offered the later append before adoption"
+            );
+            let report = crate::host::async_runtime::run_async_persistence_side_effect_service(
+                &handle,
+                AsyncRuntimeSideEffectServiceConfig {
+                    max_polls: 64,
+                    drain_limit: 16,
+                    idle_interval: Duration::from_millis(1),
+                },
+                |_, _| false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(report.completed, 1);
+            assert_eq!(report.failed, 0);
+            assert_eq!(store.inspect(&row.conversation_id).unwrap(), vec![row]);
+            assert!(store.pending_append_receipts().unwrap().is_empty());
+            assert!(
+                !handle
+                    .owns_transcript_claim_for_tests(batch, path)
+                    .await
+                    .unwrap()
+            );
+        }
         handle.shutdown().await.unwrap();
     };
     let ((), exit) = tokio::time::timeout(Duration::from_secs(10), async {
@@ -733,11 +844,7 @@ async fn assert_audit_reload_waits_for_join(outcome: AuditReloadOutcome) {
     .unwrap();
     assert_eq!(
         exit.service.config_layers()[0].text,
-        if outcome == AuditReloadOutcome::Installed {
-            enabled
-        } else {
-            disabled
-        }
+        if installed { enabled } else { disabled }
     );
     std::fs::remove_dir_all(root).unwrap();
 }

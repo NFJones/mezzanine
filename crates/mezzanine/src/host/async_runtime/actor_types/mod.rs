@@ -33,7 +33,8 @@ mod render;
 mod request;
 
 pub(in crate::host::async_runtime) use request::{
-    ExternalActionCompletion, TranscriptReceiptReply,
+    ExternalActionCompletion, LiveTranscriptReceipt, TranscriptReceiptAcceptance,
+    TranscriptReceiptGroup, TranscriptReceiptReply,
 };
 
 #[cfg(test)]

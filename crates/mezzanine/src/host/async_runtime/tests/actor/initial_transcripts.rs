@@ -338,11 +338,13 @@ async fn async_actor_initial_transcript_conflict_keeps_owner_without_retry_loop(
             run_async_persistence_side_effect_service(
                 &handle,
                 AsyncRuntimeSideEffectServiceConfig {
-                    max_polls: 10_000,
+                    // Observe one attempt, not a successful final drain: the
+                    // test deliberately leaves the refused original claim owned.
+                    max_polls: 1,
                     drain_limit: 1,
                     idle_interval: Duration::from_millis(1),
                 },
-                |polls, _| polls >= 1,
+                |_, _| false,
             ),
         )
         .await

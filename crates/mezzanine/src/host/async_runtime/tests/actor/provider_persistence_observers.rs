@@ -133,6 +133,7 @@ async fn qualify(cancel: bool) {
     let shutdown = handle.clone();
     let owned_root = root.clone();
     let client = tokio::spawn(async move {
+        super::super::actor_fixture::settle_startup_retention(&handle).await;
         handle
             .record_claimed_agent_provider_task_for_tests(task.turn_id.clone(), 1)
             .await
@@ -148,7 +149,7 @@ async fn qualify(cancel: bool) {
             handle.submit_runtime_events(batch).await.unwrap().applied,
             1
         );
-        let effects = handle.drain_persistence_side_effects(64).await.unwrap();
+        let effects = super::super::actor_fixture::drain_after_metadata(&handle).await;
         let original = effects
             .iter()
             .find_map(|effect| match effect {

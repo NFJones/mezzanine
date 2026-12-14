@@ -9,44 +9,59 @@ use crate::host::async_runtime::{
 #[tokio::test]
 async fn budget_metadata_transport_holds_original_and_rechecks_sibling() {
     for mcp in [false, true] {
-        qualify_metadata_transport(mcp, false, false).await;
+        Box::pin(qualify_metadata_transport(mcp, false, false)).await;
     }
 }
 
 #[tokio::test]
 async fn budget_metadata_transport_skills_recheck_before_load_and_hand_off() {
-    qualify_metadata_transport(false, true, false).await;
+    Box::pin(qualify_metadata_transport(false, true, false)).await;
 }
 
 /// Both rejected sends must publish their own results even when no send
 /// reaches storage reservation and there is no message completion group.
 #[tokio::test]
 async fn budget_metadata_transport_skills_preserve_two_rejected_stored_sends() {
-    qualify_metadata_transport(false, true, true).await;
+    Box::pin(qualify_metadata_transport(false, true, true)).await;
 }
 
 async fn qualify_metadata_transport(mcp: bool, skills: bool, rejected_sends: bool) {
+    let prepared = if skills {
+        let (service, primary) =
+            super::super::super::incomplete::offline_service_fixture_with_config(
+                |service, root, config| {
+                    // Native path resolution includes the config root's macros directory.
+                    std::fs::create_dir(root.join("macros")).unwrap();
+                    service.set_config_root(root.to_owned());
+                    let skill = root.join("skills/budget-review");
+                    std::fs::create_dir_all(&skill).unwrap();
+                    std::fs::write(skill.join("SKILL.md"), "---\nname: budget-review\ndescription: Budget fixture metadata\ndiscovery: true\n---\nBUDGET_SKILL_BODY\n").unwrap();
+                    *config = config.replacen("[agents]\n", "[agents]\nenabled_actions=[\"say\",\"request_skills\",\"call_skill\",\"list_agents\",\"send_message\"]\n", 1);
+                    config.push_str("\n[skills]\ndiscovery=true\n");
+                },
+            );
+        let (service, agent, turn) = super::super::super::incomplete::prepare_fixture_turn(
+            service,
+            &primary,
+            "durable wire ACK",
+        )
+        .await;
+        prepare_budget_claim(service, agent, turn, BudgetLimits::default()).await
+    } else {
+        prepared_case(BudgetLimits::default()).await
+    };
     let Prepared {
         mut service,
         dispatch,
         store,
         member,
         mut root,
-    } = prepared_case(BudgetLimits::default()).await;
+    } = prepared;
     service.use_provider_settlement_effect_adapter();
     if rejected_sends {
         service.enable_stored_message_actions().unwrap();
     }
     let response = if skills {
-        let root = root.0.as_ref().unwrap();
-        service.set_config_root(root.clone());
-        let skill = root.join("skills/budget-review");
-        std::fs::create_dir_all(&skill).unwrap();
-        std::fs::write(skill.join("SKILL.md"), "---\nname: budget-review\ndescription: Budget fixture metadata\ndiscovery: true\n---\nBUDGET_SKILL_BODY\n").unwrap();
-        let mut layers = service.config_layers().to_vec();
-        layers[0].text = layers[0].text.replacen("[agents]\n", "[agents]\nenabled_actions=[\"say\",\"request_skills\",\"call_skill\",\"list_agents\",\"send_message\"]\n", 1);
-        layers[0].text.push_str("\n[skills]\ndiscovery=true\n");
-        service.replace_config_layers_async(layers).await.unwrap();
         let pane = &dispatch.turn.pane_id;
         let surface = mez_agent::AllowedActionSet::from_actions([
             mez_agent::AllowedAction::Say,
@@ -55,12 +70,15 @@ async fn qualify_metadata_transport(mcp: bool, skills: bool, rejected_sends: boo
             mez_agent::AllowedAction::ListAgents,
             mez_agent::AllowedAction::SendMessage,
         ]);
-        let mut session = service.agent_shell_store().get(pane).unwrap().clone();
-        session.allowed_actions = Some(surface.clone());
-        service
-            .agent_shell_store_mut()
-            .restore_session(pane, session)
-            .unwrap();
+        assert_eq!(
+            service
+                .agent_shell_store()
+                .get(pane)
+                .unwrap()
+                .allowed_actions
+                .as_ref(),
+            Some(&surface),
+        );
         let mut actions = vec![
             serde_json::json!({"type":"request_skills"}),
             serde_json::json!({"type":"call_skill","name":"budget-review"}),
@@ -93,6 +111,10 @@ async fn qualify_metadata_transport(mcp: bool, skills: bool, rejected_sends: boo
     // Keep the large exercise out of the unwind adapter and the joined fixture.
     let control = Box::pin(async {
         let exercise = std::panic::AssertUnwindSafe(Box::pin(async {
+                use crate::host::async_runtime::tests::actor_fixture::{
+                    drain_after_metadata, settle_startup_retention,
+                };
+                settle_startup_retention(&handle).await;
                 let mut events = RuntimeEventBatch::new();
                 events.push(RuntimeEvent::AgentProvider(AgentProviderEvent::Completed {
                     agent_id: AgentId::opaque(dispatch.turn.agent_id.clone()).unwrap(),
@@ -100,7 +122,7 @@ async fn qualify_metadata_transport(mcp: bool, skills: bool, rejected_sends: boo
                     execution: Box::new(response),
                 }));
                 assert_eq!(handle.submit_runtime_events(events).await.unwrap().applied, 1);
-                let effects = handle.drain_persistence_side_effects(128).await.unwrap();
+                let effects = drain_after_metadata(&handle).await;
                 let (mut offered, mut other): (Vec<_>, Vec<_>) = effects.into_iter().partition(|effect| matches!(effect,
                     RuntimeSideEffect::SettleAgentProviderPersistence { work } if work.turn.turn_id == dispatch.turn.turn_id));
                 assert_eq!(offered.len(), 1, "metadata must retain an original claim-only phase before effects");
@@ -117,7 +139,7 @@ async fn qualify_metadata_transport(mcp: bool, skills: bool, rejected_sends: boo
                 let duplicate = work.clone();
                 assert_eq!(phase.execute(&handle, work).await.unwrap().failed, 0);
                 assert_eq!(phase.execute(&handle, duplicate).await.unwrap().failed, 0);
-                let effects = handle.drain_persistence_side_effects(128).await.unwrap();
+                let effects = drain_after_metadata(&handle).await;
                 let (mut offered, rest): (Vec<_>, Vec<_>) = effects.into_iter().partition(|effect| matches!(effect,
                     RuntimeSideEffect::SettleAgentProviderPersistence { work } if work.turn.turn_id == dispatch.turn.turn_id));
                 other.extend(rest);
@@ -139,7 +161,7 @@ async fn qualify_metadata_transport(mcp: bool, skills: bool, rejected_sends: boo
                 policy(&store, &member, TokenLimit::Unlimited, TokenLimit::Unlimited).await;
                 assert_eq!(phase.execute(&handle, work).await.unwrap().failed, 0);
                 if skills && !rejected_sends {
-                    let effects = handle.drain_persistence_side_effects(128).await.unwrap();
+                    let effects = drain_after_metadata(&handle).await;
                     let (mut offered, rest): (Vec<_>, Vec<_>) = effects.into_iter().partition(|effect| matches!(effect,
                         RuntimeSideEffect::SettleAgentProviderPersistence { work } if work.turn.turn_id == dispatch.turn.turn_id));
                     other.extend(rest);
@@ -154,7 +176,8 @@ async fn qualify_metadata_transport(mcp: bool, skills: bool, rejected_sends: boo
         handle.shutdown().await.unwrap();
         exercise
     });
-    let actor = Box::pin(async move { Box::new(actor.run().await) });
+    let actor = Box::pin(actor.run());
+    let actor = async move { Box::new(actor.await) };
     let (exercise, mut exit) = tokio::join!(control, actor);
     let joined = tokio::time::timeout(Duration::from_secs(10), history.join()).await;
     exit.service.terminate_all_pane_processes().unwrap();

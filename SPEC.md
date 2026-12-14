@@ -16486,7 +16486,43 @@ The baseline command capabilities are:
   exact append receipt is synced off actor ownership. A producer reply that
   acknowledges that append MUST wait for receipt admission; a rejected receipt
   MUST NOT acknowledge its rows as accepted. Startup MUST similarly fence
-  transferred service-owned appends until their receipts are synced. A process
+  transferred service-owned appends until their receipts are synced. A live
+  ordinary writer MUST retain and revalidate the originally selected root and
+  journal, including across same-process writer replacement. A missing or
+  replaced live journal MUST NOT be recreated or substituted; checked cold
+  recovery is a separate operation. Live selections MUST reserve finite
+  descriptor custody before admission. Capacity refusal is not acceptance:
+  a direct proposal can be refused without waiting for a writer, while the
+  writer MAY resume the original service-owned proposal after a slot returns
+  only if its refused admission did not enter storage. Small
+  ordinary appends to independent conversations on the same live store handle
+  MAY be admitted and written concurrently within bounded slots, including
+  within a single producer submission. The producer receives one reply after
+  each original receipt outcome is accounted for; any refusal makes that reply
+  an error without revoking receipts already synced for independent claims.
+  A later append MUST NOT bypass earlier work on the same conversation or a
+  potentially aliased conversation name. A ready append MUST NOT overtake a
+  queued shared write such as audit, configuration, or archive maintenance.
+  Receipt admission that can repair prior RAW, row placement, or replay state
+  MUST NOT run ahead of an earlier conflicting history write. In particular,
+  archive, restore, retention, and durable replay publication retain their
+  admission fences until the actor observes the exact write outcome. Physical
+  write return alone does not retire the actor's original claim. A permanently refused
+  ordinary claim MAY stop fencing unrelated ordinary appends only after its
+  exact worker result is observed and no attempt could have entered RAW or
+  changed prior history. It MUST still fence potential aliases and shared
+  ordered work, except that audit writes and saved-session retention MAY
+  proceed in their existing order behind an exclusively parked cohort.
+  Retention MUST protect those conversations, including potential case
+  aliases, before recovery-capable lock acquisition or catalog quarantine.
+  Parking MUST NOT acknowledge, erase, or retry the original claim, or
+  establish independence between concurrently active store handles. A final
+  writer drain MUST distinguish temporarily ineligible work and unresolved
+  retained failures from an empty queue. Receipt admission latency diagnostics
+  distinguish time waiting for dependencies from the blocking-pool round trip
+  (including lock acquisition). Runtime status reports the ordered persistence
+  queue head's age and receipt state, not the eligibility of lateral offers.
+  These diagnostics use fixed, content-free labels. A process
   exit before receipt admission does not establish durable acceptance; missing
   checkpointed history MUST fail closed. Queued or worker-owned rows MUST NOT
   prove durability for a selective compaction epoch, and publication MUST

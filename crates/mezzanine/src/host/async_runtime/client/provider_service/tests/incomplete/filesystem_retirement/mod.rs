@@ -2453,7 +2453,7 @@ async fn qualify_supervised_filesystem_persistence(
                 },
             );
             let (cancel, cancelled) = tokio::sync::oneshot::channel();
-            let recovered = tokio::spawn(
+            let mut recovered = tokio::spawn(
                 crate::host::async_runtime::supervise_async_runtime_services(
                     vec![replacement, replacement_writer, primary],
                     async {
@@ -2461,13 +2461,20 @@ async fn qualify_supervised_filesystem_persistence(
                     },
                 ),
             );
-            tokio::time::timeout(Duration::from_secs(10), async {
-                while producer.transfer_acknowledgement().unwrap().is_none() {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
+            tokio::select! {
+                result = &mut recovered => panic!("replacement exited before transfer: {result:?}"),
+                transferred = tokio::time::timeout(Duration::from_secs(10), async {
+                    while producer.transfer_acknowledgement().unwrap().is_none() {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                }) => {
+                    if transferred.is_err() {
+                        let metrics = handle.metrics().await.unwrap();
+                        panic!("replacement transfer stalled: head={:?}, queue depth={}",
+                            metrics.persistence_queue_head, metrics.side_effect_queue_depth);
+                    }
                 }
-            })
-            .await
-            .unwrap();
+            }
             cancel.send(()).unwrap();
             tokio::time::timeout(Duration::from_secs(10), recovered)
                 .await

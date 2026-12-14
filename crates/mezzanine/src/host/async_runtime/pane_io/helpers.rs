@@ -33,6 +33,15 @@ pub(crate) async fn submit_pane_runtime_events_bounded(
     retry_pre_application_capacity(|| handle.submit_runtime_events(batch.clone())).await
 }
 
+/// Transfers one bookkeeping result without waiting for a history-fenced append.
+pub(in crate::host::async_runtime) async fn submit_persistence_bookkeeping_result_bounded(
+    handle: &AsyncRuntimeSessionHandle,
+    event: crate::runtime::AgentProviderEvent,
+) -> Result<super::RuntimeEventIngressReport> {
+    retry_pre_application_capacity(|| handle.submit_persistence_bookkeeping_result(event.clone()))
+        .await
+}
+
 /// Retries one submit operation while it is rejected before application because
 /// unrelated effects transiently filled the bounded side-effect queue.
 ///

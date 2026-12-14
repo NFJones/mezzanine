@@ -351,6 +351,405 @@ async fn async_actor_exit_joins_held_transcript_receipt_admission() {
     assert!(!raw_exists, "receipt admission alone must not append RAW");
 }
 
+/// A final drain must wait for an in-flight admission even when the first
+/// drain cannot offer any persistence work.
+#[tokio::test(flavor = "current_thread")]
+async fn async_writer_final_drain_waits_for_held_transcript_admission() {
+    assert_final_drain_waits_for_transcript(false).await;
+}
+
+/// A final drain that has issued an append must join its physical worker and
+/// adopt the original result before reporting success.
+#[tokio::test(flavor = "current_thread")]
+async fn async_writer_final_drain_waits_for_held_transcript_write() {
+    assert_final_drain_waits_for_transcript(true).await;
+}
+
+async fn assert_final_drain_waits_for_transcript(hold_write: bool) {
+    use crate::host::async_runtime::{
+        AsyncRuntimeService, AsyncRuntimeServiceSupervisor,
+        build_async_persistence_side_effect_service,
+    };
+    use crate::storage::transcript::TranscriptAppendBatch;
+    use mez_agent::transcript::{TranscriptEntry, TranscriptRole};
+
+    let root = std::env::temp_dir().join(format!("mez-writer-exit-{}", rand::random::<u64>()));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(root.join(".append-receipts")).unwrap();
+    let store = AgentTranscriptStore::new(&root);
+    let row = TranscriptEntry {
+        conversation_id: "held-at-final-drain".into(),
+        sequence: 1,
+        created_at_unix_seconds: 1,
+        role: TranscriptRole::User,
+        turn_id: "turn-1".into(),
+        agent_id: "agent-%1".into(),
+        pane_id: "%1".into(),
+        content: "original final drain receipt".into(),
+    };
+    let path = store.transcript_path(&row.conversation_id).unwrap();
+    let batch = TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+    let mut service = test_service_with_event_log();
+    service.queue_transcript_for_tests(RuntimeSideEffect::PersistTranscriptEntries {
+        path: path.clone(),
+        store: store.clone(),
+        batch: batch.clone(),
+    });
+    let (observed, entered) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    let mut gate = Some((observed, held));
+    if !hold_write {
+        let (observed, held) = gate.take().unwrap();
+        store.gate_conversation_receipt_enumeration_for_tests(&row.conversation_id, observed, held);
+    }
+    let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
+        .build()
+        .unwrap();
+    let client = async {
+        let mut entered =
+            tokio::task::spawn_blocking(move || entered.recv_timeout(Duration::from_secs(5)));
+        if hold_write {
+            wait_for_startup_transcript_receipts(&handle, &store, 1).await;
+            let (observed, held) = gate.take().unwrap();
+            store.gate_conversation_receipt_enumeration_for_tests(
+                &row.conversation_id,
+                observed,
+                held,
+            );
+        } else {
+            (&mut entered).await.unwrap().unwrap();
+        }
+        let (on_retry, retry) = tokio::sync::oneshot::channel();
+        let mut on_retry = Some(on_retry);
+        let config = AsyncRuntimeSideEffectServiceConfig {
+            max_polls: u64::MAX,
+            drain_limit: 8,
+            idle_interval: Duration::from_millis(1),
+        };
+        let mut writer = Box::pin(async {
+            if hold_write {
+                // Stop the supervised wrappers without stopping actor ingress.
+                // The supervisor must still reconcile the original writer join.
+                let writer = build_async_persistence_side_effect_service(
+                    "held-transcript-writer",
+                    handle.clone(),
+                    config,
+                )
+                .unwrap();
+                let driver = writer.persistence_retirement.as_ref().unwrap().clone();
+                let primary = AsyncRuntimeService::new("primary", std::future::pending());
+                let supervisor = AsyncRuntimeServiceSupervisor::new(vec![writer, primary]).unwrap();
+                let supervision = supervisor.run_until_shutdown(async {}).await?;
+                assert!(supervision.shutdown_requested);
+                let report = driver.retire().await?;
+                assert_eq!(
+                    supervision
+                        .services
+                        .iter()
+                        .find(|s| s.name == "held-transcript-writer")
+                        .unwrap()
+                        .exit
+                        .work_units,
+                    report.completed + report.failed,
+                );
+                return Ok(report);
+            }
+            run_async_persistence_side_effect_service(&handle, config, move |polls, _| {
+                if polls > 0
+                    && let Some(on_retry) = on_retry.take()
+                {
+                    let _ = on_retry.send(());
+                }
+                true
+            })
+            .await
+        });
+        let early_exit = tokio::select! {
+            biased;
+            report = &mut writer => Some(report),
+            entered = &mut entered, if hold_write => {
+                entered.unwrap().unwrap();
+                None
+            }
+            retry = retry, if !hold_write => {
+                retry.unwrap();
+                None
+            }
+        };
+        release.send(()).unwrap();
+        let waited = early_exit.is_none();
+        let report = match early_exit {
+            Some(report) => report,
+            None => tokio::time::timeout(Duration::from_secs(5), writer)
+                .await
+                .expect("original final drain did not finish after release"),
+        };
+        let retained = handle
+            .owns_transcript_claim_for_tests(batch, path)
+            .await
+            .unwrap();
+        handle.shutdown().await.unwrap();
+        (waited, report, retained)
+    };
+    let ((waited, report, retained), exit) = tokio::join!(client, actor.run());
+    let rows = store.inspect(&row.conversation_id);
+    let receipts = store.pending_append_receipts();
+    drop(exit);
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(
+        waited,
+        "writer retired before the original receipt was released"
+    );
+    let report = report.unwrap();
+    assert_eq!(
+        (report.completed, report.failed, report.applied_events),
+        (1, 0, 1)
+    );
+    assert!(!retained);
+    assert_eq!(rows.unwrap(), vec![row]);
+    assert!(receipts.unwrap().is_empty());
+}
+
+/// A failed final drain is not an empty drain. Joining the old driver again
+/// observes the original error; only a replacement may recover the proposal.
+#[tokio::test(flavor = "current_thread")]
+async fn async_writer_final_drain_reports_retained_receipt_refusal() {
+    assert_final_drain_retains_failed_transcript(false).await;
+}
+
+/// An admitted receipt survives an ongoing retryable write failure at shutdown.
+#[tokio::test(flavor = "current_thread")]
+async fn async_writer_final_drain_bounds_retryable_transcript_failure() {
+    assert_final_drain_retains_failed_transcript(true).await;
+}
+
+async fn assert_final_drain_retains_failed_transcript(admit_first: bool) {
+    use crate::host::async_runtime::persistence_retirement::PersistenceServiceRetirement;
+    use crate::storage::transcript::TranscriptAppendBatch;
+    use mez_agent::transcript::{TranscriptEntry, TranscriptRole};
+
+    let root = std::env::temp_dir().join(format!("mez-writer-refusal-{}", rand::random::<u64>()));
+    std::fs::create_dir(&root).unwrap();
+    let namespace = root.join(".append-receipts");
+    if !admit_first {
+        std::fs::write(&namespace, b"not a receipt directory").unwrap();
+    }
+    let store = AgentTranscriptStore::new(&root);
+    let row = TranscriptEntry {
+        conversation_id: "refused-at-final-drain".into(),
+        sequence: 1,
+        created_at_unix_seconds: 1,
+        role: TranscriptRole::User,
+        turn_id: "turn-1".into(),
+        agent_id: "agent-%1".into(),
+        pane_id: "%1".into(),
+        content: "original refused receipt".into(),
+    };
+    let path = store.transcript_path(&row.conversation_id).unwrap();
+    let batch = TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+    let (handle, actor) = AsyncRuntimeActorFixture::from_service(test_service_with_event_log())
+        .build()
+        .unwrap();
+    let client = async {
+        let config = AsyncRuntimeSideEffectServiceConfig {
+            max_polls: u64::MAX,
+            drain_limit: 8,
+            idle_interval: Duration::from_millis(1),
+        };
+        let admitted = handle
+            .queue_service_transcript_for_tests(RuntimeSideEffect::PersistTranscriptEntries {
+                path: path.clone(),
+                store: store.clone(),
+                batch: batch.clone(),
+            })
+            .await;
+        let receipt = if admit_first {
+            assert_eq!(admitted.unwrap(), 1);
+            let receipt = std::fs::read_dir(&namespace)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let bytes = std::fs::read(&receipt).unwrap();
+            store.fail_transcript_append_attempts(u8::MAX);
+            Some((receipt, bytes))
+        } else {
+            assert!(admitted.is_err());
+            None
+        };
+        let driver = PersistenceServiceRetirement::new(handle.clone(), config);
+        let error = tokio::time::timeout(Duration::from_secs(5), driver.retire())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(error.message().contains("unresolved retained work"));
+        assert!(!path.exists());
+        assert!(
+            handle
+                .owns_transcript_claim_for_tests(batch.clone(), path.clone())
+                .await
+                .unwrap()
+        );
+
+        if let Some((receipt, bytes)) = receipt {
+            assert_eq!(std::fs::read(receipt).unwrap(), bytes);
+            store.fail_transcript_append_attempts(0);
+        } else {
+            std::fs::remove_file(&namespace).unwrap();
+        }
+        assert_eq!(
+            driver.retire().await.unwrap_err().message(),
+            error.message()
+        );
+        assert!(!path.exists());
+        let replacement = PersistenceServiceRetirement::new(handle.clone(), config);
+        let report = tokio::time::timeout(Duration::from_secs(5), replacement.retire())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (report.completed, report.failed, report.applied_events),
+            (1, 0, 1)
+        );
+        assert!(
+            !handle
+                .owns_transcript_claim_for_tests(batch, path)
+                .await
+                .unwrap()
+        );
+        handle.shutdown().await.unwrap();
+    };
+    let ((), exit) = tokio::join!(client, actor.run());
+    drop(exit);
+    assert_eq!(store.inspect(&row.conversation_id).unwrap(), vec![row]);
+    assert!(store.pending_append_receipts().unwrap().is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// RAW can be synced while the catalog is unavailable, but an append is not
+/// complete until the required shared publication and original receipt settle.
+#[tokio::test(flavor = "current_thread")]
+async fn async_writer_retains_transcript_during_shared_catalog_contention() {
+    use crate::storage::transcript::TranscriptAppendBatch;
+    use mez_agent::transcript::{TranscriptEntry, TranscriptRole};
+    use rustix::fs::{FlockOperation, flock};
+
+    struct TestRoot(std::path::PathBuf);
+    impl Drop for TestRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let path = std::env::temp_dir().join(format!("mez-catalog-hold-{}", rand::random::<u64>()));
+    std::fs::create_dir(&path).unwrap();
+    let root = TestRoot(path);
+    let store = AgentTranscriptStore::new(&root.0);
+    store.initialize(1).unwrap();
+    let row = TranscriptEntry {
+        conversation_id: "shared-catalog-barrier".into(),
+        sequence: 1,
+        created_at_unix_seconds: 1,
+        role: TranscriptRole::User,
+        turn_id: "turn-1".into(),
+        agent_id: "agent-%1".into(),
+        pane_id: "%1".into(),
+        content: "original catalog-bound append".into(),
+    };
+    let batch = TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+    let path = store.transcript_path(&row.conversation_id).unwrap();
+    let (handle, actor) = AsyncRuntimeActorFixture::from_service(test_service_with_event_log())
+        .build()
+        .unwrap();
+    let client = async {
+        assert_eq!(
+            handle
+                .queue_service_transcript_for_tests(RuntimeSideEffect::PersistTranscriptEntries {
+                    path: path.clone(),
+                    store: store.clone(),
+                    batch: batch.clone(),
+                })
+                .await
+                .unwrap(),
+            1
+        );
+        let receipt = std::fs::read_dir(root.0.join(".append-receipts"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let admitted = std::fs::read(&receipt).unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.0.join(".catalog-migration.lock"))
+            .unwrap();
+        // Candidate lookup uses shared ownership; the required upsert does not.
+        flock(&lock, FlockOperation::LockShared).unwrap();
+        let config = AsyncRuntimeSideEffectServiceConfig {
+            max_polls: 1,
+            drain_limit: 8,
+            idle_interval: Duration::from_millis(1),
+        };
+        let report = run_async_persistence_side_effect_service(&handle, config, |_, _| false)
+            .await
+            .unwrap();
+        assert_eq!(
+            (report.completed, report.failed, report.applied_events),
+            (0, 1, 1)
+        );
+        let raw = std::fs::read(&path).unwrap();
+        assert_eq!(
+            store.inspect(&row.conversation_id).unwrap(),
+            vec![row.clone()]
+        );
+        assert!(
+            store
+                .catalog_saved_session(&row.conversation_id)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(std::fs::read(&receipt).unwrap(), admitted);
+        assert!(
+            handle
+                .owns_transcript_claim_for_tests(batch.clone(), path.clone())
+                .await
+                .unwrap()
+        );
+        drop(lock);
+
+        let report = run_async_persistence_side_effect_service(&handle, config, |_, _| false)
+            .await
+            .unwrap();
+        assert_eq!(
+            (report.completed, report.failed, report.applied_events),
+            (1, 0, 1)
+        );
+        assert_eq!(report.bytes_written, 0, "retry must not append RAW again");
+        assert_eq!(std::fs::read(&path).unwrap(), raw);
+        assert!(!receipt.exists());
+        assert!(
+            !handle
+                .owns_transcript_claim_for_tests(batch, path)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .catalog_saved_session(&row.conversation_id)
+                .unwrap()
+                .unwrap()
+                .summary
+                .entries,
+            1
+        );
+        handle.shutdown().await.unwrap();
+    };
+    let ((), exit) = tokio::join!(client, actor.run());
+    drop(exit);
+}
+
 /// Direct actor admission must journal the accepted append before replying,
 /// even when the persistence worker has not drained it.
 #[tokio::test(flavor = "current_thread")]
@@ -653,6 +1052,7 @@ async fn async_actor_receipt_continuation_does_not_block_urgent_shutdown() {
             AsyncRuntimeRequest::CompleteTranscriptReceipts {
                 results: Vec::new(),
                 dispatch: None,
+                elapsed_ms: None,
                 reply: TranscriptReceiptReply::ControlContinuation(Box::new(continuation)),
             },
         ))
@@ -858,28 +1258,210 @@ async fn async_actor_journals_consecutive_transcript_admissions_in_order() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// Retry pacing must not delay adoption of a sibling already on the blocking pool.
+#[tokio::test(flavor = "current_thread")]
+async fn async_writer_adopts_issued_sibling_during_retry_backoff() {
+    use crate::storage::transcript::TranscriptAppendBatch;
+    use mez_agent::transcript::{TranscriptEntry, TranscriptRole};
+
+    struct TestRoot(std::path::PathBuf);
+    impl Drop for TestRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let path = std::env::temp_dir().join(format!("mez-append-backoff-{}", rand::random::<u64>()));
+    std::fs::create_dir(&path).unwrap();
+    let root = TestRoot(path);
+    let store = AgentTranscriptStore::new(&root.0);
+    let (handle, actor) = AsyncRuntimeActorFixture::from_service(test_service_with_event_log())
+        .build()
+        .unwrap();
+    let client = async {
+        let mut admitted = Vec::new();
+        for cid in ["retrying", "in-flight-sibling"] {
+            let row = TranscriptEntry {
+                conversation_id: cid.into(),
+                sequence: 1,
+                created_at_unix_seconds: 1,
+                role: TranscriptRole::User,
+                turn_id: "turn-1".into(),
+                agent_id: "agent-%1".into(),
+                pane_id: "%1".into(),
+                content: "original backoff fixture".into(),
+            };
+            let batch = TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
+            let path = store.transcript_path(cid).unwrap();
+            assert_eq!(
+                handle
+                    .queue_service_transcript_for_tests(
+                        RuntimeSideEffect::PersistTranscriptEntries {
+                            store: store.clone(),
+                            path: path.clone(),
+                            batch: batch.clone(),
+                        },
+                    )
+                    .await
+                    .unwrap(),
+                1
+            );
+            admitted.push((row, path, batch));
+        }
+        let [(a, a_path, a_batch), (b, b_path, b_batch)] = &admitted[..] else {
+            unreachable!("exactly two original appends")
+        };
+        // This store has one inventory gate slot. Hold B's actual lease until
+        // A consumes the first gate and we can install B's gate safely. Allow
+        // transient contention during setup, before either writer is offered.
+        let b_lease = std::fs::File::open(
+            root.0
+                .join(".conversation-locks")
+                .join(format!("{}.lock", b.conversation_id)),
+        )
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match rustix::fs::flock(
+                    &b_lease,
+                    rustix::fs::FlockOperation::NonBlockingLockExclusive,
+                ) {
+                    Ok(()) => break,
+                    Err(rustix::io::Errno::WOULDBLOCK | rustix::io::Errno::INTR) => {
+                        tokio::task::yield_now().await;
+                    }
+                    Err(error) => panic!("could not acquire sibling fixture lease: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("sibling fixture lease must become available before writer startup");
+        let gate = |cid: &str| {
+            let (observed, entered) = std::sync::mpsc::channel();
+            let (release, held) = std::sync::mpsc::channel();
+            store.gate_conversation_receipt_enumeration_for_tests(cid, observed, held);
+            let entered = tokio::task::spawn_blocking(move || {
+                entered.recv_timeout(Duration::from_secs(5)).unwrap();
+            });
+            (entered, release)
+        };
+        let (a_entered, release_a) = gate(&a.conversation_id);
+        // Both physical offers fit; the original A retry is left for a replacement.
+        let config = AsyncRuntimeSideEffectServiceConfig {
+            max_polls: 2,
+            drain_limit: 2,
+            idle_interval: Duration::from_secs(30),
+        };
+        let drive = async {
+            a_entered.await.unwrap();
+            let (b_entered, release_b) = gate(&b.conversation_id);
+            drop(b_lease);
+            b_entered.await.unwrap();
+            store.fail_transcript_append_attempts(2);
+            let mut events = handle.event_delivery_watcher();
+            events.borrow_and_update();
+            release_a.send(()).unwrap();
+            events.changed().await.unwrap();
+            // A is the only possible writer event so far. Its two physical
+            // calls failed; B has not passed receipt inventory yet.
+            assert!(!a_path.exists());
+            assert!(!b_path.exists());
+            release_b.send(()).unwrap();
+            loop {
+                events.borrow_and_update();
+                if !handle
+                    .owns_transcript_claim_for_tests(b_batch.clone(), b_path.clone())
+                    .await
+                    .unwrap()
+                {
+                    break;
+                }
+                events.changed().await.unwrap();
+            }
+            assert_eq!(store.inspect(&b.conversation_id).unwrap(), vec![b.clone()]);
+            assert_eq!(
+                store.pending_append_receipts().unwrap(),
+                vec![vec![a.clone()]]
+            );
+            assert!(
+                handle
+                    .owns_transcript_claim_for_tests(a_batch.clone(), a_path.clone())
+                    .await
+                    .unwrap()
+            );
+            // Only now let the writer's finite-budget exit pacing finish.
+            tokio::time::pause();
+            tokio::time::advance(config.idle_interval).await;
+            tokio::time::resume();
+        };
+        let writer = run_async_persistence_side_effect_service(&handle, config, |_, _| false);
+        let (report, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(writer, drive)
+        })
+        .await
+        .expect("sibling must settle before retry backoff expires");
+        let report = report.unwrap();
+        assert_eq!(
+            (report.completed, report.failed, report.applied_events),
+            (1, 1, 2)
+        );
+
+        let recovery = run_async_persistence_side_effect_service(
+            &handle,
+            AsyncRuntimeSideEffectServiceConfig {
+                max_polls: 1,
+                idle_interval: Duration::from_millis(1),
+                ..config
+            },
+            |_, _| false,
+        )
+        .await
+        .unwrap();
+        assert_eq!((recovery.completed, recovery.failed), (1, 0));
+        assert_eq!(store.inspect(&a.conversation_id).unwrap(), vec![a.clone()]);
+        assert!(store.pending_append_receipts().unwrap().is_empty());
+        assert!(
+            !handle
+                .owns_transcript_claim_for_tests(a_batch.clone(), a_path.clone())
+                .await
+                .unwrap()
+        );
+        handle.shutdown().await.unwrap();
+    };
+    let ((), _) = tokio::join!(client, actor.run());
+}
+
 /// A held receipt for one conversation must not prevent a second conversation
 /// in the same store from durably appending through the real writer.
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "f4fca154: receipt admission still serializes unrelated conversations"]
 async fn async_actor_independent_transcript_appends_during_held_receipt_admission() {
-    independent_transcript_append_while_held(false, false).await;
+    independent_transcript_append_while_held(false, false, false).await;
+}
+
+/// Startup must not make another retained retry wait for the first retry's
+/// physical receipt inventory.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn async_actor_independent_transcript_appends_during_held_startup_retry() {
+    independent_transcript_append_while_held(false, false, true).await;
 }
 
 /// Once every receipt is durable, a blocked writer for A must not stall B.
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "f4fca154: the persistence writer still serializes unrelated conversations"]
 async fn async_actor_independent_transcript_appends_during_held_write() {
-    independent_transcript_append_while_held(true, false).await;
+    independent_transcript_append_while_held(true, false, false).await;
 }
 
 /// Dropping the writer's future must not drop ownership of its blocking write.
 #[tokio::test(flavor = "current_thread")]
 async fn async_actor_cancelled_transcript_writer_retains_physical_claim() {
-    independent_transcript_append_while_held(true, true).await;
+    independent_transcript_append_while_held(true, true, false).await;
 }
 
-async fn independent_transcript_append_while_held(hold_write: bool, cancel_writer: bool) {
+async fn independent_transcript_append_while_held(
+    hold_write: bool,
+    cancel_writer: bool,
+    retry_on_start: bool,
+) {
     use crate::storage::transcript::TranscriptAppendBatch;
     use mez_agent::transcript::{TranscriptEntry, TranscriptRole};
 
@@ -907,16 +1489,25 @@ async fn independent_transcript_append_while_held(hold_write: bool, cancel_write
     let a = row("receipt-held", 1);
     let follower = row("receipt-held", 2);
     let b = row("receipt-independent", 1);
+    let c = row("receipt-after-audit", 1);
+    let a_batch = TranscriptAppendBatch::owned_rows(vec![a.clone()]).unwrap();
+    let b_batch = TranscriptAppendBatch::owned_rows(vec![b.clone()]).unwrap();
     let effect = |row: &TranscriptEntry| RuntimeSideEffect::PersistTranscriptEntries {
         store: store.clone(),
         path: store.transcript_path(&row.conversation_id).unwrap(),
-        batch: TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap(),
+        batch: if row == &a {
+            a_batch.clone()
+        } else if row == &b {
+            b_batch.clone()
+        } else {
+            TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap()
+        },
     };
     let (observed, entered) = std::sync::mpsc::channel();
     let (release, held) = std::sync::mpsc::channel();
     let mut barrier = Some((observed, held));
     let mut service = test_service_with_event_log();
-    if !hold_write {
+    if !hold_write && !retry_on_start {
         let (observed, held) = barrier.take().unwrap();
         store.gate_conversation_receipt_enumeration_for_tests(&a.conversation_id, observed, held);
         service.queue_transcript_for_tests(effect(&a));
@@ -925,11 +1516,44 @@ async fn independent_transcript_append_while_held(hold_write: bool, cancel_write
         .build()
         .unwrap();
     let client = async {
+        if retry_on_start {
+            // An invalid receipt namespace produces a real pre-publication
+            // refusal and keeps the service-owned claim for writer startup.
+            let receipts = root.0.join(".append-receipts");
+            std::fs::remove_dir(&receipts).unwrap();
+            std::fs::write(&receipts, b"not a receipt directory").unwrap();
+            for row in [&a, &b] {
+                assert!(
+                    handle
+                        .queue_service_transcript_for_tests(effect(row))
+                        .await
+                        .is_err()
+                );
+            }
+            let RuntimeSideEffect::PersistTranscriptEntries { batch, path, .. } = effect(&a) else {
+                unreachable!();
+            };
+            assert!(
+                handle
+                    .owns_transcript_claim_for_tests(batch, path.clone())
+                    .await
+                    .unwrap()
+            );
+            assert!(!path.exists());
+            std::fs::remove_file(&receipts).unwrap();
+            std::fs::create_dir(&receipts).unwrap();
+            let (observed, held) = barrier.take().unwrap();
+            store.gate_conversation_receipt_enumeration_for_tests(
+                &a.conversation_id,
+                observed,
+                held,
+            );
+        }
         if hold_write {
             for row in [&a, &follower, &b] {
                 assert_eq!(
                     handle
-                        .queue_runtime_side_effects(vec![effect(row)])
+                        .queue_service_transcript_for_tests(effect(row))
                         .await
                         .unwrap(),
                     1
@@ -945,7 +1569,9 @@ async fn independent_transcript_append_while_held(hold_write: bool, cancel_write
             if cancel_writer {
                 let config = AsyncRuntimeSideEffectServiceConfig {
                     max_polls: 10_000,
-                    drain_limit: 8,
+                    // This control isolates the dropped writer's original
+                    // reservation; the other cases cover concurrent siblings.
+                    drain_limit: 1,
                     idle_interval: Duration::from_millis(1),
                 };
                 let mut writer = Box::pin(run_async_persistence_side_effect_service(
@@ -960,7 +1586,7 @@ async fn independent_transcript_append_while_held(hold_write: bool, cancel_write
                     report = &mut writer => panic!("writer retired before reaching the storage gate: {report:?}"),
                 }
                 drop(writer);
-                let refused = handle.recover_claimed_transcripts().await;
+                let refused = handle.start_transcript_writer().await;
                 let held_path = store.transcript_path(&a.conversation_id).unwrap();
                 let appeared_while_held = held_path.exists();
                 release.send(()).unwrap();
@@ -969,10 +1595,10 @@ async fn independent_transcript_append_while_held(hold_write: bool, cancel_write
                     crate::error::MezErrorKind::Conflict
                 );
                 assert!(!appeared_while_held);
-                let recovered = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::time::timeout(Duration::from_secs(5), async {
                     loop {
-                        match handle.recover_claimed_transcripts().await {
-                            Ok(count) => break count,
+                        match handle.start_transcript_writer().await {
+                            Ok(()) => break,
                             Err(error) if error.kind() == crate::error::MezErrorKind::Conflict => {
                                 tokio::time::sleep(Duration::from_millis(1)).await;
                             }
@@ -982,7 +1608,14 @@ async fn independent_transcript_append_while_held(hold_write: bool, cancel_write
                 })
                 .await
                 .expect("original blocking append did not release its reservation");
-                assert!(recovered > 0);
+                assert_eq!(store.inspect(&a.conversation_id).unwrap(), vec![a.clone()]);
+                assert!(
+                    handle
+                        .owns_transcript_claim_for_tests(a_batch.clone(), held_path.clone())
+                        .await
+                        .unwrap()
+                );
+                let committed = std::fs::read(&held_path).unwrap();
                 let report = run_async_persistence_side_effect_service(&handle, config, |_, _| {
                     store.pending_append_receipts().unwrap().is_empty()
                 })
@@ -990,6 +1623,14 @@ async fn independent_transcript_append_while_held(hold_write: bool, cancel_write
                 .unwrap();
                 assert_eq!(report.completed, 3);
                 assert_eq!(report.failed, 0);
+                assert_eq!(report.applied_events, 3);
+                assert!(
+                    !handle
+                        .owns_transcript_claim_for_tests(a_batch.clone(), held_path.clone())
+                        .await
+                        .unwrap()
+                );
+                assert!(std::fs::read(&held_path).unwrap().starts_with(&committed));
                 assert_eq!(
                     store.inspect(&a.conversation_id).unwrap(),
                     vec![a.clone(), follower.clone()]
@@ -1001,7 +1642,7 @@ async fn independent_transcript_append_while_held(hold_write: bool, cancel_write
         }
         let entered =
             tokio::task::spawn_blocking(move || entered.recv_timeout(Duration::from_secs(5)));
-        let writer_gate = if hold_write {
+        let writer_gate = if hold_write || retry_on_start {
             Some(entered)
         } else {
             // The next gate belongs to A, not either newly queued producer.
@@ -1009,6 +1650,7 @@ async fn independent_transcript_append_while_held(hold_write: bool, cancel_write
             None
         };
         let stop = std::cell::Cell::new(false);
+        let audit_path = root.0.join("held-append-barrier.jsonl");
         let writer = run_async_persistence_side_effect_service(
             &handle,
             AsyncRuntimeSideEffectServiceConfig {
@@ -1019,22 +1661,29 @@ async fn independent_transcript_append_while_held(hold_write: bool, cancel_write
             |_, _| stop.get(),
         );
         let drive = async {
+            if let Some(gate) = writer_gate {
+                gate.await.unwrap().unwrap();
+            }
             let submit = async {
-                if !hold_write {
+                if retry_on_start {
+                    assert_eq!(
+                        handle
+                            .queue_service_transcript_for_tests(effect(&follower))
+                            .await
+                            .unwrap(),
+                        1
+                    );
+                } else if !hold_write {
                     let (dependent, independent) = tokio::join!(
-                        handle.queue_runtime_side_effects(vec![effect(&follower)]),
-                        handle.queue_runtime_side_effects(vec![effect(&b)]),
+                        handle.queue_service_transcript_for_tests(effect(&follower)),
+                        handle.queue_service_transcript_for_tests(effect(&b)),
                     );
                     assert_eq!(dependent.unwrap(), 1);
                     assert_eq!(independent.unwrap(), 1);
                 }
             };
             let observe = async {
-                if let Some(gate) = writer_gate {
-                    gate.await.unwrap().unwrap();
-                }
                 let b_path = store.transcript_path(&b.conversation_id).unwrap();
-                let b_batch = TranscriptAppendBatch::owned_rows(vec![b.clone()]).unwrap();
                 let mut events = handle.event_delivery_watcher();
                 let progress = tokio::time::timeout(Duration::from_secs(3), async {
                     loop {
@@ -1058,30 +1707,65 @@ async fn independent_transcript_append_while_held(hold_write: bool, cancel_write
                     }
                 })
                 .await;
+                // Queue the shared barrier after B has had a chance to
+                // complete. Control must still answer while A is held.
+                assert_eq!(
+                    handle
+                        .queue_runtime_side_effects(vec![RuntimeSideEffect::Persist {
+                            target: PersistenceTarget::AuditLog,
+                            path: audit_path.clone(),
+                            bytes: b"ordered audit\n".to_vec(),
+                            mode: PersistenceWriteMode::Append,
+                        }])
+                        .await
+                        .unwrap(),
+                    1
+                );
+                let c_path = store.transcript_path(&c.conversation_id).unwrap();
+                assert_eq!(
+                    handle
+                        .queue_service_transcript_for_tests(effect(&c))
+                        .await
+                        .unwrap(),
+                    1
+                );
+                assert!(
+                    store
+                        .has_unsettled_append_receipts(&c.conversation_id)
+                        .unwrap()
+                );
                 let a_appeared = store.transcript_path(&a.conversation_id).unwrap().exists();
+                let b_appeared = b_path.exists();
+                let audit_appeared = audit_path.exists();
+                let c_appeared = c_path.exists();
                 release.send(()).unwrap();
-                (progress, a_appeared)
+                (progress, a_appeared, b_appeared, audit_appeared, c_appeared)
             };
             let ((), result) = tokio::join!(submit, observe);
             stop.set(true);
             result
         };
-        let (report, (progress, a_appeared)) = tokio::join!(writer, drive);
+        let (report, (progress, a_appeared, b_appeared, audit_appeared, c_appeared)) =
+            tokio::join!(writer, drive);
         handle.shutdown().await.unwrap();
         let report = report.unwrap();
-        assert_eq!(report.completed, 3);
+        assert_eq!(report.completed, 5);
         assert_eq!(report.failed, 0);
         assert_eq!(
             store.inspect(&a.conversation_id).unwrap(),
             vec![a.clone(), follower.clone()]
         );
         assert_eq!(store.inspect(&b.conversation_id).unwrap(), vec![b.clone()]);
+        assert_eq!(store.inspect(&c.conversation_id).unwrap(), vec![c.clone()]);
         assert!(store.pending_append_receipts().unwrap().is_empty());
         assert!(!a_appeared, "held conversation reached disk before release");
-        let (rows, unsettled) = progress.expect(if hold_write {
-            "independent append was not adopted while the writer was held"
-        } else {
-            "independent append was not adopted while receipt admission was held"
+        assert!(!audit_appeared, "audit overtook the held append");
+        assert!(!c_appeared, "later append overtook audit");
+        assert_eq!(std::fs::read(&audit_path).unwrap(), b"ordered audit\n");
+        let (rows, unsettled) = progress.unwrap_or_else(|error| {
+            panic!(
+                "independent append was not adopted before release (hold_write={hold_write}, B RAW appeared={b_appeared}): {error}"
+            )
         });
         assert_eq!(rows, vec![b.clone()]);
         assert!(!unsettled, "independent store receipt was not retired");

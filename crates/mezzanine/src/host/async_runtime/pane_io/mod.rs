@@ -37,7 +37,9 @@ mod driver_service;
 mod fake;
 mod helpers;
 pub(in crate::host::async_runtime) use helpers::JoinedNativePaneRetirement;
-pub(super) use helpers::submit_pane_runtime_events_bounded;
+pub(super) use helpers::{
+    submit_pane_runtime_events_bounded, submit_persistence_bookkeeping_result_bounded,
+};
 mod process_service;
 mod pty;
 mod retirement;

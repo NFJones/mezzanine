@@ -13,6 +13,7 @@ use super::{
 };
 #[cfg(test)]
 use super::{ClientStatusLine, TerminalClientLoopConfig};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -1232,6 +1233,8 @@ where
         provider_phase,
         #[cfg(test)]
         None,
+        #[cfg(test)]
+        None,
     )
     .await
 }
@@ -1241,26 +1244,53 @@ where
 pub(crate) enum WithheldPersistenceAck {
     Presentation,
     Transcript,
+    Restore,
 }
 
 /// Hands the first success of the chosen family to the fixture instead of the actor.
 #[cfg(test)]
-pub(crate) async fn run_persistence_with_withheld_ack_for_tests(
+pub(crate) async fn run_persistence_with_withheld_ack_for_tests<S>(
     handle: &AsyncRuntimeSessionHandle,
     config: AsyncRuntimeSideEffectServiceConfig,
     family: WithheldPersistenceAck,
     ack: tokio::sync::oneshot::Sender<PersistenceEvent>,
-) -> Result<AsyncPersistenceSideEffectServiceReport> {
+    should_stop: S,
+) -> Result<AsyncPersistenceSideEffectServiceReport>
+where
+    S: FnMut(u64, RuntimeLifecycleState) -> bool,
+{
     run_ordered_persistence_worker(
         handle,
         config,
-        |_, _| false,
+        should_stop,
         || true,
         None,
         Some((family, ack)),
+        None,
     )
     .await
 }
+
+/// Stops once after an empty lateral offer, immediately before the fallback.
+#[cfg(test)]
+pub(in crate::host::async_runtime) async fn run_persistence_with_fallback_gate_for_tests<S>(
+    handle: &AsyncRuntimeSessionHandle,
+    config: AsyncRuntimeSideEffectServiceConfig,
+    gate: PersistenceFallbackGate,
+    should_stop: S,
+) -> Result<AsyncPersistenceSideEffectServiceReport>
+where
+    S: FnMut(u64, RuntimeLifecycleState) -> bool,
+{
+    run_ordered_persistence_worker(handle, config, should_stop, || true, None, None, Some(gate))
+        .await
+}
+
+#[cfg(test)]
+pub(in crate::host::async_runtime) type PersistenceFallbackGate = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
 
 async fn run_ordered_persistence_worker<S, F>(
     handle: &AsyncRuntimeSessionHandle,
@@ -1272,6 +1302,7 @@ async fn run_ordered_persistence_worker<S, F>(
         WithheldPersistenceAck,
         tokio::sync::oneshot::Sender<PersistenceEvent>,
     )>,
+    #[cfg(test)] mut fallback_gate: Option<PersistenceFallbackGate>,
 ) -> Result<AsyncPersistenceSideEffectServiceReport>
 where
     S: FnMut(u64, RuntimeLifecycleState) -> bool,
@@ -1297,12 +1328,114 @@ where
     // Only the sole replacement worker requests replay. The actor restores
     // claimed transcript writes ahead of later queued persistence work; each
     // append reconciles its durable prefix off-actor before writing a suffix.
-    handle.recover_claimed_transcripts().await?;
+    // Retried receipts stay held, but do not delay starting the real writer.
+    handle.start_transcript_writer().await?;
 
-    while report.polls < config.max_polls {
+    let mut appends = FuturesUnordered::new();
+    let mut append_ingress_error = None;
+    let mut append_backoff_until = None;
+    while (append_ingress_error.is_none() && report.polls < config.max_polls) || !appends.is_empty()
+    {
         let state = *lifecycle_watcher.borrow_and_update();
         report.terminal_state = state;
         let stopping = should_stop(report.polls, state);
+        let has_budget = append_ingress_error.is_none() && report.polls < config.max_polls;
+        let separate_bookkeeping =
+            provider_phase.is_some_and(|phase| phase.has_bookkeeping_reader());
+        // Sample before either offer: a reader can publish follow-up work
+        // and retire while an actor request is in flight.
+        let final_drain = stopping && !separate_bookkeeping && can_finish();
+        let backoff = append_backoff_until.filter(|until| *until > tokio::time::Instant::now());
+        let append_limit = config
+            .drain_limit
+            .min(super::actor::receipt_frontier::MAX_OWNERS);
+        let mut offered_append = false;
+
+        if has_budget && backoff.is_none() && appends.len() < append_limit {
+            match handle.drain_parallel_append(final_drain).await {
+                Ok(Some((effect, attempt))) => {
+                    offered_append = true;
+                    report.polls = report.polls.saturating_add(1);
+                    report.drained = report.drained.saturating_add(1);
+                    appends.push(execute_parallel_append(effect, attempt));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    append_ingress_error = Some(error);
+                }
+            }
+        }
+
+        if !appends.is_empty() {
+            // Never drain the serial lane across an unsettled append. Only
+            // actor-issued independent work may enter while these are live.
+            let completion = tokio::select! {
+                biased;
+                completion = appends.next() => completion,
+                // Poll the newly launched write first. A successful offer
+                // can have ready siblings already queued with no new wake.
+                // An empty offer below returns to ordinary bounded waiting.
+                _ = std::future::ready(()), if offered_append
+                    && appends.len() < append_limit && report.polls < config.max_polls => None,
+                _ = async {
+                    if let Some(until) = backoff {
+                        tokio::time::sleep_until(until).await;
+                    }
+                }, if has_budget && backoff.is_some() => None,
+                _ = wait_for_side_effects_or_bounded_idle(
+                    &mut lifecycle_watcher, &mut side_effect_watcher, config,
+                ), if has_budget && backoff.is_none() && append_ingress_error.is_none() => None,
+            };
+            if let Some((event, started)) = completion {
+                handle.record_latency_phase(
+                    crate::host::async_runtime::AsyncRuntimeLatencyPhase::PersistenceOperation,
+                    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                );
+                let mut batch = RuntimeEventBatch::new();
+                if let Some(event) = account_ordinary_append(
+                    event,
+                    &mut report,
+                    #[cfg(test)]
+                    provider_phase,
+                    #[cfg(test)]
+                    &mut withheld_ack,
+                )
+                .await
+                {
+                    batch.push(RuntimeEvent::Persistence(event));
+                    let failed = persistence_batch_has_transcript_failure(&batch);
+                    match super::pane_io::submit_pane_runtime_events_bounded(handle, batch).await {
+                        Ok(ingress) => {
+                            report.submitted_events =
+                                report.submitted_events.saturating_add(ingress.accepted);
+                            report.applied_events =
+                                report.applied_events.saturating_add(ingress.applied);
+                            if failed && append_ingress_error.is_none() {
+                                // Pace new dispatch, not delivery of sibling
+                                // results already owed to the actor.
+                                append_backoff_until =
+                                    Some(tokio::time::Instant::now() + config.idle_interval);
+                            }
+                        }
+                        Err(error) => {
+                            // The first error stops new work, not the original
+                            // joins or the other already-issued completions.
+                            append_ingress_error.get_or_insert(error);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        if append_ingress_error.is_some() {
+            break;
+        }
+
+        if let Some(until) = backoff {
+            tokio::time::sleep_until(until).await;
+            continue;
+        }
 
         if let Some(work) = handle.poll_objective_mirror(!stopping).await? {
             // Deliberately do not await optional cache I/O in the essential
@@ -1313,22 +1446,33 @@ where
             drop(tokio::task::spawn_blocking(move || work.execute()));
         }
 
-        let separate_bookkeeping =
-            provider_phase.is_some_and(|phase| phase.has_bookkeeping_reader());
-        // Sample the publisher barrier before draining. A reader can publish
-        // follow-up writes and retire while this actor request is in flight.
-        let final_drain = stopping && !separate_bookkeeping && can_finish();
+        #[cfg(test)]
+        if let Some((entered, resume)) = fallback_gate.take() {
+            entered.send(()).expect("fixture still observing fallback");
+            resume.await.expect("fixture releases fallback");
+        }
+
         let audit_batch = handle.observe_ordered_audit_batch();
-        let effects = handle
-            .drain_ordered_persistence_attempts(
+        let (mut effects, drained) = handle
+            .drain_ordered_persistence_attempts_observed(
                 config.drain_limit,
                 separate_bookkeeping,
+                final_drain,
                 audit_batch.witness(),
             )
             .await?;
+        if let [(_, Some(attempt))] = effects.as_slice()
+            && attempt.parallel
+        {
+            let (effect, attempt) = effects.pop().expect("one concurrent append offer");
+            report.polls = report.polls.saturating_add(1);
+            report.drained = report.drained.saturating_add(1);
+            appends.push(execute_parallel_append(effect, attempt));
+            continue;
+        }
         if effects.is_empty() {
             audit_batch.finish();
-            if final_drain {
+            if drained {
                 return Ok(report);
             }
             report.polls = report.polls.saturating_add(1);
@@ -1356,6 +1500,16 @@ where
         while let Some((effect, attempt)) = effects.next() {
             let claim_id = attempt.as_ref().map(|attempt| attempt.claim_id);
             let persistence_operation_started = std::time::Instant::now();
+            // Retention marks entry in its blocking closure, which also owns
+            // its retained result. Other history families conservatively mark
+            // issuance before handing the original descriptor to the worker.
+            if !matches!(
+                &effect,
+                RuntimeSideEffect::PersistSavedSessionRetention { .. }
+            ) && let Some(attempt) = &attempt
+            {
+                attempt.begin_history_write();
+            }
             match effect {
                 RuntimeSideEffect::PersistConfig { receipt } if receipt.claim() => {
                     let byte_count = receipt.bytes().len();
@@ -1601,111 +1755,72 @@ where
                         },
                     ));
                 }
-                RuntimeSideEffect::PersistReplayEpoch { attempt } => {
-                    let work = attempt.work().clone();
-                    let number = attempt.number();
-                    let completion =
-                        match tokio::task::spawn_blocking(move || attempt.execute()).await {
+                RuntimeSideEffect::PersistReplayEpoch {
+                    attempt: publication,
+                } => {
+                    let work = publication.work().clone();
+                    let number = publication.number();
+                    let worker = work.clone();
+                    let (physical, witness) = attempt.map_or((None, None), |attempt| {
+                        (
+                            Some(attempt.physical),
+                            Some((attempt.claim_id, attempt.occurrence)),
+                        )
+                    });
+                    let completion = match tokio::task::spawn_blocking(move || {
+                        let _physical = physical;
+                        // Keep the failure with the original work before
+                        // dropping the writer witness, even if delivery is lost.
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            publication.execute()
+                        })) {
                             Ok(completion) => completion,
-                            Err(error) => work.failed(
-                                number,
-                                format!("canonical publication worker failed: {error}"),
-                            ),
-                        };
+                            Err(_) => worker
+                                .failed(number, "canonical publication worker panicked".into()),
+                        }
+                    })
+                    .await
+                    {
+                        Ok(completion) => completion,
+                        Err(error) => work.failed(
+                            number,
+                            format!("canonical publication worker failed: {error}"),
+                        ),
+                    };
                     if completion.error().is_some() {
                         report.failed = report.failed.saturating_add(1);
                     } else {
                         report.completed = report.completed.saturating_add(1);
                     }
-                    batch.push(RuntimeEvent::Persistence(
-                        PersistenceEvent::ReplayEpochCompleted { completion },
-                    ));
+                    let outcome = PersistenceEvent::ReplayEpochCompleted { completion };
+                    let event = if let Some((claim_id, occurrence)) = witness {
+                        PersistenceEvent::TranscriptClaim {
+                            claim_id,
+                            attempt: Some(occurrence),
+                            outcome: Box::new(outcome),
+                        }
+                    } else {
+                        outcome
+                    };
+                    batch.push(RuntimeEvent::Persistence(event));
                 }
                 RuntimeSideEffect::PersistTranscriptEntries {
                     store,
                     path,
                     batch: append,
                 } => {
-                    let conversation_id = append.conversation_id().to_string();
-                    let first_sequence = append.first_sequence();
-                    let result = match (&attempt, store.transcript_path(&conversation_id)) {
-                        (Some(attempt), Ok(expected)) if expected == path => {
-                            persist_transcript_batch_with_generation(
-                                store,
-                                append.clone(),
-                                attempt.claim_id,
-                                attempt.physical.clone(),
-                            )
-                            .await
-                        }
-                        (Some(_), Ok(_)) => Err((
-                            MezError::invalid_args("ordinary transcript write target changed"),
-                            TranscriptWriteFailureEvidence::NotDispatched,
-                        )),
-                        (Some(_), Err(error)) => Err((
-                            MezError::from(error),
-                            TranscriptWriteFailureEvidence::NotDispatched,
-                        )),
-                        (None, _) => Err((
-                            MezError::invalid_state(
-                                "transcript worker received an unclaimed append",
-                            ),
-                            TranscriptWriteFailureEvidence::NotDispatched,
-                        )),
-                    };
-                    match result {
-                        Ok(bytes) => {
-                            report.completed = report.completed.saturating_add(1);
-                            report.bytes_written = report.bytes_written.saturating_add(bytes);
-                            let event = PersistenceEvent::TranscriptClaim {
-                                claim_id: claim_id.unwrap_or(0),
-                                attempt: attempt.map(|attempt| attempt.occurrence),
-                                outcome: Box::new(PersistenceEvent::TranscriptCompleted {
-                                    conversation_id,
-                                    first_sequence,
-                                    batch: append,
-                                    path,
-                                    bytes,
-                                }),
-                            };
-                            #[cfg(test)]
-                            if let Some(phase) = provider_phase {
-                                phase.observe_saved_sqlite_ack_for_tests(&event).await;
-                            }
-                            #[cfg(test)]
-                            if withheld_ack.as_ref().is_some_and(|(family, _)| {
-                                *family == WithheldPersistenceAck::Transcript
-                            }) {
-                                let (_, ack) = withheld_ack.take().unwrap();
-                                ack.send(event)
-                                    .expect("fixture still observing writer result");
-                                continue;
-                            }
-                            batch.push(RuntimeEvent::Persistence(event));
-                        }
-                        Err((error, evidence)) => {
-                            report.failed = report.failed.saturating_add(1);
-                            let retryable = !matches!(
-                                error.kind(),
-                                crate::error::MezErrorKind::Conflict
-                                    | crate::error::MezErrorKind::InvalidArgs
-                            );
-                            batch.push(RuntimeEvent::Persistence(
-                                PersistenceEvent::TranscriptClaim {
-                                    claim_id: claim_id.unwrap_or(0),
-                                    attempt: attempt.map(|attempt| attempt.occurrence),
-                                    outcome: Box::new(PersistenceEvent::TranscriptFailed {
-                                        conversation_id,
-                                        first_sequence,
-                                        batch: append,
-                                        path,
-                                        error: error.message().to_string(),
-                                        evidence: Some(evidence),
-                                        retryable,
-                                    }),
-                                },
-                            ));
-                        }
+                    let event = execute_ordinary_append(store, path, append, attempt).await;
+                    if let Some(event) = account_ordinary_append(
+                        event,
+                        &mut report,
+                        #[cfg(test)]
+                        provider_phase,
+                        #[cfg(test)]
+                        &mut withheld_ack,
+                    )
+                    .await
+                    {
+                        batch.push(RuntimeEvent::Persistence(event));
                     }
                 }
                 RuntimeSideEffect::PersistAgentSessionMetadata {
@@ -1715,55 +1830,60 @@ where
                     retry_attempt,
                     records,
                 } => {
+                    let attempt = attempt.ok_or_else(|| {
+                        MezError::invalid_state("metadata worker received an unclaimed checkpoint")
+                    })?;
                     let path = store.agent_session_metadata_checkpoint_file(&mezzanine_session_id);
-                    match persist_agent_session_metadata(
+                    let outcome = match persist_agent_session_metadata(
                         store.clone(),
                         mezzanine_session_id.clone(),
                         records.clone(),
+                        attempt.physical,
                     )
                     .await
                     {
                         Ok(bytes) => {
                             report.completed = report.completed.saturating_add(1);
                             report.bytes_written = report.bytes_written.saturating_add(bytes);
-                            batch.push(RuntimeEvent::Persistence(
-                                PersistenceEvent::AgentSessionMetadataCompleted {
-                                    mezzanine_session_id,
-                                    generation,
-                                    path,
-                                    records: records.len(),
-                                    bytes,
-                                },
-                            ));
+                            PersistenceEvent::AgentSessionMetadataCompleted {
+                                mezzanine_session_id,
+                                generation,
+                                path,
+                                records: records.len(),
+                                bytes,
+                            }
                         }
                         Err(error) => {
                             report.failed = report.failed.saturating_add(1);
-                            batch.push(RuntimeEvent::Persistence(
-                                PersistenceEvent::AgentSessionMetadataFailed {
-                                    effect: Box::new(
-                                        RuntimeSideEffect::PersistAgentSessionMetadata {
-                                            store,
-                                            mezzanine_session_id,
-                                            generation,
-                                            retry_attempt,
-                                            records,
-                                        },
-                                    ),
-                                    path,
-                                    error: error.message().to_string(),
-                                },
-                            ));
+                            PersistenceEvent::AgentSessionMetadataFailed {
+                                effect: Box::new(RuntimeSideEffect::PersistAgentSessionMetadata {
+                                    store,
+                                    mezzanine_session_id,
+                                    generation,
+                                    retry_attempt,
+                                    records,
+                                }),
+                                path,
+                                error: error.message().to_string(),
+                            }
                         }
-                    }
+                    };
+                    batch.push(RuntimeEvent::Persistence(
+                        PersistenceEvent::TranscriptClaim {
+                            claim_id: attempt.claim_id,
+                            attempt: Some(attempt.occurrence),
+                            outcome: Box::new(outcome),
+                        },
+                    ));
                 }
                 RuntimeSideEffect::PersistPresentationEntries {
                     store,
                     path,
                     mut entries,
-                    attempt,
+                    attempt: presentation_attempt,
                     ..
                 } => {
-                    let mut attempts = vec![attempt];
+                    let mut attempts = vec![presentation_attempt];
                     while matches!(
                         effects.peek(),
                         Some((RuntimeSideEffect::PersistPresentationEntries {
@@ -1795,6 +1915,18 @@ where
                         .map(|entry| entry.conversation_id.clone())
                         .unwrap_or_default();
                     let entry_count = entries.len();
+                    let (witness, physical) = match attempt {
+                        Some(attempt) => (
+                            Some((attempt.claim_id, attempt.occurrence)),
+                            Some(attempt.physical),
+                        ),
+                        None if entries.is_empty() => (None, None),
+                        None => {
+                            return Err(MezError::invalid_state(
+                                "presentation worker received an unclaimed batch",
+                            ));
+                        }
+                    };
                     let result = if entries.is_empty() {
                         Ok(0)
                     } else {
@@ -1803,7 +1935,7 @@ where
                         match store.presentation_path(&conversation_id) {
                             Ok(expected) if expected == path => {
                                 store
-                                    .append_presentation_many_observed_async(&entries)
+                                    .append_presentation_many_guarded_async(&entries, physical)
                                     .await
                             }
                             Ok(_) => Err(mez_transcript_store::TranscriptStoreError::conflict(
@@ -1813,55 +1945,58 @@ where
                             Err(error) => Err(error.into()),
                         }
                     };
-                    match result {
+                    let outcome = match result {
                         Ok(bytes) => {
                             report.completed = report.completed.saturating_add(1);
                             report.bytes_written = report.bytes_written.saturating_add(bytes);
-                            let event = PersistenceEvent::PresentationCompleted {
+                            PersistenceEvent::PresentationCompleted {
                                 conversation_id,
                                 path,
                                 attempts,
                                 entries: entry_count,
                                 bytes,
-                            };
-                            #[cfg(test)]
-                            let event = if withheld_ack.as_ref().is_some_and(|(family, _)| {
-                                *family == WithheldPersistenceAck::Presentation
-                            }) {
-                                let (_, ack) = withheld_ack.take().unwrap();
-                                ack.send(event)
-                                    .expect("fixture still observing writer result");
-                                None
-                            } else {
-                                Some(event)
-                            };
-                            #[cfg(test)]
-                            if let Some(event) = event {
-                                batch.push(RuntimeEvent::Persistence(event));
                             }
-                            #[cfg(not(test))]
-                            batch.push(RuntimeEvent::Persistence(event));
                         }
                         Err(error) => {
                             report.failed = report.failed.saturating_add(1);
                             let evidence = crate::runtime::PresentationFailureEvidence::capture(
                                 &attempts, &error,
                             );
-                            batch.push(RuntimeEvent::Persistence(
-                                PersistenceEvent::PresentationFailed {
-                                    conversation_id,
-                                    path,
-                                    attempts,
-                                    entries: entry_count,
-                                    stage: crate::runtime::PresentationAppendFailureStage::from(
-                                        &error,
-                                    ),
-                                    evidence,
-                                    error: error.into_error().message().to_string(),
-                                },
-                            ));
+                            PersistenceEvent::PresentationFailed {
+                                conversation_id,
+                                path,
+                                attempts,
+                                entries: entry_count,
+                                stage: crate::runtime::PresentationAppendFailureStage::from(&error),
+                                evidence,
+                                error: error.into_error().message().to_string(),
+                            }
                         }
+                    };
+                    #[cfg(test)]
+                    let succeeded =
+                        matches!(&outcome, PersistenceEvent::PresentationCompleted { .. });
+                    let event = if let Some((claim_id, occurrence)) = witness {
+                        PersistenceEvent::TranscriptClaim {
+                            claim_id,
+                            attempt: Some(occurrence),
+                            outcome: Box::new(outcome),
+                        }
+                    } else {
+                        outcome
+                    };
+                    #[cfg(test)]
+                    if succeeded
+                        && withheld_ack.as_ref().is_some_and(|(family, _)| {
+                            *family == WithheldPersistenceAck::Presentation
+                        })
+                    {
+                        let (_, ack) = withheld_ack.take().unwrap();
+                        ack.send(event)
+                            .expect("fixture still observing writer result");
+                        continue;
                     }
+                    batch.push(RuntimeEvent::Persistence(event));
                 }
                 RuntimeSideEffect::PersistSteeringPresentation {
                     store,
@@ -1870,11 +2005,16 @@ where
                     generation,
                     ..
                 } => {
+                    let attempt = attempt.ok_or_else(|| {
+                        MezError::invalid_state("steering writer received an unclaimed occurrence")
+                    })?;
                     let conversation_id = entry.conversation_id.clone();
                     let source = crate::storage::transcript::steering::Source::decode(
                         entry.source_text.as_deref().unwrap_or_default(),
                     )?;
-                    let result = store.append_presentation_many_async(&[*entry]).await;
+                    let result = store
+                        .append_presentation_many_guarded_async(&[*entry], Some(attempt.physical))
+                        .await;
                     let success = result.is_ok();
                     if let Ok(bytes) = result {
                         report.completed = report.completed.saturating_add(1);
@@ -1883,12 +2023,16 @@ where
                         report.failed = report.failed.saturating_add(1);
                     }
                     batch.push(RuntimeEvent::Persistence(
-                        PersistenceEvent::SteeringPresentationSettled {
-                            conversation_id,
-                            receipt_id: source.receipt.id,
-                            generation,
-                            path,
-                            success,
+                        PersistenceEvent::TranscriptClaim {
+                            claim_id: attempt.claim_id,
+                            attempt: Some(attempt.occurrence),
+                            outcome: Box::new(PersistenceEvent::SteeringPresentationSettled {
+                                conversation_id,
+                                receipt_id: source.receipt.id,
+                                generation,
+                                path,
+                                success,
+                            }),
                         },
                     ));
                 }
@@ -1926,6 +2070,76 @@ where
                             }
                         }
                     };
+                    let event = PersistenceEvent::TranscriptClaim {
+                        claim_id: attempt.claim_id,
+                        attempt: Some(attempt.occurrence),
+                        outcome: Box::new(outcome),
+                    };
+                    #[cfg(test)]
+                    if withheld_ack.as_ref().is_some_and(|(family, _)| {
+                        *family == WithheldPersistenceAck::Restore
+                            && matches!(&event, PersistenceEvent::TranscriptClaim { outcome, .. }
+                                if matches!(outcome.as_ref(), PersistenceEvent::SessionArchiveCompleted {
+                                    operation: SessionArchiveOperation::Restore, ..
+                                }))
+                    }) && let Some((_, reply)) = withheld_ack.take()
+                    {
+                        let _ = reply.send(event);
+                        continue;
+                    }
+                    batch.push(RuntimeEvent::Persistence(event));
+                }
+                RuntimeSideEffect::PersistSavedSessionRetention {
+                    store,
+                    now_unix_seconds,
+                    protected_conversation_ids,
+                    schedule_next,
+                } => {
+                    let attempt = attempt.ok_or_else(|| {
+                        MezError::invalid_state("retention worker received an unclaimed operation")
+                    })?;
+                    let custody = attempt.history.ok_or_else(|| {
+                        MezError::invalid_state("retention worker received no result slot")
+                    })?;
+                    let physical = attempt.physical;
+                    let outcome = tokio::task::spawn_blocking(move || {
+                        let _physical = physical;
+                        custody
+                            .started
+                            .store(true, std::sync::atomic::Ordering::Release);
+                        let outcome = match store.enforce_saved_session_retention(
+                            now_unix_seconds,
+                            &protected_conversation_ids,
+                        ) {
+                            Ok(retention_report) => {
+                                PersistenceEvent::SavedSessionRetentionCompleted {
+                                    report: retention_report,
+                                    schedule_next,
+                                }
+                            }
+                            Err(error) => PersistenceEvent::SavedSessionRetentionFailed {
+                                error: error.message().to_string(),
+                                schedule_next,
+                            },
+                        };
+                        // Keep the result even if the async waiter disappears.
+                        let _ = custody.outcome.set(outcome.clone());
+                        outcome
+                    })
+                    .await
+                    .map_err(|_| {
+                        MezError::invalid_state(
+                            "saved-session retention worker did not return an outcome",
+                        )
+                    })?;
+                    if matches!(
+                        &outcome,
+                        PersistenceEvent::SavedSessionRetentionCompleted { .. }
+                    ) {
+                        report.completed = report.completed.saturating_add(1);
+                    } else {
+                        report.failed = report.failed.saturating_add(1);
+                    }
                     batch.push(RuntimeEvent::Persistence(
                         PersistenceEvent::TranscriptClaim {
                             claim_id: attempt.claim_id,
@@ -1934,37 +2148,6 @@ where
                         },
                     ));
                 }
-                RuntimeSideEffect::PersistSavedSessionRetention {
-                    store,
-                    now_unix_seconds,
-                    protected_conversation_ids,
-                    schedule_next,
-                } => match persist_saved_session_retention(
-                    store,
-                    now_unix_seconds,
-                    protected_conversation_ids,
-                )
-                .await
-                {
-                    Ok(retention_report) => {
-                        report.completed = report.completed.saturating_add(1);
-                        batch.push(RuntimeEvent::Persistence(
-                            PersistenceEvent::SavedSessionRetentionCompleted {
-                                report: retention_report,
-                                schedule_next,
-                            },
-                        ));
-                    }
-                    Err(error) => {
-                        report.failed = report.failed.saturating_add(1);
-                        batch.push(RuntimeEvent::Persistence(
-                            PersistenceEvent::SavedSessionRetentionFailed {
-                                error: error.message().to_string(),
-                                schedule_next,
-                            },
-                        ));
-                    }
-                },
                 RuntimeSideEffect::PersistTokenUsage { store, event } => {
                     let path = store.path().to_path_buf();
                     match persist_token_usage_event(store, event).await {
@@ -2051,11 +2234,33 @@ where
                         match settlement {
                             Ok(Some(outcome)) => {
                                 report.completed = report.completed.saturating_add(1);
-                                batch.push(RuntimeEvent::AgentProvider(
-                                    super::AgentProviderEvent::PersistenceSettled {
-                                        outcome: Box::new(outcome),
-                                    },
-                                ));
+                                // Keep prior outcomes ahead of the adoption, but
+                                // do not wait for its history-fenced follow-up.
+                                if !batch.events.is_empty() {
+                                    transcript_failed |=
+                                        persistence_batch_has_transcript_failure(&batch);
+                                    let prior = super::pane_io::submit_pane_runtime_events_bounded(
+                                        handle,
+                                        std::mem::take(&mut batch),
+                                    )
+                                    .await?;
+                                    report.submitted_events =
+                                        report.submitted_events.saturating_add(prior.accepted);
+                                    report.applied_events =
+                                        report.applied_events.saturating_add(prior.applied);
+                                }
+                                let ingress =
+                                    super::pane_io::submit_persistence_bookkeeping_result_bounded(
+                                        handle,
+                                        super::AgentProviderEvent::PersistenceSettled {
+                                            outcome: Box::new(outcome),
+                                        },
+                                    )
+                                    .await?;
+                                report.submitted_events =
+                                    report.submitted_events.saturating_add(ingress.accepted);
+                                report.applied_events =
+                                    report.applied_events.saturating_add(ingress.applied);
                             }
                             // Consume only this delivery, without a success or
                             // failure event for the genuine phase/deadline owner.
@@ -2170,8 +2375,136 @@ where
         }
     }
 
+    if append_ingress_error.is_none()
+        && let Some(until) = append_backoff_until
+    {
+        // A finite poll budget ending on a failure still owes its pacing.
+        tokio::time::sleep_until(until).await;
+    }
     report.terminal_state = *lifecycle_watcher.borrow();
-    Ok(report)
+    append_ingress_error.map_or(Ok(report), Err)
+}
+
+/// Runs one actor-qualified concurrent append with its original witness.
+async fn execute_parallel_append(
+    effect: RuntimeSideEffect,
+    attempt: Option<super::actor::routes::TranscriptWriteAttempt>,
+) -> (PersistenceEvent, std::time::Instant) {
+    let RuntimeSideEffect::PersistTranscriptEntries { store, path, batch } = effect else {
+        unreachable!("parallel writer received an unordered effect")
+    };
+    let started = std::time::Instant::now();
+    (
+        execute_ordinary_append(store, path, batch, attempt).await,
+        started,
+    )
+}
+
+/// Executes the original store proposal with the same physical reservation in
+/// either writer lane. Dropping the observer does not retire a blocking write.
+pub(super) async fn execute_ordinary_append(
+    store: AgentTranscriptStore,
+    path: PathBuf,
+    batch: crate::storage::transcript::TranscriptAppendBatch,
+    attempt: Option<super::actor::routes::TranscriptWriteAttempt>,
+) -> PersistenceEvent {
+    let conversation_id = batch.conversation_id().to_string();
+    let first_sequence = batch.first_sequence();
+    let result = match (&attempt, store.transcript_path(&conversation_id)) {
+        (Some(attempt), Ok(expected)) if expected == path && attempt.receipt.is_some() => {
+            persist_transcript_batch_with_generation(
+                store,
+                batch.clone(),
+                attempt.claim_id,
+                attempt.physical.clone(),
+                attempt.receipt.clone().expect("matched a live receipt"),
+            )
+            .await
+        }
+        (Some(_), Ok(expected)) if expected == path => Err((
+            MezError::invalid_args("ordinary transcript write lacks its original journal"),
+            TranscriptWriteFailureEvidence::NotDispatched,
+        )),
+        (Some(_), Ok(_)) => Err((
+            MezError::invalid_args("ordinary transcript write target changed"),
+            TranscriptWriteFailureEvidence::NotDispatched,
+        )),
+        (Some(_), Err(error)) => Err((
+            MezError::from(error),
+            TranscriptWriteFailureEvidence::NotDispatched,
+        )),
+        (None, _) => Err((
+            MezError::invalid_state("transcript worker received an unclaimed append"),
+            TranscriptWriteFailureEvidence::NotDispatched,
+        )),
+    };
+    let outcome = match result {
+        Ok(bytes) => PersistenceEvent::TranscriptCompleted {
+            conversation_id,
+            first_sequence,
+            batch,
+            path,
+            bytes,
+        },
+        Err((error, evidence)) => PersistenceEvent::TranscriptFailed {
+            conversation_id,
+            first_sequence,
+            batch,
+            path,
+            retryable: !matches!(
+                error.kind(),
+                crate::error::MezErrorKind::Conflict | crate::error::MezErrorKind::InvalidArgs
+            ),
+            error: error.message().to_string(),
+            evidence: Some(evidence),
+        },
+    };
+    PersistenceEvent::TranscriptClaim {
+        claim_id: attempt.as_ref().map_or(0, |attempt| attempt.claim_id),
+        attempt: attempt.map(|attempt| attempt.occurrence),
+        outcome: Box::new(outcome),
+    }
+}
+
+/// Updates the writer report, preserving the original completion event and
+/// the test-only ability to withhold its delivery after the physical write.
+#[cfg_attr(
+    not(test),
+    allow(clippy::unused_async, reason = "the test acknowledgement gate awaits")
+)]
+async fn account_ordinary_append(
+    event: PersistenceEvent,
+    report: &mut AsyncPersistenceSideEffectServiceReport,
+    #[cfg(test)] provider_phase: Option<&super::persistence_retirement::ProviderPhaseCustody>,
+    #[cfg(test)] withheld_ack: &mut Option<(
+        WithheldPersistenceAck,
+        tokio::sync::oneshot::Sender<PersistenceEvent>,
+    )>,
+) -> Option<PersistenceEvent> {
+    let PersistenceEvent::TranscriptClaim { outcome, .. } = &event else {
+        unreachable!("ordinary append returns its original claim")
+    };
+    if let PersistenceEvent::TranscriptCompleted { bytes, .. } = outcome.as_ref() {
+        report.completed = report.completed.saturating_add(1);
+        report.bytes_written = report.bytes_written.saturating_add(*bytes);
+        #[cfg(test)]
+        if let Some(phase) = provider_phase {
+            phase.observe_saved_sqlite_ack_for_tests(&event).await;
+        }
+        #[cfg(test)]
+        if withheld_ack
+            .as_ref()
+            .is_some_and(|(family, _)| *family == WithheldPersistenceAck::Transcript)
+        {
+            let (_, ack) = withheld_ack.take().unwrap();
+            ack.send(event)
+                .expect("fixture still observing writer result");
+            return None;
+        }
+    } else {
+        report.failed = report.failed.saturating_add(1);
+    }
+    Some(event)
 }
 
 /// Publication can split a drain into several batches. Failure backoff belongs
@@ -2883,10 +3216,13 @@ async fn persist_transcript_batch_with_generation(
     batch: crate::storage::transcript::TranscriptAppendBatch,
     generation: u64,
     reservation: std::sync::Arc<()>,
+    receipt: std::sync::Arc<super::actor_types::LiveTranscriptReceipt>,
 ) -> std::result::Result<usize, (MezError, TranscriptWriteFailureEvidence)> {
     tokio::task::spawn_blocking(move || {
         let _reservation = reservation;
-        let first_error = match store.commit_accounted_transcript_batch(&batch, generation) {
+        let commit =
+            || store.commit_selected_ordinary_receipt(&batch, generation, &receipt.selection);
+        let first_error = match commit() {
             Ok(bytes) => return Ok(bytes),
             Err(error) => error,
         };
@@ -2920,24 +3256,22 @@ async fn persist_transcript_batch_with_generation(
         }
         // Reconcile under the existing original receipt. Keep the first stage:
         // the retry can stop earlier even though the first call changed rows.
-        store
-            .commit_accounted_transcript_batch(&batch, generation)
-            .map_err(|error| {
-                let retry = Some(error.ordinary_append_stage());
-                let recovered_prior_history =
-                    recovered_prior_history || error.recovered_prior_history();
-                (
-                    MezError::from(error).with_context(format!(
-                        "original transcript append failed: {}; same-receipt retry failed",
-                        first_error.message()
-                    )),
-                    TranscriptWriteFailureEvidence::Store {
-                        first,
-                        retry,
-                        recovered_prior_history,
-                    },
-                )
-            })
+        commit().map_err(|error| {
+            let retry = Some(error.ordinary_append_stage());
+            let recovered_prior_history =
+                recovered_prior_history || error.recovered_prior_history();
+            (
+                MezError::from(error).with_context(format!(
+                    "original transcript append failed: {}; same-receipt retry failed",
+                    first_error.message()
+                )),
+                TranscriptWriteFailureEvidence::Store {
+                    first,
+                    retry,
+                    recovered_prior_history,
+                },
+            )
+        })
     })
     .await
     .map_err(|error| {
@@ -3004,8 +3338,10 @@ async fn persist_agent_session_metadata(
     store: AgentTranscriptStore,
     mezzanine_session_id: String,
     records: Vec<mez_agent::transcript::AgentSessionMetadata>,
+    physical: std::sync::Arc<()>,
 ) -> Result<usize> {
     tokio::task::spawn_blocking(move || {
+        let _physical = physical;
         store.save_agent_session_metadata_checkpoint(&mezzanine_session_id, &records)
     })
     .await
@@ -3049,24 +3385,6 @@ async fn persist_session_archive_operation(
     .await
     .map_err(|error| {
         MezError::invalid_state(format!("session archive worker join failed: {error}"))
-    })?
-    .map_err(MezError::from)
-}
-
-/// Enforces active saved-session retention on the blocking persistence pool.
-async fn persist_saved_session_retention(
-    store: AgentTranscriptStore,
-    now_unix_seconds: u64,
-    protected_conversation_ids: std::collections::BTreeSet<String>,
-) -> Result<crate::storage::transcript::SavedSessionRetentionReport> {
-    tokio::task::spawn_blocking(move || {
-        store.enforce_saved_session_retention(now_unix_seconds, &protected_conversation_ids)
-    })
-    .await
-    .map_err(|error| {
-        MezError::invalid_state(format!(
-            "saved-session retention worker join failed: {error}"
-        ))
     })?
     .map_err(MezError::from)
 }

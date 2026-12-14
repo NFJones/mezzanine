@@ -371,6 +371,7 @@ async fn qualify(stop: bool, expire: bool, fork_gap_spent: Option<bool>) {
     let history = actor.retain_history_workers_for_tests();
     let shutdown = handle.clone();
     let client = tokio::spawn(async move {
+        super::super::actor_fixture::settle_startup_retention(&handle).await;
         handle
             .record_claimed_agent_provider_task_for_tests(task.turn_id.clone(), 1)
             .await
@@ -402,10 +403,8 @@ async fn qualify(stop: bool, expire: bool, fork_gap_spent: Option<bool>) {
                     _ => None,
                 })
                 .expect("original fork reader must be leased");
-            let fork = handle
-                .drain_persistence_side_effects(64)
+            let fork = super::super::actor_fixture::drain_after_metadata(&handle)
                 .await
-                .unwrap()
                 .into_iter()
                 .find_map(|effect| match effect {
                     RuntimeSideEffect::SettleAgentProviderPersistence { work }
@@ -542,10 +541,8 @@ async fn qualify(stop: bool, expire: bool, fork_gap_spent: Option<bool>) {
             );
             return;
         }
-        let work = handle
-            .drain_persistence_side_effects(64)
+        let work = super::super::actor_fixture::drain_after_metadata(&handle)
             .await
-            .unwrap()
             .into_iter()
             .find_map(|effect| match effect {
                 RuntimeSideEffect::SettleAgentProviderPersistence { work } => Some(work),

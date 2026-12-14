@@ -86,6 +86,10 @@ async fn qualify(
     let (handle, mut actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
     let history = actor.retain_history_workers_for_tests();
     let control = async {
+        use crate::host::async_runtime::tests::actor_fixture::{
+            drain_after_metadata, settle_startup_retention,
+        };
+        settle_startup_retention(&handle).await;
         let mut batch = RuntimeEventBatch::new();
         batch.push(RuntimeEvent::AgentProvider(AgentProviderEvent::Completed {
             agent_id: AgentId::opaque(dispatch.turn.agent_id.clone()).unwrap(),
@@ -97,7 +101,7 @@ async fn qualify(
             handle.submit_runtime_events(batch).await.unwrap().applied,
             1
         );
-        let mut effects = handle.drain_persistence_side_effects(128).await.unwrap();
+        let mut effects = drain_after_metadata(&handle).await;
         let index = effects
             .iter()
             .position(|effect| {
@@ -451,7 +455,7 @@ async fn qualify(
                                 if work.turn.turn_id == dispatch.turn.turn_id && work.generation != original.generation)));
                     }
                 } else {
-                    let successor = handle.drain_persistence_side_effects(128).await.unwrap();
+                    let successor = drain_after_metadata(&handle).await;
                     assert_eq!(
                         successor
                             .iter()

@@ -83,6 +83,7 @@ mod provider_handoff;
 pub(super) mod provider_persistence_deadline;
 mod provider_retry_handoff;
 mod queue;
+pub(super) mod receipt_frontier;
 mod replay_epoch_publication;
 mod requests;
 pub(super) mod routes;

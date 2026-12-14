@@ -10,7 +10,8 @@ async fn next_phase(
     handle: &AsyncRuntimeSessionHandle,
     turn: &str,
 ) -> Box<crate::runtime::RuntimeAgentProviderPersistenceWork> {
-    let effects = handle.drain_persistence_side_effects(128).await.unwrap();
+    let effects =
+        crate::host::async_runtime::tests::actor_fixture::drain_after_metadata(handle).await;
     let mut phases = Vec::new();
     let mut other = Vec::new();
     for effect in effects {
@@ -370,6 +371,8 @@ async fn qualify_inline_sends(macro_child: bool) {
     let history = actor.retain_history_workers_for_tests();
     let control = async {
         let exercise = std::panic::AssertUnwindSafe(async {
+            crate::host::async_runtime::tests::actor_fixture::settle_startup_retention(&handle)
+                .await;
             let mut events = RuntimeEventBatch::new();
             events.push(RuntimeEvent::AgentProvider(AgentProviderEvent::Completed {
                 agent_id: sender.clone(),

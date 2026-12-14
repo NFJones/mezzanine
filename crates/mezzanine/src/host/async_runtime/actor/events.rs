@@ -998,6 +998,24 @@ impl AsyncRuntimeSessionActor {
                 }
                 self.timers.compaction_claim.remove(&timer.key);
                 if self
+                    .side_effect_routes
+                    .observe_retained_replay_result(&timer.key.owner_id, timer.key.generation)
+                {
+                    self.resume_history_deferred_receipts();
+                }
+                if self
+                    .side_effect_routes
+                    .has_claimed_replay_write(&timer.key.owner_id, timer.key.generation)
+                {
+                    return Ok(RuntimeTransition {
+                        side_effects: self.refresh_replay_epoch_publication_timer(
+                            &timer.key.owner_id,
+                            timer.key.generation,
+                        ),
+                        ..RuntimeTransition::default()
+                    });
+                }
+                if self
                     .service
                     .replay_epoch_publication(&timer.key.owner_id, timer.key.generation)
                     .is_some()
@@ -1983,11 +2001,118 @@ impl AsyncRuntimeSessionActor {
             ) {
                 return Ok(RuntimeTransition::default());
             }
+            self.resume_history_deferred_receipts();
+        } else if let PersistenceEvent::SavedSessionRetentionCompleted { schedule_next, .. }
+        | PersistenceEvent::SavedSessionRetentionFailed { schedule_next, .. } =
+            &persistence_event
+        {
+            let Some((id, token)) = claim_id.take().zip(attempt.as_ref()) else {
+                return Ok(RuntimeTransition::default());
+            };
+            if !self
+                .side_effect_routes
+                .settle_retention_attempt(id, token, *schedule_next)
+            {
+                return Ok(RuntimeTransition::default());
+            }
+            self.resume_history_deferred_receipts();
+        }
+        let metadata_owner = match &persistence_event {
+            PersistenceEvent::AgentSessionMetadataCompleted {
+                mezzanine_session_id,
+                generation,
+                path,
+                ..
+            } => Some((mezzanine_session_id, generation, path)),
+            PersistenceEvent::AgentSessionMetadataFailed { effect, path, .. } => {
+                match effect.as_ref() {
+                    RuntimeSideEffect::PersistAgentSessionMetadata {
+                        mezzanine_session_id,
+                        generation,
+                        ..
+                    } => Some((mezzanine_session_id, generation, path)),
+                    _ => return Ok(RuntimeTransition::default()),
+                }
+            }
+            _ => None,
+        };
+        if let Some((session, generation, path)) = metadata_owner {
+            let Some((id, token)) = claim_id.take().zip(attempt.as_ref()) else {
+                return Ok(RuntimeTransition::default());
+            };
+            if !self.side_effect_routes.settle_metadata_attempt(
+                id,
+                token,
+                session,
+                *generation,
+                path,
+            ) {
+                return Ok(RuntimeTransition::default());
+            }
+            self.resume_history_deferred_receipts();
+        }
+        match &persistence_event {
+            PersistenceEvent::PresentationCompleted {
+                conversation_id,
+                path,
+                attempts,
+                entries,
+                ..
+            }
+            | PersistenceEvent::PresentationFailed {
+                conversation_id,
+                path,
+                attempts,
+                entries,
+                ..
+            } if *entries != 0 => {
+                let Some((id, token)) = claim_id.take().zip(attempt.as_ref()) else {
+                    return Ok(RuntimeTransition::default());
+                };
+                if !self.side_effect_routes.settle_presentation_batch(
+                    id,
+                    token,
+                    conversation_id,
+                    path,
+                    attempts,
+                    *entries,
+                ) {
+                    return Ok(RuntimeTransition::default());
+                }
+                self.resume_history_deferred_receipts();
+            }
+            PersistenceEvent::SteeringPresentationSettled {
+                conversation_id,
+                path,
+                generation,
+                ..
+            } => {
+                let Some((id, token)) = claim_id.take().zip(attempt.as_ref()) else {
+                    return Ok(RuntimeTransition::default());
+                };
+                if !self.side_effect_routes.settle_steering_attempt(
+                    id,
+                    token,
+                    conversation_id,
+                    path,
+                    *generation,
+                ) {
+                    return Ok(RuntimeTransition::default());
+                }
+                self.resume_history_deferred_receipts();
+            }
+            _ => {}
         }
         let mut persistence_event = match persistence_event {
             PersistenceEvent::ReplayEpochCompleted { completion } => {
-                if claim_id.is_some() {
-                    return Ok(RuntimeTransition::default());
+                if let Some(id) = claim_id {
+                    if !attempt.as_ref().is_some_and(|token| {
+                        self.side_effect_routes
+                            .settle_replay_epoch_attempt(id, token, &completion)
+                    }) {
+                        return Ok(RuntimeTransition::default());
+                    }
+                    self.resume_history_deferred_receipts();
                 }
                 let pane = completion.pane().to_owned();
                 let generation = completion.generation();
@@ -2025,6 +2150,7 @@ impl AsyncRuntimeSessionActor {
             );
         }
         let mut transcript_store = None;
+        let mut direct_submission = false;
         if let Some(claim_id) = claim_id {
             let (entries, path) = match &persistence_event {
                 PersistenceEvent::TranscriptCompleted {
@@ -2040,13 +2166,14 @@ impl AsyncRuntimeSessionActor {
                 _ => return Ok(RuntimeTransition::default()),
             };
             if attempt.is_some() {
-                let Some(store) = self
+                let Some((store, direct)) = self
                     .side_effect_routes
                     .physical_transcript_claim_store(claim_id, entries, path)
                 else {
                     return Ok(RuntimeTransition::default());
                 };
                 transcript_store = Some(store);
+                direct_submission = direct;
             } else if !self
                 .side_effect_routes
                 .owns_claimed_transcript_id(claim_id, entries, path)
@@ -2194,6 +2321,15 @@ impl AsyncRuntimeSessionActor {
             transcript_store.as_ref(),
             observed_write_failure,
         )?;
+        if !transition.applied
+            && direct_submission
+            && let (Some(id), Some((entries, path))) = (claim_id, &completed_claim)
+        {
+            // The original physical callback was authenticated above. A direct
+            // submission need not have a service write owner to retire its claim.
+            self.side_effect_routes
+                .settle_claimed_transcript_id(id, entries, path);
+        }
         if transition.applied
             && let Some((entries, path)) = completed_claim
         {

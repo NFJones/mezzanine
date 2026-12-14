@@ -192,7 +192,7 @@ fn retention_candidates(
         values.push(Value::Integer(sqlite_i64(cutoff, "retention cutoff")?));
     }
     if !excluded_conversation_ids.is_empty() {
-        sql.push_str(" AND conversation_id NOT IN (");
+        sql.push_str(" AND conversation_id COLLATE NOCASE NOT IN (");
         sql.push_str(
             &std::iter::repeat_n("?", excluded_conversation_ids.len())
                 .collect::<Vec<_>>()

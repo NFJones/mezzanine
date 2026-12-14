@@ -5,7 +5,7 @@
 //! but never retries either execution or an ambiguously applied actor request.
 
 use super::*;
-use crate::runtime::{RuntimeAgentProviderPersistenceWork, RuntimeEvent, RuntimeEventBatch};
+use crate::runtime::{RuntimeAgentProviderPersistenceWork, RuntimeEvent};
 
 #[cfg(test)]
 use crate::runtime::{PersistenceEvent, RuntimeAgentProviderPersistenceOutcome};
@@ -390,21 +390,19 @@ async fn execute_and_publish(
         }
     };
     if let Some(event) = event {
-        let event = RuntimeEvent::AgentProvider(event);
         *retained
             .lock()
             .map_err(|_| MezError::invalid_state("persistence phase evidence poisoned"))? =
-            Some(event.clone());
+            Some(RuntimeEvent::AgentProvider(event.clone()));
         #[cfg(test)]
         if fail_publication {
             return Err(MezError::invalid_state(
                 "injected bookkeeping publication failure",
             ));
         }
-        let mut batch = RuntimeEventBatch::new();
-        batch.push(event);
         let ingress =
-            super::super::pane_io::submit_pane_runtime_events_bounded(&handle, batch).await?;
+            super::super::pane_io::submit_persistence_bookkeeping_result_bounded(&handle, event)
+                .await?;
         report.submitted = ingress.accepted;
         report.applied = ingress.applied;
     }

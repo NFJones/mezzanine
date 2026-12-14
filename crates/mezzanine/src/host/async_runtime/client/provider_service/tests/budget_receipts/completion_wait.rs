@@ -1450,14 +1450,16 @@ async fn run_fixture_bookkeeping(
     handle: &AsyncRuntimeSessionHandle,
     expect_failure: bool,
 ) -> crate::Result<()> {
-    let report = crate::host::async_runtime::run_async_persistence_side_effect_service(
-        handle,
-        crate::host::async_runtime::AsyncRuntimeSideEffectServiceConfig {
-            max_polls: 16,
-            drain_limit: FIXTURE_BOOKKEEPING_DRAIN_LIMIT,
-            idle_interval: Duration::from_millis(1),
-        },
-        |polls, _| polls >= 16,
+    let report = Box::pin(
+        crate::host::async_runtime::run_async_persistence_side_effect_service(
+            handle,
+            crate::host::async_runtime::AsyncRuntimeSideEffectServiceConfig {
+                max_polls: 16,
+                drain_limit: FIXTURE_BOOKKEEPING_DRAIN_LIMIT,
+                idle_interval: Duration::from_millis(1),
+            },
+            |polls, _| polls >= 16,
+        ),
     )
     .await?;
     if (report.failed != 0) != expect_failure {
@@ -1940,10 +1942,8 @@ fn spawn_completion_actor(
     tokio::task::JoinHandle<Box<crate::host::async_runtime::AsyncRuntimeActorExit>>,
 ) {
     let (handle, actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
-    (
-        handle,
-        tokio::spawn(async move { Box::new(actor.run().await) }),
-    )
+    let run = Box::pin(actor.run());
+    (handle, tokio::spawn(async move { Box::new(run.await) }))
 }
 
 /// Issue a real accounted response under enabled audit, but leave its exact

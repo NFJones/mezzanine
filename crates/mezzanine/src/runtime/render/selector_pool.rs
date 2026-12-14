@@ -62,6 +62,7 @@ pub(crate) struct RuntimeAgentSelectorRefreshRequest {
 /// Fixture-only observation of a normally submitted request.
 #[cfg(test)]
 struct SelectorRefreshObservation {
+    excluded_panes: Vec<String>,
     claimed: SyncSender<(RuntimeAgentSelectorRefreshKey, Option<std::path::PathBuf>)>,
     release: Receiver<()>,
     completed: SyncSender<()>,
@@ -178,13 +179,25 @@ impl RuntimeAgentSelectorRefreshPool {
         let Some(pool_sender) = self.sender.as_ref() else {
             return RuntimeAgentSelectorRefreshOutcome::Stopped;
         };
+        #[cfg(test)]
+        let observation = {
+            let mut next = self.next_observation.lock().unwrap();
+            if next
+                .as_ref()
+                .is_some_and(|observer| !observer.excluded_panes.contains(&key.1))
+            {
+                next.take()
+            } else {
+                None
+            }
+        };
         let request = RuntimeAgentSelectorRefreshRequest {
             key,
             generation,
             snapshot,
             sender,
             #[cfg(test)]
-            observation: self.next_observation.lock().unwrap().take(),
+            observation,
         };
         match pool_sender.try_send(request) {
             Ok(()) => RuntimeAgentSelectorRefreshOutcome::Queued,
@@ -227,7 +240,25 @@ impl RuntimeAgentSelectorRefreshPool {
         release: Receiver<()>,
         completed: SyncSender<()>,
     ) {
+        self.observe_next_refresh_excluding_panes_for_tests(
+            Vec::new(),
+            claimed,
+            release,
+            completed,
+        );
+    }
+
+    /// Holds the next refresh for a pane created after fixture setup.
+    #[cfg(test)]
+    pub(crate) fn observe_next_refresh_excluding_panes_for_tests(
+        &mut self,
+        excluded_panes: Vec<String>,
+        claimed: SyncSender<(RuntimeAgentSelectorRefreshKey, Option<std::path::PathBuf>)>,
+        release: Receiver<()>,
+        completed: SyncSender<()>,
+    ) {
         *self.next_observation.get_mut().unwrap() = Some(SelectorRefreshObservation {
+            excluded_panes,
             claimed,
             release,
             completed,

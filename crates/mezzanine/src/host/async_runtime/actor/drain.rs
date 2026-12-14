@@ -373,21 +373,33 @@ impl AsyncRuntimeSessionActor {
         }
     }
 
-    /// Drains ordered production work and binds each transcript to one attempt.
+    #[cfg(test)]
     pub(super) fn drain_persistence_attempts(
         &mut self,
         limit: usize,
         separate_bookkeeping: bool,
-        audit_batch_finished: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        ordered_writer: bool,
+    ) -> Result<Vec<super::routes::PersistenceAttempt>> {
+        self.drain_persistence_attempts_observed(limit, separate_bookkeeping, ordered_writer, None)
+    }
+
+    /// Drains ordered production work and binds each transcript to one attempt.
+    pub(super) fn drain_persistence_attempts_observed(
+        &mut self,
+        limit: usize,
+        separate_bookkeeping: bool,
+        ordered_writer: bool,
+        audit_batch_finished: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<Vec<super::routes::PersistenceAttempt>> {
         if limit == 0 {
             return Err(MezError::invalid_args(
                 "async runtime persistence side-effect drain limit must be greater than zero",
             ));
         }
-        let mut drained = self.side_effect_routes.drain_persistence_attempts(
+        let mut drained = self.side_effect_routes.drain_persistence_attempts_observed(
             limit,
             separate_bookkeeping.then_some(&self.service),
+            ordered_writer,
             audit_batch_finished,
         );
         for (effect, _) in &mut drained {
@@ -396,6 +408,15 @@ impl AsyncRuntimeSessionActor {
         }
         self.record_side_effect_drain(drained.len())?;
         Ok(drained)
+    }
+
+    /// Offers one small append using the normal claim and refill machinery.
+    pub(super) fn drain_parallel_append(
+        &mut self,
+    ) -> Result<Vec<super::routes::PersistenceAttempt>> {
+        let attempt = self.side_effect_routes.drain_parallel_append();
+        self.record_side_effect_drain(usize::from(attempt.is_some()))?;
+        Ok(attempt.into_iter().collect())
     }
 
     /// Test-only observation of queued hooks, not a production execution offer.

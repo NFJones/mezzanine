@@ -317,6 +317,65 @@ async fn request_bound_actor_approved_send_retains_result_after_late_publication
     assert_eq!(generations, (1..=3).collect());
 }
 
+/// A preceding append is writer work, not another provider phase. Run it only
+/// after the ordered lane grants its original selected journal and witness.
+async fn settle_head_append(actor: &mut DialogueActor) -> bool {
+    if !matches!(
+        actor
+            .side_effect_routes
+            .inspect_queued_persistence_for_tests(1)
+            .as_slice(),
+        [RuntimeSideEffect::PersistTranscriptEntries { .. }]
+    ) {
+        return false;
+    }
+    let mut offers = actor.drain_persistence_attempts(1, false, true).unwrap();
+    let Some((effect, attempt)) = offers.pop() else {
+        return false;
+    };
+    let RuntimeSideEffect::PersistTranscriptEntries { store, path, batch } = effect else {
+        unreachable!("the ordered append head changed before the drain");
+    };
+    assert!(attempt.is_some(), "append must retain the original witness");
+    let event = crate::host::async_runtime::side_effects::execute_ordinary_append(
+        store, path, batch, attempt,
+    )
+    .await;
+    assert!(
+        matches!(&event, PersistenceEvent::TranscriptClaim { outcome, .. }
+        if matches!(outcome.as_ref(), PersistenceEvent::TranscriptCompleted { .. })),
+        "{event:?}"
+    );
+    let mut events = RuntimeEventBatch::new();
+    events.push(RuntimeEvent::Persistence(event));
+    assert_eq!(
+        actor
+            .apply_runtime_event_batch(events)
+            .await
+            .unwrap()
+            .applied,
+        1
+    );
+    true
+}
+
+/// Advances only the head maintenance and presentation writes. Retention can
+/// recur after a child retires, not just when the actor starts.
+async fn settle_dialogue_history_predecessors(actor: &mut DialogueActor) {
+    let conversation = actor
+        .service
+        .agent_shell_store()
+        .get("%1")
+        .unwrap()
+        .session_id
+        .clone();
+    super::super::replay_epoch_publication::settle_receipt_prerequisite_writes(
+        actor,
+        &conversation,
+    )
+    .await;
+}
+
 /// Runs existing append-receipt admission and dispatches only actual worker
 /// requests received through bounded actor ingress. A notifier and watchdog
 /// replace sleeps; no invented success acknowledgement releases the lane.
@@ -327,6 +386,10 @@ async fn admit_receipts(actor: &mut DialogueActor) {
     );
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         while actor.side_effect_routes.has_held_transcript_receipts() {
+            settle_dialogue_history_predecessors(actor).await;
+            if settle_head_append(actor).await {
+                continue;
+            }
             let notify = actor.request_ingress_notify.clone();
             let notified = notify.notified();
             tokio::pin!(notified);
@@ -357,7 +420,15 @@ async fn admit_receipts(actor: &mut DialogueActor) {
         }
     })
     .await
-    .expect("actual transcript receipt admission must finish");
+    .unwrap_or_else(|_| {
+        let head = actor
+            .side_effect_routes
+            .inspect_queued_persistence_for_tests(1);
+        panic!(
+            "actual transcript receipt admission must finish; queued head: {:?}",
+            head.first().map(std::mem::discriminant)
+        );
+    });
 }
 
 /// Executes actual provider-persistence work and its typed settlement, including
@@ -369,16 +440,20 @@ pub(super) async fn settle_provider_work(actor: &mut DialogueActor) -> usize {
 
 async fn settle_provider_work_observing_child(
     actor: &mut DialogueActor,
-    mut expected: Option<(&str, u64, &(String, String), bool)>,
+    expected: Option<(&str, u64, &(String, String), bool)>,
 ) -> usize {
     let mut settled = 0;
-    for _ in 0..8 {
+    for _ in 0..64 {
         admit_receipts(actor).await;
-        let effects = actor.drain_persistence_side_effects(128).unwrap();
-        let mut found = false;
+        settle_dialogue_history_predecessors(actor).await;
+        if settle_head_append(actor).await {
+            continue;
+        }
+        let effects = actor.drain_persistence_side_effects(1).unwrap();
+        let found = !effects.is_empty();
         for effect in effects {
             if let RuntimeSideEffect::SettleAgentProviderPersistence { work } = effect {
-                found = true;
+                assert!(settled < 8, "provider persistence failed to quiesce");
                 let outcome = tokio::task::spawn_blocking(move || {
                     crate::runtime::execute_agent_provider_persistence_work(*work)
                 })
@@ -412,7 +487,9 @@ async fn settle_provider_work_observing_child(
                 if let Some((turn, _, root, _)) = child {
                     assert!(!actor.service.has_joined_subagent_dependency(turn));
                     assert!(!actor.service.budget_joined_result_pending_for_tests(root));
-                    expected = None;
+                    // The supervised writer owns the child append and its
+                    // acknowledgment from here. Do not drain that offer here.
+                    return settled + 1;
                 }
                 settled += 1;
             }

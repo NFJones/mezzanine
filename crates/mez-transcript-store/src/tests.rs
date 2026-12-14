@@ -4306,7 +4306,7 @@ fn transcript_store_enforces_age_then_count_retention() {
         .name_session("named-at-cutoff", "Named but expiring", cutoff, None, false)
         .unwrap();
     store.archive_session("archived-old", cutoff + 10).unwrap();
-    let protected = ["protected-old".to_string()].into_iter().collect();
+    let protected = ["PROTECTED-old".to_string()].into_iter().collect();
 
     let report = store
         .enforce_saved_session_retention(now, &protected)
@@ -6101,6 +6101,15 @@ fn transcript_store_catalog_healthy_startup_defers_legacy_child_quarantine_to_ex
             .unwrap()
             .is_some(),
         "a read must not delete the unresumable legacy child's catalog row"
+    );
+    store
+        .enforce_saved_session_retention(102, &BTreeSet::from(["INDEXED-legacy-child".into()]))
+        .unwrap();
+    assert!(
+        store
+            .catalog_saved_session("indexed-legacy-child")
+            .unwrap()
+            .is_some()
     );
     store
         .enforce_saved_session_retention(102, &BTreeSet::new())

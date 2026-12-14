@@ -605,37 +605,242 @@ impl AsyncRuntimeSessionActor {
         });
     }
 
-    /// Holds newly queued transcript claims and syncs receipts in enqueue order
-    /// before returning the producer's reply to the serialized actor.
+    /// Holds newly queued transcript claims and syncs receipts after their
+    /// physical dependencies, before returning the original producer reply.
     pub(super) fn start_transcript_receipt_admission(
         &mut self,
         previous_id: u64,
         reply: TranscriptReceiptReply,
     ) -> Option<TranscriptReceiptReply> {
+        self.start_transcript_receipt_admission_with_reply(previous_id, reply, false)
+    }
+
+    fn start_transcript_receipt_admission_with_reply(
+        &mut self,
+        previous_id: u64,
+        mut reply: TranscriptReceiptReply,
+        release_reader_on_history_fence: bool,
+    ) -> Option<TranscriptReceiptReply> {
         if let Some(sequence) = self.service.take_terminal_layout_sequence() {
             self.advance_terminal_layout_sequence(previous_id, sequence, reply, None);
             return None;
         }
-        let dispatch = std::sync::Arc::new(());
         let receipts = self
             .side_effect_routes
-            .dispatch_transcript_receipts_after(previous_id, &dispatch);
+            .hold_transcript_receipts_after(previous_id);
         if receipts.is_empty() {
             return Some(reply);
         }
+        // The supervised reader transfers actor-owned follow-up work; it is
+        // not the producer of a durability-bearing reply. Only release it
+        // early when admission must wait on an earlier history writer.
+        let adoption_reply = (release_reader_on_history_fence
+            && receipts.iter().any(|(id, effect)| {
+                self.side_effect_routes
+                    .receipt_waits_for_history_write(*id, effect)
+            }))
+        .then(|| std::mem::replace(&mut reply, TranscriptReceiptReply::Startup));
+        // A mixed submission can span an archive boundary. Its prefix must
+        // become writable before the archive that holds its suffix can settle.
+        if self.side_effect_routes.can_split_receipt_group(&receipts)
+            || receipts
+                .iter()
+                .any(|(id, effect)| self.receipt_admission_blocked(*id, effect))
+        {
+            let group = (!matches!(reply, TranscriptReceiptReply::Startup)).then(|| {
+                std::sync::Arc::new(std::sync::Mutex::new(
+                    super::super::actor_types::TranscriptReceiptGroup {
+                        remaining: receipts.iter().map(|(id, _)| *id).collect(),
+                        reply: Some(reply),
+                        failure: None,
+                        #[cfg(test)]
+                        admitted: 0,
+                    },
+                ))
+            });
+            for receipt in receipts {
+                self.dispatch_transcript_receipt_worker(
+                    vec![receipt],
+                    group
+                        .as_ref()
+                        .map_or(TranscriptReceiptReply::Startup, |group| {
+                            TranscriptReceiptReply::Group(group.clone())
+                        }),
+                );
+            }
+        } else {
+            self.dispatch_transcript_receipt_worker(receipts, reply);
+        }
+        adoption_reply
+    }
+
+    fn receipt_admission_blocked(&self, id: u64, effect: &RuntimeSideEffect) -> bool {
+        use super::receipt_frontier::OrdinaryOwner;
+
+        self.side_effect_routes
+            .receipt_waits_for_history_write(id, effect)
+            || self
+                .deferred_transcript_receipts
+                .range(..id)
+                .any(|(_, (prior, _))| {
+                    OrdinaryOwner::from_effect(prior)
+                        .zip(OrdinaryOwner::from_effect(effect))
+                        .is_none_or(|(prior, next)| {
+                            !prior.same_store(&next) || prior.same_lane(&next)
+                        })
+                })
+    }
+
+    fn first_unreserved_deferred_receipt(&self) -> Option<u64> {
+        self.deferred_transcript_receipts
+            .iter()
+            .find_map(|(&id, (effect, _))| {
+                (matches!(effect, RuntimeSideEffect::PersistTranscriptEntries { .. })
+                    && !self.side_effect_routes.has_reserved_receipt_slot(id))
+                .then_some(id)
+            })
+    }
+
+    /// Retry only after an actor-observed history write. Deferred proposals
+    /// are not worker predecessors and do not participate in the exit join.
+    pub(super) fn resume_history_deferred_receipts(&mut self) {
+        let mut cursor = 0;
+        while let Some((id, (effect, _))) = self
+            .deferred_transcript_receipts
+            .range((
+                std::ops::Bound::Excluded(cursor),
+                std::ops::Bound::Unbounded,
+            ))
+            .next()
+        {
+            let id = *id;
+            cursor = id;
+            if !self.receipt_admission_blocked(id, effect) {
+                let (effect, reply) = self
+                    .deferred_transcript_receipts
+                    .remove(&id)
+                    .expect("located deferred receipt");
+                self.dispatch_transcript_receipt_worker(vec![(id, effect)], reply);
+            }
+        }
+    }
+
+    fn dispatch_transcript_receipt_worker(
+        &mut self,
+        receipts: Vec<(u64, RuntimeSideEffect)>,
+        reply: TranscriptReceiptReply,
+    ) {
+        if let [(id, effect)] = receipts.as_slice()
+            && self.receipt_admission_blocked(*id, effect)
+        {
+            let (id, effect) = receipts.into_iter().next().expect("single receipt");
+            if matches!(effect, RuntimeSideEffect::PersistTranscriptEntries { .. }) {
+                let earlier = self
+                    .first_unreserved_deferred_receipt()
+                    .is_some_and(|prior| prior < id);
+                let reserved = self.side_effect_routes.reserve_deferred_receipt_slot(
+                    id,
+                    &self.transcript_receipt_slots,
+                    earlier,
+                );
+                if !reserved && self.side_effect_routes.is_direct_transcript_submission(id) {
+                    // No storage work was issued. Settle the refusal without
+                    // depending on either a history writer or a receipt worker.
+                    let dispatch = std::sync::Arc::new(());
+                    self.side_effect_routes
+                        .register_transcript_receipt_dispatch(&[(id, effect)], &dispatch);
+                    let sender = self.sender.clone();
+                    self.spawn_transcript_receipt_worker(async move {
+                        let _ = sender
+                            .send(AsyncRuntimeRequestEnvelope::new(
+                                AsyncRuntimeRequest::CompleteTranscriptReceipts {
+                                    results: vec![(
+                                        id,
+                                        Err(MezError::transcript_receipt_capacity_unavailable()),
+                                    )],
+                                    dispatch: Some(dispatch),
+                                    elapsed_ms: None,
+                                    reply,
+                                },
+                            ))
+                            .await;
+                    });
+                    return;
+                }
+            }
+            self.deferred_transcript_receipts
+                .insert(id, (effect, reply));
+            return;
+        }
+        let dispatch = std::sync::Arc::new(());
+        self.side_effect_routes
+            .register_transcript_receipt_dispatch(&receipts, &dispatch);
         let sender = self.sender.clone();
+        let (predecessors, finished) = self.transcript_receipt_frontier.admit(&receipts);
+        let dispatched = std::time::Instant::now();
+        // Reserve in dispatch order, before a later worker can consume slots
+        // needed by earlier queue entries. Exhaustion is a pre-I/O refusal.
+        let first_unreserved_deferred = self.first_unreserved_deferred_receipt();
+        let receipts: Vec<_> = receipts
+            .into_iter()
+            .map(|(id, effect)| {
+                let permit = if matches!(effect, RuntimeSideEffect::PersistTranscriptEntries { .. })
+                {
+                    let earlier = first_unreserved_deferred.is_some_and(|prior| prior < id);
+                    self.side_effect_routes.reserve_receipt_slot(
+                        id,
+                        &self.transcript_receipt_slots,
+                        earlier,
+                    )
+                } else {
+                    None
+                };
+                (id, effect, permit)
+            })
+            .collect();
+        #[cfg(test)]
         let predecessor = self.transcript_receipt_predecessor.take();
-        let (finished, successor) = tokio::sync::oneshot::channel();
-        self.transcript_receipt_predecessor = Some(successor);
         self.spawn_transcript_receipt_worker(async move {
+            #[cfg(test)]
             if let Some(predecessor) = predecessor {
                 let _ = predecessor.await;
             }
-            let ids = receipts.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+            let mut predecessor_lost = false;
+            for mut predecessor in predecessors {
+                predecessor_lost |= predecessor.wait_for(|finished| *finished).await.is_err();
+            }
+            if predecessor_lost {
+                // A closed channel without a completion is not a worker join.
+                // Leave this signal unset too, so successors inherit the fence.
+                let results = receipts
+                    .into_iter()
+                    .map(|(id, _, _)| {
+                        (
+                            id,
+                            Err(MezError::invalid_state(
+                                "transcript receipt predecessor completion was not confirmed",
+                            )),
+                        )
+                    })
+                    .collect();
+                let _ = sender
+                    .send(AsyncRuntimeRequestEnvelope::new(
+                        AsyncRuntimeRequest::CompleteTranscriptReceipts {
+                            results,
+                            dispatch: Some(dispatch),
+                            elapsed_ms: None,
+                            reply,
+                        },
+                    ))
+                    .await;
+                return;
+            }
+            let ids = receipts.iter().map(|(id, ..)| *id).collect::<Vec<_>>();
+            let submitted = std::time::Instant::now();
             let results = tokio::task::spawn_blocking(move || {
                 receipts
                     .into_iter()
-                    .map(|(id, effect)| {
+                    .map(|(id, effect, permit)| {
                         let result = match effect {
                             RuntimeSideEffect::PersistTranscriptEntries { store, path, batch } => {
                                 if batch.row_accounting().is_none() || batch.has_initial_authority()
@@ -653,8 +858,15 @@ impl AsyncRuntimeSessionActor {
                                                     "ordinary transcript receipt target changed",
                                                 ));
                                             }
+                                            let permit = permit.ok_or_else(MezError::transcript_receipt_capacity_unavailable)?;
                                             store
-                                                .accept_transcript_append_receipt(&batch, id)
+                                                .accept_ordinary_receipt_selection(&batch, id)
+                                                .map(|selection| Some(std::sync::Arc::new(
+                                                    super::super::actor_types::LiveTranscriptReceipt {
+                                                        selection,
+                                                        _permit: permit,
+                                                    },
+                                                )))
                                                 .map_err(MezError::from)
                                         })
                                 }
@@ -676,6 +888,7 @@ impl AsyncRuntimeSessionActor {
                                             }
                                             store
                                                 .accept_transcript_append_receipt(&batch, id)
+                                                .map(|()| None)
                                                 .map_err(MezError::from)
                                         })
                                 }
@@ -701,18 +914,22 @@ impl AsyncRuntimeSessionActor {
                     })
                     .collect()
             });
-            let _ = finished.send(());
+            let elapsed_ms = Some((
+                u64::try_from(submitted.duration_since(dispatched).as_millis()).unwrap_or(u64::MAX),
+                u64::try_from(submitted.elapsed().as_millis()).unwrap_or(u64::MAX),
+            ));
+            finished.send_replace(true);
             let _ = sender
                 .send(AsyncRuntimeRequestEnvelope::new(
                     AsyncRuntimeRequest::CompleteTranscriptReceipts {
                         results,
                         dispatch: Some(dispatch),
+                        elapsed_ms,
                         reply,
                     },
                 ))
                 .await;
         });
-        None
     }
 
     /// Starts worker preparation for every prompt-history dispatch currently owned by the service.
@@ -4588,6 +4805,9 @@ impl AsyncRuntimeSessionActor {
                         .prepare_native_filesystem_archive(&attempt)
                         .map(NativeFilesystemProjection::Advanced)
                 })();
+                let audit = self.service.drain_audit_persistence_transition();
+                let admission = self.admit_committed_side_effects(audit.side_effects);
+                let result = result.and_then(|value| admission.map(|()| value));
                 // Preparation can retain a new original archive candidate even
                 // when there is no unrelated runtime event to wake bookkeeping.
                 self.dispatch_bookkeeping_candidates();
@@ -4666,6 +4886,12 @@ impl AsyncRuntimeSessionActor {
                         .project_native_filesystem_completion(&attempt)
                         .map(NativeFilesystemProjection::Advanced)
                 };
+                // Projection can stage a required audit append while the
+                // ordered writer is idle. It must not depend on another
+                // event or successful drain to become runnable.
+                let audit = self.service.drain_audit_persistence_transition();
+                let admission = self.admit_committed_side_effects(audit.side_effects);
+                let result = result.and_then(|value| admission.map(|()| value));
                 let _ = reply.send(result);
                 false
             }
@@ -5036,7 +5262,11 @@ impl AsyncRuntimeSessionActor {
                 let _ = reply.send(applied);
                 false
             }
-            AsyncRuntimeRequest::SubmitRuntimeEvents { batch, reply } => {
+            AsyncRuntimeRequest::SubmitRuntimeEvents {
+                batch,
+                release_reader_on_history_fence,
+                reply,
+            } => {
                 let previous_lifecycle_state = self.service.lifecycle_state();
                 let previous_id = self.side_effect_routes.next_transcript_claim_id();
                 let result = Box::pin(self.apply_runtime_event_batch(batch)).await;
@@ -5056,9 +5286,10 @@ impl AsyncRuntimeSessionActor {
                 self.notify_lifecycle_state_if_changed(previous_lifecycle_state);
                 if let Ok(report) = result {
                     if let Some(TranscriptReceiptReply::Event(reply, report)) = self
-                        .start_transcript_receipt_admission(
+                        .start_transcript_receipt_admission_with_reply(
                             previous_id,
                             TranscriptReceiptReply::Event(reply, report),
+                            release_reader_on_history_fence,
                         )
                     {
                         let _ = reply.send(Ok(report));
@@ -5107,16 +5338,49 @@ impl AsyncRuntimeSessionActor {
             AsyncRuntimeRequest::CompleteTranscriptReceipts {
                 results,
                 dispatch,
-                reply,
+                mut elapsed_ms,
+                mut reply,
             } => {
+                let group = match &reply {
+                    TranscriptReceiptReply::Group(group) => Some(group.clone()),
+                    _ => None,
+                };
+                let group_id = match (group.as_ref(), results.as_slice()) {
+                    (Some(group), [(id, _)])
+                        if group
+                            .lock()
+                            .expect("actor-owned receipt reply group")
+                            .remaining
+                            .contains(id) =>
+                    {
+                        Some(*id)
+                    }
+                    (Some(_), _) => return false,
+                    (None, _) => None,
+                };
                 let mut failure = None;
+                #[cfg(test)]
                 let mut admitted = 0;
                 for (id, result) in results {
                     let accepted = result.is_ok();
+                    let receipt = result.as_ref().ok().cloned().flatten();
+                    let capacity_refused = result
+                        .as_ref()
+                        .is_err_and(MezError::is_transcript_receipt_capacity_refusal);
                     let Some(first_service_admission) = self
                         .side_effect_routes
-                        .finish_dispatched_transcript_receipt(id, dispatch.as_ref(), accepted)
+                        .finish_dispatched_transcript_receipt(
+                            id,
+                            dispatch.as_ref(),
+                            accepted,
+                            receipt,
+                            capacity_refused,
+                        )
                     else {
+                        if group_id.is_some() {
+                            // A duplicate or stale callback cannot spend a group slot.
+                            return false;
+                        }
                         failure.get_or_insert_with(|| {
                             (
                                 false,
@@ -5127,6 +5391,18 @@ impl AsyncRuntimeSessionActor {
                         });
                         continue;
                     };
+                    // Count the worker once and only for a current dispatch.
+                    if let Some((dependency_wait, blocking)) = elapsed_ms.take() {
+                        self.metrics.record_phase_latency(
+                            AsyncRuntimeLatencyPhase::TranscriptReceiptDependencyWait,
+                            dependency_wait,
+                        );
+                        self.metrics.record_phase_latency(
+                            AsyncRuntimeLatencyPhase::TranscriptReceiptBlocking,
+                            blocking,
+                        );
+                    }
+                    #[cfg(test)]
                     if accepted {
                         admitted += 1;
                     }
@@ -5137,13 +5413,42 @@ impl AsyncRuntimeSessionActor {
                 // A successful prefix may be ready even when a later receipt
                 // in the same producer submission was rejected.
                 self.notify_side_effect_delivery();
+                if let (Some(group), Some(id)) = (group, group_id) {
+                    let mut group = group.lock().expect("actor-owned receipt reply group");
+                    if !group.remaining.remove(&id) {
+                        return false;
+                    }
+                    if let Some((first_admission, error)) = failure.take()
+                        && group
+                            .failure
+                            .as_ref()
+                            .is_none_or(|(earlier, ..)| id < *earlier)
+                    {
+                        group.failure = Some((id, first_admission, error));
+                    }
+                    #[cfg(test)]
+                    {
+                        group.admitted += admitted;
+                        admitted = group.admitted;
+                    }
+                    if !group.remaining.is_empty() {
+                        return false;
+                    }
+                    reply = group
+                        .reply
+                        .take()
+                        .expect("receipt group owns one producer reply");
+                    failure = group.failure.take().map(|(_, first, error)| (first, error));
+                }
                 // These producers have no error-bearing reply. Report only the
                 // stage, kind and qualified mismatch; no storage paths or payloads.
-                if matches!(
-                    reply,
-                    TranscriptReceiptReply::Startup | TranscriptReceiptReply::Recovery(..)
-                ) && let Some((first_service_admission, error)) = &failure
-                {
+                let report_failure = match &reply {
+                    TranscriptReceiptReply::Startup => true,
+                    #[cfg(test)]
+                    TranscriptReceiptReply::Recovery(..) => true,
+                    _ => false,
+                };
+                if report_failure && let Some((first_service_admission, error)) = &failure {
                     let mut diagnostic = serde_json::json!({
                         "kind": "transcript_receipt_admission_failed",
                         "error_kind": format!("{:?}", error.kind()),
@@ -5168,6 +5473,10 @@ impl AsyncRuntimeSessionActor {
                 let failure = failure.map(|(_, error)| error);
                 match reply {
                     TranscriptReceiptReply::Startup => {}
+                    TranscriptReceiptReply::Group(_) => {
+                        unreachable!("receipt group reply was resolved above")
+                    }
+                    #[cfg(test)]
                     TranscriptReceiptReply::Recovery(sender, already_recovered) => {
                         let _ = sender.send(Ok(already_recovered.saturating_add(admitted)));
                     }
@@ -5326,6 +5635,14 @@ impl AsyncRuntimeSessionActor {
                 false
             }
             #[cfg(test)]
+            AsyncRuntimeRequest::InspectQueuedPersistenceForTests { limit, reply } => {
+                let _ = reply.send(
+                    self.side_effect_routes
+                        .inspect_queued_persistence_for_tests(limit),
+                );
+                false
+            }
+            #[cfg(test)]
             AsyncRuntimeRequest::DrainPersistenceClaims { limit, reply } => {
                 let _ = reply.send(self.drain_persistence_claims(limit));
                 false
@@ -5333,15 +5650,77 @@ impl AsyncRuntimeSessionActor {
             AsyncRuntimeRequest::DrainPersistenceAttempts {
                 limit,
                 separate_bookkeeping,
+                parallel_append_only,
+                ordered_writer,
+                final_drain,
                 audit_batch_finished,
                 reply,
             } => {
                 if !reply.is_closed() {
-                    let _ = reply.send(self.drain_persistence_attempts(
-                        limit,
-                        separate_bookkeeping,
-                        audit_batch_finished,
-                    ));
+                    if ordered_writer {
+                        let mut recovered = super::RuntimeEventBatch::new();
+                        for outcome in self.side_effect_routes.recover_retention_writes() {
+                            recovered.push(super::RuntimeEvent::Persistence(outcome));
+                        }
+                        if !recovered.events.is_empty() {
+                            let previous_id = self.side_effect_routes.next_transcript_claim_id();
+                            let result = Box::pin(self.apply_runtime_event_batch(recovered)).await;
+                            let _ = self.start_transcript_receipt_admission(
+                                previous_id,
+                                TranscriptReceiptReply::Startup,
+                            );
+                            self.notify_event_delivery();
+                            if let Err(error) = result {
+                                let _ = reply.send(Err(error));
+                                return false;
+                            }
+                        }
+                    }
+                    if ordered_writer
+                        && self.transcript_receipt_slots.available_permits() != 0
+                        && let Some(receipt) = self
+                            .side_effect_routes
+                            .take_receipt_capacity_retry(self.first_unreserved_deferred_receipt())
+                    {
+                        self.dispatch_transcript_receipt_worker(
+                            vec![receipt],
+                            TranscriptReceiptReply::Startup,
+                        );
+                    }
+                    // Decide again at the actual selection point. A receipt
+                    // may have become ready since the writer's lateral probe.
+                    let attempts = if ordered_writer {
+                        self.drain_parallel_append().and_then(|appends| {
+                            if parallel_append_only || !appends.is_empty() {
+                                Ok(appends)
+                            } else {
+                                self.drain_persistence_attempts_observed(
+                                    limit,
+                                    separate_bookkeeping,
+                                    true,
+                                    audit_batch_finished,
+                                )
+                            }
+                        })
+                    } else {
+                        self.drain_persistence_attempts_observed(
+                            limit,
+                            separate_bookkeeping,
+                            false,
+                            None,
+                        )
+                    };
+                    let result = attempts.and_then(|attempts| {
+                        if final_drain {
+                            self.side_effect_routes.mark_final_drain_attempts(&attempts);
+                        }
+                        let drained = final_drain
+                            && !parallel_append_only
+                            && attempts.is_empty()
+                            && self.side_effect_routes.final_writer_drain_ready()?;
+                        Ok((attempts, drained))
+                    });
+                    let _ = reply.send(result);
                 }
                 false
             }
@@ -5375,6 +5754,23 @@ impl AsyncRuntimeSessionActor {
                 let _ = reply.send(self.service.poll_runtime_objective_mirror(allow_claim));
                 false
             }
+            AsyncRuntimeRequest::StartTranscriptWriter { reply } => {
+                if !reply.is_closed() {
+                    if self.side_effect_routes.has_live_transcript_write() {
+                        let _ = reply.send(Err(MezError::conflict(
+                            "original transcript write reservation is still active",
+                        )));
+                    } else {
+                        self.side_effect_routes.recover_claimed_transcripts();
+                        self.side_effect_routes.retry_failed_transcript_receipts();
+                        let _ = self
+                            .start_transcript_receipt_admission(0, TranscriptReceiptReply::Startup);
+                        let _ = reply.send(Ok(()));
+                    }
+                }
+                false
+            }
+            #[cfg(test)]
             AsyncRuntimeRequest::RecoverClaimedTranscripts { reply } => {
                 if self.side_effect_routes.has_live_transcript_write() {
                     let _ = reply.send(Err(MezError::conflict(

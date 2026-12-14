@@ -254,21 +254,8 @@ async fn native_filesystem_audit_return_before_join_stays_pending() {
             .unwrap(),
         JoinedFilesystemSettlement::Pending
     ));
-    // A nonempty stale timer batch flushes deferred effects without applying
-    // a timer or executing the tracked append. This fixture owns that write.
-    let mut flush = RuntimeEventBatch::new();
-    flush.push(RuntimeEvent::Timer(crate::runtime::TimerEvent {
-        key: crate::runtime::RuntimeTimerKey::new(
-            crate::runtime::RuntimeTimerKind::ProviderPoll,
-            "stale-audit-join-fixture",
-            0,
-        ),
-        now_ms: 0,
-    }));
-    assert_eq!(
-        handle.submit_runtime_events(flush).await.unwrap().applied,
-        0
-    );
+    // Projection must offer the original write without an unrelated event.
+    // This fixture owns its execution so it can hold the actual join.
     let work = handle
         .drain_persistence_side_effects(64)
         .await

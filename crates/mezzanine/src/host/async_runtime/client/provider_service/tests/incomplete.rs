@@ -5,6 +5,9 @@
 //! Actor tests preserve claim fencing, cancellation expense and final dedup.
 
 use super::*;
+use crate::host::async_runtime::tests::actor_fixture::{
+    drain_after_metadata, settle_startup_retention,
+};
 use crate::runtime::RuntimeSessionService;
 use std::sync::Mutex;
 
@@ -95,9 +98,17 @@ impl AsyncModelProvider for IncompleteProvider {
 /// admission may assign its own generation; older component controls can still
 /// install their explicit claim through `issued_fixture` below.
 pub(super) async fn prepared_fixture(prompt: &str) -> (RuntimeSessionService, AgentId, String) {
-    let (mut service, primary) = offline_service_fixture();
+    let (service, primary) = offline_service_fixture();
+    prepare_fixture_turn(service, &primary, prompt).await
+}
+
+pub(super) async fn prepare_fixture_turn(
+    mut service: RuntimeSessionService,
+    primary: &mez_core::ids::ClientId,
+    prompt: &str,
+) -> (RuntimeSessionService, AgentId, String) {
     service
-        .execute_agent_shell_command(&primary, prompt)
+        .execute_agent_shell_command(primary, prompt)
         .unwrap();
     let task = service.pending_agent_provider_tasks().remove(0);
     let turn = service
@@ -116,6 +127,14 @@ pub(super) async fn prepared_fixture(prompt: &str) -> (RuntimeSessionService, Ag
 /// the first turn to come from the macro controller, not an ordinary prompt.
 pub(in super::super) fn offline_service_fixture() -> (RuntimeSessionService, mez_core::ids::ClientId)
 {
+    offline_service_fixture_with_config(|_, _, _| {})
+}
+
+/// Installs fixture-specific startup configuration before the pane and
+/// conversation exist, so no configuration reload freezes an outgoing catalog.
+pub(super) fn offline_service_fixture_with_config(
+    configure: impl FnOnce(&mut RuntimeSessionService, &std::path::Path, &mut String),
+) -> (RuntimeSessionService, mez_core::ids::ClientId) {
     use crate::config::{ConfigFormat, ConfigLayer, ConfigScope};
     let mut service = crate::test_support::runtime::RuntimeServiceFixture::new().build();
     let root = std::env::temp_dir().join(format!(
@@ -134,10 +153,12 @@ pub(in super::super) fn offline_service_fixture() -> (RuntimeSessionService, mez
     service.set_agent_transcript_store(crate::storage::transcript::AgentTranscriptStore::new(
         root.join("transcripts"),
     ));
-    service.replace_config_layers(vec![ConfigLayer {name:"offline-incomplete".into(),path:None,
+    let mut layer = ConfigLayer {name:"offline-incomplete".into(),path:None,
         format:ConfigFormat::Toml,scope:ConfigScope::Primary,trusted:true,
         text:"[agents]\nrouting=false\nshell_mode=\"native\"\ndefault_provider=\"local-chat\"\ndefault_model_profile=\"default\"\n[permissions]\nsandbox=\"policy-only\"\n[providers.local-chat]\nkind=\"openai-compatible\"\nbase_url=\"http://127.0.0.1:1/v1\"\nmodels=[\"test-model\"]\ndefault_model=\"test-model\"\n[model_profiles.default]\nprovider=\"local-chat\"\nmodel=\"test-model\"\n".into(),
-    }]).unwrap();
+    };
+    configure(&mut service, &root, &mut layer.text);
+    service.replace_config_layers(vec![layer]).unwrap();
     let primary = service
         .attach_primary(
             "primary",
@@ -280,6 +301,7 @@ async fn max_messages_product_replacement_and_known_usage_once() {
             crate::host::async_runtime::AsyncRuntimeSessionActor::new(service, Default::default())
                 .unwrap();
         let client = async {
+            settle_startup_retention(&handle).await;
             let agent = AgentId::opaque(dispatch.turn.agent_id.clone()).unwrap();
             let mut stale = RuntimeEventBatch::new();
             stale.push(RuntimeEvent::AgentProvider(AgentProviderEvent::Completed {
@@ -316,10 +338,8 @@ async fn max_messages_product_replacement_and_known_usage_once() {
                 handle.submit_runtime_events(batch).await.unwrap().applied,
                 0
             );
-            let work = handle
-                .drain_persistence_side_effects(64)
+            let work = drain_after_metadata(&handle)
                 .await
-                .unwrap()
                 .into_iter()
                 .find_map(|effect| match effect {
                     RuntimeSideEffect::SettleAgentProviderPersistence { work } => Some(work),
@@ -565,6 +585,7 @@ async fn provider_occurrence_relay_pressure_preserves_original_boundaries_and_ou
         )
         .unwrap();
         let client = async {
+            settle_startup_retention(&handle).await;
             handle.drain_runtime_side_effects(1024).await.unwrap();
             let first = vec![
                 Event::ResponseStarted { response_index: 0 },
@@ -770,7 +791,7 @@ async fn provider_occurrence_relay_pressure_preserves_original_boundaries_and_ou
                 // drain those original effects, never retry an applied event.
                 let mut work = None;
                 let mut publication = Vec::new();
-                for effect in handle.drain_persistence_side_effects(64).await.unwrap() {
+                for effect in drain_after_metadata(&handle).await {
                     match effect {
                         RuntimeSideEffect::SettleAgentProviderPersistence { work: canonical } => {
                             assert!(work.replace(canonical).is_none());

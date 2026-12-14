@@ -37,9 +37,7 @@ async fn issued_retention_preserves_later_presentation_custody() {
     service.set_agent_transcript_store(store.clone());
     let (_handle, mut actor) =
         AsyncRuntimeSessionActor::new(service, AsyncRuntimeActorConfig::default()).unwrap();
-    let mut issued = actor
-        .drain_persistence_attempts(1, false, Default::default())
-        .unwrap();
+    let mut issued = actor.drain_persistence_attempts(1, false, true).unwrap();
     let Some((
         RuntimeSideEffect::PersistSavedSessionRetention {
             store: worker_store,
@@ -47,7 +45,7 @@ async fn issued_retention_preserves_later_presentation_custody() {
             protected_conversation_ids,
             ..
         },
-        None,
+        Some(_attempt),
     )) = issued.pop()
     else {
         panic!("expected the original retention offer");

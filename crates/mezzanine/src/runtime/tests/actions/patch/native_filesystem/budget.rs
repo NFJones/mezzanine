@@ -140,7 +140,7 @@ async fn native_filesystem_budget_drain_keeps_original_archive_obligation() {
     let turn = fixture.turn.turn_id.clone();
     let attempt = fixture.queue();
     let producer = attempt.root_producer().unwrap();
-    let actor = ActorFixture::new(fixture);
+    let actor = ActorFixture::with_startup_retention(fixture).await;
     let zero_output = BudgetLimits {
         input: mez_agent::token_budget::TokenLimit::Unlimited,
         output: mez_agent::token_budget::TokenLimit::Limited(0),
