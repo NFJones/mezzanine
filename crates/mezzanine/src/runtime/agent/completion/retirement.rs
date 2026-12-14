@@ -2362,7 +2362,7 @@ impl RuntimeSessionService {
             || group.failure_audit.is_some()
             || group.publication_failure.is_some()
             || !group.secondary_failures.is_empty()
-            || !group.primary_failure.as_ref().is_some_and(|failure| failure.stage == "provider_handoff_rejected")
+            || group.primary_failure.as_ref().is_none_or(|failure| failure.stage != "provider_handoff_rejected")
             || !group.provider_handoff.as_ref().is_some_and(|owner| {
                 owner.local_pressure_settled
                     && owner.source_frozen

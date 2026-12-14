@@ -860,13 +860,14 @@ pub fn select_model_interaction_kind(
     request: &mut ModelRequest,
     interaction_kind: ModelInteractionKind,
 ) {
-    request.messages.retain(|message| {
-        !(message.source == crate::ContextSourceKind::System
-            && message.content.starts_with("[Mezzanine interaction mode:"))
-            && !(message.source == crate::ContextSourceKind::RuntimeHint
-                && message
-                    .content
-                    .starts_with(crate::action_recovery::MAAP_REPAIR_GUIDANCE_PREFIX))
+    request.messages.retain(|message| match message.source {
+        crate::ContextSourceKind::System => {
+            !message.content.starts_with("[Mezzanine interaction mode:")
+        }
+        crate::ContextSourceKind::RuntimeHint => !message
+            .content
+            .starts_with(crate::action_recovery::MAAP_REPAIR_GUIDANCE_PREFIX),
+        _ => true,
     });
     request.interaction_kind = interaction_kind;
     let Some(instruction) = interaction_kind.system_instruction() else {
