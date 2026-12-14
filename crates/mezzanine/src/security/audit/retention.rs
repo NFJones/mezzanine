@@ -77,7 +77,8 @@ impl AuditRetentionPolicy {
             return Ok(plan.report(plan.original_bytes));
         }
 
-        let retained_bytes = compact_audit_jsonl(path, self, now, &plan)?;
+        let retained_bytes =
+            compact_audit_jsonl(path, self, now, &plan, sync_audit_retention_parent)?;
         Ok(plan.report(retained_bytes))
     }
 
@@ -198,12 +199,15 @@ fn plan_audit_retention(
     })
 }
 
-/// Atomically streams selected records into a private sibling replacement.
+/// Streams selected records into a private sibling replacement and confirms
+/// its publication. An error after rename leaves the replacement installed;
+/// it does not authorize replay of an append that triggered retention.
 fn compact_audit_jsonl(
     path: &Path,
     policy: &AuditRetentionPolicy,
     now: SystemTime,
     plan: &AuditRetentionPlan,
+    sync_parent: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<u64> {
     let temp_path = audit_retention_temp_path(path);
     let temp_file = OpenOptions::new()
@@ -245,18 +249,20 @@ fn compact_audit_jsonl(
             Ok(())
         })?;
         writer.flush()?;
+        writer
+            .get_ref()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
         writer.get_ref().sync_all()?;
-        fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600))?;
         fs::rename(&temp_path, path)?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-        sync_audit_retention_parent(path);
         Ok(())
     })();
 
-    if result.is_err() {
+    if let Err(error) = result {
         let _ = fs::remove_file(&temp_path);
+        return Err(error);
     }
-    result.map(|()| retained_bytes)
+    sync_parent(path)?;
+    Ok(retained_bytes)
 }
 
 /// Visits normalized JSONL records without retaining the complete file.
@@ -316,13 +322,14 @@ fn audit_retention_temp_path(path: &Path) -> PathBuf {
     ))
 }
 
-/// Best-effort directory synchronization after replacing the audit log.
-fn sync_audit_retention_parent(path: &Path) {
-    if let Some(parent) = path.parent()
-        && let Ok(directory) = File::open(parent)
-    {
-        let _ = directory.sync_all();
-    }
+/// Confirms the replacement's directory entry, including for a relative name.
+fn sync_audit_retention_parent(path: &Path) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    File::open(parent)?.sync_all()?;
+    Ok(())
 }
 
 /// Removes the terminal audit hash field while preserving record field order.
@@ -342,4 +349,46 @@ fn audit_line_without_trailing_hash(line: &str) -> Option<String> {
 /// Returns whether text is a non-empty hexadecimal audit hash.
 fn is_audit_hash_value(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audit_retention_reports_sync_failure_after_installing_replacement() {
+        let root = std::env::temp_dir().join(format!(
+            "mez-audit-retention-sync-{:032x}",
+            rand::random::<u128>()
+        ));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("audit.jsonl");
+        let older = "{\"event_id\":1}\n";
+        let newest = "{\"event_id\":2}\n";
+        fs::write(&path, format!("{older}{newest}")).unwrap();
+        let policy = AuditRetentionPolicy {
+            max_records: Some(1),
+            ..AuditRetentionPolicy::disabled()
+        };
+        let now = SystemTime::now();
+        let plan = plan_audit_retention(&policy, &path, now).unwrap();
+        let mut published = None;
+        let result = compact_audit_jsonl(&path, &policy, now, &plan, |path| {
+            published = Some(fs::read_to_string(path)?);
+            Err(std::io::Error::other("injected audit directory sync failure").into())
+        });
+        let retained = fs::read_to_string(&path).unwrap();
+        let siblings = fs::read_dir(&root).unwrap().count();
+        fs::remove_dir_all(root).unwrap();
+
+        assert!(
+            result
+                .unwrap_err()
+                .message()
+                .contains("injected audit directory sync failure")
+        );
+        assert_eq!(published.as_deref(), Some(newest));
+        assert_eq!(retained, newest);
+        assert_eq!(siblings, 1);
+    }
 }
