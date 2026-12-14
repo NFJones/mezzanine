@@ -214,10 +214,11 @@ async fn qualify(panic_reader: bool) {
         handle.shutdown().await.unwrap();
         (exercise, completed, driver_result)
     };
-    // Keep the two large futures out of the aggregate join frame while
-    // preserving cooperative polling on this test runtime.
+    // Keep the actor future and its large exit value out of the inline
+    // join state while preserving cooperative polling on this test runtime.
+    let actor_run = Box::pin(actor.run());
     let ((exercise, completed, driver_result), mut exit) =
-        tokio::join!(Box::pin(control), Box::pin(actor.run()));
+        tokio::join!(Box::pin(control), async { Box::new(actor_run.await) },);
     let fault_pending = exit.service.budget_activity_fault_pending_for_tests();
     exit.service.terminate_all_pane_processes().unwrap();
     let native_count = std::fs::read(&counter).unwrap_or_default();

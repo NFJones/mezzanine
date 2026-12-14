@@ -1096,7 +1096,10 @@ async fn qualify_prompt_history_worker_with_archive(
         release.notify_one();
         (outcome, handle.shutdown().await)
     };
-    let ((outcome, shutdown), mut exit) = tokio::join!(client, actor.run());
+    // Keep the large futures and actor exit out of the inline join state.
+    let actor_run = Box::pin(actor.run());
+    let ((outcome, shutdown), mut exit) =
+        tokio::join!(Box::pin(client), async { Box::new(actor_run.await) });
     let retirement = exit.service.terminate_all_pane_processes();
     let joined = tokio::time::timeout(Duration::from_secs(5), workers.join())
         .await
