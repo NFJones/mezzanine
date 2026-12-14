@@ -2460,11 +2460,22 @@ impl AsyncRuntimeSessionHandle {
         for chunk in batch.into_bounded_chunks(MAX_RUNTIME_EVENT_BATCH_EVENTS) {
             merge_runtime_event_ingress_report(
                 &mut report,
-                self.submit_runtime_event_chunk(chunk).await?,
+                self.submit_runtime_event_chunk(chunk, false).await?,
             );
         }
         report.families = families;
         Ok(report)
+    }
+
+    /// Transfers one persistence worker's bookkeeping result. A history-fenced
+    /// receipt stays actor-owned; the reply in that case does not attest to sync.
+    pub(in crate::host::async_runtime) async fn submit_persistence_bookkeeping_result(
+        &self,
+        event: crate::runtime::AgentProviderEvent,
+    ) -> Result<RuntimeEventIngressReport> {
+        let mut batch = RuntimeEventBatch::new();
+        batch.push(crate::runtime::RuntimeEvent::AgentProvider(event));
+        self.submit_runtime_event_chunk(batch, true).await
     }
 
     /// Admits exactly one owner shutdown event, retaining typed transport
@@ -2486,6 +2497,7 @@ impl AsyncRuntimeSessionHandle {
                 .send(AsyncRuntimeRequestEnvelope::new(
                     AsyncRuntimeRequest::SubmitRuntimeEvents {
                         batch: batch.clone(),
+                        release_reader_on_history_fence: false,
                         reply,
                     },
                 ))
@@ -2544,12 +2556,14 @@ impl AsyncRuntimeSessionHandle {
     async fn submit_runtime_event_chunk(
         &self,
         batch: RuntimeEventBatch,
+        release_reader_on_history_fence: bool,
     ) -> Result<RuntimeEventIngressReport> {
         let mut attempt = 0u32;
         loop {
             let result = self
                 .request(|reply| AsyncRuntimeRequest::SubmitRuntimeEvents {
                     batch: batch.clone(),
+                    release_reader_on_history_fence,
                     reply,
                 })
                 .await?;
@@ -2722,6 +2736,16 @@ impl AsyncRuntimeSessionHandle {
             .await?
     }
 
+    /// Inspects queued descriptors without handing off their writer claims.
+    #[cfg(test)]
+    pub(crate) async fn inspect_queued_persistence_for_tests(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<RuntimeSideEffect>> {
+        self.request(|reply| AsyncRuntimeRequest::InspectQueuedPersistenceForTests { limit, reply })
+            .await
+    }
+
     /// Drains the ordered persistence lane with transcript claim identities.
     #[cfg(test)]
     pub(crate) async fn drain_persistence_claims(
@@ -2738,20 +2762,51 @@ impl AsyncRuntimeSessionHandle {
         &self,
         limit: usize,
     ) -> Result<Vec<super::routes::PersistenceAttempt>> {
-        self.drain_ordered_persistence_attempts(limit, false).await
+        self.request(|reply| AsyncRuntimeRequest::DrainPersistenceAttempts {
+            limit,
+            separate_bookkeeping: false,
+            parallel_append_only: false,
+            ordered_writer: false,
+            final_drain: false,
+            reply,
+        })
+        .await?
+        .map(|(attempts, _)| attempts)
     }
 
     pub(in crate::host::async_runtime) async fn drain_ordered_persistence_attempts(
         &self,
         limit: usize,
         separate_bookkeeping: bool,
-    ) -> Result<Vec<super::routes::PersistenceAttempt>> {
+        final_drain: bool,
+    ) -> Result<super::routes::PersistenceDrain> {
         self.request(|reply| AsyncRuntimeRequest::DrainPersistenceAttempts {
             limit,
             separate_bookkeeping,
+            parallel_append_only: false,
+            ordered_writer: true,
+            final_drain,
             reply,
         })
         .await?
+    }
+
+    /// Offers one independent append without opening a shared-order barrier.
+    pub(in crate::host::async_runtime) async fn drain_parallel_append(
+        &self,
+        final_drain: bool,
+    ) -> Result<Option<super::routes::PersistenceAttempt>> {
+        let (mut effects, _) = self
+            .request(|reply| AsyncRuntimeRequest::DrainPersistenceAttempts {
+                limit: 1,
+                separate_bookkeeping: false,
+                parallel_append_only: true,
+                ordered_writer: true,
+                final_drain,
+                reply,
+            })
+            .await??;
+        Ok(effects.pop())
     }
 
     pub(in crate::host::async_runtime) async fn take_provider_bookkeeping(
@@ -2762,8 +2817,15 @@ impl AsyncRuntimeSessionHandle {
     }
 
     /// Restores transcript writes claimed by a previous stopped persistence worker.
+    #[cfg(test)]
     pub(crate) async fn recover_claimed_transcripts(&self) -> Result<usize> {
         self.request(|reply| AsyncRuntimeRequest::RecoverClaimedTranscripts { reply })
+            .await?
+    }
+
+    /// Starts exact recovery while leaving its receipt replies with the actor.
+    pub(in crate::host::async_runtime) async fn start_transcript_writer(&self) -> Result<()> {
+        self.request(|reply| AsyncRuntimeRequest::StartTranscriptWriter { reply })
             .await?
     }
 

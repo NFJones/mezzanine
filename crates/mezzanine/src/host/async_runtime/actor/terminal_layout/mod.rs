@@ -434,6 +434,7 @@ impl AsyncRuntimeSessionActor {
                     AsyncRuntimeRequest::CompleteTranscriptReceipts {
                         results: Vec::new(),
                         dispatch: None,
+                        elapsed_ms: None,
                         reply: other,
                     },
                 )),

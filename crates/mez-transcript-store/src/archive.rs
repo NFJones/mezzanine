@@ -27,7 +27,7 @@ use super::catalog::{self, CatalogCandidate, CatalogPayloadLayout};
 use super::types::AgentTranscriptStore;
 use crate::permissions::{set_private_dir_permissions, set_private_file_permissions};
 
-const ARCHIVE_DIRECTORY_NAME: &str = "archived";
+pub(super) const ARCHIVE_DIRECTORY_NAME: &str = "archived";
 const ARCHIVE_MANIFEST_FILE_NAME: &str = "archive-manifest.json";
 const ARCHIVE_FORMAT_VERSION: u64 = 1;
 const ARCHIVE_RECOVERY_DIRECTORY_NAME: &str = ".archive-recovery";

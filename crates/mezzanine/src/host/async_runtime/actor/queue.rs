@@ -859,7 +859,9 @@ impl AsyncRuntimeSessionActor {
                 | RuntimeSideEffect::SettleAgentProviderPersistence { .. }
                 | RuntimeSideEffect::PersistRegistry { .. }
         ) {
-            self.side_effect_routes.push_persistence(effect);
+            if self.side_effect_routes.push_persistence(effect) {
+                self.resume_history_deferred_receipts();
+            }
             return;
         }
         if matches!(

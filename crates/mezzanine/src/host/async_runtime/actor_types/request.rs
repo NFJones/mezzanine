@@ -31,7 +31,10 @@ pub(in crate::host::async_runtime) enum ExternalActionCompletion {
 pub(in crate::host::async_runtime) enum TranscriptReceiptReply {
     /// Startup transfer has no caller, but still gates the worker lane.
     Startup,
-    /// Worker recovery waits for retry admission before draining persistence.
+    /// One of a bounded set of independently admitted ordinary receipts.
+    Group(std::sync::Arc<std::sync::Mutex<TranscriptReceiptGroup>>),
+    /// Test recovery observes the result of retry admission.
+    #[cfg(test)]
     Recovery(oneshot::Sender<Result<usize>>, usize),
     /// Resume a later control frame only after the preceding frame's receipt settles.
     ControlContinuation(Box<AsyncRuntimeRequest>),
@@ -85,6 +88,34 @@ pub(in crate::host::async_runtime) enum TranscriptReceiptReply {
     /// Number of accepted direct side effects.
     SideEffects(oneshot::Sender<Result<usize>>, usize),
 }
+
+impl std::fmt::Debug for TranscriptReceiptReply {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("TranscriptReceiptReply { .. }")
+    }
+}
+
+/// Actor-owned reply state shared by the completion envelopes. Workers never
+/// mutate it. The lowest claim ID preserves the producer's first error order.
+pub(in crate::host::async_runtime) struct TranscriptReceiptGroup {
+    pub remaining: std::collections::BTreeSet<u64>,
+    pub reply: Option<TranscriptReceiptReply>,
+    pub failure: Option<(u64, bool, crate::MezError)>,
+    #[cfg(test)]
+    pub admitted: usize,
+}
+
+/// One original journal selection and its descriptor reservation. Clones of
+/// the enclosing Arc share the permit until both actor and worker release it.
+#[derive(Debug)]
+pub(in crate::host::async_runtime) struct LiveTranscriptReceipt {
+    pub selection: mez_transcript_store::receipts::OrdinaryReceiptSelection,
+    pub _permit: std::sync::Arc<tokio::sync::OwnedSemaphorePermit>,
+}
+
+/// Only typed initial receipts succeed without an ordinary journal selection.
+pub(in crate::host::async_runtime) type TranscriptReceiptAcceptance =
+    Option<std::sync::Arc<LiveTranscriptReceipt>>;
 
 /// Timestamped command envelope accepted by the serialized runtime actor.
 pub(in crate::host::async_runtime) struct AsyncRuntimeRequestEnvelope {
@@ -1686,6 +1717,9 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
         /// The field is part of structured state exchanged across this module
         /// boundary and should remain aligned with the owning type invariant.
         batch: RuntimeEventBatch,
+        /// The supervised reader may transfer a blocked follow-up to actor
+        /// custody. Its reply then acknowledges adoption, not durability.
+        release_reader_on_history_fence: bool,
         /// Stores the reply value for this data structure.
         ///
         /// The field is part of structured state exchanged across this module
@@ -1725,13 +1759,15 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
         /// boundary and should remain aligned with the owning type invariant.
         reply: oneshot::Sender<Result<usize>>,
     },
-    /// Reports off-actor receipt sync for one producer submission.
+    /// Reports the exact receipts attempted by one off-actor worker.
     CompleteTranscriptReceipts {
         /// Exact queued claims whose receipts were attempted in order.
-        results: Vec<(u64, Result<()>)>,
-        /// Live dispatch shared by this submission's results. An empty reply
+        results: Vec<(u64, Result<TranscriptReceiptAcceptance>)>,
+        /// Live dispatch shared by this worker's results. An empty reply
         /// continuation has no receipt authority and carries no token.
         dispatch: Option<std::sync::Arc<()>>,
+        /// Dependency wait and blocking pool round-trip in milliseconds, once per worker.
+        elapsed_ms: Option<(u64, u64)>,
         /// Producer acknowledgment held until all receipts are settled.
         reply: TranscriptReceiptReply,
     },
@@ -1858,6 +1894,12 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
         /// boundary and should remain aligned with the owning type invariant.
         reply: oneshot::Sender<Result<Vec<RuntimeSideEffect>>>,
     },
+    /// Observes the bounded queued prefix without consuming any writer authority.
+    #[cfg(test)]
+    InspectQueuedPersistenceForTests {
+        limit: usize,
+        reply: oneshot::Sender<Vec<RuntimeSideEffect>>,
+    },
     /// Drains ordered persistence work with its exact transcript claim identity.
     #[cfg(test)]
     DrainPersistenceClaims {
@@ -1870,7 +1912,10 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
     DrainPersistenceAttempts {
         limit: usize,
         separate_bookkeeping: bool,
-        reply: oneshot::Sender<Result<Vec<super::super::actor::routes::PersistenceAttempt>>>,
+        parallel_append_only: bool,
+        ordered_writer: bool,
+        final_drain: bool,
+        reply: oneshot::Sender<Result<super::super::actor::routes::PersistenceDrain>>,
     },
     /// Takes one dependency-free terminal read for the supervised reader.
     TakeProviderBookkeeping {
@@ -1884,11 +1929,14 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
         /// The job guard retains its physical reservation through completion.
         reply: oneshot::Sender<Option<crate::runtime::RuntimeObjectiveMirrorWork>>,
     },
-    /// Restores unacknowledged transcript work when the sole persistence worker starts.
+    /// Test observer for recovery of unacknowledged transcript work.
+    #[cfg(test)]
     RecoverClaimedTranscripts {
         /// Number of exact append effects returned to the ordered worker queue.
         reply: oneshot::Sender<Result<usize>>,
     },
+    /// Restores original claims and schedules receipt retries without awaiting disk I/O.
+    StartTranscriptWriter { reply: oneshot::Sender<Result<()>> },
     /// Represents the Drain Hook Side Effects case for this enumeration.
     ///
     /// Callers use this variant to describe one explicit state or command path
@@ -2186,7 +2234,9 @@ impl AsyncRuntimeRequest {
             #[cfg(test)]
             Self::OwnsTranscriptClaimForTests { .. }
             | Self::QueueServiceTranscriptForTests { .. }
+            | Self::InspectQueuedPersistenceForTests { .. }
             | Self::DrainPersistenceClaims { .. }
+            | Self::RecoverClaimedTranscripts { .. }
             | Self::HasReadyTranscriptAppendForTests { .. } => Family::SideEffect,
             #[cfg(test)]
             Self::RecordClaimedAgentProviderTaskForTests { .. } => Family::Provider,
@@ -2223,7 +2273,7 @@ impl AsyncRuntimeRequest {
             | Self::DrainPersistenceAttempts { .. }
             | Self::TakeProviderBookkeeping { .. }
             | Self::PollObjectiveMirror { .. }
-            | Self::RecoverClaimedTranscripts { .. }
+            | Self::StartTranscriptWriter { .. }
             | Self::OfferProgramHook { .. }
             | Self::AuthorizeRetainedPromptHook { .. }
             | Self::DrainHostClipboardSideEffects { .. }

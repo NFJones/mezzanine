@@ -925,7 +925,10 @@ async fn qualify(stop_between: bool, limits: BudgetLimits, control: Option<HoldC
                 } else {
                     None
                 };
-                for _ in 0..8 {
+                // One poll stops at a witnessed write or a compatible presentation
+                // batch. Bound the fixture by actual queue capacity, not by the old
+                // number of heterogeneous writes one poll used to consume.
+                for _ in 0..64 {
                     let persistence = run_async_persistence_side_effect_service(
                         &handle,
                         AsyncRuntimeSideEffectServiceConfig {
@@ -1225,8 +1228,34 @@ async fn cancel_replay_writer(
             .budget_activity_has_only_numeric_hold_for_tests(activity_turn)
             .await?
     );
-    let mut effects = handle.drain_persistence_claims(1).await?;
-    let Some((RuntimeSideEffect::PersistReplayEpoch { attempt }, None)) = effects.pop() else {
+    for _ in 0..64 {
+        if matches!(
+            handle
+                .inspect_queued_persistence_for_tests(1)
+                .await?
+                .as_slice(),
+            [RuntimeSideEffect::PersistReplayEpoch { .. }]
+        ) {
+            break;
+        }
+        let report = run_async_persistence_side_effect_service(
+            handle,
+            AsyncRuntimeSideEffectServiceConfig {
+                max_polls: 1,
+                drain_limit: 1,
+                idle_interval: Duration::from_millis(1),
+            },
+            |_, _| false,
+        )
+        .await?;
+        assert_eq!(report.failed, 0);
+        assert_eq!(report.drained, 1, "preceding persistence must advance");
+    }
+    let (mut effects, _) = handle
+        .drain_ordered_persistence_attempts(1, false, false)
+        .await?;
+    let Some((RuntimeSideEffect::PersistReplayEpoch { attempt }, Some(witness))) = effects.pop()
+    else {
         return Err(MezError::invalid_state(
             "missing original replay writer claim",
         ));
@@ -1241,7 +1270,12 @@ async fn cancel_replay_writer(
     )?;
     let (started, ready) = tokio::sync::oneshot::channel();
     let (release, proceed) = tokio::sync::oneshot::channel();
+    witness.begin_history_write();
+    let claim_id = witness.claim_id;
+    let occurrence = witness.occurrence;
+    let physical = witness.physical;
     let mut writer = tokio::task::spawn_blocking(move || {
+        let _physical = physical;
         attempt.execute_with_writer_probe(|| {
             let _ = started.send(());
             let _ = proceed.blocking_recv();
@@ -1307,8 +1341,12 @@ async fn cancel_replay_writer(
     for _ in 0..2 {
         let mut batch = RuntimeEventBatch::default();
         batch.push(RuntimeEvent::Persistence(
-            PersistenceEvent::ReplayEpochCompleted {
-                completion: completion.clone(),
+            PersistenceEvent::TranscriptClaim {
+                claim_id,
+                attempt: Some(occurrence.clone()),
+                outcome: Box::new(PersistenceEvent::ReplayEpochCompleted {
+                    completion: completion.clone(),
+                }),
             },
         ));
         assert_eq!(handle.submit_runtime_events(batch).await?.applied, 0);
@@ -1322,10 +1360,10 @@ async fn cancel_replay_writer(
     );
     assert!(
         !handle
-            .drain_persistence_claims(64)
+            .inspect_queued_persistence_for_tests(64)
             .await?
             .into_iter()
-            .any(|(effect, _)| matches!(effect, RuntimeSideEffect::PersistReplayEpoch { .. }))
+            .any(|effect| matches!(effect, RuntimeSideEffect::PersistReplayEpoch { .. }))
     );
     assert!(
         pinned,

@@ -229,6 +229,10 @@ async fn qualify_close_without_hook(cascade: bool, joined_failure: bool, nested:
     let history = actor.retain_history_workers_for_tests();
     let control = async {
         let exercise = std::panic::AssertUnwindSafe(async {
+            use crate::host::async_runtime::tests::actor_fixture::{
+                drain_after_metadata, settle_startup_retention,
+            };
+            settle_startup_retention(&handle).await;
             let mut batch = RuntimeEventBatch::new();
             batch.push(RuntimeEvent::AgentProvider(AgentProviderEvent::Completed {
                 agent_id: agent,
@@ -240,10 +244,8 @@ async fn qualify_close_without_hook(cascade: bool, joined_failure: bool, nested:
                 handle.submit_runtime_events(batch).await.unwrap().applied,
                 1
             );
-            let work = handle
-                .drain_persistence_side_effects(128)
+            let work = drain_after_metadata(&handle)
                 .await
-                .unwrap()
                 .into_iter()
                 .find_map(|effect| match effect {
                     RuntimeSideEffect::SettleAgentProviderPersistence { work }

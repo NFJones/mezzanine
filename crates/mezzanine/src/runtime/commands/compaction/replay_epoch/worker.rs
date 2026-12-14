@@ -106,6 +106,19 @@ impl RuntimeReplayEpochPublication {
     pub(crate) fn generation(&self) -> u64 {
         self.0.generation
     }
+    /// The original store and conversation whose durable replay history may change.
+    pub(crate) fn storage_conversation(
+        &self,
+    ) -> Option<(&crate::storage::transcript::AgentTranscriptStore, &str)> {
+        let source = &self.0.source;
+        if source.ephemeral {
+            return None;
+        }
+        Some((
+            source.original.store.as_ref()?,
+            source.owner.conversation_id().as_str(),
+        ))
+    }
     /// Identifies the original root while the actor owns this publication.
     pub(crate) fn budget_root(&self) -> Option<&(String, String)> {
         self.0.budget_root.as_ref()
@@ -154,7 +167,7 @@ impl RuntimeReplayEpochPublication {
 
     /// Recovers an actual completed receipt if its callback was lost. This never
     /// blocks the actor or invents success from a loaded manifest identity.
-    pub(super) fn completed(&self) -> Option<RuntimeReplayEpochCompletion> {
+    pub(crate) fn completed(&self) -> Option<RuntimeReplayEpochCompletion> {
         let state = match self.0.state.try_lock() {
             Ok(state) => state,
             Err(std::sync::TryLockError::WouldBlock) => return None,
@@ -174,10 +187,23 @@ impl RuntimeReplayEpochPublication {
 
     /// Records an actual joined worker failure; no success receipt can be made.
     pub(crate) fn failed(&self, attempt: u8, error: String) -> RuntimeReplayEpochCompletion {
+        let result = Arc::new(Err(MezError::new(crate::error::MezErrorKind::Io, error)));
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if state
+            .outcome
+            .as_ref()
+            .is_none_or(|(previous, _)| *previous < attempt)
+        {
+            state.outcome = Some((attempt, result.clone()));
+        }
         RuntimeReplayEpochCompletion {
             work: self.clone(),
             attempt,
-            result: Arc::new(Err(MezError::new(crate::error::MezErrorKind::Io, error))),
+            result,
         }
     }
 }
@@ -352,6 +378,12 @@ impl RuntimeReplayEpochCompletion {
     }
     pub(crate) fn generation(&self) -> u64 {
         self.work.generation()
+    }
+    pub(crate) fn publication(&self) -> &RuntimeReplayEpochPublication {
+        &self.work
+    }
+    pub(crate) fn attempt_number(&self) -> u8 {
+        self.attempt
     }
     pub(crate) fn error(&self) -> Option<&MezError> {
         self.result.as_ref().as_ref().err()

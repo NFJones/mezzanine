@@ -1403,7 +1403,8 @@ async fn qualify_dialect_usage(
         handle.shutdown().await.unwrap();
         (result, server_result)
     };
-    let (result, mut exit) = tokio::join!(control, actor.run());
+    let actor = Box::pin(actor.run());
+    let (result, mut exit) = tokio::join!(Box::pin(control), async move { Box::new(actor.await) });
     exit.service.terminate_all_pane_processes().unwrap();
     drop((
         exit, observer, factory, dispatch, chat, response, handle, pending,

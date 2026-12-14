@@ -174,7 +174,7 @@ async fn qualify_terminal_facts(
         run_async_persistence_side_effect_service(
             &handle,
             AsyncRuntimeSideEffectServiceConfig {
-                max_polls: 4,
+                max_polls: 8,
                 drain_limit: 64,
                 idle_interval: Duration::from_millis(1),
             },

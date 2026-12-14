@@ -74,6 +74,7 @@ async fn async_steering_persistence_worker_retries_without_repeating_promotion()
             .build()
             .unwrap();
         let client = async {
+            super::super::actor_fixture::settle_startup_retention(&handle).await;
             handle
                 .queue_runtime_side_effects(vec![effect])
                 .await
@@ -416,8 +417,8 @@ async fn async_persistence_worker_recovers_after_two_transcript_failures() {
     let _ = std::fs::remove_dir_all(root);
 }
 
-/// A second batch must remain retryable when its predecessor fails twice in
-/// the same worker drain, then both batches must commit in sequence.
+/// A second batch stays unissued while its predecessor fails and retries.
+/// Both original batches then commit in sequence without a follower failure.
 #[tokio::test(flavor = "current_thread")]
 async fn async_persistence_worker_recovers_dependent_transcript_batches() {
     use mez_agent::transcript::{TranscriptEntry, TranscriptRole};
@@ -470,7 +471,8 @@ async fn async_persistence_worker_recovers_dependent_transcript_batches() {
         )
         .await
         .unwrap();
-        assert_eq!(report.failed, 2);
+        assert_eq!(report.failed, 1);
+        assert_eq!(report.drained, 3);
         assert_eq!(report.completed, 2);
         assert_eq!(
             store.inspect("dependent-recovery").unwrap(),
@@ -1368,18 +1370,22 @@ async fn assert_presentation_lost_ack_stays_in_flight(recorded: bool) {
             config,
             WithheldPersistenceAck::Presentation,
             send,
+            |_, _| false,
         )
         .await
         .unwrap();
         assert_eq!((report.drained, report.completed, report.failed), (2, 1, 0));
         assert_eq!((report.submitted_events, report.applied_events), (0, 0));
+        let PersistenceEvent::TranscriptClaim { outcome, .. } = lost.await.unwrap() else {
+            panic!("expected an authenticated presentation batch");
+        };
         let PersistenceEvent::PresentationCompleted {
             conversation_id,
             path: destination,
             attempts,
             entries,
             bytes,
-        } = lost.await.unwrap()
+        } = *outcome
         else {
             panic!("expected the ordered writer's original success event");
         };
@@ -1483,7 +1489,7 @@ async fn assert_presentation_lost_ack_stays_in_flight(recorded: bool) {
 }
 
 async fn assert_presentation_commit_requires_ack(unknown_outcome: bool) {
-    use crate::runtime::PresentationAppendFailureStage;
+    use crate::runtime::{PersistenceEvent, PresentationAppendFailureStage};
 
     let root = std::env::temp_dir().join(format!(
         "mez-presentation-held-ack-{}",
@@ -1505,21 +1511,22 @@ async fn assert_presentation_commit_requires_ack(unknown_outcome: bool) {
     service
         .append_agent_assistant_text_to_terminal_buffer("%1", "HELDACKTAIL")
         .unwrap();
-    let (store, path, attempt, entries) = service
+    let effect = service
         .drain_transcript_persistence_transition()
         .side_effects
         .into_iter()
-        .find_map(|effect| match effect {
-            RuntimeSideEffect::PersistPresentationEntries {
-                store,
-                path,
-                attempt,
-                entries,
-                ..
-            } => Some((store, path, attempt, entries)),
-            _ => None,
-        })
+        .find(|effect| matches!(effect, RuntimeSideEffect::PersistPresentationEntries { .. }))
         .unwrap();
+    let RuntimeSideEffect::PersistPresentationEntries {
+        path,
+        attempt,
+        entries,
+        ..
+    } = &effect
+    else {
+        unreachable!();
+    };
+    let (path, attempt, entries) = (path.clone(), *attempt, entries.clone());
     assert_eq!(entries.len(), 1);
     service
         .apply_pane_resize_completion_event("%1", Size::new(40, 24).unwrap())
@@ -1530,10 +1537,26 @@ async fn assert_presentation_commit_requires_ack(unknown_outcome: bool) {
         .build()
         .unwrap();
     let client = async {
+        super::super::actor_fixture::settle_startup_retention(&handle).await;
+        handle
+            .queue_runtime_side_effects(vec![effect])
+            .await
+            .unwrap();
+        let mut offered = handle.drain_persistence_attempts(1).await.unwrap();
+        let (
+            RuntimeSideEffect::PersistPresentationEntries {
+                entries: issued, ..
+            },
+            Some(witness),
+        ) = offered.pop().expect("original presentation writer offer")
+        else {
+            panic!("expected a witnessed presentation append");
+        };
+        assert_eq!(issued, entries);
         // Use the same physical append as the ordered worker, but retain the
         // result here so the actor cannot infer completion from the disk image.
         let bytes = store
-            .append_presentation_many_observed_async(&entries)
+            .append_presentation_many_guarded_async(&issued, Some(witness.physical))
             .await
             .unwrap();
         let committed = std::fs::read(&path).unwrap();
@@ -1541,9 +1564,14 @@ async fn assert_presentation_commit_requires_ack(unknown_outcome: bool) {
         assert_eq!(replay.len(), 2);
         assert_eq!(replay[1].source_text.as_deref(), Some("HELDACKTAIL"));
 
+        let witnessed = |outcome| PersistenceEvent::TranscriptClaim {
+            claim_id: witness.claim_id,
+            attempt: Some(witness.occurrence.clone()),
+            outcome: Box::new(outcome),
+        };
         let completion = |count| {
             let mut batch = RuntimeEventBatch::new();
-            batch.push(RuntimeEvent::Persistence(
+            batch.push(RuntimeEvent::Persistence(witnessed(
                 crate::runtime::PersistenceEvent::PresentationCompleted {
                     conversation_id: conversation.clone(),
                     path: path.clone(),
@@ -1551,7 +1579,7 @@ async fn assert_presentation_commit_requires_ack(unknown_outcome: bool) {
                     entries: count,
                     bytes,
                 },
-            ));
+            )));
             batch
         };
         assert!(
@@ -1580,7 +1608,7 @@ async fn assert_presentation_commit_requires_ack(unknown_outcome: bool) {
             // Model the callback after loss of the writer's assignment and
             // commit evidence, even though the original append reached disk.
             let mut failure = RuntimeEventBatch::new();
-            failure.push(RuntimeEvent::Persistence(
+            failure.push(RuntimeEvent::Persistence(witnessed(
                 crate::runtime::PersistenceEvent::PresentationFailed {
                     conversation_id: conversation.clone(),
                     path: path.clone(),
@@ -1590,7 +1618,7 @@ async fn assert_presentation_commit_requires_ack(unknown_outcome: bool) {
                     evidence: None,
                     error: "fixture: writer outcome unavailable".into(),
                 },
-            ));
+            )));
             assert_eq!(
                 handle.submit_runtime_events(failure).await.unwrap().applied,
                 1
@@ -1835,6 +1863,7 @@ async fn assert_failed_presentation_batch_fences_live_resize(fault: Presentation
         .build()
         .unwrap();
     let client = async {
+        super::super::actor_fixture::settle_startup_retention(&handle).await;
         handle.queue_runtime_side_effects(effects).await.unwrap();
         let report = run_async_persistence_side_effect_service(
             &handle,
@@ -2183,6 +2212,7 @@ async fn assert_presentation_batch_resize_settles_without_reappend(recorded: boo
             .unwrap();
         let client = async {
             if coalesced {
+                super::super::actor_fixture::settle_startup_retention(&handle).await;
                 handle.queue_runtime_side_effects(effects).await.unwrap();
                 let report = run_async_persistence_side_effect_service(
                     &handle,

@@ -2,7 +2,9 @@
 //! Synthetic source uses the real prompt, actor claim and publication boundaries.
 
 use super::super::*;
-use super::replay_epoch_publication::setup;
+use super::replay_epoch_publication::{
+    PublicationOffer, settle_replay_prerequisite_writes, settle_startup_retention, setup,
+};
 
 fn fresh(
     ephemeral: bool,
@@ -375,9 +377,9 @@ async fn raw_replay_bootstrap_first_saved_head_uses_actual_raw_producer() {
     first_saved_head_uses_actual_raw_producer(false).await;
 }
 
-/// Holds the original ordinary write claim while its actual successor publishes
-/// a head. Receipt recovery may make those bytes durable, but neither publication
-/// nor replay may consume the absent ordinary acknowledgment or regenerate rows.
+/// The successor may prepare its head while the original append is claimed,
+/// but publication must wait for the actor to adopt the exact append outcome,
+/// even after the original bytes are durable.
 #[tokio::test(flavor = "current_thread")]
 async fn raw_replay_bootstrap_first_head_preserves_pending_original_append_owner() {
     first_saved_head_uses_actual_raw_producer(true).await;
@@ -474,6 +476,7 @@ async fn first_saved_head_uses_actual_raw_producer(pending_append: bool) {
     let mut held_append = None;
     if pending_append {
         actor.start_transcript_receipt_admission(0, TranscriptReceiptReply::Startup);
+        settle_replay_prerequisite_writes(&mut actor).await;
         let completion = super::completion_source_handoff::next_completion(&mut actor).await;
         assert!(
             matches!(&completion, AsyncRuntimeRequest::CompleteTranscriptReceipts { results, .. }
@@ -481,7 +484,7 @@ async fn first_saved_head_uses_actual_raw_producer(pending_append: bool) {
         );
         Box::pin(actor.handle_request(completion)).await;
         let mut others = Vec::new();
-        for (effect, claim) in actor.drain_persistence_claims(128).unwrap() {
+        for (effect, attempt) in actor.drain_persistence_attempts(128, false, true).unwrap() {
             match effect {
                 RuntimeSideEffect::PersistTranscriptEntries { store, path, batch } => {
                     let controls = batch.entries().iter().filter_map(|row|
@@ -491,12 +494,12 @@ async fn first_saved_head_uses_actual_raw_producer(pending_append: bool) {
                     assert!(controls.iter().all(|control| !control.state().is_pending()));
                     assert!(
                         held_append
-                            .replace((store, path, batch, claim.unwrap()))
+                            .replace((store, path, batch, attempt.unwrap()))
                             .is_none()
                     );
                 }
                 effect => {
-                    assert!(claim.is_none());
+                    assert!(attempt.is_none());
                     others.push(effect);
                 }
             }
@@ -506,6 +509,8 @@ async fn first_saved_head_uses_actual_raw_producer(pending_append: bool) {
             held_append.is_some(),
             "original ordinary append lost its actor claim"
         );
+    } else {
+        settle_startup_retention(&mut actor, &conversation).await;
     }
     let effects = actor.pending_provider_dispatch_side_effects().unwrap();
     actor.admit_committed_side_effects(effects).unwrap();
@@ -553,15 +558,85 @@ async fn first_saved_head_uses_actual_raw_producer(pending_append: bool) {
         },
     ));
     actor.apply_runtime_event_batch(batch).await.unwrap();
+    let original_image = if let Some((store, path, original, write)) = held_append {
+        let claim_id = write.claim_id;
+        assert!(
+            actor
+                .side_effect_routes
+                .owns_claimed_transcript_id(claim_id, &original, &path)
+        );
+        assert!(
+            actor
+                .drain_persistence_attempts(1, false, true)
+                .unwrap()
+                .is_empty()
+        );
+        let worker_batch = original.clone();
+        let receipt = write.receipt.unwrap();
+        let physical = write.physical;
+        let bytes = tokio::task::spawn_blocking(move || {
+            let _physical = physical;
+            store.commit_selected_ordinary_receipt(&worker_batch, claim_id, &receipt.selection)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let image = original.entries().to_vec();
+        assert_eq!(fixture.store.inspect(&conversation).unwrap(), image);
+        assert!(
+            actor
+                .side_effect_routes
+                .owns_claimed_transcript_id(claim_id, &original, &path)
+        );
+        assert!(
+            actor
+                .drain_persistence_attempts(1, false, true)
+                .unwrap()
+                .is_empty()
+        );
+        actor
+            .apply_runtime_event(RuntimeEvent::Persistence(
+                PersistenceEvent::TranscriptClaim {
+                    claim_id,
+                    attempt: Some(write.occurrence),
+                    outcome: Box::new(PersistenceEvent::TranscriptCompleted {
+                        conversation_id: conversation.clone(),
+                        first_sequence: original.first_sequence(),
+                        batch: original.clone(),
+                        path: path.clone(),
+                        bytes,
+                    }),
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(
+            !actor
+                .side_effect_routes
+                .owns_claimed_transcript_id(claim_id, &original, &path)
+        );
+        // The actor queues retention after the service's original append.
+        settle_startup_retention(&mut actor, &conversation).await;
+        image
+    } else {
+        audit
+    };
+    settle_replay_prerequisite_writes(&mut actor).await;
     let mut attempt = None;
     let mut other = Vec::new();
-    for (effect, claim) in actor.drain_persistence_claims(128).unwrap() {
+    for (effect, witness) in actor.drain_persistence_attempts(128, false, true).unwrap() {
         match effect {
             RuntimeSideEffect::PersistReplayEpoch { attempt: actual } => {
-                assert!(claim.is_none());
-                assert!(attempt.replace(actual).is_none());
+                assert!(witness.is_some());
+                assert!(attempt.replace(PublicationOffer(actual, witness)).is_none());
             }
-            effect => other.push(effect),
+            effect => {
+                assert!(
+                    witness.is_none(),
+                    "publication cannot skip an earlier writer"
+                );
+                other.push(effect);
+            }
         }
     }
     actor.admit_committed_side_effects(other).unwrap();
@@ -574,12 +649,7 @@ async fn first_saved_head_uses_actual_raw_producer(pending_append: bool) {
         "raw source publication failed: {:?}",
         completion.error()
     );
-    actor
-        .apply_runtime_event(RuntimeEvent::Persistence(
-            PersistenceEvent::ReplayEpochCompleted { completion },
-        ))
-        .await
-        .unwrap();
+    actor.apply_runtime_event(completion.event()).await.unwrap();
     assert!(!actor.service.agent_is_compacting("%1"));
     let body = &actor.service.agent_turn_contexts()[&next];
     let owner = mez_agent::ReplayEpochContext::from_owned_context(
@@ -605,43 +675,8 @@ async fn first_saved_head_uses_actual_raw_producer(pending_append: bool) {
         .unwrap()
         .unwrap();
     assert_eq!(cold.context().chronology(), body.chronology());
-    if let Some((store, path, original, claim_id)) = held_append {
-        assert!(
-            actor
-                .side_effect_routes
-                .owns_claimed_transcript_id(claim_id, &original, &path)
-        );
+    if pending_append {
         let expected_body = body.chronology().to_vec();
-        let original_image = original.entries().to_vec();
-        let worker_store = store.clone();
-        let worker_batch = original.clone();
-        let bytes = tokio::task::spawn_blocking(move || {
-            worker_store.commit_accounted_transcript_batch(&worker_batch, claim_id)
-        })
-        .await
-        .unwrap()
-        .unwrap();
-        actor
-            .apply_runtime_event(RuntimeEvent::Persistence(
-                PersistenceEvent::TranscriptClaim {
-                    claim_id,
-                    attempt: None,
-                    outcome: Box::new(PersistenceEvent::TranscriptCompleted {
-                        conversation_id: conversation.clone(),
-                        first_sequence: original.first_sequence(),
-                        batch: original.clone(),
-                        path: path.clone(),
-                        bytes,
-                    }),
-                },
-            ))
-            .await
-            .unwrap();
-        assert!(
-            !actor
-                .side_effect_routes
-                .owns_claimed_transcript_id(claim_id, &original, &path)
-        );
         let after = actor
             .service
             .agent_context_for_pane_prompt(
@@ -657,13 +692,11 @@ async fn first_saved_head_uses_actual_raw_producer(pending_append: bool) {
             assert_eq!(actual.sequence(), expected.sequence());
             assert_eq!(actual.execution_group_id(), expected.execution_group_id());
         }
-        assert_eq!(
-            fixture.store.inspect(&conversation).unwrap(),
-            original_image
-        );
-    } else {
-        assert_eq!(fixture.store.inspect(&conversation).unwrap(), audit);
     }
+    assert_eq!(
+        fixture.store.inspect(&conversation).unwrap(),
+        original_image
+    );
     assert_eq!(provider.0.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
@@ -726,6 +759,8 @@ async fn raw_replay_bootstrap_manual_uses_owned_history_without_a_new_task() {
         }
         let (_handle, mut actor) =
             AsyncRuntimeSessionActor::new(service, AsyncRuntimeActorConfig::default()).unwrap();
+        settle_replay_prerequisite_writes(&mut actor).await;
+        settle_startup_retention(&mut actor, crate::test_support::replay_epoch::CONVERSATION).await;
         let response = actor
             .service
             .execute_agent_shell_command(&primary, "/compact")
@@ -872,8 +907,8 @@ async fn raw_replay_bootstrap_manual_uses_owned_history_without_a_new_task() {
             },
         ));
         actor.apply_runtime_event_batch(batch).await.unwrap();
-        let attempt = take_manual_publication_attempt(&mut actor);
-        let publication = attempt.work().clone();
+        let attempt = take_manual_publication_attempt(&mut actor).await;
+        let publication = attempt.0.work().clone();
         if !ephemeral {
             fixture.store.inject_replay_epoch_fault(
                 crate::storage::transcript::replay_epoch::Phase::AfterManifestSwap,
@@ -886,12 +921,7 @@ async fn raw_replay_bootstrap_manual_uses_owned_history_without_a_new_task() {
             .unwrap();
         if !ephemeral {
             assert!(completion.error().is_some());
-            actor
-                .apply_runtime_event(RuntimeEvent::Persistence(
-                    PersistenceEvent::ReplayEpochCompleted { completion },
-                ))
-                .await
-                .unwrap();
+            actor.apply_runtime_event(completion.event()).await.unwrap();
             assert!(actor.service.agent_is_compacting("%1"));
             assert!(actor.service.pending_agent_provider_tasks().is_empty());
             let mut batch = RuntimeEventBatch::default();
@@ -900,20 +930,15 @@ async fn raw_replay_bootstrap_manual_uses_owned_history_without_a_new_task() {
                 now_ms: 1000,
             }));
             actor.apply_runtime_event_batch(batch).await.unwrap();
-            let retry = take_manual_publication_attempt(&mut actor);
-            assert_eq!(retry.work(), &publication);
+            let retry = take_manual_publication_attempt(&mut actor).await;
+            assert_eq!(retry.0.work(), &publication);
             completion = tokio::task::spawn_blocking(move || retry.execute())
                 .await
                 .unwrap();
         }
         assert!(completion.error().is_none(), "{:?}", completion.error());
         let duplicate = completion.clone();
-        actor
-            .apply_runtime_event(RuntimeEvent::Persistence(
-                PersistenceEvent::ReplayEpochCompleted { completion },
-            ))
-            .await
-            .unwrap();
+        actor.apply_runtime_event(completion.event()).await.unwrap();
         assert!(!actor.service.agent_is_compacting("%1"));
         let lineage = actor
             .service
@@ -922,14 +947,7 @@ async fn raw_replay_bootstrap_manual_uses_owned_history_without_a_new_task() {
             .unwrap()
             .prompt_cache_lineage_id
             .clone();
-        actor
-            .apply_runtime_event(RuntimeEvent::Persistence(
-                PersistenceEvent::ReplayEpochCompleted {
-                    completion: duplicate,
-                },
-            ))
-            .await
-            .unwrap();
+        actor.apply_runtime_event(duplicate.event()).await.unwrap();
         assert_eq!(
             actor
                 .service
@@ -1015,18 +1033,22 @@ async fn raw_replay_bootstrap_manual_uses_owned_history_without_a_new_task() {
 
 /// Drives only the actual canonical persistence descriptor. Other admitted
 /// effects retain their existing lane; no append claim becomes an epoch receipt.
-fn take_manual_publication_attempt(
-    actor: &mut AsyncRuntimeSessionActor,
-) -> crate::runtime::RuntimeReplayEpochAttempt {
+async fn take_manual_publication_attempt(actor: &mut AsyncRuntimeSessionActor) -> PublicationOffer {
+    settle_replay_prerequisite_writes(actor).await;
     let mut attempt = None;
     let mut other = Vec::new();
-    for (effect, claim) in actor.drain_persistence_claims(128).unwrap() {
+    for (effect, witness) in actor.drain_persistence_attempts(128, false, true).unwrap() {
         match effect {
             RuntimeSideEffect::PersistReplayEpoch { attempt: actual } => {
-                assert!(claim.is_none());
-                assert!(attempt.replace(actual).is_none());
+                assert!(attempt.replace(PublicationOffer(actual, witness)).is_none());
             }
-            effect => other.push(effect),
+            effect => {
+                assert!(
+                    witness.is_none(),
+                    "publication cannot skip an earlier writer"
+                );
+                other.push(effect);
+            }
         }
     }
     actor.admit_committed_side_effects(other).unwrap();

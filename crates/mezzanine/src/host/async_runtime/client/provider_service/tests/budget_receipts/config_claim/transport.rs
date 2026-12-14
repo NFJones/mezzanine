@@ -2,7 +2,9 @@
 use super::*;
 use crate::host::async_runtime::{
     AsyncRuntimeSessionActor, AsyncRuntimeSessionHandle, AsyncRuntimeSideEffectServiceConfig,
-    persistence_retirement::ProviderPhaseCustody, run_async_persistence_side_effect_service,
+    persistence_retirement::ProviderPhaseCustody,
+    run_async_persistence_side_effect_service,
+    tests::actor_fixture::{drain_after_metadata, settle_startup_retention},
 };
 
 /// Real Completed ingress parks the discovery prefix at its own claim boundary.
@@ -114,6 +116,7 @@ async fn qualify_first_close(lose_canonical: bool) {
     let history = actor.retain_history_workers_for_tests();
     let control = async {
         let exercise = std::panic::AssertUnwindSafe(async {
+            settle_startup_retention(&handle).await;
             let mut events = RuntimeEventBatch::new();
             events.push(RuntimeEvent::AgentProvider(AgentProviderEvent::Completed {
                 agent_id: AgentId::opaque(turn.agent_id.clone()).unwrap(),
@@ -125,7 +128,7 @@ async fn qualify_first_close(lose_canonical: bool) {
                 handle.submit_runtime_events(events).await.unwrap().applied,
                 1
             );
-            let mut effects = handle.drain_persistence_side_effects(128).await.unwrap();
+            let mut effects = drain_after_metadata(&handle).await;
             if lose_canonical {
                 let index = effects
                     .iter()
@@ -199,7 +202,7 @@ async fn qualify_first_close(lose_canonical: bool) {
                 0
             );
             assert_eq!(phase.execute(&handle, spawn).await.unwrap().failed, 0);
-            effects.extend(handle.drain_persistence_side_effects(128).await.unwrap());
+            effects.extend(drain_after_metadata(&handle).await);
             let index = effects
                 .iter()
                 .position(|effect| {
@@ -313,7 +316,9 @@ async fn qualify_first_close(lose_canonical: bool) {
         .await;
         (exercise, handle.shutdown().await)
     };
-    let ((exercise, shutdown), mut exit) = tokio::join!(control, actor.run());
+    let actor = Box::pin(actor.run());
+    let ((exercise, shutdown), mut exit) =
+        tokio::join!(Box::pin(control), async move { Box::new(actor.await) });
     let joined = tokio::time::timeout(Duration::from_secs(10), history.join()).await;
     let old_closed = exit.service.persistent_subagent(old_child).is_none();
     let new_present = exercise.as_ref().is_ok_and(|id| {
@@ -399,15 +404,24 @@ async fn qualify_mixed_prefix(fork: bool, fault: bool) {
         serde_json::from_str(child.structured_content_json.as_deref().unwrap()).unwrap();
     let child_id = spawned["spawn"]["agent"]["id"].as_str().unwrap().to_owned();
     assert!(service.persistent_subagent(&child_id).is_some());
-    // Observe the next normal submission, from the connected fork below.
+    // Startup can refresh either existing pane before the connected fork.
     let selector = fault.then(|| {
         use std::sync::mpsc::sync_channel;
         let (claimed, claim) = sync_channel(1);
         let (release, gate) = sync_channel(1);
         let (completed, completion) = sync_channel(1);
         let (shutdown, shutdown_started) = sync_channel(1);
+        let existing_panes = vec![
+            dispatch.turn.pane_id.clone(),
+            child_id.strip_prefix("agent-").unwrap().to_owned(),
+        ];
         let pool = service.agent_prompt_selector_refresh_pool();
-        pool.observe_next_refresh_for_tests(claimed, gate, completed);
+        pool.observe_next_refresh_excluding_panes_for_tests(
+            existing_panes,
+            claimed,
+            gate,
+            completed,
+        );
         pool.observe_shutdown_for_tests(shutdown);
         (claim, release, shutdown_started, completion)
     });
@@ -454,6 +468,7 @@ async fn qualify_mixed_prefix(fork: bool, fault: bool) {
     let history = actor.retain_history_workers_for_tests();
     let control = async {
         let exercise = std::panic::AssertUnwindSafe(async {
+            settle_startup_retention(&handle).await;
             let mut events = RuntimeEventBatch::new();
             events.push(RuntimeEvent::AgentProvider(AgentProviderEvent::Completed {
                 agent_id: AgentId::opaque(dispatch.turn.agent_id.clone()).unwrap(),
@@ -465,7 +480,7 @@ async fn qualify_mixed_prefix(fork: bool, fault: bool) {
                 handle.submit_runtime_events(events).await.unwrap().applied,
                 1
             );
-            let effects = handle.drain_persistence_side_effects(128).await.unwrap();
+            let effects = drain_after_metadata(&handle).await;
             let (mut offered, mut retained): (Vec<_>, Vec<_>) =
                 effects.into_iter().partition(|effect| {
                     matches!(effect, RuntimeSideEffect::SettleAgentProviderPersistence { work }
@@ -502,7 +517,7 @@ async fn qualify_mixed_prefix(fork: bool, fault: bool) {
                 0
             );
             assert_eq!(phase.execute(&handle, metadata).await.unwrap().failed, 0);
-            let effects = handle.drain_persistence_side_effects(128).await.unwrap();
+            let effects = drain_after_metadata(&handle).await;
             let (mut offered, other): (Vec<_>, Vec<_>) = effects.into_iter().partition(|effect| {
                 matches!(effect, RuntimeSideEffect::SettleAgentProviderPersistence { work }
                     if work.turn.turn_id == dispatch.turn.turn_id)
@@ -526,7 +541,7 @@ async fn qualify_mixed_prefix(fork: bool, fault: bool) {
                 let duplicate = work.clone();
                 assert_eq!(phase.execute(&handle, work).await.unwrap().failed, 0);
                 assert_eq!(phase.execute(&handle, duplicate).await.unwrap().failed, 0);
-                let effects = handle.drain_persistence_side_effects(128).await.unwrap();
+                let effects = drain_after_metadata(&handle).await;
                 let (next, other): (Vec<_>, Vec<_>) = effects.into_iter().partition(|effect| {
                     matches!(effect, RuntimeSideEffect::SettleAgentProviderPersistence { work }
                         if work.turn.turn_id == dispatch.turn.turn_id)
@@ -548,10 +563,8 @@ async fn qualify_mixed_prefix(fork: bool, fault: bool) {
                 // this spawn and the real child result has been assigned.
                 let _outcome = phase.execute(&handle, spawn.clone()).await;
                 assert_eq!(phase.execute(&handle, spawn).await.unwrap().failed, 0);
-                let (next, other): (Vec<_>, Vec<_>) = handle
-                    .drain_persistence_side_effects(128)
+                let (next, other): (Vec<_>, Vec<_>) = drain_after_metadata(&handle)
                     .await
-                    .unwrap()
                     .into_iter()
                     .partition(|effect| {
                         matches!(effect,
@@ -641,7 +654,7 @@ async fn qualify_mixed_prefix(fork: bool, fault: bool) {
                     0
                 );
                 assert_eq!(phase.execute(&handle, close).await.unwrap().failed, 0);
-                let effects = handle.drain_persistence_side_effects(128).await.unwrap();
+                let effects = drain_after_metadata(&handle).await;
                 let (next, other): (Vec<_>, Vec<_>) = effects.into_iter().partition(|effect| {
                     matches!(effect, RuntimeSideEffect::SettleAgentProviderPersistence { work }
                         if work.turn.turn_id == dispatch.turn.turn_id)
@@ -687,7 +700,7 @@ async fn qualify_mixed_prefix(fork: bool, fault: bool) {
             std::fs::write(path.join("config.toml"), primary_text).unwrap();
             let duplicate = work.clone();
             assert_eq!(phase.execute(&handle, work).await.unwrap().failed, 0);
-            let mut completed = handle.drain_persistence_side_effects(128).await.unwrap();
+            let mut completed = drain_after_metadata(&handle).await;
             assert!(!completed.iter().any(|effect|
                 matches!(effect, RuntimeSideEffect::SettleAgentProviderPersistence { work }
                     if work.turn.turn_id == dispatch.turn.turn_id && work.is_config_phase())),
@@ -742,7 +755,9 @@ async fn qualify_mixed_prefix(fork: bool, fault: bool) {
         handle.shutdown().await.unwrap();
         exercise
     };
-    let (exercise, mut exit) = tokio::join!(control, actor.run());
+    let actor = Box::pin(actor.run());
+    let (exercise, mut exit) =
+        tokio::join!(Box::pin(control), async move { Box::new(actor.await) });
     let joined = tokio::time::timeout(Duration::from_secs(10), history.join()).await;
     let native_retirement = exit.service.terminate_all_pane_processes();
     let settled = exit
@@ -883,6 +898,7 @@ async fn budget_config_transport_actor_errors_retain_original_prefix() {
         let history = actor.retain_history_workers_for_tests();
         let control = async {
             let exercise = std::panic::AssertUnwindSafe(async {
+                settle_startup_retention(&handle).await;
                 let mut batch = RuntimeEventBatch::new();
                 batch.push(RuntimeEvent::AgentProvider(AgentProviderEvent::Completed {
                     agent_id: AgentId::opaque(dispatch.turn.agent_id.clone()).unwrap(),
@@ -894,7 +910,7 @@ async fn budget_config_transport_actor_errors_retain_original_prefix() {
                 let phase = ProviderPhaseCustody::default();
                 let steps = if stage == "suffix" { 2 } else { 1 };
                 for index in 0..steps {
-                    let effects = handle.drain_persistence_side_effects(128).await.unwrap();
+                    let effects = drain_after_metadata(&handle).await;
                     let (mut offered, other): (Vec<_>, Vec<_>) = effects.into_iter().partition(|e| matches!(e,
                         RuntimeSideEffect::SettleAgentProviderPersistence { work } if work.turn.turn_id == dispatch.turn.turn_id));
                     assert_eq!(offered.len(), 1);
@@ -910,7 +926,9 @@ async fn budget_config_transport_actor_errors_retain_original_prefix() {
             handle.shutdown().await.unwrap();
             exercise
         };
-        let (exercise, mut exit) = tokio::join!(control, actor.run());
+        let actor = Box::pin(actor.run());
+        let (exercise, mut exit) =
+            tokio::join!(Box::pin(control), async move { Box::new(actor.await) });
         let joined = tokio::time::timeout(Duration::from_secs(10), history.join()).await;
         let verification = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             assert_eq!(
@@ -1016,6 +1034,7 @@ async fn budget_config_transport_retains_original_between_writer_claims() {
     let history = actor.retain_history_workers_for_tests();
     let control = async {
         let exercise = std::panic::AssertUnwindSafe(async {
+            settle_startup_retention(&handle).await;
             let mut events = RuntimeEventBatch::new();
             events.push(RuntimeEvent::AgentProvider(AgentProviderEvent::Completed {
                 agent_id: AgentId::opaque(dispatch.turn.agent_id.clone()).unwrap(),
@@ -1023,7 +1042,7 @@ async fn budget_config_transport_retains_original_between_writer_claims() {
                 execution: Box::new(response),
             }));
             assert_eq!(handle.submit_runtime_events(events).await.unwrap().applied, 1);
-            let mut effects = handle.drain_persistence_side_effects(128).await.unwrap();
+            let mut effects = drain_after_metadata(&handle).await;
             let index = effects.iter().position(|e| matches!(e, RuntimeSideEffect::SettleAgentProviderPersistence { work } if work.turn.turn_id == dispatch.turn.turn_id)).expect("config must be retained before writer admission");
             let RuntimeSideEffect::SettleAgentProviderPersistence { work: first } = effects.remove(index) else { unreachable!() };
             assert_eq!(first.execution.request, original_request);
@@ -1034,7 +1053,7 @@ async fn budget_config_transport_retains_original_between_writer_claims() {
             assert!(handle.drain_timer_side_effects(128).await.unwrap().iter().any(|e| matches!(e, RuntimeSideEffect::ScheduleTimerAt { key, .. } if key.kind == crate::runtime::RuntimeTimerKind::ProviderPersistence && key.generation == first.generation)));
             let phase = ProviderPhaseCustody::default();
             assert_eq!(phase.execute(&handle, first).await.unwrap().failed, 0);
-            let mut next = handle.drain_persistence_side_effects(128).await.unwrap();
+            let mut next = drain_after_metadata(&handle).await;
             let index = next.iter().position(|e| matches!(e, RuntimeSideEffect::SettleAgentProviderPersistence { work } if work.turn.turn_id == dispatch.turn.turn_id)).unwrap();
             let RuntimeSideEffect::SettleAgentProviderPersistence { work: second } = next.remove(index) else { unreachable!() };
             assert_eq!(second.execution.action_results[0].status, mez_agent::ActionStatus::Succeeded);
@@ -1063,7 +1082,7 @@ async fn budget_config_transport_retains_original_between_writer_claims() {
             assert!(!before_adoption.iter().any(|e| matches!(e, RuntimeSideEffect::SettleAgentProviderPersistence { work } if work.turn.turn_id == dispatch.turn.turn_id)), "uncollected original still owns its cell");
             next.extend(before_adoption);
             assert!(handle.finish_budget_persistence_work(denied).await.unwrap().is_none());
-            let mut woken = handle.drain_persistence_side_effects(128).await.unwrap();
+            let mut woken = drain_after_metadata(&handle).await;
             let index = woken.iter().position(|e| matches!(e, RuntimeSideEffect::SettleAgentProviderPersistence { work } if work.turn.turn_id == dispatch.turn.turn_id))
                 .expect("policy notice must wake original before its deferred retry");
             let RuntimeSideEffect::SettleAgentProviderPersistence { work: resumed } = woken.remove(index) else { unreachable!() };
@@ -1071,7 +1090,7 @@ async fn budget_config_transport_retains_original_between_writer_claims() {
             assert!(!woken.iter().any(|e| matches!(e, RuntimeSideEffect::SettleAgentProviderPersistence { work } if work.turn.turn_id == dispatch.turn.turn_id)));
             next.extend(woken);
             assert_eq!(phase.execute(&handle, resumed).await.unwrap().failed, 0);
-            let mut completed = handle.drain_persistence_side_effects(128).await.unwrap();
+            let mut completed = drain_after_metadata(&handle).await;
             persist_config(&handle, &mut completed, "resumed second scalar").await;
             next.extend(completed);
             let persisted: toml::Value = toml::from_str(&std::fs::read_to_string(path.join("config.toml")).unwrap()).unwrap();
@@ -1084,7 +1103,9 @@ async fn budget_config_transport_retains_original_between_writer_claims() {
         handle.shutdown().await.unwrap();
         exercise
     };
-    let (exercise, mut exit) = tokio::join!(control, actor.run());
+    let actor = Box::pin(actor.run());
+    let (exercise, mut exit) =
+        tokio::join!(Box::pin(control), async move { Box::new(actor.await) });
     let joined = tokio::time::timeout(Duration::from_secs(10), history.join()).await;
     exit.service.terminate_all_pane_processes().unwrap();
     // Selector refreshes can still open the fixture's issue database.

@@ -1,6 +1,6 @@
-//! A failed transcript before an independently published provider phase still
-//! owns the original drain's retry backoff. Paused Tokio time makes the delay
-//! observable without a wall-clock sleep or a relaxed production allowance.
+//! A failed transcript retains its retry backoff before the next ordered
+//! provider phase can publish. Paused Tokio time makes the delay observable
+//! without a wall-clock sleep or a relaxed production allowance.
 
 use super::*;
 use crate::host::async_runtime::{
@@ -26,6 +26,10 @@ async fn budget_persistence_mixed_flush_preserves_transcript_failure_backoff() {
     let custody = ProviderPhaseCustody::default();
     let control = async {
         let result = std::panic::AssertUnwindSafe(async {
+            use crate::host::async_runtime::tests::actor_fixture::{
+                drain_after_metadata, settle_startup_retention,
+            };
+            settle_startup_retention(&handle).await;
             let mut completed = RuntimeEventBatch::new();
             completed.push(RuntimeEvent::AgentProvider(AgentProviderEvent::Completed {
                 agent_id: AgentId::opaque(dispatch.turn.agent_id.clone()).unwrap(),
@@ -41,7 +45,7 @@ async fn budget_persistence_mixed_flush_preserves_transcript_failure_backoff() {
                     .applied,
                 1
             );
-            let mut effects = handle.drain_persistence_side_effects(128).await.unwrap();
+            let mut effects = drain_after_metadata(&handle).await;
             let index = effects
                 .iter()
                 .position(|effect| {
@@ -73,14 +77,15 @@ async fn budget_persistence_mixed_flush_preserves_transcript_failure_backoff() {
                 .transcript_path(rows.conversation_id())
                 .unwrap();
             handle
-                .queue_runtime_side_effects(vec![
-                    RuntimeSideEffect::PersistTranscriptEntries {
-                        path: failed_path.clone(),
-                        store: failed_store,
-                        batch: rows,
-                    },
-                    original,
-                ])
+                .queue_service_transcript_for_tests(RuntimeSideEffect::PersistTranscriptEntries {
+                    path: failed_path.clone(),
+                    store: failed_store,
+                    batch: rows.clone(),
+                })
+                .await
+                .unwrap();
+            handle
+                .queue_runtime_side_effects(vec![original])
                 .await
                 .unwrap();
             std::fs::create_dir_all(&failed_path).unwrap();
@@ -101,19 +106,44 @@ async fn budget_persistence_mixed_flush_preserves_transcript_failure_backoff() {
             .unwrap();
             assert_eq!(report.polls, 1);
             assert_eq!(report.failed, 1);
-            assert_eq!(report.completed, 1);
-            assert_eq!(
-                report.submitted_events, 2,
-                "earlier failure and original phase both published"
-            );
+            assert_eq!(report.completed, 0);
+            assert_eq!(report.submitted_events, 1);
             assert!(
                 tokio::time::Instant::now().duration_since(began) >= idle,
-                "flushed transcript failure lost its original drain backoff"
+                "transcript failure lost its retry backoff"
+            );
+            assert!(!path.join("memory.sqlite").exists());
+            // The replacement starts by recovering the exact failed claim.
+            // Remove the empty fixture obstruction before testing recovery.
+            std::fs::remove_dir(&failed_path).unwrap();
+            let report = run_async_persistence_side_effect_service_with_retirement(
+                &handle,
+                AsyncRuntimeSideEffectServiceConfig {
+                    max_polls: 2,
+                    drain_limit: 128,
+                    idle_interval: idle,
+                },
+                |_, _| false,
+                || true,
+                Some(&custody),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                (report.failed, report.completed, report.submitted_events),
+                (0, 2, 2)
+            );
+            assert!(failed_path.is_file());
+            assert!(
+                !handle
+                    .owns_transcript_claim_for_tests(rows, failed_path)
+                    .await
+                    .unwrap()
             );
             assert!(path.join("memory.sqlite").is_file());
             assert!(
                 !path.join("issues.sqlite").exists(),
-                "one drain must not issue the successor"
+                "the original phase must not issue its successor in the same poll"
             );
             handle.queue_runtime_side_effects(effects).await.unwrap();
         })

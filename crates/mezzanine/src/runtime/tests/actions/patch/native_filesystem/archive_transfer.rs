@@ -31,7 +31,11 @@ async fn prepared(
         fixture.service.persistence.enable_transcript_adapter();
     }
     let producer = NativeFilesystemProducer::new(fixture.queue());
-    let actor = ActorFixture::new(fixture);
+    let actor = if saved {
+        ActorFixture::with_startup_retention(fixture).await
+    } else {
+        ActorFixture::new(fixture)
+    };
     assert!(
         claim_and_start_native_filesystem_producer(actor.handle.clone(), &producer)
             .await
@@ -632,11 +636,13 @@ async fn native_filesystem_transfer_late_failed_backing_keeps_original_saved_tar
     let writer = crate::host::async_runtime::run_async_persistence_side_effect_service(
         &actor.handle,
         crate::host::async_runtime::AsyncRuntimeSideEffectServiceConfig {
-            max_polls: 2,
+            // Setup and the earlier append retire before the result append
+            // can be offered. They no longer share one ordered drain.
+            max_polls: 3,
             drain_limit: 64,
             idle_interval: std::time::Duration::from_millis(1),
         },
-        |polls, _| polls >= 2,
+        |_, _| false,
     )
     .await;
     match writer {

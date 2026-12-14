@@ -378,21 +378,33 @@ impl AsyncRuntimeSessionActor {
         &mut self,
         limit: usize,
         separate_bookkeeping: bool,
+        ordered_writer: bool,
     ) -> Result<Vec<super::routes::PersistenceAttempt>> {
         if limit == 0 {
             return Err(MezError::invalid_args(
                 "async runtime persistence side-effect drain limit must be greater than zero",
             ));
         }
-        let mut drained = self
-            .side_effect_routes
-            .drain_persistence_attempts(limit, separate_bookkeeping.then_some(&self.service));
+        let mut drained = self.side_effect_routes.drain_persistence_attempts(
+            limit,
+            separate_bookkeeping.then_some(&self.service),
+            ordered_writer,
+        );
         for (effect, _) in &mut drained {
             self.service
                 .refresh_retention_presentation_protection(effect);
         }
         self.record_side_effect_drain(drained.len())?;
         Ok(drained)
+    }
+
+    /// Offers one small append using the normal claim and refill machinery.
+    pub(super) fn drain_parallel_append(
+        &mut self,
+    ) -> Result<Vec<super::routes::PersistenceAttempt>> {
+        let attempt = self.side_effect_routes.drain_parallel_append();
+        self.record_side_effect_drain(usize::from(attempt.is_some()))?;
+        Ok(attempt.into_iter().collect())
     }
 
     /// Test-only observation of queued hooks, not a production execution offer.

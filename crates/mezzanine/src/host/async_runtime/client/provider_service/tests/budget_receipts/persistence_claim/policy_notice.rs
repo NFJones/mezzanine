@@ -37,6 +37,8 @@ async fn qualify(issue_phase: bool, newer_denial: bool) {
     let history = actor.retain_history_workers_for_tests();
     let control = async {
         let exercise = std::panic::AssertUnwindSafe(async {
+            crate::host::async_runtime::tests::actor_fixture::settle_startup_retention(&handle)
+                .await;
             let mut events = RuntimeEventBatch::new();
             events.push(RuntimeEvent::AgentProvider(AgentProviderEvent::Completed {
                 agent_id: AgentId::opaque(dispatch.turn.agent_id.clone()).unwrap(),
@@ -276,6 +278,8 @@ async fn budget_persistence_policy_notice_preserves_prior_claim_and_fences_sibli
     let history = actor.retain_history_workers_for_tests();
     let control = async {
         let exercise = std::panic::AssertUnwindSafe(async {
+            crate::host::async_runtime::tests::actor_fixture::settle_startup_retention(&handle)
+                .await;
             let turn = &dispatch.turn.turn_id;
             let mut events = RuntimeEventBatch::new();
             events.push(RuntimeEvent::AgentProvider(AgentProviderEvent::Completed {
@@ -416,7 +420,8 @@ async fn take_phase(
     Box<RuntimeAgentProviderPersistenceWork>,
     Vec<RuntimeSideEffect>,
 ) {
-    let mut effects = handle.drain_persistence_side_effects(128).await.unwrap();
+    let mut effects =
+        crate::host::async_runtime::tests::actor_fixture::drain_after_metadata(handle).await;
     let index = effects
         .iter()
         .position(|effect| {

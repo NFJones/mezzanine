@@ -216,6 +216,15 @@ done
             )
             .unwrap();
     }
+    prepare_budget_claim(service, agent, turn, limits).await
+}
+
+async fn prepare_budget_claim(
+    mut service: RuntimeSessionService,
+    agent: AgentId,
+    turn: String,
+    limits: BudgetLimits,
+) -> Prepared {
     let path = service
         .agent_transcript_store()
         .unwrap()
@@ -234,7 +243,12 @@ done
     let mut dispatch = service
         .claim_configured_agent_provider_task(&agent, &turn)
         .unwrap()
-        .unwrap();
+        .unwrap_or_else(|| {
+            panic!(
+                "budget fixture provider claim was not dispatched; retained refusal: {:?}",
+                service.provider_failure_cause_for_tests(&turn),
+            )
+        });
     service
         .record_claimed_agent_provider_task(&dispatch, 7, 30_000)
         .unwrap();

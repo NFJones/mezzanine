@@ -40,7 +40,7 @@ async fn parent_effects_survive_actual_producer_progress_and_checked_durable_tra
     fixture.service.persistence.enable_transcript_adapter();
     let attempt = fixture.queue();
     let producer = NativeFilesystemProducer::new(attempt.clone());
-    let actor = ActorFixture::new(fixture);
+    let actor = ActorFixture::with_startup_retention(fixture).await;
     assert!(
         claim_and_start_native_filesystem_producer(actor.handle.clone(), &producer)
             .await

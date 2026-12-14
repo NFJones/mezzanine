@@ -4,6 +4,7 @@
 //! and later issue writes remain actor-owned and fenced by separate leases.
 
 use super::super::*;
+use crate::host::async_runtime::AsyncRuntimeSessionHandle;
 
 /// Generation fencing must not renew the original persistence time allowance.
 #[tokio::test(flavor = "current_thread")]
@@ -121,6 +122,7 @@ async fn persistence_deadline_after_fork(delay_offer: bool, fault: DeadlineFixtu
         }
     });
     let client = tokio::spawn(async move {
+        super::super::actor_fixture::settle_startup_retention(&client_handle).await;
         client_handle
             .record_claimed_agent_provider_task_for_tests(task.turn_id.clone(), 1)
             .await
@@ -165,10 +167,8 @@ async fn persistence_deadline_after_fork(delay_offer: bool, fault: DeadlineFixtu
                 .as_millis(),
         )
         .unwrap();
-        let work = client_handle
-            .drain_persistence_side_effects(64)
+        let work = super::super::actor_fixture::drain_after_metadata(&client_handle)
             .await
-            .unwrap()
             .into_iter()
             .find_map(|effect| match effect {
                 RuntimeSideEffect::SettleAgentProviderPersistence { work } => Some(work),
@@ -512,11 +512,13 @@ async fn async_actor_maap_fork_history_lock_preserves_phase_order() {
                 .join(format!("{conversation}.lock")),
         )
         .unwrap();
-    rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
     let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
         .build()
         .unwrap();
     let client = async {
+        super::super::actor_fixture::settle_startup_retention(&handle).await;
+        super::super::actor_fixture::drain_after_metadata(&handle).await;
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
         handle
             .record_claimed_agent_provider_task_for_tests(task.turn_id.clone(), 1)
             .await
@@ -548,16 +550,18 @@ async fn async_actor_maap_fork_history_lock_preserves_phase_order() {
                 _ => None,
             })
             .expect("fork read needs its own lease");
-        let work = handle
-            .drain_persistence_side_effects(64)
+        // Completion may queue presentation writes ahead of the read. Settle
+        // them before holding the lock for the reader's contention check.
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::Unlock).unwrap();
+        let work = super::super::actor_fixture::drain_after_metadata(&handle)
             .await
-            .unwrap()
             .into_iter()
             .find_map(|effect| match effect {
                 RuntimeSideEffect::SettleAgentProviderPersistence { work } => Some(work),
                 _ => None,
             })
             .expect("completion must queue a fork-only phase");
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
         assert!(work.fork_read.is_some());
         let original_request = work.execution.request.clone();
         let original_response = work.execution.response.clone();
@@ -651,10 +655,8 @@ async fn async_actor_maap_fork_history_lock_preserves_phase_order() {
                 .is_empty(),
             "stale outcomes must not renew or cancel any settlement lease"
         );
-        let work = handle
-            .drain_persistence_side_effects(64)
+        let work = super::super::actor_fixture::drain_after_metadata(&handle)
             .await
-            .unwrap()
             .into_iter()
             .find_map(|effect| match effect {
                 RuntimeSideEffect::SettleAgentProviderPersistence { work } => Some(work),
@@ -725,14 +727,14 @@ async fn async_actor_maap_fork_history_lock_preserves_phase_order() {
 /// rows be admitted and terminal state settled. Duplicate outcomes are inert.
 #[tokio::test(flavor = "current_thread")]
 async fn async_actor_terminal_bookkeeping_lock_preserves_ownership() {
-    run_terminal_bookkeeping_lock(false, None, false).await;
+    run_terminal_bookkeeping_lock(false, None, false, None).await;
 }
 
 /// A direct append need not change the live shell's transcript count. Its
 /// route admission alone must invalidate an already returned lateral read.
 #[tokio::test(flavor = "current_thread")]
 async fn async_actor_terminal_bookkeeping_rejects_late_mutation() {
-    run_terminal_bookkeeping_lock(false, None, true).await;
+    run_terminal_bookkeeping_lock(false, None, true, None).await;
 }
 
 /// Expiring a bookkeeping lease while its archive stays locked must not send
@@ -740,20 +742,33 @@ async fn async_actor_terminal_bookkeeping_rejects_late_mutation() {
 /// The failed turn's chronology remains queued and late old outcomes are inert.
 #[tokio::test(flavor = "current_thread")]
 async fn async_actor_terminal_bookkeeping_timeout_does_not_read_archive() {
-    run_terminal_bookkeeping_lock(true, None, false).await;
+    run_terminal_bookkeeping_lock(true, None, false, None).await;
 }
 
 /// Stop must wake the ordered fallback even without a running timer service.
 #[tokio::test(flavor = "current_thread")]
 async fn supervised_terminal_bookkeeping_ordered_stop_interrupts_lock_wait() {
-    run_terminal_bookkeeping_lock(false, Some(false), false).await;
+    run_terminal_bookkeeping_lock(false, Some(false), false, None).await;
 }
 
 /// Stop cancels the independent reader's lock wait even while a publisher
 /// still keeps admission and the ordered writer alive.
 #[tokio::test(flavor = "current_thread")]
 async fn supervised_terminal_bookkeeping_reader_stop_interrupts_lock_wait() {
-    run_terminal_bookkeeping_lock(false, Some(true), false).await;
+    run_terminal_bookkeeping_lock(false, Some(true), false, None).await;
+}
+
+/// The standalone ordered writer must not wait for admission of an append
+/// behind a retention pass that only this writer can execute.
+#[tokio::test(flavor = "current_thread")]
+async fn ordered_terminal_bookkeeping_drains_conflicting_retention() {
+    run_terminal_bookkeeping_lock(false, None, false, Some(false)).await;
+}
+
+/// The supervised ordered fallback has the same adoption boundary.
+#[tokio::test(flavor = "current_thread")]
+async fn supervised_ordered_terminal_bookkeeping_drains_conflicting_retention() {
+    run_terminal_bookkeeping_lock(false, None, false, Some(true)).await;
 }
 
 /// The production reader bypasses a foreign write, but not the turn's own
@@ -828,6 +843,7 @@ async fn supervised_terminal_bookkeeping_with_held_write(dependent: bool, fail_p
         .build()
         .unwrap();
     let client = async {
+        super::super::actor_fixture::settle_startup_retention(&handle).await;
         let cid = if dependent {
             &conversation
         } else {
@@ -907,9 +923,9 @@ async fn supervised_terminal_bookkeeping_with_held_write(dependent: bool, fail_p
             tokio::task::spawn_blocking(move || entered.recv_timeout(Duration::from_secs(5)))
                 .await
                 .unwrap();
-        // The writer has already drained its batch, so the reader can't win
-        // the race by taking either descriptor before the writer sees it.
-        owner.request_stop();
+        // The writer already owns the held append before the reader starts.
+        // Exercise normal lease acquisition here; the explicit Stop fixtures
+        // separately require contended bookkeeping reads to cancel.
         start_reader.send(()).unwrap();
         writer_entered.unwrap();
         if fail_publication {
@@ -963,6 +979,30 @@ async fn supervised_terminal_bookkeeping_with_held_write(dependent: bool, fail_p
         let settled_while_held = tokio::time::timeout(Duration::from_secs(2), wait_for_turn())
             .await
             .is_ok();
+        if !dependent && !settled_while_held {
+            let mut running = Vec::new();
+            for task in &tasks {
+                running.push(handle.agent_turn_is_running(&task.turn_id).await.unwrap());
+            }
+            let queued = handle
+                .inspect_queued_persistence_for_tests(256)
+                .await
+                .unwrap();
+            let families: Vec<_> = queued
+                .iter()
+                .filter_map(|effect| match effect {
+                    RuntimeSideEffect::PersistPresentationEntries { .. } => Some("presentation"),
+                    RuntimeSideEffect::PersistAgentSessionMetadata { .. } => Some("metadata"),
+                    RuntimeSideEffect::PersistTranscriptEntries { .. } => Some("transcript"),
+                    RuntimeSideEffect::SettleAgentProviderPersistence { .. } => Some("bookkeeping"),
+                    _ => None,
+                })
+                .collect();
+            eprintln!(
+                "held writer: running={running:?}, reader completions={}, queued families={families:?}",
+                owner.independent_bookkeeping_count_for_tests()
+            );
+        }
         release.send(()).unwrap();
         let settled_after_release =
             tokio::time::timeout(Duration::from_secs(5), wait_for_turn()).await;
@@ -1000,11 +1040,70 @@ async fn supervised_terminal_bookkeeping_with_held_write(dependent: bool, fail_p
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Queues a history fence behind the checked read and drives the same writer
+/// through adoption, retirement of that fence, and physical append settlement.
+async fn exercise_ordered_bookkeeping_retention(
+    handle: &AsyncRuntimeSessionHandle,
+    store: &AgentTranscriptStore,
+    conversation: &str,
+    work: RuntimeSideEffect,
+    supervised: bool,
+) {
+    assert_eq!(
+        handle
+            .queue_runtime_side_effects(vec![
+                work,
+                RuntimeSideEffect::PersistSavedSessionRetention {
+                    store: store.clone(),
+                    now_unix_seconds: 2,
+                    protected_conversation_ids: Default::default(),
+                    schedule_next: false,
+                },
+            ])
+            .await
+            .unwrap(),
+        2
+    );
+    let report = tokio::time::timeout(Duration::from_secs(5), async {
+        if supervised {
+            let writer = crate::host::async_runtime::build_async_persistence_side_effect_service(
+                "ordered-bookkeeping-retention",
+                handle.clone(),
+                Default::default(),
+            )
+            .unwrap();
+            let owner = writer.persistence_retirement.as_ref().unwrap();
+            owner.start_ordered_only_for_tests().unwrap();
+            owner.retire().await
+        } else {
+            run_async_persistence_side_effect_service(handle, Default::default(), |_, _| true).await
+        }
+    })
+    .await
+    .expect("ordered writer must not wait on its own retention fence")
+    .unwrap();
+    assert_eq!(report.failed, 0);
+    let rows = store.inspect(conversation).unwrap();
+    assert_eq!(rows[0].content, "prior history");
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.role == mez_agent::TranscriptRole::Assistant
+                && row
+                    .content
+                    .lines()
+                    .any(|line| line == "Checked terminal answer."))
+            .count(),
+        1
+    );
+    assert!(store.pending_append_receipts().unwrap().is_empty());
+}
+
 /// Exercises normal acceptance and deadline containment against one held lock.
 async fn run_terminal_bookkeeping_lock(
     expire: bool,
     stop_reader: Option<bool>,
     late_mutation: bool,
+    retention_barrier: Option<bool>,
 ) {
     let root = std::env::temp_dir().join(format!(
         "mez-bookkeeping-lock-{}-{:?}",
@@ -1063,11 +1162,13 @@ async fn run_terminal_bookkeeping_lock(
                 .join(format!("{conversation}.lock")),
         )
         .unwrap();
-    rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
     let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
         .build()
         .unwrap();
     let client = async {
+        super::super::actor_fixture::settle_startup_retention(&handle).await;
+        super::super::actor_fixture::drain_after_metadata(&handle).await;
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
         handle
             .record_claimed_agent_provider_task_for_tests(task.turn_id.clone(), 1)
             .await
@@ -1088,17 +1189,34 @@ async fn run_terminal_bookkeeping_lock(
             1
         );
         assert!(handle.agent_turn_is_running(&task.turn_id).await.unwrap());
+        // Preserve the ingress check above and the actual lock-wait check
+        // below, but do not block the intervening presentation writes.
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::Unlock).unwrap();
+        let effects = super::super::actor_fixture::drain_after_metadata(&handle).await;
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, RuntimeSideEffect::PersistTranscriptEntries { .. }))
+        );
+        let work = effects
+            .into_iter()
+            .find(|effect| matches!(effect, RuntimeSideEffect::SettleAgentProviderPersistence { work } if work.bookkeeping_read.is_some()))
+            .expect("terminal completion must queue checked bookkeeping");
+        if let Some(supervised) = retention_barrier {
+            exercise_ordered_bookkeeping_retention(
+                &handle,
+                &store,
+                &conversation,
+                work,
+                supervised,
+            )
+            .await;
+            assert!(!handle.agent_turn_is_running(&task.turn_id).await.unwrap());
+            handle.shutdown().await.unwrap();
+            return;
+        }
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
         if let Some(independent) = stop_reader {
-            // Startup metadata also takes the archive lock. Give this fixture
-            // only the exact original settlement descriptor so the production
-            // service reaches the bookkeeping wait, not a checkpoint write.
-            let work = handle
-                .drain_persistence_side_effects(64)
-                .await
-                .unwrap()
-                .into_iter()
-                .find(|effect| matches!(effect, RuntimeSideEffect::SettleAgentProviderPersistence { work } if work.bookkeeping_read.is_some()))
-                .expect("terminal completion must queue checked bookkeeping");
             handle.queue_runtime_side_effects(vec![work]).await.unwrap();
             let contention = store.observe_fork_lock_contention_for_tests(&conversation);
             let writer = crate::host::async_runtime::build_async_persistence_side_effect_service(
@@ -1144,18 +1262,19 @@ async fn run_terminal_bookkeeping_lock(
             );
             return;
         }
+        let RuntimeSideEffect::SettleAgentProviderPersistence { work } = work else {
+            unreachable!("selected checked bookkeeping")
+        };
         let work = if late_mutation {
+            handle
+                .queue_runtime_side_effects(vec![
+                    RuntimeSideEffect::SettleAgentProviderPersistence { work },
+                ])
+                .await
+                .unwrap();
             handle.take_provider_bookkeeping().await.unwrap()
         } else {
-            let effects = handle.drain_persistence_side_effects(64).await.unwrap();
-            assert!(!effects.iter().any(|effect| matches!(
-                effect,
-                RuntimeSideEffect::PersistTranscriptEntries { .. }
-            )));
-            effects.into_iter().find_map(|effect| match effect {
-                RuntimeSideEffect::SettleAgentProviderPersistence { work } => Some(work),
-                _ => None,
-            })
+            Some(work)
         }
         .expect("terminal completion must queue checked bookkeeping");
         assert!(work.bookkeeping_read.is_some());
@@ -1247,10 +1366,8 @@ async fn run_terminal_bookkeeping_lock(
             );
             let rows = tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
-                    let rows = handle
-                        .drain_persistence_side_effects(64)
+                    let rows = super::super::actor_fixture::drain_after_metadata(&handle)
                         .await
-                        .unwrap()
                         .into_iter()
                         .filter_map(|effect| match effect {
                             RuntimeSideEffect::PersistTranscriptEntries {
@@ -1446,11 +1563,13 @@ async fn async_actor_interruption_bookkeeping_survives_locked_replacement() {
                 .join(format!("{original}.lock")),
         )
         .unwrap();
-    rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
     let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
         .build()
         .unwrap();
     let client = async {
+        super::super::actor_fixture::settle_startup_retention(&handle).await;
+        super::super::actor_fixture::drain_after_metadata(&handle).await;
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
         let stopped = tokio::time::timeout(
             Duration::from_secs(2),
             handle.execute_agent_shell_command(primary.clone(), "/stop".to_string()),
@@ -1474,10 +1593,8 @@ async fn async_actor_interruption_bookkeeping_survives_locked_replacement() {
         drop(lock);
         let rows = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                let rows = handle
-                    .drain_persistence_side_effects(64)
+                let rows = super::super::actor_fixture::drain_after_metadata(&handle)
                     .await
-                    .unwrap()
                     .into_iter()
                     .filter_map(|effect| match effect {
                         RuntimeSideEffect::PersistTranscriptEntries { batch: entries, .. } => {
@@ -1618,6 +1735,17 @@ async fn async_actor_persistence_validates_complete_action_frame_before_writes()
         let shutdown = handle.clone();
         let client_root = root.clone();
         let client = tokio::spawn(async move {
+            let startup = run_async_persistence_side_effect_service(
+                &handle,
+                AsyncRuntimeSideEffectServiceConfig {
+                    max_polls: 1,
+                    ..Default::default()
+                },
+                |_, _| false,
+            )
+            .await
+            .unwrap();
+            assert_eq!((startup.completed, startup.failed), (1, 0));
             handle
                 .record_claimed_agent_provider_task_for_tests(task.turn_id.clone(), 1)
                 .await
@@ -1633,10 +1761,8 @@ async fn async_actor_persistence_validates_complete_action_frame_before_writes()
                 handle.submit_runtime_events(batch).await.unwrap().applied,
                 1
             );
-            let mut work = handle
-                .drain_persistence_side_effects(64)
+            let mut work = super::super::actor_fixture::drain_after_metadata(&handle)
                 .await
-                .unwrap()
                 .into_iter()
                 .find_map(|effect| match effect {
                     RuntimeSideEffect::SettleAgentProviderPersistence { work } => Some(work),
@@ -1828,10 +1954,8 @@ async fn async_actor_persistence_validates_complete_action_frame_before_writes()
                             applied
                         );
                     }
-                    let next = handle
-                        .drain_persistence_side_effects(64)
+                    let next = super::super::actor_fixture::drain_after_metadata(&handle)
                         .await
-                        .unwrap()
                         .into_iter()
                         .find_map(|effect| match effect {
                             RuntimeSideEffect::SettleAgentProviderPersistence { work } => {

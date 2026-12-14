@@ -987,6 +987,16 @@ pub(super) fn runtime_show_metrics_display(service: &RuntimeSessionService) -> S
             metrics.side_effect_queue_depth
         ),
         format!(
+            "persistence_queue_head_state = {}",
+            metrics
+                .persistence_queue_head
+                .map_or("empty", |(_, state)| state)
+        ),
+        format!(
+            "persistence_queue_head_age_ms = {}",
+            metrics.persistence_queue_head.map_or(0, |(age, _)| age)
+        ),
+        format!(
             "side_effect_queue_high_water = {}",
             metrics.side_effect_queue_high_water
         ),

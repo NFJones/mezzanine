@@ -2092,7 +2092,14 @@ impl AgentTranscriptStore {
             }
             None => self.inspect_receipt_overlap_locked(conversation_id, entries)?,
         };
-        if !exact_overlap || entries.last().is_some_and(|entry| entry.sequence > count) {
+        if !exact_overlap {
+            // Settlement may follow a write whose callback was lost. This is
+            // a permanent conflict, not evidence of a fresh pre-RAW refusal.
+            return Err(TranscriptStoreError::conflict(
+                "transcript receipt conflicts with durable contents",
+            ));
+        }
+        if entries.last().is_some_and(|entry| entry.sequence > count) {
             return Err(TranscriptStoreError::invalid_state(if receipt_present {
                 "transcript receipt has uncommitted or conflicting rows"
             } else {

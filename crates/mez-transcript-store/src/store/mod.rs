@@ -1292,6 +1292,17 @@ impl AgentTranscriptStore {
         Arc::ptr_eq(&self.handle_identity, &other.handle_identity)
     }
 
+    /// Reports whether a conversation name can select a shared store directory
+    /// or a root-owned legacy TSV on a case-insensitive volume. This only
+    /// excludes candidates from parallel scheduling; it does not change lookup.
+    pub fn conversation_uses_shared_namespace(&self, conversation_id: &str) -> bool {
+        conversation_id.eq_ignore_ascii_case(super::archive::ARCHIVE_DIRECTORY_NAME)
+            || ROOT_CONTROL_TSV_FILE_NAMES.iter().any(|name| {
+                name.strip_suffix(".tsv")
+                    .is_some_and(|stem| stem.eq_ignore_ascii_case(conversation_id))
+            })
+    }
+
     /// Initializes and validates the rebuildable saved-conversation catalog.
     ///
     /// The first initialization imports existing filesystem metadata while
@@ -3248,9 +3259,20 @@ impl AgentTranscriptStore {
         &self,
         entries: &[AgentPresentationEntry],
     ) -> std::result::Result<usize, PresentationAppendFailure> {
+        self.append_presentation_many_guarded_async(entries, None)
+            .await
+    }
+
+    /// Holds the caller's physical witness until the blocking append returns.
+    pub async fn append_presentation_many_guarded_async(
+        &self,
+        entries: &[AgentPresentationEntry],
+        physical: Option<Arc<()>>,
+    ) -> std::result::Result<usize, PresentationAppendFailure> {
         let store = self.clone();
         let entries = entries.to_vec();
         tokio::task::spawn_blocking(move || {
+            let _physical = physical;
             let result = store.append_presentation_many_observed(&entries);
             #[cfg(any(test, feature = "test-support"))]
             if result.is_ok()
@@ -7587,13 +7609,17 @@ impl AgentTranscriptStore {
         const RETENTION_BATCH_LIMIT: usize = 256;
         const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
 
-        let _ = catalog::quarantine_unrestorable_legacy_subagents_at_retention(self)?;
+        let protected: BTreeSet<_> = protected_conversation_ids
+            .iter()
+            .map(|id| id.to_ascii_lowercase())
+            .collect();
+        let _ = catalog::quarantine_unrestorable_legacy_subagents_at_retention(self, &protected)?;
         let retention_seconds = self
             .saved_session_retention
             .retention_days
             .saturating_mul(SECONDS_PER_DAY);
         let cutoff_unix_seconds = now_unix_seconds.saturating_sub(retention_seconds);
-        let mut excluded = protected_conversation_ids.clone();
+        let mut excluded = protected.clone();
         let mut report = SavedSessionRetentionReport::default();
 
         loop {
@@ -7606,12 +7632,7 @@ impl AgentTranscriptStore {
             if candidates.is_empty() {
                 break;
             }
-            self.delete_retention_candidates(
-                candidates,
-                protected_conversation_ids,
-                &mut excluded,
-                &mut report,
-            )?;
+            self.delete_retention_candidates(candidates, &protected, &mut excluded, &mut report)?;
         }
 
         loop {
@@ -7629,12 +7650,7 @@ impl AgentTranscriptStore {
             if candidates.is_empty() {
                 break;
             }
-            self.delete_retention_candidates(
-                candidates,
-                protected_conversation_ids,
-                &mut excluded,
-                &mut report,
-            )?;
+            self.delete_retention_candidates(candidates, &protected, &mut excluded, &mut report)?;
         }
         Ok(report)
     }
@@ -7649,10 +7665,13 @@ impl AgentTranscriptStore {
     ) -> Result<()> {
         for conversation_id in candidates {
             excluded.insert(conversation_id.clone());
+            // Lock acquisition itself can recover earlier mutations.
+            if protected_conversation_ids.contains(&conversation_id.to_ascii_lowercase()) {
+                continue;
+            }
             let deletion = (|| {
                 let _conversation_lock = self.acquire_conversation_lock(&conversation_id)?;
-                if protected_conversation_ids.contains(&conversation_id)
-                    || self.startup_refusal_is_retained(&conversation_id)?
+                if self.startup_refusal_is_retained(&conversation_id)?
                     || self.has_unsettled_append_receipts_locked(
                         &conversation_id,
                         &_conversation_lock,

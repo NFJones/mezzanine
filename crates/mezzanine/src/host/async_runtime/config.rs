@@ -334,11 +334,15 @@ pub enum AsyncRuntimeLatencyPhase {
     PromptOverlayWorker,
     /// Actor application of an overlay outcome, including freshness and submit checks.
     PromptOverlayApply,
+    /// Receipt admission dispatch through completion of its dependency waits.
+    TranscriptReceiptDependencyWait,
+    /// Receipt admission blocking-pool submission through worker join.
+    TranscriptReceiptBlocking,
 }
 
 impl AsyncRuntimeLatencyPhase {
     /// Every phase in stable diagnostics order.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 17] = [
         Self::EventBatchApply,
         Self::EventReconciliation,
         Self::RenderComposition,
@@ -354,6 +358,8 @@ impl AsyncRuntimeLatencyPhase {
         Self::PromptHistoryApply,
         Self::PromptOverlayWorker,
         Self::PromptOverlayApply,
+        Self::TranscriptReceiptDependencyWait,
+        Self::TranscriptReceiptBlocking,
     ];
 
     /// Returns this fixed phase index without allocating a label.
@@ -379,6 +385,8 @@ impl AsyncRuntimeLatencyPhase {
             Self::PromptHistoryApply => "prompt_history_apply_ms",
             Self::PromptOverlayWorker => "prompt_overlay_worker_ms",
             Self::PromptOverlayApply => "prompt_overlay_apply_ms",
+            Self::TranscriptReceiptDependencyWait => "transcript_receipt_dependency_wait_ms",
+            Self::TranscriptReceiptBlocking => "transcript_receipt_blocking_ms",
         }
     }
 }
@@ -467,6 +475,8 @@ pub struct AsyncRuntimeActorMetrics {
     pub runtime_timer_events_ignored: u64,
     /// Current side-effect queue depth.
     pub side_effect_queue_depth: usize,
+    /// Age in milliseconds and content-free receipt state of the ordered persistence head.
+    pub persistence_queue_head: Option<(u64, &'static str)>,
     /// Maximum side-effect queue depth observed since actor startup.
     pub side_effect_queue_high_water: usize,
     /// Histogram of sampled side-effect queue depths.
@@ -962,7 +972,20 @@ pub struct AsyncRuntimeSessionActor {
     pub(super) refused_dispatch_sources: std::collections::BTreeSet<super::actor::SourceDispatch>,
     /// Rotates service, provider, synchronized-output and retry-timer priority.
     pub(super) source_refill_cursor: u8,
-    /// Completion of the preceding off-actor receipt write, preserving actor enqueue order.
+    /// Physical receipt dependencies, independent of producer reply delivery.
+    pub(super) transcript_receipt_frontier: super::actor::receipt_frontier::ReceiptFrontier,
+    /// Unissued admissions retain their original proposals and producer replies.
+    pub(super) deferred_transcript_receipts: std::collections::BTreeMap<
+        u64,
+        (
+            RuntimeSideEffect,
+            super::actor_types::TranscriptReceiptReply,
+        ),
+    >,
+    /// Live ordinary receipt descriptors are charged from admission through writer settlement.
+    pub(super) transcript_receipt_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    /// Synthetic predecessor used by directly driven callback tests.
+    #[cfg(test)]
     pub(super) transcript_receipt_predecessor: Option<tokio::sync::oneshot::Receiver<()>>,
     /// Original admission tasks, retained until reaped or joined on orderly exit.
     pub(super) transcript_receipt_workers: Vec<tokio::task::JoinHandle<()>>,
@@ -1738,6 +1761,7 @@ mod tests {
         AsyncRuntimeQueuedRequest {
             envelope: AsyncRuntimeRequestEnvelope::new(AsyncRuntimeRequest::SubmitRuntimeEvents {
                 batch,
+                release_reader_on_history_fence: false,
                 reply,
             }),
             _admission_permit: std::sync::Arc::new(tokio::sync::Semaphore::new(1))

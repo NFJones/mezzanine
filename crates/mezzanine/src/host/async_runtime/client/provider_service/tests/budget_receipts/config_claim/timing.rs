@@ -44,6 +44,10 @@ async fn actor_hold_and_active_expiry(held: bool) {
     let control = async {
         let mut clock_paused = false;
         let exercise = std::panic::AssertUnwindSafe(async {
+            use crate::host::async_runtime::tests::actor_fixture::{
+                drain_after_metadata, settle_startup_retention,
+            };
+            settle_startup_retention(&handle).await;
             let mut events = RuntimeEventBatch::new();
             events.push(RuntimeEvent::AgentProvider(AgentProviderEvent::Completed {
                 agent_id: AgentId::opaque(dispatch.turn.agent_id.clone()).unwrap(),
@@ -55,7 +59,7 @@ async fn actor_hold_and_active_expiry(held: bool) {
                 handle.submit_runtime_events(events).await.unwrap().applied,
                 1
             );
-            let mut effects = handle.drain_persistence_side_effects(128).await.unwrap();
+            let mut effects = drain_after_metadata(&handle).await;
             let index = effects
                 .iter()
                 .position(|effect| {
@@ -165,7 +169,7 @@ async fn actor_hold_and_active_expiry(held: bool) {
             let first_generation = first.generation;
             assert_eq!(phase.execute(&handle, first).await.unwrap().failed, 0);
             let after_release = tokio::time::Instant::now();
-            let mut following = handle.drain_persistence_side_effects(128).await.unwrap();
+            let mut following = drain_after_metadata(&handle).await;
             let index = following
                 .iter()
                 .position(|effect| {

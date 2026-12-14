@@ -7,6 +7,7 @@
 //! admission worker before storage cleanup, not final transcript persistence.
 
 use super::super::*;
+use super::replay_epoch_publication::settle_receipt_prerequisite_writes;
 
 /// Owns generated stores until after the directly driven actor is dropped.
 struct FixtureRoot(std::path::PathBuf);
@@ -784,6 +785,241 @@ pub(super) async fn next_completion(actor: &mut AsyncRuntimeSessionActor) -> Asy
     .unwrap()
 }
 
+/// A receipt worker's closed signal must not authorize admission in its lane.
+/// Exercise the real dependent workers, including a successor to a refusal.
+#[tokio::test(flavor = "current_thread")]
+async fn receipt_admission_keeps_missing_predecessor_fenced() {
+    use crate::storage::transcript::{AgentTranscriptStore, TranscriptAppendBatch};
+    use mez_agent::transcript::{TranscriptEntry, TranscriptRole};
+
+    let root = FixtureRoot(std::env::temp_dir().join(format!(
+        "mez-receipt-predecessor-{:032x}",
+        rand::random::<u128>()
+    )));
+    let store = AgentTranscriptStore::new(&root.0);
+    let effect = |conversation: &str| RuntimeSideEffect::PersistTranscriptEntries {
+        store: store.clone(),
+        path: store.transcript_path(conversation).unwrap(),
+        batch: TranscriptAppendBatch::owned_rows(vec![TranscriptEntry {
+            conversation_id: conversation.into(),
+            sequence: 1,
+            created_at_unix_seconds: 1,
+            role: TranscriptRole::User,
+            turn_id: "turn-original".into(),
+            agent_id: "agent-%1".into(),
+            pane_id: "%1".into(),
+            content: "generated receipt".into(),
+        }])
+        .unwrap(),
+    };
+    let service = crate::test_support::runtime::RuntimeServiceFixture::new().build();
+    let (_handle, mut actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+    let (_, predecessor) = actor
+        .transcript_receipt_frontier
+        .admit(&[(0, effect("missing-predecessor"))]);
+    drop(predecessor);
+
+    for (conversation, expected) in [
+        ("missing-predecessor", false),
+        ("missing-predecessor", false),
+        ("independent-receipt", true),
+    ] {
+        let previous_id = actor.side_effect_routes.next_transcript_claim_id();
+        actor
+            .side_effect_routes
+            .push_persistence(effect(conversation));
+        assert!(
+            actor
+                .start_transcript_receipt_admission(previous_id, TranscriptReceiptReply::Startup)
+                .is_none()
+        );
+        let completion = next_completion(&mut actor).await;
+        let AsyncRuntimeRequest::CompleteTranscriptReceipts { results, .. } = &completion else {
+            panic!("expected receipt worker completion");
+        };
+        let [(id, result)] = results.as_slice() else {
+            panic!("expected exactly one receipt result");
+        };
+        assert_eq!(*id, actor.side_effect_routes.next_transcript_claim_id());
+        assert_eq!(result.is_ok(), expected, "{result:?}");
+        Box::pin(actor.handle_request(completion)).await;
+    }
+    actor.join_transcript_receipt_workers(true).await;
+    let pending = store.pending_append_receipts().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0][0].conversation_id, "independent-receipt");
+}
+
+/// Split workers must account for their own claim, not another member of the
+/// same producer group, and report one reply only after both results arrive.
+#[tokio::test(flavor = "current_thread")]
+async fn mixed_receipt_admission_rejects_cross_claim_and_duplicate_callbacks() {
+    use crate::storage::transcript::{AgentTranscriptStore, TranscriptAppendBatch};
+    use mez_agent::transcript::{TranscriptEntry, TranscriptRole};
+
+    let root = FixtureRoot(
+        std::env::temp_dir().join(format!("mez-receipt-group-{:032x}", rand::random::<u128>())),
+    );
+    std::fs::create_dir(&root.0).unwrap();
+    let store = AgentTranscriptStore::new(&root.0);
+    let service = crate::test_support::runtime::RuntimeServiceFixture::new().build();
+    let (_handle, mut actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+    let effects = ["group-a", "group-b"]
+        .into_iter()
+        .map(|conversation| RuntimeSideEffect::PersistTranscriptEntries {
+            store: store.clone(),
+            path: store.transcript_path(conversation).unwrap(),
+            batch: TranscriptAppendBatch::owned_rows(vec![TranscriptEntry {
+                conversation_id: conversation.into(),
+                sequence: 1,
+                created_at_unix_seconds: 1,
+                role: TranscriptRole::User,
+                turn_id: "turn-original".into(),
+                agent_id: "agent-%1".into(),
+                pane_id: "%1".into(),
+                content: "generated receipt".into(),
+            }])
+            .unwrap(),
+        })
+        .collect();
+    let (send, mut receive) = tokio::sync::oneshot::channel();
+    Box::pin(
+        actor.handle_request(AsyncRuntimeRequest::QueueRuntimeSideEffects {
+            side_effects: effects,
+            reply: send,
+        }),
+    )
+    .await;
+
+    let first = next_completion(&mut actor).await;
+    let second = next_completion(&mut actor).await;
+    let AsyncRuntimeRequest::CompleteTranscriptReceipts {
+        results,
+        dispatch,
+        reply: TranscriptReceiptReply::Group(group),
+        ..
+    } = &first
+    else {
+        panic!("expected split receipt completion");
+    };
+    let [(first_id, Ok(Some(receipt)))] = results.as_slice() else {
+        panic!("expected one successful receipt");
+    };
+    let AsyncRuntimeRequest::CompleteTranscriptReceipts { results, .. } = &second else {
+        panic!("expected sibling receipt completion");
+    };
+    let [(second_id, Ok(Some(_)))] = results.as_slice() else {
+        panic!("expected one successful sibling receipt");
+    };
+    assert_ne!(first_id, second_id);
+    let from_first_worker = |id| AsyncRuntimeRequest::CompleteTranscriptReceipts {
+        results: vec![(id, Ok(Some(receipt.clone())))],
+        dispatch: dispatch.clone(),
+        elapsed_ms: None,
+        reply: TranscriptReceiptReply::Group(group.clone()),
+    };
+    let duplicate = from_first_worker(*first_id);
+    Box::pin(actor.handle_request(from_first_worker(*second_id))).await;
+    assert_eq!(group.lock().unwrap().remaining.len(), 2);
+    Box::pin(actor.handle_request(first)).await;
+    Box::pin(actor.handle_request(duplicate)).await;
+    assert!(matches!(
+        receive.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    Box::pin(actor.handle_request(second)).await;
+    assert_eq!(receive.try_recv().unwrap().unwrap(), 2);
+    actor.join_transcript_receipt_workers(true).await;
+    assert_eq!(store.pending_append_receipts().unwrap().len(), 2);
+}
+
+/// Receipt refusal order is submission order, not worker completion order.
+#[tokio::test(flavor = "current_thread")]
+async fn mixed_receipt_admission_reports_first_refusal_after_all_results() {
+    use crate::storage::transcript::{AgentTranscriptStore, TranscriptAppendBatch};
+    use mez_agent::transcript::{TranscriptEntry, TranscriptRole};
+
+    let root = FixtureRoot(std::env::temp_dir().join(format!(
+        "mez-receipt-group-refusal-{:032x}",
+        rand::random::<u128>()
+    )));
+    std::fs::create_dir(&root.0).unwrap();
+    let store = AgentTranscriptStore::new(&root.0);
+    let original = TranscriptEntry {
+        conversation_id: "group-first".into(),
+        sequence: 1,
+        created_at_unix_seconds: 1,
+        role: TranscriptRole::User,
+        turn_id: "turn-original".into(),
+        agent_id: "agent-%1".into(),
+        pane_id: "%1".into(),
+        content: "durable row".into(),
+    };
+    store.append_many(std::slice::from_ref(&original)).unwrap();
+    // The second lane has a different cause: its conversation directory is
+    // an ordinary file, so it must refuse before it can open the destination.
+    std::fs::write(root.0.join("group-second"), b"not a directory").unwrap();
+    let side_effects = [
+        TranscriptEntry {
+            created_at_unix_seconds: 2,
+            ..original.clone()
+        },
+        TranscriptEntry {
+            conversation_id: "group-second".into(),
+            ..original.clone()
+        },
+    ]
+    .into_iter()
+    .map(|row| RuntimeSideEffect::PersistTranscriptEntries {
+        store: store.clone(),
+        path: store.transcript_path(&row.conversation_id).unwrap(),
+        batch: TranscriptAppendBatch::owned_rows(vec![row]).unwrap(),
+    })
+    .collect();
+    let service = crate::test_support::runtime::RuntimeServiceFixture::new().build();
+    let (_handle, mut actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+    let (reply, mut receive) = tokio::sync::oneshot::channel();
+    Box::pin(
+        actor.handle_request(AsyncRuntimeRequest::QueueRuntimeSideEffects {
+            side_effects,
+            reply,
+        }),
+    )
+    .await;
+
+    let mut completions = Vec::new();
+    for _ in 0..2 {
+        let completion = next_completion(&mut actor).await;
+        let AsyncRuntimeRequest::CompleteTranscriptReceipts { results, .. } = &completion else {
+            panic!("expected a split receipt completion");
+        };
+        let [(id, Err(error))] = results.as_slice() else {
+            panic!("expected a real store refusal");
+        };
+        completions.push((*id, error.clone(), completion));
+    }
+    completions.sort_unstable_by_key(|(id, ..)| *id);
+    let (_, later_error, later) = completions.pop().unwrap();
+    let (_, earlier_error, earlier) = completions.pop().unwrap();
+    assert!(earlier_error.is_verified_transcript_receipt_overlap_mismatch());
+    assert_ne!(later_error.message(), earlier_error.message());
+    Box::pin(actor.handle_request(later)).await;
+    assert!(matches!(
+        receive.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    Box::pin(actor.handle_request(earlier)).await;
+    let error = receive.try_recv().unwrap().unwrap_err();
+    assert_eq!(error.message(), earlier_error.message());
+    assert!(error.is_verified_transcript_receipt_overlap_mismatch());
+    actor.join_transcript_receipt_workers(true).await;
+    assert!(store.pending_append_receipts().unwrap().is_empty());
+    assert_eq!(
+        store.inspect(&original.conversation_id).unwrap(),
+        [original]
+    );
+}
+
 /// A real fresh receipt refusal retains typed evidence after dispatch validation,
 /// without publishing a receipt or releasing the original writer fence.
 #[tokio::test(flavor = "current_thread")]
@@ -863,6 +1099,7 @@ async fn fresh_receipt_overlap_reports_only_authenticated_worker_evidence() {
         actor.handle_request(AsyncRuntimeRequest::CompleteTranscriptReceipts {
             results: results.clone(),
             dispatch: Some(Arc::new(())),
+            elapsed_ms: Some((1, 1)),
             reply: TranscriptReceiptReply::Startup,
         }),
     )
@@ -881,7 +1118,17 @@ async fn fresh_receipt_overlap_reports_only_authenticated_worker_evidence() {
         })]
     );
 
+    let phases = [
+        crate::host::async_runtime::AsyncRuntimeLatencyPhase::TranscriptReceiptDependencyWait,
+        crate::host::async_runtime::AsyncRuntimeLatencyPhase::TranscriptReceiptBlocking,
+    ];
+    for phase in phases {
+        assert_eq!(actor.metrics.phase_latency(phase).observations, 0);
+    }
     Box::pin(actor.handle_request(completion)).await;
+    for phase in phases {
+        assert_eq!(actor.metrics.phase_latency(phase).observations, 1);
+    }
     assert_eq!(
         actor
             .side_effect_routes
@@ -959,6 +1206,7 @@ async fn qualify_independent_receipt_failure() {
     let exercise = std::panic::AssertUnwindSafe(tokio::time::timeout(
         std::time::Duration::from_secs(12),
         Box::pin(async {
+            settle_receipt_prerequisite_writes(&mut actor, &turn.conversation_id).await;
             let outcome = execute_counted_fixture_call(dispatch).await;
             let result = outcome.result.as_ref().unwrap().clone();
             assert_eq!(result.status, mez_agent::ActionStatus::Succeeded);
@@ -1197,6 +1445,7 @@ async fn mcp_receipt_case(rebind: bool, fault: McpAppendFault) {
     let (handle, mut actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
     let history_workers = (fault == McpAppendFault::ReopenBeforeWrite)
         .then(|| actor.retain_history_workers_for_tests());
+    settle_receipt_prerequisite_writes(&mut actor, cid).await;
     let (reply, completed) = tokio::sync::oneshot::channel();
     Box::pin(
         actor
@@ -1238,6 +1487,7 @@ async fn mcp_receipt_case(rebind: bool, fault: McpAppendFault) {
     fs::create_dir(&staging).unwrap();
     release.send(()).unwrap();
 
+    settle_receipt_prerequisite_writes(&mut actor, cid).await;
     let failed = next_completion(&mut actor).await;
     let AsyncRuntimeRequest::CompleteTranscriptReceipts { results, .. } = &failed else {
         panic!("expected checked bookkeeping receipt completion");
@@ -1376,7 +1626,7 @@ async fn mcp_receipt_case(rebind: bool, fault: McpAppendFault) {
     let synced = next_completion(&mut actor).await;
     assert!(
         matches!(&synced, AsyncRuntimeRequest::CompleteTranscriptReceipts { results, .. }
-        if matches!(results.as_slice(), [(recovered_id, Ok(()))] if *recovered_id == id))
+        if matches!(results.as_slice(), [(recovered_id, Ok(Some(_)))] if *recovered_id == id))
     );
     assert!(receipt.is_file());
     let mut admitted = store.pending_append_receipts().unwrap();
@@ -1782,7 +2032,8 @@ async fn accepted_bookkeeping_completion_recovers_released_provider() {
         actor.handle_request(AsyncRuntimeRequest::CompleteBookkeepingCandidate { work, history }),
     )
     .await;
-    assert!(actor.transcript_receipt_predecessor.is_some());
+    assert!(actor.side_effect_routes.has_held_transcript_receipts());
+    settle_receipt_prerequisite_writes(&mut actor, &turn.conversation_id).await;
     let completion = next_completion(&mut actor).await;
     assert!(
         matches!(&completion, AsyncRuntimeRequest::CompleteTranscriptReceipts { results, .. } if !results.is_empty() && results.iter().all(|(_, result)| result.is_ok()))
@@ -1841,6 +2092,7 @@ async fn accepted_bookkeeping_completion_preserves_service_sources() {
     let mut candidates = actor.service.claim_bookkeeping_candidates();
     assert_eq!(candidates.len(), 1);
     let work = candidates.remove(0);
+    let conversation = work.candidate.turn.conversation_id.clone();
     let history = work.execute();
     assert!(history.is_ok());
     actor
@@ -1853,7 +2105,8 @@ async fn accepted_bookkeeping_completion_preserves_service_sources() {
         actor.handle_request(AsyncRuntimeRequest::CompleteBookkeepingCandidate { work, history }),
     )
     .await;
-    assert!(actor.transcript_receipt_predecessor.is_some());
+    assert!(actor.side_effect_routes.has_held_transcript_receipts());
+    settle_receipt_prerequisite_writes(&mut actor, &conversation).await;
     let completion = next_completion(&mut actor).await;
     assert!(
         matches!(&completion, AsyncRuntimeRequest::CompleteTranscriptReceipts { results, .. } if !results.is_empty() && results.iter().all(|(_, result)| result.is_ok()))

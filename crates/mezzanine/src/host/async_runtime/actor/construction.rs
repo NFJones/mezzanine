@@ -339,6 +339,12 @@ impl AsyncRuntimeSessionActor {
             budget_preparations: Default::default(),
             refused_dispatch_sources: Default::default(),
             source_refill_cursor: 0,
+            transcript_receipt_frontier: Default::default(),
+            deferred_transcript_receipts: Default::default(),
+            transcript_receipt_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                super::receipt_frontier::MAX_LIVE_RECEIPTS,
+            )),
+            #[cfg(test)]
             transcript_receipt_predecessor: None,
             transcript_receipt_workers: Vec::new(),
             transcript_receipt_join_error: None,
@@ -605,6 +611,13 @@ impl AsyncRuntimeSessionActor {
         {
             self.message_state.shutdown_result = Some(Err(error));
         }
+        if !self.deferred_transcript_receipts.is_empty()
+            && !matches!(self.message_state.shutdown_result, Some(Err(_)))
+        {
+            self.message_state.shutdown_result = Some(Err(crate::MezError::invalid_state(
+                "actor exited with transcript receipts still awaiting ordered persistence",
+            )));
+        }
 
         AsyncRuntimeActorExit {
             shutdown_result: self.message_state.shutdown_result.take(),
@@ -696,6 +709,7 @@ impl AsyncRuntimeSessionActor {
             .side_effects
             .len()
             .saturating_add(self.side_effect_routes.len());
+        metrics.persistence_queue_head = self.side_effect_routes.persistence_queue_head();
         metrics
     }
     /// Copies the current actor metrics snapshot into runtime service state.

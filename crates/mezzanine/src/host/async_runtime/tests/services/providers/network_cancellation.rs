@@ -98,8 +98,11 @@ async fn async_approved_network_stop_drops_held_ingress_and_real_body() {
                 .or_else(|| ingress.maintenance_requests.pop_front())
                 .unwrap()
         };
-        let crate::host::async_runtime::AsyncRuntimeRequest::SubmitRuntimeEvents { batch, reply } =
-            queued.envelope.request
+        let crate::host::async_runtime::AsyncRuntimeRequest::SubmitRuntimeEvents {
+            batch,
+            reply,
+            ..
+        } = queued.envelope.request
         else {
             panic!("held ingress must be the worker's provisional event");
         };

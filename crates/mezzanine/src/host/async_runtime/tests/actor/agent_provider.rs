@@ -567,6 +567,7 @@ async fn actor_provider_completion_case(
         .build()
         .unwrap();
     let claimless_client = async {
+        super::super::actor_fixture::settle_startup_retention(&claimless_handle).await;
         let mut batch = RuntimeEventBatch::new();
         batch.push(RuntimeEvent::AgentProvider(AgentProviderEvent::Completed {
             agent_id: AgentId::opaque(task.agent_id.clone()).unwrap(),
@@ -700,29 +701,23 @@ async fn actor_provider_completion_case(
         assert_eq!(report.accepted, 1);
         assert_eq!(report.applied, 1);
         assert!(report.side_effects >= 1);
-        let effects = handle.drain_persistence_side_effects(128).await.unwrap();
-        for effect in &effects {
-            if let RuntimeSideEffect::SettleAgentProviderPersistence { work } = effect {
-                let work = work.clone();
-                let outcome = tokio::task::spawn_blocking(move || {
-                    crate::runtime::execute_agent_provider_persistence_work(*work)
-                })
-                .await
-                .unwrap()
-                .unwrap();
-                let mut settled = RuntimeEventBatch::new();
-                settled.push(RuntimeEvent::AgentProvider(
-                    AgentProviderEvent::PersistenceSettled {
-                        outcome: Box::new(outcome),
-                    },
-                ));
-                assert_eq!(
-                    handle.submit_runtime_events(settled).await.unwrap().applied,
-                    1
-                );
-            }
-        }
-        let sources = effects
+        let queued = handle
+            .inspect_queued_persistence_for_tests(128)
+            .await
+            .unwrap();
+        let settled = run_async_persistence_side_effect_service(
+            &handle,
+            AsyncRuntimeSideEffectServiceConfig {
+                max_polls: 16,
+                idle_interval: Duration::from_millis(1),
+                ..Default::default()
+            },
+            |_, _| false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(settled.failed, 0);
+        let sources = queued
             .into_iter()
             .filter_map(|effect| match effect {
                 RuntimeSideEffect::PersistPresentationEntries { entries, .. } => Some(entries),
@@ -1424,14 +1419,16 @@ async fn async_actor_defers_agent_transcript_entries_to_persistence_worker() {
             "no append is admitted before the checked bookkeeping read"
         );
 
+        // Single-claim offers and receipt enrollment can take separate polls.
+        // Exercise the final drain rather than assuming a fixed batch layout.
         let persistence = run_async_persistence_side_effect_service(
             &handle,
             AsyncRuntimeSideEffectServiceConfig {
-                max_polls: 4,
+                max_polls: 128,
                 drain_limit: 8,
                 idle_interval: Duration::from_millis(1),
             },
-            |polls, _| polls >= 4,
+            |_, _| true,
         )
         .await
         .unwrap();
@@ -1495,11 +1492,25 @@ async fn async_actor_defers_agent_prompt_history_to_persistence_worker() {
         .prompt_history_file(&conversation_id)
         .unwrap();
     let mezzanine_session_id = service.session().id.as_str().to_string();
+    transcript_store.initialize(1).unwrap();
     let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
         .build()
         .unwrap();
 
     let client = async {
+        // Startup retention owns an exact writer occurrence. Settle it before
+        // inspecting the later prompt effects through the compatibility drain.
+        let startup = run_async_persistence_side_effect_service(
+            &handle,
+            AsyncRuntimeSideEffectServiceConfig {
+                max_polls: 1,
+                ..Default::default()
+            },
+            |_, _| false,
+        )
+        .await
+        .unwrap();
+        assert_eq!((startup.completed, startup.failed), (1, 0));
         let response = handle
             .execute_agent_shell_command(primary.clone(), "remember this prompt".to_string())
             .await
@@ -1519,7 +1530,10 @@ async fn async_actor_defers_agent_prompt_history_to_persistence_worker() {
             .unwrap();
         assert!(steering.contains("injected_user_input"), "{steering}");
 
-        let pending = handle.drain_persistence_side_effects(16).await.unwrap();
+        let pending = handle
+            .inspect_queued_persistence_for_tests(16)
+            .await
+            .unwrap();
         assert!(
             pending.iter().all(|effect| match effect {
                 RuntimeSideEffect::PersistPresentationEntries { entries, .. } =>
@@ -1558,22 +1572,23 @@ async fn async_actor_defers_agent_prompt_history_to_persistence_worker() {
             metadata_position > last_prompt_history_position,
             "the coalesced metadata checkpoint must follow every accepted prompt-history write: {pending:?}"
         );
-        handle.queue_runtime_side_effects(pending).await.unwrap();
         transcript_store.fail_next_agent_session_metadata_write();
 
         let persistence = run_async_persistence_side_effect_service(
             &handle,
             AsyncRuntimeSideEffectServiceConfig {
-                max_polls: 2,
+                // Each presentation group, checkpoint, and checkpoint retry
+                // now ends its own writer offer.
+                max_polls: 8,
                 drain_limit: 8,
                 idle_interval: Duration::from_millis(1),
             },
-            |polls, _| polls >= 2,
+            |_, _| false,
         )
         .await
         .unwrap();
-        assert_eq!(persistence.drained, 8);
-        assert_eq!(persistence.completed, 6);
+        assert_eq!(startup.drained + persistence.drained, 8);
+        assert_eq!(startup.completed + persistence.completed, 6);
         assert_eq!(persistence.failed, 1);
         assert!(persistence.bytes_written > 0);
 

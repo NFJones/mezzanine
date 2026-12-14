@@ -88,7 +88,7 @@ use mez_terminal::TerminalStyleSpan;
 /// The function keeps parsing, state changes, and error propagation in
 /// the owning module so callers receive typed results instead of relying
 /// on duplicated control-flow logic.
-mod actor_fixture;
+pub(super) mod actor_fixture;
 pub(super) mod fixtures;
 mod native_fixture;
 

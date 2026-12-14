@@ -26,6 +26,7 @@ pub(super) async fn checked(
                 .await
                 .unwrap()
             {
+                settle_archive_presentation_prefix(actor).await;
                 return source;
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -33,6 +34,43 @@ pub(super) async fn checked(
     })
     .await
     .unwrap()
+}
+
+/// Settles only presentation predecessors, leaving the archive append for its test.
+async fn settle_archive_presentation_prefix(actor: &ActorFixture) {
+    use crate::runtime::RuntimeSideEffect;
+
+    loop {
+        let head = actor
+            .handle
+            .inspect_queued_persistence_for_tests(1)
+            .await
+            .unwrap();
+        match head.as_slice() {
+            [RuntimeSideEffect::PersistPresentationEntries { .. }] => {
+                let report = run_async_persistence_side_effect_service(
+                    &actor.handle,
+                    AsyncRuntimeSideEffectServiceConfig {
+                        max_polls: 1,
+                        drain_limit: 1,
+                        ..Default::default()
+                    },
+                    |_, _| false,
+                )
+                .await
+                .unwrap();
+                assert_eq!((report.drained, report.completed, report.failed), (1, 1, 0));
+            }
+            [RuntimeSideEffect::PersistTranscriptEntries { .. }] => {
+                match actor.handle.metrics().await.unwrap().persistence_queue_head {
+                    Some((_, "receipt_pending")) => tokio::task::yield_now().await,
+                    Some((_, "queued")) => return,
+                    state => panic!("original archive receipt not ready: {state:?}"),
+                }
+            }
+            _ => return,
+        }
+    }
 }
 
 /// Drives the real durable journal/append/settle lane before physical verification.
@@ -68,6 +106,7 @@ async fn write_archive_with_lost_callback(
         },
         WithheldPersistenceAck::Transcript,
         send,
+        |_, _| false,
     )
     .await
     .unwrap();
@@ -94,7 +133,7 @@ async fn native_filesystem_physical_archive_requires_real_writer_and_root_join()
     fixture.service.persistence.enable_transcript_adapter();
     let attempt = fixture.queue();
     let producer = NativeFilesystemProducer::new(attempt.clone());
-    let actor = ActorFixture::new(fixture);
+    let actor = ActorFixture::with_startup_retention(fixture).await;
     assert!(
         claim_and_start_native_filesystem_producer(actor.handle.clone(), &producer)
             .await
@@ -337,7 +376,7 @@ async fn native_filesystem_physical_archive_mismatch_is_retained_locally() {
     fixture.service.persistence.enable_transcript_adapter();
     let attempt = fixture.queue();
     let producer = NativeFilesystemProducer::new(attempt.clone());
-    let actor = ActorFixture::new(fixture);
+    let actor = ActorFixture::with_startup_retention(fixture).await;
     assert!(
         claim_and_start_native_filesystem_producer(actor.handle.clone(), &producer)
             .await
@@ -424,7 +463,7 @@ async fn native_filesystem_writer_exhaustion_preserves_original_owner() {
     fixture.service.persistence.enable_transcript_adapter();
     let attempt = fixture.queue();
     let producer = NativeFilesystemProducer::new(attempt.clone());
-    let actor = ActorFixture::new(fixture);
+    let actor = ActorFixture::with_startup_retention(fixture).await;
     assert!(
         claim_and_start_native_filesystem_producer(actor.handle.clone(), &producer)
             .await
@@ -511,7 +550,7 @@ async fn qualify_native_filesystem_writer_overlap(prior_write: PriorWrite, stop_
     fixture.service.persistence.enable_transcript_adapter();
     let attempt = fixture.queue();
     let producer = NativeFilesystemProducer::new(attempt.clone());
-    let actor = ActorFixture::new(fixture);
+    let actor = ActorFixture::with_startup_retention(fixture).await;
     assert!(
         claim_and_start_native_filesystem_producer(actor.handle.clone(), &producer)
             .await
@@ -531,6 +570,7 @@ async fn qualify_native_filesystem_writer_overlap(prior_write: PriorWrite, stop_
         let report = run_async_persistence_side_effect_service(
             &actor.handle,
             AsyncRuntimeSideEffectServiceConfig {
+                // Observe the first failed write before the writer can retry.
                 max_polls: 1,
                 drain_limit: 64,
                 idle_interval: Duration::from_millis(1),
@@ -629,6 +669,11 @@ async fn qualify_native_filesystem_writer_overlap(prior_write: PriorWrite, stop_
                 !message.contains("transcript receipt conflicts"),
                 "{message}"
             );
+        } else if prior_write == PriorWrite::UnobservedCommit {
+            assert_eq!(
+                error.message(),
+                "terminal transcript append failed: transcript receipt conflicts with durable contents"
+            );
         } else {
             assert_eq!(
                 error.message(),
@@ -693,7 +738,7 @@ async fn qualify_unclassified_archive_failure(panic_worker: bool) {
     fixture.service.persistence.enable_transcript_adapter();
     let attempt = fixture.queue();
     let producer = NativeFilesystemProducer::new(attempt.clone());
-    let actor = ActorFixture::new(fixture);
+    let actor = ActorFixture::with_startup_retention(fixture).await;
     assert!(
         claim_and_start_native_filesystem_producer(actor.handle.clone(), &producer)
             .await
@@ -756,7 +801,7 @@ async fn native_filesystem_physical_archive_cancelled_bridge_retains_join() {
     fixture.service.persistence.enable_transcript_adapter();
     let attempt = fixture.queue();
     let producer = NativeFilesystemProducer::new(attempt.clone());
-    let actor = ActorFixture::new(fixture);
+    let actor = ActorFixture::with_startup_retention(fixture).await;
     assert!(
         claim_and_start_native_filesystem_producer(actor.handle.clone(), &producer)
             .await

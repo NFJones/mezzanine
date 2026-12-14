@@ -662,6 +662,7 @@ async fn qualify_prompt_history_worker_with_archive(
     };
 
     let scenario = async {
+        super::super::actor_fixture::settle_startup_retention(&handle).await;
         let submitted_at = std::time::Instant::now();
         let (replay, acceptance_us) = if control {
             let frame = crate::control::encode_control_body(
@@ -784,11 +785,13 @@ async fn qualify_prompt_history_worker_with_archive(
             let persistence = run_async_persistence_side_effect_service(
                 &handle,
                 AsyncRuntimeSideEffectServiceConfig {
-                    max_polls: 2,
+                    // The intervening presentation batch retires separately
+                    // from the two ordered recall writes.
+                    max_polls: 3,
                     drain_limit: 64,
                     idle_interval: Duration::from_millis(1),
                 },
-                |polls, _| polls >= 2,
+                |_, _| false,
             )
             .await
             .unwrap();

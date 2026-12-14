@@ -164,7 +164,7 @@ pub(super) fn initialize_with_initial_bindings(
             store.catalog_migration_candidates_with_initial_bindings(eligible, &mut refusals)?;
         mutation::replace_all(&mut connection, &candidates, now_unix_seconds)?;
         set_catalog_permissions(store)?;
-        let _ = quarantine_unrestorable_legacy_subagents(store, &connection)?;
+        let _ = quarantine_unrestorable_legacy_subagents(store, &connection, &BTreeSet::new())?;
         if refusals.is_empty() {
             write_migration_marker(store)?;
         }
@@ -176,7 +176,7 @@ pub(super) fn initialize_with_initial_bindings(
 /// durable delegation contract, without rebuilding the catalog or disturbing
 /// healthy rows.
 ///
-/// Every indexed row is inspected because the indexed conversation kind can be
+/// Every unprotected indexed row is inspected because the indexed conversation kind can be
 /// stale: a row written while its sidecar was absent, or one whose sidecar was
 /// later replaced by a version-one document, still has to be reclaimed. Healthy
 /// startup never enumerates sidecars - this runs at import time and in the
@@ -184,6 +184,7 @@ pub(super) fn initialize_with_initial_bindings(
 fn quarantine_unrestorable_legacy_subagents(
     store: &AgentTranscriptStore,
     connection: &Connection,
+    protected: &BTreeSet<String>,
 ) -> Result<usize> {
     let conversation_ids = {
         let mut statement =
@@ -194,7 +195,9 @@ fn quarantine_unrestorable_legacy_subagents(
     };
     let mut quarantined = 0usize;
     for conversation_id in conversation_ids {
-        if store.is_unrestorable_legacy_subagent(&conversation_id)? {
+        if !protected.contains(&conversation_id.to_ascii_lowercase())
+            && store.is_unrestorable_legacy_subagent(&conversation_id)?
+        {
             mutation::delete(connection, &conversation_id)?;
             quarantined += 1;
         }
@@ -209,10 +212,11 @@ fn quarantine_unrestorable_legacy_subagents(
 /// one-time import quarantine ran.
 pub(super) fn quarantine_unrestorable_legacy_subagents_at_retention(
     store: &AgentTranscriptStore,
+    protected: &BTreeSet<String>,
 ) -> Result<usize> {
     let _lock = acquire_lock(store)?;
     let connection = schema::open(&catalog_path(store))?;
-    quarantine_unrestorable_legacy_subagents(store, &connection)
+    quarantine_unrestorable_legacy_subagents(store, &connection, protected)
 }
 
 /// Rebuilds a verified catalog from retained payload metadata and sidecars.

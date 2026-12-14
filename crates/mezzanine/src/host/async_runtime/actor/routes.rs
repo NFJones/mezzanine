@@ -1,13 +1,15 @@
 //! Typed ownership for runtime side-effect delivery.
 
+use super::receipt_frontier::{MAX_OWNERS, OrdinaryOwner};
 use crate::host::async_runtime::VecDeque;
+use crate::host::async_runtime::actor_types::{LiveTranscriptReceipt, TranscriptReceiptAcceptance};
 use crate::runtime::{
-    AsyncHookEvent, HookCompletionReceipt, PaneProcessInstance, RenderInvalidationReason,
-    RuntimeSideEffect, TranscriptWriteFailureEvidence,
+    AsyncHookEvent, HookCompletionReceipt, PaneProcessInstance, PersistenceEvent,
+    RenderInvalidationReason, RuntimeSideEffect, TranscriptWriteFailureEvidence,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{
-    Arc,
+    Arc, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -93,13 +95,17 @@ struct ClaimedProgramHook {
 }
 
 /// One ordered persistence effect; recovered claims keep their original owner.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct QueuedPersistence {
     effect: RuntimeSideEffect,
+    enqueued_at: std::time::Instant,
+    queue_order: u64,
     recovered_claim: Option<u64>,
     claim_id: Option<u64>,
+    history_write_id: Option<u64>,
     receipt_held: bool,
     receipt_failed: bool,
+    receipt: TranscriptReceiptAcceptance,
     direct_submission: bool,
     /// Sticky across explicit failed-receipt recovery, even before redispatch.
     receipt_recovery_requested: bool,
@@ -110,8 +116,12 @@ struct QueuedPersistence {
 struct ClaimedTranscript {
     id: u64,
     effect: RuntimeSideEffect,
+    receipt: TranscriptReceiptAcceptance,
+    direct_submission: bool,
     blocked: bool,
     attempt: Option<TranscriptWriteAttemptState>,
+    /// This recovered claim already had a lateral offer in the current round.
+    parallel_retry_offered: bool,
     /// Sticky uncertainty across failed or unobserved physical dispatches.
     prior_raw_possible: bool,
     /// First authenticated failure of this logical claim, not of its latest dispatch.
@@ -124,14 +134,70 @@ struct TranscriptWriteAttemptState {
     occurrence: std::sync::Arc<()>,
     physical: std::sync::Weak<()>,
     observed: bool,
+    /// An ordered offer cannot subsequently be treated as a lateral offer.
+    parallel: bool,
+    /// Once all publishers have retired, a failed attempt remains for the
+    /// replacement writer instead of cycling through the final drain.
+    final_drain: bool,
+}
+
+impl ClaimedTranscript {
+    /// A terminal refusal has no live worker or possible RAW mutation, but
+    /// retains its original receipt and all potentially aliased dependencies.
+    fn parked_ordinary_owner(&self) -> Option<OrdinaryOwner> {
+        if self.blocked
+            && !self.prior_raw_possible
+            && self.first_write_failure.is_some()
+            && self
+                .attempt
+                .as_ref()
+                .is_some_and(|attempt| attempt.observed && !attempt.final_drain)
+        {
+            OrdinaryOwner::from_effect(&self.effect)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug)]
-struct ClaimedArchive {
-    conversation: String,
-    operation: crate::runtime::SessionArchiveOperation,
+struct ClaimedHistoryWrite {
+    owner: HistoryWriteOwner,
     occurrence: Arc<()>,
     physical: std::sync::Weak<()>,
+    original: Option<Box<QueuedPersistence>>,
+    custody: Arc<HistoryWriteCustody>,
+}
+
+/// Shared by all descriptors in a physical history batch. An issued write
+/// without an exact outcome keeps its original fence.
+#[derive(Debug, Default)]
+pub(in crate::host::async_runtime) struct HistoryWriteCustody {
+    pub(in crate::host::async_runtime) started: AtomicBool,
+    // A replay descriptor owns an attempt pin. The writer drops the spare
+    // reference on issuance; only its actual attempt can keep the pin live.
+    replay_offer: std::sync::Mutex<Option<Box<QueuedPersistence>>>,
+    /// Retention keeps its result inside the blocking worker before retirement.
+    pub(in crate::host::async_runtime) outcome: OnceLock<PersistenceEvent>,
+}
+
+#[derive(Debug)]
+enum HistoryWriteScope {
+    Conversation(String),
+    Conversations(std::collections::BTreeSet<String>),
+    Shared,
+    /// Retention skips these names before quarantine or taking a recovery-capable lock.
+    Retention(std::collections::BTreeSet<String>),
+}
+
+#[derive(Debug)]
+enum HistoryWriteOwner {
+    Archive(String, crate::runtime::SessionArchiveOperation),
+    Retention(bool),
+    ReplayEpoch(crate::runtime::RuntimeReplayEpochPublication, u8),
+    Metadata(String, u64, std::path::PathBuf),
+    Presentation(String, std::path::PathBuf, u64, usize),
+    Steering(String, std::path::PathBuf, u64),
 }
 
 /// An in-memory witness for one physical dispatch, not a receipt generation.
@@ -141,6 +207,25 @@ pub(in crate::host::async_runtime) struct TranscriptWriteAttempt {
     pub(in crate::host::async_runtime) occurrence: std::sync::Arc<()>,
     /// Transferred into the blocking closure; the actor has only a weak handle.
     pub(in crate::host::async_runtime) physical: std::sync::Arc<()>,
+    /// The admitted physical journal, shared with the original logical claim.
+    pub(in crate::host::async_runtime) receipt: Option<Arc<LiveTranscriptReceipt>>,
+    /// The actor selected this attempt for the concurrent ordinary lane.
+    pub(in crate::host::async_runtime) parallel: bool,
+    pub(in crate::host::async_runtime) history: Option<Arc<HistoryWriteCustody>>,
+}
+
+impl TranscriptWriteAttempt {
+    /// Mark a history offer before entering work that could mutate storage.
+    pub(in crate::host::async_runtime) fn begin_history_write(&self) {
+        if let Some(custody) = &self.history {
+            custody.started.store(true, Ordering::Release);
+            custody
+                .replay_offer
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take();
+        }
+    }
 }
 
 /// One ordered persistence effect and its optional transcript claim identity.
@@ -150,6 +235,9 @@ pub(in crate::host::async_runtime) type PersistenceClaim = (RuntimeSideEffect, O
 /// One production writer effect and its optional transcript dispatch witness.
 pub(in crate::host::async_runtime) type PersistenceAttempt =
     (RuntimeSideEffect, Option<TranscriptWriteAttempt>);
+
+/// Offers and the actor's shutdown-drain verdict at the same observation point.
+pub(in crate::host::async_runtime) type PersistenceDrain = (Vec<PersistenceAttempt>, bool);
 
 /// Dedicated worker-owned work that can be drained without inspecting the
 /// compatibility queue used by unrelated runtime services.
@@ -164,6 +252,9 @@ pub(crate) struct RuntimeSideEffectRouter {
     flushes: HashMap<crate::host::async_runtime::ClientId, RuntimeSideEffect>,
     pane_processes: BTreeMap<PaneProcessInstance, VecDeque<RuntimeSideEffect>>,
     persistence: VecDeque<QueuedPersistence>,
+    /// A checked prefix of held or dependent ordinary appends. Mutations that
+    /// can change its eligibility discard the prefix before the next offer.
+    parallel_append_scan: (usize, Vec<OrdinaryOwner>, Option<usize>),
     /// Ordered transcript effects claimed by a worker but not yet acknowledged.
     claimed_transcripts: VecDeque<ClaimedTranscript>,
     /// One count per queued mutation or original claim. A recovered queue
@@ -176,15 +267,25 @@ pub(crate) struct RuntimeSideEffectRouter {
     /// Continue only across a prefix already examined by the ordered writer.
     bookkeeping_writer_cursor: usize,
     next_transcript_claim_id: u64,
-    /// Dispatched archive operations retain their fence but are never replayed.
-    claimed_archives: HashMap<u64, ClaimedArchive>,
-    /// Process-local archive occurrences never allocate durable receipt IDs.
-    next_archive_claim_id: u64,
+    next_persistence_queue_order: u64,
+    /// Only a never-started history offer can return to the queue.
+    claimed_history_writes: HashMap<u64, ClaimedHistoryWrite>,
+    /// Pending occurrences from enqueue through authenticated settlement. The
+    /// watermark is the last receipt queued before this write.
+    history_write_fences: BTreeMap<u64, (u64, HistoryWriteScope)>,
+    /// Process-local history write occurrences never allocate durable receipt IDs.
+    next_history_write_id: u64,
     /// Fresh or explicitly retried receipts awaiting off-actor enrollment.
     /// The queued descriptor remains held until the exact receipt settles.
     unscheduled_transcript_receipts: BTreeMap<u64, RuntimeSideEffect>,
     /// The current in-process admission dispatch for each issued receipt claim.
     transcript_receipt_dispatches: BTreeMap<u64, Arc<()>>,
+    /// A held ordinary claim retains its reservation across a failed admission.
+    /// A successful callback transfers custody to the selected journal instead.
+    receipt_admission_slots: BTreeMap<u64, Arc<tokio::sync::OwnedSemaphorePermit>>,
+    /// No-slot admissions in claim order. None awaits authenticated refusal;
+    /// Some retains the original service proposal for a writer-driven retry.
+    receipt_capacity_waiters: BTreeMap<u64, Option<RuntimeSideEffect>>,
     commands: VecDeque<RuntimeSideEffect>,
     provider: VecDeque<RuntimeSideEffect>,
     status: VecDeque<RuntimeSideEffect>,
@@ -545,7 +646,8 @@ impl RuntimeSideEffectRouter {
     }
 
     /// Enqueues one durable persistence operation for its sole owning worker.
-    pub(super) fn push_persistence(&mut self, effect: RuntimeSideEffect) {
+    /// Returns whether an unissued history fence was superseded.
+    pub(super) fn push_persistence(&mut self, effect: RuntimeSideEffect) -> bool {
         debug_assert!(matches!(
             effect,
             RuntimeSideEffect::Persist { .. }
@@ -568,6 +670,7 @@ impl RuntimeSideEffectRouter {
                 | RuntimeSideEffect::SettleAgentProviderPersistence { .. }
                 | RuntimeSideEffect::PersistRegistry { .. }
         ));
+        let mut superseded_history_write = false;
         if let RuntimeSideEffect::PersistAgentSessionMetadata {
             mezzanine_session_id,
             generation,
@@ -589,9 +692,15 @@ impl RuntimeSideEffectRouter {
                 })
         {
             if queued_generation >= *generation {
-                return;
+                return false;
             }
-            self.remove_queued_persistence(position);
+            if let Some(id) = self
+                .remove_queued_persistence(position)
+                .and_then(|queued| queued.history_write_id)
+            {
+                self.history_write_fences.remove(&id);
+                superseded_history_write = true;
+            }
         }
         let claim_id = if matches!(
             effect,
@@ -627,15 +736,104 @@ impl RuntimeSideEffectRouter {
             self.unscheduled_transcript_receipts
                 .insert(id, effect.clone());
         }
+        let scope = match &effect {
+            RuntimeSideEffect::PersistSessionArchive {
+                store,
+                conversation_id,
+                ..
+            } => Some(Self::history_write_scope(store, conversation_id)),
+            RuntimeSideEffect::PersistSavedSessionRetention {
+                protected_conversation_ids,
+                ..
+            } => Some(HistoryWriteScope::Retention(
+                protected_conversation_ids
+                    .iter()
+                    .map(|id| id.to_ascii_lowercase())
+                    .collect(),
+            )),
+            RuntimeSideEffect::PersistReplayEpoch { attempt } => attempt
+                .work()
+                .storage_conversation()
+                .map(|(store, id)| Self::history_write_scope(store, id)),
+            RuntimeSideEffect::PersistAgentSessionMetadata { store, records, .. } => {
+                if records
+                    .iter()
+                    .any(|record| store.conversation_uses_shared_namespace(&record.conversation_id))
+                {
+                    Some(HistoryWriteScope::Shared)
+                } else {
+                    Some(HistoryWriteScope::Conversations(
+                        records
+                            .iter()
+                            .map(|record| record.conversation_id.to_ascii_lowercase())
+                            .collect(),
+                    ))
+                }
+            }
+            RuntimeSideEffect::PersistPresentationEntries { store, entries, .. } => entries
+                .first()
+                .map(|entry| Self::history_write_scope(store, &entry.conversation_id)),
+            RuntimeSideEffect::PersistSteeringPresentation { store, entry, .. } => {
+                Some(Self::history_write_scope(store, &entry.conversation_id))
+            }
+            _ => None,
+        };
+        let history_write_id = scope.map(|scope| {
+            self.next_history_write_id = self
+                .next_history_write_id
+                .checked_add(1)
+                .expect("history write occurrence id exhausted");
+            let id = self.next_history_write_id;
+            self.history_write_fences
+                .insert(id, (self.next_transcript_claim_id, scope));
+            id
+        });
+        self.next_persistence_queue_order = self
+            .next_persistence_queue_order
+            .checked_add(1)
+            .expect("persistence queue order exhausted");
         self.persistence.push_back(QueuedPersistence {
             effect,
+            enqueued_at: std::time::Instant::now(),
+            queue_order: self.next_persistence_queue_order,
             recovered_claim: None,
             claim_id,
+            history_write_id,
             receipt_held: claim_id.is_some(),
             receipt_failed: false,
+            receipt: None,
             direct_submission: false,
             receipt_recovery_requested: false,
         });
+        superseded_history_write
+    }
+
+    #[cfg(test)]
+    pub(super) fn inspect_queued_persistence_for_tests(
+        &self,
+        limit: usize,
+    ) -> Vec<RuntimeSideEffect> {
+        self.persistence
+            .iter()
+            .take(limit)
+            .map(|queued| queued.effect.clone())
+            .collect()
+    }
+
+    /// Reports only the ordered queue head, not the eligibility of lateral offers.
+    pub(super) fn persistence_queue_head(&self) -> Option<(u64, &'static str)> {
+        let head = self.persistence.front()?;
+        let state = if head.receipt_held {
+            if head.receipt_failed {
+                "receipt_refused"
+            } else {
+                "receipt_pending"
+            }
+        } else {
+            "queued"
+        };
+        let age_ms = u64::try_from(head.enqueued_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Some((age_ms, state))
     }
 
     /// Direct submissions have no service-owned sequence ledger to retain on rejection.
@@ -691,6 +889,7 @@ impl RuntimeSideEffectRouter {
         };
         queued.receipt_held = true;
         self.bookkeeping_writer_cursor = 0;
+        self.parallel_append_scan = Default::default();
         true
     }
 
@@ -702,6 +901,8 @@ impl RuntimeSideEffectRouter {
         id: u64,
         dispatch: Option<&Arc<()>>,
         accepted: bool,
+        receipt: TranscriptReceiptAcceptance,
+        capacity_refused: bool,
     ) -> Option<bool> {
         if !self
             .transcript_receipt_dispatches
@@ -722,13 +923,25 @@ impl RuntimeSideEffectRouter {
                 )
         });
         self.transcript_receipt_dispatches.remove(&id);
-        self.finish_transcript_receipt(id, accepted)
+        self.finish_transcript_receipt_with_selection(id, accepted, receipt, capacity_refused)
             .then_some(first_service_admission)
     }
 
     /// Releases an exact fsynced receipt; a failed service append stays held
     /// with its sequence owner until explicit worker-recovery admission.
+    #[cfg(test)]
     pub(super) fn finish_transcript_receipt(&mut self, id: u64, accepted: bool) -> bool {
+        self.finish_transcript_receipt_with_selection(id, accepted, None, false)
+    }
+
+    fn finish_transcript_receipt_with_selection(
+        &mut self,
+        id: u64,
+        accepted: bool,
+        receipt: TranscriptReceiptAcceptance,
+        capacity_refused: bool,
+    ) -> bool {
+        let was_waiting_for_capacity = self.receipt_capacity_waiters.remove(&id).is_some();
         let Some(position) = self
             .persistence
             .iter()
@@ -738,7 +951,14 @@ impl RuntimeSideEffectRouter {
         };
         self.unscheduled_transcript_receipts.remove(&id);
         if accepted {
+            self.receipt_admission_slots.remove(&id);
+            // Only a change inside the examined prefix can invalidate it.
+            if position < self.parallel_append_scan.0 {
+                self.parallel_append_scan = Default::default();
+            }
+            self.persistence[position].receipt = receipt;
             self.persistence[position].receipt_held = false;
+            self.persistence[position].receipt_failed = false;
         } else if self.persistence[position].direct_submission {
             let queued = self
                 .remove_queued_persistence(position)
@@ -746,6 +966,10 @@ impl RuntimeSideEffectRouter {
             self.release_transcript_fence(&queued.effect);
         } else {
             self.persistence[position].receipt_failed = true;
+            if capacity_refused && was_waiting_for_capacity {
+                self.receipt_capacity_waiters
+                    .insert(id, Some(self.persistence[position].effect.clone()));
+            }
         }
         true
     }
@@ -755,8 +979,12 @@ impl RuntimeSideEffectRouter {
     pub(super) fn retry_failed_transcript_receipts(&mut self) -> usize {
         let mut count = 0;
         for queued in &mut self.persistence {
-            if queued.receipt_failed
+            if queued.receipt_held
+                && queued.receipt_failed
+                && queued.receipt.is_none()
                 && let Some(id) = queued.claim_id
+                && !self.receipt_capacity_waiters.contains_key(&id)
+                && !self.transcript_receipt_dispatches.contains_key(&id)
             {
                 queued.receipt_failed = false;
                 queued.receipt_recovery_requested = true;
@@ -766,6 +994,85 @@ impl RuntimeSideEffectRouter {
             }
         }
         count
+    }
+
+    /// Later proposals cannot reserve a slot ahead of a pending capacity
+    /// refusal, even when its callback has not reached the actor yet.
+    pub(super) fn reserve_receipt_slot(
+        &mut self,
+        id: u64,
+        slots: &Arc<tokio::sync::Semaphore>,
+        unreserved_predecessor: bool,
+    ) -> Option<Arc<tokio::sync::OwnedSemaphorePermit>> {
+        if let Some(permit) = self.receipt_admission_slots.get(&id) {
+            return Some(permit.clone());
+        }
+        if !unreserved_predecessor
+            && self
+                .receipt_capacity_waiters
+                .first_key_value()
+                .is_none_or(|(first, _)| id < *first)
+            && let Ok(permit) = slots.clone().try_acquire_owned()
+        {
+            let permit = Arc::new(permit);
+            self.receipt_admission_slots.insert(id, permit.clone());
+            return Some(permit);
+        }
+        self.receipt_capacity_waiters.insert(id, None);
+        None
+    }
+
+    /// Reserve before letting later claims pass a deferred ordinary receipt.
+    /// On refusal, leave capacity retry ownership with the eventual dispatch.
+    pub(super) fn reserve_deferred_receipt_slot(
+        &mut self,
+        id: u64,
+        slots: &Arc<tokio::sync::Semaphore>,
+        unreserved_predecessor: bool,
+    ) -> bool {
+        if self
+            .reserve_receipt_slot(id, slots, unreserved_predecessor)
+            .is_some()
+        {
+            return true;
+        }
+        self.receipt_capacity_waiters.remove(&id);
+        false
+    }
+
+    pub(super) fn is_direct_transcript_submission(&self, id: u64) -> bool {
+        self.persistence.iter().any(|queued| {
+            queued.claim_id == Some(id) && queued.receipt_held && queued.direct_submission
+        })
+    }
+
+    pub(super) fn has_reserved_receipt_slot(&self, id: u64) -> bool {
+        self.receipt_admission_slots.contains_key(&id)
+    }
+
+    /// Selects one proven pre-I/O refusal in queue order. The caller must have
+    /// a free slot and dispatch this exact proposal before returning to ingress.
+    pub(super) fn take_receipt_capacity_retry(
+        &mut self,
+        first_unreserved_deferred: Option<u64>,
+    ) -> Option<(u64, RuntimeSideEffect)> {
+        let (&first, proposal) = self.receipt_capacity_waiters.first_key_value()?;
+        proposal.as_ref()?;
+        if first_unreserved_deferred.is_some_and(|deferred| deferred < first) {
+            return None;
+        }
+        let (id, effect) = self.receipt_capacity_waiters.pop_first()?;
+        let queued = self.persistence.iter_mut().find(|queued| {
+            queued.claim_id == Some(id)
+                && queued.receipt_held
+                && queued.receipt_failed
+                && queued.receipt.is_none()
+        })?;
+        if self.transcript_receipt_dispatches.contains_key(&id) {
+            return None;
+        }
+        queued.receipt_failed = false;
+        Some((id, effect?))
     }
 
     /// Captures newly enqueued transcript claims for off-actor receipt admission.
@@ -795,17 +1102,91 @@ impl RuntimeSideEffectRouter {
         self.next_transcript_claim_id
     }
 
-    /// Freezes the current submission against every exact claim it carries.
+    fn history_write_scope(
+        store: &crate::storage::transcript::AgentTranscriptStore,
+        conversation: &str,
+    ) -> HistoryWriteScope {
+        if store.conversation_uses_shared_namespace(conversation) {
+            HistoryWriteScope::Shared
+        } else {
+            HistoryWriteScope::Conversation(conversation.to_owned())
+        }
+    }
+
+    /// Admission can recover prior history even while its own append is held.
+    /// An earlier writer of that history must settle before admission starts.
+    pub(super) fn receipt_waits_for_history_write(
+        &self,
+        id: u64,
+        effect: &RuntimeSideEffect,
+    ) -> bool {
+        let conversation = match effect {
+            RuntimeSideEffect::PersistTranscriptEntries { store, batch, .. }
+            | RuntimeSideEffect::PersistInitialTranscript { store, batch, .. }
+                if !store.conversation_uses_shared_namespace(batch.conversation_id()) =>
+            {
+                Some(batch.conversation_id())
+            }
+            _ => None,
+        };
+        self.history_write_fences
+            .values()
+            .any(|(watermark, scope)| {
+                *watermark < id
+                    && match scope {
+                        HistoryWriteScope::Shared => true,
+                        HistoryWriteScope::Conversation(target) => {
+                            conversation.is_none_or(|name| name.eq_ignore_ascii_case(target))
+                        }
+                        HistoryWriteScope::Conversations(targets) => conversation
+                            .is_none_or(|name| targets.contains(&name.to_ascii_lowercase())),
+                        HistoryWriteScope::Retention(protected) => conversation
+                            .is_none_or(|name| !protected.contains(&name.to_ascii_lowercase())),
+                    }
+            })
+    }
+
+    /// Only contiguous ordinary appends in the same admission phase may split.
+    /// The classifier bounds the suffix check. An explicit retry of receipts
+    /// that were never admitted still needs the original admission checks.
+    pub(super) fn can_split_receipt_group(&self, receipts: &[(u64, RuntimeSideEffect)]) -> bool {
+        let Some(last) = self.persistence.back() else {
+            return false;
+        };
+        super::receipt_frontier::can_split_receipt_group(receipts)
+            && self.persistence.len() >= receipts.len()
+            && self
+                .persistence
+                .iter()
+                .rev()
+                .zip(receipts.iter().rev())
+                .all(|(queued, (id, _))| {
+                    queued.claim_id == Some(*id)
+                        && queued.receipt_held
+                        && queued.receipt_recovery_requested == last.receipt_recovery_requested
+                })
+    }
+
+    /// Freezes a worker dispatch against every exact claim it carries.
+    pub(super) fn register_transcript_receipt_dispatch(
+        &mut self,
+        receipts: &[(u64, RuntimeSideEffect)],
+        dispatch: &Arc<()>,
+    ) {
+        for (id, _) in receipts {
+            self.transcript_receipt_dispatches
+                .insert(*id, dispatch.clone());
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn dispatch_transcript_receipts_after(
         &mut self,
         previous_id: u64,
         dispatch: &Arc<()>,
     ) -> Vec<(u64, RuntimeSideEffect)> {
         let receipts = self.hold_transcript_receipts_after(previous_id);
-        for (id, _) in &receipts {
-            self.transcript_receipt_dispatches
-                .insert(*id, dispatch.clone());
-        }
+        self.register_transcript_receipt_dispatch(&receipts, dispatch);
         receipts
     }
 
@@ -1069,6 +1450,7 @@ impl RuntimeSideEffectRouter {
     }
 
     fn release_conversation_fence(&mut self, conversation: &str) {
+        self.parallel_append_scan = Default::default();
         let count = self
             .transcript_fences
             .get_mut(conversation)
@@ -1121,6 +1503,15 @@ impl RuntimeSideEffectRouter {
 
     fn remove_queued_persistence(&mut self, index: usize) -> Option<QueuedPersistence> {
         let queued = self.persistence.remove(index)?;
+        if let Some(id) = queued.claim_id {
+            self.receipt_capacity_waiters.remove(&id);
+            self.receipt_admission_slots.remove(&id);
+        }
+        // A removal in the unexamined suffix leaves the cursor, held
+        // owners, and any deferred retry index in the prefix intact.
+        if index < self.parallel_append_scan.0 {
+            self.parallel_append_scan = Default::default();
+        }
         self.bookkeeping_reader_cursor -= usize::from(index < self.bookkeeping_reader_cursor);
         self.bookkeeping_writer_cursor -= usize::from(index < self.bookkeeping_writer_cursor);
         Some(queued)
@@ -1169,7 +1560,75 @@ impl RuntimeSideEffectRouter {
         &mut self,
         limit: usize,
     ) -> Vec<(RuntimeSideEffect, Option<u64>)> {
-        self.drain_persistence_claims_inner(limit, false, None)
+        self.drain_persistence_claims_inner(limit, false, None, false)
+            .into_iter()
+            .map(|queued| (queued.effect, queued.claim_id))
+            .collect()
+    }
+
+    /// The production fallback must retire an ordinary/initial append before
+    /// taking subsequent work. Compatibility drains intentionally expose raw
+    /// attempts to fixtures that exercise acknowledgement ordering.
+    fn is_ordered_writer_boundary(queued: &QueuedPersistence) -> bool {
+        queued.claim_id.is_some() || queued.history_write_id.is_some()
+    }
+
+    fn presentation_batch_key(
+        effect: &RuntimeSideEffect,
+    ) -> Option<(
+        &crate::storage::transcript::AgentTranscriptStore,
+        &std::path::Path,
+        &str,
+    )> {
+        let RuntimeSideEffect::PersistPresentationEntries {
+            store,
+            path,
+            entries,
+            ..
+        } = effect
+        else {
+            return None;
+        };
+        Some((store, path, &entries.first()?.conversation_id))
+    }
+
+    fn can_batch_presentation(first: &QueuedPersistence, next: &QueuedPersistence) -> bool {
+        Self::presentation_batch_key(&first.effect)
+            .is_some_and(|key| Some(key) == Self::presentation_batch_key(&next.effect))
+    }
+
+    fn ordered_writer_can_take(&self, queued: &QueuedPersistence, first: bool) -> bool {
+        if queued.claim_id.is_none() {
+            // These effects still execute in queue order. A returned, terminal
+            // pre-RAW refusal owes no physical write that they could overtake.
+            // Retention additionally excludes the parked conversation below.
+            let after_terminal_refusal = matches!(
+                queued.effect,
+                RuntimeSideEffect::PersistSavedSessionRetention { .. }
+                    | RuntimeSideEffect::PersistAuditLog { .. }
+                    | RuntimeSideEffect::PersistTrackedAuditLog { .. }
+            ) && self.claimed_transcripts.len()
+                < BOOKKEEPING_SCAN_LIMIT
+                && self
+                    .claimed_transcripts
+                    .iter()
+                    .all(|claim| claim.parked_ordinary_owner().is_some());
+            return (self.claimed_transcripts.is_empty() || after_terminal_refusal)
+                && (first || !Self::is_ordered_writer_boundary(queued));
+        }
+        let Some(conversation) = Self::transcript_mutation_conversation(&queued.effect) else {
+            return false;
+        };
+        // Serial fallback has no evidence of independent storage. It may
+        // retry the original claim in order, but cannot bypass an unresolved
+        // predecessor just because the queued append has a different name.
+        first
+            && !self.claimed_transcripts.iter().any(|claim| {
+                Some(claim.id) != queued.recovered_claim
+                    && (queued.recovered_claim.is_none_or(|id| claim.id < id)
+                        || Self::transcript_mutation_conversation(&claim.effect)
+                            .is_some_and(|old| old.eq_ignore_ascii_case(conversation)))
+            })
     }
 
     fn drain_persistence_claims_inner(
@@ -1177,7 +1636,8 @@ impl RuntimeSideEffectRouter {
         limit: usize,
         witnessed: bool,
         reader: Option<&crate::runtime::RuntimeSessionService>,
-    ) -> Vec<(RuntimeSideEffect, Option<u64>)> {
+        ordered_writer: bool,
+    ) -> Vec<QueuedPersistence> {
         let mut ready = if reader.is_none() {
             self.ready_persistence_count(limit)
         } else {
@@ -1191,16 +1651,31 @@ impl RuntimeSideEffectRouter {
                 .iter()
                 .take(ready)
                 .take_while(|queued| {
-                    !matches!(
-                        queued.effect,
-                        RuntimeSideEffect::PersistSessionArchive { .. }
-                    ) && !queued.recovered_claim.is_some_and(|id| {
-                        self.claimed_transcripts
-                            .iter()
-                            .any(|claim| claim.id == id && claim.attempt.is_some())
-                    })
+                    queued.history_write_id.is_none()
+                        && !queued.recovered_claim.is_some_and(|id| {
+                            self.claimed_transcripts
+                                .iter()
+                                .any(|claim| claim.id == id && claim.attempt.is_some())
+                        })
                 })
                 .count();
+        }
+        if ordered_writer && reader.is_none() {
+            let mut prefix = 0;
+            let mut boundary = None;
+            for queued in self.persistence.iter().take(ready) {
+                if !boundary.map_or_else(
+                    || self.ordered_writer_can_take(queued, prefix == 0),
+                    |first| Self::can_batch_presentation(first, queued),
+                ) {
+                    break;
+                }
+                prefix += 1;
+                if boundary.is_none() && Self::is_ordered_writer_boundary(queued) {
+                    boundary = Some(queued);
+                }
+            }
+            ready = prefix;
         }
         let effects = if let Some(service) = reader {
             // Keep eligible reads actor-visible, even when several arrive in
@@ -1215,15 +1690,33 @@ impl RuntimeSideEffectRouter {
             // the single reader is contended.
             self.bookkeeping_writer_cursor = 0;
             let mut reached_end = true;
+            let mut boundary = None;
             for (offset, queued) in self.persistence.range(start..end).enumerate() {
                 if queued.receipt_held {
                     reached_end = false;
                     break;
                 }
-                if !self.independent_bookkeeping(&queued.effect, service) {
+                if let Some(first) = boundary {
+                    if !Self::can_batch_presentation(first, queued) {
+                        break;
+                    }
                     indices.push(start + offset);
                     if indices.len() == limit {
                         break;
+                    }
+                    continue;
+                }
+                if !self.independent_bookkeeping(&queued.effect, service) {
+                    if ordered_writer && !self.ordered_writer_can_take(queued, indices.is_empty()) {
+                        reached_end = false;
+                        break;
+                    }
+                    indices.push(start + offset);
+                    if indices.len() == limit {
+                        break;
+                    }
+                    if ordered_writer && Self::is_ordered_writer_boundary(queued) {
+                        boundary = Some(queued);
                     }
                 }
             }
@@ -1240,17 +1733,44 @@ impl RuntimeSideEffectRouter {
         } else {
             self.bookkeeping_writer_cursor = 0;
             self.bookkeeping_reader_cursor = self.bookkeeping_reader_cursor.saturating_sub(ready);
+            if ready != 0 {
+                self.parallel_append_scan = Default::default();
+            }
             self.persistence.drain(..ready).collect::<Vec<_>>()
         };
-        for queued in &effects {
+        self.claim_persistence_effects(effects)
+    }
+
+    fn claim_persistence_effects(
+        &mut self,
+        mut effects: Vec<QueuedPersistence>,
+    ) -> Vec<QueuedPersistence> {
+        for queued in &mut effects {
+            if let RuntimeSideEffect::PersistSavedSessionRetention {
+                protected_conversation_ids,
+                ..
+            } = &mut queued.effect
+                && self.claimed_transcripts.len() < BOOKKEEPING_SCAN_LIMIT
+            {
+                // Include possibly aliased store handles. Protection is deny-only.
+                protected_conversation_ids.extend(self.claimed_transcripts.iter().filter_map(
+                    |claim| {
+                        claim.parked_ordinary_owner()?;
+                        Self::transcript_mutation_conversation(&claim.effect).map(str::to_owned)
+                    },
+                ));
+            }
             if let Some(id) = queued.claim_id
                 && queued.recovered_claim.is_none()
             {
                 self.claimed_transcripts.push_back(ClaimedTranscript {
                     id,
                     effect: queued.effect.clone(),
+                    receipt: queued.receipt.take(),
+                    direct_submission: queued.direct_submission,
                     blocked: false,
                     attempt: None,
+                    parallel_retry_offered: false,
                     prior_raw_possible: false,
                     first_write_failure: None,
                     completion_archive_write_failures: 0,
@@ -1258,9 +1778,6 @@ impl RuntimeSideEffectRouter {
             }
         }
         effects
-            .into_iter()
-            .map(|queued| (queued.effect, queued.claim_id))
-            .collect()
     }
 
     /// Drains ordered persistence work with a fresh in-memory writer witness.
@@ -1268,56 +1785,310 @@ impl RuntimeSideEffectRouter {
         &mut self,
         limit: usize,
         reader: Option<&crate::runtime::RuntimeSessionService>,
+        ordered_writer: bool,
     ) -> Vec<PersistenceAttempt> {
-        self.drain_persistence_claims_inner(limit, true, reader)
+        // An empty writer-local set is not proof of actor settlement: the
+        // writer may have returned physically with its callback still owed.
+        if ordered_writer
+            && (self.parallel_append_scan.2.is_some()
+                || !self.claimed_history_writes.is_empty()
+                || self.claimed_transcripts.iter().any(|claim| {
+                    claim
+                        .attempt
+                        .as_ref()
+                        .is_some_and(|attempt| !attempt.observed)
+                }))
+        {
+            return Vec::new();
+        }
+        let effects = self.drain_persistence_claims_inner(limit, true, reader, ordered_writer);
+        self.witness_persistence_effects(effects, false)
+    }
+
+    /// A final empty offer can be transient while the receipt worker still
+    /// owes a result. Non-runnable retained work is not a successful drain.
+    pub(super) fn final_writer_drain_ready(&self) -> crate::Result<bool> {
+        if !self.transcript_receipt_dispatches.is_empty()
+            || !self.unscheduled_transcript_receipts.is_empty()
+            || self.parallel_append_scan.0 != 0
+        {
+            return Ok(false);
+        }
+        if !self.persistence.is_empty()
+            || !self.claimed_transcripts.is_empty()
+            || !self.claimed_history_writes.is_empty()
+        {
+            return Err(crate::MezError::invalid_state(format!(
+                "persistence writer cannot finish with unresolved retained work (queued={}, transcript_claims={}, history_writes={})",
+                self.persistence.len(),
+                self.claimed_transcripts.len(),
+                self.claimed_history_writes.len(),
+            )));
+        }
+        Ok(true)
+    }
+
+    /// Selects from the small ordinary prefix only. A held or issued owner
+    /// fences its followers, and a different active store or other effect ends
+    /// the scan. Only an authenticated permanent pre-RAW refusal can be parked
+    /// outside the active cohort; it still fences aliases and ordered work.
+    pub(super) fn drain_parallel_append(&mut self) -> Option<PersistenceAttempt> {
+        // A cancelled writer can leave the exact archive mutation in custody
+        // after its queue descriptor is gone. It is still a shared barrier.
+        // Keep a bounded dependency check even when completed failures have
+        // accumulated. At saturation the ordered writer still owns recovery;
+        // neither a claim nor its fence can be dropped to free scan capacity.
+        if !self.claimed_history_writes.is_empty()
+            || self.claimed_transcripts.len() >= BOOKKEEPING_SCAN_LIMIT
+        {
+            self.parallel_append_scan = Default::default();
+            return None;
+        }
+        let mut active_attempts = 0;
+        let mut seen = Vec::new();
+        let mut parked = Vec::new();
+        for claim in &self.claimed_transcripts {
+            let attempt = claim.attempt.as_ref();
+            if let Some(owner) = claim.parked_ordinary_owner() {
+                // This claim cannot be reissued by this actor, has no live
+                // writer, and has no possible RAW (or prior-history recovery)
+                // from any attempt. There is no outstanding catalog write to
+                // race, even if a later handle aliases its root. Do not infer
+                // independence of live writers from their paths or handles.
+                parked.push(owner);
+                continue;
+            }
+            // Observing a failed ordered attempt returns its physical slot,
+            // not its ordering fence. Retry it on the ordered path.
+            if attempt.is_none_or(|attempt| !attempt.parallel) {
+                self.parallel_append_scan = Default::default();
+                return None;
+            }
+            let awaiting_observation = attempt.is_some_and(|attempt| !attempt.observed);
+            // A completed refusal still fences its source, but does not
+            // occupy a physical writer slot after the result is observed.
+            if awaiting_observation {
+                active_attempts += 1;
+                if active_attempts >= MAX_OWNERS {
+                    return None;
+                }
+            }
+            seen.push((OrdinaryOwner::from_effect(&claim.effect)?, Some(claim.id)));
+        }
+        let (start, mut held_owners, mut deferred_retry) =
+            std::mem::take(&mut self.parallel_append_scan);
+        let end = start
+            .saturating_add(BOOKKEEPING_SCAN_LIMIT)
+            .min(self.persistence.len());
+        let mut reached_barrier = false;
+        for (position, queued) in self.persistence.range(start..end).enumerate() {
+            let Some(owner) = OrdinaryOwner::from_effect(&queued.effect) else {
+                reached_barrier = true;
+                break;
+            };
+            if seen.iter().any(|(old, _)| !old.same_store(&owner))
+                || held_owners.iter().any(|old| !old.same_store(&owner))
+            {
+                reached_barrier = true;
+                break;
+            }
+            if parked.iter().any(|old| old.same_conversation_name(&owner))
+                || held_owners.iter().any(|old| old.same_lane(&owner))
+                || seen.iter().any(|(old, id)| {
+                    old.same_lane(&owner) && (id.is_none() || *id != queued.recovered_claim)
+                })
+            {
+                continue;
+            }
+            if !queued.receipt_held {
+                let index = start + position;
+                if queued.recovered_claim.is_some_and(|id| {
+                    self.claimed_transcripts
+                        .iter()
+                        .any(|claim| claim.id == id && claim.parallel_retry_offered)
+                }) {
+                    deferred_retry.get_or_insert(index);
+                    continue;
+                }
+                return self.offer_parallel_append(index, queued.recovered_claim.is_none());
+            }
+            // A large cohort of distinct held stores/conversations is a
+            // conservative ordering boundary, not unbounded scan state.
+            if held_owners.len() == BOOKKEEPING_SCAN_LIMIT {
+                reached_barrier = true;
+                break;
+            }
+            held_owners.push(owner);
+        }
+        if !reached_barrier && end < self.persistence.len() {
+            self.parallel_append_scan = (end, held_owners, deferred_retry);
+        } else if let Some(index) = deferred_retry {
+            // No ready fresh sibling or unoffered retry before the barrier.
+            // Start the next round with the first deferred original claim.
+            return self.offer_parallel_append(index, true);
+        }
+        None
+    }
+
+    fn offer_parallel_append(
+        &mut self,
+        index: usize,
+        start_retry_round: bool,
+    ) -> Option<PersistenceAttempt> {
+        let queued = self.remove_queued_persistence(index)?;
+        for claim in &mut self.claimed_transcripts {
+            if queued.recovered_claim == Some(claim.id) {
+                claim.parallel_retry_offered = true;
+            } else if start_retry_round {
+                claim.parallel_retry_offered = false;
+            }
+        }
+        let effects = self.claim_persistence_effects(vec![queued]);
+        self.witness_persistence_effects(effects, true).pop()
+    }
+
+    fn witness_persistence_effects(
+        &mut self,
+        effects: Vec<QueuedPersistence>,
+        parallel: bool,
+    ) -> Vec<PersistenceAttempt> {
+        let mut presentation_batch = None;
+        effects
             .into_iter()
-            .map(|(effect, id)| {
-                let attempt = if let RuntimeSideEffect::PersistSessionArchive {
-                    conversation_id,
-                    operation,
-                    ..
-                } = &effect
-                {
-                    self.next_archive_claim_id = self
-                        .next_archive_claim_id
-                        .checked_add(1)
-                        .expect("archive claim id exhausted");
-                    let claim_id = self.next_archive_claim_id;
+            .map(|queued| {
+                let key = Self::presentation_batch_key(&queued.effect);
+                match key {
+                    Some((store, path, conversation)) => {
+                        let batch = presentation_batch.get_or_insert_with(|| {
+                            (
+                                (store.clone(), path.to_owned(), conversation.to_owned()),
+                                Arc::new(()),
+                                Arc::new(()),
+                                Arc::new(HistoryWriteCustody::default()),
+                            )
+                        });
+                        if (&batch.0.0, batch.0.1.as_path(), batch.0.2.as_str())
+                            != (store, path, conversation)
+                        {
+                            *batch = (
+                                (store.clone(), path.to_owned(), conversation.to_owned()),
+                                Arc::new(()),
+                                Arc::new(()),
+                                Arc::new(HistoryWriteCustody::default()),
+                            );
+                        }
+                    }
+                    None => presentation_batch = None,
+                }
+                let attempt = if let Some(claim_id) = queued.history_write_id {
+                    let owner = match &queued.effect {
+                        RuntimeSideEffect::PersistSessionArchive {
+                            conversation_id,
+                            operation,
+                            ..
+                        } => HistoryWriteOwner::Archive(conversation_id.clone(), *operation),
+                        RuntimeSideEffect::PersistSavedSessionRetention {
+                            schedule_next, ..
+                        } => HistoryWriteOwner::Retention(*schedule_next),
+                        RuntimeSideEffect::PersistReplayEpoch { attempt } => {
+                            HistoryWriteOwner::ReplayEpoch(attempt.work().clone(), attempt.number())
+                        }
+                        RuntimeSideEffect::PersistAgentSessionMetadata {
+                            store,
+                            mezzanine_session_id,
+                            generation,
+                            ..
+                        } => HistoryWriteOwner::Metadata(
+                            mezzanine_session_id.clone(),
+                            *generation,
+                            store.agent_session_metadata_checkpoint_file(mezzanine_session_id),
+                        ),
+                        RuntimeSideEffect::PersistPresentationEntries {
+                            path,
+                            attempt,
+                            entries,
+                            ..
+                        } => HistoryWriteOwner::Presentation(
+                            entries[0].conversation_id.clone(),
+                            path.clone(),
+                            *attempt,
+                            entries.len(),
+                        ),
+                        RuntimeSideEffect::PersistSteeringPresentation {
+                            path,
+                            generation,
+                            entry,
+                            ..
+                        } => HistoryWriteOwner::Steering(
+                            entry.conversation_id.clone(),
+                            path.clone(),
+                            *generation,
+                        ),
+                        _ => unreachable!("history write id belongs to a fenced effect"),
+                    };
+                    let custody = presentation_batch.as_ref().map_or_else(
+                        || Arc::new(HistoryWriteCustody::default()),
+                        |(_, _, _, custody)| custody.clone(),
+                    );
+                    let original = Box::new(queued.clone());
+                    let original = if matches!(owner, HistoryWriteOwner::ReplayEpoch(..)) {
+                        *custody
+                            .replay_offer
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner()) = Some(original);
+                        None
+                    } else {
+                        Some(original)
+                    };
                     let token = TranscriptWriteAttempt {
                         claim_id,
-                        occurrence: Arc::new(()),
-                        physical: Arc::new(()),
+                        occurrence: presentation_batch
+                            .as_ref()
+                            .map_or_else(|| Arc::new(()), |(_, token, _, _)| token.clone()),
+                        physical: presentation_batch
+                            .as_ref()
+                            .map_or_else(|| Arc::new(()), |(_, _, physical, _)| physical.clone()),
+                        receipt: None,
+                        parallel: false,
+                        history: Some(custody.clone()),
                     };
-                    self.claimed_archives.insert(
+                    self.claimed_history_writes.insert(
                         claim_id,
-                        ClaimedArchive {
-                            conversation: conversation_id.clone(),
-                            operation: *operation,
+                        ClaimedHistoryWrite {
+                            owner,
                             occurrence: token.occurrence.clone(),
                             physical: Arc::downgrade(&token.physical),
+                            original,
+                            custody,
                         },
                     );
                     Some(token)
                 } else {
-                    id.map(|claim_id| {
+                    queued.claim_id.map(|claim_id| {
+                        let claim = self
+                            .claimed_transcripts
+                            .iter_mut()
+                            .find(|claim| claim.id == claim_id)
+                            .expect("drained transcript claim has an original owner");
                         let token = TranscriptWriteAttempt {
                             claim_id,
                             occurrence: std::sync::Arc::new(()),
                             physical: std::sync::Arc::new(()),
+                            receipt: claim.receipt.clone(),
+                            parallel,
+                            history: None,
                         };
-                        self.claimed_transcripts
-                            .iter_mut()
-                            .find(|claim| claim.id == claim_id)
-                            .expect("drained transcript claim has an original owner")
-                            .attempt = Some(TranscriptWriteAttemptState {
+                        claim.attempt = Some(TranscriptWriteAttemptState {
                             occurrence: token.occurrence.clone(),
                             physical: std::sync::Arc::downgrade(&token.physical),
                             observed: false,
+                            parallel,
+                            final_drain: false,
                         });
                         token
                     })
                 };
-                (effect, attempt)
+                (queued.effect, attempt)
             })
             .collect()
     }
@@ -1330,16 +2101,148 @@ impl RuntimeSideEffectRouter {
         conversation: &str,
         operation: crate::runtime::SessionArchiveOperation,
     ) -> bool {
-        if !self.claimed_archives.get(&id).is_some_and(|claim| {
-            claim.conversation == conversation
-                && claim.operation == operation
+        if !self.settle_history_write(id, occurrence, |owner| {
+            matches!(owner, HistoryWriteOwner::Archive(name, op)
+                if name == conversation && *op == operation)
+        }) {
+            return false;
+        }
+        self.release_conversation_fence(conversation);
+        true
+    }
+
+    pub(super) fn settle_retention_attempt(
+        &mut self,
+        id: u64,
+        occurrence: &Arc<()>,
+        schedule_next: bool,
+    ) -> bool {
+        self.settle_history_write(id, occurrence, |owner| {
+            matches!(owner, HistoryWriteOwner::Retention(schedule) if *schedule == schedule_next)
+        })
+    }
+
+    pub(super) fn settle_metadata_attempt(
+        &mut self,
+        id: u64,
+        occurrence: &Arc<()>,
+        session: &str,
+        generation: u64,
+        path: &std::path::Path,
+    ) -> bool {
+        self.settle_history_write(id, occurrence, |owner| {
+            matches!(owner, HistoryWriteOwner::Metadata(name, expected, target)
+                if name == session && *expected == generation && target == path)
+        })
+    }
+
+    pub(super) fn settle_presentation_batch(
+        &mut self,
+        id: u64,
+        occurrence: &Arc<()>,
+        conversation: &str,
+        path: &std::path::Path,
+        attempts: &[u64],
+        entries: usize,
+    ) -> bool {
+        let mut batch = self
+            .claimed_history_writes
+            .iter()
+            .filter(|(_, claim)| Arc::ptr_eq(&claim.occurrence, occurrence))
+            .collect::<Vec<_>>();
+        batch.sort_unstable_by_key(|(id, _)| **id);
+        if batch.first().is_none_or(|(first, _)| **first != id)
+            || batch.len() != attempts.len()
+            || batch.iter().filter_map(|(_, claim)| match &claim.owner {
+                HistoryWriteOwner::Presentation(_, _, _, count) => Some(*count),
+                _ => None,
+            }).try_fold(0usize, usize::checked_add) != Some(entries)
+            || !batch.iter().zip(attempts).all(|((_, claim), attempt)| {
+                claim.physical.strong_count() == 0
+                    && matches!(&claim.owner, HistoryWriteOwner::Presentation(name, target, expected, _)
+                        if name == conversation && target == path && expected == attempt)
+            })
+        {
+            return false;
+        }
+        let ids = batch.into_iter().map(|(&id, _)| id).collect::<Vec<_>>();
+        for id in ids {
+            self.claimed_history_writes.remove(&id);
+            self.history_write_fences.remove(&id);
+        }
+        true
+    }
+
+    pub(super) fn settle_steering_attempt(
+        &mut self,
+        id: u64,
+        occurrence: &Arc<()>,
+        conversation: &str,
+        path: &std::path::Path,
+        generation: u64,
+    ) -> bool {
+        self.settle_history_write(id, occurrence, |owner| {
+            matches!(owner, HistoryWriteOwner::Steering(name, target, expected)
+                if name == conversation && target == path && *expected == generation)
+        })
+    }
+
+    pub(super) fn settle_replay_epoch_attempt(
+        &mut self,
+        id: u64,
+        occurrence: &Arc<()>,
+        completion: &crate::runtime::RuntimeReplayEpochCompletion,
+    ) -> bool {
+        self.settle_history_write(id, occurrence, |owner| {
+            matches!(owner, HistoryWriteOwner::ReplayEpoch(work, attempt)
+                if work == completion.publication()
+                    && *attempt == completion.attempt_number())
+        })
+    }
+
+    /// The replay worker retains its exact result before returning. A timer can
+    /// observe it even when the event carrying our writer witness was lost.
+    pub(super) fn observe_retained_replay_result(&mut self, pane: &str, generation: u64) -> bool {
+        let Some((&id, claim)) = self.claimed_history_writes.iter().find(|(_, claim)| {
+            matches!(&claim.owner, HistoryWriteOwner::ReplayEpoch(work, _)
+                if work.pane() == pane && work.generation() == generation)
+        }) else {
+            return false;
+        };
+        let HistoryWriteOwner::ReplayEpoch(work, _) = &claim.owner else {
+            unreachable!("selected a replay publication")
+        };
+        let occurrence = claim.occurrence.clone();
+        let Some(completion) = work.completed() else {
+            return false;
+        };
+        self.settle_replay_epoch_attempt(id, &occurrence, &completion)
+    }
+
+    /// The service watchdog cannot adopt or retry past an actor-owned writer
+    /// occurrence, even if the service's own attempt guard has already dropped.
+    pub(super) fn has_claimed_replay_write(&self, pane: &str, generation: u64) -> bool {
+        self.claimed_history_writes.values().any(|claim| {
+            matches!(&claim.owner, HistoryWriteOwner::ReplayEpoch(work, _)
+                if work.pane() == pane && work.generation() == generation)
+        })
+    }
+
+    fn settle_history_write(
+        &mut self,
+        id: u64,
+        occurrence: &Arc<()>,
+        matches: impl FnOnce(&HistoryWriteOwner) -> bool,
+    ) -> bool {
+        if !self.claimed_history_writes.get(&id).is_some_and(|claim| {
+            matches(&claim.owner)
                 && Arc::ptr_eq(&claim.occurrence, occurrence)
                 && claim.physical.strong_count() == 0
         }) {
             return false;
         }
-        self.claimed_archives.remove(&id);
-        self.release_conversation_fence(conversation);
+        self.claimed_history_writes.remove(&id);
+        self.history_write_fences.remove(&id);
         true
     }
 
@@ -1410,12 +2313,72 @@ impl RuntimeSideEffectRouter {
 
     /// Whether any production dispatch still owns its blocking write reservation.
     pub(super) fn has_live_transcript_write(&self) -> bool {
-        self.claimed_transcripts.iter().any(|claim| {
-            claim
-                .attempt
-                .as_ref()
-                .is_some_and(|attempt| attempt.physical.strong_count() != 0)
-        })
+        self.claimed_history_writes
+            .values()
+            .any(|claim| claim.physical.strong_count() != 0)
+            || self.claimed_transcripts.iter().any(|claim| {
+                claim
+                    .attempt
+                    .as_ref()
+                    .is_some_and(|attempt| attempt.physical.strong_count() != 0)
+            })
+    }
+
+    /// Restores retired, provably unstarted history offers at their original
+    /// queue position, including behind any independent read skipped by the
+    /// writer. Retention outcomes use normal event ingress; unknown writes
+    /// keep their original fence.
+    pub(super) fn recover_retention_writes(&mut self) -> Vec<PersistenceEvent> {
+        let mut unstarted = Vec::new();
+        let mut outcomes = Vec::new();
+        for (&id, claim) in &self.claimed_history_writes {
+            if claim.physical.strong_count() != 0 {
+                continue;
+            }
+            if let Some(outcome) = claim.custody.outcome.get() {
+                outcomes.push((
+                    id,
+                    PersistenceEvent::TranscriptClaim {
+                        claim_id: id,
+                        attempt: Some(claim.occurrence.clone()),
+                        outcome: Box::new(outcome.clone()),
+                    },
+                ));
+            } else if !claim.custody.started.load(Ordering::Acquire) {
+                unstarted.push(id);
+            }
+        }
+        unstarted.sort_unstable();
+        for id in unstarted {
+            let claim = self
+                .claimed_history_writes
+                .remove(&id)
+                .expect("located unstarted history offer");
+            let queued = *claim
+                .original
+                .or_else(|| {
+                    // The physical guard has retired, so no writer can still
+                    // access this unstarted offer's slot.
+                    claim
+                        .custody
+                        .replay_offer
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .take()
+                })
+                .expect("unstarted history offer retains its original descriptor");
+            let position = self
+                .persistence
+                .iter()
+                .position(|later| later.queue_order > queued.queue_order)
+                .unwrap_or(self.persistence.len());
+            self.persistence.insert(position, queued);
+            self.bookkeeping_writer_cursor = 0;
+            self.bookkeeping_reader_cursor = 0;
+            self.parallel_append_scan = Default::default();
+        }
+        outcomes.sort_unstable_by_key(|(id, _)| *id);
+        outcomes.into_iter().map(|(_, event)| event).collect()
     }
 
     /// Restores claimed transcript writes ahead of later queued work after a
@@ -1427,7 +2390,34 @@ impl RuntimeSideEffectRouter {
 
     /// Retries one completed attempt without disturbing other physical workers.
     pub(super) fn retry_claimed_transcript_id(&mut self, id: u64) {
+        if self.claimed_transcripts.iter().any(|claim| {
+            claim.id == id
+                && claim
+                    .attempt
+                    .as_ref()
+                    .is_some_and(|attempt| attempt.final_drain)
+        }) {
+            // The descriptor has already left the queue. Keep the original
+            // claim and fence; only replacement startup may reoffer it.
+            return;
+        }
         self.requeue_claimed_transcripts(Some(id));
+    }
+
+    /// Marks only the exact attempts being offered after publisher retirement.
+    pub(super) fn mark_final_drain_attempts(&mut self, attempts: &[PersistenceAttempt]) {
+        for (_, token) in attempts {
+            if let Some(token) = token
+                && let Some(attempt) = self
+                    .claimed_transcripts
+                    .iter_mut()
+                    .find(|claim| claim.id == token.claim_id)
+                    .and_then(|claim| claim.attempt.as_mut())
+                && Arc::ptr_eq(&attempt.occurrence, &token.occurrence)
+            {
+                attempt.final_drain = true;
+            }
+        }
     }
 
     /// Counts authenticated failed dispatches for an owned completion archive.
@@ -1485,16 +2475,22 @@ impl RuntimeSideEffectRouter {
                     position,
                     QueuedPersistence {
                         effect: claim.effect.clone(),
+                        enqueued_at: std::time::Instant::now(),
+                        // Exact claimed append retries precede fresh offers.
+                        queue_order: 0,
                         recovered_claim: Some(claim.id),
                         claim_id: Some(claim.id),
+                        history_write_id: None,
                         receipt_held: false,
                         receipt_failed: false,
+                        receipt: None,
                         direct_submission: false,
                         receipt_recovery_requested: true,
                     },
                 );
                 self.bookkeeping_writer_cursor = 0;
                 self.bookkeeping_reader_cursor = 0;
+                self.parallel_append_scan = Default::default();
                 count += 1;
             }
         }
@@ -1514,6 +2510,7 @@ impl RuntimeSideEffectRouter {
             !claim.blocked && matches!(&claim.effect, RuntimeSideEffect::PersistTranscriptEntries { batch: claimed, path: claimed_path, .. } if claimed == entries && claimed_path == path)
         }) {
             claim.blocked = true;
+            claim.receipt = None;
             if let Some(position) = self.persistence.iter().position(|queued| queued.recovered_claim == Some(claim.id)) {
                 self.remove_queued_persistence(position);
             }
@@ -1550,7 +2547,7 @@ impl RuntimeSideEffectRouter {
         id: u64,
         batch: &crate::storage::transcript::TranscriptAppendBatch,
         path: &std::path::Path,
-    ) -> Option<crate::storage::transcript::AgentTranscriptStore> {
+    ) -> Option<(crate::storage::transcript::AgentTranscriptStore, bool)> {
         let claim = self
             .claimed_transcripts
             .iter()
@@ -1560,7 +2557,9 @@ impl RuntimeSideEffectRouter {
                 store,
                 path: owned_path,
                 batch: owned,
-            } if owned_path == path && owned.shares_ordinary_proposal(batch) => Some(store.clone()),
+            } if owned_path == path && owned.shares_ordinary_proposal(batch) => {
+                Some((store.clone(), claim.direct_submission))
+            }
             _ => None,
         }
     }
@@ -1593,7 +2592,11 @@ impl RuntimeSideEffectRouter {
             .find(|claim| claim.id == id)
         {
             claim.blocked = true;
+            // Blocked claims never receive another writer offer. Preserve the
+            // logical fence and on-disk journal, not a permanently pinned slot.
+            claim.receipt = None;
         }
+        self.parallel_append_scan = Default::default();
         self.remove_recovered_persistence(id);
     }
 
@@ -1632,16 +2635,21 @@ impl RuntimeSideEffectRouter {
         })
     }
 
-    /// Observes retention of an exact append, including blocked claims.
+    /// Observes retention of an exact append, including held admission and
+    /// blocked writer claims. Neither stage alone proves full retirement.
     #[cfg(test)]
     pub(super) fn retains_transcript_claim_for_tests(
         &self,
         entries: &crate::storage::transcript::TranscriptAppendBatch,
         path: &std::path::Path,
     ) -> bool {
-        self.claimed_transcripts.iter().any(|claim| {
-            matches!(&claim.effect, RuntimeSideEffect::PersistTranscriptEntries { batch: claimed, path: claimed_path, .. } if claimed == entries && claimed_path == path)
-        })
+        self.claimed_transcripts
+            .iter()
+            .map(|claim| &claim.effect)
+            .chain(self.persistence.iter().map(|queued| &queued.effect))
+            .any(|effect| {
+                matches!(effect, RuntimeSideEffect::PersistTranscriptEntries { batch: claimed, path: claimed_path, .. } if claimed == entries && claimed_path == path)
+            })
     }
 
     /// Untagged compatibility outcomes cannot settle a production writer claim.
@@ -1727,6 +2735,7 @@ impl RuntimeSideEffectRouter {
         if self.persistence.len() != len {
             self.bookkeeping_writer_cursor = 0;
             self.bookkeeping_reader_cursor = 0;
+            self.parallel_append_scan = Default::default();
         }
     }
 
@@ -1897,12 +2906,11 @@ impl RuntimeSideEffectRouter {
         }
         let remaining = limit.saturating_sub(drained.len());
         for _ in 0..remaining.min(self.persistence.len()) {
-            if self.persistence.front().is_some_and(|queued| {
-                matches!(
-                    queued.effect,
-                    RuntimeSideEffect::PersistSessionArchive { .. }
-                )
-            }) {
+            if self
+                .persistence
+                .front()
+                .is_some_and(|queued| queued.history_write_id.is_some())
+            {
                 break;
             }
             let queued = self
@@ -1946,6 +2954,776 @@ mod transcript_claim_tests {
     use super::*;
     use mez_agent::transcript::{TranscriptEntry, TranscriptRole};
 
+    /// A held owner with a long train of followers cannot hide the first
+    /// independent ready append beyond one bounded inspection window.
+    #[test]
+    fn parallel_append_resumes_scan_past_dependent_followers() {
+        let store = crate::storage::transcript::AgentTranscriptStore::new(std::env::temp_dir());
+        let mut route = RuntimeSideEffectRouter::default();
+        for index in 0..=BOOKKEEPING_SCAN_LIMIT + 1 {
+            let row = TranscriptEntry {
+                conversation_id: match index {
+                    BOOKKEEPING_SCAN_LIMIT => "independent".into(),
+                    index if index > BOOKKEEPING_SCAN_LIMIT => "later".into(),
+                    _ => "held".into(),
+                },
+                sequence: index as u64 + 1,
+                created_at_unix_seconds: 1,
+                role: TranscriptRole::User,
+                turn_id: "turn-1".into(),
+                agent_id: "agent-%1".into(),
+                pane_id: "%1".into(),
+                content: "generated append".into(),
+            };
+            route.push_persistence(RuntimeSideEffect::PersistTranscriptEntries {
+                path: store.transcript_path(&row.conversation_id).unwrap(),
+                store: store.clone(),
+                batch: crate::storage::transcript::TranscriptAppendBatch::owned_rows(vec![row])
+                    .unwrap(),
+            });
+            if (1..=BOOKKEEPING_SCAN_LIMIT).contains(&index) {
+                assert!(route.finish_transcript_receipt(route.next_transcript_claim_id(), true));
+            }
+        }
+        let ready = route.persistence[BOOKKEEPING_SCAN_LIMIT].claim_id.unwrap();
+        assert!(route.drain_parallel_append().is_none());
+        assert_eq!(route.parallel_append_scan.0, BOOKKEEPING_SCAN_LIMIT);
+        assert!(!route.final_writer_drain_ready().unwrap());
+        // A callback for an unexamined tail entry must not send the scan
+        // back across the same held owner and all of its followers.
+        assert!(route.finish_transcript_receipt(route.next_transcript_claim_id(), true));
+        route.push_persistence(RuntimeSideEffect::Persist {
+            target: crate::runtime::PersistenceTarget::AuditLog,
+            path: std::env::temp_dir().join("unexecuted-tail-barrier"),
+            bytes: Vec::new(),
+            mode: crate::runtime::PersistenceWriteMode::Append,
+        });
+        // Removing an unexamined entry cannot change the checked prefix.
+        assert!(
+            route
+                .remove_queued_persistence(BOOKKEEPING_SCAN_LIMIT + 2)
+                .is_some()
+        );
+        let (_, attempt) = route.drain_parallel_append().unwrap();
+        assert_eq!(attempt.unwrap().claim_id, ready);
+        assert_eq!(route.persistence.len(), BOOKKEEPING_SCAN_LIMIT + 1);
+    }
+
+    /// A returned failure keeps its source fenced but frees a writer slot only
+    /// after the actor authenticates the original result.
+    #[test]
+    fn parallel_append_capacity_counts_unobserved_attempts_not_retained_failures() {
+        let store = crate::storage::transcript::AgentTranscriptStore::new(std::env::temp_dir());
+        let mut route = RuntimeSideEffectRouter::default();
+        let mut ids = Vec::new();
+        for index in 0..=MAX_OWNERS {
+            let row = TranscriptEntry {
+                conversation_id: format!("parallel-owner-{index}"),
+                sequence: 1,
+                created_at_unix_seconds: 1,
+                role: TranscriptRole::User,
+                turn_id: "turn-1".into(),
+                agent_id: "agent-%1".into(),
+                pane_id: "%1".into(),
+                content: "generated append".into(),
+            };
+            route.push_persistence(RuntimeSideEffect::PersistTranscriptEntries {
+                path: store.transcript_path(&row.conversation_id).unwrap(),
+                store: store.clone(),
+                batch: crate::storage::transcript::TranscriptAppendBatch::owned_rows(vec![row])
+                    .unwrap(),
+            });
+            let id = route.next_transcript_claim_id();
+            assert!(route.finish_transcript_receipt(id, true));
+            ids.push(id);
+        }
+        let mut issued = Vec::new();
+        for id in &ids[..MAX_OWNERS] {
+            let (effect, attempt) = route.drain_parallel_append().unwrap();
+            let attempt = attempt.unwrap();
+            assert_eq!(attempt.claim_id, *id);
+            issued.push((effect, attempt));
+        }
+        assert!(route.drain_parallel_append().is_none());
+
+        let (effect, attempt) = issued.remove(0);
+        let RuntimeSideEffect::PersistTranscriptEntries { batch, path, .. } = effect else {
+            unreachable!("fixture issued only ordinary appends");
+        };
+        let TranscriptWriteAttempt {
+            claim_id,
+            occurrence,
+            physical,
+            ..
+        } = attempt;
+        drop(physical);
+        assert!(route.drain_parallel_append().is_none());
+        assert!(route.observe_transcript_attempt(claim_id, Some(&occurrence)));
+        route.block_claimed_transcript_id(claim_id, &batch, &path);
+        assert!(route.retains_transcript_claim_for_tests(&batch, &path));
+        let (_, next) = route.drain_parallel_append().unwrap();
+        assert_eq!(next.unwrap().claim_id, ids[MAX_OWNERS]);
+    }
+
+    /// A retry reuses its claim ID but must not take every offer while a
+    /// ready independent conversation is queued before the shared barrier.
+    #[test]
+    fn parallel_append_gives_ready_sibling_a_turn_after_retry() {
+        use crate::storage::transcript::{AgentTranscriptStore, TranscriptAppendBatch};
+
+        let store = AgentTranscriptStore::new(std::env::temp_dir());
+        let push = |route: &mut RuntimeSideEffectRouter, cid: &str, sequence| {
+            let row = TranscriptEntry {
+                conversation_id: cid.into(),
+                sequence,
+                created_at_unix_seconds: 1,
+                role: TranscriptRole::User,
+                turn_id: "turn-1".into(),
+                agent_id: "agent-%1".into(),
+                pane_id: "%1".into(),
+                content: "generated append".into(),
+            };
+            let path = store.transcript_path(cid).unwrap();
+            let batch = TranscriptAppendBatch::owned_rows(vec![row]).unwrap();
+            route.push_persistence(RuntimeSideEffect::PersistTranscriptEntries {
+                store: store.clone(),
+                path: path.clone(),
+                batch: batch.clone(),
+            });
+            let id = route.next_transcript_claim_id();
+            assert!(route.finish_transcript_receipt(id, true));
+            (id, batch, path)
+        };
+        let mut route = RuntimeSideEffectRouter::default();
+        let (id, batch, path) = push(&mut route, "retrying", 1);
+        let (other, other_batch, other_path) = push(&mut route, "also-retrying", 1);
+        let mut initial = Vec::new();
+        for expected in [id, other] {
+            let (_, attempt) = route.drain_parallel_append().unwrap();
+            let attempt = attempt.unwrap();
+            assert_eq!(attempt.claim_id, expected);
+            initial.push(attempt);
+        }
+        let (follower, _, _) = push(&mut route, "retrying", 2);
+        push(&mut route, "also-retrying", 2);
+        for sequence in 3..=BOOKKEEPING_SCAN_LIMIT as u64 + 1 {
+            push(&mut route, "retrying", sequence);
+        }
+        let (sibling, sibling_batch, sibling_path) = push(&mut route, "ready", 1);
+        route.push_persistence(RuntimeSideEffect::Persist {
+            target: crate::runtime::PersistenceTarget::AuditLog,
+            path: std::env::temp_dir().join("unexecuted-retry-barrier"),
+            bytes: Vec::new(),
+            mode: crate::runtime::PersistenceWriteMode::Append,
+        });
+        let _ = push(&mut route, "behind-audit", 1);
+
+        let fail = |route: &mut RuntimeSideEffectRouter, attempt: TranscriptWriteAttempt| {
+            drop(attempt.physical);
+            assert!(route.observe_transcript_attempt(attempt.claim_id, Some(&attempt.occurrence)));
+            route.retry_claimed_transcript_id(attempt.claim_id);
+        };
+        for attempt in initial {
+            fail(&mut route, attempt);
+        }
+        for expected in [id, other] {
+            let (_, attempt) = route.drain_parallel_append().unwrap();
+            let attempt = attempt.unwrap();
+            assert_eq!(attempt.claim_id, expected);
+            fail(&mut route, attempt);
+        }
+
+        assert!(route.drain_parallel_append().is_none());
+        assert!(route.drain_persistence_attempts(8, None, true).is_empty());
+        assert!(!route.final_writer_drain_ready().unwrap());
+        let (_, attempt) = route.drain_parallel_append().unwrap();
+        let attempt = attempt.unwrap();
+        assert_eq!(attempt.claim_id, sibling);
+        drop(attempt.physical);
+        assert!(route.observe_transcript_attempt(sibling, Some(&attempt.occurrence)));
+        assert!(route.settle_claimed_transcript_id(sibling, &sibling_batch, &sibling_path));
+        assert!(route.retains_transcript_claim_for_tests(&batch, &path));
+        assert!(route.retains_transcript_claim_for_tests(&other_batch, &other_path));
+        let (_, attempt) = route.drain_parallel_append().unwrap();
+        assert_eq!(attempt.unwrap().claim_id, id);
+        let (_, attempt) = route.drain_parallel_append().unwrap();
+        assert_eq!(attempt.unwrap().claim_id, other);
+        assert!(route.drain_parallel_append().is_none());
+        assert_eq!(route.persistence.front().unwrap().claim_id, Some(follower));
+    }
+
+    /// Even after the blocking worker returns, the ordered fallback cannot
+    /// cross an unobserved append to take a shared write at the queue head.
+    #[test]
+    fn ordered_writer_waits_for_original_append_observation() {
+        assert_ordered_writer_preserves_original_append(false);
+    }
+
+    /// A serial append to a different logical name is not proof that its
+    /// storage is independent of an earlier, unresolved claim.
+    #[test]
+    fn ordered_writer_keeps_unqualified_append_behind_retained_claim() {
+        assert_ordered_writer_preserves_original_append(true);
+    }
+
+    fn assert_ordered_writer_preserves_original_append(ordinary_follower: bool) {
+        let store = crate::storage::transcript::AgentTranscriptStore::new(std::env::temp_dir());
+        let row = TranscriptEntry {
+            conversation_id: "unobserved-append".into(),
+            sequence: 1,
+            created_at_unix_seconds: 1,
+            role: TranscriptRole::User,
+            turn_id: "turn-1".into(),
+            agent_id: "agent-%1".into(),
+            pane_id: "%1".into(),
+            content: "generated append".into(),
+        };
+        let batch =
+            crate::storage::transcript::TranscriptAppendBatch::owned_rows(vec![row.clone()])
+                .unwrap();
+        let path = store.transcript_path(batch.conversation_id()).unwrap();
+        let mut route = RuntimeSideEffectRouter::default();
+        route.push_persistence(RuntimeSideEffect::PersistTranscriptEntries {
+            store: store.clone(),
+            path: path.clone(),
+            batch: batch.clone(),
+        });
+        let id = route.next_transcript_claim_id();
+        assert!(route.finish_transcript_receipt(id, true));
+        let (_, attempt) = route.drain_parallel_append().unwrap();
+        let TranscriptWriteAttempt {
+            occurrence,
+            physical,
+            ..
+        } = attempt.unwrap();
+        let successor = if ordinary_follower {
+            let row = TranscriptEntry {
+                conversation_id: "unqualified-successor".into(),
+                ..row
+            };
+            route.push_persistence(RuntimeSideEffect::PersistTranscriptEntries {
+                path: store.transcript_path(&row.conversation_id).unwrap(),
+                store,
+                batch: crate::storage::transcript::TranscriptAppendBatch::owned_rows(vec![row])
+                    .unwrap(),
+            });
+            let id = route.next_transcript_claim_id();
+            assert!(route.finish_transcript_receipt(id, true));
+            Some(id)
+        } else {
+            route.push_persistence(RuntimeSideEffect::Persist {
+                target: crate::runtime::PersistenceTarget::AuditLog,
+                path: std::env::temp_dir().join("unexecuted-after-append"),
+                bytes: Vec::new(),
+                mode: crate::runtime::PersistenceWriteMode::Append,
+            });
+            None
+        };
+        assert!(route.drain_persistence_attempts(8, None, true).is_empty());
+        drop(physical);
+        assert!(route.drain_persistence_attempts(8, None, true).is_empty());
+        assert!(!route.observe_transcript_attempt(id, Some(&Arc::new(()))));
+        assert!(route.observe_transcript_attempt(id, Some(&occurrence)));
+        assert!(route.drain_persistence_attempts(8, None, true).is_empty());
+        assert!(route.final_writer_drain_ready().is_err());
+        route.retry_claimed_transcript_id(id);
+        let mut retry = route.drain_persistence_attempts(8, None, true);
+        assert_eq!(retry.len(), 1);
+        let (_, Some(retry)) = retry.pop().unwrap() else {
+            panic!("original retry has no attempt witness");
+        };
+        assert_eq!(retry.claim_id, id);
+        drop(retry.physical);
+        assert!(!route.observe_transcript_attempt(id, Some(&occurrence)));
+        assert!(route.observe_transcript_attempt(id, Some(&retry.occurrence)));
+        assert!(route.settle_claimed_transcript_id(id, &batch, &path));
+        let next = route.drain_persistence_attempts(8, None, true);
+        match (successor, next.as_slice()) {
+            (Some(id), [(RuntimeSideEffect::PersistTranscriptEntries { .. }, Some(attempt))]) => {
+                assert_eq!(attempt.claim_id, id);
+            }
+            (None, [(RuntimeSideEffect::Persist { .. }, None)]) => {}
+            _ => panic!("ordered writer did not release the successor after exact settlement"),
+        }
+    }
+
+    /// Only an independent same-store append before the first shared barrier
+    /// may pass a held owner. Case variants can name one physical lane.
+    #[test]
+    fn parallel_append_does_not_pass_a_case_alias_or_shared_barrier() {
+        let root = std::env::temp_dir().join("mez-route-parallel-append");
+        let store = crate::storage::transcript::AgentTranscriptStore::new(&root);
+        let mut route = RuntimeSideEffectRouter::default();
+        let mut push_append = |conversation: &str, ready: bool| {
+            let row = TranscriptEntry {
+                conversation_id: conversation.into(),
+                sequence: 1,
+                created_at_unix_seconds: 1,
+                role: TranscriptRole::User,
+                turn_id: "turn-1".into(),
+                agent_id: "agent-%1".into(),
+                pane_id: "%1".into(),
+                content: "generated append".into(),
+            };
+            route.push_persistence(RuntimeSideEffect::PersistTranscriptEntries {
+                store: store.clone(),
+                path: store.transcript_path(conversation).unwrap(),
+                batch: crate::storage::transcript::TranscriptAppendBatch::owned_rows(vec![row])
+                    .unwrap(),
+            });
+            let id = route.next_transcript_claim_id();
+            if ready {
+                assert!(route.finish_transcript_receipt(id, true));
+            }
+            id
+        };
+        let held = push_append("held", false);
+        let alias = push_append("HELD", true);
+        let independent = push_append("independent", true);
+        route.push_persistence(RuntimeSideEffect::Persist {
+            target: crate::runtime::PersistenceTarget::AuditLog,
+            path: root.join("audit.jsonl"),
+            bytes: Vec::new(),
+            mode: crate::runtime::PersistenceWriteMode::Append,
+        });
+        let row = TranscriptEntry {
+            conversation_id: "behind-barrier".into(),
+            sequence: 1,
+            created_at_unix_seconds: 1,
+            role: TranscriptRole::User,
+            turn_id: "turn-1".into(),
+            agent_id: "agent-%1".into(),
+            pane_id: "%1".into(),
+            content: "generated append".into(),
+        };
+        route.push_persistence(RuntimeSideEffect::PersistTranscriptEntries {
+            path: store.transcript_path(&row.conversation_id).unwrap(),
+            store,
+            batch: crate::storage::transcript::TranscriptAppendBatch::owned_rows(vec![row])
+                .unwrap(),
+        });
+        let behind_barrier = route.next_transcript_claim_id();
+        let receipts = route.hold_transcript_receipts_after(0);
+        assert_eq!(
+            receipts.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            [held, behind_barrier]
+        );
+        assert!(super::super::receipt_frontier::can_split_receipt_group(
+            &receipts
+        ));
+        assert!(!route.can_split_receipt_group(&receipts));
+        assert!(route.finish_transcript_receipt(behind_barrier, true));
+
+        let (_, attempt) = route.drain_parallel_append().unwrap();
+        assert_eq!(attempt.unwrap().claim_id, independent);
+        assert!(route.drain_parallel_append().is_none());
+        assert!(route.drain_persistence_attempts(8, None, true).is_empty());
+
+        assert!(route.finish_transcript_receipt(held, true));
+        let (_, attempt) = route.drain_parallel_append().unwrap();
+        assert_eq!(attempt.unwrap().claim_id, held);
+        assert!(route.drain_parallel_append().is_none());
+        assert!(route.drain_persistence_attempts(8, None, true).is_empty());
+        assert_eq!(route.persistence.front().unwrap().claim_id, Some(alias));
+    }
+
+    /// A parked pre-RAW refusal does not grant authority to advance an alias
+    /// or pass a shared barrier. An uncertain dispatch cannot park at all.
+    #[test]
+    fn parallel_append_parks_only_authenticated_pre_raw_refusals() {
+        for uncertain in [false, true] {
+            let root = std::env::temp_dir().join("mez-route-parked-append");
+            let original = crate::storage::transcript::AgentTranscriptStore::new(&root);
+            let replacement = crate::storage::transcript::AgentTranscriptStore::new(&root);
+            let mut route = RuntimeSideEffectRouter::default();
+            let push = |route: &mut RuntimeSideEffectRouter,
+                        store: &crate::storage::transcript::AgentTranscriptStore,
+                        conversation: &str| {
+                let batch = crate::storage::transcript::TranscriptAppendBatch::owned_rows(vec![
+                    TranscriptEntry {
+                        conversation_id: conversation.into(),
+                        sequence: 1,
+                        created_at_unix_seconds: 1,
+                        role: TranscriptRole::User,
+                        turn_id: "turn-1".into(),
+                        agent_id: "agent-%1".into(),
+                        pane_id: "%1".into(),
+                        content: "generated append".into(),
+                    },
+                ])
+                .unwrap();
+                let path = store.transcript_path(conversation).unwrap();
+                route.push_persistence(RuntimeSideEffect::PersistTranscriptEntries {
+                    store: store.clone(),
+                    path: path.clone(),
+                    batch: batch.clone(),
+                });
+                let id = route.next_transcript_claim_id();
+                assert!(route.finish_transcript_receipt(id, true));
+                (id, batch, path)
+            };
+            let (failed, batch, path) = push(&mut route, &original, "parked");
+            let Some((_, Some(attempt))) = route.drain_persistence_attempts(8, None, true).pop()
+            else {
+                panic!("expected the original ordered write attempt");
+            };
+            drop(attempt.physical);
+            if uncertain {
+                // Startup may reoffer a physically retired attempt with a
+                // lost callback; a subsequent pre-RAW refusal proves nothing
+                // about whether that earlier attempt changed the archive.
+                assert_eq!(route.recover_claimed_transcripts(), 1);
+            }
+            let occurrence = if uncertain {
+                let Some((_, Some(attempt))) =
+                    route.drain_persistence_attempts(8, None, true).pop()
+                else {
+                    panic!("expected an exact ordered retry");
+                };
+                drop(attempt.physical);
+                attempt.occurrence
+            } else {
+                attempt.occurrence
+            };
+            assert!(route.observe_transcript_attempt(failed, Some(&occurrence)));
+            route.record_transcript_attempt_failure(
+                failed,
+                Some(TranscriptWriteFailureEvidence::Store {
+                    first: Some(
+                        mez_transcript_store::OrdinaryAppendFailureStage::BeforeRawReconciliation,
+                    ),
+                    retry: None,
+                    recovered_prior_history: false,
+                }),
+                "generated pre-RAW refusal",
+            );
+            route.block_claimed_transcript_id(failed, &batch, &path);
+
+            let (alias, _, _) = push(&mut route, &replacement, "PARKED");
+            let (sibling, sibling_batch, sibling_path) = push(&mut route, &replacement, "sibling");
+            route.push_persistence(RuntimeSideEffect::Persist {
+                target: crate::runtime::PersistenceTarget::AuditLog,
+                path: root.join("audit.jsonl"),
+                bytes: Vec::new(),
+                mode: crate::runtime::PersistenceWriteMode::Append,
+            });
+            let (later, _, _) = push(&mut route, &replacement, "after-barrier");
+            if !uncertain {
+                let Some((_, Some(attempt))) = route.drain_parallel_append() else {
+                    panic!("expected the independent write before the barrier");
+                };
+                assert_eq!(attempt.claim_id, sibling);
+                drop(attempt.physical);
+                assert!(route.observe_transcript_attempt(sibling, Some(&attempt.occurrence)));
+                assert!(route.settle_claimed_transcript_id(sibling, &sibling_batch, &sibling_path));
+            }
+            assert!(route.drain_parallel_append().is_none());
+            assert!(route.drain_persistence_attempts(8, None, true).is_empty());
+            assert!(route.retains_transcript_claim_for_tests(&batch, &path));
+            assert!(route.final_writer_drain_ready().is_err());
+            assert_eq!(route.persistence.front().unwrap().claim_id, Some(alias));
+            assert_eq!(route.persistence.back().unwrap().claim_id, Some(later));
+        }
+    }
+
+    /// A serial offer remains a barrier even when its payload would otherwise
+    /// qualify for the parallel route. Returning from disk is not settlement.
+    #[test]
+    fn parallel_append_waits_for_serial_attempt_settlement() {
+        let store = crate::storage::transcript::AgentTranscriptStore::new(std::env::temp_dir());
+        let mut route = RuntimeSideEffectRouter::default();
+        let mut append = |conversation: &str| {
+            let row = TranscriptEntry {
+                conversation_id: conversation.into(),
+                sequence: 1,
+                created_at_unix_seconds: 1,
+                role: TranscriptRole::User,
+                turn_id: "turn-1".into(),
+                agent_id: "agent-%1".into(),
+                pane_id: "%1".into(),
+                content: "generated append".into(),
+            };
+            let batch =
+                crate::storage::transcript::TranscriptAppendBatch::owned_rows(vec![row]).unwrap();
+            let path = store.transcript_path(conversation).unwrap();
+            route.push_persistence(RuntimeSideEffect::PersistTranscriptEntries {
+                store: store.clone(),
+                path: path.clone(),
+                batch: batch.clone(),
+            });
+            let id = route.next_transcript_claim_id();
+            assert!(route.finish_transcript_receipt(id, true));
+            (id, batch, path)
+        };
+        let (id, batch, path) = append("serial-owner");
+        let (sibling, _, _) = append("ready-sibling");
+        let mut offered = route.drain_persistence_attempts(2, None, true);
+        assert_eq!(offered.len(), 1);
+        let Some((_, Some(attempt))) = offered.pop() else {
+            panic!("serial write was not witnessed");
+        };
+        assert_eq!(attempt.claim_id, id);
+        assert!(route.drain_parallel_append().is_none());
+        drop(attempt.physical);
+        assert!(route.drain_parallel_append().is_none());
+        assert!(!route.observe_transcript_attempt(id, Some(&Arc::new(()))));
+        assert!(route.drain_parallel_append().is_none());
+        assert!(route.observe_transcript_attempt(id, Some(&attempt.occurrence)));
+        route.retry_claimed_transcript_id(id);
+        assert!(route.drain_parallel_append().is_none());
+        let mut retry = route.drain_persistence_attempts(2, None, true);
+        let Some((_, Some(retry))) = retry.pop() else {
+            panic!("serial retry was not witnessed");
+        };
+        assert_eq!(retry.claim_id, id);
+        drop(retry.physical);
+        assert!(!route.observe_transcript_attempt(id, Some(&attempt.occurrence)));
+        assert!(route.observe_transcript_attempt(id, Some(&retry.occurrence)));
+        assert!(route.settle_claimed_transcript_id(id, &batch, &path));
+        let (_, attempt) = route.drain_parallel_append().unwrap();
+        assert_eq!(attempt.unwrap().claim_id, sibling);
+    }
+
+    /// Retention is a shared history write, even for conversations not bound
+    /// to a live pane. Its exact settlement releases only its own occurrence.
+    #[test]
+    fn retention_fence_survives_dispatch_and_requires_exact_acknowledgement() {
+        let mut route = RuntimeSideEffectRouter::default();
+        let store = crate::storage::transcript::AgentTranscriptStore::new(std::env::temp_dir());
+        let conversation = "retention-follower";
+        let effect = RuntimeSideEffect::PersistTranscriptEntries {
+            store: store.clone(),
+            path: store.transcript_path(conversation).unwrap(),
+            batch: crate::storage::transcript::TranscriptAppendBatch::owned_rows(vec![
+                TranscriptEntry {
+                    conversation_id: conversation.into(),
+                    sequence: 1,
+                    created_at_unix_seconds: 1,
+                    role: TranscriptRole::User,
+                    turn_id: "turn-1".into(),
+                    agent_id: "agent-%1".into(),
+                    pane_id: "%1".into(),
+                    content: "generated append".into(),
+                },
+            ])
+            .unwrap(),
+        };
+        for schedule_next in [false, true] {
+            route.push_persistence(RuntimeSideEffect::PersistSavedSessionRetention {
+                store: store.clone(),
+                now_unix_seconds: 2,
+                protected_conversation_ids: if schedule_next {
+                    Default::default()
+                } else {
+                    [conversation.to_ascii_uppercase()].into()
+                },
+                schedule_next,
+            });
+        }
+        route.push_persistence(effect.clone());
+        let id = route.next_transcript_claim_id();
+        assert!(route.receipt_waits_for_history_write(id, &effect));
+        assert!(!route.receipt_waits_for_history_write(0, &effect));
+        assert!(route.drain_persistence(8).is_empty());
+        for schedule_next in [false, true] {
+            let mut offers = route.drain_persistence_attempts(8, None, true);
+            assert_eq!(offers.len(), 1);
+            let (_, Some(attempt)) = offers.pop().unwrap() else {
+                panic!("retention must carry a writer witness");
+            };
+            assert!(route.receipt_waits_for_history_write(id, &effect));
+            assert!(!route.settle_retention_attempt(
+                attempt.claim_id,
+                &attempt.occurrence,
+                schedule_next
+            ));
+            drop(attempt.physical);
+            assert!(!route.settle_retention_attempt(
+                attempt.claim_id,
+                &Arc::new(()),
+                schedule_next
+            ));
+            assert!(!route.settle_retention_attempt(
+                attempt.claim_id,
+                &attempt.occurrence,
+                !schedule_next
+            ));
+            assert!(route.receipt_waits_for_history_write(id, &effect));
+            assert!(route.settle_retention_attempt(
+                attempt.claim_id,
+                &attempt.occurrence,
+                schedule_next
+            ));
+            assert_eq!(
+                route.receipt_waits_for_history_write(id, &effect),
+                !schedule_next
+            );
+        }
+        route.push_persistence(RuntimeSideEffect::PersistSavedSessionRetention {
+            store,
+            now_unix_seconds: 2,
+            protected_conversation_ids: [conversation.to_ascii_uppercase()].into(),
+            schedule_next: false,
+        });
+        route.push_persistence(effect.clone());
+        assert!(!route.receipt_waits_for_history_write(route.next_transcript_claim_id(), &effect));
+    }
+
+    /// Replacement may recover an exact result or an unstarted descriptor,
+    /// but cannot infer either from the loss of the physical guard alone.
+    #[test]
+    fn retention_recovery_preserves_original_fence_and_outcome() {
+        let store = crate::storage::transcript::AgentTranscriptStore::new(std::env::temp_dir());
+        let mut route = RuntimeSideEffectRouter::default();
+        let effect = RuntimeSideEffect::PersistSavedSessionRetention {
+            store,
+            now_unix_seconds: 2,
+            protected_conversation_ids: Default::default(),
+            schedule_next: true,
+        };
+        route.push_persistence(effect.clone());
+        let (_, first) = route
+            .drain_persistence_attempts(1, None, true)
+            .pop()
+            .unwrap();
+        let first = first.unwrap();
+        let id = first.claim_id;
+        let old_occurrence = first.occurrence.clone();
+        assert!(route.recover_retention_writes().is_empty());
+        assert!(route.persistence.is_empty());
+        drop(first);
+        assert!(route.recover_retention_writes().is_empty());
+        assert_eq!(route.history_write_fences.len(), 1);
+        let (_, second) = route
+            .drain_persistence_attempts(1, None, true)
+            .pop()
+            .unwrap();
+        let second = second.unwrap();
+        assert_eq!(second.claim_id, id);
+        assert!(!Arc::ptr_eq(&second.occurrence, &old_occurrence));
+        let outcome = PersistenceEvent::SavedSessionRetentionFailed {
+            error: "original retention failure".into(),
+            schedule_next: true,
+        };
+        let retained = second.history.as_ref().unwrap();
+        retained.started.store(true, Ordering::Release);
+        retained.outcome.set(outcome.clone()).unwrap();
+        assert!(route.recover_retention_writes().is_empty());
+        drop(second.physical);
+        let recovered = route.recover_retention_writes();
+        assert_eq!(
+            recovered,
+            [PersistenceEvent::TranscriptClaim {
+                claim_id: id,
+                attempt: Some(second.occurrence.clone()),
+                outcome: Box::new(outcome),
+            }]
+        );
+        assert!(!route.settle_retention_attempt(id, &old_occurrence, true));
+        assert!(route.settle_retention_attempt(id, &second.occurrence, true));
+        assert!(route.recover_retention_writes().is_empty());
+        assert!(route.history_write_fences.is_empty());
+
+        route.push_persistence(effect);
+        let (_, unknown) = route
+            .drain_persistence_attempts(1, None, true)
+            .pop()
+            .unwrap();
+        let unknown = unknown.unwrap();
+        unknown
+            .history
+            .as_ref()
+            .unwrap()
+            .started
+            .store(true, Ordering::Release);
+        drop(unknown);
+        assert!(route.recover_retention_writes().is_empty());
+        assert!(route.drain_persistence_attempts(1, None, true).is_empty());
+        assert_eq!(route.history_write_fences.len(), 1);
+        assert!(route.final_writer_drain_ready().is_err());
+    }
+
+    #[test]
+    fn presentation_batch_fences_alias_receipt_until_whole_batch_settles() {
+        let store = crate::storage::transcript::AgentTranscriptStore::new(std::env::temp_dir());
+        let mut route = RuntimeSideEffectRouter::default();
+        let path = store.presentation_path("presentation-fence").unwrap();
+        for attempt in [7, 8] {
+            route.push_persistence(RuntimeSideEffect::PersistPresentationEntries {
+                store: store.clone(),
+                path: path.clone(),
+                attempt,
+                screen_owner: None,
+                entries: vec![crate::storage::transcript::AgentPresentationEntry {
+                    conversation_id: "presentation-fence".into(),
+                    sequence: 0,
+                    created_at_unix_seconds: 1,
+                    presentation: None,
+                    pane_id: "%1".into(),
+                    turn_id: None,
+                    terminal_width: 80,
+                    style_names: Vec::new(),
+                    display_lines: vec!["generated presentation".into()],
+                    copy_lines: Vec::new(),
+                    ansi_text: None,
+                    source_text: None,
+                    source_content_type: None,
+                }],
+            });
+        }
+        let append = |conversation: &str| RuntimeSideEffect::PersistTranscriptEntries {
+            store: store.clone(),
+            path: store.transcript_path(conversation).unwrap(),
+            batch: crate::storage::transcript::TranscriptAppendBatch::owned_rows(vec![
+                TranscriptEntry {
+                    conversation_id: conversation.into(),
+                    sequence: 1,
+                    created_at_unix_seconds: 1,
+                    role: TranscriptRole::User,
+                    turn_id: "turn-1".into(),
+                    agent_id: "agent-%1".into(),
+                    pane_id: "%1".into(),
+                    content: "generated append".into(),
+                },
+            ])
+            .unwrap(),
+        };
+        let alias = append("PRESENTATION-FENCE");
+        route.push_persistence(alias.clone());
+        let receipt_id = route.next_transcript_claim_id();
+        assert!(route.receipt_waits_for_history_write(receipt_id, &alias));
+        assert!(!route.receipt_waits_for_history_write(receipt_id, &append("unrelated")));
+
+        let mut offered = route.drain_persistence_attempts(8, None, true).into_iter();
+        let first = offered.next().unwrap().1.unwrap();
+        let second = offered.next().unwrap().1.unwrap();
+        assert!(offered.next().is_none());
+        assert!(Arc::ptr_eq(&first.occurrence, &second.occurrence));
+        assert!(Arc::ptr_eq(&first.physical, &second.physical));
+        let id = first.claim_id;
+        let token = first.occurrence.clone();
+        drop(first);
+        let settle = |route: &mut RuntimeSideEffectRouter, attempts: &[u64], entries| {
+            route.settle_presentation_batch(
+                id,
+                &token,
+                "presentation-fence",
+                &path,
+                attempts,
+                entries,
+            )
+        };
+        assert!(!settle(&mut route, &[7, 8], 2));
+        drop(second);
+        assert!(!settle(&mut route, &[7], 1));
+        assert!(!settle(&mut route, &[8, 7], 2));
+        assert!(!settle(&mut route, &[7, 8], 1));
+        assert!(route.receipt_waits_for_history_write(receipt_id, &alias));
+        assert!(settle(&mut route, &[7, 8], 2));
+        assert!(!settle(&mut route, &[7, 8], 2));
+        assert!(!route.receipt_waits_for_history_write(receipt_id, &alias));
+    }
+
     /// Dequeue is not archive settlement. Even physical return cannot release
     /// the fence until the actor observes the matching operation and occurrence.
     #[test]
@@ -1953,8 +3731,9 @@ mod transcript_claim_tests {
         let mut route = RuntimeSideEffectRouter::default();
         let conversation = "archive-fence";
         let operation = crate::runtime::SessionArchiveOperation::Restore;
+        let store = crate::storage::transcript::AgentTranscriptStore::new(std::env::temp_dir());
         route.push_persistence(RuntimeSideEffect::PersistSessionArchive {
-            store: crate::storage::transcript::AgentTranscriptStore::new(std::env::temp_dir()),
+            store: store.clone(),
             conversation_id: conversation.into(),
             operation,
         });
@@ -1966,27 +3745,74 @@ mod transcript_claim_tests {
         });
         assert!(route.drain_persistence(2).is_empty());
         assert!(route.drain_compat(2).is_empty());
-        let (_, attempt) = route.drain_persistence_attempts(1, None).pop().unwrap();
+        let mut offered = route.drain_persistence_attempts(8, None, true);
+        assert_eq!(offered.len(), 1, "archive mutation must run alone");
+        let (_, attempt) = offered.pop().unwrap();
         // A later first append must still initialize its durable generation.
         assert_eq!(route.next_transcript_claim_id(), 0);
-        assert!(matches!(
-            route.drain_persistence(1).as_slice(),
-            [RuntimeSideEffect::Persist { .. }]
-        ));
+        // Put a ready append at the actual frontier. An audit at the head
+        // alone would make the lateral drain return None even without a fence.
+        let row = TranscriptEntry {
+            conversation_id: "unrelated-archive-follower".into(),
+            sequence: 1,
+            created_at_unix_seconds: 1,
+            role: TranscriptRole::User,
+            turn_id: "turn-1".into(),
+            agent_id: "agent-%1".into(),
+            pane_id: "%1".into(),
+            content: "generated append".into(),
+        };
+        let audit = route.remove_queued_persistence(0).unwrap();
+        let path = store.transcript_path(&row.conversation_id).unwrap();
+        let batch =
+            crate::storage::transcript::TranscriptAppendBatch::owned_rows(vec![row]).unwrap();
+        route.push_persistence(RuntimeSideEffect::PersistTranscriptEntries {
+            store,
+            path: path.clone(),
+            batch: batch.clone(),
+        });
+        let append_id = route.next_transcript_claim_id();
+        assert!(route.finish_transcript_receipt(append_id, true));
+        route.push_persistence(audit.effect);
         let TranscriptWriteAttempt {
             claim_id,
             occurrence,
             physical,
+            ..
         } = attempt.unwrap();
         assert_eq!(route.transcript_fences.get(conversation), Some(&1));
+        assert!(route.has_live_transcript_write());
         assert!(!route.settle_archive_attempt(claim_id, &occurrence, conversation, operation));
+        assert!(route.drain_parallel_append().is_none());
+        assert!(route.drain_persistence_attempts(8, None, true).is_empty());
         drop(physical);
+        assert!(!route.has_live_transcript_write());
+        assert!(route.drain_parallel_append().is_none());
+        assert!(route.drain_persistence_attempts(8, None, true).is_empty());
         assert_eq!(route.recover_claimed_transcripts(), 0);
         assert!(!route.settle_archive_attempt(claim_id, &Arc::new(()), conversation, operation));
+        assert!(route.drain_parallel_append().is_none());
+        assert!(route.drain_persistence_attempts(8, None, true).is_empty());
+        assert!(route.final_writer_drain_ready().is_err());
         assert_eq!(route.transcript_fences.get(conversation), Some(&1));
         assert!(route.settle_archive_attempt(claim_id, &occurrence, conversation, operation));
         assert!(!route.settle_archive_attempt(claim_id, &occurrence, conversation, operation));
         assert!(!route.transcript_fences.contains_key(conversation));
+        let (_, attempt) = route.drain_parallel_append().unwrap();
+        let TranscriptWriteAttempt {
+            claim_id,
+            occurrence,
+            physical,
+            ..
+        } = attempt.unwrap();
+        assert_eq!(claim_id, append_id);
+        drop(physical);
+        assert!(route.observe_transcript_attempt(append_id, Some(&occurrence)));
+        assert!(route.settle_claimed_transcript_id(append_id, &batch, &path));
+        assert!(matches!(
+            route.drain_persistence_attempts(8, None, true).as_slice(),
+            [(RuntimeSideEffect::Persist { .. }, None)]
+        ));
     }
 
     /// Two equal appends must receive independent enqueue-time identities, and
@@ -2155,11 +3981,23 @@ mod transcript_claim_tests {
             rejected_id
         );
         assert_eq!(
-            route.finish_dispatched_transcript_receipt(rejected_id, Some(&first_dispatch), false),
+            route.finish_dispatched_transcript_receipt(
+                rejected_id,
+                Some(&first_dispatch),
+                false,
+                None,
+                false
+            ),
             Some(true)
         );
         assert_eq!(
-            route.finish_dispatched_transcript_receipt(rejected_id, Some(&first_dispatch), true),
+            route.finish_dispatched_transcript_receipt(
+                rejected_id,
+                Some(&first_dispatch),
+                true,
+                None,
+                false
+            ),
             None
         );
         assert!(route.drain_persistence_claims(1).is_empty());
@@ -2170,16 +4008,28 @@ mod transcript_claim_tests {
             rejected_id
         );
         assert_eq!(
-            route.finish_dispatched_transcript_receipt(rejected_id, None, true),
+            route.finish_dispatched_transcript_receipt(rejected_id, None, true, None, false),
             None
         );
         assert_eq!(
-            route.finish_dispatched_transcript_receipt(rejected_id, Some(&first_dispatch), true),
+            route.finish_dispatched_transcript_receipt(
+                rejected_id,
+                Some(&first_dispatch),
+                true,
+                None,
+                false
+            ),
             None
         );
         assert!(route.drain_persistence_claims(1).is_empty());
         assert_eq!(
-            route.finish_dispatched_transcript_receipt(rejected_id, Some(&retry_dispatch), true),
+            route.finish_dispatched_transcript_receipt(
+                rejected_id,
+                Some(&retry_dispatch),
+                true,
+                None,
+                false
+            ),
             Some(false)
         );
         assert_eq!(route.drain_persistence_claims(1).len(), 1);

@@ -183,6 +183,10 @@ async fn qualify(case: JudgeCase) {
     let history = actor.retain_history_workers_for_tests();
     let control = async {
         let exercise = std::panic::AssertUnwindSafe(async {
+            use crate::host::async_runtime::tests::actor_fixture::{
+                drain_after_metadata, settle_startup_retention,
+            };
+            settle_startup_retention(&handle).await;
             let (event, _) = tokio::time::timeout(Duration::from_secs(8),
                 monitor_runtime_agent_provider_dispatch(handle.clone(), agent, turn.clone(), dispatch, Default::default())
             ).await.unwrap().unwrap().unwrap();
@@ -201,7 +205,7 @@ async fn qualify(case: JudgeCase) {
             let mut batch = RuntimeEventBatch::new();
             batch.push(event);
             assert_eq!(handle.submit_runtime_events(batch).await.unwrap().applied, 1);
-            let phases = handle.drain_persistence_side_effects(128).await.unwrap().into_iter()
+            let phases = drain_after_metadata(&handle).await.into_iter()
                 .filter_map(|effect| match effect {
                     RuntimeSideEffect::SettleAgentProviderPersistence { work } if work.turn.turn_id == turn && work.is_metadata_phase() => Some(work),
                     _ => None,
@@ -235,7 +239,7 @@ async fn qualify(case: JudgeCase) {
             let mut timer = RuntimeEventBatch::new();
             timer.push(RuntimeEvent::Timer(crate::runtime::TimerEvent { key: idle_key, now_ms: 0 }));
             assert_eq!(handle.submit_runtime_events(timer).await.unwrap().applied, 1);
-            let reoffered = handle.drain_persistence_side_effects(128).await.unwrap().into_iter()
+            let reoffered = drain_after_metadata(&handle).await.into_iter()
                 .filter_map(|effect| match effect {
                     RuntimeSideEffect::SettleAgentProviderPersistence { work } if work.turn.turn_id == turn && work.is_metadata_phase() => Some(work),
                     _ => None,

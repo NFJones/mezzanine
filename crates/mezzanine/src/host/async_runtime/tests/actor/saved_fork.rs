@@ -591,12 +591,13 @@ async fn async_actor_saved_fork_store_lock_keeps_control_responsive_and_checkpoi
     let started = std::sync::Arc::new(tokio::sync::Notify::new());
     let release = std::sync::Arc::new(tokio::sync::Notify::new());
     service.set_deferred_agent_command_probe_for_tests(started.clone(), release.clone());
-    let (source_lock, _, _) = store.lock_presentation_snapshot("actor-source").unwrap();
     let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
         .build()
         .unwrap();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let client = async {
+        super::super::actor_fixture::settle_startup_retention(&handle).await;
+        let (source_lock, _, _) = store.lock_presentation_snapshot("actor-source").unwrap();
         let worker_handle = handle.clone();
         let worker_stop = stop.clone();
         let worker = tokio::spawn(async move {
@@ -656,57 +657,34 @@ async fn async_actor_saved_fork_store_lock_keeps_control_responsive_and_checkpoi
         assert!(view.lines.join("\n").contains("command running"));
         assert!(!root.join("actor-target").exists());
         drop(source_lock);
-        let mut checkpoints = Vec::new();
+        let reopened = crate::storage::transcript::AgentTranscriptStore::new(root.clone());
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                for effect in handle.drain_runtime_side_effects(128).await.unwrap() {
-                    if let RuntimeSideEffect::PersistAgentSessionMetadata { .. } = &effect {
-                        checkpoints.push(effect);
-                    }
-                }
-                if checkpoints.iter().any(|effect| {
-                    matches!(effect,
-                    RuntimeSideEffect::PersistAgentSessionMetadata { records, .. }
-                        if records.iter().any(|record| record.conversation_id == "actor-target"))
-                }) {
+                let report = crate::host::async_runtime::run_async_persistence_side_effect_service(
+                    &handle,
+                    crate::host::async_runtime::AsyncRuntimeSideEffectServiceConfig {
+                        max_polls: 1,
+                        ..Default::default()
+                    },
+                    |_, _| false,
+                )
+                .await
+                .unwrap();
+                assert_eq!(report.failed, 0);
+                if reopened
+                    .load_agent_session_metadata(&session_id)
+                    .unwrap()
+                    .iter()
+                    .any(|metadata| metadata.conversation_id == "actor-target")
+                {
                     break;
                 }
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .expect("actual supervisor adoption must settle without target-lock recursion");
-        let mut persisted = false;
-        for effect in checkpoints {
-            if let RuntimeSideEffect::PersistAgentSessionMetadata {
-                store,
-                mezzanine_session_id,
-                records,
-                ..
-            } = effect
-            {
-                persisted |= records
-                    .iter()
-                    .any(|record| record.conversation_id == "actor-target");
-                tokio::task::spawn_blocking(move || {
-                    store.save_agent_session_metadata_checkpoint(&mezzanine_session_id, &records)
-                })
-                .await
-                .unwrap()
-                .unwrap();
-            }
-        }
-        assert!(
-            persisted,
-            "adopted target binding must queue its own checkpoint"
-        );
-        let reopened = crate::storage::transcript::AgentTranscriptStore::new(root.clone());
-        assert!(
-            reopened
-                .load_agent_session_metadata(&session_id)
-                .unwrap()
-                .iter()
-                .any(|metadata| metadata.conversation_id == "actor-target")
+        .expect(
+            "actual supervisor adoption must persist its target checkpoint without lock recursion",
         );
         assert_eq!(
             reopened

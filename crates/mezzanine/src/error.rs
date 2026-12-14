@@ -604,6 +604,19 @@ impl MezError {
         self.transcript_receipt_overlap_observations().is_some()
     }
 
+    /// No descriptor was reserved and receipt admission did not enter storage.
+    pub(crate) fn transcript_receipt_capacity_unavailable() -> Self {
+        let mut error = Self::conflict("live transcript receipt capacity unavailable");
+        error.verified_transcript_mismatch =
+            Some(VerifiedTranscriptMismatch::ReceiptCapacityRefused);
+        error
+    }
+
+    pub(crate) fn is_transcript_receipt_capacity_refusal(&self) -> bool {
+        self.verified_transcript_mismatch
+            == Some(VerifiedTranscriptMismatch::ReceiptCapacityRefused)
+    }
+
     /// Returns the store's exact-artifact absence observation and whether it
     /// settled prior history. These describe this call, not first dispatch or
     /// the absence of older effects.
@@ -614,7 +627,7 @@ impl MezError {
             Some(ReceiptOverlapArtifactsAbsent) => Some((true, false)),
             Some(ReceiptOverlapAfterRecovery) => Some((false, true)),
             Some(ReceiptOverlapArtifactsAbsentAfterRecovery) => Some((true, true)),
-            Some(Prefix) | None => None,
+            Some(Prefix | ReceiptCapacityRefused) | None => None,
         }
     }
 }
@@ -816,7 +829,8 @@ pub(crate) struct ConfigMutationFailureEvidence {
     pub(crate) effective_theme: String,
 }
 
-/// Descriptor-qualified mismatches from two distinct store operations.
+/// Mutually exclusive transcript evidence: a storage mismatch or a refusal
+/// before storage was entered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VerifiedTranscriptMismatch {
     Prefix,
@@ -824,6 +838,7 @@ enum VerifiedTranscriptMismatch {
     ReceiptOverlapArtifactsAbsent,
     ReceiptOverlapAfterRecovery,
     ReceiptOverlapArtifactsAbsentAfterRecovery,
+    ReceiptCapacityRefused,
 }
 
 /// Carries Mez Error state for this subsystem.

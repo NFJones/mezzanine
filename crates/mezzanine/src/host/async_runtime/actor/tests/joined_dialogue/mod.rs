@@ -359,6 +359,13 @@ async fn actor_fixture_with_storage(
     let (handle, actor) =
         AsyncRuntimeSessionActor::new(service, AsyncRuntimeActorConfig::default()).unwrap();
     let mut actor = DialogueActor(actor, root, false, handle);
+    if saved {
+        super::replay_epoch_publication::settle_receipt_prerequisite_writes(
+            &mut actor,
+            &parent.conversation_id,
+        )
+        .await;
+    }
     if saved && lifetime == mez_agent::SubagentLifetime::Task {
         // Both enrollment orders use this saved fixture. Keep the root on
         // failure and observe the original history handles before deletion.
