@@ -69,6 +69,14 @@ new agent work on a logging failure until the destination is repaired. Preserve
 existing records and inspect potentially applied effects before retrying. Do not
 disable required logging merely to hide the failure.
 
+If a live reload left audit required but disabled, restore it from an attached
+interactive primary client. Change only `audit.enabled` to `true` and, if needed,
+`audit.path` in the primary configuration; keep `audit.required = true`. Submit a
+new `config/reload` with a distinct idempotency key. The daemon keeps refusing
+auditable work until it durably writes the restoration record and joins that
+worker. A visible record on a failed reload does not prove the live policy changed.
+Restoration does not rerun refused hooks or other work.
+
 Native patches with an audit record obligation have an additional settlement
 gate: producer transfer requires physical acceptance of the original record
 and its worker's observed join. A post-commit logging failure retains confirmed

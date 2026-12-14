@@ -314,6 +314,7 @@ pub(crate) use config::{
 /// The nested module keeps its implementation details isolated while this
 /// declaration makes the boundary available to the crate.
 mod control;
+pub(crate) use control::StagedAuditRestore;
 
 /// Lifecycle publication policy for pane teardown and topology-induced resizes.
 /// An exact claim for a topology change does not claim observers.

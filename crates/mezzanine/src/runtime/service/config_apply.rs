@@ -499,12 +499,46 @@ impl RuntimeSessionService {
         mut layers: Vec<ConfigLayer>,
     ) -> Result<RuntimePreparedConfigReload> {
         let previous_structured = runtime_effective_config_value(&layers)?;
+        let mut audit_restore_only = true;
         for layer in &mut layers {
             let Some(path) = layer.path.as_ref() else {
                 continue;
             };
-            layer.format = ConfigFormat::from_path(path)?;
-            layer.text = tokio::fs::read_to_string(path).await?;
+            let format = ConfigFormat::from_path(path)?;
+            let text = tokio::fs::read_to_string(path).await?;
+            if audit_restore_only && (format != layer.format || text != layer.text) {
+                // Check each changed layer, not just the merged projection:
+                // an otherwise masked edit could become effective later.
+                let comparable = |format, text: &str| {
+                    let (validation, document) = crate::config::validate_config_text_with_document(
+                        format,
+                        text,
+                        layer.scope,
+                    );
+                    if !validation.valid {
+                        return None;
+                    }
+                    let mut value = document?.ok()?;
+                    let root = value.as_object_mut()?;
+                    if let Some(audit) = root
+                        .get_mut("audit")
+                        .and_then(serde_json::Value::as_object_mut)
+                    {
+                        audit.remove("enabled");
+                        audit.remove("path");
+                        if audit.is_empty() {
+                            root.remove("audit");
+                        }
+                    }
+                    Some(value)
+                };
+                audit_restore_only = layer.scope == ConfigScope::Primary
+                    && comparable(layer.format, &layer.text)
+                        .zip(comparable(format, &text))
+                        .is_some_and(|(old, new)| old == new);
+            }
+            layer.format = format;
+            layer.text = text;
         }
         let effective = compose_effective_config(&layers)?;
         let structured = runtime_effective_config_value(&layers)?;
@@ -516,6 +550,7 @@ impl RuntimeSessionService {
             effective,
             structured,
             result,
+            audit_restore_only,
         })
     }
 

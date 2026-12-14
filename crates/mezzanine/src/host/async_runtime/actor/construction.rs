@@ -318,6 +318,7 @@ impl AsyncRuntimeSessionActor {
             ),
             message_custody: None,
             snapshot_resume: None,
+            audit_restore: None,
             event_delivery_notify,
             event_delivery_revision_tx,
             client_clipboard_routes: Default::default(),
@@ -502,6 +503,10 @@ impl AsyncRuntimeSessionActor {
                 self.apply_message_custody_event(event);
                 continue;
             }
+            if let Some(request) = self.poll_audit_restore() {
+                let _ = Box::pin(self.handle_request(request)).await;
+                continue;
+            }
             if self.request_scheduler.requests_since_clipboard_cleanup
                 >= MAX_REQUESTS_BEFORE_CLIPBOARD_CLEANUP
                 && self.queued_request_count() > 0
@@ -515,12 +520,18 @@ impl AsyncRuntimeSessionActor {
             let envelope = if let Some(envelope) = self.dequeue_request() {
                 envelope
             } else {
+                let audit_receipt = self.audit_restore_receipt();
                 tokio::select! {
                     biased;
                     event = custody_wakeup => {
                         self.apply_message_custody_event(event);
                         continue;
                     },
+                    () = async {
+                        if let Some(receipt) = audit_receipt {
+                            receipt.wait_for_worker_join().await;
+                        }
+                    }, if self.audit_restore.is_some() => continue,
                     () = self.request_ingress_notify.notified() => continue,
                     Some(cleanup) = self.client_clipboard_route_cleanup_rx.recv() => {
                         self.apply_transport_cancellation_cleanup(cleanup).await;
@@ -551,6 +562,14 @@ impl AsyncRuntimeSessionActor {
                     | crate::host::async_runtime::AsyncRuntimeRequestFamily::Terminal
             ) {
                 self.sync_metrics_snapshot_to_service();
+            }
+            if self.audit_restore.is_some()
+                && matches!(envelope.request, AsyncRuntimeRequest::Shutdown { .. })
+            {
+                // The shutdown reply must not outrun the original worker.
+                // Retirement does not need a persistence ingress callback.
+                self.sender.close();
+                Box::pin(self.retire_pending_audit_restore()).await;
             }
             // Keep the large request dispatcher future off the enclosing actor
             // run-loop stack as new independently owned request families grow.
@@ -597,6 +616,7 @@ impl AsyncRuntimeSessionActor {
         }
 
         self.sender.close();
+        Box::pin(self.retire_pending_audit_restore()).await;
         // A worker can be waiting for ingress capacity. Close admission first;
         // the durable receipt, not a discarded callback, owns restart recovery.
         self.join_transcript_receipt_workers(true).await;

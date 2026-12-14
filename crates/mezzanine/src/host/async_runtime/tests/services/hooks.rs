@@ -127,33 +127,45 @@ async fn assert_held_hook_revocation(drop_offer: bool) {
             !marker.exists(),
             "held hook launched after required audit was revoked"
         );
-        // The live control request itself still requires the original audit policy.
+        // Restoration must use the writer, and cannot revive the revoked offer.
         let restored = revoked.replace("enabled=false", "enabled=true");
         std::fs::write(&config, &restored).unwrap();
-        let restore = handle
-            .handle_control_input_for_connection_with_snapshots(
+        let restore = handle.handle_control_input_for_connection_with_snapshots(
                 encode_control_body(r#"{"jsonrpc":"2.0","id":"held-restore","method":"config/reload","params":{"idempotency_key":"held-hook-restore"}}"#),
                 4096,
                 ControlConnectionState::trusted_existing_client(primary),
                 crate::storage::snapshot::SnapshotRepository::new(root.join("snapshots")),
-            )
-            .await
-            .unwrap();
-        let (body, _) = decode_control_frame(&restore.output, 4096).unwrap();
-        assert!(
-            body.contains("audit logging is required but disabled"),
-            "{body}"
         );
+        let writer = crate::host::async_runtime::run_async_persistence_side_effect_service(
+            &handle,
+            AsyncRuntimeSideEffectServiceConfig {
+                max_polls: 64,
+                drain_limit: 64,
+                idle_interval: Duration::from_millis(1),
+            },
+            |_, _| false,
+        );
+        let (restore, writer) = tokio::join!(Box::pin(restore), Box::pin(writer));
+        assert_eq!(writer.unwrap().failed, 0);
+        let (body, _) = decode_control_frame(&restore.unwrap().output, 4096).unwrap();
+        let response: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(response["id"], "held-restore");
+        assert!(response.get("result").is_some(), "{body}");
         assert!(handle.offer_program_hook().await.unwrap().is_none());
         assert_eq!(
             handle.lifecycle_state().await.unwrap(),
             RuntimeLifecycleState::Running
         );
         handle.shutdown().await.unwrap();
-        dropped_receipt
+        (dropped_receipt, restored)
     };
-    let (dropped_receipt, mut exit) = tokio::join!(client, actor.run());
-    assert_eq!(exit.service.config_layers()[0].text, revoked);
+    let ((dropped_receipt, restored), mut exit) =
+        tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(Box::pin(client), Box::pin(actor.run()))
+        })
+        .await
+        .unwrap();
+    assert_eq!(exit.service.config_layers()[0].text, restored);
     assert!(
         exit.service
             .event_log()
@@ -272,11 +284,19 @@ async fn config_reload_does_not_adopt_after_caller_detach() {
     assert_eq!(exit.service.terminal_history_limit(), 4);
 }
 
-/// The reload-start record belongs to the writer that admitted it, even if
-/// persistence runs only after the new policy has refused the final record
-/// and the next attempt to re-enable auditing through the same ingress.
+/// The original reload-start record belongs to its old writer. A distinct
+/// restoration waits for the new destination without retargeting that record.
 #[tokio::test(flavor = "current_thread")]
 async fn required_audit_reload_drains_start_record_to_original_destination() {
+    assert_required_audit_reload_preserves_older_write(false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn required_audit_reload_does_not_overtake_an_unsettled_older_write() {
+    assert_required_audit_reload_preserves_older_write(true).await;
+}
+
+async fn assert_required_audit_reload_preserves_older_write(lose_predecessor: bool) {
     use crate::control::{decode_control_frame, encode_control_body};
     use crate::host::async_runtime::run_async_persistence_side_effect_service;
 
@@ -327,9 +347,34 @@ async fn required_audit_reload_drains_start_record_to_original_destination() {
             )
             .await
             .unwrap();
+        let original_was_deferred = !original.exists();
         std::fs::write(&path, layer_text(true, &restored)).unwrap();
-        let restore = handle
+        let replay = handle
             .handle_control_input_for_connection_with_snapshots(
+                encode_control_body(r#"{"jsonrpc":"2.0","id":"reload","method":"config/reload","params":{"idempotency_key":"audit-writer-reload"}}"#),
+                4096,
+                ControlConnectionState::trusted_existing_client(primary.clone()),
+                crate::storage::snapshot::SnapshotRepository::new(root.join("snapshots")),
+            )
+            .await
+            .unwrap();
+        let (body, _) = decode_control_frame(&replay.output, 4096).unwrap();
+        let response: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            response["error"]["message"],
+            "idempotent request already completed"
+        );
+        assert!(!restored.exists());
+        if lose_predecessor {
+            let drained = handle.drain_persistence_attempts(64).await.unwrap();
+            assert!(drained.iter().any(|(effect, _)| matches!(effect,
+                RuntimeSideEffect::PersistAuditLog { path, .. } if path == &original)));
+            // Model the ordered consumer going away without reporting its
+            // outcome. The actor cannot infer a write or a clean rollback.
+            drop(drained);
+        }
+        let restore = async {
+            let response = handle.handle_control_input_for_connection_with_snapshots(
                 encode_control_body(r#"{"jsonrpc":"2.0","id":"restore","method":"config/reload","params":{"idempotency_key":"audit-writer-restore"}}"#),
                 4096,
                 ControlConnectionState::trusted_existing_client(primary),
@@ -337,48 +382,77 @@ async fn required_audit_reload_drains_start_record_to_original_destination() {
             )
             .await
             .unwrap();
-        let original_was_deferred = !original.exists();
-        let report = run_async_persistence_side_effect_service(
+            let bytes_at_reply = std::fs::read_to_string(&restored);
+            (response, bytes_at_reply)
+        };
+        let writer = run_async_persistence_side_effect_service(
             &handle,
             AsyncRuntimeSideEffectServiceConfig {
-                max_polls: 4,
+                max_polls: 64,
                 drain_limit: 64,
                 idle_interval: Duration::from_millis(1),
             },
             |_, _| false,
-        )
-        .await;
+        );
+        let ((restore, bytes_at_reply), report) = tokio::join!(Box::pin(restore), Box::pin(writer));
         let lifecycle = handle.lifecycle_state().await;
         handle.shutdown().await.unwrap();
-        (reload, restore, original_was_deferred, report, lifecycle)
+        (
+            reload,
+            restore,
+            bytes_at_reply,
+            original_was_deferred,
+            report,
+            lifecycle,
+        )
     };
     let completed = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(client, actor.run())
+        tokio::join!(Box::pin(client), Box::pin(actor.run()))
     })
     .await;
     let bytes = std::fs::read_to_string(&original);
     let replacement_exists = replacement.exists();
-    let restored_exists = restored.exists();
     std::fs::remove_dir_all(root).unwrap();
 
-    let ((reload, restore, original_was_deferred, report, lifecycle), exit) = completed.unwrap();
-    for (response, id) in [(reload, "reload"), (restore, "restore")] {
-        let (body, _) = decode_control_frame(&response.output, 4096).unwrap();
-        let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(reply["id"], id);
-        assert_eq!(
-            reply["error"]["message"],
-            "audit logging is required but disabled"
-        );
+    let ((reload, restore, bytes_at_reply, original_was_deferred, report, lifecycle), exit) =
+        completed.unwrap();
+    let (body, _) = decode_control_frame(&reload.output, 4096).unwrap();
+    let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(reply["id"], "reload");
+    assert_eq!(
+        reply["error"]["message"],
+        "audit logging is required but disabled"
+    );
+    let (body, _) = decode_control_frame(&restore.output, 4096).unwrap();
+    let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(reply["id"], "restore");
+    if lose_predecessor {
+        // Either retain/recover the original in order or refuse restoration.
+        // Never install or write the restoration after losing its predecessor.
+        if bytes.is_err() {
+            assert!(reply.get("error").is_some(), "{body}");
+            assert!(bytes_at_reply.is_err());
+            assert_eq!(exit.service.config_layers()[0].text, revoked);
+            assert_eq!(lifecycle.unwrap(), RuntimeLifecycleState::Running);
+            assert!(!replacement_exists);
+            return;
+        }
     }
-    assert_eq!(exit.service.config_layers()[0].text, revoked);
+    assert!(reply.get("result").is_some(), "{body}");
+    assert_eq!(
+        exit.service.config_layers()[0].text,
+        layer_text(true, &restored)
+    );
     assert!(original_was_deferred);
     assert!(!replacement_exists);
-    assert!(!restored_exists);
     assert_eq!(lifecycle.unwrap(), RuntimeLifecycleState::Running);
     let report = report.unwrap();
     assert_eq!(report.failed, 0);
-    assert_eq!(report.audit_batches, 1);
+    assert_eq!(report.audit_batches, 2);
+    let restored_record: serde_json::Value =
+        serde_json::from_str(&bytes_at_reply.unwrap()).unwrap();
+    assert_eq!(restored_record["action"], "reload");
+    assert_eq!(restored_record["outcome"], "started");
     let bytes = bytes.unwrap();
     let rows = bytes
         .lines()
@@ -391,6 +465,236 @@ async fn required_audit_reload_drains_start_record_to_original_destination() {
     assert_eq!(record["action"], "reload");
     assert_eq!(record["metadata"]["key"], "config/reload");
     assert_eq!(record["outcome"], "started");
+}
+
+/// An observer can disappear after the physical write, before joining it.
+/// A replacement must receive that same work, and reads must remain available
+/// without exposing the proposed policy while the join is outstanding.
+#[tokio::test(flavor = "current_thread")]
+async fn required_audit_reload_waits_for_original_worker_join() {
+    assert_audit_reload_waits_for_join(AuditReloadOutcome::Installed).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn required_audit_reload_leaves_policy_disabled_after_write_failure() {
+    assert_audit_reload_waits_for_join(AuditReloadOutcome::WriteFailure).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn required_audit_reload_refuses_visible_record_after_directory_sync_failure() {
+    assert_audit_reload_waits_for_join(AuditReloadOutcome::DirectorySyncFailure).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn required_audit_reload_joins_original_worker_on_shutdown() {
+    assert_audit_reload_waits_for_join(AuditReloadOutcome::Shutdown).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn required_audit_reload_rechecks_original_caller_after_join() {
+    assert_audit_reload_waits_for_join(AuditReloadOutcome::CallerDetached).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AuditReloadOutcome {
+    Installed,
+    WriteFailure,
+    DirectorySyncFailure,
+    Shutdown,
+    CallerDetached,
+}
+
+async fn assert_audit_reload_waits_for_join(outcome: AuditReloadOutcome) {
+    use crate::control::{decode_control_frame, encode_control_body};
+    use crate::security::audit::AuditAppendStatus;
+
+    let fail_write = outcome == AuditReloadOutcome::WriteFailure;
+
+    let root = std::env::temp_dir().join(format!(
+        "mez-audit-reload-join-{}",
+        String::from(mez_agent::ContextBlockOccurrenceId::allocate())
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let config = root.join("config.toml");
+    let audit = root.join("audit.jsonl");
+    let disabled = format!(
+        "[audit]\nrequired=true\nenabled=false\npath={}\n",
+        serde_json::to_string(&audit).unwrap()
+    );
+    std::fs::write(&config, &disabled).unwrap();
+    let mut service = test_service_with_event_log();
+    service
+        .replace_config_layers(vec![ConfigLayer {
+            name: "primary".into(),
+            path: Some(config.clone()),
+            format: ConfigFormat::Toml,
+            scope: ConfigScope::Primary,
+            trusted: true,
+            text: disabled.clone(),
+        }])
+        .unwrap();
+    let primary = service
+        .attach_primary("audit-reload-join", true, Size::new(80, 24).unwrap(), 120)
+        .unwrap();
+    let sibling = service
+        .attach_primary(
+            "audit-reload-sibling",
+            true,
+            Size::new(80, 24).unwrap(),
+            120,
+        )
+        .unwrap();
+    let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
+        .build()
+        .unwrap();
+    let enabled = disabled.replace("enabled=false", "enabled=true");
+
+    let client = async {
+        let rpc = |body| {
+            handle.handle_control_input_for_connection_with_snapshots(
+                encode_control_body(body),
+                4096,
+                ControlConnectionState::trusted_existing_client(primary.clone()),
+                crate::storage::snapshot::SnapshotRepository::new(root.join("snapshots")),
+            )
+        };
+        let parse = |output: &[u8]| {
+            let (body, _) = decode_control_frame(output, 4096).unwrap();
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()
+        };
+        std::fs::write(&config, format!("{enabled}\n[history]\nlines=7\n")).unwrap();
+        let mixed = rpc(r#"{"jsonrpc":"2.0","id":"mixed","method":"config/reload","params":{"idempotency_key":"mixed"}}"#).await.unwrap();
+        assert_eq!(
+            parse(&mixed.output)["error"]["message"],
+            "audit logging is required but disabled"
+        );
+        assert!(!audit.exists());
+
+        if fail_write {
+            // A directory at the configured file path makes the real append fail.
+            std::fs::create_dir(&audit).unwrap();
+        }
+        std::fs::write(&config, &enabled).unwrap();
+        let mut restore = Box::pin(rpc(
+            r#"{"jsonrpc":"2.0","id":"restore","method":"config/reload","params":{"idempotency_key":"restore"}}"#,
+        ));
+        let first_offer = async {
+            loop {
+                for (effect, _) in handle.drain_persistence_attempts(16).await.unwrap() {
+                    if let RuntimeSideEffect::PersistTrackedAuditLog { work } = effect {
+                        return work;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        let append = tokio::select! {
+            result = &mut restore => panic!("reload replied before persistence: {result:?}"),
+            append = first_offer => append,
+        };
+        let receipt = append.receipt().unwrap();
+        if outcome == AuditReloadOutcome::DirectorySyncFailure {
+            append.fail_directory_sync_for_tests();
+        }
+        append.run_before_join_for_tests().await;
+        let bytes = if fail_write {
+            assert!(matches!(
+                receipt.status(),
+                AuditAppendStatus::ReturnedFailure(_)
+            ));
+            assert!(audit.is_dir());
+            // Removing the obstacle would let an incorrect retry succeed.
+            std::fs::remove_dir(&audit).unwrap();
+            None
+        } else {
+            if outcome == AuditReloadOutcome::DirectorySyncFailure {
+                assert!(
+                    matches!(receipt.status(), AuditAppendStatus::ReturnedFailure(error)
+                    if error.message().contains("injected restore directory sync failure"))
+                );
+            } else {
+                assert!(matches!(receipt.status(), AuditAppendStatus::Accepted));
+            }
+            Some(std::fs::read(&audit).unwrap())
+        };
+        assert!(!receipt.worker_joined());
+        drop(append);
+
+        let read = rpc(
+            r#"{"jsonrpc":"2.0","id":"policy","method":"config/get","params":{"path":"audit.enabled"}}"#,
+        );
+        let state = tokio::select! {
+            biased;
+            result = &mut restore => panic!("reload replied without join: {result:?}"),
+            result = read => result.unwrap(),
+        };
+        assert_eq!(parse(&state.output)["result"]["value"], false);
+        if outcome == AuditReloadOutcome::Shutdown {
+            handle.shutdown().await.unwrap();
+            assert!(receipt.worker_joined(), "shutdown acknowledged before join");
+            assert!(restore.await.is_err());
+            assert_eq!(std::fs::read(&audit).unwrap(), bytes.unwrap());
+            return;
+        }
+        if outcome == AuditReloadOutcome::CallerDetached {
+            let detach = handle
+                .handle_control_input_for_connection(
+                    encode_control_body(&serde_json::json!({
+                        "jsonrpc": "2.0", "id": "detach", "method": "client/detach",
+                        "params": {"client_id": primary.as_str(), "idempotency_key": "detach-restorer"}
+                    }).to_string()),
+                    4096,
+                    ControlConnectionState::trusted_existing_client(sibling),
+                )
+                .await
+                .unwrap();
+            assert_eq!(parse(&detach.output)["result"]["detached"], true);
+        }
+        let attempts = handle.drain_persistence_attempts(16).await.unwrap();
+        let [(RuntimeSideEffect::PersistTrackedAuditLog { work }, None)] = attempts.as_slice()
+        else {
+            panic!("expected the original restoration as the only replacement offer");
+        };
+        assert_eq!(work.receipt().unwrap(), receipt);
+        work.execute_owned().await.unwrap();
+        assert!(receipt.worker_joined());
+        // No callback: the actor must observe the join itself.
+        let result = parse(&restore.await.unwrap().output);
+        assert_eq!(result["id"], "restore");
+        if let Some(bytes) = bytes {
+            if outcome == AuditReloadOutcome::CallerDetached {
+                assert_eq!(result["error"]["message"], "control client is not attached");
+            } else if outcome == AuditReloadOutcome::DirectorySyncFailure {
+                assert!(
+                    result["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("injected restore directory sync failure")
+                );
+            } else {
+                assert!(result.get("result").is_some(), "{result}");
+            }
+            assert_eq!(std::fs::read(&audit).unwrap(), bytes);
+        } else {
+            assert!(result.get("error").is_some(), "{result}");
+            assert!(!audit.exists());
+        }
+        handle.shutdown().await.unwrap();
+    };
+    let ((), exit) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(Box::pin(client), Box::pin(actor.run()))
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        exit.service.config_layers()[0].text,
+        if outcome == AuditReloadOutcome::Installed {
+            enabled
+        } else {
+            disabled
+        }
+    );
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Hold an admitted hook across a live reload of required audit policy.
@@ -639,8 +943,8 @@ async fn async_hook_worker_survives_required_audit_reload() {
         let response: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(response["id"], "agents");
         assert!(response.get("result").is_some(), "{body}");
-        // Re-enabling through control is itself audited. The disabled
-        // required writer refuses the request before the replacement applies.
+        // Restoration authorizes new audit writes, not replay of the refused
+        // hook launch or the already executed hook's refused completion.
         std::fs::write(&path, &initial).unwrap();
         let reenable = handle.handle_control_input_for_connection_with_snapshots(
             encode_control_body(r#"{"jsonrpc":"2.0","id":"reenable","method":"config/reload","params":{"idempotency_key":"hook-audit-reenable"}}"#),
@@ -649,10 +953,14 @@ async fn async_hook_worker_survives_required_audit_reload() {
             crate::storage::snapshot::SnapshotRepository::new(root.join("snapshots")),
         ).await.unwrap();
         let (body, _) = decode_control_frame(&reenable.output, 4096).unwrap();
-        assert!(
-            body.contains("audit logging is required but disabled"),
-            "{body}"
-        );
+        let response: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(response["id"], "reenable");
+        assert!(response.get("result").is_some(), "{body}");
+        let mut duplicate = RuntimeEventBatch::new();
+        duplicate.push(RuntimeEvent::Hook(original.clone()));
+        let ingress = handle.submit_runtime_events(duplicate).await.unwrap();
+        assert_eq!(ingress.applied, 0);
+        assert!(!receipt.is_adopted());
         assert!(handle.offer_program_hook().await.unwrap().is_none());
         assert!(!supervision.is_finished());
         stop.send(()).unwrap();
@@ -661,10 +969,11 @@ async fn async_hook_worker_survives_required_audit_reload() {
             .unwrap()
             .unwrap()
             .unwrap();
-        (report, revoked, receipt.clone())
+        (report, receipt.clone())
     };
-    let ((report, revoked, original_receipt), mut exit) = tokio::join!(client, actor.run());
-    assert_eq!(exit.service.config_layers()[0].text, revoked);
+    let ((report, original_receipt), mut exit) =
+        tokio::join!(Box::pin(client), Box::pin(actor.run()));
+    assert_eq!(exit.service.config_layers()[0].text, initial);
     assert!(matches!(
         exit.service.refused_program_hook_for_test(),
         Some(AsyncHookEvent::ProgramCompleted { receipt, plan, result, .. })

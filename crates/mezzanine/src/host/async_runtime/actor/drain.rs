@@ -378,15 +378,18 @@ impl AsyncRuntimeSessionActor {
         &mut self,
         limit: usize,
         separate_bookkeeping: bool,
+        audit_batch_finished: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<Vec<super::routes::PersistenceAttempt>> {
         if limit == 0 {
             return Err(MezError::invalid_args(
                 "async runtime persistence side-effect drain limit must be greater than zero",
             ));
         }
-        let mut drained = self
-            .side_effect_routes
-            .drain_persistence_attempts(limit, separate_bookkeeping.then_some(&self.service));
+        let mut drained = self.side_effect_routes.drain_persistence_attempts(
+            limit,
+            separate_bookkeeping.then_some(&self.service),
+            audit_batch_finished,
+        );
         for (effect, _) in &mut drained {
             self.service
                 .refresh_retention_presentation_protection(effect);

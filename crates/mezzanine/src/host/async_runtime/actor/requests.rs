@@ -2504,6 +2504,86 @@ impl AsyncRuntimeSessionActor {
                 mut outcome,
                 reply,
             } => {
+                if matches!(
+                    work.kind,
+                    crate::runtime::RuntimeSnapshotControlAsyncWorkKind::ConfigReload { .. }
+                ) && let super::RuntimeSnapshotControlAsyncOutcome::ConfigReload(Ok(prepared)) =
+                    outcome.as_ref()
+                {
+                    let staged = if self.audit_restore.is_some() {
+                        Err(MezError::conflict("audit restoration already pending"))
+                    } else if reply.is_closed() {
+                        return false;
+                    } else {
+                        self.service.stage_required_audit_restore(&work, prepared)
+                    };
+                    match staged {
+                        Ok(Some((staged, effect))) => {
+                            let RuntimeSideEffect::PersistTrackedAuditLog { work: append } =
+                                &effect
+                            else {
+                                unreachable!("audit restoration requires tracked persistence");
+                            };
+                            let append = append.clone();
+                            let prior = self.service.drain_audit_persistence_transition();
+                            let queued = self
+                                .admit_committed_side_effects(prior.side_effects)
+                                .and_then(|()| self.queue_runtime_side_effects(vec![effect]));
+                            match queued {
+                                Ok(()) => {
+                                    self.side_effect_routes
+                                        .retain_audit_restore(staged.receipt());
+                                    self.audit_restore =
+                                        Some(Box::new(super::audit_restore::PendingAuditRestore {
+                                            staged,
+                                            append,
+                                            continuation:
+                                                AsyncRuntimeRequest::CompleteSnapshotControlInput {
+                                                    message_restore_drained,
+                                                    consumed_prefix,
+                                                    output_prefix,
+                                                    remaining_input,
+                                                    max_content_length,
+                                                    snapshots,
+                                                    connection,
+                                                    work,
+                                                    outcome,
+                                                    reply,
+                                                },
+                                        }));
+                                    return false;
+                                }
+                                Err(error) => {
+                                    let super::RuntimeSnapshotControlAsyncOutcome::ConfigReload(
+                                        Ok(prepared),
+                                    ) = *outcome
+                                    else {
+                                        unreachable!(
+                                            "audit restoration retains the original candidate"
+                                        );
+                                    };
+                                    let body = self.service.complete_required_audit_restore(
+                                        &work,
+                                        prepared,
+                                        staged,
+                                        Err(error),
+                                    );
+                                    outcome = Box::new(super::RuntimeSnapshotControlAsyncOutcome::AuditRestoreReply(body));
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            *outcome = super::RuntimeSnapshotControlAsyncOutcome::AuditRestoreReply(
+                                crate::runtime::runtime_json_rpc_error(
+                                    &work.request.id,
+                                    error.kind(),
+                                    error.message(),
+                                ),
+                            );
+                        }
+                    }
+                }
                 if !message_restore_drained
                     && self.message_custody.is_some()
                     && let super::RuntimeSnapshotControlAsyncOutcome::Resume(result) =
@@ -5244,9 +5324,16 @@ impl AsyncRuntimeSessionActor {
             AsyncRuntimeRequest::DrainPersistenceAttempts {
                 limit,
                 separate_bookkeeping,
+                audit_batch_finished,
                 reply,
             } => {
-                let _ = reply.send(self.drain_persistence_attempts(limit, separate_bookkeeping));
+                if !reply.is_closed() {
+                    let _ = reply.send(self.drain_persistence_attempts(
+                        limit,
+                        separate_bookkeeping,
+                        audit_batch_finished,
+                    ));
+                }
                 false
             }
             AsyncRuntimeRequest::TakeProviderBookkeeping { reply } => {

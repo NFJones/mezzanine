@@ -1318,8 +1318,13 @@ where
         // Sample the publisher barrier before draining. A reader can publish
         // follow-up writes and retire while this actor request is in flight.
         let final_drain = stopping && !separate_bookkeeping && can_finish();
+        let audit_batch_finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let effects = handle
-            .drain_ordered_persistence_attempts(config.drain_limit, separate_bookkeeping)
+            .drain_ordered_persistence_attempts(
+                config.drain_limit,
+                separate_bookkeeping,
+                audit_batch_finished.clone(),
+            )
             .await?;
         if effects.is_empty() {
             if final_drain {
@@ -2151,6 +2156,8 @@ where
             crate::host::async_runtime::AsyncRuntimeLatencyPhase::PersistenceBatch,
             u64::try_from(persistence_batch_started.elapsed().as_millis()).unwrap_or(u64::MAX),
         );
+        // Actual operations returned; callback delivery is not physical proof.
+        audit_batch_finished.store(true, std::sync::atomic::Ordering::Release);
         transcript_failed |= persistence_batch_has_transcript_failure(&batch);
         if !batch.events.is_empty() {
             let ingress = super::pane_io::submit_pane_runtime_events_bounded(handle, batch).await?;

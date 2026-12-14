@@ -45,9 +45,12 @@ struct ReceiptInner {
     worker: tokio::sync::Mutex<WorkerState>,
     /// Deferred acceptance requires observing the actual blocking worker join.
     worker_joined: AtomicBool,
+    joined_notify: tokio::sync::Notify,
     /// Isolated deterministic admission fault; absent from production state.
     #[cfg(test)]
     checkpoint: Mutex<Option<TestCheckpoint>>,
+    #[cfg(test)]
+    fail_directory_sync: AtomicBool,
 }
 
 /// Test-only boundary control while the genuine physical guard is held.
@@ -124,8 +127,11 @@ impl AuditAppendReceipt {
             status: Mutex::new(AuditAppendStatus::Queued),
             worker: tokio::sync::Mutex::new(WorkerState::Unstarted),
             worker_joined: AtomicBool::new(!deferred),
+            joined_notify: tokio::sync::Notify::new(),
             #[cfg(test)]
             checkpoint: Mutex::new(None),
+            #[cfg(test)]
+            fail_directory_sync: AtomicBool::new(false),
         }))
     }
 
@@ -146,6 +152,14 @@ impl AuditAppendReceipt {
     /// case selected before append. Physical status alone never supplies this.
     pub(crate) fn worker_joined(&self) -> bool {
         self.0.worker_joined.load(Ordering::Acquire)
+    }
+
+    /// The actor is the only waiter; a stored permit covers notification
+    /// between its status check and its next poll.
+    pub(crate) async fn wait_for_worker_join(&self) {
+        while !self.worker_joined() {
+            self.0.joined_notify.notified().await;
+        }
     }
 
     /// Original configured destination, even after its runtime owner retires.
@@ -283,11 +297,38 @@ impl AuditAppendWork {
     pub(crate) async fn execute_owned(&self) -> Result<(AuditAppendStatus, bool)> {
         let receipt = self.receipt()?;
         let mut state = receipt.0.worker.lock().await;
+        self.join_worker(&receipt, &mut state, true).await
+    }
+
+    /// Shutdown revokes an unstarted descriptor, or joins its original worker
+    /// without starting an append out of order or depending on actor ingress.
+    pub(crate) async fn retire_audit_restore(&self) -> Result<()> {
+        let receipt = self.receipt()?;
+        let mut state = receipt.0.worker.lock().await;
+        if matches!(*state, WorkerState::Unstarted) {
+            let error = MezError::conflict("audit restoration stopped before writing");
+            self.fail_unstarted_delivery(error.clone());
+            *state = WorkerState::Joined(Err(error));
+            return Ok(());
+        }
+        self.join_worker(&receipt, &mut state, false)
+            .await
+            .map(|_| ())
+    }
+
+    async fn join_worker(
+        &self,
+        receipt: &AuditAppendReceipt,
+        state: &mut WorkerState,
+        start: bool,
+    ) -> Result<(AuditAppendStatus, bool)> {
         if let WorkerState::Joined(result) = &*state {
             return result.clone().map(|status| (status, false));
         }
-        self.start_worker(&mut state);
-        let result = match &mut *state {
+        if start {
+            self.start_worker(state);
+        }
+        let result = match state {
             WorkerState::Running(handle) => match handle.await {
                 Ok(result) => result,
                 Err(error) => {
@@ -310,9 +351,18 @@ impl AuditAppendWork {
                 "audit blocking handle ownership changed",
             )),
         };
-        receipt.0.worker_joined.store(true, Ordering::Release);
         *state = WorkerState::Joined(result.clone().map(|(status, _)| status));
+        receipt.0.worker_joined.store(true, Ordering::Release);
+        receipt.0.joined_notify.notify_one();
         result
+    }
+
+    /// Fails publication for this receipt only, after the real file append/sync.
+    #[cfg(test)]
+    pub(crate) fn fail_directory_sync_for_tests(&self) {
+        let receipt = self.receipt().unwrap();
+        assert!(matches!(receipt.status(), AuditAppendStatus::Queued));
+        receipt.0.fail_directory_sync.store(true, Ordering::Release);
     }
 
     /// Runs the original physical worker but leaves its actual join in custody
@@ -374,6 +424,17 @@ impl AuditAppendWork {
             return Ok((receipt.status(), false));
         };
         checkpoint();
+        #[cfg(test)]
+        if receipt.0.fail_directory_sync.load(Ordering::Acquire) {
+            let result = super::log::persist_audit_record_with_directory_sync(
+                &self.0.path,
+                &self.0.bytes,
+                &self.0.retention,
+                |_| Err(std::io::Error::other("injected restore directory sync failure").into()),
+            );
+            guard.finish(result);
+            return Ok((receipt.status(), true));
+        }
         let result =
             super::log::persist_audit_record(&self.0.path, &self.0.bytes, &self.0.retention);
         guard.finish(result);

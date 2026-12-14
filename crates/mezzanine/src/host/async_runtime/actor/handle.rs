@@ -2738,17 +2738,20 @@ impl AsyncRuntimeSessionHandle {
         &self,
         limit: usize,
     ) -> Result<Vec<super::routes::PersistenceAttempt>> {
-        self.drain_ordered_persistence_attempts(limit, false).await
+        self.drain_ordered_persistence_attempts(limit, false, Default::default())
+            .await
     }
 
     pub(in crate::host::async_runtime) async fn drain_ordered_persistence_attempts(
         &self,
         limit: usize,
         separate_bookkeeping: bool,
+        audit_batch_finished: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<Vec<super::routes::PersistenceAttempt>> {
         self.request(|reply| AsyncRuntimeRequest::DrainPersistenceAttempts {
             limit,
             separate_bookkeeping,
+            audit_batch_finished,
             reply,
         })
         .await?

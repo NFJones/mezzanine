@@ -96,6 +96,7 @@ struct ClaimedProgramHook {
 #[derive(Debug)]
 struct QueuedPersistence {
     effect: RuntimeSideEffect,
+    retained_audit_restore: bool,
     recovered_claim: Option<u64>,
     claim_id: Option<u64>,
     receipt_held: bool,
@@ -164,6 +165,10 @@ pub(crate) struct RuntimeSideEffectRouter {
     flushes: HashMap<crate::host::async_runtime::ClientId, RuntimeSideEffect>,
     pane_processes: BTreeMap<PaneProcessInstance, VecDeque<RuntimeSideEffect>>,
     persistence: VecDeque<QueuedPersistence>,
+    /// Last audit-bearing batch removed from the queue. A lost observer is
+    /// not proof that all of its original writes returned.
+    audit_batch_finished: Option<Arc<AtomicBool>>,
+    audit_predecessor_unproven: bool,
     /// Ordered transcript effects claimed by a worker but not yet acknowledged.
     claimed_transcripts: VecDeque<ClaimedTranscript>,
     /// One count per queued mutation or original claim. A recovered queue
@@ -629,6 +634,7 @@ impl RuntimeSideEffectRouter {
         }
         self.persistence.push_back(QueuedPersistence {
             effect,
+            retained_audit_restore: false,
             recovered_claim: None,
             claim_id,
             receipt_held: claim_id.is_some(),
@@ -636,6 +642,58 @@ impl RuntimeSideEffectRouter {
             direct_submission: false,
             receipt_recovery_requested: false,
         });
+    }
+
+    /// Mark the last admission before yielding. The exact descriptor remains
+    /// at this position until joined, even if a drained batch is dropped.
+    pub(super) fn retain_audit_restore(
+        &mut self,
+        receipt: &crate::security::audit::AuditAppendReceipt,
+    ) {
+        let queued = self
+            .persistence
+            .back_mut()
+            .expect("restoration was just queued");
+        assert!(
+            matches!(&queued.effect, RuntimeSideEffect::PersistTrackedAuditLog { work }
+            if work.receipt().as_ref().is_ok_and(|original| original == receipt))
+        );
+        queued.retained_audit_restore = true;
+    }
+
+    pub(super) fn remove_audit_restore(&mut self) {
+        if let Some(index) = self
+            .persistence
+            .iter()
+            .position(|queued| queued.retained_audit_restore)
+        {
+            self.remove_queued_persistence(index);
+        }
+    }
+
+    /// An unresolved live batch may still return. Once the sole consumer
+    /// drops it without proof, do not infer completion or replay its writes.
+    pub(super) fn audit_predecessor_unproven(&self) -> bool {
+        self.audit_predecessor_unproven
+            || self.audit_batch_finished.as_ref().is_some_and(|batch| {
+                Arc::strong_count(batch) == 1 && !batch.load(Ordering::Acquire)
+            })
+    }
+
+    fn audit_predecessor_finished(&self) -> bool {
+        !self.audit_predecessor_unproven
+            && self
+                .audit_batch_finished
+                .as_ref()
+                .is_none_or(|batch| batch.load(Ordering::Acquire))
+    }
+
+    fn is_audit_write(effect: &RuntimeSideEffect) -> bool {
+        matches!(
+            effect,
+            RuntimeSideEffect::PersistAuditLog { .. }
+                | RuntimeSideEffect::PersistTrackedAuditLog { .. }
+        )
     }
 
     /// Direct submissions have no service-owned sequence ledger to retain on rejection.
@@ -1169,7 +1227,11 @@ impl RuntimeSideEffectRouter {
         &mut self,
         limit: usize,
     ) -> Vec<(RuntimeSideEffect, Option<u64>)> {
-        self.drain_persistence_claims_inner(limit, false, None)
+        let effects = self.drain_persistence_claims_inner(limit, false, None);
+        self.audit_predecessor_unproven |= effects
+            .iter()
+            .any(|(effect, _)| Self::is_audit_write(effect));
+        effects
     }
 
     fn drain_persistence_claims_inner(
@@ -1194,14 +1256,16 @@ impl RuntimeSideEffectRouter {
                     !matches!(
                         queued.effect,
                         RuntimeSideEffect::PersistSessionArchive { .. }
-                    ) && !queued.recovered_claim.is_some_and(|id| {
-                        self.claimed_transcripts
-                            .iter()
-                            .any(|claim| claim.id == id && claim.attempt.is_some())
-                    })
+                    ) && !queued.retained_audit_restore
+                        && !queued.recovered_claim.is_some_and(|id| {
+                            self.claimed_transcripts
+                                .iter()
+                                .any(|claim| claim.id == id && claim.attempt.is_some())
+                        })
                 })
                 .count();
         }
+        let mut restoration = None;
         let effects = if let Some(service) = reader {
             // Keep eligible reads actor-visible, even when several arrive in
             // the same drain. A writer blocked on its first effect cannot
@@ -1217,6 +1281,17 @@ impl RuntimeSideEffectRouter {
             let mut reached_end = true;
             for (offset, queued) in self.persistence.range(start..end).enumerate() {
                 if queued.receipt_held {
+                    reached_end = false;
+                    break;
+                }
+                if queued.retained_audit_restore {
+                    if self.audit_predecessor_finished()
+                        && !indices
+                            .iter()
+                            .any(|index| Self::is_audit_write(&self.persistence[*index].effect))
+                    {
+                        restoration = Some(queued.effect.clone());
+                    }
                     reached_end = false;
                     break;
                 }
@@ -1238,6 +1313,24 @@ impl RuntimeSideEffectRouter {
             effects.reverse();
             effects
         } else {
+            if witnessed
+                && let Some(index) = self
+                    .persistence
+                    .iter()
+                    .take(ready)
+                    .position(|queued| queued.retained_audit_restore)
+            {
+                if self.audit_predecessor_finished()
+                    && !self
+                        .persistence
+                        .iter()
+                        .take(index)
+                        .any(|queued| Self::is_audit_write(&queued.effect))
+                {
+                    restoration = Some(self.persistence[index].effect.clone());
+                }
+                ready = index;
+            }
             self.bookkeeping_writer_cursor = 0;
             self.bookkeeping_reader_cursor = self.bookkeeping_reader_cursor.saturating_sub(ready);
             self.persistence.drain(..ready).collect::<Vec<_>>()
@@ -1260,6 +1353,7 @@ impl RuntimeSideEffectRouter {
         effects
             .into_iter()
             .map(|queued| (queued.effect, queued.claim_id))
+            .chain(restoration.map(|effect| (effect, None)))
             .collect()
     }
 
@@ -1268,8 +1362,24 @@ impl RuntimeSideEffectRouter {
         &mut self,
         limit: usize,
         reader: Option<&crate::runtime::RuntimeSessionService>,
+        audit_batch_finished: Arc<AtomicBool>,
     ) -> Vec<PersistenceAttempt> {
-        self.drain_persistence_claims_inner(limit, true, reader)
+        let effects = self.drain_persistence_claims_inner(limit, true, reader);
+        // The retained restoration has its own join witness. Register only
+        // descriptors that actually left the queue as predecessor work.
+        if effects
+            .iter()
+            .any(|(effect, _)| Self::is_audit_write(effect))
+            && !effects.last().is_some_and(|(effect, _)| {
+                self.persistence
+                    .iter()
+                    .any(|queued| queued.retained_audit_restore && &queued.effect == effect)
+            })
+        {
+            self.audit_predecessor_unproven |= !self.audit_predecessor_finished();
+            self.audit_batch_finished = Some(audit_batch_finished);
+        }
+        effects
             .into_iter()
             .map(|(effect, id)| {
                 let attempt = if let RuntimeSideEffect::PersistSessionArchive {
@@ -1485,6 +1595,7 @@ impl RuntimeSideEffectRouter {
                     position,
                     QueuedPersistence {
                         effect: claim.effect.clone(),
+                        retained_audit_restore: false,
                         recovered_claim: Some(claim.id),
                         claim_id: Some(claim.id),
                         receipt_held: false,
@@ -1966,7 +2077,10 @@ mod transcript_claim_tests {
         });
         assert!(route.drain_persistence(2).is_empty());
         assert!(route.drain_compat(2).is_empty());
-        let (_, attempt) = route.drain_persistence_attempts(1, None).pop().unwrap();
+        let (_, attempt) = route
+            .drain_persistence_attempts(1, None, Default::default())
+            .pop()
+            .unwrap();
         // A later first append must still initialize its durable generation.
         assert_eq!(route.next_transcript_claim_id(), 0);
         assert!(matches!(

@@ -393,6 +393,9 @@ impl RuntimeSessionService {
             config_generation, ..
         } = &work.kind
         {
+            if let RuntimeSnapshotControlAsyncOutcome::AuditRestoreReply(body) = outcome {
+                return body;
+            }
             let RuntimeSnapshotControlAsyncOutcome::ConfigReload(outcome) = outcome else {
                 return runtime_json_rpc_error(
                     &work.request.id,
@@ -420,7 +423,8 @@ impl RuntimeSessionService {
                     "fork history worker returned an incompatible outcome",
                 ))
             }
-            RuntimeSnapshotControlAsyncOutcome::ConfigReload(_) => {
+            RuntimeSnapshotControlAsyncOutcome::ConfigReload(_)
+            | RuntimeSnapshotControlAsyncOutcome::AuditRestoreReply(_) => {
                 Err(crate::error::MezError::invalid_state(
                     "snapshot worker returned a configuration reload outcome",
                 ))

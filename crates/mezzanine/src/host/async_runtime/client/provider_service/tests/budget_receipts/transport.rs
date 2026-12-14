@@ -1403,7 +1403,9 @@ async fn qualify_dialect_usage(
         handle.shutdown().await.unwrap();
         (result, server_result)
     };
-    let (result, mut exit) = tokio::join!(control, actor.run());
+    // Keep the actor state and exit out of the inline join on the default stack.
+    let actor_run = Box::pin(actor.run());
+    let (result, mut exit) = tokio::join!(control, async { Box::new(actor_run.await) });
     exit.service.terminate_all_pane_processes().unwrap();
     drop((
         exit, observer, factory, dispatch, chat, response, handle, pending,

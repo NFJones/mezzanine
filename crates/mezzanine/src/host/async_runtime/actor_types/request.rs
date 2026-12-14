@@ -1870,6 +1870,7 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
     DrainPersistenceAttempts {
         limit: usize,
         separate_bookkeeping: bool,
+        audit_batch_finished: std::sync::Arc<std::sync::atomic::AtomicBool>,
         reply: oneshot::Sender<Result<Vec<super::super::actor::routes::PersistenceAttempt>>>,
     },
     /// Takes one dependency-free terminal read for the supervised reader.

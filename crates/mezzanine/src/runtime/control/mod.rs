@@ -15,6 +15,7 @@ pub(crate) mod agent_lifecycle;
 mod approval;
 mod component;
 mod configuration;
+pub(crate) use configuration::StagedAuditRestore;
 mod context;
 mod context_records;
 mod external_agents;

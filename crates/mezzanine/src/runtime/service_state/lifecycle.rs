@@ -828,6 +828,8 @@ pub(crate) enum RuntimeSnapshotControlAsyncOutcome {
     ForkSpawn(Result<crate::runtime::control::RuntimeSubagentForkSnapshot>),
     /// Prepared and validated configuration reload candidate.
     ConfigReload(Result<RuntimePreparedConfigReload>),
+    /// Actor-settled response from a retained required-audit reload.
+    AuditRestoreReply(String),
     /// JSON result body produced by the snapshot dispatcher.
     Dispatch(Result<String>),
     /// Live resume payload plus restored session state.
@@ -854,4 +856,6 @@ pub(crate) struct RuntimePreparedConfigReload {
     pub structured: serde_json::Value,
     /// JSON result payload produced from the refreshed layers.
     pub result: String,
+    /// No layer changed settings outside the primary audit enablement/destination.
+    pub audit_restore_only: bool,
 }

@@ -246,12 +246,13 @@ async fn qualify_transport_retry(sse: bool) {
         stopped.notified().await;
         handle.shutdown().await.unwrap();
     };
+    let actor_run = Box::pin(actor.run());
     let ((), report, requests, mut exit) = tokio::time::timeout(Duration::from_secs(15), async {
         tokio::join!(
             Box::pin(client),
             Box::pin(provider),
             Box::pin(server),
-            actor.run()
+            async { Box::new(actor_run.await) }
         )
     })
     .await

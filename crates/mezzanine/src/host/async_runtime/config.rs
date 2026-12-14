@@ -911,6 +911,8 @@ pub struct AsyncRuntimeSessionActor {
     pub(super) message_custody: Option<Box<super::actor::message_custody::ActorMessageCustody>>,
     /// One accepted snapshot request retained while its original message owners drain.
     pub(super) snapshot_resume: Option<Box<super::actor::snapshot_resume::PendingSnapshotResume>>,
+    /// At most one required-audit reload awaiting its original physical receipt.
+    pub(super) audit_restore: Option<Box<super::actor::audit_restore::PendingAuditRestore>>,
     /// Stores the event delivery notify value for this data structure.
     ///
     /// The field is part of the structured state exchanged across this module

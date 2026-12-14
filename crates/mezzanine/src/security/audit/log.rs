@@ -249,7 +249,7 @@ pub(super) fn persist_audit_record(
     })
 }
 
-fn persist_audit_record_with_directory_sync(
+pub(super) fn persist_audit_record_with_directory_sync(
     path: &Path,
     bytes: &[u8],
     retention: &AuditRetentionPolicy,

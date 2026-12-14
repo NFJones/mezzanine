@@ -23,11 +23,195 @@ use super::{
     runtime_trust_decision_name, runtime_trust_decision_param,
     validate_control_method_params_schema,
 };
-use crate::runtime::RuntimePreparedConfigReload;
+use crate::runtime::persistence::RuntimeAuditWriterIdentity;
+use crate::runtime::{
+    RuntimePreparedConfigReload, RuntimeSnapshotControlAsyncWork,
+    RuntimeSnapshotControlAsyncWorkKind,
+};
+use crate::security::audit::{AuditAppendReceipt, AuditAppendStatus, AuditLog};
 use crate::security::project::{ProjectTrustProvenance, resolve_project_trust_provenance};
 use std::fs;
 
+/// One reload's proposed writer, not attached to the live service. Only the
+/// receipt of the append made through this writer can authorize adoption.
+#[derive(Debug)]
+pub(crate) struct StagedAuditRestore {
+    installed_writer: RuntimeAuditWriterIdentity,
+    writer: AuditLog,
+    receipt: AuditAppendReceipt,
+    cache_key: String,
+}
+
+impl StagedAuditRestore {
+    pub(crate) fn receipt(&self) -> &AuditAppendReceipt {
+        &self.receipt
+    }
+}
+
 impl RuntimeSessionService {
+    /// Recognize the recovery case without changing ordinary reload handling.
+    pub(crate) fn stage_required_audit_restore(
+        &mut self,
+        reload: &RuntimeSnapshotControlAsyncWork,
+        prepared: &RuntimePreparedConfigReload,
+    ) -> Result<Option<(StagedAuditRestore, RuntimeSideEffect)>> {
+        let Some(refusal) = self
+            .persistence
+            .audit_log()
+            .and_then(AuditLog::required_disabled_refusal)
+        else {
+            return Ok(None);
+        };
+        let request = &reload.request;
+        let caller = &reload.caller_client_id;
+        if request.method != "config/reload"
+            || !prepared.audit_restore_only
+            || !prepared.affected.audit
+            || !self.persistence.audit_uses_adapter()
+            || self.persistence.audit_writer_is_unproven()
+        {
+            return Err(refusal);
+        }
+        self.validate_required_audit_restore(reload)?;
+        let Some(mut writer) = crate::runtime::config::runtime_audit_log_from_config(
+            &prepared.structured,
+            self.integration.config_root(),
+        )?
+        .filter(|writer| writer.configuration().required && writer.configuration().enabled) else {
+            return Err(refusal);
+        };
+        let installed_writer = self.persistence.audit_writer_identity().ok_or_else(|| {
+            MezError::invalid_state("required audit writer registration is missing")
+        })?;
+        let cache_key = config_request_cache_key(request, caller).ok_or_else(|| {
+            MezError::invalid_args("mutating control method requires idempotency_key")
+        })?;
+        let mut record = config_audit_plan(&self.session, caller, request)
+            .ok_or_else(|| MezError::invalid_state("audit restoration record is missing"))?;
+        // This record is durable before any live policy change. It cannot say
+        // that adoption succeeded: the original caller may since have left.
+        record.outcome = "started".into();
+        writer.set_defer_writes(true);
+        let receipt = writer
+            .append_tracked(record)?
+            .and_then(|write| write.receipt)
+            .ok_or_else(|| MezError::invalid_state("audit restoration receipt is missing"))?;
+        let [write]: [_; 1] = writer.drain_deferred_writes().try_into().map_err(|_| {
+            MezError::invalid_state("audit restoration must encode exactly one record")
+        })?;
+        let work = write
+            .into_tracked()
+            .map_err(|_| MezError::invalid_state("audit restoration write is not tracked"))?;
+        if work.receipt()? != receipt {
+            return Err(MezError::invalid_state("audit restoration receipt changed"));
+        }
+        self.control.idempotency_mut().reserve_request(
+            &cache_key,
+            &request.method,
+            &request.params,
+        )?;
+        Ok(Some((
+            StagedAuditRestore {
+                installed_writer,
+                writer,
+                receipt,
+                cache_key,
+            },
+            RuntimeSideEffect::PersistTrackedAuditLog { work },
+        )))
+    }
+
+    fn validate_required_audit_restore(
+        &self,
+        reload: &RuntimeSnapshotControlAsyncWork,
+    ) -> Result<()> {
+        authorize_control_request(&self.session, &reload.caller_client_id, &reload.request)?;
+        self.session.require_primary(&reload.caller_client_id)?;
+        let RuntimeSnapshotControlAsyncWorkKind::ConfigReload {
+            config_generation,
+            layers,
+            ..
+        } = &reload.kind
+        else {
+            return Err(MezError::invalid_state(
+                "audit restoration requires a reload",
+            ));
+        };
+        if self.lifecycle_state() != crate::runtime::RuntimeLifecycleState::Running
+            || self.session.config_generation != *config_generation
+            || self.integration.config_layers() != layers
+        {
+            return Err(MezError::conflict("prepared audit restoration is stale"));
+        }
+        Ok(())
+    }
+
+    /// Settles the original reserved reload. A returned physical error may
+    /// have changed the destination and is never grounds to replay the append.
+    pub(crate) fn complete_required_audit_restore(
+        &mut self,
+        reload: &RuntimeSnapshotControlAsyncWork,
+        prepared: RuntimePreparedConfigReload,
+        staged: StagedAuditRestore,
+        disposition: Result<()>,
+    ) -> String {
+        let result = disposition.and_then(|()| {
+            if !staged.receipt.worker_joined() {
+                return Err(MezError::invalid_state(
+                    "audit restoration worker was not joined",
+                ));
+            }
+            match staged.receipt.status() {
+                AuditAppendStatus::Accepted => {}
+                AuditAppendStatus::ReturnedFailure(error) | AuditAppendStatus::Failed(error) => {
+                    return Err(error);
+                }
+                _ => {
+                    return Err(MezError::invalid_state(
+                        "audit restoration append is unproven",
+                    ));
+                }
+            }
+            self.validate_required_audit_restore(reload)?;
+            if !self
+                .persistence
+                .audit_writer_is_current(&staged.installed_writer)
+                || self.persistence.audit_writer_is_unproven()
+            {
+                return Err(MezError::conflict(
+                    "installed audit writer changed during restoration",
+                ));
+            }
+            // Only audit settings changed. Do not reproject unrelated live
+            // subsystems, execute hooks, or rebuild the writer that made the
+            // accepted append. Publish the lifecycle record before the
+            // infallible in-memory installation, without yielding.
+            self.append_session_lifecycle_record(
+                EventKind::ConfigChanged,
+                r#"{"method":"config/reload","restart_required":false,"audit_restored":true}"#,
+            )?;
+            self.integration.replace_config_layers(prepared.layers);
+            self.set_audit_log(staged.writer);
+            self.session.advance_config_generation();
+            Ok(prepared.result)
+        });
+        let request = &reload.request;
+        let response = match result {
+            Ok(result) => format!(
+                r#"{{"jsonrpc":"2.0","id":{},"result":{result}}}"#,
+                request.id
+            ),
+            Err(error) => runtime_json_rpc_error(&request.id, error.kind(), error.message()),
+        };
+        self.control.idempotency_mut().remember_response(
+            staged.cache_key,
+            request.method.clone(),
+            request.params.clone(),
+            response.clone(),
+        );
+        response
+    }
+
     /// Settles an off-actor configuration reload candidate transactionally.
     ///
     /// A candidate is accepted only when no intervening configuration change
@@ -95,6 +279,7 @@ impl RuntimeSessionService {
                 effective,
                 structured,
                 result,
+                ..
             } = prepared;
             let previous_layers = self.integration.config_layers().to_vec();
             let previous_permission_policy = self.permission_policy().clone();
@@ -121,7 +306,7 @@ impl RuntimeSessionService {
             )?;
             Ok(result)
         });
-        let response = match result {
+        let mut response = match result {
             Ok(result) => format!(
                 r#"{{"jsonrpc":"2.0","id":{},"result":{result}}}"#,
                 request.id
@@ -131,7 +316,10 @@ impl RuntimeSessionService {
         if let Some(mut record) = audit_plan {
             record.outcome = config_audit_outcome(&response).to_string();
             if let Err(error) = self.append_runtime_config_audit_record(record) {
-                return runtime_json_rpc_error(&request.id, error.kind(), error.message());
+                // The reload may already have installed its layers. Cache
+                // the refusal the caller actually saw, not a success or a
+                // new opportunity to apply that request to different bytes.
+                response = runtime_json_rpc_error(&request.id, error.kind(), error.message());
             }
         }
         self.control.idempotency_mut().remember_response(

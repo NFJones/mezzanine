@@ -24087,6 +24087,17 @@ The user MUST be able to configure audit log path and retention.
 Audit log failure MUST be reported to the user. If policy marks audit logging
 as required, Mezzanine MUST deny auditable actions while logging is unavailable.
 
+An attached interactive primary client can restore a live required-but-disabled
+audit policy with a distinct `config/reload` request. The validated reload MUST
+keep audit required, enable it, and change no settings other than primary-layer
+`audit.enabled` and, optionally, `audit.path`. The original policy stays in force
+until the exact restoration append is durably accepted by the ordered persistence
+writer and its worker has been joined. Earlier audit work keeps its original
+destination. Before adoption, the runtime MUST recheck the original caller,
+installed policy and configuration generation. A failed or unproven append does
+not authorize adoption or replay, even if bytes are visible. Restoring logging
+does not authorize any previously refused work.
+
 ## 27. Extension and Versioning
 
 Mezzanine configuration, message protocol, audit records, and persisted session
