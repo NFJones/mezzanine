@@ -1067,22 +1067,65 @@ async fn run_fresh_sibling_after_archive_refusal(
         let response: serde_json::Value =
             serde_json::from_str(&reply).map_err(|e| e.to_string())?;
         let turn = response["turn"]["id"].as_str().ok_or(reply)?.to_owned();
+        let path = store
+            .transcript_path(conversation)
+            .map_err(|e| e.to_string())?;
+        let (entered, ready) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        store.gate_conversation_receipt_enumeration_for_tests(conversation, entered, held);
         phase.set("sibling provider request");
         std::panic::AssertUnwindSafe(respond_to_compaction_fixture(listener, false))
             .catch_unwind()
             .await
             .map_err(|_| "unexpected loopback request or response I/O failure".to_owned())?;
+        phase.set("sibling receipt admission");
+        tokio::task::spawn_blocking(move || ready.recv_timeout(Duration::from_secs(4)))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        let batch = handle
+            .inspect_queued_persistence_for_tests(64)
+            .await
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find_map(|effect| match effect {
+                RuntimeSideEffect::PersistTranscriptEntries {
+                    path: target,
+                    batch,
+                    ..
+                } if target == path
+                    && batch.entries().iter().any(|row| {
+                        row.turn_id == turn
+                            && row.role == mez_agent::transcript::TranscriptRole::Assistant
+                    }) =>
+                {
+                    Some(batch)
+                }
+                _ => None,
+            })
+            .ok_or("sibling receipt gate did not retain the original assistant proposal")?;
+        let owns_claim = || handle.owns_transcript_claim_for_tests(batch.clone(), path.clone());
+        if !owns_claim().await.map_err(|e| e.to_string())? {
+            return Err("sibling append was not owned before releasing admission".into());
+        }
+        release.send(()).map_err(|e| e.to_string())?;
         phase.set("sibling durable result");
         loop {
             let rows = store.inspect(conversation).map_err(|e| e.to_string())?;
-            if rows.iter().any(|row| {
-                row.turn_id == turn
-                    && row.role == mez_agent::transcript::TranscriptRole::Assistant
-                    && row.content.lines().last() == Some("healthy sibling completed")
-            }) && store
-                .pending_append_receipts()
-                .map_err(|e| e.to_string())?
-                .is_empty()
+            if rows
+                .iter()
+                .filter(|row| {
+                    row.turn_id == turn
+                        && row.role == mez_agent::transcript::TranscriptRole::Assistant
+                        && row.content.lines().last() == Some("healthy sibling completed")
+                })
+                .count()
+                == 1
+                && store
+                    .pending_append_receipts()
+                    .map_err(|e| e.to_string())?
+                    .is_empty()
+                && !owns_claim().await.map_err(|e| e.to_string())?
                 && !handle
                     .agent_turn_is_running(&turn)
                     .await
