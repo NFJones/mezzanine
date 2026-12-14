@@ -320,7 +320,10 @@ async fn qualify_retirement(fault: Fault) {
         handle.shutdown().await.unwrap();
         (retained, original_error, empty, released)
     };
-    let ((retained, original_error, empty, released), mut exit) = tokio::join!(client, actor.run());
+    // Keep both futures and the large actor exit outside the inline join state.
+    let actor_run = Box::pin(actor.run());
+    let ((retained, original_error, empty, released), mut exit) =
+        tokio::join!(Box::pin(client), async { Box::new(actor_run.await) });
     exit.service.terminate_all_pane_processes().unwrap();
     drop((
         exit,
