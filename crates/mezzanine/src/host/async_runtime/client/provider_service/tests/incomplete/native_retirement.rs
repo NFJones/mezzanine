@@ -285,11 +285,14 @@ async fn native_shell_reaper_contains_post_hook_audit_reload_refusal() {
         counter.display()
     ))
     .await;
-    let original_pane = service
-        .agent_turn_ledger()
-        .turn(&turn_id)
+    let turn = service.agent_turn_ledger().turn(&turn_id).unwrap();
+    let original_pane = turn.pane_id.clone();
+    let original_conversation = turn.conversation_id.clone();
+    let original_incarnation = service
+        .agent_shell_store()
+        .get(&original_pane)
         .unwrap()
-        .pane_id
+        .native_message_incarnation
         .clone();
     #[cfg(target_os = "linux")]
     let (sibling, sibling_work, sibling_store, sibling_conversation) = {
@@ -429,7 +432,11 @@ async fn native_shell_reaper_contains_post_hook_audit_reload_refusal() {
         ControlConnectionState::trusted_existing_client(primary.clone()),
     ).await;
     let stopped = handle
-        .execute_agent_shell_command(primary, "/stop".into())
+        .execute_agent_shell_command(primary.clone(), "/stop".into())
+        .await;
+    // A healthy writer does not clear unresolved obligations on this pane.
+    let replacement = handle
+        .execute_agent_shell_command(primary, "/new".into())
         .await;
     let mut repeated = RuntimeEventBatch::new();
     repeated.push(RuntimeEvent::NativeShell(original.clone()));
@@ -487,6 +494,24 @@ async fn native_shell_reaper_contains_post_hook_audit_reload_refusal() {
         stop_reply.contains("audit logging is required but disabled"),
         "{stop_reply}"
     );
+    let replacement_error = replacement.expect_err("the original refusal must fence /new");
+    assert_eq!(
+        replacement_error.kind(),
+        crate::error::MezErrorKind::Forbidden
+    );
+    assert!(
+        replacement_error
+            .to_string()
+            .contains("audit logging is required but disabled"),
+        "{replacement_error}"
+    );
+    let binding = exit
+        .service
+        .agent_shell_store()
+        .get(&original_pane)
+        .unwrap();
+    assert_eq!(binding.session_id, original_conversation);
+    assert_eq!(binding.native_message_incarnation, original_incarnation);
     assert_eq!(duplicate.unwrap().applied, 0);
     assert!(
         exit.service
