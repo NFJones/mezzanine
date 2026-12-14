@@ -1253,7 +1253,10 @@ fn assert_one_fixture_result(
 }
 
 /// Require the exact expected prompt on each ordinary request.
-async fn respond_to_compaction_fixture(listener: &tokio::net::TcpListener, retained: bool) {
+pub(super) async fn respond_to_compaction_fixture(
+    listener: &tokio::net::TcpListener,
+    retained: bool,
+) {
     let (mut socket, _) = listener.accept().await.unwrap();
     let mut bytes = Vec::new();
     let mut chunk = [0; 4096];
@@ -1286,7 +1289,19 @@ async fn respond_to_compaction_fixture(listener: &tokio::net::TcpListener, retai
         bytes.extend_from_slice(&chunk[..n]);
     }
     let request = std::str::from_utf8(&bytes[header_end..header_end + length]).unwrap();
-    assert_eq!(request.contains("complete unaffected sibling"), !retained);
+    assert_eq!(
+        request.contains("complete unaffected sibling"),
+        !retained,
+        "loopback request: original patch prompt={}, seeded history={}, roles={:?}",
+        request.contains("qualify filesystem root ownership"),
+        request.contains("earlier saved history"),
+        serde_json::from_str::<serde_json::Value>(request).unwrap()["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|message| message["role"].as_str())
+            .collect::<Vec<_>>(),
+    );
     assert_eq!(request.contains("retain original steering"), retained);
     let text = serde_json::json!({"rationale":"compaction regression fixture","actions":[{"type":"say","status":"final","content_type":"text/plain; charset=utf-8","text":fixture_result(retained)}]}).to_string();
     let body = serde_json::json!({"model":"test","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":text}}],"usage":{"prompt_tokens":11,"completion_tokens":3}}).to_string();

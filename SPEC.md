@@ -14274,9 +14274,20 @@ admission on a descriptor-qualified RAW overlap mismatch MAY be retained as
 an original-owner refusal when there are no possible RAW effects from earlier
 dispatches. A later mismatch MUST NOT mask an earlier authenticated cause or
 turn an uncertain write into a local refusal. Observing the retained local
-refusal on Stop MUST NOT restage the archive or acknowledge transfer. This rule
-does not qualify failures of fresh receipt admission, generic I/O failures, or
-loss of the original actor or producer authority.
+refusal on Stop MUST NOT restage the archive or acknowledge transfer.
+
+The actor MAY also retain a refusal from the first service-owned admission of
+the exact joined native archive proposal, before the writer receives it. This
+requires the current admission dispatch, an exact match to the original owner
+and destination, and storage evidence that no receipt artifacts were published
+and no prior-history settlement occurred. This does not qualify direct
+submissions, recovery admissions, generic I/O errors, or lost authority. Writer
+replacement MUST NOT retry the retained proposal or acknowledge transfer.
+Independent appends and their eligible prompt-history, usage and presentation
+writes MAY proceed without releasing that claim. This exception MUST preserve
+same-conversation and alias fences and MUST NOT cross intervening shared history
+or lifecycle work. Shutdown MUST NOT report a successful drain while the
+original archive obligation remains unresolved.
 
 Physical native filesystem archive acceptance MUST additionally verify the
 minimal required original RAW prefix under its conversation append lock. The

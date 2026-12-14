@@ -75,6 +75,16 @@ impl OrdinaryOwner {
         self.folded_conversation == other.folded_conversation
     }
 
+    /// Admit only a different, non-aliased lane of the same known store.
+    pub(super) fn permits_independent_presentation(
+        &self,
+        store: &AgentTranscriptStore,
+        conversation: &str,
+    ) -> bool {
+        self.store.shares_handle_identity(store)
+            && !self.folded_conversation.eq_ignore_ascii_case(conversation)
+    }
+
     pub(super) fn same_lane(&self, other: &Self) -> bool {
         self.same_conversation_name(other) && self.same_store(other)
     }

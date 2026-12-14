@@ -351,6 +351,11 @@ Saved completion projection checks the original accepted head and revision.
 An unpublished local rewrite cannot substitute for that head, and replacement
 live metadata cannot repair a mismatched source after detachment. Late native
 effects remain retained while the affected archive projection is refused.
+When the original native patch's first receipt admission is refused with
+verified storage evidence that no receipt was published and no earlier history
+was settled, a replacement writer leaves that proposal fenced. Eligible work
+from an independent conversation can still reach durable storage; this does
+not settle the refused archive or lift shared history barriers.
 After terminal admission for a typed head, the original bookkeeping candidate
 waits for its ordinary append receipt. A durable head alone does not settle
 those rows: peer receive and new prompt history remain fenced through failed or

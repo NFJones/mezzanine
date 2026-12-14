@@ -5407,6 +5407,22 @@ impl AsyncRuntimeSessionActor {
                         admitted += 1;
                     }
                     if let Err(error) = result {
+                        if first_service_admission
+                            && error.transcript_receipt_overlap_observations()
+                                == Some((true, false))
+                            && let Some(RuntimeSideEffect::PersistTranscriptEntries {
+                                store,
+                                path,
+                                batch,
+                            }) = self.side_effect_routes.refused_service_receipt(id)
+                            && self
+                                .service
+                                .retain_native_filesystem_first_archive_receipt_refusal(
+                                    store, path, batch, &error,
+                                )
+                        {
+                            self.side_effect_routes.retain_original_receipt_refusal(id);
+                        }
                         failure.get_or_insert((first_service_admission, error));
                     }
                 }

@@ -110,6 +110,8 @@ struct QueuedPersistence {
     direct_submission: bool,
     /// Sticky across explicit failed-receipt recovery, even before redispatch.
     receipt_recovery_requested: bool,
+    /// The joined completion owner retained the first admission refusal.
+    receipt_refused_by_original_owner: bool,
 }
 
 /// One worker-owned transcript claim and its permanent-failure fence.
@@ -810,6 +812,7 @@ impl RuntimeSideEffectRouter {
             receipt: None,
             direct_submission: false,
             receipt_recovery_requested: false,
+            receipt_refused_by_original_owner: false,
         });
         superseded_history_write
     }
@@ -985,6 +988,33 @@ impl RuntimeSideEffectRouter {
             .then_some(first_service_admission)
     }
 
+    /// Returns the original proposal only after its authenticated admission
+    /// completion. The caller must also verify the first-dispatch provenance.
+    pub(super) fn refused_service_receipt(&mut self, id: u64) -> Option<&RuntimeSideEffect> {
+        self.persistence.iter().find_map(|queued| {
+            (queued.claim_id == Some(id)
+                && queued.receipt_held
+                && queued.receipt_failed
+                && !queued.direct_submission
+                && !queued.receipt_recovery_requested
+                && !self.transcript_receipt_dispatches.contains_key(&id))
+            .then_some(&queued.effect)
+        })
+    }
+
+    /// Keep the original failed proposal fenced after the completion owner
+    /// took custody of the error. A replacement writer must not retry it.
+    pub(super) fn retain_original_receipt_refusal(&mut self, id: u64) {
+        let queued = self
+            .persistence
+            .iter_mut()
+            .find(|queued| {
+                queued.claim_id == Some(id) && queued.receipt_held && queued.receipt_failed
+            })
+            .expect("authenticated refused receipt remains queued");
+        queued.receipt_refused_by_original_owner = true;
+    }
+
     /// Releases an exact fsynced receipt; a failed service append stays held
     /// with its sequence owner until explicit worker-recovery admission.
     #[cfg(test)]
@@ -1039,6 +1069,7 @@ impl RuntimeSideEffectRouter {
         for queued in &mut self.persistence {
             if queued.receipt_held
                 && queued.receipt_failed
+                && !queued.receipt_refused_by_original_owner
                 && queued.receipt.is_none()
                 && let Some(id) = queued.claim_id
                 && !self.receipt_capacity_waiters.contains_key(&id)
@@ -1659,6 +1690,56 @@ impl RuntimeSideEffectRouter {
             .is_some_and(|key| Some(key) == Self::presentation_batch_key(&next.effect))
     }
 
+    /// A joined first-admission refusal owes no physical append. Keep its
+    /// queue position and same-conversation fence, but let the serial writer
+    /// take the first unrelated support write. Never skip a live receipt,
+    /// another write, or a shared history/lifecycle boundary.
+    fn support_write_after_original_receipt_refusals(&self) -> Option<usize> {
+        let mut parked = Vec::new();
+        for (index, queued) in self
+            .persistence
+            .iter()
+            .take(BOOKKEEPING_SCAN_LIMIT)
+            .enumerate()
+        {
+            if queued.receipt_refused_by_original_owner {
+                parked.push(OrdinaryOwner::from_effect(&queued.effect)?);
+                continue;
+            }
+            if parked.is_empty() || queued.receipt_held {
+                return None;
+            }
+            let independent = match &queued.effect {
+                // Prompt recall and the expense ledger have their own
+                // destinations. Their order relative to each other is unchanged.
+                RuntimeSideEffect::PersistPromptHistory { .. }
+                | RuntimeSideEffect::PersistTokenUsage { .. } => true,
+                RuntimeSideEffect::PersistPresentationEntries {
+                    store,
+                    path,
+                    entries,
+                    ..
+                } => {
+                    let entry = entries.first()?;
+                    let conversation = &entry.conversation_id;
+                    matches!(
+                        queued.history_write_id.and_then(|id| self.history_write_fences.get(&id)),
+                        Some((_, HistoryWriteScope::Conversation(target))) if target == conversation
+                    ) && store.presentation_path(conversation).ok().as_ref() == Some(path)
+                        && entries
+                            .iter()
+                            .all(|entry| &entry.conversation_id == conversation)
+                        && parked.iter().all(|prior| {
+                            prior.permits_independent_presentation(store, conversation)
+                        })
+                }
+                _ => false,
+            };
+            return independent.then_some(index);
+        }
+        None
+    }
+
     fn ordered_writer_can_take(&self, queued: &QueuedPersistence, first: bool) -> bool {
         if queued.claim_id.is_none() {
             // These effects still execute in queue order. A returned, terminal
@@ -1898,6 +1979,15 @@ impl RuntimeSideEffectRouter {
                 }))
         {
             return Vec::new();
+        }
+        if ordered_writer
+            && limit != 0
+            && self.claimed_transcripts.is_empty()
+            && let Some(index) = self.support_write_after_original_receipt_refusals()
+            && let Some(queued) = self.remove_queued_persistence(index)
+        {
+            self.parallel_append_scan = Default::default();
+            return self.witness_persistence_effects(vec![queued], false);
         }
         let can_offer_restore =
             ordered_writer && audit_batch_finished.is_some() && self.audit_predecessor_finished();
@@ -2613,6 +2703,7 @@ impl RuntimeSideEffectRouter {
                         receipt: None,
                         direct_submission: false,
                         receipt_recovery_requested: true,
+                        receipt_refused_by_original_owner: false,
                     },
                 );
                 self.bookkeeping_writer_cursor = 0;
@@ -3768,6 +3859,139 @@ mod transcript_claim_tests {
         assert!(route.drain_persistence_attempts(1, None, true).is_empty());
         assert_eq!(route.history_write_fences.len(), 1);
         assert!(route.final_writer_drain_ready().is_err());
+    }
+
+    /// The serial writer may pass only the retained refusal, not an active
+    /// receipt or an intervening retention operation. Presentation must still
+    /// name a single independent destination in the original store.
+    #[test]
+    fn refused_original_receipt_only_yields_to_independent_presentation() {
+        use crate::storage::transcript::{AgentTranscriptStore, TranscriptAppendBatch};
+
+        let store = AgentTranscriptStore::new(std::env::temp_dir());
+        let original = "refused-presentation-owner";
+        let sibling = "independent-presentation-owner";
+        let path = store.transcript_path(original).unwrap();
+        let batch = TranscriptAppendBatch::owned_rows(vec![TranscriptEntry {
+            conversation_id: original.into(),
+            sequence: 1,
+            created_at_unix_seconds: 1,
+            role: TranscriptRole::User,
+            turn_id: "turn-1".into(),
+            agent_id: "agent-%1".into(),
+            pane_id: "%1".into(),
+            content: "retained proposal".into(),
+        }])
+        .unwrap();
+        for case in [
+            "independent",
+            "active",
+            "alias",
+            "unknown-store",
+            "mixed",
+            "wrong-path",
+            "retention",
+        ] {
+            let mut route = RuntimeSideEffectRouter::default();
+            route.push_persistence(RuntimeSideEffect::PersistTranscriptEntries {
+                store: store.clone(),
+                path: path.clone(),
+                batch: batch.clone(),
+            });
+            let id = route.next_transcript_claim_id();
+            let dispatch = Arc::new(());
+            assert_eq!(
+                route.dispatch_transcript_receipts_after(0, &dispatch)[0].0,
+                id
+            );
+            if case != "active" {
+                assert_eq!(
+                    route.finish_dispatched_transcript_receipt(
+                        id,
+                        Some(&dispatch),
+                        false,
+                        None,
+                        false
+                    ),
+                    Some(true)
+                );
+                route.retain_original_receipt_refusal(id);
+                assert_eq!(route.retry_failed_transcript_receipts(), 0);
+            }
+            if case == "retention" {
+                route.push_persistence(RuntimeSideEffect::PersistSavedSessionRetention {
+                    store: store.clone(),
+                    now_unix_seconds: 1,
+                    protected_conversation_ids: Default::default(),
+                    schedule_next: false,
+                });
+            }
+            let entry = crate::storage::transcript::AgentPresentationEntry {
+                conversation_id: if case == "alias" {
+                    original.to_ascii_uppercase()
+                } else {
+                    sibling.into()
+                },
+                sequence: 0,
+                created_at_unix_seconds: 1,
+                presentation: None,
+                pane_id: "%2".into(),
+                turn_id: None,
+                terminal_width: 80,
+                style_names: Vec::new(),
+                display_lines: vec!["generated presentation".into()],
+                copy_lines: Vec::new(),
+                ansi_text: None,
+                source_text: None,
+                source_content_type: None,
+            };
+            let destination = if case == "wrong-path" {
+                store.presentation_path(original).unwrap()
+            } else {
+                store.presentation_path(&entry.conversation_id).unwrap()
+            };
+            let entries = if case == "mixed" {
+                let mut alias = entry.clone();
+                alias.conversation_id = original.into();
+                vec![entry, alias]
+            } else {
+                vec![entry]
+            };
+            route.push_persistence(RuntimeSideEffect::PersistPresentationEntries {
+                store: if case == "unknown-store" {
+                    AgentTranscriptStore::new(store.root())
+                } else {
+                    store.clone()
+                },
+                path: destination.clone(),
+                attempt: 7,
+                screen_owner: None,
+                entries,
+            });
+            let mut offer = route.drain_persistence_attempts(8, None, true);
+            if case == "independent" {
+                assert_eq!(offer.len(), 1);
+                let (effect, attempt) = offer.pop().unwrap();
+                assert!(
+                    matches!(effect, RuntimeSideEffect::PersistPresentationEntries { path, .. } if path == destination)
+                );
+                let attempt = attempt.unwrap();
+                assert!(route.drain_persistence_attempts(8, None, true).is_empty());
+                drop(attempt.physical);
+                assert!(route.settle_presentation_batch(
+                    attempt.claim_id,
+                    &attempt.occurrence,
+                    sibling,
+                    &destination,
+                    &[7],
+                    1
+                ));
+                assert!(route.final_writer_drain_ready().is_err());
+            } else {
+                assert!(offer.is_empty(), "unexpected offer for {case}");
+            }
+            assert!(route.retains_transcript_claim_for_tests(&batch, &path));
+        }
     }
 
     #[test]

@@ -165,6 +165,25 @@ impl RuntimeSessionService {
             .is_some()
     }
 
+    /// The actor authenticated the first service-owned receipt dispatch. Bind
+    /// its pre-publication refusal to the exact checked, joined archive owner.
+    pub(crate) fn retain_native_filesystem_first_archive_receipt_refusal(
+        &mut self,
+        store: &crate::storage::transcript::AgentTranscriptStore,
+        path: &std::path::Path,
+        batch: &crate::storage::transcript::TranscriptAppendBatch,
+        error: &MezError,
+    ) -> bool {
+        error.transcript_receipt_overlap_observations() == Some((true, false))
+            && self.retain_native_filesystem_archive_write_failure(
+                store,
+                path,
+                batch,
+                error.clone(),
+                true,
+            )
+    }
+
     /// Records an authenticated terminal write failure for one live native
     /// archive owner. Only a qualified overlap refusal stays local; other
     /// failures follow the required-gate error path. Neither retires custody.
