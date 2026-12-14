@@ -100,9 +100,14 @@ the same failure is reported as a warning. Inspect hook failures with
 
 Reloading configuration with `audit.required = true` and `audit.enabled = false`
 revokes async program-hook offers that workers have not yet committed to issue.
-This refusal is distinct from an executed hook's result. Re-enabling audit does
-not replay a refused offer; any already-issued attempt keeps its original
-completion owner.
+This refusal is distinct from an executed hook's result. Already-issued
+attempts keep their original results and completion owners.
+
+Once the running session has installed that policy, `config/reload` itself
+requires an audit record and is refused with `audit logging is required but
+disabled`. Setting `audit.enabled = true` on disk does not restore auditing in
+that running session through `config/reload`. A refused hook offer is not
+replayed when auditing is enabled again.
 
 Native basic-action paths do not execute or queue program/focused-shell hooks
 for prompt, turn, permission, semantic patch or MCP events. A required or
