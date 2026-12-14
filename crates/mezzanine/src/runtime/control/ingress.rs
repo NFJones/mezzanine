@@ -400,6 +400,13 @@ impl RuntimeSessionService {
                     "configuration reload worker returned an incompatible outcome",
                 );
             };
+            // Preparation runs off-actor; the requesting client may no longer
+            // be attached when its candidate comes back for adoption.
+            if let Err(error) =
+                authorize_control_request(&self.session, &work.caller_client_id, &work.request)
+            {
+                return runtime_json_rpc_error(&work.request.id, error.kind(), error.message());
+            }
             return self.complete_runtime_config_reload_async_work(
                 &work.request,
                 &work.caller_client_id,

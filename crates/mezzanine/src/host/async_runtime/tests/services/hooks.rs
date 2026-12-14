@@ -180,6 +180,98 @@ async fn assert_held_hook_revocation(drop_offer: bool) {
     }
 }
 
+/// A prepared reply must not publish configuration after the caller detaches.
+#[tokio::test(flavor = "current_thread")]
+async fn config_reload_does_not_adopt_after_caller_detach() {
+    use crate::control::{decode_control_frame, encode_control_body};
+    use crate::storage::snapshot::SnapshotRepository;
+
+    let root = std::env::temp_dir().join(format!(
+        "mez-detached-reload-{}",
+        String::from(mez_agent::ContextBlockOccurrenceId::allocate())
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("config.toml");
+    let initial = "[history]\nlines = 4\n";
+    let candidate = "[history]\nlines = 9\n";
+    std::fs::write(&path, initial).unwrap();
+    let started = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let mut service = test_service_with_event_log();
+    service
+        .replace_config_layers(vec![ConfigLayer {
+            name: "primary".into(),
+            path: Some(path.clone()),
+            format: ConfigFormat::Toml,
+            scope: ConfigScope::Primary,
+            trusted: true,
+            text: initial.into(),
+        }])
+        .unwrap();
+    let size = Size::new(80, 24).unwrap();
+    let caller = service
+        .attach_primary("reload-caller", true, size, 120)
+        .unwrap();
+    let sibling = service
+        .attach_primary("reload-sibling", true, size, 120)
+        .unwrap();
+    service.set_config_reload_preparation_probe_for_tests(started.clone(), release.clone());
+    let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
+        .build()
+        .unwrap();
+    std::fs::write(&path, candidate).unwrap();
+
+    let client = async {
+        let reload_handle = handle.clone();
+        let reload_caller = caller.clone();
+        let snapshots = SnapshotRepository::new(root.join("snapshots"));
+        let reload = tokio::spawn(async move {
+            reload_handle
+                .handle_control_input_for_connection_with_snapshots(
+                    encode_control_body(r#"{"jsonrpc":"2.0","id":"reload","method":"config/reload","params":{"idempotency_key":"detached-reload"}}"#),
+                    4096,
+                    ControlConnectionState::trusted_existing_client(reload_caller),
+                    snapshots,
+                )
+                .await
+                .unwrap()
+        });
+        started.notified().await;
+        let detach = handle
+            .handle_control_input_for_connection(
+                encode_control_body(&serde_json::json!({
+                    "jsonrpc": "2.0", "id": "detach", "method": "client/detach",
+                    "params": {"client_id": caller.as_str(), "idempotency_key": "detach-reload-caller"}
+                }).to_string()),
+                4096,
+                ControlConnectionState::trusted_existing_client(sibling),
+            )
+            .await
+            .unwrap();
+        release.notify_one();
+        let reload = reload.await.unwrap();
+        let lifecycle = handle.lifecycle_state().await.unwrap();
+        handle.shutdown().await.unwrap();
+        (detach, reload, lifecycle)
+    };
+    let actor = std::pin::pin!(actor.run());
+    let completed = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(client, actor)
+    })
+    .await;
+    std::fs::remove_dir_all(root).unwrap();
+    let ((detach, reload, lifecycle), exit) = completed.unwrap();
+    let (detach_body, _) = decode_control_frame(&detach.output, 4096).unwrap();
+    assert!(detach_body.contains(r#""detached":true"#), "{detach_body}");
+    let (reload_body, _) = decode_control_frame(&reload.output, 4096).unwrap();
+    let reply: serde_json::Value = serde_json::from_str(&reload_body).unwrap();
+    assert_eq!(reply["id"], "reload");
+    assert_eq!(reply["error"]["message"], "control client is not attached");
+    assert_eq!(lifecycle, RuntimeLifecycleState::Running);
+    assert_eq!(exit.service.config_layers()[0].text, initial);
+    assert_eq!(exit.service.terminal_history_limit(), 4);
+}
+
 /// The reload-start record belongs to the writer that admitted it, even if
 /// persistence runs only after the new policy has refused the final record
 /// and the next attempt to re-enable auditing through the same ingress.
