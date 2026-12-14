@@ -311,9 +311,15 @@ impl AuditAppendWork {
             *state = WorkerState::Joined(Err(error));
             return Ok(());
         }
-        self.join_worker(&receipt, &mut state, false)
-            .await
-            .map(|_| ())
+        match self.join_worker(&receipt, &mut state, false).await? {
+            (AuditAppendStatus::Accepted, _) => Ok(()),
+            (AuditAppendStatus::ReturnedFailure(error) | AuditAppendStatus::Failed(error), _) => {
+                Err(error)
+            }
+            _ => Err(MezError::invalid_state(
+                "audit restoration append is unproven",
+            )),
+        }
     }
 
     async fn join_worker(

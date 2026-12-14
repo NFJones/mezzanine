@@ -49,6 +49,50 @@ impl StagedAuditRestore {
 }
 
 impl RuntimeSessionService {
+    /// Authorize before exposing an original reload response. Check at both
+    /// ingress and adoption because preparation runs outside the actor.
+    pub(crate) fn runtime_reload_early_reply(
+        &self,
+        request: &crate::control::JsonRpcRequest,
+        caller: &mez_core::ids::ClientId,
+    ) -> Option<String> {
+        let result = authorize_control_request(&self.session, caller, request).and_then(|()| {
+            let key = config_request_cache_key(request, caller).ok_or_else(|| {
+                MezError::invalid_args("mutating control method requires idempotency_key")
+            })?;
+            self.control
+                .idempotency()
+                .cached_response(&key, &request.method, &request.params)
+        });
+        match result {
+            Ok(response) => response,
+            Err(error) => Some(runtime_json_rpc_error(
+                &request.id,
+                error.kind(),
+                error.message(),
+            )),
+        }
+    }
+
+    /// Retain a terminal refusal for a fresh, already checked reload key.
+    pub(crate) fn remember_runtime_reload_refusal(
+        &mut self,
+        request: &crate::control::JsonRpcRequest,
+        caller: &mez_core::ids::ClientId,
+        error: MezError,
+    ) -> String {
+        let response = runtime_json_rpc_error(&request.id, error.kind(), error.message());
+        if let Some(key) = config_request_cache_key(request, caller) {
+            self.control.idempotency_mut().remember_response(
+                key,
+                request.method.clone(),
+                request.params.clone(),
+                response.clone(),
+            );
+        }
+        response
+    }
+
     /// Recognize the recovery case without changing ordinary reload handling.
     pub(crate) fn stage_required_audit_restore(
         &mut self,
@@ -236,33 +280,7 @@ impl RuntimeSessionService {
         if let Some(mut record) = audit_plan.clone() {
             record.outcome = "started".to_string();
             if let Err(error) = self.append_runtime_config_audit_record(record) {
-                return runtime_json_rpc_error(&request.id, error.kind(), error.message());
-            }
-        }
-        match self.control.idempotency_mut().cached_response(
-            &cache_key,
-            &request.method,
-            &request.params,
-        ) {
-            Ok(Some(response)) => {
-                if let Some(mut record) = audit_plan {
-                    record.outcome = config_audit_outcome(&response).to_string();
-                    if let Err(error) = self.append_runtime_config_audit_record(record) {
-                        return runtime_json_rpc_error(&request.id, error.kind(), error.message());
-                    }
-                }
-                return response;
-            }
-            Ok(None) => {}
-            Err(error) => {
-                let response = runtime_json_rpc_error(&request.id, error.kind(), error.message());
-                if let Some(mut record) = audit_plan {
-                    record.outcome = config_audit_outcome(&response).to_string();
-                    if let Err(error) = self.append_runtime_config_audit_record(record) {
-                        return runtime_json_rpc_error(&request.id, error.kind(), error.message());
-                    }
-                }
-                return response;
+                return self.remember_runtime_reload_refusal(request, caller_client_id, error);
             }
         }
 

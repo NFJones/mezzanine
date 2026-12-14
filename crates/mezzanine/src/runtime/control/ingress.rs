@@ -257,6 +257,11 @@ impl RuntimeSessionService {
                 error.message(),
             )));
         }
+        if is_config_reload
+            && let Some(reply) = self.runtime_reload_early_reply(&request, &caller_client_id)
+        {
+            return Some(Err(reply));
+        }
         if is_fork_spawn {
             let params = request.params.as_deref().unwrap_or("{}");
             // Leave malformed and non-fork requests in the ordinary dispatcher,
@@ -405,10 +410,10 @@ impl RuntimeSessionService {
             };
             // Preparation runs off-actor; the requesting client may no longer
             // be attached when its candidate comes back for adoption.
-            if let Err(error) =
-                authorize_control_request(&self.session, &work.caller_client_id, &work.request)
+            if let Some(reply) =
+                self.runtime_reload_early_reply(&work.request, &work.caller_client_id)
             {
-                return runtime_json_rpc_error(&work.request.id, error.kind(), error.message());
+                return reply;
             }
             return self.complete_runtime_config_reload_async_work(
                 &work.request,

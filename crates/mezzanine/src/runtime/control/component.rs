@@ -231,8 +231,7 @@ impl RuntimeControlComponent {
             .retain(|_, binding| &binding.client_id != client_id);
     }
 
-    /// Returns the idempotency cache for read-only diagnostics.
-    #[cfg(test)]
+    /// Returns the idempotency cache for replay lookup and read-only diagnostics.
     pub(crate) fn idempotency(&self) -> &ControlIdempotencyCache {
         &self.idempotency
     }

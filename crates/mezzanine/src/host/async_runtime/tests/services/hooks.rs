@@ -358,21 +358,22 @@ async fn assert_required_audit_reload_preserves_older_write(lose_predecessor: bo
             )
             .await
             .unwrap();
-        let (body, _) = decode_control_frame(&replay.output, 4096).unwrap();
-        let response: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(
-            response["error"]["message"],
-            "idempotent request already completed"
-        );
+        assert_eq!(replay.output, reload.output);
         assert!(!restored.exists());
-        if lose_predecessor {
-            let drained = handle.drain_persistence_attempts(64).await.unwrap();
+        let predecessor = if lose_predecessor {
+            let observation = handle.observe_ordered_audit_batch();
+            let drained = handle
+                .drain_ordered_persistence_attempts(64, false, observation.witness())
+                .await
+                .unwrap();
             assert!(drained.iter().any(|(effect, _)| matches!(effect,
                 RuntimeSideEffect::PersistAuditLog { path, .. } if path == &original)));
-            // Model the ordered consumer going away without reporting its
-            // outcome. The actor cannot infer a write or a clean rollback.
-            drop(drained);
-        }
+            Some((observation, drained))
+        } else {
+            None
+        };
+        let mut delivery = handle.side_effect_delivery_watcher();
+        delivery.borrow_and_update();
         let restore = async {
             let response = handle.handle_control_input_for_connection_with_snapshots(
                 encode_control_body(r#"{"jsonrpc":"2.0","id":"restore","method":"config/reload","params":{"idempotency_key":"audit-writer-restore"}}"#),
@@ -385,16 +386,31 @@ async fn assert_required_audit_reload_preserves_older_write(lose_predecessor: bo
             let bytes_at_reply = std::fs::read_to_string(&restored);
             (response, bytes_at_reply)
         };
-        let writer = run_async_persistence_side_effect_service(
-            &handle,
-            AsyncRuntimeSideEffectServiceConfig {
-                max_polls: 64,
-                drain_limit: 64,
-                idle_interval: Duration::from_millis(1),
-            },
-            |_, _| false,
-        );
-        let ((restore, bytes_at_reply), report) = tokio::join!(Box::pin(restore), Box::pin(writer));
+        let mut restore = Box::pin(restore);
+        let ((restore, bytes_at_reply), report) = if let Some((observation, drained)) = predecessor
+        {
+            // The restore has entered the queue, but the older batch still
+            // owns its original offer. Drop it without any subsequent ingress.
+            tokio::select! {
+                result = &mut restore => panic!("restoration replied before predecessor loss: {result:?}"),
+                changed = delivery.changed() => changed.unwrap(),
+            }
+            drop(drained);
+            drop(observation);
+            (restore.await, None)
+        } else {
+            let writer = run_async_persistence_side_effect_service(
+                &handle,
+                AsyncRuntimeSideEffectServiceConfig {
+                    max_polls: 64,
+                    drain_limit: 64,
+                    idle_interval: Duration::from_millis(1),
+                },
+                |_, _| false,
+            );
+            let (result, report) = tokio::join!(restore, Box::pin(writer));
+            (result, Some(report.unwrap()))
+        };
         let lifecycle = handle.lifecycle_state().await;
         handle.shutdown().await.unwrap();
         (
@@ -427,16 +443,16 @@ async fn assert_required_audit_reload_preserves_older_write(lose_predecessor: bo
     let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(reply["id"], "restore");
     if lose_predecessor {
-        // Either retain/recover the original in order or refuse restoration.
-        // Never install or write the restoration after losing its predecessor.
-        if bytes.is_err() {
-            assert!(reply.get("error").is_some(), "{body}");
-            assert!(bytes_at_reply.is_err());
-            assert_eq!(exit.service.config_layers()[0].text, revoked);
-            assert_eq!(lifecycle.unwrap(), RuntimeLifecycleState::Running);
-            assert!(!replacement_exists);
-            return;
-        }
+        assert_eq!(
+            reply["error"]["message"],
+            "an earlier audit write has no proven outcome; restoration refused"
+        );
+        assert!(bytes.is_err());
+        assert!(bytes_at_reply.is_err());
+        assert_eq!(exit.service.config_layers()[0].text, revoked);
+        assert_eq!(lifecycle.unwrap(), RuntimeLifecycleState::Running);
+        assert!(!replacement_exists);
+        return;
     }
     assert!(reply.get("result").is_some(), "{body}");
     assert_eq!(
@@ -491,6 +507,11 @@ async fn required_audit_reload_joins_original_worker_on_shutdown() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn required_audit_reload_reports_joined_sync_failure_on_shutdown() {
+    assert_audit_reload_waits_for_join(AuditReloadOutcome::ShutdownAfterSyncFailure).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn required_audit_reload_rechecks_original_caller_after_join() {
     assert_audit_reload_waits_for_join(AuditReloadOutcome::CallerDetached).await;
 }
@@ -501,6 +522,7 @@ enum AuditReloadOutcome {
     WriteFailure,
     DirectorySyncFailure,
     Shutdown,
+    ShutdownAfterSyncFailure,
     CallerDetached,
 }
 
@@ -509,6 +531,10 @@ async fn assert_audit_reload_waits_for_join(outcome: AuditReloadOutcome) {
     use crate::security::audit::AuditAppendStatus;
 
     let fail_write = outcome == AuditReloadOutcome::WriteFailure;
+    let fail_sync = matches!(
+        outcome,
+        AuditReloadOutcome::DirectorySyncFailure | AuditReloadOutcome::ShutdownAfterSyncFailure
+    );
 
     let root = std::env::temp_dir().join(format!(
         "mez-audit-reload-join-{}",
@@ -575,6 +601,8 @@ async fn assert_audit_reload_waits_for_join(outcome: AuditReloadOutcome) {
             std::fs::create_dir(&audit).unwrap();
         }
         std::fs::write(&config, &enabled).unwrap();
+        let replay = rpc(r#"{"jsonrpc":"2.0","id":"mixed","method":"config/reload","params":{"idempotency_key":"mixed"}}"#).await.unwrap();
+        assert_eq!(replay.output, mixed.output);
         let mut restore = Box::pin(rpc(
             r#"{"jsonrpc":"2.0","id":"restore","method":"config/reload","params":{"idempotency_key":"restore"}}"#,
         ));
@@ -593,7 +621,7 @@ async fn assert_audit_reload_waits_for_join(outcome: AuditReloadOutcome) {
             append = first_offer => append,
         };
         let receipt = append.receipt().unwrap();
-        if outcome == AuditReloadOutcome::DirectorySyncFailure {
+        if fail_sync {
             append.fail_directory_sync_for_tests();
         }
         append.run_before_join_for_tests().await;
@@ -607,7 +635,7 @@ async fn assert_audit_reload_waits_for_join(outcome: AuditReloadOutcome) {
             std::fs::remove_dir(&audit).unwrap();
             None
         } else {
-            if outcome == AuditReloadOutcome::DirectorySyncFailure {
+            if fail_sync {
                 assert!(
                     matches!(receipt.status(), AuditAppendStatus::ReturnedFailure(error)
                     if error.message().contains("injected restore directory sync failure"))
@@ -629,10 +657,21 @@ async fn assert_audit_reload_waits_for_join(outcome: AuditReloadOutcome) {
             result = read => result.unwrap(),
         };
         assert_eq!(parse(&state.output)["result"]["value"], false);
-        if outcome == AuditReloadOutcome::Shutdown {
+        if matches!(
+            outcome,
+            AuditReloadOutcome::Shutdown | AuditReloadOutcome::ShutdownAfterSyncFailure
+        ) {
             handle.shutdown().await.unwrap();
             assert!(receipt.worker_joined(), "shutdown acknowledged before join");
-            assert!(restore.await.is_err());
+            let error = restore.await.unwrap_err();
+            if fail_sync {
+                assert!(
+                    error
+                        .message()
+                        .contains("injected restore directory sync failure"),
+                    "{error}"
+                );
+            }
             assert_eq!(std::fs::read(&audit).unwrap(), bytes.unwrap());
             return;
         }
@@ -659,8 +698,14 @@ async fn assert_audit_reload_waits_for_join(outcome: AuditReloadOutcome) {
         work.execute_owned().await.unwrap();
         assert!(receipt.worker_joined());
         // No callback: the actor must observe the join itself.
-        let result = parse(&restore.await.unwrap().output);
+        let response = restore.await.unwrap();
+        let result = parse(&response.output);
         assert_eq!(result["id"], "restore");
+        if fail_write || fail_sync {
+            std::fs::write(&config, &disabled).unwrap();
+            let replay = rpc(r#"{"jsonrpc":"2.0","id":"restore","method":"config/reload","params":{"idempotency_key":"restore"}}"#).await.unwrap();
+            assert_eq!(replay.output, response.output);
+        }
         if let Some(bytes) = bytes {
             if outcome == AuditReloadOutcome::CallerDetached {
                 assert_eq!(result["error"]["message"], "control client is not attached");

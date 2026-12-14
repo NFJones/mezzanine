@@ -2757,6 +2757,14 @@ impl AsyncRuntimeSessionHandle {
         .await?
     }
 
+    /// Starts observation before submitting a batch request so cancellation
+    /// can wake the actor even when a delivered batch never began executing.
+    pub(in crate::host::async_runtime) fn observe_ordered_audit_batch(
+        &self,
+    ) -> super::audit_restore::AuditBatchObservation {
+        super::audit_restore::AuditBatchObservation::new(self.sender.ingress_notify.clone())
+    }
+
     pub(in crate::host::async_runtime) async fn take_provider_bookkeeping(
         &self,
     ) -> Result<Option<Box<crate::runtime::RuntimeAgentProviderPersistenceWork>>> {

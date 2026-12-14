@@ -342,7 +342,7 @@ async fn native_shell_reaper_contains_post_hook_audit_reload_refusal() {
     let reload = handle.handle_control_input_for_connection_with_snapshots(
         encode_control_body(r#"{"jsonrpc":"2.0","id":"reload","method":"config/reload","params":{"idempotency_key":"native-hook-audit-reload"}}"#),
         4096,
-        ControlConnectionState::trusted_existing_client(primary),
+        ControlConnectionState::trusted_existing_client(primary.clone()),
         crate::storage::snapshot::SnapshotRepository::new(root.join("snapshots")),
     ).await;
     let mut report = AsyncAgentProviderPollReport {
@@ -392,6 +392,28 @@ async fn native_shell_reaper_contains_post_hook_audit_reload_refusal() {
             .map_err(MezError::from)
     })
     .await;
+    // Restore through the same control ingress only after the genuine shell
+    // result was reaped. The retained refusal must survive the writer change.
+    std::fs::write(&config, &initial).unwrap();
+    let restore = handle.handle_control_input_for_connection_with_snapshots(
+        encode_control_body(r#"{"jsonrpc":"2.0","id":"restore","method":"config/reload","params":{"idempotency_key":"native-hook-audit-restore"}}"#),
+        4096,
+        ControlConnectionState::trusted_existing_client(primary),
+        crate::storage::snapshot::SnapshotRepository::new(root.join("snapshots")),
+    );
+    let writer = crate::host::async_runtime::run_async_persistence_side_effect_service(
+        &handle,
+        crate::host::async_runtime::AsyncRuntimeSideEffectServiceConfig {
+            max_polls: 64,
+            drain_limit: 64,
+            idle_interval: Duration::from_millis(1),
+        },
+        |_, _| false,
+    );
+    let restoration = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(Box::pin(restore), Box::pin(writer))
+    })
+    .await;
     let ingress = handle.lifecycle_state().await;
     let (exit, cleanup) = close_native_fixture(&handle, actor).await;
     #[cfg(target_os = "linux")]
@@ -431,11 +453,17 @@ async fn native_shell_reaper_contains_post_hook_audit_reload_refusal() {
         body.contains("audit logging is required but disabled"),
         "{body}"
     );
+    let (restore, writer) = restoration.unwrap();
+    assert_eq!(writer.unwrap().failed, 0);
+    let (body, _) = decode_control_frame(&restore.unwrap().output, 4096).unwrap();
+    let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(reply["id"], "restore");
+    assert_eq!(reply["result"]["applied"], true, "{body}");
     assert!(
         exit.service
             .config_layers()
             .iter()
-            .any(|layer| layer.text == revoked)
+            .any(|layer| layer.text == initial)
     );
     assert_eq!(effects.unwrap(), b"x");
     assert!(!hook_launched, "refused start must not launch the hook");

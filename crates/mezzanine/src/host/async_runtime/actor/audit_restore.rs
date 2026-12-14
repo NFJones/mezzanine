@@ -4,6 +4,52 @@ use super::{AsyncRuntimeRequest, AsyncRuntimeSessionActor, RuntimeSnapshotContro
 use crate::error::MezError;
 use crate::runtime::StagedAuditRestore;
 use crate::security::audit::{AuditAppendReceipt, AuditAppendWork};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use tokio::sync::Notify;
+
+/// The ordered writer owns this observation through actual batch execution.
+/// Drop wakes the actor only after releasing the writer's evidence reference.
+pub(in crate::host::async_runtime) struct AuditBatchObservation {
+    finished: Option<Arc<AtomicBool>>,
+    wake: Arc<Notify>,
+}
+
+impl AuditBatchObservation {
+    pub(in crate::host::async_runtime) fn new(wake: Arc<Notify>) -> Self {
+        Self {
+            finished: Some(Arc::new(AtomicBool::new(false))),
+            wake,
+        }
+    }
+
+    pub(in crate::host::async_runtime) fn witness(&self) -> Arc<AtomicBool> {
+        self.finished
+            .as_ref()
+            .expect("live batch observation")
+            .clone()
+    }
+
+    pub(in crate::host::async_runtime) fn finish(&self) {
+        self.finished
+            .as_ref()
+            .expect("live batch observation")
+            .store(true, Ordering::Release);
+    }
+}
+
+impl Drop for AuditBatchObservation {
+    fn drop(&mut self) {
+        if let Some(finished) = self.finished.take()
+            && !finished.load(Ordering::Acquire)
+        {
+            drop(finished);
+            self.wake.notify_one();
+        }
+    }
+}
 
 pub(in crate::host::async_runtime) struct PendingAuditRestore {
     pub(super) staged: StagedAuditRestore,
