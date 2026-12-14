@@ -3,9 +3,9 @@
 //! The writer is responsible for private filesystem permissions and monotonically
 //! increasing event identifiers. Callers provide already-classified records.
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use crate::error::{MezError, Result};
@@ -243,14 +243,99 @@ pub(super) fn persist_audit_record(
     bytes: &[u8],
     retention: &AuditRetentionPolicy,
 ) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+    persist_audit_record_with_directory_sync(path, bytes, retention, |directory| {
+        File::open(directory)?.sync_all()?;
+        Ok(())
+    })
+}
+
+fn persist_audit_record_with_directory_sync(
+    path: &Path,
+    bytes: &[u8],
+    retention: &AuditRetentionPolicy,
+    mut sync_directory: impl FnMut(&Path) -> Result<()>,
+) -> Result<()> {
+    let parent = path.parent().filter(|path| !path.as_os_str().is_empty());
+    let mut created_ancestor_entries = Vec::new();
+    if let Some(parent) = parent {
+        // Remember the path components that need publication, not just the
+        // directory containing the audit file. Sync from the leaf outward.
+        for directory in parent.ancestors().take_while(|p| !p.as_os_str().is_empty()) {
+            match fs::metadata(directory) {
+                Ok(_) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    created_ancestor_entries.push(directory);
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
         fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
     }
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
     file.write_all(bytes)?;
     file.sync_all()?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     retention.enforce_jsonl(path)?;
+    sync_directory(parent.unwrap_or_else(|| Path::new(".")))?;
+    for directory in created_ancestor_entries {
+        let owner = directory
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        sync_directory(owner)?;
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file can already be visible when the final directory sync fails.
+    /// Report that failure without deleting the original appended record.
+    #[test]
+    fn audit_first_append_reports_unconfirmed_ancestor_publication() {
+        let root = std::env::temp_dir().join(format!(
+            "mez-audit-first-publication-{:032x}",
+            rand::random::<u128>()
+        ));
+        fs::create_dir(&root).unwrap();
+        let parent = root.join("audit");
+        let leaf = parent.join("session");
+        let path = leaf.join("events.jsonl");
+        let record = b"{\"event_id\":1}\n";
+        let mut synced = Vec::new();
+        let result = persist_audit_record_with_directory_sync(
+            &path,
+            record,
+            &AuditRetentionPolicy::disabled(),
+            |directory| {
+                synced.push(directory.to_owned());
+                if directory == root {
+                    return Err(std::io::Error::other("audit directory sync failed").into());
+                }
+                File::open(directory)?.sync_all()?;
+                Ok(())
+            },
+        );
+        let installed = fs::read(&path).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(synced, [leaf, parent, root]);
+        assert_eq!(installed, record);
+        assert!(
+            result
+                .unwrap_err()
+                .message()
+                .contains("audit directory sync failed")
+        );
+    }
 }
