@@ -285,6 +285,12 @@ async fn native_shell_reaper_contains_post_hook_audit_reload_refusal() {
         counter.display()
     ))
     .await;
+    let original_pane = service
+        .agent_turn_ledger()
+        .turn(&turn_id)
+        .unwrap()
+        .pane_id
+        .clone();
     #[cfg(target_os = "linux")]
     let (sibling, sibling_work, sibling_store, sibling_conversation) = {
         let (sibling, work) = prepare_audited_sibling(&mut service, &root).await;
@@ -398,7 +404,7 @@ async fn native_shell_reaper_contains_post_hook_audit_reload_refusal() {
     let restore = handle.handle_control_input_for_connection_with_snapshots(
         encode_control_body(r#"{"jsonrpc":"2.0","id":"restore","method":"config/reload","params":{"idempotency_key":"native-hook-audit-restore"}}"#),
         4096,
-        ControlConnectionState::trusted_existing_client(primary),
+        ControlConnectionState::trusted_existing_client(primary.clone()),
         crate::storage::snapshot::SnapshotRepository::new(root.join("snapshots")),
     );
     let writer = crate::host::async_runtime::run_async_persistence_side_effect_service(
@@ -414,6 +420,20 @@ async fn native_shell_reaper_contains_post_hook_audit_reload_refusal() {
         tokio::join!(Box::pin(restore), Box::pin(writer))
     })
     .await;
+    let selection = handle.handle_control_input_for_connection(
+        encode_control_body(&serde_json::json!({
+            "jsonrpc": "2.0", "id": "select-owner", "method": "pane/select",
+            "params": {"target": {"pane_id": original_pane}, "idempotency_key": "native-hook-select-owner"}
+        }).to_string()),
+        4096,
+        ControlConnectionState::trusted_existing_client(primary.clone()),
+    ).await;
+    let stopped = handle
+        .execute_agent_shell_command(primary, "/stop".into())
+        .await;
+    let mut repeated = RuntimeEventBatch::new();
+    repeated.push(RuntimeEvent::NativeShell(original.clone()));
+    let duplicate = handle.submit_runtime_events(repeated).await;
     let ingress = handle.lifecycle_state().await;
     let (exit, cleanup) = close_native_fixture(&handle, actor).await;
     #[cfg(target_os = "linux")]
@@ -459,6 +479,15 @@ async fn native_shell_reaper_contains_post_hook_audit_reload_refusal() {
     let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(reply["id"], "restore");
     assert_eq!(reply["result"]["applied"], true, "{body}");
+    let (body, _) = decode_control_frame(&selection.unwrap().output, 4096).unwrap();
+    let selection: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(selection.get("result").is_some(), "{body}");
+    let stop_reply = stopped.unwrap();
+    assert!(
+        stop_reply.contains("audit logging is required but disabled"),
+        "{stop_reply}"
+    );
+    assert_eq!(duplicate.unwrap().applied, 0);
     assert!(
         exit.service
             .config_layers()
