@@ -400,9 +400,22 @@ async fn assert_required_audit_reload_preserves_older_write(lose_predecessor: bo
                 result = &mut restore => panic!("restoration replied before predecessor loss: {result:?}"),
                 changed = delivery.changed() => changed.unwrap(),
             }
+            let final_observation = handle.observe_ordered_audit_batch();
+            let final_offer = handle
+                .drain_ordered_persistence_attempts_observed(
+                    64,
+                    false,
+                    true,
+                    final_observation.witness(),
+                )
+                .await;
             drop(drained);
             drop(observation);
-            (restore.await, None)
+            let response = restore.await;
+            let (attempts, finished) = final_offer.expect("a live predecessor is still pending");
+            assert!(attempts.is_empty(), "restoration overtook its predecessor");
+            assert!(!finished, "final drain discarded pending restoration");
+            (response, None)
         } else {
             let writer = run_async_persistence_side_effect_service(
                 &handle,

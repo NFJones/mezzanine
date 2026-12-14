@@ -1929,6 +1929,17 @@ impl RuntimeSideEffectRouter {
         {
             return Ok(false);
         }
+        // A restoration can be queued behind a writer that still owes its
+        // original audit batch observation. If that observation is lost,
+        // the actor must refuse the original request and remove its marker.
+        if !self.audit_predecessor_finished()
+            && self
+                .persistence
+                .iter()
+                .any(|queued| queued.retained_audit_restore)
+        {
+            return Ok(false);
+        }
         if !self.persistence.is_empty()
             || !self.claimed_transcripts.is_empty()
             || !self.claimed_history_writes.is_empty()
