@@ -431,6 +431,14 @@ async fn native_shell_reaper_contains_post_hook_audit_reload_refusal() {
         4096,
         ControlConnectionState::trusted_existing_client(primary.clone()),
     ).await;
+    // Drive the primary's actual agent browser, not a direct mutation of the
+    // pause state. Resume must not grant continuation after audit restoration.
+    let pause_views = Box::pin(observe_native_refusal_pause(
+        &handle,
+        &primary,
+        &original_pane,
+    ))
+    .await;
     let stopped = handle
         .execute_agent_shell_command(primary.clone(), "/stop".into())
         .await;
@@ -489,6 +497,20 @@ async fn native_shell_reaper_contains_post_hook_audit_reload_refusal() {
     let (body, _) = decode_control_frame(&selection.unwrap().output, 4096).unwrap();
     let selection: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert!(selection.get("result").is_some(), "{body}");
+    let (paused, resumed) = pause_views.unwrap();
+    let is_paused = |view: &str| {
+        let agent = format!("agent-{original_pane}");
+        view.lines().any(|line| {
+            let mut cells = line.split('│').map(str::trim);
+            cells.nth(1) == Some(agent.as_str()) && cells.any(|cell| cell == "paused")
+        })
+    };
+    assert!(is_paused(&paused), "{paused}");
+    assert!(is_paused(&resumed), "{resumed}");
+    assert!(
+        resumed.contains("audit logging is required but disabled"),
+        "{resumed}"
+    );
     let stop_reply = stopped.unwrap();
     assert!(
         stop_reply.contains("audit logging is required but disabled"),
@@ -567,6 +589,53 @@ async fn native_shell_reaper_contains_post_hook_audit_reload_refusal() {
     assert_eq!(ingress.unwrap(), RuntimeLifecycleState::Running);
     assert!(owners.is_empty());
     recorded.unwrap();
+}
+
+async fn observe_native_refusal_pause(
+    handle: &AsyncRuntimeSessionHandle,
+    primary: &mez_core::ids::ClientId,
+    pane: &str,
+) -> Result<(String, String)> {
+    use crate::host::terminal::{
+        AttachedTerminalClientStepPlan, TerminalClientLoopAction, TerminalClientLoopConfig,
+    };
+
+    // The browser wraps columns using the attached terminal's layout size,
+    // not the size requested by render_client_view alone.
+    let size = mez_mux::layout::Size::new(240, 40).unwrap();
+    handle
+        .resize_attached_primary_terminal(primary.clone(), size)
+        .await?;
+    let input_and_render = async |bytes: &[u8]| -> Result<String> {
+        handle
+            .apply_attached_terminal_step_plan(
+                primary.clone(),
+                AttachedTerminalClientStepPlan {
+                    actions: vec![TerminalClientLoopAction::ForwardToPane(bytes.to_vec())],
+                    output_lines: Vec::new(),
+                    output_line_style_spans: Vec::new(),
+                    input_hangup: false,
+                    output_hangup: false,
+                    error_roles: Vec::new(),
+                },
+            )
+            .await?;
+        let view = handle
+            .render_client_view(
+                mez_mux::presentation::ClientViewRole::Primary,
+                size,
+                TerminalClientLoopConfig::default(),
+            )
+            .await?
+            .ok_or_else(|| MezError::invalid_state("agent browser view unavailable"))?;
+        Ok(view.lines.join("\n"))
+    };
+    input_and_render(b"/list-agents --all\r").await?;
+    input_and_render(format!("/agent-{pane}\r").as_bytes()).await?;
+    let paused = input_and_render(b"p").await?;
+    let resumed = input_and_render(b"p").await?;
+    input_and_render(b"\x1b").await?;
+    Ok((paused, resumed))
 }
 
 /// Cancellation of an outer monitor must await the real blocking producer and
