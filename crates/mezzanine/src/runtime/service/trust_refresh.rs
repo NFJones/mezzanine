@@ -120,6 +120,10 @@ impl RuntimeSessionService {
         inputs: Option<&PreparedPromptConfigInputs>,
     ) -> Result<()> {
         if self.integration.project_trust_config_apply_pending {
+            // Even at the same persisted revision, retry can change live
+            // policy. Fence receipts prepared against the partially applied
+            // image before attempting any runtime mutation.
+            self.session.advance_config_generation();
             self.apply_project_trust_config_with_inputs(inputs)?;
         }
         Ok(())

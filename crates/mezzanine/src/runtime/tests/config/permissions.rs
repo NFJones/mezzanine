@@ -1439,6 +1439,7 @@ fn runtime_prompt_overlay_trust_reapply_uses_observed_notification_root() {
     assert_eq!(service.terminal_history_limit(), 7);
 
     // The unchanged database revision must still finish the pending apply.
+    let before_retry = service.session.config_generation;
     let observation = service
         .capture_prompt_overlay_work("%1")
         .execute()
@@ -1449,7 +1450,14 @@ fn runtime_prompt_overlay_trust_reapply_uses_observed_notification_root() {
     let result = service.adopt_prompt_overlay("%1", Ok(observation), true);
     fs::remove_dir_all(&root).unwrap();
 
-    assert!(result.is_err());
+    let error = result.unwrap_err();
+    assert!(
+        error
+            .message()
+            .contains("prompt overlay preparation is stale"),
+        "{error}"
+    );
+    assert!(service.session.config_generation > before_retry);
     assert!(!service.integration.project_trust_config_apply_pending);
     assert_ne!(service.terminal_history_limit(), 7);
     let observed_root = format!(
