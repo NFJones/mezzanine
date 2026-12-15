@@ -207,38 +207,129 @@ pub(crate) struct RuntimePromptOverlayWork {
     cwd: Option<PathBuf>,
     installed: Arc<Vec<ConfigLayer>>,
     trust: Option<crate::security::project::ProjectTrustStore>,
+    trust_path: Option<PathBuf>,
 }
 
 /// A worker result whose source must be checked again before submit hooks run.
 pub(crate) struct RuntimePreparedPromptOverlay {
-    generation: u64,
-    cwd: Option<PathBuf>,
-    prepared: Option<PreparedProjectOverlay>,
+    source: RuntimePromptOverlayWork,
+    prepared: Result<Option<PreparedProjectOverlay>>,
     resolved_sources: Vec<PathBuf>,
+    observation: Option<RuntimePromptHistoryPolicyObservation>,
+}
+
+/// Immutable policy input for the history worker's final source observation.
+pub(crate) struct RuntimePromptHistoryPolicyWork {
+    overlay: RuntimePromptOverlayWork,
+    resolved_sources: Option<Vec<PathBuf>>,
+}
+
+/// An observation, not a transfer of actor-owned policy or prompt authority.
+#[derive(Debug, Clone)]
+pub(crate) struct RuntimePromptHistoryPolicyObservation {
+    source: RuntimePromptOverlayWork,
+    trust: Result<Option<crate::security::project::ProjectTrustSnapshot>>,
+    overlays: Result<()>,
+}
+
+impl RuntimePromptHistoryPolicyWork {
+    /// Rechecks disk policy after history preparation, without using live state.
+    pub(crate) fn observe(self) -> RuntimePromptHistoryPolicyObservation {
+        let trust = super::trust_refresh::observe_project_trust(self.overlay.trust_path.as_deref());
+        let overlays = (|| {
+            if let (Some(cwd), Ok(observed)) = (self.overlay.cwd.as_deref(), &trust)
+                && !RuntimeSessionService::prompt_overlay_sources_match(
+                    cwd,
+                    &self.overlay.installed,
+                    self.resolved_sources.as_deref(),
+                    observed
+                        .as_ref()
+                        .map(|snapshot| &snapshot.store)
+                        .or(self.overlay.trust.as_ref()),
+                )?
+            {
+                return Err(MezError::conflict(
+                    "project overlays changed during prompt history preparation",
+                ));
+            }
+            Ok(())
+        })();
+        RuntimePromptHistoryPolicyObservation {
+            source: self.overlay,
+            trust,
+            overlays,
+        }
+    }
 }
 
 impl RuntimePromptOverlayWork {
     /// Resolves and parses the candidate without access to the runtime actor.
     pub(crate) fn execute(self) -> Result<RuntimePreparedPromptOverlay> {
         let mut resolved_sources = Vec::new();
-        let prepared = match &self.cwd {
-            Some(cwd) => RuntimeSessionService::prepare_project_overlay_with_sources(
-                cwd,
-                &self.installed,
-                self.trust.as_ref(),
-                Some(&mut resolved_sources),
-            )?,
-            None => None,
-        };
-        if let Some(config) = &prepared {
-            validate_project_runtime_options(&config.structured).map_err(|(_, error)| *error)?;
-        }
+        let prepared = (|| {
+            let prepared = match &self.cwd {
+                Some(cwd) => RuntimeSessionService::prepare_project_overlay_with_sources(
+                    cwd,
+                    &self.installed,
+                    self.trust.as_ref(),
+                    Some(&mut resolved_sources),
+                )?,
+                None => None,
+            };
+            if let Some(config) = &prepared {
+                validate_project_runtime_options(&config.structured)
+                    .map_err(|(_, error)| *error)?;
+            }
+            Ok(prepared)
+        })();
         Ok(RuntimePreparedPromptOverlay {
-            generation: self.generation,
-            cwd: self.cwd,
+            source: self,
             prepared,
             resolved_sources,
+            observation: None,
         })
+    }
+}
+
+impl RuntimePreparedPromptOverlay {
+    /// Reobserves the source after parsing, rather than using the parse as a
+    /// freshness check. A conflicting observation can still contract trust.
+    pub(crate) fn observe_for_adoption(mut self) -> Self {
+        let trust = super::trust_refresh::observe_project_trust(self.source.trust_path.as_deref());
+        let overlays = (|| {
+            let Ok(prepared) = &self.prepared else {
+                // A failed parse cannot authorize overlays, but still carries
+                // the independent trust observation for reconciliation.
+                return Ok(());
+            };
+            let layers = prepared
+                .as_ref()
+                .map_or(self.source.installed.as_slice(), |config| {
+                    config.layers.as_slice()
+                });
+            if let (Some(cwd), Ok(observed)) = (self.source.cwd.as_deref(), &trust)
+                && !RuntimeSessionService::prompt_overlay_sources_match(
+                    cwd,
+                    layers,
+                    Some(&self.resolved_sources),
+                    observed
+                        .as_ref()
+                        .map(|snapshot| &snapshot.store)
+                        .or(self.source.trust.as_ref()),
+                )?
+            {
+                return Err(MezError::conflict(
+                    "project overlays changed during prompt preparation",
+                ));
+            }
+            Ok(())
+        })();
+        self.observation = Some(RuntimePromptHistoryPolicyObservation {
+            source: self.source.clone(),
+            trust,
+            overlays,
+        });
+        self
     }
 }
 
@@ -590,41 +681,78 @@ impl RuntimeSessionService {
             cwd: self.agent_effective_working_directory(pane),
             installed: self.integration.config_layer_snapshot(),
             trust: self.project_trust_store().cloned(),
+            trust_path: self
+                .integration
+                .project_trust_database_path()
+                .map(Path::to_path_buf),
         }
     }
 
-    /// Rechecks persisted trust, cwd and ordered source bytes, including added
-    /// or removed paths. This is a fresh read, not a filesystem lease. Keep the
-    /// parse on the worker without making generation alone prove disk freshness.
+    /// Captures the installed policy image whose hooks admitted this prompt.
+    pub(crate) fn capture_prompt_history_policy_work(
+        &self,
+        dispatch: &crate::runtime::RuntimeAgentPromptHistoryDispatch,
+    ) -> RuntimePromptHistoryPolicyWork {
+        RuntimePromptHistoryPolicyWork {
+            overlay: self.capture_prompt_overlay_work(&dispatch.pane_id),
+            resolved_sources: dispatch.resolved_overlay_sources.clone(),
+        }
+    }
+
+    /// Applies a worker observation only after the caller checks its original
+    /// pane, history and configuration owner. A trust change still reconciles
+    /// shared policy but refuses admission under the old hook decision.
+    pub(in crate::runtime) fn apply_prompt_history_policy_observation(
+        &mut self,
+        observation: RuntimePromptHistoryPolicyObservation,
+        generation: u64,
+    ) -> Result<()> {
+        if observation.source.generation != generation
+            || !self.prompt_policy_source_is_current(&observation.source)
+        {
+            return Err(MezError::conflict("prompt history policy source changed"));
+        }
+        self.apply_observed_project_trust(observation.trust)?;
+        if self.session.config_generation != generation {
+            return Err(MezError::conflict(
+                "project trust changed during prompt history preparation",
+            ));
+        }
+        observation.overlays
+    }
+
+    /// The installed layer allocation and trust contents are part of the fence:
+    /// initialization and replacement can change these without a prompt epoch.
+    fn prompt_policy_source_is_current(&self, source: &RuntimePromptOverlayWork) -> bool {
+        self.session.config_generation == source.generation
+            && Arc::ptr_eq(&self.integration.config_layer_snapshot(), &source.installed)
+            && self.project_trust_store() == source.trust.as_ref()
+            && self.integration.project_trust_database_path() == source.trust_path.as_deref()
+    }
+
+    /// Applies the observed policy only while the original live owner is current.
+    /// The source observation ends on the worker; it is not a filesystem lease.
     pub(crate) fn adopt_prompt_overlay(
         &mut self,
         pane: &str,
         outcome: Result<RuntimePreparedPromptOverlay>,
     ) -> Result<Vec<PathBuf>> {
-        self.refresh_project_trust_store_from_disk_if_changed()?;
-        let prepared = outcome?;
-        if self.session.config_generation != prepared.generation
-            || self.agent_effective_working_directory(pane) != prepared.cwd
+        let mut prepared = outcome?;
+        if !self.prompt_policy_source_is_current(&prepared.source)
+            || self.agent_effective_working_directory(pane) != prepared.source.cwd
         {
             return Err(MezError::conflict("prompt overlay preparation is stale"));
         }
-        if let Some(cwd) = prepared.cwd {
-            let installed = self.integration.config_layers();
-            let expected = prepared
-                .prepared
-                .as_ref()
-                .map_or(installed, |config| config.layers.as_slice());
-            if !self.prompt_overlay_sources_match(
-                &cwd,
-                expected,
-                Some(&prepared.resolved_sources),
-            )? {
-                return Err(MezError::conflict(
-                    "project overlays changed during prompt preparation",
-                ));
-            }
+        let observation = prepared.observation.take().ok_or_else(|| {
+            MezError::invalid_state("prompt overlay policy observation is missing")
+        })?;
+        self.apply_observed_project_trust(observation.trust)?;
+        let candidate = prepared.prepared?;
+        if self.session.config_generation != prepared.source.generation {
+            return Err(MezError::conflict("prompt overlay preparation is stale"));
         }
-        if let Some(config) = prepared.prepared {
+        observation.overlays?;
+        if let Some(config) = candidate {
             self.install_prepared_project_overlay(config)?;
         }
         Ok(prepared.resolved_sources)
@@ -642,10 +770,11 @@ impl RuntimeSessionService {
         cwd: &Path,
         resolved_sources: Option<&[PathBuf]>,
     ) -> Result<()> {
-        if !self.prompt_overlay_sources_match(
+        if !Self::prompt_overlay_sources_match(
             cwd,
             self.integration.config_layers(),
             resolved_sources,
+            self.project_trust_store(),
         )? {
             return Err(MezError::conflict(
                 "project overlays changed during prompt history preparation",
@@ -658,10 +787,10 @@ impl RuntimeSessionService {
     /// discovery order determines each layer name, not its position relative
     /// to unrelated installed layers. No candidate text is retained here.
     fn prompt_overlay_sources_match(
-        &self,
         cwd: &Path,
         expected: &[ConfigLayer],
         resolved_sources: Option<&[PathBuf]>,
+        trust: Option<&crate::security::project::ProjectTrustStore>,
     ) -> Result<bool> {
         let paths = discover_existing_overlays(&discover_project_root(cwd), cwd)?;
         let overlays = expected
@@ -691,7 +820,7 @@ impl RuntimeSessionService {
             if matching.next().is_some()
                 || layer.name != project_overlay_name(paths.len(), index)
                 || layer.format != ConfigFormat::from_path(path)?
-                || layer.trusted != project_overlay_is_trusted(self.project_trust_store(), path)
+                || layer.trusted != project_overlay_is_trusted(trust, path)
                 || !project_overlay_bytes_match(source, layer.text.as_bytes())?
                 || (resolved_sources.is_some() && path.canonicalize()? != *source)
             {

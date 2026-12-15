@@ -248,6 +248,11 @@ async fn assert_prompt_overlay_refuses_disk_change(
         }
     };
     let workers = actor.retain_history_workers_for_tests();
+    let outcome = tokio::task::spawn_blocking(move || {
+        outcome.map(|prepared| prepared.observe_for_adoption())
+    })
+    .await
+    .unwrap();
     Box::pin(
         actor.handle_request(AsyncRuntimeRequest::CompleteAgentPromptOverlayPreparation {
             dispatch,
@@ -394,6 +399,11 @@ async fn assert_failed_overlay_install_is_retryable(grant_during_preparation: bo
                 .unwrap();
             trust.save_to_file(&trust_path).unwrap();
         }
+        let outcome = tokio::task::spawn_blocking(move || {
+            outcome.map(|prepared| prepared.observe_for_adoption())
+        })
+        .await
+        .unwrap();
         let result = actor
             .service
             .complete_agent_prompt_overlay_preparation(*dispatch, outcome);

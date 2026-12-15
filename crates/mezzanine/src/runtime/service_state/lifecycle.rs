@@ -665,6 +665,8 @@ pub(crate) struct RuntimeAgentPromptHistoryDispatch {
     pub history_work: crate::runtime::control::RuntimeAgentPromptHistoryWork,
     /// Exact disk source pinned at dispatch; retained after worker inputs move.
     pub history_admission: Option<crate::runtime::persistence::RuntimeTranscriptAdmissionStamp>,
+    /// Source observation installed only by the history worker before handoff.
+    pub policy_observation: Option<crate::runtime::RuntimePromptHistoryPolicyObservation>,
     /// Shared preparation slot until the native read exits. Non-adapter
     /// service callers can still execute their captured history directly.
     pub permit: Option<std::sync::Arc<tokio::sync::OwnedSemaphorePermit>>,

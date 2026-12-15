@@ -771,7 +771,8 @@ impl AsyncRuntimeSessionActor {
                                             "prompt overlay work is unavailable",
                                         )
                                     })
-                                    .and_then(|work| work.execute());
+                                    .and_then(|work| work.execute())
+                                    .map(|prepared| prepared.observe_for_adoption());
                                 let elapsed = u64::try_from(started.elapsed().as_millis())
                                     .unwrap_or(u64::MAX);
                                 (outcome, Some(elapsed))
@@ -855,6 +856,7 @@ impl AsyncRuntimeSessionActor {
             {
                 continue;
             }
+            let policy_work = self.service.capture_prompt_history_policy_work(&dispatch);
             let sender = self.sender.clone();
             #[cfg(test)]
             let native_gate = self
@@ -893,6 +895,7 @@ impl AsyncRuntimeSessionActor {
                     let started = std::time::Instant::now();
                     let history =
                         crate::runtime::execute_runtime_agent_prompt_history_work(history_work);
+                    let policy = history.is_ok().then(|| policy_work.observe());
                     let elapsed_ms =
                         u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                     #[cfg(test)]
@@ -900,11 +903,14 @@ impl AsyncRuntimeSessionActor {
                         let after = mez_transcript_store::transcript_decode_work();
                         let _ = probe.send((after.0 - rows, after.1 - bytes));
                     }
-                    (history, elapsed_ms)
+                    (history, policy, elapsed_ms)
                 })
                 .await;
                 let (history, worker_elapsed_ms) = match prepared {
-                    Ok((history, elapsed_ms)) => (history, Some(elapsed_ms)),
+                    Ok((history, policy, elapsed_ms)) => {
+                        dispatch.policy_observation = policy;
+                        (history, Some(elapsed_ms))
+                    }
                     Err(error) => (
                         Err(crate::error::MezError::invalid_state(format!(
                             "prompt history worker failed: {error}"

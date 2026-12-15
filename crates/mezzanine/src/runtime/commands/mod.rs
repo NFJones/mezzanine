@@ -2203,6 +2203,7 @@ impl RuntimeSessionService {
             // releases this exact conversation.
             history_work: Default::default(),
             history_admission: None,
+            policy_observation: None,
             permit,
             #[cfg(test)]
             prompt_history_preparation_started,
@@ -2462,20 +2463,18 @@ impl RuntimeSessionService {
                     "transcript source changed during prompt history preparation",
                 ));
             }
-            // External trust decisions need not advance the actor's generation
-            // until observed. Do not install a turn under the old admission.
-            self.refresh_project_trust_store_from_disk_if_changed()?;
-            if self.session.config_generation != dispatch.config_generation {
-                return Err(MezError::conflict(
-                    "project trust changed during prompt history preparation",
-                ));
-            }
-            if let Some(cwd) = dispatch.working_directory.as_deref() {
-                self.check_prompt_overlay_sources_are_current(
-                    cwd,
-                    dispatch.resolved_overlay_sources.as_deref(),
-                )?;
-            }
+            let observation = dispatch.policy_observation.clone();
+            // Direct service fixtures have no worker; execute the same check
+            // only after revalidating the original in-process ownership.
+            #[cfg(test)]
+            let observation = observation
+                .or_else(|| Some(self.capture_prompt_history_policy_work(dispatch).observe()));
+            self.apply_prompt_history_policy_observation(
+                observation.ok_or_else(|| {
+                    MezError::invalid_state("prompt history policy observation is missing")
+                })?,
+                dispatch.config_generation,
+            )?;
             Ok(history)
         }) {
             Ok(history) => history,

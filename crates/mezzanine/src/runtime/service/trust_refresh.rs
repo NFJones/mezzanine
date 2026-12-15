@@ -13,28 +13,44 @@ use crate::security::project::{
     ProjectTrustProvenance, ProjectTrustSnapshot, resolve_project_trust_provenance,
 };
 
+/// Reads one persisted trust image without access to live runtime state.
+pub(super) fn observe_project_trust(path: Option<&Path>) -> Result<Option<ProjectTrustSnapshot>> {
+    path.map(|path| {
+        ProjectTrustStore::load_snapshot_from_file(path).map_err(|error| {
+            MezError::invalid_state(format!(
+                "failed to reload project trust database {}: {error}",
+                path.display()
+            ))
+        })
+    })
+    .transpose()
+}
+
 impl RuntimeSessionService {
     /// Reloads the configured trust database when its exact content changed.
     ///
     /// Returns `true` only for a semantic trust change. Byte-only rewrites
     /// update the retained revision without invalidating runtime caches.
     pub(crate) fn refresh_project_trust_store_from_disk_if_changed(&mut self) -> Result<bool> {
-        let Some(path) = self
-            .integration
-            .project_trust_database_path()
-            .map(Path::to_path_buf)
-        else {
-            self.retry_pending_project_trust_config()?;
-            return Ok(false);
-        };
-        let snapshot = match ProjectTrustStore::load_snapshot_from_file(&path) {
-            Ok(snapshot) => snapshot,
+        let observation = observe_project_trust(self.integration.project_trust_database_path());
+        self.apply_observed_project_trust(observation)
+    }
+
+    /// Applies an observation from the current trust owner without reading the
+    /// database again. Deferred callers must first fence the original owner.
+    pub(super) fn apply_observed_project_trust(
+        &mut self,
+        observation: Result<Option<ProjectTrustSnapshot>>,
+    ) -> Result<bool> {
+        let snapshot = match observation {
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => {
+                self.retry_pending_project_trust_config()?;
+                return Ok(false);
+            }
             Err(error) => {
                 self.fail_closed_project_trust_refresh();
-                return Err(MezError::invalid_state(format!(
-                    "failed to reload project trust database {}: {error}",
-                    path.display()
-                )));
+                return Err(error);
             }
         };
         if self.integration.project_trust_revision() == Some(&snapshot.revision) {
