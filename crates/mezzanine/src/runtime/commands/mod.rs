@@ -2669,7 +2669,12 @@ impl RuntimeSessionService {
             ));
         }
         let (history, receipts, context_inputs) = history;
-        self.ensure_primary_agent_name(pane_id)?;
+        self.ensure_primary_agent_name_with_observation(
+            pane_id,
+            context_inputs
+                .as_ref()
+                .map(|inputs| inputs.primary_name.clone()),
+        )?;
         let crate::runtime::control::RuntimeAgentPromptContext {
             history_source,
             context,

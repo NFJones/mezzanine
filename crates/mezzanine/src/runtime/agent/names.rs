@@ -31,6 +31,16 @@ impl RuntimeSessionService {
 
     /// Activates one primary identity without naming children or ephemeral work.
     pub(crate) fn ensure_primary_agent_name(&mut self, pane: &str) -> Result<()> {
+        self.ensure_primary_agent_name_with_observation(pane, None)
+    }
+
+    /// A worker-observed absence is different from an inline caller that has
+    /// not loaded metadata. A name already assigned live always wins.
+    pub(in crate::runtime) fn ensure_primary_agent_name_with_observation(
+        &mut self,
+        pane: &str,
+        observed: Option<Option<String>>,
+    ) -> Result<()> {
         let Some(session) = self.agent_shell_store().get(pane).cloned() else {
             return Ok(());
         };
@@ -44,12 +54,15 @@ impl RuntimeSessionService {
             self.reserve_primary_agent_name(&session.session_id, name);
             return Ok(());
         }
-        let store = self.persistence.cloned_transcript_store();
-        let saved = store
-            .as_ref()
-            .map(|store| store.conversation_primary_display_name(&session.session_id))
-            .transpose()?
-            .flatten();
+        let saved = match observed {
+            Some(name) => name,
+            None => self
+                .persistence
+                .transcript_store()
+                .map(|store| store.conversation_primary_display_name(&session.session_id))
+                .transpose()?
+                .flatten(),
+        };
         let name = saved
             .or(session.display_name)
             .or_else(|| {

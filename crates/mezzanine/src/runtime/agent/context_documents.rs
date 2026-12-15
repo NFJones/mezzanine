@@ -10,6 +10,7 @@ pub(crate) struct RuntimePromptContextRead {
     objective_store: Option<crate::storage::transcript::AgentTranscriptStore>,
     conversation: String,
     automatic_objective: Option<String>,
+    read_primary_name: bool,
 }
 
 /// Immutable additions, not an independently runnable context or turn.
@@ -17,6 +18,7 @@ pub(crate) struct RuntimePromptContextRead {
 pub(crate) struct RuntimePreparedPromptContextInputs {
     pub(crate) documents: Vec<ContextBlock>,
     pub(crate) objective: Option<String>,
+    pub(crate) primary_name: Option<String>,
 }
 
 impl RuntimePromptContextRead {
@@ -27,13 +29,24 @@ impl RuntimePromptContextRead {
         )?;
         let objective = self
             .objective_store
+            .as_ref()
             .map(|store| store.effective_persisted_objective(&self.conversation))
             .transpose()?
             .flatten()
             .or(self.automatic_objective);
+        let primary_name = if self.read_primary_name {
+            self.objective_store
+                .as_ref()
+                .map(|store| store.conversation_primary_display_name(&self.conversation))
+                .transpose()?
+                .flatten()
+        } else {
+            None
+        };
         Ok(RuntimePreparedPromptContextInputs {
             documents,
             objective,
+            primary_name,
         })
     }
 }
@@ -55,6 +68,16 @@ impl RuntimeSessionService {
             },
             conversation: dispatch.conversation_id.clone(),
             automatic_objective: Self::runtime_agent_objective_from_prompt(&dispatch.prompt),
+            read_primary_name: self.agent_shell_store().get(&dispatch.pane_id).is_some_and(
+                |session| {
+                    !session.ephemeral
+                        && session.conversation_kind == mez_agent::AgentConversationKind::Root
+                        && session.display_name.is_none()
+                        && self
+                            .subagent_lineage(&format!("agent-{}", dispatch.pane_id))
+                            .is_none()
+                },
+            ),
         }
     }
 
