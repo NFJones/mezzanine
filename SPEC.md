@@ -14860,10 +14860,12 @@ targets against those read during preparation. An observed change, addition,
 removal, alias retarget, or unreadable source MUST prevent admission under stale
 policy. The history check does not apply replacement layers or rerun submit
 hooks for the original submission.
-For asynchronous prompt preparation, the bounded workers read the policy
-sources. These reads are observations, not a filesystem lease: an external
-edit after the last observation for a check may escape that check. The runtime
-MUST still refuse results whose original live ownership is no longer current.
+For asynchronous prompt preparation, bounded workers observe the policy sources
+and commit a single-use decision against the original claim. The actor MUST
+consume that decision before applying the result, and MUST NOT start hooks or a
+turn from a refusal. Later cancellation or invalidation can still prevent
+unissued effects. The policy reads are not a filesystem lease: an external edit
+after the last observation for a check may escape that check.
 Accepted prompt-history and checked-bookkeeping completions MUST preserve
 service-owned deferred sources through fitting transfer, not a destructive
 strict drain. Only dispatch sources becoming ready across that serialized

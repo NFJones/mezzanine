@@ -10,7 +10,6 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use super::RuntimePersistenceComponent;
 use super::RuntimeSideEffect;
@@ -26,12 +25,12 @@ pub(crate) enum RuntimeTranscriptNextSequence {
 }
 
 /// Private allocation handle. Arc value equality would accept every empty token.
-#[derive(Clone)]
-struct AdmissionIdentity(Arc<()>);
+#[derive(Clone, Default)]
+struct AdmissionIdentity(crate::runtime::service_state::RuntimePromptWorkerEpoch);
 
 impl PartialEq for AdmissionIdentity {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        self.0.same_epoch(&other.0)
     }
 }
 impl Eq for AdmissionIdentity {}
@@ -62,8 +61,12 @@ impl TranscriptAdmission {
             legacy_next: None,
             legacy_active: false,
             committed_through: 0,
-            identity: AdmissionIdentity(Arc::new(())),
+            identity: AdmissionIdentity::default(),
         }
+    }
+
+    fn invalidate(&mut self) {
+        self.identity.0.advance();
     }
 
     /// Canceled cursors cannot allocate gaps; confirmed MAX stays exhausted.
@@ -86,6 +89,21 @@ pub(crate) struct RuntimeTranscriptAdmissionStamp {
     pub(crate) next: RuntimeTranscriptNextSequence,
     pub(crate) committed_through: u64,
     identity: AdmissionIdentity,
+}
+
+impl RuntimeTranscriptAdmissionStamp {
+    /// Shares only a revocable epoch, not the contents or the live admission slot.
+    pub(crate) fn prompt_worker_epoch(
+        &self,
+    ) -> crate::runtime::service_state::RuntimePromptWorkerEpoch {
+        self.identity.0.clone()
+    }
+}
+
+impl Drop for TranscriptAdmission {
+    fn drop(&mut self) {
+        self.identity.0.invalidate();
+    }
 }
 
 impl RuntimePersistenceComponent {
@@ -300,7 +318,7 @@ impl RuntimePersistenceComponent {
             .deferred_transcript_next_sequences
             .entry((path.to_path_buf(), conversation_id.to_string()))
             .or_insert_with(TranscriptAdmission::new);
-        slot.identity = AdmissionIdentity(Arc::new(()));
+        slot.invalidate();
         if !slot.reservation_active {
             slot.next = RuntimeTranscriptNextSequence::Unknown;
         }
@@ -346,7 +364,7 @@ impl RuntimePersistenceComponent {
             .deferred_transcript_next_sequences
             .entry((path.to_path_buf(), batch.conversation_id().to_string()))
             .or_insert_with(TranscriptAdmission::new);
-        slot.identity = AdmissionIdentity(Arc::new(()));
+        slot.invalidate();
         slot.next = match slot.next {
             RuntimeTranscriptNextSequence::Unknown => RuntimeTranscriptNextSequence::Next(1),
             next => next,
@@ -358,6 +376,13 @@ impl RuntimePersistenceComponent {
 
     /// Invalidates work before cancel/error diagnostics can fail. In-flight rows
     /// are not erased and prior confirmed prefix is not rewritten as empty.
+    pub(super) fn invalidate_transcript_store_admission(&mut self) {
+        for slot in self.deferred_transcript_next_sequences.values_mut() {
+            slot.invalidate();
+        }
+    }
+
+    /// Invalidates only the specified original transcript target.
     pub(crate) fn invalidate_transcript_admission_at_path(
         &mut self,
         path: &Path,
@@ -367,7 +392,7 @@ impl RuntimePersistenceComponent {
             .deferred_transcript_next_sequences
             .get_mut(&(path.to_path_buf(), conversation_id.to_string()))
         {
-            slot.identity = AdmissionIdentity(Arc::new(()));
+            slot.invalidate();
         }
     }
 
@@ -480,7 +505,7 @@ impl RuntimePersistenceComponent {
                 if owner != conversation_id {
                     return true;
                 }
-                slot.identity = AdmissionIdentity(Arc::new(()));
+                slot.invalidate();
                 let in_flight = active_paths.get(path).copied();
                 slot.next = in_flight
                     .map(|through| through.max(slot.committed_through))

@@ -747,6 +747,15 @@ impl AsyncRuntimeSessionActor {
                     {
                         continue;
                     }
+                    let Some(claim) = self.service.issue_prompt_worker_claim(
+                        &dispatch.pane_id,
+                        &dispatch.conversation_id,
+                        dispatch.claim_generation,
+                        &dispatch.primary_client_id,
+                        None,
+                    ) else {
+                        continue;
+                    };
                     let work = dispatch.work.take();
                     let permit = dispatch.permit.clone();
                     let sender = self.sender.clone();
@@ -761,7 +770,7 @@ impl AsyncRuntimeSessionActor {
                             gate.started.notify_one();
                             gate.release.notified().await;
                         }
-                        let (outcome, worker_elapsed_ms) =
+                        let (outcome, receipt, worker_elapsed_ms) =
                             match tokio::task::spawn_blocking(move || {
                                 let _permit = permit;
                                 let started = std::time::Instant::now();
@@ -773,9 +782,12 @@ impl AsyncRuntimeSessionActor {
                                     })
                                     .and_then(|work| work.execute())
                                     .map(|prepared| prepared.observe_for_adoption());
+                                let receipt = claim.commit(
+                                    outcome.as_ref().is_ok_and(|prepared| prepared.admits_prompt()),
+                                );
                                 let elapsed = u64::try_from(started.elapsed().as_millis())
                                     .unwrap_or(u64::MAX);
-                                (outcome, Some(elapsed))
+                                (outcome, receipt, Some(elapsed))
                             })
                             .await
                             {
@@ -785,8 +797,10 @@ impl AsyncRuntimeSessionActor {
                                         "prompt overlay worker failed: {error}"
                                     ))),
                                     None,
+                                    None,
                                 ),
                             };
+                        dispatch.worker_receipt = receipt;
                         let _ = sender
                             .send(AsyncRuntimeRequestEnvelope::new(
                                 AsyncRuntimeRequest::CompleteAgentPromptOverlayPreparation {
@@ -856,6 +870,15 @@ impl AsyncRuntimeSessionActor {
             {
                 continue;
             }
+            let Some(claim) = self.service.issue_prompt_worker_claim(
+                &dispatch.pane_id,
+                &dispatch.conversation_id,
+                dispatch.claim_generation,
+                &dispatch.primary_client_id,
+                dispatch.history_admission.as_ref(),
+            ) else {
+                continue;
+            };
             let policy_work = self.service.capture_prompt_history_policy_work(&dispatch);
             let sender = self.sender.clone();
             #[cfg(test)]
@@ -896,6 +919,8 @@ impl AsyncRuntimeSessionActor {
                     let history =
                         crate::runtime::execute_runtime_agent_prompt_history_work(history_work);
                     let policy = history.is_ok().then(|| policy_work.observe());
+                    let receipt =
+                        claim.commit(policy.as_ref().is_some_and(|policy| policy.admits_prompt()));
                     let elapsed_ms =
                         u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                     #[cfg(test)]
@@ -903,12 +928,13 @@ impl AsyncRuntimeSessionActor {
                         let after = mez_transcript_store::transcript_decode_work();
                         let _ = probe.send((after.0 - rows, after.1 - bytes));
                     }
-                    (history, policy, elapsed_ms)
+                    (history, policy, receipt, elapsed_ms)
                 })
                 .await;
                 let (history, worker_elapsed_ms) = match prepared {
-                    Ok((history, policy, elapsed_ms)) => {
+                    Ok((history, policy, receipt, elapsed_ms)) => {
                         dispatch.policy_observation = policy;
+                        dispatch.worker_receipt = receipt;
                         (history, Some(elapsed_ms))
                     }
                     Err(error) => (

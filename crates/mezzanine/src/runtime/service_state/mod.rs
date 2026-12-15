@@ -51,7 +51,8 @@ pub(crate) use lifecycle::{
     RuntimeAgentCommandLifecycle, RuntimeAgentCommandLifecyclePhase, RuntimeAgentCommandPrepared,
     RuntimeAgentHistoryPreparationDispatch, RuntimeAgentPromptHistoryDispatch,
     RuntimeAgentPromptOverlayDispatch, RuntimeDirectResumeProjection,
-    RuntimeDirectResumeProjectionWork, RuntimeDirectResumeRead,
+    RuntimeDirectResumeProjectionWork, RuntimeDirectResumeRead, RuntimePromptWorkerClaim,
+    RuntimePromptWorkerEpoch, RuntimePromptWorkerReceipt,
 };
 pub use lifecycle::{RuntimeLifecycleState, RuntimeRegistryUpdatePlan};
 pub(crate) use lifecycle::{

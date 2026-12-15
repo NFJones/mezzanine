@@ -1876,6 +1876,7 @@ impl RuntimeSessionService {
             claim_generation,
             prompt: prompt.to_string(),
             work: Some(self.capture_prompt_overlay_work(pane_id)),
+            worker_receipt: None,
             permit,
         };
         let _ = self.append_agent_status_text_to_terminal_buffer(
@@ -1894,10 +1895,54 @@ impl RuntimeSessionService {
         &mut self,
         dispatch: &crate::runtime::RuntimeAgentPromptOverlayDispatch,
     ) -> bool {
+        if !self
+            .session
+            .is_attached_primary(&dispatch.primary_client_id)
+            || self.pane_is_closing(&dispatch.pane_id)
+            || self.agent_compaction_epoch(&dispatch.pane_id) != dispatch.compaction_epoch
+            || self.agent_is_compacting(&dispatch.pane_id)
+            || !self
+                .agent_shell_store()
+                .get(&dispatch.pane_id)
+                .is_some_and(|session| {
+                    session.session_id == dispatch.conversation_id
+                        && session.visibility == mez_agent::AgentShellVisibility::Visible
+                })
+            || !dispatch
+                .work
+                .as_ref()
+                .is_some_and(|work| self.prompt_overlay_work_is_current(&dispatch.pane_id, work))
+        {
+            self.agent.cancel_matching_agent_command(
+                &dispatch.pane_id,
+                &dispatch.conversation_id,
+                dispatch.claim_generation,
+            );
+            return false;
+        }
         self.agent.claim_agent_command(
             &dispatch.pane_id,
             &dispatch.conversation_id,
             dispatch.claim_generation,
+        )
+    }
+
+    /// Obtains the decision endpoint for the original claimed prompt stage.
+    pub(crate) fn issue_prompt_worker_claim(
+        &mut self,
+        pane: &str,
+        conversation: &str,
+        generation: u64,
+        client: &mez_core::ids::ClientId,
+        history: Option<&crate::runtime::persistence::RuntimeTranscriptAdmissionStamp>,
+    ) -> Option<crate::runtime::service_state::RuntimePromptWorkerClaim> {
+        self.agent.issue_prompt_worker_claim(
+            pane,
+            conversation,
+            generation,
+            client,
+            self.integration.prompt_policy_epoch.clone(),
+            history.map(|stamp| stamp.prompt_worker_epoch()),
         )
     }
 
@@ -1937,7 +1982,22 @@ impl RuntimeSessionService {
         }
         let result = self
             .check_deferred_prompt_preconditions(pane)
-            .and_then(|()| self.adopt_prompt_overlay(pane, outcome))
+            .and_then(|()| {
+                let prepared = outcome?;
+                if !self
+                    .agent
+                    .consume_prompt_worker_decision(pane, dispatch.worker_receipt.as_ref())
+                {
+                    return Err(MezError::conflict(
+                        "prompt overlay worker decision was not committed",
+                    ));
+                }
+                let admitted = dispatch
+                    .worker_receipt
+                    .as_ref()
+                    .is_none_or(|receipt| receipt.admitted());
+                self.adopt_prompt_overlay(pane, Ok(prepared), admitted)
+            })
             .and_then(|sources| {
                 self.check_deferred_prompt_hooks(pane, &dispatch.prompt)?;
                 Ok(sources)
@@ -2204,6 +2264,7 @@ impl RuntimeSessionService {
             history_work: Default::default(),
             history_admission: None,
             policy_observation: None,
+            worker_receipt: None,
             permit,
             #[cfg(test)]
             prompt_history_preparation_started,
@@ -2450,6 +2511,14 @@ impl RuntimeSessionService {
         // A new unchecked candidate can arrive without changing the pane's
         // transcript count. Recheck live history custody before admission.
         let history = match history.and_then(|history| {
+            if !self
+                .agent
+                .consume_prompt_worker_decision(&dispatch.pane_id, dispatch.worker_receipt.as_ref())
+            {
+                return Err(MezError::conflict(
+                    "prompt history worker decision was not committed",
+                ));
+            }
             self.check_agent_history_admission(&dispatch.pane_id)?;
             if let Some(stamp) = &dispatch.history_admission
                 && (!self.persistence.transcript_admission_matches(stamp)
@@ -2475,6 +2544,13 @@ impl RuntimeSessionService {
                 })?,
                 dispatch.config_generation,
             )?;
+            if dispatch
+                .worker_receipt
+                .as_ref()
+                .is_some_and(|receipt| !receipt.admitted())
+            {
+                return Err(MezError::conflict("prompt history admission was refused"));
+            }
             Ok(history)
         }) {
             Ok(history) => history,

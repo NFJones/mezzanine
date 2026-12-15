@@ -1302,6 +1302,7 @@ impl RuntimeAgentComponent {
                 command_id: generation,
                 conversation_id: conversation_id.to_string(),
                 phase: RuntimeAgentCommandLifecyclePhase::Queued,
+                prompt_claim: None,
             },
         );
         Ok(generation)
@@ -1325,6 +1326,68 @@ impl RuntimeAgentComponent {
         }
         lifecycle.phase = RuntimeAgentCommandLifecyclePhase::Claimed;
         true
+    }
+
+    /// Issues a decision only to the first worker of this exact prompt stage.
+    pub(crate) fn issue_prompt_worker_claim(
+        &mut self,
+        pane: &str,
+        conversation: &str,
+        generation: u64,
+        client: &mez_core::ids::ClientId,
+        policy: crate::runtime::service_state::RuntimePromptWorkerEpoch,
+        history: Option<crate::runtime::service_state::RuntimePromptWorkerEpoch>,
+    ) -> Option<crate::runtime::service_state::RuntimePromptWorkerClaim> {
+        let lifecycle = self.agent_command_lifecycles.get_mut(pane)?;
+        if lifecycle.command_id != generation
+            || lifecycle.conversation_id != conversation
+            || lifecycle.phase != RuntimeAgentCommandLifecyclePhase::Claimed
+            || lifecycle.prompt_claim.is_some()
+        {
+            return None;
+        }
+        let claim = crate::runtime::service_state::RuntimePromptWorkerClaim::new(policy, history);
+        lifecycle.prompt_claim = Some((client.clone(), claim.clone()));
+        Some(claim)
+    }
+
+    /// Revokes in-flight decisions before the submitting client detaches.
+    pub(crate) fn revoke_prompt_workers_for_client(&self, client: &mez_core::ids::ClientId) {
+        for owner in self.agent_command_lifecycles.values() {
+            if let Some((submitter, claim)) = owner.prompt_claim.as_ref()
+                && submitter == client
+            {
+                claim.revoke();
+            }
+        }
+    }
+
+    /// Prevents an issued preparation from authorizing effects for an old pane
+    /// source. The original command still owns its terminal callback.
+    pub(crate) fn revoke_prompt_worker_for_pane(&self, pane: &str) {
+        if let Some((_, claim)) = self
+            .agent_command_lifecycles
+            .get(pane)
+            .and_then(|owner| owner.prompt_claim.as_ref())
+        {
+            claim.revoke();
+        }
+    }
+
+    /// Direct service fixtures have no issued worker; production callbacks
+    /// must consume a decision made by the original worker.
+    pub(crate) fn consume_prompt_worker_decision(
+        &self,
+        pane: &str,
+        receipt: Option<&crate::runtime::service_state::RuntimePromptWorkerReceipt>,
+    ) -> bool {
+        self.agent_command_lifecycles
+            .get(pane)
+            .is_some_and(|owner| match (owner.prompt_claim.as_ref(), receipt) {
+                (Some((_, claim)), Some(receipt)) => claim.consume(receipt),
+                (None, None) => cfg!(test),
+                _ => false,
+            })
     }
 
     /// Reports whether an exact unissued command still owns its queue entry.
@@ -1402,6 +1465,9 @@ impl RuntimeAgentComponent {
             return false;
         }
         lifecycle.phase = phase;
+        if let Some((_, claim)) = lifecycle.prompt_claim.take() {
+            claim.revoke();
+        }
         self.native_directory_commands.remove(pane_id);
         self.loop_source_commands.remove(pane_id);
         self.finish_deferred_steering_command(pane_id, conversation_id, command_id, phase);
@@ -1475,6 +1541,9 @@ impl RuntimeAgentComponent {
         if lifecycle.phase.is_terminal() {
             return false;
         }
+        if let Some((_, claim)) = lifecycle.prompt_claim.take() {
+            claim.revoke();
+        }
         lifecycle.phase = RuntimeAgentCommandLifecyclePhase::Cancelled;
         let conversation = lifecycle.conversation_id.clone();
         let command = lifecycle.command_id;
@@ -1506,6 +1575,9 @@ impl RuntimeAgentComponent {
         {
             self.pending_status_reports
                 .remove(&(pane_id.to_string(), command_id));
+            if let Some((_, claim)) = lifecycle.prompt_claim.take() {
+                claim.revoke();
+            }
             lifecycle.phase = RuntimeAgentCommandLifecyclePhase::Cancelled;
             self.native_directory_commands.remove(pane_id);
             self.loop_source_commands.remove(pane_id);
@@ -1528,6 +1600,9 @@ impl RuntimeAgentComponent {
         let mut count = 0usize;
         for lifecycle in self.agent_command_lifecycles.values_mut() {
             if !lifecycle.phase.is_terminal() {
+                if let Some((_, claim)) = lifecycle.prompt_claim.take() {
+                    claim.revoke();
+                }
                 lifecycle.phase = RuntimeAgentCommandLifecyclePhase::Cancelled;
                 count = count.saturating_add(1);
             }
@@ -3549,6 +3624,7 @@ impl RuntimeSessionService {
             .max(1);
         task.task_generation = self.agent.next_agent_compaction_task_generation;
         let pane_id = task.pane_id.clone();
+        self.agent.revoke_prompt_worker_for_pane(&pane_id);
         let current_epoch = self
             .agent
             .agent_compaction_epochs
@@ -3685,6 +3761,7 @@ impl RuntimeSessionService {
             .ok_or_else(|| MezError::invalid_state("compaction epoch exhausted"))?;
         work.task_generation = generation;
         work.compaction_epoch = epoch;
+        self.agent.revoke_prompt_worker_for_pane(&work.pane_id);
         self.agent.next_agent_compaction_task_generation = generation;
         self.agent
             .agent_compaction_epochs

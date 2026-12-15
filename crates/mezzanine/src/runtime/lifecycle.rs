@@ -170,6 +170,8 @@ impl RuntimeSessionService {
             }
             Ok(())
         })?;
+        self.agent
+            .revoke_prompt_workers_for_client(primary_client_id);
         self.session = staged_session;
         self.control.replace_event_log(staged_event_log);
         self.abort_external_editor_sessions_for_client_detach(primary_client_id)?;

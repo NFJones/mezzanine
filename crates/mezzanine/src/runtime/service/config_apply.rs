@@ -232,6 +232,18 @@ pub(crate) struct RuntimePromptHistoryPolicyObservation {
     overlays: Result<()>,
 }
 
+impl RuntimePromptHistoryPolicyObservation {
+    /// A policy change may be reconciled, but cannot admit the original prompt.
+    pub(crate) fn admits_prompt(&self) -> bool {
+        self.overlays.is_ok()
+            && self.trust.as_ref().is_ok_and(|snapshot| {
+                snapshot
+                    .as_ref()
+                    .is_none_or(|snapshot| Some(&snapshot.store) == self.source.trust.as_ref())
+            })
+    }
+}
+
 impl RuntimePromptHistoryPolicyWork {
     /// Rechecks disk policy after history preparation, without using live state.
     pub(crate) fn observe(self) -> RuntimePromptHistoryPolicyObservation {
@@ -292,6 +304,15 @@ impl RuntimePromptOverlayWork {
 }
 
 impl RuntimePreparedPromptOverlay {
+    /// Parse and fresh policy observation must both permit admission.
+    pub(crate) fn admits_prompt(&self) -> bool {
+        self.prepared.is_ok()
+            && self
+                .observation
+                .as_ref()
+                .is_some_and(|observation| observation.admits_prompt())
+    }
+
     /// Reobserves the source after parsing, rather than using the parse as a
     /// freshness check. A conflicting observation can still contract trust.
     pub(crate) fn observe_for_adoption(mut self) -> Self {
@@ -730,17 +751,26 @@ impl RuntimeSessionService {
             && self.integration.project_trust_database_path() == source.trust_path.as_deref()
     }
 
+    /// Qualifies the policy snapshot at issuance without filesystem reads.
+    pub(in crate::runtime) fn prompt_overlay_work_is_current(
+        &self,
+        pane: &str,
+        work: &RuntimePromptOverlayWork,
+    ) -> bool {
+        self.prompt_policy_source_is_current(work)
+            && self.agent_effective_working_directory(pane) == work.cwd
+    }
+
     /// Applies the observed policy only while the original live owner is current.
     /// The source observation ends on the worker; it is not a filesystem lease.
     pub(crate) fn adopt_prompt_overlay(
         &mut self,
         pane: &str,
         outcome: Result<RuntimePreparedPromptOverlay>,
+        admitted: bool,
     ) -> Result<Vec<PathBuf>> {
         let mut prepared = outcome?;
-        if !self.prompt_policy_source_is_current(&prepared.source)
-            || self.agent_effective_working_directory(pane) != prepared.source.cwd
-        {
+        if !self.prompt_overlay_work_is_current(pane, &prepared.source) {
             return Err(MezError::conflict("prompt overlay preparation is stale"));
         }
         let observation = prepared.observation.take().ok_or_else(|| {
@@ -752,6 +782,9 @@ impl RuntimeSessionService {
             return Err(MezError::conflict("prompt overlay preparation is stale"));
         }
         observation.overlays?;
+        if !admitted {
+            return Err(MezError::conflict("prompt overlay admission was refused"));
+        }
         if let Some(config) = candidate {
             self.install_prepared_project_overlay(config)?;
         }

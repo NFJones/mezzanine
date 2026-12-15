@@ -103,7 +103,9 @@ async fn prompt_history_native_worker_retains_capacity_after_stop() {
 
         let history = next_completion(&mut actor).await;
         assert!(
-            matches!(&history, AsyncRuntimeRequest::CompleteAgentPromptHistoryPreparation { history, worker_elapsed_ms: Some(_), .. } if history.is_ok())
+            matches!(&history, AsyncRuntimeRequest::CompleteAgentPromptHistoryPreparation { dispatch, history, worker_elapsed_ms: Some(_), .. }
+                if history.is_ok() && dispatch.worker_receipt.is_none()),
+            "the cancelled worker can finish the read but must not commit"
         );
         // Capacity comes back when native work exits, not when the actor
         // processes the callback (which is still held by this fixture).
@@ -130,8 +132,164 @@ async fn prompt_history_native_worker_retains_capacity_after_stop() {
     assert_eq!(joined.unwrap().unwrap(), 2);
 }
 
-/// A disk edit which has not advanced the runtime configuration generation
-/// must still refuse the worker result before the prompt reaches history.
+/// A source change while the native worker is held must prevent the original
+/// worker from committing, even before the actor examines its result.
+#[tokio::test(flavor = "current_thread")]
+async fn prompt_history_worker_refuses_source_replacement_before_commit() {
+    use crate::config::{ConfigFormat, ConfigLayer, ConfigScope};
+
+    enum Change {
+        Detach,
+        Store,
+        Policy,
+    }
+    for change in [Change::Detach, Change::Store, Change::Policy] {
+        let root = FixtureRoot(std::env::temp_dir().join(format!(
+            "mez-prompt-source-replacement-{:032x}",
+            rand::random::<u128>()
+        )));
+        std::fs::create_dir(&root.0).unwrap();
+        let mut service = crate::test_support::runtime::RuntimeServiceFixture::new().build();
+        service.set_pane_current_working_directory("%1", root.0.clone());
+        service.set_agent_transcript_store(crate::storage::transcript::AgentTranscriptStore::new(
+            root.0.join("original"),
+        ));
+        let size = Size::new(160, 24).unwrap();
+        let primary = service
+            .attach_primary("prompt-source", true, size, 10)
+            .unwrap();
+        service
+            .agent_shell_store_mut()
+            .enter_or_resume("%1")
+            .unwrap();
+        let (_handle, mut actor) =
+            AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+        let workers = actor.retain_history_workers_for_tests();
+        let (started, release) = workers.hold_next_native_prompt();
+
+        actor
+            .service
+            .execute_agent_shell_control_command(&primary, "held source")
+            .unwrap();
+        actor.dispatch_pending_agent_prompt_history();
+        let overlay = next_completion(&mut actor).await;
+        assert!(
+            matches!(&overlay, AsyncRuntimeRequest::CompleteAgentPromptOverlayPreparation { dispatch, .. }
+            if dispatch.worker_receipt.is_some())
+        );
+        Box::pin(actor.handle_request(overlay)).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+
+        match change {
+            Change::Detach => actor.service.detach_primary(&primary, size).unwrap(),
+            Change::Store => actor.service.set_agent_transcript_store(
+                crate::storage::transcript::AgentTranscriptStore::new(root.0.join("replacement")),
+            ),
+            Change::Policy => {
+                actor
+                    .service
+                    .replace_config_layers(vec![ConfigLayer {
+                        name: "held-prompt-policy".into(),
+                        path: None,
+                        format: ConfigFormat::Toml,
+                        scope: ConfigScope::Primary,
+                        trusted: true,
+                        text: "[history]\nlines = 701\n".into(),
+                    }])
+                    .unwrap();
+                assert_eq!(actor.service.terminal_history_limit(), 701);
+            }
+        }
+        release.send(()).unwrap();
+        let completion = next_completion(&mut actor).await;
+        assert!(
+            matches!(&completion, AsyncRuntimeRequest::CompleteAgentPromptHistoryPreparation { dispatch, history, .. }
+            if history.is_ok() && dispatch.history_admission.is_some() && dispatch.worker_receipt.is_none())
+        );
+        Box::pin(actor.handle_request(completion)).await;
+        assert!(!actor.service.agent_command_is_active("%1"));
+        assert!(actor.service.agent_turn_ledger().turns().is_empty());
+        assert!(actor.service.pending_agent_provider_tasks().is_empty());
+        drop(actor);
+        assert_eq!(workers.join().await.unwrap(), 2);
+    }
+}
+
+/// Policy replacement must prevent either committing the overlay decision or
+/// consuming an already committed decision, depending on which happened first.
+#[tokio::test(flavor = "current_thread")]
+async fn prompt_overlay_worker_is_fenced_across_policy_replacement() {
+    use crate::config::{ConfigFormat, ConfigLayer, ConfigScope};
+
+    for commit_first in [false, true] {
+        let root = FixtureRoot(std::env::temp_dir().join(format!(
+            "mez-prompt-overlay-replacement-{:032x}",
+            rand::random::<u128>()
+        )));
+        std::fs::create_dir(&root.0).unwrap();
+        let mut service = crate::test_support::runtime::RuntimeServiceFixture::new().build();
+        service.set_pane_current_working_directory("%1", root.0.clone());
+        let primary = service
+            .attach_primary("overlay-replacement", true, Size::new(160, 24).unwrap(), 10)
+            .unwrap();
+        service
+            .agent_shell_store_mut()
+            .enter_or_resume("%1")
+            .unwrap();
+        let (_handle, mut actor) =
+            AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+        let workers = actor.retain_history_workers_for_tests();
+        let (started, release) = workers.hold_next_overlay();
+        actor
+            .service
+            .execute_agent_shell_control_command(&primary, "held overlay policy")
+            .unwrap();
+        actor.dispatch_pending_agent_prompt_history();
+        tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+
+        let committed = if commit_first {
+            release.notify_one();
+            Some(next_completion(&mut actor).await)
+        } else {
+            None
+        };
+        actor
+            .service
+            .replace_config_layers(vec![ConfigLayer {
+                name: "replacement-policy".into(),
+                path: None,
+                format: ConfigFormat::Toml,
+                scope: ConfigScope::Primary,
+                trusted: true,
+                text: "[history]\nlines = 702\n".into(),
+            }])
+            .unwrap();
+        let completion = if let Some(completion) = committed {
+            completion
+        } else {
+            release.notify_one();
+            next_completion(&mut actor).await
+        };
+        assert!(matches!(
+            &completion,
+            AsyncRuntimeRequest::CompleteAgentPromptOverlayPreparation { dispatch, outcome, .. }
+                if outcome.is_ok() && dispatch.worker_receipt.is_some() == commit_first
+        ));
+        Box::pin(actor.handle_request(completion)).await;
+        assert_eq!(actor.service.terminal_history_limit(), 702);
+        assert!(!actor.service.agent_command_is_active("%1"));
+        assert!(actor.service.agent_turn_ledger().turns().is_empty());
+        assert!(actor.service.pending_agent_provider_tasks().is_empty());
+        drop(actor);
+        assert_eq!(workers.join().await.unwrap(), 1);
+    }
+}
+
+/// An unobserved disk edit still refuses the worker result before history.
 #[tokio::test(flavor = "current_thread")]
 async fn prompt_overlay_completion_refuses_unobserved_edit() {
     assert_prompt_overlay_refuses_disk_change(Some(7), OverlayMutation::Write(9)).await;

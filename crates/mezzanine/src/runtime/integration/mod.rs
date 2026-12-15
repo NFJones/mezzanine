@@ -92,6 +92,7 @@ pub(crate) struct RuntimeIntegrationComponent {
     credentials: RuntimeCredentialState,
     /// Layer trust flags have changed but their effective config hasn't applied.
     pub(crate) project_trust_config_apply_pending: bool,
+    pub(crate) prompt_policy_epoch: super::service_state::RuntimePromptWorkerEpoch,
     hooks: RuntimeHookState,
 }
 
@@ -139,6 +140,7 @@ impl RuntimeIntegrationComponent {
             bindings: RuntimeBindingsState::new(provider_registry, subagent_profiles),
             credentials: RuntimeCredentialState::default(),
             project_trust_config_apply_pending: false,
+            prompt_policy_epoch: Default::default(),
             hooks: RuntimeHookState::default(),
         }
     }
@@ -155,11 +157,13 @@ impl RuntimeIntegrationComponent {
 
     /// Returns live layers for mutation, leaving any worker snapshots intact.
     pub(crate) fn config_layers_mut(&mut self) -> &mut Vec<ConfigLayer> {
+        self.prompt_policy_epoch.advance();
         Arc::make_mut(&mut self.config_layers)
     }
 
     /// Replaces every active configuration layer atomically.
     pub(crate) fn replace_config_layers(&mut self, layers: Vec<ConfigLayer>) {
+        self.prompt_policy_epoch.advance();
         self.config_layers = Arc::new(layers);
     }
 
@@ -168,6 +172,7 @@ impl RuntimeIntegrationComponent {
         &mut self,
         layers: Arc<Vec<ConfigLayer>>,
     ) -> Arc<Vec<ConfigLayer>> {
+        self.prompt_policy_epoch.advance();
         std::mem::replace(&mut self.config_layers, layers)
     }
 
@@ -731,11 +736,13 @@ impl RuntimeIntegrationComponent {
 
     /// Returns the project-trust store for decision mutation.
     pub(crate) fn project_trust_store_mut(&mut self) -> Option<&mut ProjectTrustStore> {
+        self.prompt_policy_epoch.advance();
         self.credentials.project_trust_store_mut()
     }
 
     /// Replaces the optional project-trust store.
     pub(crate) fn set_project_trust_store(&mut self, store: Option<ProjectTrustStore>) {
+        self.prompt_policy_epoch.advance();
         self.credentials.set_project_trust_store(store);
     }
 
@@ -756,6 +763,7 @@ impl RuntimeIntegrationComponent {
 
     /// Replaces the optional project-trust database path.
     pub(crate) fn set_project_trust_database_path(&mut self, path: Option<PathBuf>) {
+        self.prompt_policy_epoch.advance();
         self.credentials.set_project_trust_database_path(path);
     }
 
