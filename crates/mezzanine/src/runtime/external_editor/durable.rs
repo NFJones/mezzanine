@@ -342,6 +342,7 @@ impl RuntimeSessionService {
                 if !document.visible_to_project(&current_project) {
                     return Ok(DurableExternalEditSettlement::Conflicted);
                 }
+                self.integration.prompt_policy_epoch.advance();
                 match store.compare_and_swap_content(
                     document_id,
                     expected_revision,

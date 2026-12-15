@@ -671,6 +671,8 @@ pub(crate) struct RuntimeAgentPromptHistoryDispatch {
     pub history_epoch: Option<RuntimePromptWorkerEpoch>,
     /// Source observation installed only by the history worker before handoff.
     pub policy_observation: Option<crate::runtime::RuntimePromptHistoryPolicyObservation>,
+    /// Context documents and durable objective read by the same worker.
+    pub context_inputs: Option<crate::runtime::agent::RuntimePreparedPromptContextInputs>,
     /// Issued only after the original worker finishes its source comparison.
     pub worker_receipt: Option<RuntimePromptWorkerReceipt>,
     /// Shared preparation slot until the native read exits. Non-adapter

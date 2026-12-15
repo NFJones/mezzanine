@@ -882,6 +882,7 @@ impl AsyncRuntimeSessionActor {
                 continue;
             };
             let policy_work = self.service.capture_prompt_history_policy_work(&dispatch);
+            let context_work = self.service.capture_prompt_context_read(&dispatch);
             let sender = self.sender.clone();
             #[cfg(test)]
             let native_gate = self
@@ -920,6 +921,13 @@ impl AsyncRuntimeSessionActor {
                     let started = std::time::Instant::now();
                     let history =
                         crate::runtime::execute_runtime_agent_prompt_history_work(history_work);
+                    let (history, context_inputs) = match history {
+                        Ok(history) => match context_work.execute() {
+                            Ok(inputs) => (Ok(history), Some(inputs)),
+                            Err(error) => (Err(error), None),
+                        },
+                        Err(error) => (Err(error), None),
+                    };
                     let policy = history.is_ok().then(|| policy_work.observe());
                     let receipt =
                         claim.commit(policy.as_ref().is_some_and(|policy| policy.admits_prompt()));
@@ -930,12 +938,13 @@ impl AsyncRuntimeSessionActor {
                         let after = mez_transcript_store::transcript_decode_work();
                         let _ = probe.send((after.0 - rows, after.1 - bytes));
                     }
-                    (history, policy, receipt, elapsed_ms)
+                    (history, policy, context_inputs, receipt, elapsed_ms)
                 })
                 .await;
                 let (history, worker_elapsed_ms) = match prepared {
-                    Ok((history, policy, receipt, elapsed_ms)) => {
+                    Ok((history, policy, context_inputs, receipt, elapsed_ms)) => {
                         dispatch.policy_observation = policy;
+                        dispatch.context_inputs = context_inputs;
                         dispatch.worker_receipt = receipt;
                         (history, Some(elapsed_ms))
                     }

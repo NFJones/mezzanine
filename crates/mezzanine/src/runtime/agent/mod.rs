@@ -245,6 +245,7 @@ pub(in crate::runtime) use completion::CompletionScope;
 pub(in crate::runtime) use completion::CompletionSettlementDisposition;
 mod config_change;
 mod context_documents;
+pub(crate) use context_documents::RuntimePreparedPromptContextInputs;
 mod discovery;
 mod failures;
 mod frozen_replay;

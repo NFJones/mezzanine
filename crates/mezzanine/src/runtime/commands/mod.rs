@@ -1246,7 +1246,7 @@ impl RuntimeSessionService {
             None,
             None,
             None,
-            (history, Vec::new()),
+            (history, Vec::new(), None),
         )?;
         self.insert_agent_loop_turn(
             started.turn_id.clone(),
@@ -1772,7 +1772,7 @@ impl RuntimeSessionService {
             cooperation_mode,
             initial_capability,
             initial_model_selection,
-            (history, Vec::new()),
+            (history, Vec::new(), None),
         )
     }
 
@@ -1798,7 +1798,7 @@ impl RuntimeSessionService {
             Some(cooperation_mode),
             None,
             initial_model_selection,
-            (history, Vec::new()),
+            (history, Vec::new(), None),
         )
     }
 
@@ -2166,9 +2166,6 @@ impl RuntimeSessionService {
     }
 
     fn check_deferred_prompt_hooks(&mut self, pane_id: &str, prompt: &str) -> Result<()> {
-        if let Some(error) = self.deferred_prompt_trust_pending() {
-            return Err(error);
-        }
         self.deferred_prompt_block(pane_id, prompt, false)?
             .map_or(Ok(()), Err)
     }
@@ -2181,7 +2178,7 @@ impl RuntimeSessionService {
             .map(|request| Self::deferred_prompt_trust_error(&request.project_root))
     }
 
-    fn deferred_prompt_trust_error(root: &std::path::Path) -> MezError {
+    pub(in crate::runtime) fn deferred_prompt_trust_error(root: &std::path::Path) -> MezError {
         MezError::conflict(format!(
             "project trust decision pending for {}",
             root.display()
@@ -2286,6 +2283,7 @@ impl RuntimeSessionService {
             history_admission: None,
             history_epoch: None,
             policy_observation: None,
+            context_inputs: None,
             worker_receipt: None,
             permit,
             #[cfg(test)]
@@ -2573,7 +2571,17 @@ impl RuntimeSessionService {
             {
                 return Err(MezError::conflict("prompt history admission was refused"));
             }
-            Ok(history)
+            let context_inputs = match dispatch.context_inputs.clone() {
+                Some(inputs) => Some(inputs),
+                // Direct service fixtures do not simulate the physical worker.
+                None if cfg!(test) && dispatch.worker_receipt.is_none() => None,
+                None => {
+                    return Err(MezError::invalid_state(
+                        "prepared prompt context inputs are missing",
+                    ));
+                }
+            };
+            Ok((history, context_inputs))
         }) {
             Ok(history) => history,
             Err(error) => {
@@ -2600,7 +2608,7 @@ impl RuntimeSessionService {
             None,
             None,
             None,
-            (history, dispatch.steering_receipts.clone()),
+            (history.0, dispatch.steering_receipts.clone(), history.1),
         );
         if result.is_err() {
             self.settle_failed_deferred_steering_transfer(dispatch)?;
@@ -2643,6 +2651,7 @@ impl RuntimeSessionService {
         history: (
             crate::runtime::control::RuntimeAgentTranscriptContext,
             Vec<crate::runtime::agent::RuntimeSteeringReceipt>,
+            Option<crate::runtime::agent::RuntimePreparedPromptContextInputs>,
         ),
     ) -> Result<RuntimeAgentPromptTurnStart> {
         self.ensure_provider_failure_pane_open(pane_id)?;
@@ -2651,7 +2660,7 @@ impl RuntimeSessionService {
                 "new agent turn paused for layout restore",
             ));
         }
-        let (history, receipts) = history;
+        let (history, receipts, context_inputs) = history;
         self.ensure_primary_agent_name(pane_id)?;
         let crate::runtime::control::RuntimeAgentPromptContext {
             history_source,
@@ -2675,17 +2684,28 @@ impl RuntimeSessionService {
                 "peer message receiver presentation outbox is at capacity",
             ));
         }
-        let fresh_context = self.apply_persisted_context_documents(pane_id, context)?;
+        let (fresh_context, prepared_objective) = match context_inputs {
+            Some(inputs) => (
+                Self::apply_prepared_context_documents(context, inputs.documents)?,
+                Some(inputs.objective),
+            ),
+            None => (
+                self.apply_persisted_context_documents(pane_id, context)?,
+                None,
+            ),
+        };
         self.reset_agent_peer_message_turns(&agent_id);
         let conversation_id = self
             .agent_shell_store()
             .get(pane_id)
             .map(|session| session.session_id.clone())
             .ok_or_else(|| MezError::invalid_state("agent turn conversation is unavailable"))?;
-        let Some(objective) = self.runtime_agent_effective_objective(
-            &conversation_id,
-            Self::runtime_agent_objective_from_prompt(prompt).as_deref(),
-        ) else {
+        let Some(objective) = prepared_objective.or_else(|| {
+            self.runtime_agent_effective_objective(
+                &conversation_id,
+                Self::runtime_agent_objective_from_prompt(prompt).as_deref(),
+            )
+        }) else {
             return Err(MezError::invalid_state(
                 "conversation objective metadata is unavailable",
             ));

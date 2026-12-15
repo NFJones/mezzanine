@@ -330,7 +330,10 @@ impl RuntimeIntegrationComponent {
 
     /// Replaces the optional project configuration root.
     pub(crate) fn set_config_root(&mut self, root: Option<PathBuf>) {
-        self.config_root = root;
+        if self.config_root != root {
+            self.prompt_policy_epoch.advance();
+            self.config_root = root;
+        }
     }
 
     /// Sets a fixture-local invitation timestamp without changing global time,

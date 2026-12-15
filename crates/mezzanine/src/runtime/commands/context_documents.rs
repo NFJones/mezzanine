@@ -32,6 +32,7 @@ impl RuntimeSessionService {
         match arguments.first().map(String::as_str) {
             Some("create") => {
                 let (scope, title, enabled) = parse_create_arguments(&arguments[1..], &project)?;
+                self.integration.prompt_policy_epoch.advance();
                 let document = store.create(
                     scope,
                     title,
@@ -73,6 +74,7 @@ impl RuntimeSessionService {
                 let id = required_single_id(&arguments, operation)?;
                 authorized_document(&store, id, &project)?;
                 let enabled = operation == "enable";
+                self.integration.prompt_policy_epoch.advance();
                 let updated = store
                     .set_enabled(id, enabled, current_unix_seconds().max(1))?
                     .ok_or_else(|| {
@@ -93,6 +95,7 @@ impl RuntimeSessionService {
             Some("delete") => {
                 let id = required_single_id(&arguments, "delete")?;
                 authorized_document(&store, id, &project)?;
+                self.integration.prompt_policy_epoch.advance();
                 let deleted = store.delete(id)?;
                 Ok(AgentShellCommandOutcome::Mutated {
                     command: "context-doc".to_string(),

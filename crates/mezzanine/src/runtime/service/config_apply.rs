@@ -215,6 +215,7 @@ pub(crate) struct RuntimePreparedPromptOverlay {
     source: RuntimePromptOverlayWork,
     prepared: Result<Option<PreparedProjectOverlay>>,
     resolved_sources: Vec<PathBuf>,
+    pending_trust: BTreeMap<PathBuf, Vec<PathBuf>>,
     observation: Option<RuntimePromptHistoryPolicyObservation>,
 }
 
@@ -298,6 +299,7 @@ impl RuntimePromptOverlayWork {
             source: self,
             prepared,
             resolved_sources,
+            pending_trust: BTreeMap::new(),
             observation: None,
         })
     }
@@ -345,6 +347,14 @@ impl RuntimePreparedPromptOverlay {
             }
             Ok(())
         })();
+        if let Ok(candidate) = &self.prepared {
+            let layers = candidate
+                .as_ref()
+                .map_or(self.source.installed.as_slice(), |config| {
+                    config.layers.as_slice()
+                });
+            self.pending_trust = collect_pending_overlay_trust(layers, self.source.trust.as_ref());
+        }
         self.observation = Some(RuntimePromptHistoryPolicyObservation {
             source: self.source.clone(),
             trust,
@@ -786,7 +796,10 @@ impl RuntimeSessionService {
             return Err(MezError::conflict("prompt overlay admission was refused"));
         }
         if let Some(config) = candidate {
-            self.install_prepared_project_overlay(config)?;
+            self.install_project_overlay_with_pending_trust(config, Some(&prepared.pending_trust))?;
+        }
+        if let Some(root) = prepared.pending_trust.keys().next() {
+            return Err(Self::deferred_prompt_trust_error(root));
         }
         Ok(prepared.resolved_sources)
     }
@@ -860,6 +873,14 @@ impl RuntimeSessionService {
         &mut self,
         prepared: PreparedProjectOverlay,
     ) -> Result<usize> {
+        self.install_project_overlay_with_pending_trust(prepared, None)
+    }
+
+    fn install_project_overlay_with_pending_trust(
+        &mut self,
+        prepared: PreparedProjectOverlay,
+        pending_trust: Option<&BTreeMap<PathBuf, Vec<PathBuf>>>,
+    ) -> Result<usize> {
         // A refused catalog freeze must not leave candidate layers looking
         // installed: a retry with identical bytes would skip applying them.
         let frozen_catalogs = self.freeze_unbound_agent_session_action_catalogs()?;
@@ -873,6 +894,7 @@ impl RuntimeSessionService {
             prepared.effective,
             prepared.structured,
             RuntimeConfigAffectedSubsystems::all(),
+            pending_trust,
         ) {
             Ok(report) => report,
             Err(error) => {
@@ -1119,6 +1141,7 @@ impl RuntimeSessionService {
             effective,
             structured,
             RuntimeConfigAffectedSubsystems::all(),
+            None,
         )
     }
 
@@ -1129,7 +1152,7 @@ impl RuntimeSessionService {
         affected: RuntimeConfigAffectedSubsystems,
     ) -> Result<RuntimeConfigApplyReport> {
         let frozen_catalogs = self.freeze_unbound_agent_session_action_catalogs()?;
-        match self.apply_prepared_runtime_config_unfrozen(effective, structured, affected) {
+        match self.apply_prepared_runtime_config_unfrozen(effective, structured, affected, None) {
             Ok(report) => Ok(report),
             Err(error) => {
                 self.rollback_unbound_agent_session_action_catalog_freeze(&frozen_catalogs)?;
@@ -1148,6 +1171,7 @@ impl RuntimeSessionService {
         effective: crate::config::EffectiveConfig,
         structured: serde_json::Value,
         affected: RuntimeConfigAffectedSubsystems,
+        pending_trust: Option<&BTreeMap<PathBuf, Vec<PathBuf>>>,
     ) -> Result<RuntimeConfigApplyReport> {
         let mut presentation_invalidation = None;
         let previous_frame_geometry = self.effective_frame_geometry();
@@ -1409,8 +1433,10 @@ impl RuntimeSessionService {
             self.integration.mcp_transports_mut().clear();
             *self.integration.mcp_registry_mut() = registry;
         }
-        let trust_prompts_announced =
-            self.append_project_trust_prompt_events_for_pending_layers()?;
+        let trust_prompts_announced = match pending_trust {
+            Some(requests) => self.append_prepared_project_trust_prompt_events(requests)?,
+            None => self.append_project_trust_prompt_events_for_pending_layers()?,
+        };
         let max_concurrent_agents = self.agent_scheduler().snapshot().max_concurrent_agents;
         let configured = self.integration.mcp_registry().list_servers().len();
         if let Some(reason) = presentation_invalidation {
@@ -1591,31 +1617,22 @@ impl RuntimeSessionService {
     pub(crate) fn append_project_trust_prompt_events_for_pending_layers(
         &mut self,
     ) -> Result<usize> {
-        let mut overlays_by_root: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
-        for layer in self.integration.config_layers() {
-            if layer.scope != ConfigScope::ProjectOverlay || layer.trusted {
-                continue;
-            }
-            let Some(path) = layer.path.as_ref() else {
-                continue;
-            };
-            let root = path
-                .parent()
-                .map(discover_project_root)
-                .unwrap_or_else(|| discover_project_root(path));
-            let pending = self
-                .project_trust_store()
-                .as_ref()
-                .and_then(|store| store.get(&root))
-                .map(|record| record.state == TrustDecision::Pending)
-                .unwrap_or(true);
-            if pending {
-                overlays_by_root.entry(root).or_default().push(path.clone());
-            }
-        }
+        let requests = collect_pending_overlay_trust(
+            self.integration.config_layers(),
+            self.project_trust_store(),
+        );
+        self.append_prepared_project_trust_prompt_events(&requests)
+    }
 
+    fn append_prepared_project_trust_prompt_events(
+        &mut self,
+        overlays_by_root: &BTreeMap<PathBuf, Vec<PathBuf>>,
+    ) -> Result<usize> {
         let mut announced = 0usize;
         for (root, overlays) in overlays_by_root {
+            if overlays.is_empty() {
+                continue;
+            }
             if !self
                 .integration
                 .mark_project_trust_root_announced(root.clone())
@@ -1640,6 +1657,32 @@ impl RuntimeSessionService {
         }
         Ok(announced)
     }
+}
+
+/// Discover pending requests from the exact layer and trust images selected for
+/// adoption. A synthetic pathless layer still blocks hooks, but has no file to announce.
+fn collect_pending_overlay_trust(
+    layers: &[ConfigLayer],
+    trust: Option<&crate::security::project::ProjectTrustStore>,
+) -> BTreeMap<PathBuf, Vec<PathBuf>> {
+    let mut requests = BTreeMap::<PathBuf, Vec<PathBuf>>::new();
+    for layer in layers {
+        if layer.scope != ConfigScope::ProjectOverlay || layer.trusted {
+            continue;
+        }
+        let root = layer.path.as_deref().map_or_else(
+            || PathBuf::from("."),
+            |path| discover_project_root(path.parent().unwrap_or(path)),
+        );
+        if trust
+            .and_then(|store| store.get(&root))
+            .is_none_or(|record| record.state == TrustDecision::Pending)
+        {
+            let files = requests.entry(root).or_default();
+            files.extend(layer.path.iter().cloned());
+        }
+    }
+    requests
 }
 
 #[cfg(test)]
