@@ -1445,9 +1445,9 @@ fn runtime_prompt_overlay_trust_reapply_uses_observed_notification_root() {
         .execute()
         .unwrap()
         .observe_for_adoption();
-    assert!(observation.admits_prompt());
+    assert!(!observation.admits_prompt());
     fs::remove_dir(root.join(".git")).unwrap();
-    let result = service.adopt_prompt_overlay("%1", Ok(observation), true);
+    let result = service.adopt_prompt_overlay("%1", Ok(observation), false);
     fs::remove_dir_all(&root).unwrap();
 
     let error = result.unwrap_err();

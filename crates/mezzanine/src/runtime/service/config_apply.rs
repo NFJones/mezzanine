@@ -344,7 +344,8 @@ impl RuntimePromptHistoryPolicyObservation {
 
     /// A policy change may be reconciled, but cannot admit the original prompt.
     pub(crate) fn admits_prompt(&self) -> bool {
-        self.overlays.is_ok()
+        !self.source.trust_apply_pending
+            && self.overlays.is_ok()
             && self.trust.as_ref().is_ok_and(|snapshot| {
                 snapshot
                     .as_ref()
