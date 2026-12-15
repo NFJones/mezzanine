@@ -783,7 +783,9 @@ impl AsyncRuntimeSessionActor {
                                     .and_then(|work| work.execute())
                                     .map(|prepared| prepared.observe_for_adoption());
                                 let receipt = claim.commit(
-                                    outcome.as_ref().is_ok_and(|prepared| prepared.admits_prompt()),
+                                    outcome
+                                        .as_ref()
+                                        .is_ok_and(|prepared| prepared.admits_prompt()),
                                 );
                                 let elapsed = u64::try_from(started.elapsed().as_millis())
                                     .unwrap_or(u64::MAX);
