@@ -14,6 +14,8 @@ use crate::security::project::{
 };
 use std::{collections::BTreeMap, path::PathBuf};
 
+use super::config_apply::PreparedPromptConfigInputs;
+
 /// Filesystem-qualified reconciliation inputs for the exact observed trust image.
 #[derive(Debug, Clone, Default)]
 pub(super) struct PreparedProjectTrustReconciliation {
@@ -68,39 +70,35 @@ impl RuntimeSessionService {
         &mut self,
         observation: Result<Option<ProjectTrustSnapshot>>,
         prepared: Option<PreparedProjectTrustReconciliation>,
-        authenticated_providers: Option<&[String]>,
+        inputs: Option<&PreparedPromptConfigInputs>,
     ) -> Result<bool> {
         let snapshot = match observation {
             Ok(Some(snapshot)) => snapshot,
             Ok(None) => {
-                self.retry_pending_project_trust_config(authenticated_providers)?;
+                self.retry_pending_project_trust_config(inputs)?;
                 return Ok(false);
             }
             Err(error) => {
-                self.fail_closed_project_trust_refresh(authenticated_providers);
+                self.fail_closed_project_trust_refresh(inputs);
                 return Err(error);
             }
         };
         if self.integration.project_trust_revision() == Some(&snapshot.revision) {
-            self.retry_pending_project_trust_config(authenticated_providers)?;
+            self.retry_pending_project_trust_config(inputs)?;
             return Ok(false);
         }
         let changed_layers =
             self.reconcile_project_trust_snapshot_with_observation(snapshot, prepared)?;
-        self.finish_project_trust_refresh(
-            changed_layers,
-            "external_project_trust_refresh",
-            authenticated_providers,
-        )
+        self.finish_project_trust_refresh(changed_layers, "external_project_trust_refresh", inputs)
     }
 
     fn finish_project_trust_refresh(
         &mut self,
         changed_layers: Option<Vec<String>>,
         event_source: &str,
-        authenticated_providers: Option<&[String]>,
+        inputs: Option<&PreparedPromptConfigInputs>,
     ) -> Result<bool> {
-        self.retry_pending_project_trust_config(authenticated_providers)?;
+        self.retry_pending_project_trust_config(inputs)?;
         let Some(changed_layers) = changed_layers else {
             return Ok(false);
         };
@@ -119,23 +117,23 @@ impl RuntimeSessionService {
     /// proceed. A successful trust read alone does not settle the config apply.
     fn retry_pending_project_trust_config(
         &mut self,
-        authenticated_providers: Option<&[String]>,
+        inputs: Option<&PreparedPromptConfigInputs>,
     ) -> Result<()> {
         if self.integration.project_trust_config_apply_pending {
-            self.apply_project_trust_config_with_provider_ids(authenticated_providers)?;
+            self.apply_project_trust_config_with_inputs(inputs)?;
         }
         Ok(())
     }
 
     pub(crate) fn apply_project_trust_config(&mut self) -> Result<super::RuntimeConfigApplyReport> {
-        self.apply_project_trust_config_with_provider_ids(None)
+        self.apply_project_trust_config_with_inputs(None)
     }
 
-    fn apply_project_trust_config_with_provider_ids(
+    fn apply_project_trust_config_with_inputs(
         &mut self,
-        authenticated_providers: Option<&[String]>,
+        inputs: Option<&PreparedPromptConfigInputs>,
     ) -> Result<super::RuntimeConfigApplyReport> {
-        let report = self.apply_runtime_config_layers_with_provider_ids(authenticated_providers)?;
+        let report = self.apply_runtime_config_layers_with_inputs(inputs)?;
         self.integration.project_trust_config_apply_pending = false;
         Ok(report)
     }
@@ -198,7 +196,7 @@ impl RuntimeSessionService {
     }
 
     /// Removes stale authority immediately after a persisted reload failure.
-    fn fail_closed_project_trust_refresh(&mut self, authenticated_providers: Option<&[String]>) {
+    fn fail_closed_project_trust_refresh(&mut self, inputs: Option<&PreparedPromptConfigInputs>) {
         let had_state = self
             .integration
             .project_trust_store()
@@ -210,7 +208,7 @@ impl RuntimeSessionService {
         let changed_layers = self.apply_project_overlay_trust(|_| false);
         if had_state || !changed_layers.is_empty() {
             self.session.advance_config_generation();
-            let _ = self.apply_project_trust_config_with_provider_ids(authenticated_providers);
+            let _ = self.apply_project_trust_config_with_inputs(inputs);
         }
     }
 

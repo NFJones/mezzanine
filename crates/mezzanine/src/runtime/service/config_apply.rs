@@ -234,7 +234,14 @@ pub(crate) struct RuntimePromptHistoryPolicyObservation {
     trust: Result<Option<crate::security::project::ProjectTrustSnapshot>>,
     reconciliation: super::trust_refresh::PreparedProjectTrustReconciliation,
     overlays: Result<()>,
+    installed_inputs: PreparedPromptConfigInputs,
+}
+
+/// External inputs needed when reapplying or restoring the installed layers.
+#[derive(Debug, Clone, Default)]
+pub(super) struct PreparedPromptConfigInputs {
     authenticated_providers: Vec<String>,
+    pending_trust: BTreeMap<PathBuf, Vec<PathBuf>>,
 }
 
 impl RuntimePromptHistoryPolicyObservation {
@@ -244,17 +251,13 @@ impl RuntimePromptHistoryPolicyObservation {
         overlays: Result<()>,
         install_candidate: bool,
     ) -> Self {
-        let authenticated_providers = if install_candidate
+        let needs_apply_inputs = install_candidate
             || source.trust_apply_pending
             || match &trust {
                 Ok(Some(snapshot)) => Some(&snapshot.store) != source.trust.as_ref(),
                 Ok(None) => false,
                 Err(_) => true,
-            } {
-            read_authenticated_provider_ids(source.auth_store.as_deref())
-        } else {
-            Vec::new()
-        };
+            };
         // Reconcile only the captured installed image, not an unpublished candidate.
         let reconciliation = match &trust {
             Ok(Some(snapshot)) if Some(&snapshot.store) != source.trust.as_ref() => {
@@ -279,12 +282,42 @@ impl RuntimePromptHistoryPolicyObservation {
             }
             _ => Default::default(),
         };
+        let installed_inputs = if needs_apply_inputs {
+            let observed_trust = match &trust {
+                Ok(Some(snapshot)) => Some(&snapshot.store),
+                Ok(None) => source.trust.as_ref(),
+                Err(_) => None,
+            };
+            let semantic_change = observed_trust != source.trust.as_ref();
+            let pending_trust =
+                collect_pending_overlay_trust_with(&source.installed, observed_trust, |layer| {
+                    match &layer.path {
+                        // Reconciliation doesn't rewrite synthetic, pathless layers.
+                        None => layer.trusted,
+                        Some(_) if trust.is_err() => false,
+                        Some(path) if semantic_change => reconciliation
+                            .layer_trust
+                            .get(path)
+                            .copied()
+                            .unwrap_or(false),
+                        Some(_) => layer.trusted,
+                    }
+                });
+            PreparedPromptConfigInputs {
+                authenticated_providers: read_authenticated_provider_ids(
+                    source.auth_store.as_deref(),
+                ),
+                pending_trust,
+            }
+        } else {
+            PreparedPromptConfigInputs::default()
+        };
         Self {
             source,
             trust,
             reconciliation,
             overlays,
-            authenticated_providers,
+            installed_inputs,
         }
     }
 
@@ -812,7 +845,7 @@ impl RuntimeSessionService {
         self.apply_observed_project_trust(
             observation.trust,
             Some(observation.reconciliation),
-            Some(&observation.authenticated_providers),
+            Some(&observation.installed_inputs),
         )?;
         if self.session.config_generation != generation {
             return Err(MezError::conflict(
@@ -865,7 +898,7 @@ impl RuntimeSessionService {
         self.apply_observed_project_trust(
             observation.trust,
             Some(observation.reconciliation),
-            Some(&observation.authenticated_providers),
+            Some(&observation.installed_inputs),
         )?;
         let candidate = prepared.prepared?;
         if self.session.config_generation != prepared.source.generation {
@@ -879,7 +912,7 @@ impl RuntimeSessionService {
             self.install_project_overlay_with_pending_trust(
                 config,
                 Some(&prepared.pending_trust),
-                Some(&observation.authenticated_providers),
+                Some(&observation.installed_inputs),
             )?;
         }
         if let Some(root) = prepared.pending_trust.keys().next() {
@@ -964,7 +997,7 @@ impl RuntimeSessionService {
         &mut self,
         prepared: PreparedProjectOverlay,
         pending_trust: Option<&BTreeMap<PathBuf, Vec<PathBuf>>>,
-        authenticated_providers: Option<&[String]>,
+        installed_inputs: Option<&PreparedPromptConfigInputs>,
     ) -> Result<usize> {
         // A refused catalog freeze must not leave candidate layers looking
         // installed: a retry with identical bytes would skip applying them.
@@ -980,15 +1013,14 @@ impl RuntimeSessionService {
             prepared.structured,
             RuntimeConfigAffectedSubsystems::all(),
             pending_trust,
-            authenticated_providers,
+            installed_inputs.map(|inputs| inputs.authenticated_providers.as_slice()),
         ) {
             Ok(report) => report,
             Err(error) => {
                 self.integration.swap_config_layer_snapshot(previous);
                 let catalogs =
                     self.rollback_unbound_agent_session_action_catalog_freeze(&frozen_catalogs);
-                let runtime =
-                    self.restore_runtime_config_layers_with_provider_ids(authenticated_providers);
+                let runtime = self.restore_runtime_config_layers_with_inputs(installed_inputs);
                 catalogs?;
                 runtime?;
                 return Err(error);
@@ -1205,20 +1237,20 @@ impl RuntimeSessionService {
     /// the owning module so callers receive typed results instead of relying
     /// on duplicated control-flow logic.
     pub fn apply_runtime_config_layers(&mut self) -> Result<RuntimeConfigApplyReport> {
-        self.apply_runtime_config_layers_with_provider_ids(None)
+        self.apply_runtime_config_layers_with_inputs(None)
     }
 
-    pub(super) fn apply_runtime_config_layers_with_provider_ids(
+    pub(super) fn apply_runtime_config_layers_with_inputs(
         &mut self,
-        authenticated_providers: Option<&[String]>,
+        inputs: Option<&PreparedPromptConfigInputs>,
     ) -> Result<RuntimeConfigApplyReport> {
         let effective = compose_effective_config(self.integration.config_layers())?;
         let structured = runtime_effective_config_value(self.integration.config_layers())?;
-        self.apply_prepared_runtime_config_with_provider_ids(
+        self.apply_prepared_runtime_config_with_inputs(
             effective,
             structured,
             RuntimeConfigAffectedSubsystems::all(),
-            authenticated_providers,
+            inputs,
         )
     }
 
@@ -1230,12 +1262,12 @@ impl RuntimeSessionService {
     pub(crate) fn restore_runtime_config_layers_without_catalog_freeze(
         &mut self,
     ) -> Result<RuntimeConfigApplyReport> {
-        self.restore_runtime_config_layers_with_provider_ids(None)
+        self.restore_runtime_config_layers_with_inputs(None)
     }
 
-    fn restore_runtime_config_layers_with_provider_ids(
+    fn restore_runtime_config_layers_with_inputs(
         &mut self,
-        authenticated_providers: Option<&[String]>,
+        inputs: Option<&PreparedPromptConfigInputs>,
     ) -> Result<RuntimeConfigApplyReport> {
         let effective = compose_effective_config(self.integration.config_layers())?;
         let structured = runtime_effective_config_value(self.integration.config_layers())?;
@@ -1243,8 +1275,8 @@ impl RuntimeSessionService {
             effective,
             structured,
             RuntimeConfigAffectedSubsystems::all(),
-            None,
-            authenticated_providers,
+            inputs.map(|inputs| &inputs.pending_trust),
+            inputs.map(|inputs| inputs.authenticated_providers.as_slice()),
         )
     }
 
@@ -1254,23 +1286,23 @@ impl RuntimeSessionService {
         structured: serde_json::Value,
         affected: RuntimeConfigAffectedSubsystems,
     ) -> Result<RuntimeConfigApplyReport> {
-        self.apply_prepared_runtime_config_with_provider_ids(effective, structured, affected, None)
+        self.apply_prepared_runtime_config_with_inputs(effective, structured, affected, None)
     }
 
-    fn apply_prepared_runtime_config_with_provider_ids(
+    fn apply_prepared_runtime_config_with_inputs(
         &mut self,
         effective: crate::config::EffectiveConfig,
         structured: serde_json::Value,
         affected: RuntimeConfigAffectedSubsystems,
-        authenticated_providers: Option<&[String]>,
+        inputs: Option<&PreparedPromptConfigInputs>,
     ) -> Result<RuntimeConfigApplyReport> {
         let frozen_catalogs = self.freeze_unbound_agent_session_action_catalogs()?;
         match self.apply_prepared_runtime_config_unfrozen(
             effective,
             structured,
             affected,
-            None,
-            authenticated_providers,
+            inputs.map(|inputs| &inputs.pending_trust),
+            inputs.map(|inputs| inputs.authenticated_providers.as_slice()),
         ) {
             Ok(report) => Ok(report),
             Err(error) => {
@@ -1792,9 +1824,17 @@ fn collect_pending_overlay_trust(
     layers: &[ConfigLayer],
     trust: Option<&crate::security::project::ProjectTrustStore>,
 ) -> BTreeMap<PathBuf, Vec<PathBuf>> {
+    collect_pending_overlay_trust_with(layers, trust, |layer| layer.trusted)
+}
+
+fn collect_pending_overlay_trust_with(
+    layers: &[ConfigLayer],
+    trust: Option<&crate::security::project::ProjectTrustStore>,
+    is_trusted: impl Fn(&ConfigLayer) -> bool,
+) -> BTreeMap<PathBuf, Vec<PathBuf>> {
     let mut requests = BTreeMap::<PathBuf, Vec<PathBuf>>::new();
     for layer in layers {
-        if layer.scope != ConfigScope::ProjectOverlay || layer.trusted {
+        if layer.scope != ConfigScope::ProjectOverlay || is_trusted(layer) {
             continue;
         }
         let root = layer.path.as_deref().map_or_else(

@@ -1205,6 +1205,72 @@ fn runtime_prompt_overlay_uses_observed_provider_metadata() {
     }
 }
 
+/// Trust reapply announces the root selected on the worker, even if the
+/// repository marker goes away after the observation cutoff.
+#[test]
+fn runtime_prompt_overlay_trust_reapply_uses_observed_notification_root() {
+    let mut service = test_runtime_service();
+    service
+        .attach_primary("primary", true, Size::new(100, 40).unwrap(), 120)
+        .unwrap();
+    let root = temp_root("prompt-trust-reapply-notification");
+    fs::create_dir(root.join(".git")).unwrap();
+    let overlay_dir = root.join(".mezzanine");
+    fs::create_dir(&overlay_dir).unwrap();
+    let overlay = overlay_dir.join("config.toml");
+    let text = format!(
+        "version = {}\n[history]\nlines = 7\n",
+        crate::config::CURRENT_CONFIG_SCHEMA_VERSION
+    );
+    fs::write(&overlay, &text).unwrap();
+    let trust_path = root.join("trust.tsv");
+    let mut trust = ProjectTrustStore::default();
+    trust
+        .decide(root.clone(), TrustDecision::Trusted, None)
+        .unwrap();
+    trust.save_to_file(&trust_path).unwrap();
+    service.set_project_trust_store(trust, Some(trust_path.clone()));
+    service.set_pane_current_working_directory("%1".to_string(), root.clone());
+    service
+        .replace_config_layers(vec![ConfigLayer {
+            name: "project".into(),
+            path: Some(overlay),
+            format: ConfigFormat::Toml,
+            scope: ConfigScope::ProjectOverlay,
+            trusted: true,
+            text,
+        }])
+        .unwrap();
+    assert_eq!(service.terminal_history_limit(), 7);
+
+    let work = service.capture_prompt_overlay_work("%1").execute().unwrap();
+    ProjectTrustStore::default()
+        .save_to_file(&trust_path)
+        .unwrap();
+    let observation = work.observe_for_adoption();
+    assert!(!observation.admits_prompt());
+    fs::remove_dir(root.join(".git")).unwrap();
+    let result = service.adopt_prompt_overlay("%1", Ok(observation), false);
+    fs::remove_dir_all(&root).unwrap();
+
+    assert!(result.is_err());
+    assert_ne!(service.terminal_history_limit(), 7);
+    let observed_root = format!(
+        r#""project_root":"{}""#,
+        json_escape(&root.to_string_lossy())
+    );
+    assert!(
+        service
+            .event_log()
+            .unwrap()
+            .replay_for(&EventAudience::AllPrimaries)
+            .iter()
+            .any(|event| event.kind == EventKind::ConfigChanged
+                && event.payload.contains(r#""state":"pending""#)
+                && event.payload.contains(&observed_root))
+    );
+}
+
 /// A failed read of the newly selected overlay must not remove the previous
 /// layer from the configuration that is still installed.
 #[test]
