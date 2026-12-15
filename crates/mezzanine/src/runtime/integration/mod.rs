@@ -723,6 +723,9 @@ impl RuntimeIntegrationComponent {
 
     /// Replaces the optional provider credential store.
     pub(crate) fn set_auth_store(&mut self, store: Option<AuthStore>) {
+        if store.is_some() || self.credentials.auth_store().is_some() {
+            self.prompt_policy_epoch.advance();
+        }
         self.credentials.set_auth_store(store);
     }
 
