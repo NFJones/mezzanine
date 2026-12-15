@@ -475,7 +475,12 @@ impl RuntimeSessionService {
             )));
         }
         if let Some(cwd) = dispatch.working_directory.as_deref() {
-            return Ok(self.check_prompt_overlay_is_current(cwd).err());
+            return Ok(self
+                .check_prompt_overlay_sources_are_current(
+                    cwd,
+                    dispatch.resolved_overlay_sources.as_deref(),
+                )
+                .err());
         }
         Ok(None)
     }

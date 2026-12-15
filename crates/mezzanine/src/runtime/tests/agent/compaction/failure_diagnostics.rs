@@ -988,7 +988,7 @@ fn retained_steering_does_not_offer_mixed_submission() {
 #[tokio::test(flavor = "current_thread")]
 async fn retained_steering_browser_resume_starts_the_history_worker() {
     Box::pin(qualify_browser_resume(
-        false, false, false, false, false, false,
+        false, false, false, false, false, false, false,
     ))
     .await;
 }
@@ -997,7 +997,7 @@ async fn retained_steering_browser_resume_starts_the_history_worker() {
 #[tokio::test(flavor = "current_thread")]
 async fn retained_steering_browser_resume_waits_for_blocking_hook() {
     Box::pin(qualify_browser_resume(
-        true, false, false, false, false, false,
+        true, false, false, false, false, false, false,
     ))
     .await;
 }
@@ -1007,7 +1007,7 @@ async fn retained_steering_browser_resume_waits_for_blocking_hook() {
 #[tokio::test(flavor = "current_thread")]
 async fn retained_steering_browser_resume_after_overlay_repair() {
     Box::pin(qualify_browser_resume(
-        true, false, false, false, true, false,
+        true, false, false, false, true, false, false,
     ))
     .await;
 }
@@ -1016,7 +1016,7 @@ async fn retained_steering_browser_resume_after_overlay_repair() {
 #[tokio::test(flavor = "current_thread")]
 async fn retained_steering_browser_pause_revokes_held_hook() {
     Box::pin(qualify_browser_resume(
-        true, true, false, false, false, false,
+        true, true, false, false, false, false, false,
     ))
     .await;
 }
@@ -1025,7 +1025,7 @@ async fn retained_steering_browser_pause_revokes_held_hook() {
 #[tokio::test(flavor = "current_thread")]
 async fn retained_steering_browser_pause_revokes_granted_hook() {
     Box::pin(qualify_browser_resume(
-        true, true, true, false, false, false,
+        true, true, true, false, false, false, false,
     ))
     .await;
 }
@@ -1034,7 +1034,7 @@ async fn retained_steering_browser_pause_revokes_granted_hook() {
 #[tokio::test(flavor = "current_thread")]
 async fn retained_steering_browser_retires_dropped_grant() {
     Box::pin(qualify_browser_resume(
-        true, false, true, true, false, false,
+        true, false, true, true, false, false, false,
     ))
     .await;
 }
@@ -1043,7 +1043,16 @@ async fn retained_steering_browser_retires_dropped_grant() {
 #[tokio::test(flavor = "current_thread")]
 async fn retained_steering_held_hook_keeps_audit_launch_refusal() {
     Box::pin(qualify_browser_resume(
-        true, false, false, false, false, true,
+        true, false, false, false, false, true, false,
+    ))
+    .await;
+}
+
+/// A later history refusal is too late to prevent the original hook launch.
+#[tokio::test(flavor = "current_thread")]
+async fn retained_steering_held_hook_refuses_retargeted_overlay() {
+    Box::pin(qualify_browser_resume(
+        true, false, false, false, false, false, true,
     ))
     .await;
 }
@@ -1055,6 +1064,7 @@ async fn qualify_browser_resume(
     drop_after_grant: bool,
     repair_overlay: bool,
     revoke_audit: bool,
+    retarget_overlay: bool,
 ) {
     use crate::host::async_runtime::{
         AsyncRuntimeSessionActor, AsyncRuntimeSideEffectServiceConfig,
@@ -1129,6 +1139,30 @@ async fn qualify_browser_resume(
         }
         service.replace_config_layers(layers).unwrap();
     }
+    let overlay_alias = retarget_overlay.then(|| {
+        use crate::security::project::{ProjectTrustStore, TrustDecision};
+
+        let project = store.root().join("browser-overlay-alias");
+        let directory = project.join(".mezzanine");
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        std::fs::create_dir_all(&directory).unwrap();
+        let text = format!(
+            "version = {}\n[history]\nlines = 700\n",
+            crate::config::CURRENT_CONFIG_SCHEMA_VERSION
+        );
+        for name in ["first.toml", "second.toml"] {
+            std::fs::write(directory.join(name), &text).unwrap();
+        }
+        let alias = directory.join("config.toml");
+        std::os::unix::fs::symlink("first.toml", &alias).unwrap();
+        let mut trust = ProjectTrustStore::default();
+        trust
+            .decide_with_client(project.clone(), TrustDecision::Trusted, None, None)
+            .unwrap();
+        service.set_project_trust_store(trust, None);
+        service.set_pane_current_working_directory("%1", project);
+        alias
+    });
     service
         .execute_attached_display_command(&primary, "list-agents")
         .unwrap();
@@ -1225,6 +1259,10 @@ async fn qualify_browser_resume(
                 if pause_again {
                     send(b"p").await;
                 }
+                if let Some(alias) = &overlay_alias {
+                    std::fs::remove_file(alias).unwrap();
+                    std::os::unix::fs::symlink("second.toml", alias).unwrap();
+                }
                 if let Some(revoked) = &revoked {
                     use crate::control::{
                         ControlConnectionState, decode_control_frame, encode_control_body,
@@ -1261,7 +1299,7 @@ async fn qualify_browser_resume(
             None
         };
         let observed = tokio::time::timeout(
-            if pause_again || drop_after_grant || revoke_audit {
+            if pause_again || drop_after_grant || revoke_audit || retarget_overlay {
                 Duration::from_millis(20)
             } else {
                 Duration::from_secs(5)
@@ -1309,7 +1347,7 @@ async fn qualify_browser_resume(
         assert!(before_release.unwrap().is_empty());
         return;
     }
-    if pause_again || drop_after_grant {
+    if pause_again || drop_after_grant || retarget_overlay {
         assert_eq!(exit.service.agent_is_human_paused("%1"), pause_again);
         let report = hook_report.unwrap().unwrap();
         assert_eq!(report.drained, u64::from(!drop_after_grant));

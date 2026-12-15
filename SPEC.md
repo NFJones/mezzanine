@@ -16373,6 +16373,8 @@ The baseline command capabilities are:
   including steering history resumed after Stop. Compaction MUST NOT silently
   invalidate an accepted prompt merely because no ordinary turn exists yet.
   A failed compactor MUST settle independently of retained steering admission.
+  Adapter-backed retained steering MUST use the bounded overlay worker before
+  entering submit hooks, preserving the exact ordered occurrences and owner.
   Pending project trust or a pane-local overlay refusal before submit hooks
   run MUST preserve the original steering owner without scheduling a retry.
   Resume MUST NOT release a trust-held batch merely because trust changed
@@ -16387,8 +16389,8 @@ The baseline command capabilities are:
   A retained batch admitted as one prompt MUST have one attached submitting
   primary. A detached or mixed-client batch MUST NOT be issued under a
   replacement or partial owner. Pause after reservation MUST invalidate the
-  exact retained submission so a late history read cannot publish a turn
-  after Resume. Unconsumed receipts remain NotSent evidence.
+  exact retained submission so late overlay or history work cannot enter hooks
+  or publish a turn after Resume. Unconsumed receipts remain NotSent evidence.
   A terminal submit-hook refusal MUST preserve bounded NotSent evidence and
   MUST NOT requeue the input or replay earlier hooks. While an adapter-backed
   blocking submit hook is pending, its continuation MUST retain the original

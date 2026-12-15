@@ -1193,13 +1193,9 @@ impl RuntimeSessionService {
         Ok(())
     }
 
-    /// Qualifies the installed layer image again after the history worker ran.
+    /// Qualifies the installed layer image at a retained hook boundary.
     /// This is observation only: a changed layer requires a new prompt admission
     /// so the new configuration and its hooks can be applied in order.
-    pub(in crate::runtime) fn check_prompt_overlay_is_current(&self, cwd: &Path) -> Result<()> {
-        self.check_prompt_overlay_sources_are_current(cwd, None)
-    }
-
     pub(in crate::runtime) fn check_prompt_overlay_sources_are_current(
         &self,
         cwd: &Path,
