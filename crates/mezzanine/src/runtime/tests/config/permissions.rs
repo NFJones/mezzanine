@@ -1146,6 +1146,65 @@ fn runtime_unknown_project_trust_method_uses_generic_method_not_found() {
     assert!(!response.contains("project trust method"), "{response}");
 }
 
+/// Deferred configuration consumes the worker's provider list, but only for
+/// the original installed store. Neither a second read nor matching paths
+/// can substitute for that observation.
+#[test]
+fn runtime_prompt_overlay_uses_observed_provider_metadata() {
+    use crate::security::auth::{AuthMetadata, AuthPaths, AuthStore};
+    use crate::security::project::{ProjectTrustStore, TrustDecision};
+
+    for replace_store in [false, true] {
+        let mut service = test_runtime_service();
+        let root = temp_root("prompt-overlay-provider-metadata");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join(".mezzanine")).unwrap();
+        fs::write(
+            root.join(".mezzanine/config.toml"),
+            format!(
+                "version = {}\n[history]\nlines = 7\n",
+                crate::config::CURRENT_CONFIG_SCHEMA_VERSION
+            ),
+        )
+        .unwrap();
+        let mut trust = ProjectTrustStore::default();
+        trust
+            .decide(root.clone(), TrustDecision::Trusted, None)
+            .unwrap();
+        service.set_project_trust_store(trust, None);
+        service.set_pane_current_working_directory("%1".to_string(), root.clone());
+        let auth_root = root.join("user");
+        let auth = AuthStore::new(AuthPaths::under_config_root(&auth_root));
+        let metadata = auth
+            .write_metadata(&AuthMetadata::new("anthropic", "default"))
+            .unwrap();
+        service.set_auth_store(auth);
+        let before = service.config_layers().to_vec();
+        let observation = service
+            .capture_prompt_overlay_work("%1")
+            .execute()
+            .unwrap()
+            .observe_for_adoption();
+        assert!(observation.admits_prompt());
+
+        fs::remove_file(metadata).unwrap();
+        if replace_store {
+            service.set_auth_store(AuthStore::new(AuthPaths::under_config_root(&auth_root)));
+        }
+        let result = service.adopt_prompt_overlay("%1", Ok(observation), true);
+        fs::remove_dir_all(root).unwrap();
+
+        if replace_store {
+            assert!(result.is_err());
+            assert_eq!(service.config_layers(), before);
+        } else {
+            result.unwrap();
+            assert_ne!(service.config_layers(), before);
+            assert!(service.provider_registry().provider("anthropic").is_some());
+        }
+    }
+}
+
 /// A failed read of the newly selected overlay must not remove the previous
 /// layer from the configuration that is still installed.
 #[test]

@@ -716,6 +716,11 @@ impl RuntimeIntegrationComponent {
         self.credentials.auth_store()
     }
 
+    /// Identifies the installed credential store, including same-path replacements.
+    pub(crate) fn auth_store_binding(&self) -> Option<&std::sync::Arc<AuthStore>> {
+        self.credentials.auth_store_binding()
+    }
+
     /// Replaces the optional provider credential store.
     pub(crate) fn set_auth_store(&mut self, store: Option<AuthStore>) {
         self.credentials.set_auth_store(store);

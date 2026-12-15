@@ -59,7 +59,7 @@ impl RuntimeSessionService {
     /// update the retained revision without invalidating runtime caches.
     pub(crate) fn refresh_project_trust_store_from_disk_if_changed(&mut self) -> Result<bool> {
         let observation = observe_project_trust(self.integration.project_trust_database_path());
-        self.apply_observed_project_trust(observation, None)
+        self.apply_observed_project_trust(observation, None, None)
     }
 
     /// Applies an observation from the current trust owner without reading the
@@ -68,33 +68,39 @@ impl RuntimeSessionService {
         &mut self,
         observation: Result<Option<ProjectTrustSnapshot>>,
         prepared: Option<PreparedProjectTrustReconciliation>,
+        authenticated_providers: Option<&[String]>,
     ) -> Result<bool> {
         let snapshot = match observation {
             Ok(Some(snapshot)) => snapshot,
             Ok(None) => {
-                self.retry_pending_project_trust_config()?;
+                self.retry_pending_project_trust_config(authenticated_providers)?;
                 return Ok(false);
             }
             Err(error) => {
-                self.fail_closed_project_trust_refresh();
+                self.fail_closed_project_trust_refresh(authenticated_providers);
                 return Err(error);
             }
         };
         if self.integration.project_trust_revision() == Some(&snapshot.revision) {
-            self.retry_pending_project_trust_config()?;
+            self.retry_pending_project_trust_config(authenticated_providers)?;
             return Ok(false);
         }
         let changed_layers =
             self.reconcile_project_trust_snapshot_with_observation(snapshot, prepared)?;
-        self.finish_project_trust_refresh(changed_layers, "external_project_trust_refresh")
+        self.finish_project_trust_refresh(
+            changed_layers,
+            "external_project_trust_refresh",
+            authenticated_providers,
+        )
     }
 
     fn finish_project_trust_refresh(
         &mut self,
         changed_layers: Option<Vec<String>>,
         event_source: &str,
+        authenticated_providers: Option<&[String]>,
     ) -> Result<bool> {
-        self.retry_pending_project_trust_config()?;
+        self.retry_pending_project_trust_config(authenticated_providers)?;
         let Some(changed_layers) = changed_layers else {
             return Ok(false);
         };
@@ -111,15 +117,25 @@ impl RuntimeSessionService {
 
     /// Reconcile the effective policy before a trust-sensitive caller can
     /// proceed. A successful trust read alone does not settle the config apply.
-    fn retry_pending_project_trust_config(&mut self) -> Result<()> {
+    fn retry_pending_project_trust_config(
+        &mut self,
+        authenticated_providers: Option<&[String]>,
+    ) -> Result<()> {
         if self.integration.project_trust_config_apply_pending {
-            self.apply_project_trust_config()?;
+            self.apply_project_trust_config_with_provider_ids(authenticated_providers)?;
         }
         Ok(())
     }
 
     pub(crate) fn apply_project_trust_config(&mut self) -> Result<super::RuntimeConfigApplyReport> {
-        let report = self.apply_runtime_config_layers()?;
+        self.apply_project_trust_config_with_provider_ids(None)
+    }
+
+    fn apply_project_trust_config_with_provider_ids(
+        &mut self,
+        authenticated_providers: Option<&[String]>,
+    ) -> Result<super::RuntimeConfigApplyReport> {
+        let report = self.apply_runtime_config_layers_with_provider_ids(authenticated_providers)?;
         self.integration.project_trust_config_apply_pending = false;
         Ok(report)
     }
@@ -182,7 +198,7 @@ impl RuntimeSessionService {
     }
 
     /// Removes stale authority immediately after a persisted reload failure.
-    fn fail_closed_project_trust_refresh(&mut self) {
+    fn fail_closed_project_trust_refresh(&mut self, authenticated_providers: Option<&[String]>) {
         let had_state = self
             .integration
             .project_trust_store()
@@ -194,7 +210,7 @@ impl RuntimeSessionService {
         let changed_layers = self.apply_project_overlay_trust(|_| false);
         if had_state || !changed_layers.is_empty() {
             self.session.advance_config_generation();
-            let _ = self.apply_project_trust_config();
+            let _ = self.apply_project_trust_config_with_provider_ids(authenticated_providers);
         }
     }
 
