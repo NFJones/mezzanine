@@ -389,10 +389,14 @@ async fn assert_required_audit_reload_preserves_older_write(lose_predecessor: bo
             .await
             .unwrap();
             let bytes_at_reply = std::fs::read_to_string(&restored);
-            (response, bytes_at_reply)
+            let original_at_reply = std::fs::read_to_string(&original);
+            (response, bytes_at_reply, original_at_reply)
         };
         let mut restore = Box::pin(restore);
-        let ((restore, bytes_at_reply), report) = if let Some((observation, drained)) = predecessor
+        let ((restore, bytes_at_reply, original_at_reply), report) = if let Some((
+            observation,
+            drained,
+        )) = predecessor
         {
             // The restore has entered the queue, but the older batch still
             // owns its original offer. Drop it without any subsequent ingress.
@@ -435,6 +439,7 @@ async fn assert_required_audit_reload_preserves_older_write(lose_predecessor: bo
             reload,
             restore,
             bytes_at_reply,
+            original_at_reply,
             original_was_deferred,
             report,
             lifecycle,
@@ -448,8 +453,18 @@ async fn assert_required_audit_reload_preserves_older_write(lose_predecessor: bo
     let replacement_exists = replacement.exists();
     std::fs::remove_dir_all(root).unwrap();
 
-    let ((reload, restore, bytes_at_reply, original_was_deferred, report, lifecycle), exit) =
-        completed.unwrap();
+    let (
+        (
+            reload,
+            restore,
+            bytes_at_reply,
+            original_at_reply,
+            original_was_deferred,
+            report,
+            lifecycle,
+        ),
+        exit,
+    ) = completed.unwrap();
     let (body, _) = decode_control_frame(&reload.output, 4096).unwrap();
     let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(reply["id"], "reload");
@@ -467,6 +482,7 @@ async fn assert_required_audit_reload_preserves_older_write(lose_predecessor: bo
         );
         assert!(bytes.is_err());
         assert!(bytes_at_reply.is_err());
+        assert!(original_at_reply.is_err());
         assert_eq!(exit.service.config_layers()[0].text, revoked);
         assert_eq!(lifecycle.unwrap(), RuntimeLifecycleState::Running);
         assert!(!replacement_exists);
@@ -485,9 +501,10 @@ async fn assert_required_audit_reload_preserves_older_write(lose_predecessor: bo
     assert_eq!(report.audit_batches, 2);
     let restored_record: serde_json::Value =
         serde_json::from_str(&bytes_at_reply.unwrap()).unwrap();
+    assert_eq!(restored_record["event_type"], "configuration");
     assert_eq!(restored_record["action"], "reload");
     assert_eq!(restored_record["outcome"], "started");
-    let bytes = bytes.unwrap();
+    let bytes = original_at_reply.unwrap();
     let rows = bytes
         .lines()
         .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
