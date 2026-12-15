@@ -1376,6 +1376,12 @@ fn ordinary_mcp_archive_stops_automatic_retries_after_exhaustion() {
     run_mcp_receipt_case(false, McpAppendFault::Persistent);
 }
 
+/// The first, storage-proven overlap refusal is local to the original archive.
+#[test]
+fn ordinary_mcp_refused_archive_does_not_stall_independent_append() {
+    run_mcp_receipt_case(false, McpAppendFault::ReceiptOverlap);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum McpAppendFault {
     None,
@@ -1383,6 +1389,7 @@ enum McpAppendFault {
     AfterFirstRow,
     ReopenBeforeWrite,
     Persistent,
+    ReceiptOverlap,
 }
 
 fn run_mcp_receipt_case(rebind: bool, fault: McpAppendFault) {
@@ -1402,6 +1409,117 @@ fn heap_pinned_mcp_receipt_case(
     Box::pin(mcp_receipt_case(rebind, fault))
 }
 
+async fn restart_mcp_archive_session(
+    session: mez_mux::session::Session,
+    root: &std::path::Path,
+    pane: &str,
+    conversation: &str,
+) {
+    use crate::config::{ConfigFormat, ConfigLayer, ConfigScope};
+    use crate::host::session::{
+        SessionFactory, SessionFactoryRequest, SessionRuntimeConfig, SessionRuntimeStartup,
+        SessionSocketPublication,
+    };
+    use std::time::Duration;
+
+    let runtime = SessionFactory::create(SessionFactoryRequest {
+        session,
+        owner_uid: crate::runtime::current_effective_uid(),
+        created_at_unix_seconds: 100,
+        config: SessionRuntimeConfig {
+            root: root.to_owned(),
+            layers: vec![ConfigLayer {
+                name: "mcp-restart-fixture".into(),
+                path: None,
+                format: ConfigFormat::Toml,
+                scope: ConfigScope::Primary,
+                trusted: true,
+                text: "[agents]\nshell_mode = \"pane\"\n".into(),
+            }],
+        },
+        sockets: SessionSocketPublication {
+            control_path: root.join("restart.sock"),
+            publish_control: false,
+            message_path: None,
+            event_path: None,
+            publish_registry: false,
+        },
+        limits: Default::default(),
+        startup: SessionRuntimeStartup::Initial {
+            explicit_command: Some("cat >/dev/null".into()),
+            start_directory: Some(root.to_owned()),
+            environment: None,
+        },
+    })
+    .await
+    .expect("replacement session must start from the original archive");
+    let handle = runtime.handle();
+    let native = handle.native_retirement_owner();
+    let run = Box::pin(runtime.run(Vec::new(), std::future::pending()));
+    let (exit, shutdown) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            async move { Box::new(run.await) },
+            handle.force_shutdown("MCP restart fixture complete"),
+        )
+    })
+    .await
+    .expect("replacement session must join");
+    shutdown.unwrap();
+    let exit = exit.as_ref().as_ref().unwrap();
+    assert_eq!(native.outstanding(), 0);
+    let binding = exit.service.agent_shell_store().get(pane).unwrap();
+    assert_eq!(binding.session_id, conversation);
+    assert!(exit.service.pending_agent_provider_tasks().is_empty());
+}
+
+async fn probe_control_after_archive_refusal(
+    handle: &crate::host::async_runtime::AsyncRuntimeSessionHandle,
+) -> crate::Result<()> {
+    use crate::control::{ControlConnectionState, decode_control_frame};
+    use crate::host::async_runtime::{
+        AsyncRuntimeControlConnectionConfig, serve_async_runtime_control_connection_loop,
+    };
+    use mez_client::control_exchange::{
+        read_async_control_response_frames, write_async_control_body,
+    };
+
+    let (mut client, mut server) = tokio::net::UnixStream::pair()?;
+    let config =
+        AsyncRuntimeControlConnectionConfig::new(65536, crate::runtime::current_effective_uid())?;
+    let mut connection = ControlConnectionState::new(true, true);
+    let serve = serve_async_runtime_control_connection_loop(
+        &mut server,
+        handle,
+        &mut connection,
+        config,
+        |served, _| served >= 2,
+    );
+    let probe = async move {
+        for (id, request) in [
+            (
+                "init",
+                r#"{"jsonrpc":"2.0","id":"init","method":"control/initialize","params":{"client_name":"mcp-overlap","requested_version":2,"requested_role":"primary","client":{"name":"mcp-overlap","interactive":true,"terminal":{"columns":80,"rows":24,"term":"xterm"}},"authentication":{"mechanism":"peer_credentials"}}}"#,
+            ),
+            (
+                "after",
+                r#"{"jsonrpc":"2.0","id":"after","method":"session/get","params":{}}"#,
+            ),
+        ] {
+            write_async_control_body(&mut client, request).await?;
+            let bytes = read_async_control_response_frames(&mut client, 65536, 1).await?;
+            let (body, _) = decode_control_frame(&bytes, 65536)?;
+            let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(reply["id"], id);
+            assert!(reply.get("result").is_some(), "{reply}");
+        }
+        Ok::<_, crate::MezError>(())
+    };
+    let (probe, served) = tokio::join!(Box::pin(probe), Box::pin(serve));
+    probe?;
+    assert_eq!(served?, 2);
+    Ok(())
+}
+
 async fn mcp_receipt_case(rebind: bool, fault: McpAppendFault) {
     use crate::host::async_runtime::{
         AsyncRuntimeSideEffectServiceConfig, run_async_persistence_side_effect_service,
@@ -1411,10 +1529,13 @@ async fn mcp_receipt_case(rebind: bool, fault: McpAppendFault) {
     use mez_agent::transcript::{TranscriptContextEvent, TranscriptContextRecord, TranscriptRole};
     use std::{fs, time::Duration};
 
-    let (root, service, dispatch) = Box::pin(claim_counted_mcp_archive_fixture()).await;
+    let (root, mut service, dispatch) = Box::pin(claim_counted_mcp_archive_fixture()).await;
     let root = FixtureRoot(root);
-    let store_root = root.0.join("transcripts");
     let store = service.agent_transcript_store().unwrap().clone();
+    let store_root = store.root().to_owned();
+    if fault == McpAppendFault::ReopenBeforeWrite {
+        service.checkpoint_agent_session_metadata().unwrap();
+    }
     let turn = dispatch.turn.clone();
     let cid = &turn.conversation_id;
     let path = store.transcript_path(cid).unwrap();
@@ -1432,30 +1553,53 @@ async fn mcp_receipt_case(rebind: bool, fault: McpAppendFault) {
         .unwrap();
     assert_eq!(policy, "original");
 
-    let outcome = execute_counted_fixture_call(dispatch).await;
-    let original = outcome.result.as_ref().unwrap().clone();
     let calls = || {
         fs::read_to_string(root.0.join("calls"))
             .unwrap()
             .lines()
             .count()
     };
-    assert_eq!(calls(), 1);
 
     let (handle, mut actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
     let history_workers = (fault == McpAppendFault::ReopenBeforeWrite)
         .then(|| actor.retain_history_workers_for_tests());
     settle_receipt_prerequisite_writes(&mut actor, cid).await;
-    let (reply, completed) = tokio::sync::oneshot::channel();
-    Box::pin(
-        actor
-            .handle_request(AsyncRuntimeRequest::CompleteApprovedExternalAction { outcome, reply }),
-    )
-    .await;
-    assert!(matches!(
-        completed.await.unwrap().unwrap(),
-        super::super::super::actor_types::ExternalActionCompletion::Applied(true)
-    ));
+    let original = if fault == McpAppendFault::ReceiptOverlap {
+        let handle = handle.clone();
+        let reaper = tokio::spawn(async move {
+            crate::host::async_runtime::join_ordinary_external_worker_for_tests(&handle, dispatch)
+                .await
+        });
+        let callback = next_completion(&mut actor).await;
+        let AsyncRuntimeRequest::CompleteApprovedExternalAction { outcome, .. } = &callback else {
+            panic!("the real worker must submit its original result");
+        };
+        let original = outcome.result.as_ref().unwrap().clone();
+        Box::pin(actor.handle_request(callback)).await;
+        tokio::time::timeout(Duration::from_secs(5), reaper)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        original
+    } else {
+        let outcome = execute_counted_fixture_call(dispatch).await;
+        let original = outcome.result.as_ref().unwrap().clone();
+        let (reply, completed) = tokio::sync::oneshot::channel();
+        Box::pin(
+            actor.handle_request(AsyncRuntimeRequest::CompleteApprovedExternalAction {
+                outcome,
+                reply,
+            }),
+        )
+        .await;
+        assert!(matches!(
+            completed.await.unwrap().unwrap(),
+            super::super::super::actor_types::ExternalActionCompletion::Applied(true)
+        ));
+        original
+    };
+    assert_eq!(calls(), 1);
 
     let checked = next_completion(&mut actor).await;
     assert!(matches!(
@@ -1484,7 +1628,24 @@ async fn mcp_receipt_case(rebind: bool, fault: McpAppendFault) {
     fs::create_dir_all(&receipts).unwrap();
     let receipt = receipts.join(format!("{cid}-{first:020}-{id:020}.json"));
     let staging = receipt.with_extension("json.tmp");
-    fs::create_dir(&staging).unwrap();
+    let conflict = if fault == McpAppendFault::ReceiptOverlap {
+        // Change the generated archive after the checked source proposed its
+        // suffix but before the real admission worker can inspect it.
+        let mut conflicting_row = batch.entries()[0].clone();
+        conflicting_row.created_at_unix_seconds ^= 1;
+        let mut bytes = prefix_bytes.clone();
+        bytes.extend(
+            mez_transcript_store::encode_transcript_entry(&conflicting_row)
+                .unwrap()
+                .bytes(),
+        );
+        bytes.push(b'\n');
+        fs::write(&path, &bytes).unwrap();
+        Some(bytes)
+    } else {
+        fs::create_dir(&staging).unwrap();
+        None
+    };
     release.send(()).unwrap();
 
     settle_receipt_prerequisite_writes(&mut actor, cid).await;
@@ -1496,6 +1657,99 @@ async fn mcp_receipt_case(rebind: bool, fault: McpAppendFault) {
         panic!("expected one failed original receipt: {results:?}");
     };
     assert_eq!(*failed_id, id);
+    if let Some(conflict) = conflict {
+        assert_eq!(
+            error.transcript_receipt_overlap_observations(),
+            Some((true, false))
+        );
+        Box::pin(actor.handle_request(failed)).await;
+        assert_eq!(
+            actor
+                .side_effect_routes
+                .held_transcript_receipt_for_tests(id, &path),
+            Some((&batch, true))
+        );
+        let (reply, started) = tokio::sync::oneshot::channel();
+        Box::pin(actor.handle_request(AsyncRuntimeRequest::StartTranscriptWriter { reply })).await;
+        started.await.unwrap().unwrap();
+        assert_eq!(
+            actor
+                .side_effect_routes
+                .held_transcript_receipt_for_tests(id, &path),
+            Some((&batch, true)),
+            "writer replacement must not redispatch the permanently refused receipt"
+        );
+        assert!(!actor.side_effect_routes.has_reserved_receipt_slot(id));
+        let sibling = mez_agent::transcript::TranscriptEntry {
+            conversation_id: "mcp-independent-archive".into(),
+            sequence: 1,
+            role: TranscriptRole::User,
+            turn_id: "independent-turn".into(),
+            content: "independent accepted archive source".into(),
+            ..batch.entries()[0].clone()
+        };
+        let sibling_path = store.transcript_path(&sibling.conversation_id).unwrap();
+        let sibling_batch =
+            crate::storage::transcript::TranscriptAppendBatch::owned_rows(vec![sibling.clone()])
+                .unwrap();
+        let drive = async {
+            let result = tokio::time::timeout(Duration::from_secs(5), async {
+                handle
+                    .queue_runtime_side_effects(vec![RuntimeSideEffect::PersistTranscriptEntries {
+                        path: sibling_path.clone(),
+                        store: store.clone(),
+                        batch: sibling_batch.clone(),
+                    }])
+                    .await?;
+                run_async_persistence_side_effect_service(
+                    &handle,
+                    AsyncRuntimeSideEffectServiceConfig {
+                        max_polls: 8,
+                        drain_limit: 1,
+                        idle_interval: Duration::from_millis(1),
+                    },
+                    |_, _| false,
+                )
+                .await?;
+                assert!(handle.pending_agent_provider_tasks().await?.is_empty());
+                Box::pin(probe_control_after_archive_refusal(&handle)).await?;
+                Ok::<_, crate::MezError>(
+                    !handle
+                        .owns_transcript_claim_for_tests(sibling_batch, sibling_path)
+                        .await?,
+                )
+            })
+            .await;
+            handle.shutdown().await.unwrap();
+            result
+        };
+        let (result, mut exit) = tokio::join!(Box::pin(drive), Box::pin(actor.run()));
+        exit.service.terminate_all_pane_processes().unwrap();
+        let sibling_retired = result.unwrap().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), conflict);
+        assert_eq!(calls(), 1);
+        let (execution, _, _) = exit
+            .service
+            .original_completion_source_for_tests(&turn.turn_id, &group)
+            .expect("the refused append must retain its original completion source");
+        assert_eq!(execution.action_results, [original]);
+        assert_eq!(
+            store
+                .inspect(&sibling.conversation_id)
+                .expect("the independent original append must commit"),
+            [sibling]
+        );
+        assert!(sibling_retired);
+        assert!(store.pending_append_receipts().unwrap().is_empty());
+        assert_eq!(
+            exit.service
+                .bookkeeping_failure_for_tests(cid)
+                .expect("the original owner must observe refusal, not a pending write")
+                .transcript_receipt_overlap_observations(),
+            Some((true, false))
+        );
+        return;
+    }
     assert_eq!(error.kind(), crate::error::MezErrorKind::InvalidState);
     assert_eq!(
         error.message(),
@@ -1651,6 +1905,7 @@ async fn mcp_receipt_case(rebind: bool, fault: McpAppendFault) {
     assert!(actor.service.pending_agent_provider_tasks().is_empty());
 
     if let Some(workers) = history_workers {
+        let session = actor.service.session().clone();
         actor.service.terminate_all_pane_processes().unwrap();
         drop(actor);
         drop(handle);
@@ -1666,16 +1921,18 @@ async fn mcp_receipt_case(rebind: bool, fault: McpAppendFault) {
             reopened.pending_append_receipts().unwrap(),
             vec![suffix.clone()]
         );
-        let required =
-            std::collections::BTreeMap::from([(cid.as_str(), suffix.last().unwrap().sequence)]);
         let expected = [prefix, suffix].concat();
         for _ in 0..2 {
-            assert!(
-                reopened
-                    .recover_append_receipts_for_startup(&required, Default::default())
-                    .unwrap()
-                    .is_empty()
-            );
+            let session = session.clone();
+            let root = root.0.clone();
+            let pane = turn.pane_id.clone();
+            let conversation = cid.clone();
+            // Keep factory and runtime polling off the original MCP fixture's stack frames.
+            tokio::spawn(async move {
+                restart_mcp_archive_session(session, &root, &pane, &conversation).await;
+            })
+            .await
+            .unwrap();
             assert_eq!(reopened.inspect(cid).unwrap(), expected);
             assert!(fs::read(&path).unwrap().starts_with(&prefix_bytes));
             assert!(reopened.pending_append_receipts().unwrap().is_empty());

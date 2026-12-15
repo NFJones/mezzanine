@@ -511,6 +511,46 @@ impl RuntimePersistenceComponent {
         })
     }
 
+    /// Records a qualified admission refusal against the still-unsettled
+    /// checked MCP proposal without changing its read or append evidence.
+    pub(crate) fn retain_ordinary_mcp_receipt_refusal(
+        &mut self,
+        store: &AgentTranscriptStore,
+        path: &Path,
+        batch: &TranscriptAppendBatch,
+        error: &MezError,
+    ) -> bool {
+        let Some(source) = self.checked_source_for_transcript_append(store, path, batch) else {
+            return false;
+        };
+        if !source.accepted() || source.append_settled() {
+            return false;
+        }
+        let mut owners = self.bookkeeping_candidates.iter_mut().filter(|candidate| {
+            candidate.ordinary_mcp_append
+                && candidate.checked_source.as_ref() == Some(&source)
+                && candidate
+                    .terminal_append_proposal()
+                    .is_some_and(|(owner, proposal)| {
+                        owner.shares_handle_identity(store)
+                            && proposal.shares_ordinary_proposal(batch)
+                            && owner
+                                .transcript_path(batch.conversation_id())
+                                .is_ok_and(|owned| owned == path)
+                    })
+        });
+        let Some(owner) = owners.next() else {
+            return false;
+        };
+        if owners.next().is_some() {
+            return false;
+        }
+        // The checked read succeeded. Keep that evidence and the append fence,
+        // but expose the first actual persistence refusal to its consumer.
+        owner.failure.get_or_insert_with(|| Box::new(error.clone()));
+        true
+    }
+
     /// Retains a terminal append's nonretryable failure in its existing exact
     /// candidate owner. Partial effects stay fenced; this never reissues a write.
     pub(crate) fn fail_terminal_bookkeeping_append(

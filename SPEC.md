@@ -11465,6 +11465,13 @@ budget custody MUST likewise hold provider continuation until the exact
 original append is acknowledged. Neither a checked read nor a synced receipt
 is an append acknowledgment. An admission failure MUST retain the original
 append owner for explicit persistence recovery, not replay the MCP call.
+If the first authenticated service admission of that exact checked MCP proposal
+refuses an overlapping row, with no receipt artifacts observed and no prior
+history recovered, the live actor MUST retain the typed refusal with the
+original bookkeeping owner. Writer replacement MUST NOT reissue that refused
+admission. The original ordering fence remains; independent persistence MAY
+continue under its ordinary ordering rules. This refusal changes neither the
+external result nor any reply already issued for applying it.
 For that ordinary MCP archive, three observed retryable writer dispatch failures
 MUST stop automatic append retry in the live actor, including across writer
 replacement. The actor MUST retain the original archive claim and continuation

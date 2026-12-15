@@ -3379,6 +3379,46 @@ pub(in crate::host::async_runtime) use tests::budget_receipts::{
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use tests::incomplete::prepare_audited_sibling;
 
+/// Joins a real ordinary external worker through the production reaper while
+/// the calling fixture controls delivery of the original actor callback.
+#[cfg(test)]
+pub(crate) async fn join_ordinary_external_worker_for_tests(
+    handle: &AsyncRuntimeSessionHandle,
+    dispatch: RuntimeApprovedExternalActionDispatch,
+) -> Result<()> {
+    assert!(dispatch.budget_custody.is_none());
+    let mut workers = JoinSet::new();
+    let mut owners = AgentProviderWorkerOwners::default();
+    let mut report = AsyncAgentProviderPollReport {
+        polls: 0,
+        executions: 0,
+        idle_polls: 0,
+        terminal_state: crate::runtime::RuntimeLifecycleState::Running,
+    };
+    worker_ownership::spawn_owned_external_agent_worker(
+        &mut workers,
+        &mut owners,
+        handle.clone(),
+        dispatch,
+    );
+    let joined = workers
+        .join_next_with_id()
+        .await
+        .expect("issued external worker");
+    worker_ownership::record_agent_provider_driver_join(
+        joined,
+        handle,
+        &mut report,
+        &mut owners,
+        &ProviderObservationDrains::default(),
+        &mut workers,
+    )
+    .await?;
+    assert!(workers.is_empty());
+    assert!(owners.is_empty());
+    Ok(())
+}
+
 /// Runs the provider driver with one already-claimed ordinary external action.
 /// The same control socket must answer while the driver is live after the join.
 #[cfg(test)]

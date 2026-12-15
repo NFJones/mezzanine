@@ -106,6 +106,8 @@ struct QueuedPersistence {
     history_write_id: Option<u64>,
     receipt_held: bool,
     receipt_failed: bool,
+    /// A checked original owner retained a permanent pre-publication refusal.
+    receipt_terminal_refusal: bool,
     receipt: TranscriptReceiptAcceptance,
     direct_submission: bool,
     /// Sticky across explicit failed-receipt recovery, even before redispatch.
@@ -268,6 +270,8 @@ pub(crate) struct RuntimeSideEffectRouter {
     /// have no worker or retry to consider in the active scan.
     parked_transcripts: BTreeMap<u64, ClaimedTranscript>,
     parked_transcript_names: BTreeSet<String>,
+    /// Earliest in-queue terminal admission fence per potentially aliased name.
+    terminal_receipt_fences: BTreeMap<String, u64>,
     /// One count per queued mutation or original claim. A recovered queue
     /// entry borrows its original claim's fence rather than adding another.
     transcript_fences: HashMap<String, usize>,
@@ -813,6 +817,7 @@ impl RuntimeSideEffectRouter {
             history_write_id,
             receipt_held: claim_id.is_some(),
             receipt_failed: false,
+            receipt_terminal_refusal: false,
             receipt: None,
             direct_submission: false,
             receipt_recovery_requested: false,
@@ -1038,6 +1043,41 @@ impl RuntimeSideEffectRouter {
         true
     }
 
+    /// Borrows the exact failed proposal after its dispatch was authenticated.
+    pub(super) fn refused_service_receipt(&self, id: u64) -> Option<&RuntimeSideEffect> {
+        self.persistence
+            .iter()
+            .find(|queued| {
+                queued.claim_id == Some(id)
+                    && queued.receipt_held
+                    && queued.receipt_failed
+                    && !queued.direct_submission
+                    && !queued.receipt_recovery_requested
+            })
+            .map(|queued| &queued.effect)
+    }
+
+    /// Keeps the descriptor in its original queue position as an ordering fence.
+    /// No live selection exists, so the unused descriptor reservation can return.
+    pub(super) fn retain_original_receipt_refusal(&mut self, id: u64) {
+        if let Some(queued) = self
+            .persistence
+            .iter_mut()
+            .find(|queued| queued.claim_id == Some(id))
+        {
+            queued.receipt_terminal_refusal = true;
+            self.receipt_admission_slots.remove(&id);
+            if let Some(owner) = OrdinaryOwner::from_effect(&queued.effect) {
+                let first = self
+                    .terminal_receipt_fences
+                    .entry(owner.folded_conversation().to_owned())
+                    .or_insert(queued.queue_order);
+                *first = (*first).min(queued.queue_order);
+                self.parallel_append_scan = Default::default();
+            }
+        }
+    }
+
     /// Makes failed service-owned receipts eligible for one explicit recovery attempt.
     /// Never releases them to the persistence worker without a successful sync.
     pub(super) fn retry_failed_transcript_receipts(&mut self) -> usize {
@@ -1045,6 +1085,7 @@ impl RuntimeSideEffectRouter {
         for queued in &mut self.persistence {
             if queued.receipt_held
                 && queued.receipt_failed
+                && !queued.receipt_terminal_refusal
                 && queued.receipt.is_none()
                 && let Some(id) = queued.claim_id
                 && !self.receipt_capacity_waiters.contains_key(&id)
@@ -1998,6 +2039,12 @@ impl RuntimeSideEffectRouter {
                 reached_barrier = true;
                 break;
             };
+            // No receipt or writer can be issued for this refusal. Leave its
+            // queue position and the shared barriers intact, but do not add
+            // it to the live cohort. The index also fences reopened aliases.
+            if queued.receipt_terminal_refusal {
+                continue;
+            }
             if seen.iter().any(|(old, _)| !old.same_store(&owner))
                 || held_owners.iter().any(|old| !old.same_store(&owner))
             {
@@ -2007,6 +2054,10 @@ impl RuntimeSideEffectRouter {
             if self
                 .parked_transcript_names
                 .contains(owner.folded_conversation())
+                || self
+                    .terminal_receipt_fences
+                    .get(owner.folded_conversation())
+                    .is_some_and(|&order| order < queued.queue_order)
                 || held_owners.iter().any(|old| old.same_lane(&owner))
                 || seen.iter().any(|(old, id)| {
                     old.same_lane(&owner) && (id.is_none() || *id != queued.recovered_claim)
@@ -2598,6 +2649,7 @@ impl RuntimeSideEffectRouter {
                         history_write_id: None,
                         receipt_held: false,
                         receipt_failed: false,
+                        receipt_terminal_refusal: false,
                         receipt: None,
                         direct_submission: false,
                         receipt_recovery_requested: true,
@@ -3078,6 +3130,68 @@ impl RuntimeSideEffectRouter {
 mod transcript_claim_tests {
     use super::*;
     use mez_agent::transcript::{TranscriptEntry, TranscriptRole};
+
+    #[test]
+    fn parallel_append_passes_terminal_admission_refusals_without_passing_aliases_or_barriers() {
+        let store = crate::storage::transcript::AgentTranscriptStore::new(std::env::temp_dir());
+        let reopened = crate::storage::transcript::AgentTranscriptStore::new(store.root());
+        let mut route = RuntimeSideEffectRouter::default();
+        let push = |route: &mut RuntimeSideEffectRouter,
+                    store: &crate::storage::transcript::AgentTranscriptStore,
+                    name: &str| {
+            let row = TranscriptEntry {
+                conversation_id: name.into(),
+                sequence: 1,
+                created_at_unix_seconds: 1,
+                role: TranscriptRole::User,
+                turn_id: "turn-1".into(),
+                agent_id: "agent-%1".into(),
+                pane_id: "%1".into(),
+                content: "generated append".into(),
+            };
+            route.push_persistence(RuntimeSideEffect::PersistTranscriptEntries {
+                path: store.transcript_path(name).unwrap(),
+                store: store.clone(),
+                batch: crate::storage::transcript::TranscriptAppendBatch::owned_rows(vec![row])
+                    .unwrap(),
+            });
+            route.next_transcript_claim_id()
+        };
+        for i in 0..=BOOKKEEPING_SCAN_LIMIT {
+            let id = push(&mut route, &store, &format!("refused-{i}"));
+            assert!(route.finish_transcript_receipt(id, false));
+            route.retain_original_receipt_refusal(id);
+        }
+        let alias = push(&mut route, &reopened, "REFUSED-0");
+        assert!(route.finish_transcript_receipt(alias, true));
+        let sibling = push(&mut route, &reopened, "independent");
+        assert!(route.finish_transcript_receipt(sibling, true));
+        route.push_persistence(RuntimeSideEffect::Persist {
+            target: crate::runtime::PersistenceTarget::AuditLog,
+            path: std::env::temp_dir().join("unexecuted-refusal-barrier"),
+            bytes: Vec::new(),
+            mode: crate::runtime::PersistenceWriteMode::Append,
+        });
+        let later = push(&mut route, &reopened, "after-barrier");
+        assert!(route.finish_transcript_receipt(later, true));
+        assert_eq!(route.retry_failed_transcript_receipts(), 0);
+        assert!(route.drain_parallel_append().is_none());
+        let (effect, attempt) = route
+            .drain_parallel_append()
+            .expect("independent ready append");
+        let attempt = attempt.unwrap();
+        assert_eq!(attempt.claim_id, sibling);
+        let RuntimeSideEffect::PersistTranscriptEntries { batch, path, .. } = effect else {
+            panic!("expected original sibling append");
+        };
+        drop(attempt.physical);
+        assert!(route.observe_transcript_attempt(sibling, Some(&attempt.occurrence)));
+        assert!(route.settle_claimed_transcript_id(sibling, &batch, &path));
+        assert!(route.drain_parallel_append().is_none());
+        assert!(route.drain_parallel_append().is_none());
+        assert!(route.drain_persistence_attempts(8, None, true).is_empty());
+        assert!(route.final_writer_drain_ready().is_err());
+    }
 
     /// A held owner with a long train of followers cannot hide the first
     /// independent ready append beyond one bounded inspection window.

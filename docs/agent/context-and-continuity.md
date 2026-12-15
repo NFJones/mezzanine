@@ -357,6 +357,14 @@ those rows: peer receive and new prompt history remain fenced through failed or
 partial writes. Only the exact original path and batch completion clears the
 fence; the waiting candidate cannot be dispatched for another read.
 
+An ordinary MCP result can be applied before its archive receipt is admitted.
+If the first authenticated admission of the original checked proposal finds
+conflicting history before publishing a receipt or recovering prior history,
+the live actor records the typed refusal on that bookkeeping owner. The fence
+stays in place, but a replacement writer does not retry the refused proposal.
+Unrelated eligible writes can still settle under their usual ordering rules.
+Neither the refusal nor writer replacement repeats the MCP call.
+
 Routed workers retain the surviving seed records and chronology anchors instead
 of importing bare block text again. Their original history source and imported
 boundary travel with the context through retirement, handoff and repair. A later

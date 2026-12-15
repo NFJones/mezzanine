@@ -484,7 +484,7 @@ async fn claim_counted_fixture_call_with_archive(
         text: format!("[mcp_servers.fixture]\ncommand=\"/bin/sh\"\nargs=[\"-c\", {}]\napproval=\"allow\"\ntool_timeout_ms=5000\n", toml_string(&script)),
     }]).await.unwrap();
     if archive {
-        service.set_agent_transcript_store(AgentTranscriptStore::new(root.join("transcripts")));
+        service.set_agent_transcript_store(AgentTranscriptStore::under_config_root(&root));
     }
     let primary = service
         .attach_primary("primary", true, Size::new(80, 24).unwrap(), 120)

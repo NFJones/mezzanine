@@ -513,6 +513,23 @@ impl RuntimeSessionService {
         self.persistence.is_ordinary_mcp_archive_append(path, batch)
     }
 
+    /// Records the exact checked append's first permanent admission refusal.
+    pub(crate) fn retain_ordinary_mcp_receipt_refusal(
+        &mut self,
+        store: &crate::storage::transcript::AgentTranscriptStore,
+        path: &std::path::Path,
+        batch: &crate::storage::transcript::TranscriptAppendBatch,
+        error: &MezError,
+    ) -> bool {
+        self.persistence
+            .retain_ordinary_mcp_receipt_refusal(store, path, batch, error)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bookkeeping_failure_for_tests(&self, conversation: &str) -> Option<MezError> {
+        self.persistence.bookkeeping_failure(conversation)
+    }
+
     /// Capture while the exact join still owns the child. Later read refresh
     /// must not relabel it after the result has been handed to the parent.
     fn qualify_joined_terminal_read(
