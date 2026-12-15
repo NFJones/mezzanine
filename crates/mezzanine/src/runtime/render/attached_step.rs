@@ -509,6 +509,15 @@ impl RuntimeSessionService {
                             self.persistence
                                 .capture_transcript_admission_stamp(&path, cid)
                         });
+                    dispatch.history_epoch = if dispatch.history_work.frozen_replay.is_some() {
+                        None
+                    } else {
+                        dispatch
+                            .history_admission
+                            .as_ref()
+                            .map(|stamp| stamp.prompt_worker_epoch())
+                            .or_else(|| self.persistence.prompt_without_store_epoch())
+                    };
                 }
                 ready
                     .push(crate::runtime::RuntimeAgentHistoryPreparationDispatch::Prompt(dispatch));

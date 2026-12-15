@@ -384,9 +384,17 @@ impl RuntimePersistenceComponent {
     /// Fences live prompt work on store replacement; original-target writers
     /// continue to own their existing allocation and checked pending rows.
     pub(super) fn invalidate_prompt_history_for_store_change(&mut self) {
+        self.prompt_without_store_epoch.advance();
         for slot in self.deferred_transcript_next_sequences.values_mut() {
             slot.prompt_epoch.advance();
         }
+    }
+
+    /// Captures ordinary store absence, not an intentionally frozen replay.
+    pub(crate) fn prompt_without_store_epoch(&self) -> Option<RuntimePromptWorkerEpoch> {
+        self.transcript_store()
+            .is_none()
+            .then(|| self.prompt_without_store_epoch.clone())
     }
 
     /// Fences prompt work at the target of a newly retained bookkeeping candidate.

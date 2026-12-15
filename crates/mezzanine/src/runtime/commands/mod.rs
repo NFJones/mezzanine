@@ -1861,12 +1861,32 @@ impl RuntimeSessionService {
         prompt: &str,
         permit: std::sync::Arc<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<()> {
-        let conversation_id = self
+        let session = self
             .agent_shell_store()
             .get(pane_id)
-            .ok_or_else(|| MezError::invalid_state("agent prompt session is unavailable"))?
-            .session_id
-            .clone();
+            .ok_or_else(|| MezError::invalid_state("agent prompt session is unavailable"))?;
+        let conversation_id = session.session_id.clone();
+        let history_epoch = if session.ephemeral
+            && self
+                .frozen_replay_binding(pane_id, &conversation_id)
+                .is_some()
+        {
+            None
+        } else if let Some(store) = self.persistence.transcript_store() {
+            let source = session
+                .ephemeral_transcript_source_conversation_id
+                .as_deref()
+                .unwrap_or(&conversation_id)
+                .to_owned();
+            let path = store.transcript_path(&source)?;
+            Some(
+                self.persistence
+                    .capture_transcript_admission_stamp(&path, &source)
+                    .prompt_worker_epoch(),
+            )
+        } else {
+            self.persistence.prompt_without_store_epoch()
+        };
         let claim_generation = self.begin_agent_command_claim(pane_id, &conversation_id)?;
         let dispatch = crate::runtime::RuntimeAgentPromptOverlayDispatch {
             primary_client_id,
@@ -1876,6 +1896,7 @@ impl RuntimeSessionService {
             claim_generation,
             prompt: prompt.to_string(),
             work: Some(self.capture_prompt_overlay_work(pane_id)),
+            history_epoch,
             worker_receipt: None,
             permit,
         };
@@ -1934,7 +1955,7 @@ impl RuntimeSessionService {
         conversation: &str,
         generation: u64,
         client: &mez_core::ids::ClientId,
-        history: Option<&crate::runtime::persistence::RuntimeTranscriptAdmissionStamp>,
+        history: Option<crate::runtime::service_state::RuntimePromptWorkerEpoch>,
     ) -> Option<crate::runtime::service_state::RuntimePromptWorkerClaim> {
         self.agent.issue_prompt_worker_claim(
             pane,
@@ -1942,7 +1963,7 @@ impl RuntimeSessionService {
             generation,
             client,
             self.integration.prompt_policy_epoch.clone(),
-            history.map(|stamp| stamp.prompt_worker_epoch()),
+            history,
         )
     }
 
@@ -2263,6 +2284,7 @@ impl RuntimeSessionService {
             // releases this exact conversation.
             history_work: Default::default(),
             history_admission: None,
+            history_epoch: None,
             policy_observation: None,
             worker_receipt: None,
             permit,

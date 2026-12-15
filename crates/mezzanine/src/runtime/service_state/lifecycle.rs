@@ -628,6 +628,7 @@ pub(crate) struct RuntimeAgentPromptOverlayDispatch {
     pub claim_generation: u64,
     pub prompt: String,
     pub work: Option<crate::runtime::RuntimePromptOverlayWork>,
+    pub history_epoch: Option<RuntimePromptWorkerEpoch>,
     pub worker_receipt: Option<RuntimePromptWorkerReceipt>,
     pub permit: std::sync::Arc<tokio::sync::OwnedSemaphorePermit>,
 }
@@ -666,6 +667,8 @@ pub(crate) struct RuntimeAgentPromptHistoryDispatch {
     pub history_work: crate::runtime::control::RuntimeAgentPromptHistoryWork,
     /// Exact disk source pinned at dispatch; retained after worker inputs move.
     pub history_admission: Option<crate::runtime::persistence::RuntimeTranscriptAdmissionStamp>,
+    /// The ordinary source at dispatch, including an absent transcript store.
+    pub history_epoch: Option<RuntimePromptWorkerEpoch>,
     /// Source observation installed only by the history worker before handoff.
     pub policy_observation: Option<crate::runtime::RuntimePromptHistoryPolicyObservation>,
     /// Issued only after the original worker finishes its source comparison.

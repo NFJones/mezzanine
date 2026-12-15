@@ -816,9 +816,8 @@ impl RuntimeSessionService {
         Ok(())
     }
 
-    /// Compare discovered sources with the already composed layer image. The
-    /// discovery order determines each layer name, not its position relative
-    /// to unrelated installed layers. No candidate text is retained here.
+    /// Compare discovered sources in composition order, ignoring non-project
+    /// layers. No candidate text is retained here.
     fn prompt_overlay_sources_match(
         cwd: &Path,
         expected: &[ConfigLayer],
@@ -835,7 +834,7 @@ impl RuntimeSessionService {
         {
             return Ok(false);
         }
-        for (index, path) in paths.iter().enumerate() {
+        for (index, (path, layer)) in paths.iter().zip(overlays).enumerate() {
             let source = if let Some(sources) = resolved_sources {
                 if path.canonicalize()? != sources[index] {
                     return Ok(false);
@@ -844,13 +843,7 @@ impl RuntimeSessionService {
             } else {
                 path
             };
-            let mut matching = overlays
-                .iter()
-                .filter(|layer| layer.path.as_ref() == Some(path));
-            let Some(layer) = matching.next() else {
-                return Ok(false);
-            };
-            if matching.next().is_some()
+            if layer.path.as_ref() != Some(path)
                 || layer.name != project_overlay_name(paths.len(), index)
                 || layer.format != ConfigFormat::from_path(path)?
                 || layer.trusted != project_overlay_is_trusted(trust, path)
@@ -941,18 +934,11 @@ impl RuntimeSessionService {
         let project_root = discover_project_root(current_dir);
         let overlay_files = discover_existing_overlays(&project_root, current_dir)?;
 
-        let selected = overlay_files.iter().cloned().collect::<BTreeSet<_>>();
-        // Build the replacement in isolation: a later read failure must not
-        // leave the layer list out of sync with the applied configuration.
+        // Assemble a fresh project suffix in root-to-leaf order. Reusing
+        // positions from the installed image can put a new parent after its child.
         let mut layers = installed
             .iter()
-            .filter(|layer| {
-                layer.scope != ConfigScope::ProjectOverlay
-                    || layer
-                        .path
-                        .as_ref()
-                        .is_some_and(|path| selected.contains(path))
-            })
+            .filter(|layer| layer.scope != ConfigScope::ProjectOverlay)
             .map(Cow::Borrowed)
             .collect::<Vec<_>>();
 
@@ -976,14 +962,7 @@ impl RuntimeSessionService {
                 trusted: project_overlay_is_trusted(trust_store, &overlay_path),
                 text,
             };
-            if let Some(existing) = layers.iter_mut().find(|layer| {
-                layer.scope == ConfigScope::ProjectOverlay
-                    && layer.path.as_ref() == Some(&overlay_path)
-            }) {
-                *existing = Cow::Owned(refreshed);
-            } else {
-                layers.push(Cow::Owned(refreshed));
-            }
+            layers.push(Cow::Owned(refreshed));
         }
 
         let removal_count = (overlay_count == 0).then(|| installed.len() - layers.len());

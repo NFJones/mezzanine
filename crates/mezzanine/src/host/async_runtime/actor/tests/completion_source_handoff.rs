@@ -501,11 +501,17 @@ async fn prompt_history_worker_is_fenced_across_source_replacement() {
     enum Change {
         Detach,
         Store,
+        AttachStore,
         Policy,
     }
-    for (change, commit_first) in [Change::Detach, Change::Store, Change::Policy]
-        .into_iter()
-        .flat_map(|change| [(change, false), (change, true)])
+    for (change, commit_first) in [
+        Change::Detach,
+        Change::Store,
+        Change::AttachStore,
+        Change::Policy,
+    ]
+    .into_iter()
+    .flat_map(|change| [(change, false), (change, true)])
     {
         let root = FixtureRoot(std::env::temp_dir().join(format!(
             "mez-prompt-source-replacement-{:032x}",
@@ -514,9 +520,11 @@ async fn prompt_history_worker_is_fenced_across_source_replacement() {
         std::fs::create_dir(&root.0).unwrap();
         let mut service = crate::test_support::runtime::RuntimeServiceFixture::new().build();
         service.set_pane_current_working_directory("%1", root.0.clone());
-        service.set_agent_transcript_store(crate::storage::transcript::AgentTranscriptStore::new(
-            root.0.join("original"),
-        ));
+        if !matches!(change, Change::AttachStore) {
+            service.set_agent_transcript_store(
+                crate::storage::transcript::AgentTranscriptStore::new(root.0.join("original")),
+            );
+        }
         let size = Size::new(160, 24).unwrap();
         let primary = service
             .attach_primary("prompt-source", true, size, 10)
@@ -553,7 +561,7 @@ async fn prompt_history_worker_is_fenced_across_source_replacement() {
         };
         match change {
             Change::Detach => actor.service.detach_primary(&primary, size).unwrap(),
-            Change::Store => actor.service.set_agent_transcript_store(
+            Change::Store | Change::AttachStore => actor.service.set_agent_transcript_store(
                 crate::storage::transcript::AgentTranscriptStore::new(root.0.join("replacement")),
             ),
             Change::Policy => {
@@ -579,7 +587,7 @@ async fn prompt_history_worker_is_fenced_across_source_replacement() {
         };
         assert!(
             matches!(&completion, AsyncRuntimeRequest::CompleteAgentPromptHistoryPreparation { dispatch, history, .. }
-            if history.is_ok() && dispatch.history_admission.is_some() &&
+            if history.is_ok() && dispatch.history_admission.is_some() != matches!(change, Change::AttachStore) &&
                 match &dispatch.worker_receipt {
                     Some(receipt) => commit_first && receipt.admitted(),
                     None => !commit_first,
@@ -601,13 +609,15 @@ async fn prompt_history_worker_is_fenced_across_source_replacement() {
     }
 }
 
-/// Policy replacement must prevent either committing the overlay decision or
-/// consuming an already committed decision, depending on which happened first.
+/// Policy or history source replacement prevents the overlay decision from
+/// authorizing hooks, even if the worker already committed its receipt.
 #[tokio::test(flavor = "current_thread")]
 async fn prompt_overlay_worker_is_fenced_across_policy_replacement() {
     use crate::config::{ConfigFormat, ConfigLayer, ConfigScope};
 
-    for commit_first in [false, true] {
+    for (replace_store, commit_first) in
+        [(false, false), (false, true), (true, false), (true, true)]
+    {
         let root = FixtureRoot(std::env::temp_dir().join(format!(
             "mez-prompt-overlay-replacement-{:032x}",
             rand::random::<u128>()
@@ -641,17 +651,23 @@ async fn prompt_overlay_worker_is_fenced_across_policy_replacement() {
         } else {
             None
         };
-        actor
-            .service
-            .replace_config_layers(vec![ConfigLayer {
-                name: "replacement-policy".into(),
-                path: None,
-                format: ConfigFormat::Toml,
-                scope: ConfigScope::Primary,
-                trusted: true,
-                text: "[history]\nlines = 702\n".into(),
-            }])
-            .unwrap();
+        if replace_store {
+            actor.service.set_agent_transcript_store(
+                crate::storage::transcript::AgentTranscriptStore::new(root.0.join("replacement")),
+            );
+        } else {
+            actor
+                .service
+                .replace_config_layers(vec![ConfigLayer {
+                    name: "replacement-policy".into(),
+                    path: None,
+                    format: ConfigFormat::Toml,
+                    scope: ConfigScope::Primary,
+                    trusted: true,
+                    text: "[history]\nlines = 702\n".into(),
+                }])
+                .unwrap();
+        }
         let completion = if let Some(completion) = committed {
             completion
         } else {
@@ -664,7 +680,9 @@ async fn prompt_overlay_worker_is_fenced_across_policy_replacement() {
                 if outcome.is_ok() && dispatch.worker_receipt.is_some() == commit_first
         ));
         Box::pin(actor.handle_request(completion)).await;
-        assert_eq!(actor.service.terminal_history_limit(), 702);
+        if !replace_store {
+            assert_eq!(actor.service.terminal_history_limit(), 702);
+        }
         assert!(!actor.service.agent_command_is_active("%1"));
         assert!(actor.service.agent_turn_ledger().turns().is_empty());
         assert!(actor.service.pending_agent_provider_tasks().is_empty());

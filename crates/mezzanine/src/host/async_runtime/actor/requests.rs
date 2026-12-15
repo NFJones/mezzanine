@@ -752,7 +752,7 @@ impl AsyncRuntimeSessionActor {
                         &dispatch.conversation_id,
                         dispatch.claim_generation,
                         &dispatch.primary_client_id,
-                        None,
+                        dispatch.history_epoch.take(),
                     ) else {
                         continue;
                     };
@@ -877,7 +877,7 @@ impl AsyncRuntimeSessionActor {
                 &dispatch.conversation_id,
                 dispatch.claim_generation,
                 &dispatch.primary_client_id,
-                dispatch.history_admission.as_ref(),
+                dispatch.history_epoch.take(),
             ) else {
                 continue;
             };
