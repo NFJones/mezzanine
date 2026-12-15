@@ -1657,6 +1657,7 @@ impl RuntimeSessionService {
         authenticated_providers: Option<&[String]>,
     ) -> Result<RuntimeConfigApplyReport> {
         let mut presentation_invalidation = None;
+        let mut saved_session_retention = None;
         let previous_frame_geometry = self.effective_frame_geometry();
         let prepared_presentation = if affected.presentation {
             let settings = RuntimePresentationSettings::from_config(
@@ -1678,8 +1679,9 @@ impl RuntimeSessionService {
             let terminal_history_limit = runtime_history_limit_from_config(&structured)?;
             let terminal_history_rotate_lines =
                 runtime_history_rotate_lines_from_config(&structured)?;
-            let saved_session_retention =
-                runtime_saved_session_retention_policy_from_config(&structured)?;
+            saved_session_retention = Some(runtime_saved_session_retention_policy_from_config(
+                &structured,
+            )?);
             let terminal_term = runtime_terminal_term_from_config(&structured)?;
             let pane_spawn_policy = PaneSpawnPolicy {
                 directory: runtime_pane_spawn_directory_policy_from_config(&structured)?,
@@ -1688,17 +1690,6 @@ impl RuntimeSessionService {
             let terminal_emoji_width = runtime_terminal_emoji_width_from_config(&structured)?;
             let terminal_shell_output_preview_lines =
                 runtime_terminal_shell_output_preview_lines_from_config(&structured)?;
-            let retention_tightened = self.persistence.transcript_store().is_some_and(|store| {
-                let previous = store.saved_session_retention_policy();
-                saved_session_retention.max_active_sessions < previous.max_active_sessions
-                    || saved_session_retention.retention_days < previous.retention_days
-            });
-            if let Some(store) = self.persistence.transcript_store_mut() {
-                store.set_saved_session_retention_policy(saved_session_retention)?;
-            }
-            if retention_tightened && self.persistence.transcript_uses_adapter() {
-                self.queue_saved_session_retention_operation(current_unix_seconds(), false)?;
-            }
             self.apply_process_terminal_settings(
                 terminal_history_limit,
                 terminal_history_rotate_lines,
@@ -1926,6 +1917,19 @@ impl RuntimeSessionService {
             Some(requests) => self.append_prepared_project_trust_prompt_events(requests)?,
             None => self.append_project_trust_prompt_events_for_pending_layers()?,
         };
+        // The worker effect captures a clone with these limits. Do not queue it
+        // until the fallible projection steps above have accepted the image.
+        if let Some(policy) = saved_session_retention
+            && let Some(store) = self.persistence.transcript_store_mut()
+        {
+            let previous = store.saved_session_retention_policy();
+            store.set_saved_session_retention_policy(policy)?;
+            let tightened = policy.max_active_sessions < previous.max_active_sessions
+                || policy.retention_days < previous.retention_days;
+            if tightened && self.persistence.transcript_uses_adapter() {
+                self.queue_saved_session_retention_operation(current_unix_seconds(), false)?;
+            }
+        }
         let max_concurrent_agents = self.agent_scheduler().snapshot().max_concurrent_agents;
         let configured = self.integration.mcp_registry().list_servers().len();
         if let Some(reason) = presentation_invalidation {
