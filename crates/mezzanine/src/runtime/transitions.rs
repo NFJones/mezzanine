@@ -1204,6 +1204,66 @@ impl RuntimeNativeFilesystemOffer {
     }
 }
 
+/// Best-effort maintenance authorized by an adopted trust contraction.
+/// Clones share the start latch, so a delivered copy cannot run twice.
+#[derive(Debug, Clone)]
+pub struct RuntimeRevokedHomeMaintenance {
+    config_root: PathBuf,
+    database_path: PathBuf,
+    revision: crate::security::project::ProjectTrustRevision,
+    roots: Vec<PathBuf>,
+    source: super::service_state::RuntimePromptWorkerEpoch,
+    started: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl PartialEq for RuntimeRevokedHomeMaintenance {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.started, &other.started)
+    }
+}
+
+impl Eq for RuntimeRevokedHomeMaintenance {}
+
+impl RuntimeRevokedHomeMaintenance {
+    pub(super) fn new(
+        config_root: PathBuf,
+        database_path: PathBuf,
+        revision: crate::security::project::ProjectTrustRevision,
+        roots: Vec<PathBuf>,
+        source: super::service_state::RuntimePromptWorkerEpoch,
+    ) -> Self {
+        Self {
+            config_root,
+            database_path,
+            revision,
+            roots,
+            source,
+            started: Default::default(),
+        }
+    }
+
+    pub(crate) fn execute(self) -> crate::error::Result<()> {
+        if self.started.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return Ok(());
+        }
+        for root in &self.roots {
+            crate::security::project::ProjectTrustStore::with_current_revision(
+                &self.database_path,
+                &self.revision,
+                || {
+                    if self.source.is_current() {
+                        let _ = crate::security::sandbox::remove_bubblewrap_managed_home(
+                            &self.config_root,
+                            root,
+                        );
+                    }
+                },
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// Side-effect request emitted by the runtime actor after handling events.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeSideEffect {
@@ -1462,6 +1522,11 @@ pub enum RuntimeSideEffect {
     PersistConfig {
         /// Exact one-shot physical acknowledgement and immutable config bytes.
         receipt: crate::runtime::persistence::ConfigWriteReceipt,
+    },
+    /// Retire inactive managed homes after deferred trust adoption.
+    MaintainRevokedHomes {
+        /// Exact adopted revision and original maintenance targets.
+        work: RuntimeRevokedHomeMaintenance,
     },
     /// Write data through a persistence worker without a revision receipt.
     Persist {

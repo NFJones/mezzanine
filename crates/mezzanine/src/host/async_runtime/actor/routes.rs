@@ -621,6 +621,7 @@ impl RuntimeSideEffectRouter {
             *self
                 .transcript_fences
                 .entry(conversation.to_owned())
+                | RuntimeSideEffect::MaintainRevokedHomes { .. }
                 .or_default() += 1;
         }
         if let Some(id) = claim_id {

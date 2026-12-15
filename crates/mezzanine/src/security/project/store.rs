@@ -214,6 +214,15 @@ impl ProjectTrustStore {
         super::sqlite::update(path, update)
     }
 
+    /// Qualifies best-effort maintenance against the adopted persisted revision.
+    pub(crate) fn with_current_revision(
+        path: &Path,
+        revision: &super::ProjectTrustRevision,
+        maintain: impl FnOnce(),
+    ) -> Result<()> {
+        super::sqlite::with_current_revision(path, revision, maintain)
+    }
+
     /// Renders the stored trust records in the legacy TSV shape without
     /// creating or migrating the database.
     pub fn export_database_tsv_read_only(path: &Path) -> Result<Option<String>> {

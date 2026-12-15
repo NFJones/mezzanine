@@ -758,6 +758,12 @@ impl RuntimePromptWorkerEpoch {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
     }
 
+    /// Checks whether an actor-owned source still permits a physical start.
+    /// The epoch lock is released before the caller performs any I/O.
+    pub(crate) fn is_current(&self) -> bool {
+        self.while_current(|| true)
+    }
+
     fn while_current(&self, action: impl FnOnce() -> bool) -> bool {
         let Ok(invalidated) = self.0.lock() else {
             return false;

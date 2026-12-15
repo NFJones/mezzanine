@@ -1529,6 +1529,12 @@ where
                     let result = if let Some(id) = claim_id.filter(|id| *id != 0) {
                         let batch = initial_batch.clone();
                         let worker_path = path.clone();
+                RuntimeSideEffect::MaintainRevokedHomes { work } => {
+                    match tokio::task::spawn_blocking(move || work.execute()).await {
+                        Ok(Ok(())) => report.completed = report.completed.saturating_add(1),
+                        Ok(Err(_)) | Err(_) => report.failed = report.failed.saturating_add(1),
+                    }
+                }
                         let reservation = attempt.as_ref().unwrap().physical.clone();
                         tokio::task::spawn_blocking(move || {
                             let _reservation = reservation;

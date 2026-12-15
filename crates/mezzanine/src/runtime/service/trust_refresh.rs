@@ -177,10 +177,12 @@ impl RuntimeSessionService {
             ),
         };
 
+        let deferred = layer_trust.is_some();
+        let revision = snapshot.revision;
         self.integration
             .set_project_trust_store(Some(snapshot.store));
         self.integration
-            .set_project_trust_revision(Some(snapshot.revision));
+            .set_project_trust_revision(Some(revision.clone()));
         self.integration.clear_project_trust_root_announcements();
         let changed_layers = match layer_trust {
             Some(trust) => {
@@ -190,10 +192,29 @@ impl RuntimeSessionService {
         };
         self.session.advance_config_generation();
 
-        for root in revoked_roots {
-            if let Some(config_root) = self.integration.config_root() {
-                let _ =
-                    crate::security::sandbox::remove_bubblewrap_managed_home(config_root, &root);
+        if !revoked_roots.is_empty()
+            && let Some(config_root) = self.integration.config_root()
+        {
+            if deferred {
+                if let Some(database_path) = self.integration.project_trust_database_path() {
+                    let work = crate::runtime::transitions::RuntimeRevokedHomeMaintenance::new(
+                        config_root.to_path_buf(),
+                        database_path.to_path_buf(),
+                        revision,
+                        revoked_roots,
+                        self.integration.prompt_policy_epoch.clone(),
+                    );
+                    self.persistence.queue_config(
+                        crate::runtime::RuntimeSideEffect::MaintainRevokedHomes { work },
+                    );
+                }
+            } else {
+                for root in revoked_roots {
+                    let _ = crate::security::sandbox::remove_bubblewrap_managed_home(
+                        config_root,
+                        &root,
+                    );
+                }
             }
         }
         Ok(Some(changed_layers))

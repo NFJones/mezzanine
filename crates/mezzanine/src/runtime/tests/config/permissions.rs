@@ -1370,6 +1370,76 @@ fn runtime_prompt_overlay_freezes_only_changed_static_catalog() {
     }
 }
 
+/// A deferred refusal contracts live trust immediately but leaves home
+/// maintenance to the persistence worker, qualified by the adopted revision.
+#[test]
+fn runtime_prompt_overlay_queues_revision_bound_home_maintenance() {
+    for (retrust, replace_root) in [(false, false), (true, false), (false, true)] {
+        let mut service = test_runtime_service();
+        let root = temp_root("prompt-trust-maintenance");
+        let config_root = root.join("config");
+        let project = root.join("project");
+        fs::create_dir_all(project.join(".git")).unwrap();
+        service.set_config_root(config_root.clone());
+        service.set_pane_current_working_directory("%1", project.clone());
+        let home =
+            crate::security::sandbox::prepare_bubblewrap_managed_home(&config_root, &project)
+                .unwrap();
+        let database = config_root.join("project-trust.sqlite");
+        let mut trust = ProjectTrustStore::default();
+        trust
+            .decide(project.clone(), TrustDecision::Trusted, None)
+            .unwrap();
+        trust.save_to_file(&database).unwrap();
+        service.set_project_trust_store(trust.clone(), Some(database.clone()));
+
+        let work = service.capture_prompt_overlay_work("%1").execute().unwrap();
+        ProjectTrustStore::default()
+            .save_to_file(&database)
+            .unwrap();
+        let observation = work.observe_for_adoption();
+        assert!(!observation.admits_prompt());
+        assert!(
+            service
+                .adopt_prompt_overlay("%1", Ok(observation), false)
+                .is_err()
+        );
+        assert!(
+            service
+                .project_trust_store()
+                .unwrap()
+                .records()
+                .next()
+                .is_none()
+        );
+        assert!(home.host_path.exists(), "adoption must not run maintenance");
+
+        let effects = service.drain_config_persistence_transition().side_effects;
+        let [RuntimeSideEffect::MaintainRevokedHomes { work }] = effects.as_slice() else {
+            panic!("expected one qualified maintenance effect: {effects:?}");
+        };
+        if retrust {
+            trust.save_to_file(&database).unwrap();
+        }
+        if replace_root {
+            service.set_config_root(root.join("replacement-config"));
+        }
+        work.clone().execute().unwrap();
+        assert_eq!(home.host_path.exists(), retrust || replace_root);
+        if !retrust && !replace_root {
+            let replacement =
+                crate::security::sandbox::prepare_bubblewrap_managed_home(&config_root, &project)
+                    .unwrap();
+            work.clone().execute().unwrap();
+            assert!(
+                replacement.host_path.exists(),
+                "delivery does not replay maintenance"
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
 /// Trust reapply announces the root selected on the worker, even if the
 /// repository marker goes away after the observation cutoff.
 #[test]
