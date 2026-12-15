@@ -230,7 +230,7 @@ pub(crate) struct RuntimePromptHistoryPolicyWork {
 pub(crate) struct RuntimePromptHistoryPolicyObservation {
     source: RuntimePromptOverlayWork,
     trust: Result<Option<crate::security::project::ProjectTrustSnapshot>>,
-    layer_trust: BTreeMap<PathBuf, bool>,
+    reconciliation: super::trust_refresh::PreparedProjectTrustReconciliation,
     overlays: Result<()>,
 }
 
@@ -241,25 +241,33 @@ impl RuntimePromptHistoryPolicyObservation {
         overlays: Result<()>,
     ) -> Self {
         // Reconcile only the captured installed image, not an unpublished candidate.
-        let layer_trust = match &trust {
-            Ok(Some(snapshot)) if Some(&snapshot.store) != source.trust.as_ref() => source
-                .installed
-                .iter()
-                .filter(|layer| layer.scope == ConfigScope::ProjectOverlay)
-                .filter_map(|layer| layer.path.as_ref())
-                .map(|path| {
-                    (
-                        path.clone(),
-                        project_overlay_is_trusted(Some(&snapshot.store), path),
-                    )
-                })
-                .collect(),
-            _ => BTreeMap::new(),
+        let reconciliation = match &trust {
+            Ok(Some(snapshot)) if Some(&snapshot.store) != source.trust.as_ref() => {
+                super::trust_refresh::PreparedProjectTrustReconciliation {
+                    layer_trust: source
+                        .installed
+                        .iter()
+                        .filter(|layer| layer.scope == ConfigScope::ProjectOverlay)
+                        .filter_map(|layer| layer.path.as_ref())
+                        .map(|path| {
+                            (
+                                path.clone(),
+                                project_overlay_is_trusted(Some(&snapshot.store), path),
+                            )
+                        })
+                        .collect(),
+                    revoked_roots: super::trust_refresh::revoked_project_trust_roots(
+                        source.trust.as_ref(),
+                        &snapshot.store,
+                    ),
+                }
+            }
+            _ => Default::default(),
         };
         Self {
             source,
             trust,
-            layer_trust,
+            reconciliation,
             overlays,
         }
     }
@@ -769,7 +777,7 @@ impl RuntimeSessionService {
         {
             return Err(MezError::conflict("prompt history policy source changed"));
         }
-        self.apply_observed_project_trust(observation.trust, Some(&observation.layer_trust))?;
+        self.apply_observed_project_trust(observation.trust, Some(observation.reconciliation))?;
         if self.session.config_generation != generation {
             return Err(MezError::conflict(
                 "project trust changed during prompt history preparation",
@@ -812,7 +820,7 @@ impl RuntimeSessionService {
         let observation = prepared.observation.take().ok_or_else(|| {
             MezError::invalid_state("prompt overlay policy observation is missing")
         })?;
-        self.apply_observed_project_trust(observation.trust, Some(&observation.layer_trust))?;
+        self.apply_observed_project_trust(observation.trust, Some(observation.reconciliation))?;
         let candidate = prepared.prepared?;
         if self.session.config_generation != prepared.source.generation {
             return Err(MezError::conflict("prompt overlay preparation is stale"));

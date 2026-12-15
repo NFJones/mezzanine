@@ -14,6 +14,31 @@ use crate::security::project::{
 };
 use std::{collections::BTreeMap, path::PathBuf};
 
+/// Filesystem-qualified reconciliation inputs for the exact observed trust image.
+#[derive(Debug, Clone, Default)]
+pub(super) struct PreparedProjectTrustReconciliation {
+    pub(super) layer_trust: BTreeMap<PathBuf, bool>,
+    pub(super) revoked_roots: Vec<PathBuf>,
+}
+
+/// A trust lookup may canonicalize paths. Deferred callers compute this on
+/// their worker; cleanup is not authorized until the actor adopts the image.
+pub(super) fn revoked_project_trust_roots(
+    previous: Option<&ProjectTrustStore>,
+    next: &ProjectTrustStore,
+) -> Vec<PathBuf> {
+    previous
+        .into_iter()
+        .flat_map(ProjectTrustStore::records)
+        .filter(|record| record.state == TrustDecision::Trusted)
+        .filter(|record| {
+            next.get(&record.project_root)
+                .is_none_or(|current| current.state != TrustDecision::Trusted)
+        })
+        .map(|record| record.project_root.clone())
+        .collect()
+}
+
 /// Reads one persisted trust image without access to live runtime state.
 pub(super) fn observe_project_trust(path: Option<&Path>) -> Result<Option<ProjectTrustSnapshot>> {
     path.map(|path| {
@@ -42,7 +67,7 @@ impl RuntimeSessionService {
     pub(super) fn apply_observed_project_trust(
         &mut self,
         observation: Result<Option<ProjectTrustSnapshot>>,
-        layer_trust: Option<&BTreeMap<PathBuf, bool>>,
+        prepared: Option<PreparedProjectTrustReconciliation>,
     ) -> Result<bool> {
         let snapshot = match observation {
             Ok(Some(snapshot)) => snapshot,
@@ -60,7 +85,7 @@ impl RuntimeSessionService {
             return Ok(false);
         }
         let changed_layers =
-            self.reconcile_project_trust_snapshot_with_layers(snapshot, layer_trust)?;
+            self.reconcile_project_trust_snapshot_with_observation(snapshot, prepared)?;
         self.finish_project_trust_refresh(changed_layers, "external_project_trust_refresh")
     }
 
@@ -105,13 +130,13 @@ impl RuntimeSessionService {
         &mut self,
         snapshot: ProjectTrustSnapshot,
     ) -> Result<Option<Vec<String>>> {
-        self.reconcile_project_trust_snapshot_with_layers(snapshot, None)
+        self.reconcile_project_trust_snapshot_with_observation(snapshot, None)
     }
 
-    fn reconcile_project_trust_snapshot_with_layers(
+    fn reconcile_project_trust_snapshot_with_observation(
         &mut self,
         snapshot: ProjectTrustSnapshot,
-        layer_trust: Option<&BTreeMap<PathBuf, bool>>,
+        prepared: Option<PreparedProjectTrustReconciliation>,
     ) -> Result<Option<Vec<String>>> {
         let semantic_change = self
             .integration
@@ -123,22 +148,16 @@ impl RuntimeSessionService {
             return Ok(None);
         }
 
-        let old_store = self
-            .integration
-            .project_trust_store()
-            .cloned()
-            .unwrap_or_default();
-        let revoked_roots = old_store
-            .records()
-            .filter(|record| record.state == TrustDecision::Trusted)
-            .filter(|record| {
-                snapshot
-                    .store
-                    .get(&record.project_root)
-                    .is_none_or(|current| current.state != TrustDecision::Trusted)
-            })
-            .map(|record| record.project_root.clone())
-            .collect::<Vec<_>>();
+        let (layer_trust, revoked_roots) = match prepared {
+            Some(prepared) => (Some(prepared.layer_trust), prepared.revoked_roots),
+            None => (
+                None,
+                revoked_project_trust_roots(
+                    self.integration.project_trust_store(),
+                    &snapshot.store,
+                ),
+            ),
+        };
 
         self.integration
             .set_project_trust_store(Some(snapshot.store));

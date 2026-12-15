@@ -2559,7 +2559,7 @@ impl RuntimeSessionService {
                     "transcript source changed during prompt history preparation",
                 ));
             }
-            let observation = dispatch.policy_observation.clone();
+            let observation = dispatch.policy_observation.as_deref().cloned();
             // Direct service fixtures have no worker; execute the same check
             // only after revalidating the original in-process ownership.
             #[cfg(test)]

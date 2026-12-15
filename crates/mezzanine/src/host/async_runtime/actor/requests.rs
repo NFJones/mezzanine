@@ -944,7 +944,7 @@ impl AsyncRuntimeSessionActor {
                 .await;
                 let (history, worker_elapsed_ms) = match prepared {
                     Ok((history, policy, context_inputs, receipt, elapsed_ms)) => {
-                        dispatch.policy_observation = Some(policy);
+                        dispatch.policy_observation = Some(Box::new(policy));
                         dispatch.context_inputs = context_inputs;
                         dispatch.worker_receipt = receipt;
                         (history, Some(elapsed_ms))
