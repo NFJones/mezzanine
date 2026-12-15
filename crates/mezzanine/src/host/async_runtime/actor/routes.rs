@@ -89,6 +89,7 @@ struct ClaimedProgramHook {
     effect: RuntimeSideEffect,
     unstarted_drop: Arc<AtomicBool>,
     launch_authority: Arc<AtomicBool>,
+    prompt_observation_started: bool,
     prompt_launch: Option<Arc<AtomicBool>>,
 }
 
@@ -911,6 +912,7 @@ impl RuntimeSideEffectRouter {
             effect,
             unstarted_drop,
             launch_authority,
+            prompt_observation_started: false,
             prompt_launch: None,
         });
         (Some(offer), newly_drained)
@@ -999,6 +1001,21 @@ impl RuntimeSideEffectRouter {
         }
     }
 
+    /// Start at most one policy observation for this physical offer.
+    pub(super) fn begin_retained_hook_observation(
+        &mut self,
+        receipt: &HookCompletionReceipt,
+    ) -> bool {
+        let Some(claim) = self.claimed_hook.as_mut() else {
+            return false;
+        };
+        if claim.receipt != *receipt || claim.prompt_observation_started {
+            return false;
+        }
+        claim.prompt_observation_started = true;
+        true
+    }
+
     /// Issue a single grant for this claim. Consuming the grant immediately
     /// before spawn competes with actor-side revocation of the same permit.
     pub(super) fn grant_retained_hook_launch(
@@ -1006,7 +1023,11 @@ impl RuntimeSideEffectRouter {
         receipt: &HookCompletionReceipt,
     ) -> Option<Arc<AtomicBool>> {
         let claim = self.claimed_hook.as_mut()?;
-        if claim.receipt != *receipt || claim.prompt_launch.is_some() {
+        if claim.receipt != *receipt
+            || !claim.prompt_observation_started
+            || claim.prompt_launch.is_some()
+            || !claim.launch_authority.load(Ordering::SeqCst)
+        {
             return None;
         }
         let permit = Arc::new(AtomicBool::new(true));

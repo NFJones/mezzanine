@@ -1074,10 +1074,25 @@ impl RuntimeSessionService {
         observation: RuntimePromptHistoryPolicyObservation,
         generation: u64,
     ) -> Result<()> {
+        match self.reconcile_prompt_policy_observation(observation, generation)? {
+            Some(refusal) => Err(refusal),
+            None => Ok(()),
+        }
+    }
+
+    /// Keeps an original prompt's local refusal distinct from a failure to
+    /// reconcile the shared trust policy.
+    pub(in crate::runtime) fn reconcile_prompt_policy_observation(
+        &mut self,
+        observation: RuntimePromptHistoryPolicyObservation,
+        generation: u64,
+    ) -> Result<Option<MezError>> {
         if observation.source.generation != generation
             || !self.prompt_policy_source_is_current(&observation.source)
         {
-            return Err(MezError::conflict("prompt history policy source changed"));
+            return Ok(Some(MezError::conflict(
+                "prompt history policy source changed",
+            )));
         }
         self.apply_observed_project_trust(
             observation.trust,
@@ -1085,11 +1100,11 @@ impl RuntimeSessionService {
             Some(&observation.installed_inputs),
         )?;
         if self.session.config_generation != generation {
-            return Err(MezError::conflict(
+            return Ok(Some(MezError::conflict(
                 "project trust changed during prompt history preparation",
-            ));
+            )));
         }
-        observation.overlays
+        Ok(observation.overlays.err())
     }
 
     /// The installed layer allocation and trust contents are part of the fence:

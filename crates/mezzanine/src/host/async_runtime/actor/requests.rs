@@ -5366,6 +5366,61 @@ impl AsyncRuntimeSessionActor {
                 false
             }
             AsyncRuntimeRequest::AuthorizeRetainedPromptHook { receipt, reply } => {
+                if reply.is_closed() {
+                    return false;
+                }
+                let Some(owner) = self
+                    .side_effect_routes
+                    .retained_prompt_hook_owner(&receipt)
+                    .cloned()
+                else {
+                    let _ = reply.send(Ok(None));
+                    return false;
+                };
+                if !self
+                    .side_effect_routes
+                    .begin_retained_hook_observation(&receipt)
+                {
+                    let _ = reply.send(Ok(None));
+                    return false;
+                }
+                let (work, permit) = match self.service.capture_retained_hook_policy(&owner) {
+                    Ok(Some(input)) => input,
+                    Ok(None) | Err(_) => {
+                        self.service.cancel_retained_prompt_hook(&owner);
+                        let _ = reply.send(Ok(None));
+                        return false;
+                    }
+                };
+                let sender = self.sender.clone();
+                self.spawn_history_worker(async move {
+                    let observation = tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        work.observe()
+                    })
+                    .await
+                    .map_err(|error| {
+                        MezError::invalid_state(format!(
+                            "retained hook policy worker failed: {error}"
+                        ))
+                    });
+                    let _ = sender
+                        .send(AsyncRuntimeRequestEnvelope::new(
+                            AsyncRuntimeRequest::CompleteRetainedPromptHookAuthorization {
+                                receipt,
+                                observation: Box::new(observation),
+                                reply,
+                            },
+                        ))
+                        .await;
+                });
+                false
+            }
+            AsyncRuntimeRequest::CompleteRetainedPromptHookAuthorization {
+                receipt,
+                observation,
+                reply,
+            } => {
                 if !reply.is_closed() {
                     let result = (|| {
                         let Some(owner) = self
@@ -5375,7 +5430,10 @@ impl AsyncRuntimeSessionActor {
                         else {
                             return Ok(None);
                         };
-                        if !self.service.authorize_retained_prompt_hook(&owner)? {
+                        if !self
+                            .service
+                            .authorize_retained_prompt_hook(&owner, *observation)?
+                        {
                             return Ok(None);
                         }
                         let Some(permit) =

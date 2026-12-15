@@ -212,7 +212,8 @@ mod accounting;
 mod config_apply;
 pub(in crate::runtime) use config_apply::ProjectOverlayRefresh;
 pub(crate) use config_apply::{
-    RuntimePreparedPromptOverlay, RuntimePromptHistoryPolicyObservation, RuntimePromptOverlayWork,
+    RuntimePreparedPromptOverlay, RuntimePromptHistoryPolicyObservation,
+    RuntimePromptHistoryPolicyWork, RuntimePromptOverlayWork,
 };
 mod construction;
 mod mcp_helpers;

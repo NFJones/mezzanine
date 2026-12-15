@@ -535,10 +535,39 @@ impl RuntimeSessionService {
         }
     }
 
+    /// Captures policy without reading it on the actor. A cancelled prompt's
+    /// blocking check keeps its capacity until the physical worker returns.
+    pub(crate) fn capture_retained_hook_policy(
+        &self,
+        continuation: &super::ProgramHookContinuation,
+    ) -> Result<
+        Option<(
+            super::RuntimePromptHistoryPolicyWork,
+            std::sync::Arc<tokio::sync::OwnedSemaphorePermit>,
+        )>,
+    > {
+        let Some(owner) = self.matching_retained_prompt_hook(continuation) else {
+            return Ok(None);
+        };
+        if self.require_live().is_err() || !self.retained_hook_dispatch_is_current(&owner.dispatch)
+        {
+            return Ok(None);
+        }
+        let permit = match &owner.dispatch.permit {
+            Some(permit) => permit.clone(),
+            None => self.reserve_agent_source_preparation()?,
+        };
+        Ok(Some((
+            self.capture_prompt_history_policy_work(&owner.dispatch),
+            permit,
+        )))
+    }
+
     /// An already offered effect still needs its original prompt owner to issue.
     pub(crate) fn authorize_retained_prompt_hook(
         &mut self,
         continuation: &super::ProgramHookContinuation,
+        observation: Result<super::RuntimePromptHistoryPolicyObservation>,
     ) -> Result<bool> {
         let super::ProgramHookContinuation::RetainedPrompt {
             pane,
@@ -559,7 +588,20 @@ impl RuntimeSessionService {
             return Ok(false);
         }
         let dispatch = owner.dispatch.clone();
-        match self.check_retained_hook_authority(&dispatch) {
+        let authority = if self.require_live().is_err()
+            || !self.retained_hook_dispatch_is_current(&dispatch)
+        {
+            Ok(Some(MezError::conflict(
+                "retained submit hook owner changed",
+            )))
+        } else {
+            match observation {
+                Ok(observation) => self
+                    .reconcile_prompt_policy_observation(observation, dispatch.config_generation),
+                Err(error) => Ok(Some(error)),
+            }
+        };
+        match authority {
             Ok(None) => Ok(true),
             refusal => {
                 self.integration.retained_prompt_hooks().remove(pane);
