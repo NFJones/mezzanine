@@ -25,6 +25,27 @@ impl Drop for FixtureRoot {
 /// Only the replacement prompt may commit the waiting peer occurrence.
 #[tokio::test(flavor = "current_thread")]
 async fn prompt_history_native_worker_retains_capacity_after_stop() {
+    qualify_prompt_history_peer_receipt(PromptReceiveFault::Presentation).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn prompt_history_peer_receipt_recovers_original_turn() {
+    for fault in [
+        PromptReceiveFault::AfterContext,
+        PromptReceiveFault::AfterCursor,
+    ] {
+        qualify_prompt_history_peer_receipt(fault).await;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PromptReceiveFault {
+    Presentation,
+    AfterContext,
+    AfterCursor,
+}
+
+async fn qualify_prompt_history_peer_receipt(fault: PromptReceiveFault) {
     use futures_util::FutureExt;
     use mez_agent::messaging::{Envelope, MessageScope, Recipient};
 
@@ -183,11 +204,17 @@ async fn prompt_history_native_worker_retains_capacity_after_stop() {
         assert_eq!(pending.messages.len(), 1);
         assert_eq!(pending.messages[0].sequence, accepted.sequence);
 
-        // Retain the committed receipt so we can check its exact owner even
-        // when the best-effort presentation flush cannot complete.
-        actor
-            .service
-            .fail_next_received_peer_message_presentation_for_tests();
+        match fault {
+            PromptReceiveFault::Presentation => actor
+                .service
+                .fail_next_received_peer_message_presentation_for_tests(),
+            PromptReceiveFault::AfterContext => actor
+                .service
+                .fail_next_peer_message_receive_after_context_storage_for_tests(),
+            PromptReceiveFault::AfterCursor => actor
+                .service
+                .fail_next_peer_message_receive_after_cursor_advance_for_tests(),
+        }
         actor
             .service
             .execute_agent_shell_control_command(&primary, "distinct replacement prompt")
@@ -206,6 +233,43 @@ async fn prompt_history_native_worker_retains_capacity_after_stop() {
             "worker commit alone cannot acknowledge mail"
         );
         Box::pin(actor.handle_request(history)).await;
+        let [original] = actor.service.agent_turn_ledger().turns() else {
+            panic!("expected one replacement turn for {fault:?}");
+        };
+        let turn_id = original.turn_id.clone();
+        if fault != PromptReceiveFault::Presentation {
+            assert!(actor.service.pending_agent_provider_tasks().is_empty());
+            assert_eq!(
+                cursor(&actor.service),
+                if fault == PromptReceiveFault::AfterContext {
+                    before
+                } else {
+                    accepted.sequence
+                },
+                "{fault:?}"
+            );
+            assert_eq!(
+                actor
+                    .service
+                    .snapshot_unsettled_received_peer_message_presentations()
+                    .len(),
+                usize::from(fault == PromptReceiveFault::AfterCursor),
+                "snapshots cannot publish a pre-cursor receipt"
+            );
+            assert!(actor.service.agent_turn_contexts().contains_key(&turn_id));
+
+            // Normal delivery maintenance reconciles the canonical receive,
+            // not the prompt. It must release the exact queued turn once.
+            for generation in [1, 2] {
+                actor
+                    .service
+                    .apply_peer_message_delivery_timer(now, generation)
+                    .unwrap();
+                let tasks = actor.service.pending_agent_provider_tasks();
+                assert_eq!(tasks.len(), 1, "{fault:?}, sweep {generation}");
+                assert_eq!(tasks[0].turn_id, turn_id);
+            }
+        }
         assert_eq!(cursor(&actor.service), accepted.sequence);
         assert!(
             actor
@@ -220,23 +284,26 @@ async fn prompt_history_native_worker_retains_capacity_after_stop() {
         let [turn] = turns else {
             panic!("expected only the replacement turn, got {turns:?}");
         };
-        let receipts = actor
-            .service
-            .snapshot_unsettled_received_peer_message_presentations();
-        let [receipt] = receipts.as_slice() else {
-            panic!("expected one retained receipt, got {receipts:?}");
-        };
-        assert_eq!(receipt.turn_id, turn.turn_id);
-        assert_eq!(receipt.conversation_id, turn.conversation_id);
-        assert_eq!(receipt.recipient_agent_id, recipient.as_str());
-        assert_eq!(receipt.sequence, accepted.sequence);
-        assert_eq!(
-            receipt.identity,
-            format!(
-                "peer-message recipient={recipient} sequence={} id={message_id}",
-                accepted.sequence
-            )
-        );
+        assert_eq!(turn.turn_id, turn_id);
+        if fault == PromptReceiveFault::Presentation {
+            let receipts = actor
+                .service
+                .snapshot_unsettled_received_peer_message_presentations();
+            let [receipt] = receipts.as_slice() else {
+                panic!("expected one retained receipt, got {receipts:?}");
+            };
+            assert_eq!(receipt.turn_id, turn.turn_id);
+            assert_eq!(receipt.conversation_id, turn.conversation_id);
+            assert_eq!(receipt.recipient_agent_id, recipient.as_str());
+            assert_eq!(receipt.sequence, accepted.sequence);
+            assert_eq!(
+                receipt.identity,
+                format!(
+                    "peer-message recipient={recipient} sequence={} id={message_id}",
+                    accepted.sequence
+                )
+            );
+        }
         let context = &actor.service.agent_turn_contexts()[&turn.turn_id];
         assert_eq!(
             context
