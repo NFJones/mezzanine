@@ -46,6 +46,15 @@ enum PromptReceiveFault {
 }
 
 async fn qualify_prompt_history_peer_receipt(fault: PromptReceiveFault) {
+    use crate::config::{ConfigFormat, ConfigLayer, ConfigScope};
+    use crate::host::async_runtime::{
+        AsyncAgentProviderServiceConfig, AsyncRuntimeSideEffectServiceConfig,
+        run_async_agent_provider_service, run_async_persistence_side_effect_service,
+        tests::fixtures::{
+            async_provider_concurrency_read_http_request,
+            async_provider_concurrency_write_chat_content_response,
+        },
+    };
     use futures_util::FutureExt;
     use mez_agent::messaging::{Envelope, MessageScope, Recipient};
 
@@ -59,14 +68,57 @@ async fn qualify_prompt_history_peer_receipt(fault: PromptReceiveFault) {
     service.set_agent_transcript_store(crate::storage::transcript::AgentTranscriptStore::new(
         root.0.join("transcripts"),
     ));
+    let listener = if fault == PromptReceiveFault::Presentation {
+        None
+    } else {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        service.set_auth_store(crate::security::auth::AuthStore::new(
+            crate::security::auth::AuthPaths::under_config_root(&root.0),
+        ));
+        service
+            .replace_config_layers(vec![ConfigLayer {
+                name: "prompt-receive-provider".into(),
+                path: None,
+                format: ConfigFormat::Toml,
+                scope: ConfigScope::Primary,
+                trusted: true,
+                text: format!(
+                    r#"
+[agents]
+default_provider = "local-chat"
+default_model_profile = "default"
+session_title_policy = "first_prompt"
+[providers.local-chat]
+kind = "openai-compatible"
+base_url = "http://{address}/v1"
+models = ["local-chat-model"]
+default_model = "local-chat-model"
+[providers.local-chat.options]
+maap_output = "structured_json"
+structured_output = "json_schema"
+[model_profiles.default]
+provider = "local-chat"
+model = "local-chat-model"
+"#
+                ),
+            }])
+            .unwrap();
+        Some(listener)
+    };
     let primary = service
         .attach_primary("prompt-primary", true, Size::new(160, 24).unwrap(), 10)
         .unwrap();
+    if listener.is_some() {
+        service
+            .start_initial_pane_process(Some("cat >/dev/null"))
+            .unwrap();
+    }
     service
         .agent_shell_store_mut()
         .enter_or_resume("%1")
         .unwrap();
-    let (_handle, mut actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+    let (handle, mut actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
     let held = (0..7)
         .map(|_| actor.service.reserve_agent_source_preparation().unwrap())
         .collect::<Vec<_>>();
@@ -261,10 +313,12 @@ async fn qualify_prompt_history_peer_receipt(fault: PromptReceiveFault) {
             // Normal delivery maintenance reconciles the canonical receive,
             // not the prompt. It must release the exact queued turn once.
             for generation in [1, 2] {
+                let previous_sources = actor.ready_dispatch_sources();
                 actor
                     .service
                     .apply_peer_message_delivery_timer(now, generation)
                     .unwrap();
+                actor.queue_newly_ready_dispatch_sources(previous_sources);
                 let tasks = actor.service.pending_agent_provider_tasks();
                 assert_eq!(tasks.len(), 1, "{fault:?}, sweep {generation}");
                 assert_eq!(tasks[0].turn_id, turn_id);
@@ -323,19 +377,118 @@ async fn qualify_prompt_history_peer_receipt(fault: PromptReceiveFault) {
             still_occupied,
             "Stop released capacity before native history exited"
         );
+        (turn_id, payload)
     };
     let outcome = tokio::time::timeout(
         std::time::Duration::from_secs(12),
         std::panic::AssertUnwindSafe(scenario).catch_unwind(),
     )
     .await;
-    drop(actor);
     drop(held);
     let joined = tokio::time::timeout(std::time::Duration::from_secs(5), workers.join()).await;
-    if let Err(panic) = outcome.expect("native prompt capacity scenario timed out") {
-        std::panic::resume_unwind(panic);
-    }
+    let (turn_id, payload) = match outcome.expect("native prompt capacity scenario timed out") {
+        Ok(original) => original,
+        Err(panic) => std::panic::resume_unwind(panic),
+    };
     assert_eq!(joined.unwrap().unwrap(), 4);
+
+    if let Some(listener) = listener {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let client = async {
+            let done = AtomicBool::new(false);
+            let provider = Box::pin(run_async_agent_provider_service(
+                &handle,
+                AsyncAgentProviderServiceConfig::new(1)
+                    .unwrap()
+                    .with_idle_interval(Duration::from_millis(5))
+                    .unwrap(),
+                |_, _| done.load(Ordering::SeqCst),
+            ));
+            let observe = async {
+                loop {
+                    run_async_persistence_side_effect_service(
+                        &handle,
+                        AsyncRuntimeSideEffectServiceConfig {
+                            max_polls: 4,
+                            drain_limit: 64,
+                            idle_interval: Duration::from_millis(1),
+                        },
+                        |_, _| false,
+                    )
+                    .await
+                    .unwrap();
+                    let (state, _) = handle
+                        .provider_turn_state_and_ownership_for_tests(&turn_id)
+                        .await
+                        .unwrap();
+                    match state {
+                        Some(mez_agent::AgentTurnState::Completed) => break,
+                        Some(mez_agent::AgentTurnState::Running) => (),
+                        other => panic!("unexpected recovered turn state: {other:?}"),
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                done.store(true, Ordering::SeqCst);
+            };
+            let server = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let request = async_provider_concurrency_read_http_request(&mut stream).await;
+                assert_eq!(request.matches(payload).count(), 1);
+                assert_eq!(request.matches("distinct replacement prompt").count(), 1);
+                let response = serde_json::json!({
+                    "rationale": "complete the recovered prompt",
+                    "actions": [{
+                        "type": "say",
+                        "status": "final",
+                        "content_type": "text/plain; charset=utf-8",
+                        "text": "recovered prompt executed"
+                    }]
+                });
+                async_provider_concurrency_write_chat_content_response(
+                    &mut stream,
+                    "local-chat-model",
+                    &response.to_string(),
+                )
+                .await;
+            };
+            let provider_scenario = async { tokio::join!(provider, observe, server).0 };
+            let outcome = std::panic::AssertUnwindSafe(tokio::time::timeout(
+                Duration::from_secs(10),
+                provider_scenario,
+            ))
+            .catch_unwind()
+            .await;
+            handle.shutdown().await.unwrap();
+            outcome
+        };
+        let (outcome, mut exit) = tokio::join!(
+            Box::pin(client),
+            Box::pin(async move { Box::new(actor.run().await) })
+        );
+        let retirement = exit.service.terminate_all_pane_processes();
+        let diagnostic = || {
+            exit.service
+                .pane_screen("%1")
+                .map(|screen| screen.normal_content_lines())
+        };
+        let report = match outcome {
+            Ok(Ok(report)) => report.unwrap(),
+            Ok(Err(_)) => panic!(
+                "recovered provider timed out for {fault:?}: {:?}",
+                diagnostic()
+            ),
+            Err(panic) => {
+                eprintln!("{fault:?}: {:?}", diagnostic());
+                std::panic::resume_unwind(panic);
+            }
+        };
+        assert_eq!(report.executions, 1);
+        assert_eq!(exit.service.agent_turn_ledger().turns().len(), 1);
+        assert!(exit.service.pending_agent_provider_tasks().is_empty());
+        retirement.unwrap();
+    }
 }
 
 /// A source change while the native worker is held must prevent the original
