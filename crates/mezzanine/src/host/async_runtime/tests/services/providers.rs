@@ -517,6 +517,44 @@ async fn qualify_prompt_history_worker_with_archive(
         rand::random::<u128>()
     ));
     std::fs::create_dir(&transcript_root).unwrap();
+    if typed_warm.is_some() {
+        // Claim the real provider work below without issuing a network request.
+        let auth = crate::security::auth::AuthStore::new(
+            crate::security::auth::AuthPaths::under_config_root(&transcript_root),
+        );
+        let credentials = auth.file_credential_store("openai").unwrap();
+        auth.login_with_api_key("openai", "openai", "synthetic-key", &credentials)
+            .unwrap();
+        service.set_auth_store(auth);
+        service
+            .replace_config_layers(vec![ConfigLayer {
+                name: "framed-prompt-claim".into(),
+                path: None,
+                format: ConfigFormat::Toml,
+                scope: ConfigScope::Primary,
+                trusted: true,
+                text: r#"
+[agents]
+default_provider = "openai"
+default_model_profile = "default"
+shell_mode = "pane"
+session_title_policy = "first_prompt"
+[permissions]
+sandbox = "policy-only"
+[providers.openai]
+kind = "openai"
+base_url = "http://127.0.0.1:9"
+models = ["test"]
+default_model = "test"
+[model_profiles.default]
+provider = "openai"
+model = "test"
+context_window_tokens = 128000
+"#
+                .into(),
+            }])
+            .unwrap();
+    }
     let typed = typed_warm.map(|_| Fixture::new());
     let transcript_store = AgentTranscriptStore::new(
         typed
@@ -1049,8 +1087,9 @@ async fn qualify_prompt_history_worker_with_archive(
         .await
         .expect("released history worker must commit before shutdown");
         assert_eq!(offer.pane_id, "%1");
+        let agent_id = AgentId::opaque(offer.agent_id.clone()).unwrap();
         let dispatch = RuntimeSideEffect::DispatchAgentProvider {
-            agent_id: AgentId::opaque(offer.agent_id.clone()).unwrap(),
+            agent_id: agent_id.clone(),
             turn_id: offer.turn_id.clone(),
         };
         assert_eq!(
@@ -1067,7 +1106,7 @@ async fn qualify_prompt_history_worker_with_archive(
             assert_eq!(again.output, replay.output);
             assert_eq!(
                 handle.pending_agent_provider_tasks().await.unwrap(),
-                vec![offer]
+                vec![offer.clone()]
             );
             assert!(
                 handle
@@ -1105,6 +1144,36 @@ async fn qualify_prompt_history_worker_with_archive(
                 applied
                     .phase_latency(AsyncRuntimeLatencyPhase::PromptHistoryApply)
                     .sum,
+            );
+        }
+        if let Some(fixture) = &typed {
+            let claim = handle
+                .claim_configured_agent_provider_task(agent_id.clone(), offer.turn_id.clone())
+                .await
+                .unwrap()
+                .expect("the original admitted prompt must reach provider claim");
+            assert_eq!(claim.turn.turn_id, offer.turn_id);
+            assert_eq!(claim.turn.conversation_id, conversation);
+            let context = claim.context.durable();
+            assert!(context.execution_group_is_pending(&fixture.group));
+            assert_eq!(
+                context
+                    .blocks()
+                    .iter()
+                    .filter(|block| block.content == "prepare the transcript history")
+                    .count(),
+                1
+            );
+            assert!(context.blocks().iter().all(|block| {
+                !block.content.starts_with("audit only ")
+                    && !block.content.contains("MUST_NOT_REENTER")
+            }));
+            assert!(
+                handle
+                    .claim_configured_agent_provider_task(agent_id, offer.turn_id)
+                    .await
+                    .unwrap()
+                    .is_none()
             );
         }
     };
