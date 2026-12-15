@@ -794,6 +794,118 @@ async fn prompt_overlay_worker_is_fenced_across_policy_replacement() {
     }
 }
 
+/// Pause revokes a retained submission even when its overlay worker already
+/// committed. Later delivery cannot enter submit hooks or adopt a new owner.
+#[tokio::test(flavor = "current_thread")]
+async fn retained_steering_pause_fences_overlay_worker_after_resume() {
+    for commit_first in [false, true] {
+        let root = FixtureRoot(std::env::temp_dir().join(format!(
+            "mez-retained-overlay-pause-{:032x}",
+            rand::random::<u128>()
+        )));
+        std::fs::create_dir(&root.0).unwrap();
+        let mut service = crate::test_support::runtime::RuntimeServiceFixture::new().build();
+        service.set_pane_current_working_directory("%1", root.0.clone());
+        let primary = service
+            .attach_primary(
+                "retained-overlay-pause",
+                true,
+                Size::new(160, 24).unwrap(),
+                10,
+            )
+            .unwrap();
+        service
+            .session_mut_for_tests()
+            .set_pane_live_state("%1", false)
+            .unwrap();
+        let conversation = service
+            .agent_shell_store_mut()
+            .enter_or_resume("%1")
+            .unwrap()
+            .session_id
+            .clone();
+        service
+            .ensure_runtime_message_identity("agent-%1", None, "agent", &[], 10)
+            .unwrap();
+        let epoch = service.agent_compaction_epoch("%1");
+        service
+            .queue_agent_compaction_steering(
+                "%1",
+                primary.clone(),
+                conversation,
+                epoch,
+                "retained original".into(),
+                "retained original".into(),
+            )
+            .unwrap();
+        let original = service.steering_presentation_receipts("%1").unwrap();
+        let (_handle, mut actor) =
+            AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+        let workers = actor.retain_history_workers_for_tests();
+        let (started, release) = workers.hold_next_overlay();
+        assert!(
+            actor
+                .service
+                .resume_agent_compaction_steering("%1")
+                .unwrap()
+        );
+        actor.dispatch_pending_agent_prompt_history();
+        tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        let committed = if commit_first {
+            release.notify_one();
+            Some(next_completion(&mut actor).await)
+        } else {
+            None
+        };
+
+        let target = actor
+            .service
+            .capture_agent_lifecycle_target(&primary, "%1")
+            .unwrap();
+        let pause = actor
+            .service
+            .pause_agent_lifecycle_target(&primary, &target)
+            .unwrap();
+        assert!(
+            actor
+                .service
+                .resume_agent_lifecycle_target(&primary, &target, pause)
+                .unwrap()
+        );
+        let completion = if let Some(completion) = committed {
+            completion
+        } else {
+            release.notify_one();
+            next_completion(&mut actor).await
+        };
+        assert!(matches!(
+            &completion,
+            AsyncRuntimeRequest::CompleteAgentPromptOverlayPreparation { dispatch, outcome, .. }
+                if outcome.is_ok() && dispatch.worker_receipt.is_some() == commit_first
+        ));
+        Box::pin(actor.handle_request(completion)).await;
+        assert!(!actor.service.agent_command_is_active("%1"));
+        assert!(
+            actor
+                .service
+                .take_pending_agent_history_preparations()
+                .is_empty()
+        );
+        assert!(actor.service.agent_turn_ledger().turns().is_empty());
+        let settled = actor.service.steering_presentation_receipts("%1").unwrap();
+        assert_eq!(settled.len(), 1);
+        assert_eq!(settled[0].id, original[0].id);
+        assert_eq!(
+            settled[0].status,
+            mez_agent::transcript::SteeringRecoveryStatus::NotSent
+        );
+        drop(actor);
+        assert_eq!(workers.join().await.unwrap(), 1);
+    }
+}
+
 /// An unobserved disk edit still refuses the worker result before history.
 #[tokio::test(flavor = "current_thread")]
 async fn prompt_overlay_completion_refuses_unobserved_edit() {
