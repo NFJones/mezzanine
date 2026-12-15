@@ -2350,12 +2350,13 @@ impl RuntimeSessionService {
         &self,
         dispatch: &crate::runtime::RuntimeAgentPromptHistoryDispatch,
     ) -> bool {
-        dispatch.steering_receipts.is_empty()
-            || (self
-                .session
-                .is_attached_primary(&dispatch.primary_client_id)
-                && !self.agent_is_human_paused(&dispatch.pane_id)
-                && !self.pane_is_closing(&dispatch.pane_id))
+        // Ordinary submissions, like retained steering, cannot transfer to a
+        // replacement primary while their history preparation is outstanding.
+        self.session
+            .is_attached_primary(&dispatch.primary_client_id)
+            && !self.pane_is_closing(&dispatch.pane_id)
+            && (dispatch.steering_receipts.is_empty()
+                || !self.agent_is_human_paused(&dispatch.pane_id))
     }
 
     /// Claims a queued prompt-history preparation while its actor snapshot remains current.

@@ -648,6 +648,42 @@ async fn accepted_history_completion_failure_does_not_invent_sources() {
     );
 }
 
+/// A replacement primary cannot adopt a prompt whose submitter detached
+/// while the original prompt still owned the history worker.
+#[tokio::test(flavor = "current_thread")]
+async fn ordinary_prompt_history_refuses_detached_submission_owner() {
+    let (_root, mut actor, primary, dispatch) = history_at_capacity();
+    let history =
+        crate::runtime::execute_runtime_agent_prompt_history_work(dispatch.history_work.clone());
+    assert!(history.is_ok());
+    actor
+        .service
+        .detach_primary(&primary, Size::new(80, 24).unwrap())
+        .unwrap();
+    let replacement = actor
+        .service
+        .attach_primary(
+            "completion-replacement",
+            true,
+            Size::new(80, 24).unwrap(),
+            10,
+        )
+        .unwrap();
+    assert_ne!(replacement, primary);
+    Box::pin(
+        actor.handle_request(AsyncRuntimeRequest::CompleteAgentPromptHistoryPreparation {
+            dispatch,
+            history,
+            worker_elapsed_ms: None,
+        }),
+    )
+    .await;
+    assert!(!actor.service.agent_command_is_active("%1"));
+    assert!(actor.service.agent_turn_ledger().turns().is_empty());
+    assert!(actor.service.pending_agent_provider_tasks().is_empty());
+    assert!(actor.refused_dispatch_sources.is_empty());
+}
+
 /// A conversation rebind invalidates an actual history claim. Its first stale
 /// completion retires that claim; a repeated old callback cannot affect the
 /// replacement. Only the replacement's completion may transfer a new turn.

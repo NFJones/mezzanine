@@ -784,11 +784,13 @@ async fn qualify_prompt_history_worker_with_archive(
             let persistence = run_async_persistence_side_effect_service(
                 &handle,
                 AsyncRuntimeSideEffectServiceConfig {
-                    max_polls: 2,
+                    max_polls: 64,
                     drain_limit: 64,
                     idle_interval: Duration::from_millis(1),
                 },
-                |polls, _| polls >= 2,
+                // The ordered writer can spend polls on earlier transcript
+                // claims. Drain the queued work and check the durable order.
+                |_, _| true,
             )
             .await
             .unwrap();

@@ -14847,6 +14847,9 @@ not permission to repeat the command or request construction.
 Deferred prompt history preparation MUST use the effective working directory
 that admitted the prompt. A different observed directory at claim or completion
 MUST prevent that history result from admitting a turn.
+The submitting primary MUST still be attached at history claim and completion.
+A replacement primary cannot inherit a pending prompt, and a closing pane MUST
+NOT admit its history result.
 A distinct ordinary prompt submitted to the same pane while its original prompt
 prepares MUST be refused before it enters recall or accepted-prompt presentation.
 Such a refusal is not steering and MUST NOT cancel the original preparation.
