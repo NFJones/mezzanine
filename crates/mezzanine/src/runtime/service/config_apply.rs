@@ -1117,15 +1117,29 @@ impl RuntimeSessionService {
             && self.agent_effective_working_directory(pane) == work.cwd
     }
 
-    /// Applies the observed policy only while the original live owner is current.
-    /// The source observation ends on the worker; it is not a filesystem lease.
+    #[cfg(test)]
     pub(crate) fn adopt_prompt_overlay(
         &mut self,
         pane: &str,
         outcome: Result<RuntimePreparedPromptOverlay>,
         admitted: bool,
     ) -> Result<Vec<PathBuf>> {
-        let mut prepared = outcome?;
+        let (sources, pending_root) =
+            self.adopt_prompt_overlay_for_submission(pane, outcome?, admitted)?;
+        match pending_root {
+            Some(root) => Err(Self::deferred_prompt_trust_error(&root)),
+            None => Ok(sources),
+        }
+    }
+
+    /// Applies the observed policy only while the original live owner is current.
+    /// The source observation ends on the worker; it is not a filesystem lease.
+    pub(crate) fn adopt_prompt_overlay_for_submission(
+        &mut self,
+        pane: &str,
+        mut prepared: RuntimePreparedPromptOverlay,
+        admitted: bool,
+    ) -> Result<(Vec<PathBuf>, Option<PathBuf>)> {
         if !self.prompt_overlay_work_is_current(pane, &prepared.source) {
             return Err(MezError::conflict("prompt overlay preparation is stale"));
         }
@@ -1155,10 +1169,10 @@ impl RuntimeSessionService {
                 Some(&outgoing_catalogs),
             )?;
         }
-        if let Some(root) = prepared.pending_trust.keys().next() {
-            return Err(Self::deferred_prompt_trust_error(root));
-        }
-        Ok(prepared.resolved_sources)
+        Ok((
+            prepared.resolved_sources,
+            prepared.pending_trust.into_keys().next(),
+        ))
     }
 
     fn qualify_prompt_outgoing_catalog_source(

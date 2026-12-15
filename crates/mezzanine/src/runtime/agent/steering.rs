@@ -517,6 +517,18 @@ impl RuntimeSessionService {
         }
     }
 
+    pub(in crate::runtime) fn deferred_prompt_receipts(
+        &self,
+        pane: &str,
+        conversation: &str,
+        command: u64,
+    ) -> &[Receipt] {
+        self.agent
+            .pending_deferred_steering
+            .get(&(pane.into(), conversation.into(), command))
+            .map_or(&[], Vec::as_slice)
+    }
+
     /// Revokes the live retained prompt command, without touching the pre-hook
     /// compaction queue or a different command on this pane.
     pub(in crate::runtime) fn cancel_retained_prompt_command(&mut self, pane: &str) -> bool {

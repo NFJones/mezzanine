@@ -306,6 +306,7 @@ mod skills;
 mod startup;
 mod steering;
 pub(crate) mod token_budget;
+pub(crate) use steering::Deferred as RuntimeDeferredSteering;
 pub(crate) use steering::Receipt as RuntimeSteeringReceipt;
 mod subagents;
 mod trace;

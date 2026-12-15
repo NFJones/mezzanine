@@ -1861,6 +1861,24 @@ impl RuntimeSessionService {
         prompt: &str,
         permit: std::sync::Arc<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<()> {
+        self.begin_agent_prompt_overlay_with_receipts(
+            primary_client_id,
+            pane_id,
+            prompt,
+            permit,
+            &[],
+        )
+    }
+
+    fn begin_agent_prompt_overlay_with_receipts(
+        &mut self,
+        primary_client_id: mez_core::ids::ClientId,
+        pane_id: &str,
+        prompt: &str,
+        permit: std::sync::Arc<tokio::sync::OwnedSemaphorePermit>,
+        receipts: &[crate::runtime::agent::RuntimeSteeringReceipt],
+    ) -> Result<()> {
+        self.check_deferred_history_owner_capacity(receipts)?;
         let session = self
             .agent_shell_store()
             .get(pane_id)
@@ -1888,6 +1906,12 @@ impl RuntimeSessionService {
             self.persistence.prompt_without_store_epoch()
         };
         let claim_generation = self.begin_agent_command_claim(pane_id, &conversation_id)?;
+        self.retain_deferred_history_receipts(
+            pane_id,
+            &conversation_id,
+            claim_generation,
+            receipts,
+        );
         let dispatch = crate::runtime::RuntimeAgentPromptOverlayDispatch {
             primary_client_id,
             pane_id: pane_id.to_string(),
@@ -1916,12 +1940,19 @@ impl RuntimeSessionService {
         &mut self,
         dispatch: &crate::runtime::RuntimeAgentPromptOverlayDispatch,
     ) -> bool {
+        let receipts = self.deferred_prompt_receipts(
+            &dispatch.pane_id,
+            &dispatch.conversation_id,
+            dispatch.claim_generation,
+        );
         if !self
             .session
             .is_attached_primary(&dispatch.primary_client_id)
             || self.pane_is_closing(&dispatch.pane_id)
             || self.agent_compaction_epoch(&dispatch.pane_id) != dispatch.compaction_epoch
             || self.agent_is_compacting(&dispatch.pane_id)
+            || (!receipts.is_empty() && self.agent_is_human_paused(&dispatch.pane_id))
+            || !self.deferred_steering_roots_are_current(&dispatch.pane_id, receipts)
             || !self
                 .agent_shell_store()
                 .get(&dispatch.pane_id)
@@ -1985,6 +2016,7 @@ impl RuntimeSessionService {
         {
             return Ok(false);
         }
+        let receipts = self.deferred_prompt_receipts(pane, conversation, generation);
         if !self
             .session
             .is_attached_primary(&dispatch.primary_client_id)
@@ -1992,6 +2024,8 @@ impl RuntimeSessionService {
             || self.agent_compaction_epoch(pane) != dispatch.compaction_epoch
             || self.agent_is_compacting(pane)
             || self.agent_shell_pane_has_active_turn(pane)
+            || (!receipts.is_empty() && self.agent_is_human_paused(pane))
+            || !self.deferred_steering_roots_are_current(pane, receipts)
             || !self.agent_shell_store().get(pane).is_some_and(|session| {
                 session.session_id == *conversation
                     && session.visibility == mez_agent::AgentShellVisibility::Visible
@@ -2001,6 +2035,7 @@ impl RuntimeSessionService {
                 .cancel_matching_agent_command(pane, conversation, generation);
             return Ok(false);
         }
+        let receipts = receipts.to_vec();
         let result = self
             .check_deferred_prompt_preconditions(pane)
             .and_then(|()| {
@@ -2017,12 +2052,18 @@ impl RuntimeSessionService {
                     .worker_receipt
                     .as_ref()
                     .is_none_or(|receipt| receipt.admitted());
-                self.adopt_prompt_overlay(pane, Ok(prepared), admitted)
-            })
-            .and_then(|sources| {
-                self.check_deferred_prompt_hooks(pane, &dispatch.prompt)?;
-                Ok(sources)
+                self.adopt_prompt_overlay_for_submission(pane, prepared, admitted)
             });
+        if !receipts.is_empty() {
+            return self.complete_retained_prompt_overlay(dispatch, receipts, result);
+        }
+        let result = result.and_then(|(sources, pending_root)| {
+            if let Some(root) = pending_root {
+                return Err(Self::deferred_prompt_trust_error(&root));
+            }
+            self.check_deferred_prompt_hooks(pane, &dispatch.prompt)?;
+            Ok(sources)
+        });
         self.agent.settle_agent_command(
             pane,
             conversation,
@@ -2048,6 +2089,52 @@ impl RuntimeSessionService {
             );
         }
         result
+    }
+
+    fn complete_retained_prompt_overlay(
+        &mut self,
+        dispatch: crate::runtime::RuntimeAgentPromptOverlayDispatch,
+        receipts: Vec<crate::runtime::agent::RuntimeSteeringReceipt>,
+        result: Result<(Vec<PathBuf>, Option<PathBuf>)>,
+    ) -> Result<bool> {
+        let pane = &dispatch.pane_id;
+        // Release the old command owner before transferring these occurrences
+        // to a new history claim or restoring them as a pre-hook hold.
+        self.agent.settle_agent_command(
+            pane,
+            &dispatch.conversation_id,
+            dispatch.claim_generation,
+            crate::runtime::RuntimeAgentCommandLifecyclePhase::Completed,
+        );
+        let admission = match result {
+            Ok((sources, None)) => self.reserve_prompt_and_enter_hooks(
+                dispatch.primary_client_id.clone(),
+                pane,
+                &dispatch.prompt,
+                receipts.clone(),
+                Some(dispatch.permit),
+                Some(sources),
+            ),
+            Ok((_, Some(root))) => {
+                let error = Self::deferred_prompt_trust_error(&root);
+                Ok(DeferredPromptAdmission::HeldForTrust(root, error))
+            }
+            Err(error) => Ok(DeferredPromptAdmission::HeldBeforeHooks(error)),
+        };
+        let steering = receipts
+            .into_iter()
+            .map(|receipt| crate::runtime::agent::RuntimeDeferredSteering {
+                client: dispatch.primary_client_id.clone(),
+                conversation: dispatch.conversation_id.clone(),
+                epoch: dispatch.compaction_epoch,
+                receipt,
+            })
+            .collect();
+        // An owned hold or refusal can still publish trust notices, queue
+        // policy maintenance, and update the pane. Report that settlement to
+        // the actor even when there is no hook or history dispatch to transfer.
+        self.settle_retained_steering_admission(pane, steering, admission)?;
+        Ok(true)
     }
 
     /// Accepts one interactive prompt before its immutable history enters a worker.
@@ -2111,11 +2198,30 @@ impl RuntimeSessionService {
         } else {
             None
         };
+        self.reserve_prompt_and_enter_hooks(
+            primary_client_id,
+            pane_id,
+            prompt,
+            steering_receipts,
+            permit,
+            None,
+        )
+    }
+
+    fn reserve_prompt_and_enter_hooks(
+        &mut self,
+        primary_client_id: mez_core::ids::ClientId,
+        pane_id: &str,
+        prompt: &str,
+        steering_receipts: Vec<crate::runtime::agent::RuntimeSteeringReceipt>,
+        permit: Option<std::sync::Arc<tokio::sync::OwnedSemaphorePermit>>,
+        sources: Option<Vec<PathBuf>>,
+    ) -> Result<DeferredPromptAdmission> {
         let retained = !steering_receipts.is_empty();
         if !retained && let Some(error) = self.deferred_prompt_block(pane_id, prompt, false)? {
             return Ok(DeferredPromptAdmission::Blocked(error));
         }
-        let dispatch = match self.reserve_agent_prompt_history(
+        let mut dispatch = match self.reserve_agent_prompt_history(
             primary_client_id,
             pane_id,
             prompt,
@@ -2127,6 +2233,7 @@ impl RuntimeSessionService {
             Err(error) if retained => return Ok(DeferredPromptAdmission::HeldBeforeHooks(error)),
             Err(error) => return Err(error),
         };
+        dispatch.resolved_overlay_sources = sources;
         if retained {
             if self.persistence.hook_uses_adapter() {
                 return self.start_retained_prompt_hook_pipeline(dispatch);
@@ -2367,12 +2474,44 @@ impl RuntimeSessionService {
             .map(|entry| entry.receipt.input.as_str())
             .collect::<Vec<_>>()
             .join("\n\n");
-        match self.begin_agent_prompt_history_with_receipts(
-            primary_client_id,
-            pane_id,
-            &prompt,
-            steering.iter().map(|entry| entry.receipt.clone()).collect(),
-        ) {
+        let receipts = steering
+            .iter()
+            .map(|entry| entry.receipt.clone())
+            .collect::<Vec<_>>();
+        let admission = if self.agent_source_preparation_uses_adapter() {
+            let result = self
+                .reserve_agent_prompt_overlay_preparation(pane_id)
+                .and_then(|permit| {
+                    self.begin_agent_prompt_overlay_with_receipts(
+                        primary_client_id,
+                        pane_id,
+                        &prompt,
+                        permit,
+                        &receipts,
+                    )
+                });
+            Ok(match result {
+                Ok(()) => DeferredPromptAdmission::Queued,
+                Err(error) => DeferredPromptAdmission::HeldBeforeHooks(error),
+            })
+        } else {
+            self.begin_agent_prompt_history_with_receipts(
+                primary_client_id,
+                pane_id,
+                &prompt,
+                receipts,
+            )
+        };
+        self.settle_retained_steering_admission(pane_id, steering, admission)
+    }
+
+    fn settle_retained_steering_admission(
+        &mut self,
+        pane_id: &str,
+        steering: Vec<crate::runtime::agent::RuntimeDeferredSteering>,
+        admission: Result<DeferredPromptAdmission>,
+    ) -> Result<bool> {
+        match admission {
             Ok(DeferredPromptAdmission::Queued | DeferredPromptAdmission::HookPending) => Ok(true),
             Ok(DeferredPromptAdmission::Stale) => {
                 self.agent

@@ -639,6 +639,41 @@ fn retained_steering_waits_for_history_capacity_before_submit_hooks() {
     );
     assert!(service.resume_agent_compaction_steering("%1").unwrap());
     assert!(!service.resume_agent_compaction_steering("%1").unwrap());
+    let mut work = service.take_pending_agent_history_preparations();
+    assert_eq!(work.len(), 1);
+    let crate::runtime::RuntimeAgentHistoryPreparationDispatch::PromptOverlay(mut overlay) =
+        work.pop().unwrap()
+    else {
+        panic!("expected an overlay before submit hooks");
+    };
+    assert!(
+        service
+            .drain_program_hook_transition()
+            .side_effects
+            .is_empty()
+    );
+    assert!(service.claim_agent_prompt_overlay_preparation(&overlay));
+    let claim = service
+        .issue_prompt_worker_claim(
+            &overlay.pane_id,
+            &overlay.conversation_id,
+            overlay.claim_generation,
+            &overlay.primary_client_id,
+            overlay.history_epoch.take(),
+        )
+        .unwrap();
+    let outcome = overlay
+        .work
+        .take()
+        .unwrap()
+        .execute()
+        .map(|prepared| prepared.observe_for_adoption());
+    overlay.worker_receipt = claim.commit(outcome.as_ref().is_ok_and(|work| work.admits_prompt()));
+    assert!(
+        service
+            .complete_agent_prompt_overlay_preparation(*overlay, outcome)
+            .unwrap()
+    );
     let dispatches = service.take_pending_agent_prompt_history_for_tests();
     let [dispatch] = dispatches.as_slice() else {
         panic!("expected one history dispatch, got {}", dispatches.len());
