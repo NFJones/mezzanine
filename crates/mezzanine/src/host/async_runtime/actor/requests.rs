@@ -807,6 +807,7 @@ impl AsyncRuntimeSessionActor {
             .register_transcript_receipt_dispatch(&receipts, &dispatch);
         let sender = self.sender.clone();
         let (predecessors, finished) = self.transcript_receipt_frontier.admit(&receipts);
+        let worker_slots = self.transcript_receipt_frontier.worker_slots();
         let dispatched = std::time::Instant::now();
         // Reserve in dispatch order, before a later worker can consume slots
         // needed by earlier queue entries. Exhaustion is a pre-I/O refusal.
@@ -866,8 +867,19 @@ impl AsyncRuntimeSessionActor {
                 return;
             }
             let ids = receipts.iter().map(|(id, ..)| *id).collect::<Vec<_>>();
+            let needs_storage = receipts.iter().any(|(_, effect, permit)| {
+                permit.is_some() || matches!(effect, RuntimeSideEffect::PersistInitialTranscript { .. })
+            });
+            // Same-owner followers and shared work waiting on a dependent
+            // predecessor must not occupy physical slots. A pre-I/O refusal
+            // likewise needs no physical capacity.
+            let slot = if needs_storage {
+                Some(worker_slots.acquire_owned().await.expect("receipt pool stays open"))
+            } else {
+                None
+            };
             let submitted = std::time::Instant::now();
-            let results = tokio::task::spawn_blocking(move || {
+            let admit_receipts = move || {
                 receipts
                     .into_iter()
                     .map(|(id, effect, permit)| {
@@ -930,20 +942,29 @@ impl AsyncRuntimeSessionActor {
                         (id, result)
                     })
                     .collect::<Vec<_>>()
-            })
-            .await
-            .unwrap_or_else(|error| {
-                ids.into_iter()
-                    .map(|id| {
-                        (
-                            id,
-                            Err(MezError::invalid_state(format!(
-                                "transcript receipt worker failed: {error}"
-                            ))),
-                        )
-                    })
-                    .collect()
-            });
+            };
+            let results = if let Some(slot) = slot {
+                tokio::task::spawn_blocking(move || {
+                    // The physical job owns capacity even if its async observer drops.
+                    let _slot = slot;
+                    admit_receipts()
+                })
+                .await
+                .unwrap_or_else(|error| {
+                    ids.into_iter()
+                        .map(|id| {
+                            (
+                                id,
+                                Err(MezError::invalid_state(format!(
+                                    "transcript receipt worker failed: {error}"
+                                ))),
+                            )
+                        })
+                        .collect()
+                })
+            } else {
+                admit_receipts()
+            };
             let elapsed_ms = Some((
                 u64::try_from(submitted.duration_since(dispatched).as_millis()).unwrap_or(u64::MAX),
                 u64::try_from(submitted.elapsed().as_millis()).unwrap_or(u64::MAX),

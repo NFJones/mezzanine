@@ -6,7 +6,8 @@
 
 use crate::runtime::RuntimeSideEffect;
 use crate::storage::transcript::AgentTranscriptStore;
-use tokio::sync::watch;
+use std::sync::Arc;
+use tokio::sync::{Semaphore, watch};
 
 pub(in crate::host::async_runtime) const MAX_OWNERS: usize = 4;
 /// Each retained selection pins three descriptors until the original claim settles.
@@ -25,8 +26,8 @@ pub(in crate::host::async_runtime) struct OrdinaryOwner {
 
 impl OrdinaryOwner {
     fn from_receipts(receipts: &[(u64, RuntimeSideEffect)]) -> Option<Self> {
-        // Bounded single-lane groups do not need a shared-store barrier.
-        if receipts.len() > MAX_OWNERS {
+        // Bound classification by the descriptor budget, not worker count.
+        if receipts.len() > MAX_LIVE_RECEIPTS {
             return None;
         }
         let ((_, first), rest) = receipts.split_first()?;
@@ -75,6 +76,10 @@ impl OrdinaryOwner {
         self.folded_conversation == other.folded_conversation
     }
 
+    pub(super) fn folded_conversation(&self) -> &str {
+        &self.folded_conversation
+    }
+
     pub(super) fn same_lane(&self, other: &Self) -> bool {
         self.same_conversation_name(other) && self.same_store(other)
     }
@@ -83,7 +88,7 @@ impl OrdinaryOwner {
 /// Only split a bounded cohort with no mixed store, initial projection, or
 /// oversized append. Same-lane dependencies still chain in enqueue order.
 pub(super) fn can_split_receipt_group(receipts: &[(u64, RuntimeSideEffect)]) -> bool {
-    if !(2..=MAX_OWNERS).contains(&receipts.len()) {
+    if !(2..=MAX_LIVE_RECEIPTS).contains(&receipts.len()) {
         return false;
     }
     let mut owners = receipts
@@ -102,15 +107,30 @@ pub(super) fn can_split_receipt_group(receipts: &[(u64, RuntimeSideEffect)]) -> 
 }
 
 /// Tracks only the latest physical completion in each dependency chain.
-/// Work beyond the small cohort enters as an ordered boundary; it cannot
-/// overtake earlier work or be starved by new submissions from active owners.
-#[derive(Debug, Default)]
+/// A saturated blocking pool does not create a logical dependency. Only
+/// ready workers queue for a permit, in the semaphore's FIFO order.
+#[derive(Debug)]
 pub(in crate::host::async_runtime) struct ReceiptFrontier {
     barrier: Option<watch::Receiver<bool>>,
     lanes: Vec<(OrdinaryOwner, watch::Receiver<bool>)>,
+    workers: Arc<Semaphore>,
+}
+
+impl Default for ReceiptFrontier {
+    fn default() -> Self {
+        Self {
+            barrier: None,
+            lanes: Vec::new(),
+            workers: Arc::new(Semaphore::new(MAX_OWNERS)),
+        }
+    }
 }
 
 impl ReceiptFrontier {
+    pub(super) fn worker_slots(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.workers)
+    }
+
     /// Returns exact predecessors and a completion signal to retain until join.
     pub(super) fn admit(
         &mut self,
@@ -131,10 +151,8 @@ impl ReceiptFrontier {
                 predecessors.push(std::mem::replace(previous, completion));
                 return (predecessors, finished);
             }
-            if self.lanes.len() < MAX_OWNERS {
-                self.lanes.push((owner, completion));
-                return (predecessors, finished);
-            }
+            self.lanes.push((owner, completion));
+            return (predecessors, finished);
         }
         predecessors.extend(self.lanes.drain(..).map(|(_, previous)| previous));
         self.barrier = Some(completion);
@@ -149,7 +167,7 @@ mod tests {
     use mez_agent::transcript::{TranscriptEntry, TranscriptRole};
 
     #[test]
-    fn saturated_cohort_orders_overflow_before_later_work() {
+    fn saturation_adds_no_logical_fence_but_shared_work_still_joins_all_lanes() {
         let store = AgentTranscriptStore::new(std::env::temp_dir());
         let receipt = |id, conversation: &str| {
             [(
@@ -186,24 +204,37 @@ mod tests {
         assert!(alias[0].same_channel(&incumbents[0].subscribe()));
 
         let (overflow, overflow_done) = frontier.admit(&receipt(101, "overflow"));
-        assert_eq!(overflow.len(), MAX_OWNERS);
+        assert!(overflow.is_empty());
+        let (later, later_done) = frontier.admit(&receipt(102, "owner-1"));
+        assert_eq!(later.len(), 1);
+        assert!(later[0].same_channel(&incumbents[1].subscribe()));
+
+        let (shared, shared_done) = frontier.admit(&receipt(103, "archived"));
+        assert_eq!(shared.len(), MAX_OWNERS + 1);
         assert!(
-            overflow
+            shared
                 .iter()
                 .any(|lane| lane.same_channel(&alias_done.subscribe()))
         );
-        let (later, _) = frontier.admit(&receipt(102, "owner-1"));
-        assert_eq!(later.len(), 1);
-        assert!(later[0].same_channel(&overflow_done.subscribe()));
+        assert!(
+            shared
+                .iter()
+                .any(|lane| lane.same_channel(&overflow_done.subscribe()))
+        );
+        assert!(
+            shared
+                .iter()
+                .any(|lane| lane.same_channel(&later_done.subscribe()))
+        );
+        let (after_shared, _) = frontier.admit(&receipt(104, "after-shared"));
+        assert_eq!(after_shared.len(), 1);
+        assert!(after_shared[0].same_channel(&shared_done.subscribe()));
 
-        for incumbent in incumbents {
-            incumbent.send_replace(true);
-        }
-        assert_eq!(overflow.iter().filter(|lane| !*lane.borrow()).count(), 1);
-        alias_done.send_replace(true);
-        assert!(overflow.iter().all(|lane| *lane.borrow()));
-        assert!(!*later[0].borrow());
-        overflow_done.send_replace(true);
+        incumbents[1].send_replace(true);
         assert!(*later[0].borrow());
+        assert!(!*alias[0].borrow());
+        alias_done.send_replace(true);
+        overflow_done.send_replace(true);
+        assert!(!*after_shared[0].borrow());
     }
 }

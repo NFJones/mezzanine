@@ -10,6 +10,25 @@ use super::super::*;
 use crate::test_support::runtime::SessionFixture;
 use mez_agent::transcript::{TranscriptEntry, TranscriptRole};
 
+struct ReceiptTestRoot(std::path::PathBuf);
+
+impl ReceiptTestRoot {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "mez-receipt-saturation-{:032x}",
+            rand::random::<u128>()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        Self(root)
+    }
+}
+
+impl Drop for ReceiptTestRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Builds one valid immutable receipt row without provider or live pane state.
 fn row(conversation_id: &str) -> TranscriptEntry {
     TranscriptEntry {
@@ -121,16 +140,22 @@ async fn async_actor_admits_independent_receipt_while_original_scan_is_held() {
 /// receipt is held. A's next row must still wait for its predecessor.
 #[tokio::test(flavor = "current_thread")]
 async fn receipt_admission_mixed_submission_releases_independent_write_before_reply() {
-    assert_mixed_submission_releases_independent_write(false).await;
+    assert_mixed_submission_releases_independent_write(false, 2).await;
 }
 
 /// An audit after both owners must not serialize their receipt admission.
 #[tokio::test(flavor = "current_thread")]
 async fn receipt_admission_mixed_submission_with_trailing_audit() {
-    assert_mixed_submission_releases_independent_write(true).await;
+    assert_mixed_submission_releases_independent_write(true, 2).await;
 }
 
-async fn assert_mixed_submission_releases_independent_write(trailing_audit: bool) {
+/// A busy lane with four proposals still counts as one owner, not four.
+#[tokio::test(flavor = "current_thread")]
+async fn receipt_admission_mixed_submission_counts_owners_not_effects() {
+    assert_mixed_submission_releases_independent_write(true, 4).await;
+}
+
+async fn assert_mixed_submission_releases_independent_write(trailing_audit: bool, a_rows: u64) {
     use crate::host::async_runtime::side_effects::{
         WithheldPersistenceAck, run_persistence_with_withheld_ack_for_tests,
     };
@@ -152,10 +177,12 @@ async fn assert_mixed_submission_releases_independent_write(trailing_audit: bool
     let store = AgentTranscriptStore::new(&root);
     let a = row("mixed-a");
     let a_path = store.transcript_path(&a.conversation_id).unwrap();
-    let follower = TranscriptEntry {
-        sequence: 2,
-        ..a.clone()
-    };
+    let lane_a: Vec<_> = (1..=a_rows)
+        .map(|sequence| TranscriptEntry {
+            sequence,
+            ..a.clone()
+        })
+        .collect();
     let b = row("mixed-b");
     let b_path = store.transcript_path(&b.conversation_id).unwrap();
     let b_batch = TranscriptAppendBatch::owned_rows(vec![b.clone()]).unwrap();
@@ -184,15 +211,12 @@ async fn assert_mixed_submission_releases_independent_write(trailing_audit: bool
     let audit_path = root.join("audit.jsonl");
     let audit_bytes = b"{\"event\":\"after-receipts\"}\n";
     let client = async {
-        let mut effects = vec![
-            effect(&a),
-            effect(&follower),
-            RuntimeSideEffect::PersistTranscriptEntries {
-                store: store.clone(),
-                path: b_path.clone(),
-                batch: b_batch.clone(),
-            },
-        ];
+        let mut effects: Vec<_> = lane_a.iter().map(effect).collect();
+        effects.push(RuntimeSideEffect::PersistTranscriptEntries {
+            store: store.clone(),
+            path: b_path.clone(),
+            batch: b_batch.clone(),
+        });
         if trailing_audit {
             effects.push(RuntimeSideEffect::PersistAuditLog {
                 path: audit_path.clone(),
@@ -293,15 +317,18 @@ async fn assert_mixed_submission_releases_independent_write(trailing_audit: bool
     };
     let ((report, (before_release, replied_early, reply)), _) =
         tokio::join!(Box::pin(client), Box::pin(actor.run()));
-    assert_eq!(reply.unwrap(), 3 + usize::from(trailing_audit));
-    assert_eq!(report.unwrap().completed, 3 + u64::from(trailing_audit));
+    assert_eq!(
+        reply.unwrap(),
+        lane_a.len() + 1 + usize::from(trailing_audit)
+    );
+    assert_eq!(
+        report.unwrap().completed,
+        a_rows + 1 + u64::from(trailing_audit)
+    );
     if trailing_audit {
         assert_eq!(std::fs::read(audit_path).unwrap(), audit_bytes);
     }
-    assert_eq!(
-        store.inspect(&a.conversation_id).unwrap(),
-        vec![a, follower]
-    );
+    assert_eq!(store.inspect(&a.conversation_id).unwrap(), lane_a);
     assert!(
         !replied_early,
         "producer replied before A's receipt was released"
@@ -320,6 +347,253 @@ async fn assert_mixed_submission_releases_independent_write(trailing_audit: bool
             1
         ),
     );
+}
+
+/// A returned physical admission slot is available to an independent owner
+/// even when the other workers and their original receipts remain held.
+#[tokio::test(flavor = "current_thread")]
+async fn receipt_admission_reuses_one_slot_while_other_workers_are_held() {
+    use crate::host::async_runtime::actor::receipt_frontier::MAX_OWNERS;
+    use crate::storage::transcript::TranscriptAppendBatch;
+
+    let scratch = ReceiptTestRoot::new();
+    let root = &scratch.0;
+    std::fs::create_dir(root.join(".append-receipts")).unwrap();
+    let store = AgentTranscriptStore::new(root);
+    let service = RuntimeSessionService::for_agent_presentation_projection(
+        SessionFixture::new().build(),
+        root.join("unused.sock"),
+        1,
+        crate::runtime::RuntimePresentationSettings::default(),
+        1_000,
+        100,
+    )
+    .unwrap();
+    let (handle, mut actor) = AsyncRuntimeActorFixture::from_service(service)
+        .build()
+        .unwrap();
+    actor.transcript_receipt_slots =
+        std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_OWNERS + 1));
+    let client = async {
+        let effect = |entry: &TranscriptEntry| RuntimeSideEffect::PersistTranscriptEntries {
+            store: store.clone(),
+            path: store.transcript_path(&entry.conversation_id).unwrap(),
+            batch: TranscriptAppendBatch::owned_rows(vec![entry.clone()]).unwrap(),
+        };
+        let mut incumbents = Vec::new();
+        for i in 0..MAX_OWNERS {
+            let entry = row(&format!("incumbent-{i}"));
+            let (observed, entered) = std::sync::mpsc::channel();
+            let (release, resume) = std::sync::mpsc::channel();
+            store.gate_conversation_receipt_enumeration_for_tests(
+                &entry.conversation_id,
+                observed,
+                resume,
+            );
+            let mut submit = Box::pin(handle.queue_runtime_side_effects(vec![effect(&entry)]));
+            tokio::select! {
+                result = &mut submit => panic!("incumbent returned before its gate: {result:?}"),
+                result = tokio::task::spawn_blocking(move || entered.recv_timeout(Duration::from_secs(3))) => result.unwrap().unwrap(),
+            }
+            incumbents.push((release, submit, entry));
+        }
+
+        let sibling = row("overflow-sibling");
+        let sibling_path = store.transcript_path(&sibling.conversation_id).unwrap();
+        let sibling_batch = TranscriptAppendBatch::owned_rows(vec![sibling.clone()]).unwrap();
+        let mut submit = Box::pin(handle.queue_runtime_side_effects(vec![
+            RuntimeSideEffect::PersistTranscriptEntries {
+                store: store.clone(),
+                path: sibling_path.clone(),
+                batch: sibling_batch.clone(),
+            },
+        ]));
+        assert!(futures_util::poll!(submit.as_mut()).is_pending());
+        // The metrics request is behind the submission in the actor inbox.
+        handle.metrics().await.unwrap();
+        let refused = row("descriptor-capacity-refusal");
+        let capacity = tokio::time::timeout(
+            Duration::from_secs(2),
+            handle.queue_runtime_side_effects(vec![effect(&refused)]),
+        )
+        .await;
+        let (release, returned, _) = incumbents.pop().unwrap();
+        release.send(()).unwrap();
+        assert_eq!(returned.await.unwrap(), 1);
+        let before_release = tokio::time::timeout(Duration::from_secs(3), async {
+            assert_eq!((&mut submit).await.unwrap(), 1);
+            let report = run_async_persistence_side_effect_service(
+                &handle,
+                AsyncRuntimeSideEffectServiceConfig {
+                    max_polls: 2,
+                    drain_limit: 1,
+                    ..Default::default()
+                },
+                |_, _| false,
+            )
+            .await
+            .unwrap();
+            assert_eq!((report.completed, report.failed), (2, 0));
+            assert_eq!(store.inspect(&sibling.conversation_id).unwrap(), [sibling]);
+            assert!(
+                !handle
+                    .owns_transcript_claim_for_tests(sibling_batch, sibling_path)
+                    .await
+                    .unwrap()
+            );
+            for (_, submit, entry) in &mut incumbents {
+                assert!(futures_util::poll!(submit.as_mut()).is_pending());
+                assert!(
+                    !store
+                        .transcript_path(&entry.conversation_id)
+                        .unwrap()
+                        .exists()
+                );
+            }
+        })
+        .await;
+
+        for (release, _, _) in &incumbents {
+            release.send(()).unwrap();
+        }
+        for (_, submit, _) in incumbents {
+            assert_eq!(submit.await.unwrap(), 1);
+        }
+        handle.shutdown().await.unwrap();
+        assert!(
+            capacity
+                .expect("descriptor refusal must not wait for a worker")
+                .unwrap_err()
+                .is_transcript_receipt_capacity_refusal()
+        );
+        assert!(
+            !store
+                .has_unsettled_append_receipts(&refused.conversation_id)
+                .unwrap()
+        );
+        before_release
+    };
+    let (before_release, _) = tokio::join!(Box::pin(client), Box::pin(actor.run()));
+    before_release
+        .expect("one returned receipt slot must let the sibling settle while the others are held");
+}
+
+/// Free physical slots must remain useful after exactly one full scan window
+/// of permanent refusals. The original journals and claims stay retained.
+#[tokio::test(flavor = "current_thread")]
+async fn receipt_admission_writer_progress_at_parked_claim_scan_limit() {
+    use crate::host::async_runtime::actor::routes::BOOKKEEPING_SCAN_LIMIT;
+    use crate::storage::transcript::TranscriptAppendBatch;
+
+    let scratch = ReceiptTestRoot::new();
+    let root = &scratch.0;
+    let store = AgentTranscriptStore::new(root);
+    let service = RuntimeSessionService::for_agent_presentation_projection(
+        SessionFixture::new().build(),
+        root.join("unused.sock"),
+        1,
+        crate::runtime::RuntimePresentationSettings::default(),
+        1_000,
+        100,
+    )
+    .unwrap();
+    let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
+        .build()
+        .unwrap();
+    let client = async {
+        let submit = |name: &str| {
+            let entry = row(name);
+            let batch = TranscriptAppendBatch::owned_rows(vec![entry]).unwrap();
+            let path = store.transcript_path(name).unwrap();
+            let admitted = handle.queue_runtime_side_effects(vec![
+                RuntimeSideEffect::PersistTranscriptEntries {
+                    store: store.clone(),
+                    path: path.clone(),
+                    batch: batch.clone(),
+                },
+            ]);
+            async move {
+                assert_eq!(admitted.await.unwrap(), 1);
+                (batch, path)
+            }
+        };
+        let drain_one = || {
+            run_async_persistence_side_effect_service(
+                &handle,
+                AsyncRuntimeSideEffectServiceConfig {
+                    max_polls: 1,
+                    drain_limit: 1,
+                    ..Default::default()
+                },
+                |_, _| false,
+            )
+        };
+        let mut originals = Vec::new();
+        for i in 0..BOOKKEEPING_SCAN_LIMIT {
+            let name = format!("parked-{i}");
+            let (batch, path) = submit(&name).await;
+            let journal = std::fs::read_dir(root.join(".append-receipts"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| {
+                    path.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with(&format!("{name}-"))
+                })
+                .unwrap();
+            let bytes = std::fs::read(&journal).unwrap();
+            let original = root.join(format!("original-{i}"));
+            std::fs::rename(&journal, &original).unwrap();
+            std::fs::write(&journal, &bytes).unwrap();
+            let refusal = drain_one().await.unwrap();
+            assert_eq!(
+                (refusal.drained, refusal.completed, refusal.failed),
+                (1, 0, 1)
+            );
+            originals.push((batch, path, journal, original, bytes));
+        }
+        let (sibling_batch, sibling_path) = submit("after-parked-claims").await;
+        let sibling = drain_one().await.unwrap();
+        assert_eq!(
+            (sibling.drained, sibling.completed, sibling.failed),
+            (1, 1, 0)
+        );
+        assert_eq!(
+            store.inspect("after-parked-claims").unwrap(),
+            [row("after-parked-claims")]
+        );
+        assert!(
+            !handle
+                .owns_transcript_claim_for_tests(sibling_batch, sibling_path)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .has_unsettled_append_receipts("after-parked-claims")
+                .unwrap()
+        );
+        for (batch, path, journal, original, bytes) in originals {
+            assert!(!path.exists());
+            assert!(
+                !root
+                    .join(batch.conversation_id())
+                    .join("row-origins.sqlite3")
+                    .exists()
+            );
+            assert!(
+                handle
+                    .owns_transcript_claim_for_tests(batch, path)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(std::fs::read(journal).unwrap(), bytes);
+            assert_eq!(std::fs::read(original).unwrap(), bytes);
+        }
+        handle.shutdown().await.unwrap();
+    };
+    tokio::join!(Box::pin(client), Box::pin(actor.run()));
 }
 
 /// A successful admission names the original journal, not a byte-identical

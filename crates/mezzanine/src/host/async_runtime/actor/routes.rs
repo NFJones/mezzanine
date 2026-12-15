@@ -7,14 +7,14 @@ use crate::runtime::{
     AsyncHookEvent, HookCompletionReceipt, PaneProcessInstance, PersistenceEvent,
     RenderInvalidationReason, RuntimeSideEffect, TranscriptWriteFailureEvidence,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{
     Arc, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 
 /// Bounds selection checks, not just the number of work items returned.
-const BOOKKEEPING_SCAN_LIMIT: usize = 64;
+pub(in crate::host::async_runtime) const BOOKKEEPING_SCAN_LIMIT: usize = 64;
 
 /// One unstarted worker offer. Dropping it before `begin` proves no child
 /// was issued. Retained prompts extend that proof through authorization.
@@ -145,7 +145,7 @@ struct TranscriptWriteAttemptState {
 impl ClaimedTranscript {
     /// A terminal refusal has no live worker or possible RAW mutation, but
     /// retains its original receipt and all potentially aliased dependencies.
-    fn parked_ordinary_owner(&self) -> Option<OrdinaryOwner> {
+    fn parked_ordinary_name(&self) -> Option<String> {
         if self.blocked
             && !self.prior_raw_possible
             && self.first_write_failure.is_some()
@@ -154,7 +154,9 @@ impl ClaimedTranscript {
                 .as_ref()
                 .is_some_and(|attempt| attempt.observed && !attempt.final_drain)
         {
-            OrdinaryOwner::from_effect(&self.effect)
+            OrdinaryOwner::from_effect(&self.effect)?;
+            RuntimeSideEffectRouter::transcript_mutation_conversation(&self.effect)
+                .map(str::to_ascii_lowercase)
         } else {
             None
         }
@@ -262,6 +264,10 @@ pub(crate) struct RuntimeSideEffectRouter {
     parallel_append_scan: (usize, Vec<OrdinaryOwner>, Option<usize>),
     /// Ordered transcript effects claimed by a worker but not yet acknowledged.
     claimed_transcripts: VecDeque<ClaimedTranscript>,
+    /// Terminal pre-RAW claims still own their original effects and fences but
+    /// have no worker or retry to consider in the active scan.
+    parked_transcripts: BTreeMap<u64, ClaimedTranscript>,
+    parked_transcript_names: BTreeSet<String>,
     /// One count per queued mutation or original claim. A recovered queue
     /// entry borrows its original claim's fence rather than adding another.
     transcript_fences: HashMap<String, usize>,
@@ -1657,13 +1663,9 @@ impl RuntimeSideEffectRouter {
                 RuntimeSideEffect::PersistSavedSessionRetention { .. }
                     | RuntimeSideEffect::PersistAuditLog { .. }
                     | RuntimeSideEffect::PersistTrackedAuditLog { .. }
-            ) && self.claimed_transcripts.len()
-                < BOOKKEEPING_SCAN_LIMIT
-                && self
-                    .claimed_transcripts
-                    .iter()
-                    .all(|claim| claim.parked_ordinary_owner().is_some());
-            return (self.claimed_transcripts.is_empty() || after_terminal_refusal)
+            );
+            return self.claimed_transcripts.is_empty()
+                && (self.parked_transcripts.is_empty() || after_terminal_refusal)
                 && (first || !Self::is_ordered_writer_boundary(queued));
         }
         let Some(conversation) = Self::transcript_mutation_conversation(&queued.effect) else {
@@ -1673,6 +1675,17 @@ impl RuntimeSideEffectRouter {
         // retry the original claim in order, but cannot bypass an unresolved
         // predecessor just because the queued append has a different name.
         first
+            && !self
+                .parked_transcript_names
+                .contains(&conversation.to_ascii_lowercase())
+            && !self
+                .parked_transcripts
+                .first_key_value()
+                .is_some_and(|(&id, _)| {
+                    queued
+                        .recovered_claim
+                        .is_none_or(|recovered| id < recovered)
+                })
             && !self.claimed_transcripts.iter().any(|claim| {
                 Some(claim.id) != queued.recovered_claim
                     && (queued.recovered_claim.is_none_or(|id| claim.id < id)
@@ -1825,15 +1838,9 @@ impl RuntimeSideEffectRouter {
                 protected_conversation_ids,
                 ..
             } = &mut queued.effect
-                && self.claimed_transcripts.len() < BOOKKEEPING_SCAN_LIMIT
             {
                 // Include possibly aliased store handles. Protection is deny-only.
-                protected_conversation_ids.extend(self.claimed_transcripts.iter().filter_map(
-                    |claim| {
-                        claim.parked_ordinary_owner()?;
-                        Self::transcript_mutation_conversation(&claim.effect).map(str::to_owned)
-                    },
-                ));
+                protected_conversation_ids.extend(self.parked_transcript_names.iter().cloned());
             }
             if let Some(id) = queued.claim_id
                 && queued.recovered_claim.is_none()
@@ -1930,12 +1937,13 @@ impl RuntimeSideEffectRouter {
         }
         if !self.persistence.is_empty()
             || !self.claimed_transcripts.is_empty()
+            || !self.parked_transcripts.is_empty()
             || !self.claimed_history_writes.is_empty()
         {
             return Err(crate::MezError::invalid_state(format!(
                 "persistence writer cannot finish with unresolved retained work (queued={}, transcript_claims={}, history_writes={})",
                 self.persistence.len(),
-                self.claimed_transcripts.len(),
+                self.claimed_transcripts.len() + self.parked_transcripts.len(),
                 self.claimed_history_writes.len(),
             )));
         }
@@ -1960,18 +1968,8 @@ impl RuntimeSideEffectRouter {
         }
         let mut active_attempts = 0;
         let mut seen = Vec::new();
-        let mut parked = Vec::new();
         for claim in &self.claimed_transcripts {
             let attempt = claim.attempt.as_ref();
-            if let Some(owner) = claim.parked_ordinary_owner() {
-                // This claim cannot be reissued by this actor, has no live
-                // writer, and has no possible RAW (or prior-history recovery)
-                // from any attempt. There is no outstanding catalog write to
-                // race, even if a later handle aliases its root. Do not infer
-                // independence of live writers from their paths or handles.
-                parked.push(owner);
-                continue;
-            }
             // Observing a failed ordered attempt returns its physical slot,
             // not its ordering fence. Retry it on the ordered path.
             if attempt.is_none_or(|attempt| !attempt.parallel) {
@@ -2006,7 +2004,9 @@ impl RuntimeSideEffectRouter {
                 reached_barrier = true;
                 break;
             }
-            if parked.iter().any(|old| old.same_conversation_name(&owner))
+            if self
+                .parked_transcript_names
+                .contains(owner.folded_conversation())
                 || held_owners.iter().any(|old| old.same_lane(&owner))
                 || seen.iter().any(|(old, id)| {
                     old.same_lane(&owner) && (id.is_none() || *id != queued.recovered_claim)
@@ -2701,15 +2701,24 @@ impl RuntimeSideEffectRouter {
         if !self.owns_claimed_transcript_id(id, entries, path) {
             return;
         }
-        if let Some(claim) = self
+        if let Some(position) = self
             .claimed_transcripts
-            .iter_mut()
-            .find(|claim| claim.id == id)
+            .iter()
+            .position(|claim| claim.id == id)
         {
+            let claim = &mut self.claimed_transcripts[position];
             claim.blocked = true;
             // Blocked claims never receive another writer offer. Preserve the
             // logical fence and on-disk journal, not a permanently pinned slot.
             claim.receipt = None;
+            if let Some(name) = claim.parked_ordinary_name() {
+                let claim = self
+                    .claimed_transcripts
+                    .remove(position)
+                    .expect("located claim");
+                self.parked_transcript_names.insert(name);
+                self.parked_transcripts.insert(id, claim);
+            }
         }
         self.parallel_append_scan = Default::default();
         self.remove_recovered_persistence(id);
@@ -2760,6 +2769,7 @@ impl RuntimeSideEffectRouter {
     ) -> bool {
         self.claimed_transcripts
             .iter()
+            .chain(self.parked_transcripts.values())
             .map(|claim| &claim.effect)
             .chain(self.persistence.iter().map(|queued| &queued.effect))
             .any(|effect| {
@@ -3447,40 +3457,51 @@ mod transcript_claim_tests {
     #[test]
     fn parallel_append_parks_only_authenticated_pre_raw_refusals() {
         for uncertain in [false, true] {
-            let root = std::env::temp_dir().join("mez-route-parked-append");
-            let original = crate::storage::transcript::AgentTranscriptStore::new(&root);
-            let replacement = crate::storage::transcript::AgentTranscriptStore::new(&root);
-            let mut route = RuntimeSideEffectRouter::default();
-            let push = |route: &mut RuntimeSideEffectRouter,
-                        store: &crate::storage::transcript::AgentTranscriptStore,
-                        conversation: &str| {
-                let batch = crate::storage::transcript::TranscriptAppendBatch::owned_rows(vec![
-                    TranscriptEntry {
-                        conversation_id: conversation.into(),
-                        sequence: 1,
-                        created_at_unix_seconds: 1,
-                        role: TranscriptRole::User,
-                        turn_id: "turn-1".into(),
-                        agent_id: "agent-%1".into(),
-                        pane_id: "%1".into(),
-                        content: "generated append".into(),
-                    },
-                ])
-                .unwrap();
-                let path = store.transcript_path(conversation).unwrap();
-                route.push_persistence(RuntimeSideEffect::PersistTranscriptEntries {
-                    store: store.clone(),
-                    path: path.clone(),
-                    batch: batch.clone(),
-                });
-                let id = route.next_transcript_claim_id();
-                assert!(route.finish_transcript_receipt(id, true));
-                (id, batch, path)
-            };
-            let (failed, batch, path) = push(&mut route, &original, "parked");
-            let Some((_, Some(attempt))) = route.drain_persistence_attempts(8, None, true).pop()
-            else {
-                panic!("expected the original ordered write attempt");
+            assert_parallel_append_parking(uncertain, 1);
+        }
+    }
+
+    #[test]
+    fn parallel_append_parking_does_not_exhaust_active_scan() {
+        assert_parallel_append_parking(false, BOOKKEEPING_SCAN_LIMIT);
+    }
+
+    fn assert_parallel_append_parking(uncertain: bool, retained: usize) {
+        let root = std::env::temp_dir().join("mez-route-parked-append");
+        let original = crate::storage::transcript::AgentTranscriptStore::new(&root);
+        let replacement = crate::storage::transcript::AgentTranscriptStore::new(&root);
+        let mut route = RuntimeSideEffectRouter::default();
+        let push = |route: &mut RuntimeSideEffectRouter,
+                    store: &crate::storage::transcript::AgentTranscriptStore,
+                    conversation: &str| {
+            let batch = crate::storage::transcript::TranscriptAppendBatch::owned_rows(vec![
+                TranscriptEntry {
+                    conversation_id: conversation.into(),
+                    sequence: 1,
+                    created_at_unix_seconds: 1,
+                    role: TranscriptRole::User,
+                    turn_id: "turn-1".into(),
+                    agent_id: "agent-%1".into(),
+                    pane_id: "%1".into(),
+                    content: "generated append".into(),
+                },
+            ])
+            .unwrap();
+            let path = store.transcript_path(conversation).unwrap();
+            route.push_persistence(RuntimeSideEffect::PersistTranscriptEntries {
+                store: store.clone(),
+                path: path.clone(),
+                batch: batch.clone(),
+            });
+            let id = route.next_transcript_claim_id();
+            assert!(route.finish_transcript_receipt(id, true));
+            (id, batch, path)
+        };
+        let mut originals = Vec::new();
+        for index in 0..retained {
+            let (failed, batch, path) = push(&mut route, &original, &format!("parked-{index}"));
+            let Some((_, Some(attempt))) = route.drain_parallel_append() else {
+                panic!("expected the original write attempt at index {index}");
             };
             drop(attempt.physical);
             if uncertain {
@@ -3513,32 +3534,35 @@ mod transcript_claim_tests {
                 "generated pre-RAW refusal",
             );
             route.block_claimed_transcript_id(failed, &batch, &path);
-
-            let (alias, _, _) = push(&mut route, &replacement, "PARKED");
-            let (sibling, sibling_batch, sibling_path) = push(&mut route, &replacement, "sibling");
-            route.push_persistence(RuntimeSideEffect::Persist {
-                target: crate::runtime::PersistenceTarget::AuditLog,
-                path: root.join("audit.jsonl"),
-                bytes: Vec::new(),
-                mode: crate::runtime::PersistenceWriteMode::Append,
-            });
-            let (later, _, _) = push(&mut route, &replacement, "after-barrier");
-            if !uncertain {
-                let Some((_, Some(attempt))) = route.drain_parallel_append() else {
-                    panic!("expected the independent write before the barrier");
-                };
-                assert_eq!(attempt.claim_id, sibling);
-                drop(attempt.physical);
-                assert!(route.observe_transcript_attempt(sibling, Some(&attempt.occurrence)));
-                assert!(route.settle_claimed_transcript_id(sibling, &sibling_batch, &sibling_path));
-            }
-            assert!(route.drain_parallel_append().is_none());
-            assert!(route.drain_persistence_attempts(8, None, true).is_empty());
-            assert!(route.retains_transcript_claim_for_tests(&batch, &path));
-            assert!(route.final_writer_drain_ready().is_err());
-            assert_eq!(route.persistence.front().unwrap().claim_id, Some(alias));
-            assert_eq!(route.persistence.back().unwrap().claim_id, Some(later));
+            originals.push((batch, path));
         }
+
+        let (alias, _, _) = push(&mut route, &replacement, "PARKED-0");
+        let (sibling, sibling_batch, sibling_path) = push(&mut route, &replacement, "sibling");
+        route.push_persistence(RuntimeSideEffect::Persist {
+            target: crate::runtime::PersistenceTarget::AuditLog,
+            path: root.join("audit.jsonl"),
+            bytes: Vec::new(),
+            mode: crate::runtime::PersistenceWriteMode::Append,
+        });
+        let (later, _, _) = push(&mut route, &replacement, "after-barrier");
+        if !uncertain {
+            let Some((_, Some(attempt))) = route.drain_parallel_append() else {
+                panic!("expected the independent write before the barrier");
+            };
+            assert_eq!(attempt.claim_id, sibling);
+            drop(attempt.physical);
+            assert!(route.observe_transcript_attempt(sibling, Some(&attempt.occurrence)));
+            assert!(route.settle_claimed_transcript_id(sibling, &sibling_batch, &sibling_path));
+        }
+        assert!(route.drain_parallel_append().is_none());
+        assert!(route.drain_persistence_attempts(8, None, true).is_empty());
+        for (batch, path) in originals {
+            assert!(route.retains_transcript_claim_for_tests(&batch, &path));
+        }
+        assert!(route.final_writer_drain_ready().is_err());
+        assert_eq!(route.persistence.front().unwrap().claim_id, Some(alias));
+        assert_eq!(route.persistence.back().unwrap().claim_id, Some(later));
     }
 
     /// A serial offer remains a barrier even when its payload would otherwise
