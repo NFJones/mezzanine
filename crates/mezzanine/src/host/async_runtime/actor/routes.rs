@@ -550,6 +550,7 @@ impl RuntimeSideEffectRouter {
             effect,
             RuntimeSideEffect::Persist { .. }
                 | RuntimeSideEffect::PersistConfig { .. }
+                | RuntimeSideEffect::MaintainRevokedHomes { .. }
                 | RuntimeSideEffect::PersistAuditLog { .. }
                 | RuntimeSideEffect::PersistTrackedAuditLog { .. }
                 | RuntimeSideEffect::PersistTranscriptEntries { .. }
@@ -621,7 +622,6 @@ impl RuntimeSideEffectRouter {
             *self
                 .transcript_fences
                 .entry(conversation.to_owned())
-                | RuntimeSideEffect::MaintainRevokedHomes { .. }
                 .or_default() += 1;
         }
         if let Some(id) = claim_id {
