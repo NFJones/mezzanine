@@ -22,9 +22,11 @@ impl Drop for FixtureRoot {
 
 /// With only one slot free, the overlay must transfer it to prompt history.
 /// Stop cancels adoption, not custody of the running native worker's slot.
+/// Only the replacement prompt may commit the waiting peer occurrence.
 #[tokio::test(flavor = "current_thread")]
 async fn prompt_history_native_worker_retains_capacity_after_stop() {
     use futures_util::FutureExt;
+    use mez_agent::messaging::{Envelope, MessageScope, Recipient};
 
     let root = FixtureRoot(std::env::temp_dir().join(format!(
         "mez-prompt-native-capacity-{:032x}",
@@ -92,6 +94,58 @@ async fn prompt_history_native_worker_retains_capacity_after_stop() {
         Box::pin(actor.handle_request(overlay)).await;
         started.notified().await;
 
+        // Put one original occurrence in the delivery ledger without running a
+        // separate idle-receive sweep. Only prompt admission may consume it.
+        let now = crate::runtime::current_unix_millis();
+        let recipient = actor
+            .service
+            .ensure_runtime_message_identity("agent-%1", None, "agent", &[], now)
+            .unwrap()
+            .agent_id;
+        let sender = actor
+            .service
+            .ensure_runtime_message_identity("agent-prompt-fixture", None, "agent", &[], now)
+            .unwrap();
+        actor
+            .service
+            .message_service_mut()
+            .subscribe_from_retained_start(&recipient)
+            .unwrap();
+        let cursor = |service: &crate::runtime::RuntimeSessionService| {
+            service
+                .message_service()
+                .subscription(&recipient)
+                .unwrap()
+                .last_sequence
+        };
+        let before = cursor(&actor.service);
+        let payload = "one retained prompt message";
+        let message_id = "prompt-fixture-mail";
+        let sender_id = sender.agent_id.clone();
+        let accepted = actor
+            .service
+            .message_service_mut()
+            .accept_at_with_scope(
+                &sender_id,
+                Envelope {
+                    protocol: "mmp/1",
+                    id: message_id.into(),
+                    message_type: "send".into(),
+                    time: format!("runtime:{now}"),
+                    sender,
+                    recipient: Recipient::Agent(recipient.clone()),
+                    correlation_id: None,
+                    ttl_ms: None,
+                    content_type: "text/plain; charset=utf-8".into(),
+                    payload: payload.into(),
+                    extension_fields: Vec::new(),
+                },
+                MessageScope::Session,
+                now,
+            )
+            .unwrap();
+        assert_eq!(cursor(&actor.service), before);
+
         let stop = actor
             .service
             .execute_agent_shell_command(&primary, "/stop")
@@ -112,7 +166,92 @@ async fn prompt_history_native_worker_retains_capacity_after_stop() {
         assert!(actor.service.reserve_agent_source_preparation().is_ok());
         Box::pin(actor.handle_request(history)).await;
         assert!(actor.service.agent_turn_ledger().turns().is_empty());
+        assert!(actor.service.agent_turn_contexts().is_empty());
         assert!(actor.service.pending_agent_provider_tasks().is_empty());
+        assert!(
+            actor
+                .service
+                .snapshot_unsettled_received_peer_message_presentations()
+                .is_empty()
+        );
+        assert_eq!(cursor(&actor.service), before);
+        let pending = actor
+            .service
+            .message_service()
+            .receive_subscribed(&recipient, now, 2)
+            .unwrap();
+        assert_eq!(pending.messages.len(), 1);
+        assert_eq!(pending.messages[0].sequence, accepted.sequence);
+
+        // Retain the committed receipt so we can check its exact owner even
+        // when the best-effort presentation flush cannot complete.
+        actor
+            .service
+            .fail_next_received_peer_message_presentation_for_tests();
+        actor
+            .service
+            .execute_agent_shell_control_command(&primary, "distinct replacement prompt")
+            .unwrap();
+        actor.dispatch_pending_agent_prompt_history();
+        let overlay = next_completion(&mut actor).await;
+        Box::pin(actor.handle_request(overlay)).await;
+        let history = next_completion(&mut actor).await;
+        assert!(
+            matches!(&history, AsyncRuntimeRequest::CompleteAgentPromptHistoryPreparation { dispatch, history, .. }
+                if history.is_ok() && dispatch.worker_receipt.as_ref().is_some_and(|receipt| receipt.admitted()))
+        );
+        assert_eq!(
+            cursor(&actor.service),
+            before,
+            "worker commit alone cannot acknowledge mail"
+        );
+        Box::pin(actor.handle_request(history)).await;
+        assert_eq!(cursor(&actor.service), accepted.sequence);
+        assert!(
+            actor
+                .service
+                .message_service()
+                .receive_subscribed(&recipient, now, 2)
+                .unwrap()
+                .messages
+                .is_empty()
+        );
+        let turns = actor.service.agent_turn_ledger().turns();
+        let [turn] = turns else {
+            panic!("expected only the replacement turn, got {turns:?}");
+        };
+        let receipts = actor
+            .service
+            .snapshot_unsettled_received_peer_message_presentations();
+        let [receipt] = receipts.as_slice() else {
+            panic!("expected one retained receipt, got {receipts:?}");
+        };
+        assert_eq!(receipt.turn_id, turn.turn_id);
+        assert_eq!(receipt.conversation_id, turn.conversation_id);
+        assert_eq!(receipt.recipient_agent_id, recipient.as_str());
+        assert_eq!(receipt.sequence, accepted.sequence);
+        assert_eq!(
+            receipt.identity,
+            format!(
+                "peer-message recipient={recipient} sequence={} id={message_id}",
+                accepted.sequence
+            )
+        );
+        let context = &actor.service.agent_turn_contexts()[&turn.turn_id];
+        assert_eq!(
+            context
+                .blocks()
+                .iter()
+                .filter(|block| block.label.contains(message_id) && block.content.contains(payload))
+                .count(),
+            1
+        );
+        assert!(
+            !context
+                .blocks()
+                .iter()
+                .any(|block| block.content == "held prompt")
+        );
         assert!(
             still_occupied,
             "Stop released capacity before native history exited"
@@ -129,7 +268,7 @@ async fn prompt_history_native_worker_retains_capacity_after_stop() {
     if let Err(panic) = outcome.expect("native prompt capacity scenario timed out") {
         std::panic::resume_unwind(panic);
     }
-    assert_eq!(joined.unwrap().unwrap(), 2);
+    assert_eq!(joined.unwrap().unwrap(), 4);
 }
 
 /// A source change while the native worker is held must prevent the original
