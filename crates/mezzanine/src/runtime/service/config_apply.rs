@@ -244,6 +244,10 @@ pub(crate) struct RuntimePromptHistoryPolicyObservation {
 pub(super) struct PreparedPromptConfigInputs {
     authenticated_providers: Vec<String>,
     pending_trust: BTreeMap<PathBuf, Vec<PathBuf>>,
+    trust_reapply_catalogs: Option<(
+        PromptOutgoingCatalogSource,
+        Result<PromptOutgoingCatalogObservation>,
+    )>,
 }
 
 impl RuntimePromptHistoryPolicyObservation {
@@ -253,8 +257,7 @@ impl RuntimePromptHistoryPolicyObservation {
         overlays: Result<()>,
         install_candidate: bool,
     ) -> Self {
-        let needs_apply_inputs = install_candidate
-            || source.trust_apply_pending
+        let may_reapply_trust = source.trust_apply_pending
             || match &trust {
                 Ok(Some(snapshot)) => Some(&snapshot.store) != source.trust.as_ref(),
                 Ok(None) => false,
@@ -284,32 +287,48 @@ impl RuntimePromptHistoryPolicyObservation {
             }
             _ => Default::default(),
         };
-        let installed_inputs = if needs_apply_inputs {
+        let installed_inputs = if install_candidate || may_reapply_trust {
             let observed_trust = match &trust {
                 Ok(Some(snapshot)) => Some(&snapshot.store),
                 Ok(None) => source.trust.as_ref(),
                 Err(_) => None,
             };
             let semantic_change = observed_trust != source.trust.as_ref();
-            let pending_trust =
-                collect_pending_overlay_trust_with(&source.installed, observed_trust, |layer| {
-                    match &layer.path {
-                        // Reconciliation doesn't rewrite synthetic, pathless layers.
-                        None => layer.trusted,
-                        Some(_) if trust.is_err() => false,
-                        Some(path) if semantic_change => reconciliation
-                            .layer_trust
-                            .get(path)
-                            .copied()
-                            .unwrap_or(false),
-                        Some(_) => layer.trusted,
+            let layer_trusted = |layer: &ConfigLayer| match &layer.path {
+                // Reconciliation doesn't rewrite synthetic, pathless layers.
+                None => layer.trusted,
+                Some(_) if trust.is_err() => false,
+                Some(path) if semantic_change => reconciliation
+                    .layer_trust
+                    .get(path)
+                    .copied()
+                    .unwrap_or(false),
+                Some(_) => layer.trusted,
+            };
+            let pending_trust = collect_pending_overlay_trust_with(
+                &source.installed,
+                observed_trust,
+                layer_trusted,
+            );
+            let trust_reapply_catalogs = may_reapply_trust.then(|| {
+                let catalogs = &source.outgoing_catalogs;
+                let mut layers = source.installed.as_ref().clone();
+                for layer in &mut layers {
+                    if layer.scope == ConfigScope::ProjectOverlay {
+                        layer.trusted = layer_trusted(layer);
                     }
-                });
+                }
+                (
+                    catalogs.clone(),
+                    catalogs.observe_required(&layers, observed_trust),
+                )
+            });
             PreparedPromptConfigInputs {
                 authenticated_providers: read_authenticated_provider_ids(
                     source.auth_store.as_deref(),
                 ),
                 pending_trust,
+                trust_reapply_catalogs,
             }
         } else {
             PreparedPromptConfigInputs::default()
@@ -510,7 +529,7 @@ struct PromptOutgoingCatalogSource {
 type CatalogOwner = (String, String, [u8; 16]);
 type ObservedCatalogs = BTreeMap<CatalogOwner, ObservedCatalog>;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct ObservedCatalog {
     previous: Option<mez_agent::AllowedActionSet>,
     saved_name: Option<String>,
@@ -518,7 +537,7 @@ struct ObservedCatalog {
     cwd: Option<PathBuf>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 enum PromptOutgoingCatalogObservation {
     #[default]
     Unchanged,
@@ -532,11 +551,19 @@ impl PromptOutgoingCatalogSource {
         installed: &[ConfigLayer],
         trust: Option<&crate::security::project::ProjectTrustStore>,
     ) -> Result<PromptOutgoingCatalogObservation> {
-        use mez_agent::AllowedAction;
-
         if preserves_static_action_catalog(&self.actions, candidate)? {
             return Ok(PromptOutgoingCatalogObservation::Unchanged);
         }
+        self.observe_required(installed, trust)
+    }
+
+    fn observe_required(
+        &self,
+        installed: &[ConfigLayer],
+        trust: Option<&crate::security::project::ProjectTrustStore>,
+    ) -> Result<PromptOutgoingCatalogObservation> {
+        use mez_agent::AllowedAction;
+
         let skill_policy = (self.actions.contains(AllowedAction::RequestSkills)
             && self.actions.contains(AllowedAction::CallSkill))
         .then(|| compose_effective_config(installed))
@@ -1086,18 +1113,7 @@ impl RuntimeSessionService {
             return Err(MezError::conflict("prompt overlay admission was refused"));
         }
         if let Some(config) = candidate {
-            let source = &prepared.source.outgoing_catalogs;
-            let same_store = match (self.persistence.transcript_store(), &source.store) {
-                (Some(live), Some(captured)) => live.shares_handle_identity(captured),
-                (None, None) => true,
-                _ => false,
-            };
-            if !same_store
-                || self.agent_enabled_actions() != &source.actions
-                || self.integration.config_root() != source.config_root.as_deref()
-            {
-                return Err(MezError::conflict("outgoing action catalog source changed"));
-            }
+            self.qualify_prompt_outgoing_catalog_source(&prepared.source.outgoing_catalogs)?;
             self.install_project_overlay_with_pending_trust(
                 config,
                 Some(&prepared.pending_trust),
@@ -1109,6 +1125,24 @@ impl RuntimeSessionService {
             return Err(Self::deferred_prompt_trust_error(root));
         }
         Ok(prepared.resolved_sources)
+    }
+
+    fn qualify_prompt_outgoing_catalog_source(
+        &self,
+        source: &PromptOutgoingCatalogSource,
+    ) -> Result<()> {
+        let same_store = match (self.persistence.transcript_store(), &source.store) {
+            (Some(live), Some(captured)) => live.shares_handle_identity(captured),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_store
+            || self.agent_enabled_actions() != &source.actions
+            || self.integration.config_root() != source.config_root.as_deref()
+        {
+            return Err(MezError::conflict("outgoing action catalog source changed"));
+        }
+        Ok(())
     }
 
     /// Qualifies the installed layer image again after the history worker ran.
@@ -1496,7 +1530,23 @@ impl RuntimeSessionService {
         affected: RuntimeConfigAffectedSubsystems,
         inputs: Option<&PreparedPromptConfigInputs>,
     ) -> Result<RuntimeConfigApplyReport> {
-        let frozen_catalogs = self.freeze_unbound_agent_session_action_catalogs()?;
+        let frozen_catalogs = if let Some(inputs) = inputs {
+            // Trust has already been reconciled. If catalog preparation failed,
+            // the live contraction stands and the configuration remains pending.
+            let (source, catalogs) = inputs.trust_reapply_catalogs.as_ref().ok_or_else(|| {
+                MezError::conflict("deferred trust reapply requires a catalog observation")
+            })?;
+            self.qualify_prompt_outgoing_catalog_source(source)?;
+            match catalogs.as_ref().map_err(Clone::clone)? {
+                PromptOutgoingCatalogObservation::Unchanged => Vec::new(),
+                PromptOutgoingCatalogObservation::Observed(catalogs) => self
+                    .freeze_unbound_agent_session_action_catalogs_with_observation(Some(
+                        catalogs,
+                    ))?,
+            }
+        } else {
+            self.freeze_unbound_agent_session_action_catalogs()?
+        };
         match self.apply_prepared_runtime_config_unfrozen(
             effective,
             structured,

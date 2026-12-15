@@ -1372,17 +1372,49 @@ fn runtime_prompt_overlay_trust_reapply_uses_observed_notification_root() {
         .unwrap();
     assert_eq!(service.terminal_history_limit(), 7);
 
+    let store = AgentTranscriptStore::new(root.join("transcripts"));
+    service.set_agent_transcript_store(store.clone());
+    service
+        .agent_shell_store_mut()
+        .enter_or_resume("%1")
+        .unwrap();
     let work = service.capture_prompt_overlay_work("%1").execute().unwrap();
     ProjectTrustStore::default()
         .save_to_file(&trust_path)
         .unwrap();
     let observation = work.observe_for_adoption();
     assert!(!observation.admits_prompt());
+    store.fail_next_agent_session_metadata_write();
+    assert!(
+        service
+            .adopt_prompt_overlay("%1", Ok(observation), false)
+            .is_err()
+    );
+    assert!(
+        service
+            .project_trust_store()
+            .unwrap()
+            .records()
+            .next()
+            .is_none()
+    );
+    assert!(!service.config_layers()[0].trusted);
+    assert!(service.integration.project_trust_config_apply_pending);
+    assert_eq!(service.terminal_history_limit(), 7);
+
+    // The unchanged database revision must still finish the pending apply.
+    let observation = service
+        .capture_prompt_overlay_work("%1")
+        .execute()
+        .unwrap()
+        .observe_for_adoption();
+    assert!(observation.admits_prompt());
     fs::remove_dir(root.join(".git")).unwrap();
-    let result = service.adopt_prompt_overlay("%1", Ok(observation), false);
+    let result = service.adopt_prompt_overlay("%1", Ok(observation), true);
     fs::remove_dir_all(&root).unwrap();
 
     assert!(result.is_err());
+    assert!(!service.integration.project_trust_config_apply_pending);
     assert_ne!(service.terminal_history_limit(), 7);
     let observed_root = format!(
         r#""project_root":"{}""#,
