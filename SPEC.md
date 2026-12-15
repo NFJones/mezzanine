@@ -16492,9 +16492,11 @@ The baseline command capabilities are:
   replaced live journal MUST NOT be recreated or substituted; checked cold
   recovery is a separate operation. Live selections MUST reserve finite
   descriptor custody before admission. Capacity refusal is not acceptance:
-  a direct proposal can be refused without waiting for a writer, while the
-  writer MAY resume the original service-owned proposal after a slot returns
-  only if its refused admission did not enter storage. Small
+  an admission refused for capacity MUST NOT wait for an unstarted writer to
+  report the refusal. A direct batch with a history-deferred member MAY be
+  refused as a whole before any of its receipts enters storage. The writer MAY
+  resume the original service-owned proposal after a slot returns only if its
+  refused admission did not enter storage. Small
   ordinary appends to independent conversations on the same live store handle
   MAY be admitted and written concurrently within bounded slots, including
   within a single producer submission. The producer receives one reply after

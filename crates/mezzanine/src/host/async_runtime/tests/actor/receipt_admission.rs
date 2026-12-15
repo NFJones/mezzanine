@@ -121,6 +121,16 @@ async fn async_actor_admits_independent_receipt_while_original_scan_is_held() {
 /// receipt is held. A's next row must still wait for its predecessor.
 #[tokio::test(flavor = "current_thread")]
 async fn receipt_admission_mixed_submission_releases_independent_write_before_reply() {
+    assert_mixed_submission_releases_independent_write(false).await;
+}
+
+/// An audit after both owners must not serialize their receipt admission.
+#[tokio::test(flavor = "current_thread")]
+async fn receipt_admission_mixed_submission_with_trailing_audit() {
+    assert_mixed_submission_releases_independent_write(true).await;
+}
+
+async fn assert_mixed_submission_releases_independent_write(trailing_audit: bool) {
     use crate::host::async_runtime::side_effects::{
         WithheldPersistenceAck, run_persistence_with_withheld_ack_for_tests,
     };
@@ -171,8 +181,10 @@ async fn receipt_admission_mixed_submission_releases_independent_write_before_re
     let (handle, actor) = AsyncRuntimeActorFixture::from_service(service)
         .build()
         .unwrap();
+    let audit_path = root.join("audit.jsonl");
+    let audit_bytes = b"{\"event\":\"after-receipts\"}\n";
     let client = async {
-        let mut producer = Box::pin(handle.queue_runtime_side_effects(vec![
+        let mut effects = vec![
             effect(&a),
             effect(&follower),
             RuntimeSideEffect::PersistTranscriptEntries {
@@ -180,7 +192,15 @@ async fn receipt_admission_mixed_submission_releases_independent_write_before_re
                 path: b_path.clone(),
                 batch: b_batch.clone(),
             },
-        ]));
+        ];
+        if trailing_audit {
+            effects.push(RuntimeSideEffect::PersistAuditLog {
+                path: audit_path.clone(),
+                bytes: audit_bytes.to_vec(),
+                retention: crate::security::audit::AuditRetentionPolicy::default(),
+            });
+        }
+        let mut producer = Box::pin(handle.queue_runtime_side_effects(effects));
         let stop = std::cell::Cell::new(false);
         let (send, mut ack) = tokio::sync::oneshot::channel();
         let writer = run_persistence_with_withheld_ack_for_tests(
@@ -230,6 +250,7 @@ async fn receipt_admission_mixed_submission_releases_independent_write_before_re
                     store.inspect(&b.conversation_id).unwrap(),
                     store.has_unsettled_append_receipts(&b.conversation_id).unwrap(),
                     a_path.exists(),
+                    audit_path.exists(),
                     metrics.persistence_queue_head.map(|(_, state)| state),
                     metrics.phase_latency(
                         crate::host::async_runtime::AsyncRuntimeLatencyPhase::TranscriptReceiptBlocking,
@@ -272,8 +293,11 @@ async fn receipt_admission_mixed_submission_releases_independent_write_before_re
     };
     let ((report, (before_release, replied_early, reply)), _) =
         tokio::join!(Box::pin(client), Box::pin(actor.run()));
-    assert_eq!(reply.unwrap(), 3);
-    assert_eq!(report.unwrap().completed, 3);
+    assert_eq!(reply.unwrap(), 3 + usize::from(trailing_audit));
+    assert_eq!(report.unwrap().completed, 3 + u64::from(trailing_audit));
+    if trailing_audit {
+        assert_eq!(std::fs::read(audit_path).unwrap(), audit_bytes);
+    }
     assert_eq!(
         store.inspect(&a.conversation_id).unwrap(),
         vec![a, follower]
@@ -289,6 +313,7 @@ async fn receipt_admission_mixed_submission_releases_independent_write_before_re
             true,
             false,
             vec![b],
+            false,
             false,
             false,
             Some("receipt_pending"),
@@ -501,6 +526,92 @@ async fn receipt_admission_writer_resumes_capacity_held_service_claim() {
     assert_receipt_capacity_reuse(true, false).await;
 }
 
+/// A refusal behind retention must leave the exact service proposal recoverable.
+#[tokio::test(flavor = "current_thread")]
+async fn receipt_admission_service_refuses_capacity_behind_queued_retention() {
+    assert_receipt_capacity_reuse(true, true).await;
+}
+
+/// Neither proposal can start before retention, and only one can reserve a slot.
+#[tokio::test(flavor = "current_thread")]
+async fn receipt_admission_direct_group_refuses_capacity_behind_queued_retention() {
+    use crate::storage::transcript::TranscriptAppendBatch;
+
+    let root = std::env::temp_dir().join(format!(
+        "mez-receipt-group-capacity-{:032x}",
+        rand::random::<u128>()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+    let store = AgentTranscriptStore::new(&root);
+    let service = RuntimeSessionService::for_agent_presentation_projection(
+        SessionFixture::new().build(),
+        root.join("unused.sock"),
+        1,
+        crate::runtime::RuntimePresentationSettings::default(),
+        1_000,
+        100,
+    )
+    .unwrap();
+    let (handle, mut actor) = AsyncRuntimeActorFixture::from_service(service)
+        .build()
+        .unwrap();
+    let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+    actor.transcript_receipt_slots = slots.clone();
+    let a = row("group-capacity-a");
+    let b = row("group-capacity-b");
+    let effect = |entry: &TranscriptEntry| RuntimeSideEffect::PersistTranscriptEntries {
+        store: store.clone(),
+        path: store.transcript_path(&entry.conversation_id).unwrap(),
+        batch: TranscriptAppendBatch::owned_rows(vec![entry.clone()]).unwrap(),
+    };
+    let client = async {
+        handle
+            .queue_runtime_side_effects(vec![RuntimeSideEffect::PersistSavedSessionRetention {
+                store: store.clone(),
+                now_unix_seconds: 1,
+                protected_conversation_ids: Default::default(),
+                schedule_next: false,
+            }])
+            .await
+            .unwrap();
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            handle.queue_runtime_side_effects(vec![effect(&a), effect(&b)]),
+        )
+        .await
+        .expect("group refusal must not wait for a writer")
+        .unwrap_err();
+        assert_eq!(
+            error.message(),
+            "live transcript receipt capacity unavailable"
+        );
+        assert_eq!(slots.available_permits(), 1);
+        assert!(store.pending_append_receipts().unwrap().is_empty());
+        let report =
+            run_async_persistence_side_effect_service(&handle, Default::default(), |_, _| true)
+                .await
+                .unwrap();
+        assert_eq!((report.completed, report.failed), (1, 0));
+        for row in [&a, &b] {
+            assert!(
+                !store
+                    .transcript_path(&row.conversation_id)
+                    .unwrap()
+                    .exists()
+            );
+        }
+        handle.shutdown().await.unwrap();
+    };
+    let ((), _) = tokio::join!(Box::pin(client), Box::pin(actor.run()));
+}
+
 async fn assert_receipt_capacity_reuse(service_owned: bool, retention_fence: bool) {
     use crate::storage::transcript::TranscriptAppendBatch;
 
@@ -604,7 +715,10 @@ async fn assert_receipt_capacity_reuse(service_owned: bool, retention_fence: boo
             )
             .await
             .expect("one writer should drain both original claims");
-            assert_eq!((report.completed, report.failed), (2, 0));
+            assert_eq!(
+                (report.completed, report.failed),
+                (2 + u64::from(retention_fence), 0)
+            );
         } else {
             let report = writer().await.unwrap();
             assert_eq!((report.completed, report.failed), (1, 0));

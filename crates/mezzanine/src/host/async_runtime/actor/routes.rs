@@ -1080,27 +1080,11 @@ impl RuntimeSideEffectRouter {
         None
     }
 
-    /// Reserve before letting later claims pass a deferred ordinary receipt.
-    /// On refusal, leave capacity retry ownership with the eventual dispatch.
-    pub(super) fn reserve_deferred_receipt_slot(
-        &mut self,
-        id: u64,
-        slots: &Arc<tokio::sync::Semaphore>,
-        unreserved_predecessor: bool,
-    ) -> bool {
-        if self
-            .reserve_receipt_slot(id, slots, unreserved_predecessor)
-            .is_some()
-        {
-            return true;
-        }
-        self.receipt_capacity_waiters.remove(&id);
-        false
-    }
-
-    pub(super) fn is_direct_transcript_submission(&self, id: u64) -> bool {
-        self.persistence.iter().any(|queued| {
-            queued.claim_id == Some(id) && queued.receipt_held && queued.direct_submission
+    pub(super) fn are_direct_receipts(&self, receipts: &[(u64, RuntimeSideEffect)]) -> bool {
+        receipts.iter().all(|(id, _)| {
+            self.persistence.iter().any(|queued| {
+                queued.claim_id == Some(*id) && queued.receipt_held && queued.direct_submission
+            })
         })
     }
 
@@ -1205,24 +1189,28 @@ impl RuntimeSideEffectRouter {
     }
 
     /// Only contiguous ordinary appends in the same admission phase may split.
-    /// The classifier bounds the suffix check. An explicit retry of receipts
+    /// The classifier bounds the run check. An explicit retry of receipts
     /// that were never admitted still needs the original admission checks.
     pub(super) fn can_split_receipt_group(&self, receipts: &[(u64, RuntimeSideEffect)]) -> bool {
-        let Some(last) = self.persistence.back() else {
+        if !super::receipt_frontier::can_split_receipt_group(receipts) {
+            return false;
+        }
+        let last_id = receipts.last().map(|(id, _)| *id);
+        let mut run = self
+            .persistence
+            .iter()
+            .rev()
+            .skip_while(|queued| queued.claim_id != last_id || !queued.receipt_held);
+        let Some(last) = run.next() else {
             return false;
         };
-        super::receipt_frontier::can_split_receipt_group(receipts)
-            && self.persistence.len() >= receipts.len()
-            && self
-                .persistence
-                .iter()
-                .rev()
-                .zip(receipts.iter().rev())
-                .all(|(queued, (id, _))| {
-                    queued.claim_id == Some(*id)
-                        && queued.receipt_held
-                        && queued.receipt_recovery_requested == last.receipt_recovery_requested
-                })
+        receipts.iter().rev().skip(1).all(|(id, _)| {
+            run.next().is_some_and(|queued| {
+                queued.claim_id == Some(*id)
+                    && queued.receipt_held
+                    && queued.receipt_recovery_requested == last.receipt_recovery_requested
+            })
+        })
     }
 
     /// Freezes a worker dispatch against every exact claim it carries.

@@ -642,11 +642,31 @@ impl AsyncRuntimeSessionActor {
         .then(|| std::mem::replace(&mut reply, TranscriptReceiptReply::Startup));
         // A mixed submission can span an archive boundary. Its prefix must
         // become writable before the archive that holds its suffix can settle.
-        if self.side_effect_routes.can_split_receipt_group(&receipts)
-            || receipts
-                .iter()
-                .any(|(id, effect)| self.receipt_admission_blocked(*id, effect))
-        {
+        let blocked = receipts
+            .iter()
+            .any(|(id, effect)| self.receipt_admission_blocked(*id, effect));
+        // A direct batch with a deferred member must not wait for that member
+        // to report another member's capacity refusal. Reserve the entire
+        // cohort before any member can enter storage, or refuse it together.
+        if blocked && receipts.len() > 1 && self.side_effect_routes.are_direct_receipts(&receipts) {
+            let earlier = self.first_unreserved_deferred_receipt();
+            let reserved = receipts.iter().all(|(id, effect)| {
+                !matches!(effect, RuntimeSideEffect::PersistTranscriptEntries { .. })
+                    || self
+                        .side_effect_routes
+                        .reserve_receipt_slot(
+                            *id,
+                            &self.transcript_receipt_slots,
+                            earlier.is_some_and(|prior| prior < *id),
+                        )
+                        .is_some()
+            });
+            if !reserved {
+                self.refuse_transcript_receipt_capacity(receipts, reply);
+                return adoption_reply;
+            }
+        }
+        if blocked || self.side_effect_routes.can_split_receipt_group(&receipts) {
             let group = (!matches!(reply, TranscriptReceiptReply::Startup)).then(|| {
                 std::sync::Arc::new(std::sync::Mutex::new(
                     super::super::actor_types::TranscriptReceiptGroup {
@@ -725,6 +745,33 @@ impl AsyncRuntimeSessionActor {
         }
     }
 
+    fn refuse_transcript_receipt_capacity(
+        &mut self,
+        receipts: Vec<(u64, RuntimeSideEffect)>,
+        reply: TranscriptReceiptReply,
+    ) {
+        let dispatch = std::sync::Arc::new(());
+        self.side_effect_routes
+            .register_transcript_receipt_dispatch(&receipts, &dispatch);
+        let results = receipts
+            .into_iter()
+            .map(|(id, _)| (id, Err(MezError::transcript_receipt_capacity_unavailable())))
+            .collect();
+        let sender = self.sender.clone();
+        self.spawn_transcript_receipt_worker(async move {
+            let _ = sender
+                .send(AsyncRuntimeRequestEnvelope::new(
+                    AsyncRuntimeRequest::CompleteTranscriptReceipts {
+                        results,
+                        dispatch: Some(dispatch),
+                        elapsed_ms: None,
+                        reply,
+                    },
+                ))
+                .await;
+        });
+    }
+
     fn dispatch_transcript_receipt_worker(
         &mut self,
         receipts: Vec<(u64, RuntimeSideEffect)>,
@@ -738,33 +785,16 @@ impl AsyncRuntimeSessionActor {
                 let earlier = self
                     .first_unreserved_deferred_receipt()
                     .is_some_and(|prior| prior < id);
-                let reserved = self.side_effect_routes.reserve_deferred_receipt_slot(
+                let reserved = self.side_effect_routes.reserve_receipt_slot(
                     id,
                     &self.transcript_receipt_slots,
                     earlier,
                 );
-                if !reserved && self.side_effect_routes.is_direct_transcript_submission(id) {
+                if reserved.is_none() {
                     // No storage work was issued. Settle the refusal without
                     // depending on either a history writer or a receipt worker.
-                    let dispatch = std::sync::Arc::new(());
-                    self.side_effect_routes
-                        .register_transcript_receipt_dispatch(&[(id, effect)], &dispatch);
-                    let sender = self.sender.clone();
-                    self.spawn_transcript_receipt_worker(async move {
-                        let _ = sender
-                            .send(AsyncRuntimeRequestEnvelope::new(
-                                AsyncRuntimeRequest::CompleteTranscriptReceipts {
-                                    results: vec![(
-                                        id,
-                                        Err(MezError::transcript_receipt_capacity_unavailable()),
-                                    )],
-                                    dispatch: Some(dispatch),
-                                    elapsed_ms: None,
-                                    reply,
-                                },
-                            ))
-                            .await;
-                    });
+                    // A service-owned proposal remains in the capacity queue.
+                    self.refuse_transcript_receipt_capacity(vec![(id, effect)], reply);
                     return;
                 }
             }
