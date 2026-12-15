@@ -38,9 +38,15 @@ async fn prompt_history_peer_receipt_recovers_original_turn() {
     }
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn prompt_history_peer_precommit_refusal_preserves_unread_message() {
+    qualify_prompt_history_peer_receipt(PromptReceiveFault::BeforeCommit).await;
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PromptReceiveFault {
     Presentation,
+    BeforeCommit,
     AfterContext,
     AfterCursor,
 }
@@ -68,7 +74,10 @@ async fn qualify_prompt_history_peer_receipt(fault: PromptReceiveFault) {
     service.set_agent_transcript_store(crate::storage::transcript::AgentTranscriptStore::new(
         root.0.join("transcripts"),
     ));
-    let listener = if fault == PromptReceiveFault::Presentation {
+    let listener = if matches!(
+        fault,
+        PromptReceiveFault::Presentation | PromptReceiveFault::BeforeCommit
+    ) {
         None
     } else {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -260,6 +269,9 @@ model = "local-chat-model"
             PromptReceiveFault::Presentation => actor
                 .service
                 .fail_next_received_peer_message_presentation_for_tests(),
+            PromptReceiveFault::BeforeCommit => {
+                actor.service.fail_next_peer_message_turn_commit_for_tests()
+            }
             PromptReceiveFault::AfterContext => actor
                 .service
                 .fail_next_peer_message_receive_after_context_storage_for_tests(),
@@ -285,11 +297,38 @@ model = "local-chat-model"
             "worker commit alone cannot acknowledge mail"
         );
         Box::pin(actor.handle_request(history)).await;
+        if fault == PromptReceiveFault::BeforeCommit {
+            assert_eq!(cursor(&actor.service), before);
+            assert!(actor.service.agent_turn_ledger().turns().is_empty());
+            assert!(actor.service.agent_turn_contexts().is_empty());
+            assert!(actor.service.pending_agent_provider_tasks().is_empty());
+            assert!(
+                actor
+                    .service
+                    .snapshot_unsettled_received_peer_message_presentations()
+                    .is_empty()
+            );
+            assert!(!actor.service.agent_command_is_active("%1"));
+
+            actor
+                .service
+                .execute_agent_shell_control_command(&primary, "retry after refused receive")
+                .unwrap();
+            actor.dispatch_pending_agent_prompt_history();
+            let overlay = next_completion(&mut actor).await;
+            Box::pin(actor.handle_request(overlay)).await;
+            let history = next_completion(&mut actor).await;
+            assert_eq!(cursor(&actor.service), before);
+            Box::pin(actor.handle_request(history)).await;
+        }
         let [original] = actor.service.agent_turn_ledger().turns() else {
             panic!("expected one replacement turn for {fault:?}");
         };
         let turn_id = original.turn_id.clone();
-        if fault != PromptReceiveFault::Presentation {
+        if matches!(
+            fault,
+            PromptReceiveFault::AfterContext | PromptReceiveFault::AfterCursor
+        ) {
             assert!(actor.service.pending_agent_provider_tasks().is_empty());
             assert_eq!(
                 cursor(&actor.service),
@@ -390,7 +429,14 @@ model = "local-chat-model"
         Ok(original) => original,
         Err(panic) => std::panic::resume_unwind(panic),
     };
-    assert_eq!(joined.unwrap().unwrap(), 4);
+    assert_eq!(
+        joined.unwrap().unwrap(),
+        if fault == PromptReceiveFault::BeforeCommit {
+            6
+        } else {
+            4
+        }
+    );
 
     if let Some(listener) = listener {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -575,16 +621,22 @@ async fn prompt_history_worker_is_fenced_across_source_replacement() {
             ),
             Change::ConfigRoot => actor.service.set_config_root(root.0.join("config-root")),
             Change::ContextDocument => {
-                let reply = actor.service.execute_agent_shell_control_command(
-                    &primary,
-                    "/context-doc create --scope global --title 'Updated context'",
-                ).unwrap();
+                let reply = actor
+                    .service
+                    .execute_agent_shell_control_command(
+                        &primary,
+                        "/context-doc create --scope global --title 'Updated context'",
+                    )
+                    .unwrap();
                 assert!(reply.contains("context document created"), "{reply}");
             }
             Change::Objective => {
                 let reply = actor
                     .service
-                    .execute_agent_shell_control_command(&primary, "/objective Preserve the latest objective")
+                    .execute_agent_shell_control_command(
+                        &primary,
+                        "/objective Preserve the latest objective",
+                    )
                     .unwrap();
                 assert!(reply.contains("source=user"), "{reply}");
             }
@@ -646,9 +698,14 @@ async fn prompt_overlay_worker_is_fenced_across_policy_replacement() {
         ConfigRoot,
         ContextDocument,
     }
-    for (change, commit_first) in [Change::Policy, Change::Store, Change::ConfigRoot, Change::ContextDocument]
-        .into_iter()
-        .flat_map(|change| [(change, false), (change, true)])
+    for (change, commit_first) in [
+        Change::Policy,
+        Change::Store,
+        Change::ConfigRoot,
+        Change::ContextDocument,
+    ]
+    .into_iter()
+    .flat_map(|change| [(change, false), (change, true)])
     {
         let root = FixtureRoot(std::env::temp_dir().join(format!(
             "mez-prompt-overlay-replacement-{:032x}",
@@ -692,10 +749,13 @@ async fn prompt_overlay_worker_is_fenced_across_policy_replacement() {
             ),
             Change::ConfigRoot => actor.service.set_config_root(root.0.join("config-root")),
             Change::ContextDocument => {
-                let reply = actor.service.execute_agent_shell_control_command(
-                    &primary,
-                    "/context-doc create --scope global --title 'Updated context'",
-                ).unwrap();
+                let reply = actor
+                    .service
+                    .execute_agent_shell_control_command(
+                        &primary,
+                        "/context-doc create --scope global --title 'Updated context'",
+                    )
+                    .unwrap();
                 assert!(reply.contains("context document created"), "{reply}");
             }
             Change::Policy => actor
