@@ -505,6 +505,7 @@ async fn prompt_history_worker_is_fenced_across_source_replacement() {
         Policy,
         Objective,
         ConfigRoot,
+        ContextDocument,
     }
     for (change, commit_first) in [
         Change::Detach,
@@ -513,6 +514,7 @@ async fn prompt_history_worker_is_fenced_across_source_replacement() {
         Change::Policy,
         Change::Objective,
         Change::ConfigRoot,
+        Change::ContextDocument,
     ]
     .into_iter()
     .flat_map(|change| [(change, false), (change, true)])
@@ -524,6 +526,9 @@ async fn prompt_history_worker_is_fenced_across_source_replacement() {
         std::fs::create_dir(&root.0).unwrap();
         let mut service = crate::test_support::runtime::RuntimeServiceFixture::new().build();
         service.set_pane_current_working_directory("%1", root.0.clone());
+        if matches!(change, Change::ContextDocument) {
+            service.set_config_root(root.0.join("config"));
+        }
         if !matches!(change, Change::AttachStore) {
             service.set_agent_transcript_store(
                 crate::storage::transcript::AgentTranscriptStore::new(root.0.join("original")),
@@ -569,6 +574,13 @@ async fn prompt_history_worker_is_fenced_across_source_replacement() {
                 crate::storage::transcript::AgentTranscriptStore::new(root.0.join("replacement")),
             ),
             Change::ConfigRoot => actor.service.set_config_root(root.0.join("config-root")),
+            Change::ContextDocument => {
+                let reply = actor.service.execute_agent_shell_control_command(
+                    &primary,
+                    "/context-doc create --scope global --title 'Updated context'",
+                ).unwrap();
+                assert!(reply.contains("context document created"), "{reply}");
+            }
             Change::Objective => {
                 let reply = actor
                     .service
@@ -632,8 +644,9 @@ async fn prompt_overlay_worker_is_fenced_across_policy_replacement() {
         Policy,
         Store,
         ConfigRoot,
+        ContextDocument,
     }
-    for (change, commit_first) in [Change::Policy, Change::Store, Change::ConfigRoot]
+    for (change, commit_first) in [Change::Policy, Change::Store, Change::ConfigRoot, Change::ContextDocument]
         .into_iter()
         .flat_map(|change| [(change, false), (change, true)])
     {
@@ -644,6 +657,9 @@ async fn prompt_overlay_worker_is_fenced_across_policy_replacement() {
         std::fs::create_dir(&root.0).unwrap();
         let mut service = crate::test_support::runtime::RuntimeServiceFixture::new().build();
         service.set_pane_current_working_directory("%1", root.0.clone());
+        if matches!(change, Change::ContextDocument) {
+            service.set_config_root(root.0.join("config"));
+        }
         let primary = service
             .attach_primary("overlay-replacement", true, Size::new(160, 24).unwrap(), 10)
             .unwrap();
@@ -675,6 +691,13 @@ async fn prompt_overlay_worker_is_fenced_across_policy_replacement() {
                 crate::storage::transcript::AgentTranscriptStore::new(root.0.join("replacement")),
             ),
             Change::ConfigRoot => actor.service.set_config_root(root.0.join("config-root")),
+            Change::ContextDocument => {
+                let reply = actor.service.execute_agent_shell_control_command(
+                    &primary,
+                    "/context-doc create --scope global --title 'Updated context'",
+                ).unwrap();
+                assert!(reply.contains("context document created"), "{reply}");
+            }
             Change::Policy => actor
                 .service
                 .replace_config_layers(vec![ConfigLayer {
