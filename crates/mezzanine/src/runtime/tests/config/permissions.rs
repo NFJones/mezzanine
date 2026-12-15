@@ -1311,6 +1311,42 @@ fn runtime_prompt_overlay_freezes_only_changed_static_catalog() {
                     .unwrap(),
                 None
             );
+
+            let observed_before_write = prepare(&service);
+            assert!(observed_before_write.admits_prompt());
+            let independently_written = mez_agent::AllowedActionSet::say_only();
+            replacement
+                .save_conversation_allowed_actions(
+                    &conversation,
+                    Some(independently_written.clone()),
+                )
+                .unwrap();
+            let error = service
+                .adopt_prompt_overlay("%1", Ok(observed_before_write), true)
+                .unwrap_err();
+            assert!(
+                error.message().contains("catalog cannot be overwritten"),
+                "{error}"
+            );
+            assert_eq!(service.config_layers(), before);
+            assert!(
+                service
+                    .agent_shell_store()
+                    .get("%1")
+                    .unwrap()
+                    .allowed_actions
+                    .is_none()
+            );
+            assert_eq!(
+                replacement
+                    .conversation_allowed_actions(&conversation)
+                    .unwrap(),
+                Some(independently_written),
+            );
+            // Undo the fixture's independent write before testing a clean retry.
+            replacement
+                .restore_conversation_allowed_actions(&conversation, None)
+                .unwrap();
         }
         let observation = prepare(&service);
         assert!(observation.admits_prompt());

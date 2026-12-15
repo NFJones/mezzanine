@@ -761,7 +761,11 @@ impl RuntimeSessionService {
                 &record.pane_id,
                 catalog_inputs,
             ) {
-                let _ = self.rollback_unbound_agent_session_action_catalog_freeze(&records);
+                if observed.is_some() {
+                    self.restore_live_agent_action_catalogs(&records)?;
+                } else {
+                    let _ = self.rollback_unbound_agent_session_action_catalog_freeze(&records);
+                }
                 return Err(error);
             }
             records.push(record);
@@ -770,7 +774,14 @@ impl RuntimeSessionService {
             return Ok(records);
         }
         if let Err(error) = self.checkpoint_agent_session_metadata() {
-            let _ = self.rollback_unbound_agent_session_action_catalog_freeze(&records);
+            if observed.is_some() {
+                // The compound writer rolls back what it actually changed.
+                // An earlier observation owns neither an independent write
+                // nor a checkpoint whose publication is already uncertain.
+                self.restore_live_agent_action_catalogs(&records)?;
+            } else {
+                let _ = self.rollback_unbound_agent_session_action_catalog_freeze(&records);
+            }
             return Err(error);
         }
         Ok(records)
@@ -779,6 +790,23 @@ impl RuntimeSessionService {
     /// Restores a failed outgoing-catalog checkpoint before the candidate
     /// configuration becomes visible to any future provider request.
     fn rollback_unbound_agent_session_action_catalog_freeze(
+        &mut self,
+        records: &[AgentActionCatalogFreezeRecord],
+    ) -> Result<()> {
+        self.restore_live_agent_action_catalogs(records)?;
+        if let Some(store) = self.persistence.cloned_transcript_store() {
+            for record in records.iter().rev() {
+                store.restore_conversation_allowed_actions(
+                    &record.conversation_id,
+                    record.previous_durable_catalog.clone(),
+                )?;
+            }
+            self.checkpoint_agent_session_metadata()?;
+        }
+        Ok(())
+    }
+
+    fn restore_live_agent_action_catalogs(
         &mut self,
         records: &[AgentActionCatalogFreezeRecord],
     ) -> Result<()> {
@@ -791,15 +819,6 @@ impl RuntimeSessionService {
                     .agent_shell_store_mut()
                     .clear_allowed_actions(&record.pane_id)?,
             };
-        }
-        if let Some(store) = self.persistence.cloned_transcript_store() {
-            for record in records.iter().rev() {
-                store.restore_conversation_allowed_actions(
-                    &record.conversation_id,
-                    record.previous_durable_catalog.clone(),
-                )?;
-            }
-            self.checkpoint_agent_session_metadata()?;
         }
         Ok(())
     }
