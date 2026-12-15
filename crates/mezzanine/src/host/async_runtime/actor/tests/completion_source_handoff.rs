@@ -491,18 +491,22 @@ model = "local-chat-model"
     }
 }
 
-/// A source change while the native worker is held must prevent the original
-/// worker from committing, even before the actor examines its result.
+/// Source replacement must prevent history adoption in either order. If the
+/// worker commits first, the actor must still refuse its undelivered receipt.
 #[tokio::test(flavor = "current_thread")]
-async fn prompt_history_worker_refuses_source_replacement_before_commit() {
+async fn prompt_history_worker_is_fenced_across_source_replacement() {
     use crate::config::{ConfigFormat, ConfigLayer, ConfigScope};
 
+    #[derive(Clone, Copy, Debug)]
     enum Change {
         Detach,
         Store,
         Policy,
     }
-    for change in [Change::Detach, Change::Store, Change::Policy] {
+    for (change, commit_first) in [Change::Detach, Change::Store, Change::Policy]
+        .into_iter()
+        .flat_map(|change| [(change, false), (change, true)])
+    {
         let root = FixtureRoot(std::env::temp_dir().join(format!(
             "mez-prompt-source-replacement-{:032x}",
             rand::random::<u128>()
@@ -541,6 +545,12 @@ async fn prompt_history_worker_refuses_source_replacement_before_commit() {
             .await
             .unwrap();
 
+        let (committed, release) = if commit_first {
+            release.send(()).unwrap();
+            (Some(next_completion(&mut actor).await), None)
+        } else {
+            (None, Some(release))
+        };
         match change {
             Change::Detach => actor.service.detach_primary(&primary, size).unwrap(),
             Change::Store => actor.service.set_agent_transcript_store(
@@ -561,18 +571,33 @@ async fn prompt_history_worker_refuses_source_replacement_before_commit() {
                 assert_eq!(actor.service.terminal_history_limit(), 701);
             }
         }
-        release.send(()).unwrap();
-        let completion = next_completion(&mut actor).await;
+        let completion = if let Some(completion) = committed {
+            completion
+        } else {
+            release.unwrap().send(()).unwrap();
+            next_completion(&mut actor).await
+        };
         assert!(
             matches!(&completion, AsyncRuntimeRequest::CompleteAgentPromptHistoryPreparation { dispatch, history, .. }
-            if history.is_ok() && dispatch.history_admission.is_some() && dispatch.worker_receipt.is_none())
+            if history.is_ok() && dispatch.history_admission.is_some() &&
+                match &dispatch.worker_receipt {
+                    Some(receipt) => commit_first && receipt.admitted(),
+                    None => !commit_first,
+                }),
+            "{change:?}, commit_first={commit_first}"
         );
         Box::pin(actor.handle_request(completion)).await;
         assert!(!actor.service.agent_command_is_active("%1"));
         assert!(actor.service.agent_turn_ledger().turns().is_empty());
         assert!(actor.service.pending_agent_provider_tasks().is_empty());
         drop(actor);
-        assert_eq!(workers.join().await.unwrap(), 2);
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), workers.join())
+                .await
+                .unwrap()
+                .unwrap(),
+            2
+        );
     }
 }
 
