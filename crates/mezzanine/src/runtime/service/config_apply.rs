@@ -1208,27 +1208,6 @@ impl RuntimeSessionService {
         Ok(())
     }
 
-    /// Qualifies the installed layer image at a retained hook boundary.
-    /// This is observation only: a changed layer requires a new prompt admission
-    /// so the new configuration and its hooks can be applied in order.
-    pub(in crate::runtime) fn check_prompt_overlay_sources_are_current(
-        &self,
-        cwd: &Path,
-        resolved_sources: Option<&[PathBuf]>,
-    ) -> Result<()> {
-        if !Self::prompt_overlay_sources_match(
-            cwd,
-            self.integration.config_layers(),
-            resolved_sources,
-            self.project_trust_store(),
-        )? {
-            return Err(MezError::conflict(
-                "project overlays changed during prompt history preparation",
-            ));
-        }
-        Ok(())
-    }
-
     /// Compare discovered sources in composition order, ignoring non-project
     /// layers. No candidate text is retained here.
     fn prompt_overlay_sources_match(

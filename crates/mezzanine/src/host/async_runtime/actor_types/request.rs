@@ -1924,6 +1924,11 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
         observation: Box<Result<crate::runtime::RuntimePromptHistoryPolicyObservation>>,
         reply: oneshot::Sender<Result<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>>,
     },
+    /// Requalify the original continuation after its outcome was audited.
+    CompleteRetainedPromptHookContinuation {
+        event: Box<crate::runtime::AsyncHookEvent>,
+        observation: Box<Result<crate::runtime::RuntimePromptHistoryPolicyObservation>>,
+    },
     /// Drains bounded host-clipboard read requests for the external worker.
     DrainHostClipboardSideEffects {
         /// Maximum effects returned in one request.
@@ -2233,6 +2238,7 @@ impl AsyncRuntimeRequest {
             | Self::OfferProgramHook { .. }
             | Self::AuthorizeRetainedPromptHook { .. }
             | Self::CompleteRetainedPromptHookAuthorization { .. }
+            | Self::CompleteRetainedPromptHookContinuation { .. }
             | Self::DrainHostClipboardSideEffects { .. }
             | Self::DrainStatusPillSideEffects { .. }
             | Self::DrainPaneIoSideEffects { .. }

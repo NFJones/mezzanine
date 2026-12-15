@@ -2277,14 +2277,6 @@ impl RuntimeSessionService {
             .map_or(Ok(()), Err)
     }
 
-    /// Holds admission before any submit hook can enter.
-    pub(super) fn deferred_prompt_trust_pending(&self) -> Option<MezError> {
-        self.pending_project_trust_requests_for_agent_work()
-            .into_iter()
-            .next()
-            .map(|request| Self::deferred_prompt_trust_error(&request.project_root))
-    }
-
     pub(in crate::runtime) fn deferred_prompt_trust_error(root: &std::path::Path) -> MezError {
         MezError::conflict(format!(
             "project trust decision pending for {}",

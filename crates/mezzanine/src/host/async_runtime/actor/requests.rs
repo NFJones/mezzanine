@@ -5454,6 +5454,66 @@ impl AsyncRuntimeSessionActor {
                 }
                 false
             }
+            AsyncRuntimeRequest::CompleteRetainedPromptHookContinuation { event, observation } => {
+                let crate::runtime::AsyncHookEvent::ProgramCompleted {
+                    receipt,
+                    plan,
+                    result,
+                    continuation:
+                        Some(
+                            owner @ crate::runtime::ProgramHookContinuation::RetainedPrompt {
+                                ..
+                            },
+                        ),
+                    ..
+                } = *event
+                else {
+                    return false;
+                };
+                if !receipt.is_adopted() {
+                    return false;
+                }
+                if !self.service.retained_prompt_hook_owner_is_current(&owner) {
+                    self.service.cancel_retained_prompt_hook(&owner);
+                    return false;
+                }
+                let previous_sources = self.ready_dispatch_sources();
+                match self.service.complete_retained_prompt_submit_hook(
+                    &owner,
+                    &plan,
+                    &result,
+                    *observation,
+                ) {
+                    Ok(true) => {
+                        if let crate::runtime::ProgramHookContinuation::RetainedPrompt {
+                            pane,
+                            conversation,
+                            command,
+                            ..
+                        } = &owner
+                        {
+                            let preparations =
+                                self.service.take_matching_agent_history_preparations(Some((
+                                    pane,
+                                    conversation,
+                                    *command,
+                                )));
+                            self.dispatch_agent_history_preparations(preparations);
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        let _ = self.service.append_runtime_diagnostic_event(format!(
+                            r#"{{"kind":"retained_hook_continuation_failed","error_kind":"{:?}"}}"#,
+                            error.kind(),
+                        ));
+                    }
+                }
+                let _ = self.queue_fitting_deferred_service_side_effects();
+                self.queue_newly_ready_dispatch_sources(previous_sources);
+                self.notify_event_delivery();
+                false
+            }
             AsyncRuntimeRequest::DrainHostClipboardSideEffects { limit, reply } => {
                 let _ = reply.send(self.drain_host_clipboard_side_effects(limit));
                 false
