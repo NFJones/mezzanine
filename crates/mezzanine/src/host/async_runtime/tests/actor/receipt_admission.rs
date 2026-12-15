@@ -339,10 +339,16 @@ async fn receipt_admission_live_writer_does_not_consume_replacement_root() {
     assert_live_receipt_identity(ReceiptIdentityChange::ReplacedRoot).await;
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn receipt_admission_live_writer_does_not_recreate_missing_root() {
+    assert_live_receipt_identity(ReceiptIdentityChange::MissingRoot).await;
+}
+
 enum ReceiptIdentityChange {
     ReplacedJournal,
     MissingJournal,
     ReplacedRoot,
+    MissingRoot,
 }
 
 /// A replaced journal is local to its original conversation. Once the real
@@ -416,17 +422,25 @@ async fn assert_live_receipt_identity_with_sibling(
         let journal = journals.next().unwrap().unwrap().path();
         assert!(journals.next().is_none());
         let bytes = std::fs::read(&journal).unwrap();
-        let original = if matches!(change, ReceiptIdentityChange::ReplacedRoot) {
+        let original = if matches!(
+            change,
+            ReceiptIdentityChange::ReplacedRoot | ReceiptIdentityChange::MissingRoot
+        ) {
             let moved_root = scratch.join("original-root");
             std::fs::rename(&root, &moved_root).unwrap();
-            std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
+            if matches!(change, ReceiptIdentityChange::ReplacedRoot) {
+                std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
+            }
             moved_root.join(journal.strip_prefix(&root).unwrap())
         } else {
             let original = scratch.join("original-journal");
             std::fs::rename(&journal, &original).unwrap();
             original
         };
-        if !matches!(change, ReceiptIdentityChange::MissingJournal) {
+        if matches!(
+            change,
+            ReceiptIdentityChange::ReplacedJournal | ReceiptIdentityChange::ReplacedRoot
+        ) {
             std::fs::write(&journal, &bytes).unwrap();
         }
 
@@ -499,12 +513,21 @@ async fn assert_live_receipt_identity_with_sibling(
     assert!(!path.exists());
     assert!(!root.join(&placement).try_exists().unwrap());
     assert_eq!(std::fs::read(original).unwrap(), bytes);
-    if matches!(change, ReceiptIdentityChange::MissingJournal) {
+    if matches!(
+        change,
+        ReceiptIdentityChange::MissingJournal | ReceiptIdentityChange::MissingRoot
+    ) {
         assert!(!journal.try_exists().unwrap());
     } else {
         assert_eq!(std::fs::read(journal).unwrap(), bytes);
     }
-    if matches!(change, ReceiptIdentityChange::ReplacedRoot) {
+    if matches!(change, ReceiptIdentityChange::MissingRoot) {
+        assert!(!root.try_exists().unwrap(), "the writer recreated the root");
+    }
+    if matches!(
+        change,
+        ReceiptIdentityChange::ReplacedRoot | ReceiptIdentityChange::MissingRoot
+    ) {
         assert!(
             !scratch
                 .join("original-root")
