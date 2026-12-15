@@ -3397,6 +3397,11 @@ impl AsyncRuntimeSessionActor {
                     );
                 }
                 let primary_client_id = dispatch.primary_client_id.clone();
+                let pane = dispatch.pane_id.clone();
+                let conversation = dispatch.conversation_id.clone();
+                // Overlay settlement reserves history synchronously as the
+                // next command on the same pane, if it reserves one at all.
+                let successor = dispatch.claim_generation.checked_add(1);
                 let previous_sources = self.ready_dispatch_sources();
                 let previous_lifecycle_state = self.service.lifecycle_state();
                 let apply_started = std::time::Instant::now();
@@ -3410,7 +3415,14 @@ impl AsyncRuntimeSessionActor {
                 if !matches!(result, Ok(false)) {
                     let _ = self.queue_fitting_deferred_service_side_effects();
                     self.queue_newly_ready_dispatch_sources(previous_sources);
-                    self.dispatch_queued_agent_history_preparations();
+                    if matches!(result, Ok(true))
+                        && let Some(generation) = successor
+                    {
+                        let preparations = self.service.take_matching_agent_history_preparations(
+                            Some((&pane, &conversation, generation)),
+                        );
+                        self.dispatch_agent_history_preparations(preparations);
+                    }
                     let _ = self.queue_runtime_side_effects(vec![
                         crate::runtime::RuntimeSideEffect::RenderClient {
                             client_id: primary_client_id,

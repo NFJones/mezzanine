@@ -906,6 +906,74 @@ async fn retained_steering_pause_fences_overlay_worker_after_resume() {
     }
 }
 
+/// Deliver the original worker result with another pane's accepted overlay
+/// still queued. Only the matching history stage may leave the actor.
+#[tokio::test(flavor = "current_thread")]
+async fn prompt_overlay_completion_leaves_sibling_preparation_queued() {
+    let root = FixtureRoot(std::env::temp_dir().join(format!(
+        "mez-prompt-overlay-sibling-{:032x}",
+        rand::random::<u128>()
+    )));
+    std::fs::create_dir(&root.0).unwrap();
+    let mut service = crate::test_support::runtime::RuntimeServiceFixture::new().build();
+    let primary = service
+        .attach_primary("overlay-sibling", true, Size::new(160, 24).unwrap(), 10)
+        .unwrap();
+    let sibling = service
+        .session_mut_for_tests()
+        .split_active_pane(&primary, mez_mux::layout::SplitDirection::Vertical)
+        .unwrap();
+    for pane in ["%1", sibling.as_str()] {
+        service.set_pane_current_working_directory(pane, root.0.clone());
+        service
+            .agent_shell_store_mut()
+            .enter_or_resume(pane)
+            .unwrap();
+    }
+    service
+        .session_mut_for_tests()
+        .select_pane(&primary, "%1")
+        .unwrap();
+    let (_handle, mut actor) = AsyncRuntimeSessionActor::new(service, Default::default()).unwrap();
+    let workers = actor.retain_history_workers_for_tests();
+    actor
+        .service
+        .execute_agent_shell_control_command(&primary, "original pane prompt")
+        .unwrap();
+    actor.dispatch_pending_agent_prompt_history();
+    let overlay = next_completion(&mut actor).await;
+    assert!(matches!(
+        &overlay,
+        AsyncRuntimeRequest::CompleteAgentPromptOverlayPreparation { dispatch, outcome, .. }
+            if dispatch.pane_id == "%1" && outcome.is_ok()
+    ));
+
+    actor
+        .service
+        .session_mut_for_tests()
+        .select_pane(&primary, sibling.as_str())
+        .unwrap();
+    actor
+        .service
+        .execute_agent_shell_control_command(&primary, "sibling pane prompt")
+        .unwrap();
+    Box::pin(actor.handle_request(overlay)).await;
+    let queued = actor.service.take_pending_agent_history_preparations();
+    assert!(matches!(
+        queued.as_slice(),
+        [crate::runtime::RuntimeAgentHistoryPreparationDispatch::PromptOverlay(dispatch)]
+            if dispatch.pane_id == sibling.as_str() && dispatch.prompt == "sibling pane prompt"
+    ));
+    assert!(matches!(
+        next_completion(&mut actor).await,
+        AsyncRuntimeRequest::CompleteAgentPromptHistoryPreparation { dispatch, .. }
+            if dispatch.pane_id == "%1" && dispatch.prompt == "original pane prompt"
+    ));
+    drop(queued);
+    drop(actor);
+    assert_eq!(workers.join().await.unwrap(), 2);
+}
+
 /// An unobserved disk edit still refuses the worker result before history.
 #[tokio::test(flavor = "current_thread")]
 async fn prompt_overlay_completion_refuses_unobserved_edit() {
