@@ -1001,7 +1001,13 @@ impl RuntimeSessionService {
     ) -> Result<usize> {
         // A refused catalog freeze must not leave candidate layers looking
         // installed: a retry with identical bytes would skip applying them.
-        let frozen_catalogs = self.freeze_unbound_agent_session_action_catalogs()?;
+        let frozen_catalogs = if installed_inputs.is_some()
+            && self.prompt_overlay_preserves_static_action_catalog(&prepared.structured)?
+        {
+            Vec::new()
+        } else {
+            self.freeze_unbound_agent_session_action_catalogs()?
+        };
         // Applying a new policy can change live state before returning an
         // error. Fence work captured under the old layers before publication.
         self.session.advance_config_generation();
@@ -1018,8 +1024,11 @@ impl RuntimeSessionService {
             Ok(report) => report,
             Err(error) => {
                 self.integration.swap_config_layer_snapshot(previous);
-                let catalogs =
-                    self.rollback_unbound_agent_session_action_catalog_freeze(&frozen_catalogs);
+                let catalogs = if installed_inputs.is_some() && frozen_catalogs.is_empty() {
+                    Ok(())
+                } else {
+                    self.rollback_unbound_agent_session_action_catalog_freeze(&frozen_catalogs)
+                };
                 let runtime = self.restore_runtime_config_layers_with_inputs(installed_inputs);
                 catalogs?;
                 runtime?;
@@ -1029,6 +1038,23 @@ impl RuntimeSessionService {
         Ok(prepared
             .removal_count
             .unwrap_or_else(|| report.applied_layers.len() + report.skipped_layers.len()))
+    }
+
+    /// The static action set completely determines the catalog only when no
+    /// pane-local sizing or on-disk skill discovery can affect the projection.
+    /// Config-change setting guidance is a build constant in either image.
+    fn prompt_overlay_preserves_static_action_catalog(
+        &self,
+        structured: &serde_json::Value,
+    ) -> Result<bool> {
+        use mez_agent::AllowedAction;
+
+        let outgoing = self.agent_enabled_actions();
+        let incoming = runtime_agent_enabled_actions_from_config(structured)?;
+        Ok(outgoing == &incoming
+            && !outgoing.contains(AllowedAction::SpawnAgent)
+            && !(outgoing.contains(AllowedAction::RequestSkills)
+                && outgoing.contains(AllowedAction::CallSkill)))
     }
 
     /// Reads and validates project overlays against captured configuration and

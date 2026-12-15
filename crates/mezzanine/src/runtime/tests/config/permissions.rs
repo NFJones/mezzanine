@@ -1205,6 +1205,72 @@ fn runtime_prompt_overlay_uses_observed_provider_metadata() {
     }
 }
 
+/// Only an overlay that can change the full action catalog needs to bind an
+/// otherwise unbound conversation to the outgoing catalog.
+#[test]
+fn runtime_prompt_overlay_freezes_only_changed_static_catalog() {
+    for changes_catalog in [false, true] {
+        let mut service = test_runtime_service();
+        let root = temp_root("prompt-overlay-static-catalog");
+        fs::create_dir(root.join(".git")).unwrap();
+        let overlay_dir = root.join(".mezzanine");
+        fs::create_dir(&overlay_dir).unwrap();
+        let actions = if changes_catalog {
+            r#"["say"]"#
+        } else {
+            r#"["say", "shell_command"]"#
+        };
+        fs::write(
+            overlay_dir.join("config.toml"),
+            format!(
+                "version = {}\n[history]\nlines = 7\n[agents]\nenabled_actions = {actions}\n",
+                crate::config::CURRENT_CONFIG_SCHEMA_VERSION
+            ),
+        )
+        .unwrap();
+        let mut trust = ProjectTrustStore::default();
+        trust
+            .decide(root.clone(), TrustDecision::Trusted, None)
+            .unwrap();
+        service.set_project_trust_store(trust, None);
+        service.set_pane_current_working_directory("%1".to_string(), root.clone());
+        service
+            .replace_config_layers(vec![ConfigLayer {
+                name: "primary".into(),
+                path: None,
+                format: ConfigFormat::Toml,
+                scope: ConfigScope::Primary,
+                trusted: true,
+                text: "[agents]\nenabled_actions = [\"say\", \"shell_command\"]\n".into(),
+            }])
+            .unwrap();
+        let outgoing = service.agent_enabled_actions().clone();
+        service
+            .agent_shell_store_mut()
+            .enter_or_resume("%1")
+            .unwrap();
+        let observation = service
+            .capture_prompt_overlay_work("%1")
+            .execute()
+            .unwrap()
+            .observe_for_adoption();
+        assert!(observation.admits_prompt());
+        let result = service.adopt_prompt_overlay("%1", Ok(observation), true);
+        fs::remove_dir_all(root).unwrap();
+        result.unwrap();
+
+        assert_eq!(service.terminal_history_limit(), 7);
+        assert_eq!(
+            service
+                .agent_shell_store()
+                .get("%1")
+                .unwrap()
+                .allowed_actions,
+            changes_catalog.then_some(outgoing),
+        );
+    }
+}
+
 /// Trust reapply announces the root selected on the worker, even if the
 /// repository marker goes away after the observation cutoff.
 #[test]
