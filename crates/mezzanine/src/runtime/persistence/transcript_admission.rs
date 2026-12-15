@@ -10,10 +10,12 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use super::RuntimePersistenceComponent;
 use super::RuntimeSideEffect;
 use crate::error::{MezError, Result};
+use crate::runtime::service_state::RuntimePromptWorkerEpoch;
 use mez_agent::transcript::TranscriptEntry;
 
 /// MAX has no representable successor; it must not saturate into a reusable slot.
@@ -26,11 +28,11 @@ pub(crate) enum RuntimeTranscriptNextSequence {
 
 /// Private allocation handle. Arc value equality would accept every empty token.
 #[derive(Clone, Default)]
-struct AdmissionIdentity(crate::runtime::service_state::RuntimePromptWorkerEpoch);
+struct AdmissionIdentity(Arc<()>);
 
 impl PartialEq for AdmissionIdentity {
     fn eq(&self, other: &Self) -> bool {
-        self.0.same_epoch(&other.0)
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 impl Eq for AdmissionIdentity {}
@@ -50,6 +52,9 @@ pub(super) struct TranscriptAdmission {
     legacy_active: bool,
     committed_through: u64,
     identity: AdmissionIdentity,
+    // Bookkeeping retention and store replacement fence prompt adoption without
+    // changing the original archive allocation or its captured pending rows.
+    prompt_epoch: RuntimePromptWorkerEpoch,
 }
 
 impl TranscriptAdmission {
@@ -62,11 +67,13 @@ impl TranscriptAdmission {
             legacy_active: false,
             committed_through: 0,
             identity: AdmissionIdentity::default(),
+            prompt_epoch: RuntimePromptWorkerEpoch::default(),
         }
     }
 
     fn invalidate(&mut self) {
-        self.identity.0.advance();
+        self.prompt_epoch.advance();
+        self.identity = AdmissionIdentity::default();
     }
 
     /// Canceled cursors cannot allocate gaps; confirmed MAX stays exhausted.
@@ -82,27 +89,26 @@ impl TranscriptAdmission {
 }
 
 /// Non-authorizing snapshot of the existing original-target admission owner.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct RuntimeTranscriptAdmissionStamp {
     pub(crate) path: PathBuf,
     pub(crate) conversation_id: String,
     pub(crate) next: RuntimeTranscriptNextSequence,
     pub(crate) committed_through: u64,
     identity: AdmissionIdentity,
+    prompt_epoch: RuntimePromptWorkerEpoch,
 }
 
 impl RuntimeTranscriptAdmissionStamp {
     /// Shares only a revocable epoch, not the contents or the live admission slot.
-    pub(crate) fn prompt_worker_epoch(
-        &self,
-    ) -> crate::runtime::service_state::RuntimePromptWorkerEpoch {
-        self.identity.0.clone()
+    pub(crate) fn prompt_worker_epoch(&self) -> RuntimePromptWorkerEpoch {
+        self.prompt_epoch.clone()
     }
 }
 
 impl Drop for TranscriptAdmission {
     fn drop(&mut self) {
-        self.identity.0.invalidate();
+        self.prompt_epoch.invalidate();
     }
 }
 
@@ -290,6 +296,7 @@ impl RuntimePersistenceComponent {
             next: slot.checked_next(),
             committed_through: slot.committed_through,
             identity: slot.identity.clone(),
+            prompt_epoch: slot.prompt_epoch.clone(),
         }
     }
 
@@ -374,15 +381,26 @@ impl RuntimePersistenceComponent {
         slot.legacy_next = Some(slot.legacy_next.unwrap_or(1).max(1));
     }
 
-    /// Invalidates work before cancel/error diagnostics can fail. In-flight rows
-    /// are not erased and prior confirmed prefix is not rewritten as empty.
-    pub(super) fn invalidate_transcript_store_admission(&mut self) {
+    /// Fences live prompt work on store replacement; original-target writers
+    /// continue to own their existing allocation and checked pending rows.
+    pub(super) fn invalidate_prompt_history_for_store_change(&mut self) {
         for slot in self.deferred_transcript_next_sequences.values_mut() {
-            slot.invalidate();
+            slot.prompt_epoch.advance();
         }
     }
 
-    /// Invalidates only the specified original transcript target.
+    /// Fences prompt work at the target of a newly retained bookkeeping candidate.
+    pub(super) fn invalidate_prompt_history_at_path(&mut self, path: &Path, conversation_id: &str) {
+        if let Some(slot) = self
+            .deferred_transcript_next_sequences
+            .get_mut(&(path.to_path_buf(), conversation_id.to_string()))
+        {
+            slot.prompt_epoch.advance();
+        }
+    }
+
+    /// Invalidates work at the original target before cancel/error diagnostics
+    /// can fail, without erasing in-flight rows or prior confirmed prefix.
     pub(crate) fn invalidate_transcript_admission_at_path(
         &mut self,
         path: &Path,
@@ -618,6 +636,39 @@ mod tests {
                 .is_empty()
         );
         assert!(owner.transcript_admission_matches(&other));
+    }
+
+    #[test]
+    fn transcript_admission_prompt_revocation_preserves_archive_witness() {
+        use crate::runtime::service_state::RuntimePromptWorkerClaim;
+
+        let mut owner = RuntimePersistenceComponent::default();
+        let path = Path::new("archive-original");
+        let unrelated = Path::new("archive-unrelated");
+        let stamp = owner.capture_transcript_admission_stamp(path, "archive-owner");
+        let other = owner.capture_transcript_admission_stamp(unrelated, "archive-owner");
+        let claim = |stamp: &RuntimeTranscriptAdmissionStamp| {
+            RuntimePromptWorkerClaim::new(Default::default(), Some(stamp.prompt_worker_epoch()))
+        };
+        let pending = claim(&stamp);
+        let committed = claim(&stamp);
+        let receipt = committed.clone().commit(true).unwrap();
+        let unaffected = claim(&other);
+
+        owner.invalidate_prompt_history_at_path(path, "archive-owner");
+
+        assert!(pending.commit(true).is_none());
+        assert!(!committed.consume(&receipt));
+        assert!(
+            unaffected
+                .clone()
+                .commit(true)
+                .is_some_and(|receipt| unaffected.consume(&receipt))
+        );
+        assert!(owner.transcript_admission_matches(&stamp));
+        assert!(owner.transcript_admission_matches(&other));
+        let fresh = owner.capture_transcript_admission_stamp(path, "archive-owner");
+        assert!(claim(&fresh).commit(true).is_some());
     }
 
     /// Failure/cancellation rotate the strong owner before diagnostics; queued

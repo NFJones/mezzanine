@@ -753,10 +753,6 @@ impl RuntimePromptWorkerEpoch {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
     }
 
-    pub(crate) fn same_epoch(&self, other: &Self) -> bool {
-        std::sync::Arc::ptr_eq(&self.0, &other.0)
-    }
-
     fn while_current(&self, action: impl FnOnce() -> bool) -> bool {
         let Ok(invalidated) = self.0.lock() else {
             return false;

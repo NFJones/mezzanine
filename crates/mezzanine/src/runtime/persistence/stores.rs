@@ -58,7 +58,7 @@ impl RuntimePersistenceComponent {
         // Invalidate queued revisions, never an already admitted physical I/O
         // operation. Its captured store remains immutable until it finishes.
         self.objective_mirrors.invalidate();
-        self.invalidate_transcript_store_admission();
+        self.invalidate_prompt_history_for_store_change();
         self.agent_transcript_store = Some(store);
     }
 

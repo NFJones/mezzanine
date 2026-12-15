@@ -219,7 +219,7 @@ impl RuntimePersistenceComponent {
         if candidate.fences_history_at(conversation, Some(store))
             && let Ok(path) = store.transcript_path(conversation)
         {
-            self.invalidate_transcript_admission_at_path(&path, conversation);
+            self.invalidate_prompt_history_at_path(&path, conversation);
         }
     }
 
