@@ -806,6 +806,24 @@ impl RuntimeSessionService {
         Ok(())
     }
 
+    /// An adapter checkpoint queued by this apply cannot have been drained
+    /// while the actor still owns the transaction. Replace it with the restored
+    /// live snapshot rather than touching conversation sidecars on the actor.
+    fn rollback_deferred_agent_action_catalog_freeze(
+        &mut self,
+        records: &[AgentActionCatalogFreezeRecord],
+    ) -> Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        if !self.persistence.transcript_uses_adapter() {
+            return self.rollback_unbound_agent_session_action_catalog_freeze(records);
+        }
+        self.restore_live_agent_action_catalogs(records)?;
+        self.checkpoint_agent_session_metadata()?;
+        Ok(())
+    }
+
     fn restore_live_agent_action_catalogs(
         &mut self,
         records: &[AgentActionCatalogFreezeRecord],
@@ -1268,8 +1286,8 @@ impl RuntimeSessionService {
             Ok(report) => report,
             Err(error) => {
                 self.integration.swap_config_layer_snapshot(previous);
-                let catalogs = if installed_inputs.is_some() && frozen_catalogs.is_empty() {
-                    Ok(())
+                let catalogs = if installed_inputs.is_some() {
+                    self.rollback_deferred_agent_action_catalog_freeze(&frozen_catalogs)
                 } else {
                     self.rollback_unbound_agent_session_action_catalog_freeze(&frozen_catalogs)
                 };
@@ -1575,7 +1593,11 @@ impl RuntimeSessionService {
         ) {
             Ok(report) => Ok(report),
             Err(error) => {
-                self.rollback_unbound_agent_session_action_catalog_freeze(&frozen_catalogs)?;
+                if inputs.is_some() {
+                    self.rollback_deferred_agent_action_catalog_freeze(&frozen_catalogs)?;
+                } else {
+                    self.rollback_unbound_agent_session_action_catalog_freeze(&frozen_catalogs)?;
+                }
                 Err(error)
             }
         }
@@ -2125,14 +2147,112 @@ fn collect_pending_overlay_trust_with(
 mod tests {
     use super::*;
 
+    struct TestDirectory(PathBuf);
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn prompt_overlay_apply_failure_replaces_unpublished_catalog_checkpoint() {
+        let mut service = crate::test_support::runtime::RuntimeServiceFixture::new().build();
+        let primary = ConfigLayer {
+            name: "primary".into(),
+            path: None,
+            format: ConfigFormat::Toml,
+            scope: ConfigScope::Primary,
+            trusted: true,
+            text:
+                "[history]\nlines = 9\n[agents]\nenabled_actions = [\"say\", \"shell_command\"]\n"
+                    .into(),
+        };
+        service
+            .replace_config_layers(vec![primary.clone()])
+            .unwrap();
+        let initial_actions = service.agent_enabled_actions().clone();
+        let path =
+            std::env::temp_dir().join(format!("mez-catalog-{:032x}", rand::random::<u128>()));
+        fs::create_dir(&path).unwrap();
+        let root = TestDirectory(path);
+        let store = crate::storage::transcript::AgentTranscriptStore::new(root.0.join("sessions"));
+        service.set_agent_transcript_store(store.clone());
+        service.persistence.enable_transcript_adapter();
+        service
+            .agent_shell_store_mut()
+            .enter_or_resume("%1")
+            .unwrap();
+        let session = service.agent_shell_store().get("%1").unwrap();
+        let conversation = session.session_id.clone();
+        let owner = (
+            session.pane_id.clone(),
+            conversation.clone(),
+            session.native_message_incarnation.snapshot_identity(),
+        );
+        let catalogs = PromptOutgoingCatalogObservation::Observed(BTreeMap::from([(
+            owner,
+            ObservedCatalog {
+                previous: None,
+                saved_name: None,
+                skills_available: false,
+                cwd: service.agent_effective_working_directory("%1"),
+            },
+        )]));
+        let independent = mez_agent::AllowedActionSet::say_only();
+        store
+            .save_conversation_allowed_actions(&conversation, Some(independent.clone()))
+            .unwrap();
+
+        // Inject a late apply failure at the private install boundary. Normal
+        // preparation catches the missing personality before installation.
+        let candidate = ConfigLayer {
+            text: "[history]\nlines = 7\n[agents]\nenabled_actions = [\"say\"]\ndefault_personality = \"missing-profile\"\n".into(),
+            ..primary.clone()
+        };
+        let layers = vec![candidate];
+        let prepared = PreparedProjectOverlay {
+            effective: compose_effective_config(&layers).unwrap(),
+            structured: runtime_effective_config_value(&layers).unwrap(),
+            layers,
+            removal_count: None,
+        };
+        let error = service
+            .install_project_overlay_with_pending_trust(
+                prepared,
+                Some(&BTreeMap::new()),
+                Some(&PreparedPromptConfigInputs::default()),
+                Some(&catalogs),
+            )
+            .unwrap_err();
+        assert!(error.message().contains("is not defined"), "{error}");
+        assert_eq!(service.config_layers(), &[primary]);
+        assert_eq!(service.terminal_history_limit(), 9);
+        assert_eq!(service.agent_enabled_actions(), &initial_actions);
+        assert!(
+            service
+                .agent_shell_store()
+                .get("%1")
+                .unwrap()
+                .allowed_actions
+                .is_none()
+        );
+
+        let effects = service.persistence.take_transcript_effects();
+        let [RuntimeSideEffect::PersistAgentSessionMetadata { records, .. }] = effects.as_slice()
+        else {
+            panic!("expected one corrected checkpoint: {effects:?}");
+        };
+        assert!(records.iter().any(|record| {
+            record.conversation_id == conversation && record.allowed_actions.is_none()
+        }));
+        assert_eq!(
+            store.conversation_allowed_actions(&conversation).unwrap(),
+            Some(independent)
+        );
+    }
+
     #[test]
     fn prompt_overlay_source_comparison_checks_the_complete_file() {
-        struct TestDirectory(PathBuf);
-        impl Drop for TestDirectory {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
         let path = std::env::temp_dir().join(format!(
             "mez-prompt-overlay-comparison-{:032x}",
             rand::random::<u128>()
