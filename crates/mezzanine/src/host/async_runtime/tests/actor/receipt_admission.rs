@@ -320,7 +320,21 @@ enum ReceiptIdentityChange {
     ReplacedRoot,
 }
 
+/// A replaced journal is local to its original conversation. Once the real
+/// writer reports that refusal, a sibling can commit without repairing it.
+#[tokio::test(flavor = "current_thread")]
+async fn receipt_admission_independent_write_passes_refused_journal() {
+    assert_live_receipt_identity_with_sibling(ReceiptIdentityChange::ReplacedJournal, true).await;
+}
+
 async fn assert_live_receipt_identity(change: ReceiptIdentityChange) {
+    assert_live_receipt_identity_with_sibling(change, false).await;
+}
+
+async fn assert_live_receipt_identity_with_sibling(
+    change: ReceiptIdentityChange,
+    queue_sibling: bool,
+) {
     use crate::storage::transcript::TranscriptAppendBatch;
 
     let scratch = std::env::temp_dir().join(format!(
@@ -337,9 +351,12 @@ async fn assert_live_receipt_identity(change: ReceiptIdentityChange) {
     }
     let _cleanup = Cleanup(scratch.clone());
     let store = AgentTranscriptStore::new(&root);
-    let row = row("replaced-admission");
-    let batch = TranscriptAppendBatch::owned_rows(vec![row.clone()]).unwrap();
-    let path = store.transcript_path(&row.conversation_id).unwrap();
+    let original_row = row("replaced-admission");
+    let sibling = row("independent-admission");
+    let batch = TranscriptAppendBatch::owned_rows(vec![original_row.clone()]).unwrap();
+    let path = store
+        .transcript_path(&original_row.conversation_id)
+        .unwrap();
     let service = RuntimeSessionService::for_agent_presentation_projection(
         SessionFixture::new().build(),
         root.join("unused.sock"),
@@ -364,7 +381,10 @@ async fn assert_live_receipt_identity(change: ReceiptIdentityChange) {
                 .unwrap(),
             1,
         );
-        assert_eq!(store.pending_append_receipts().unwrap(), vec![vec![row]]);
+        assert_eq!(
+            store.pending_append_receipts().unwrap(),
+            vec![vec![original_row.clone()]]
+        );
         let mut journals = std::fs::read_dir(root.join(".append-receipts")).unwrap();
         let journal = journals.next().unwrap().unwrap().path();
         assert!(journals.next().is_none());
@@ -383,16 +403,49 @@ async fn assert_live_receipt_identity(change: ReceiptIdentityChange) {
             std::fs::write(&journal, &bytes).unwrap();
         }
 
+        let sibling_path = store.transcript_path(&sibling.conversation_id).unwrap();
+        let sibling_batch = TranscriptAppendBatch::owned_rows(vec![sibling.clone()]).unwrap();
+        if queue_sibling {
+            assert_eq!(
+                handle
+                    .queue_runtime_side_effects(vec![RuntimeSideEffect::PersistTranscriptEntries {
+                        store: store.clone(),
+                        path: sibling_path.clone(),
+                        batch: sibling_batch.clone(),
+                    }])
+                    .await
+                    .unwrap(),
+                1,
+            );
+            assert!(!sibling_path.exists());
+        }
+
         let report = run_async_persistence_side_effect_service(
             &handle,
             AsyncRuntimeSideEffectServiceConfig {
-                max_polls: 1,
+                max_polls: if queue_sibling { 3 } else { 1 },
+                // The writer must submit the refused head's outcome to the
+                // actor before it can offer another physical append.
+                drain_limit: 1,
                 ..Default::default()
             },
             |_, _| false,
         )
         .await
         .unwrap();
+        if queue_sibling {
+            assert_eq!(store.inspect(&sibling.conversation_id).unwrap(), [sibling]);
+            assert!(
+                !handle
+                    .owns_transcript_claim_for_tests(sibling_batch, sibling_path)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                store.pending_append_receipts().unwrap(),
+                vec![vec![original_row]]
+            );
+        }
         let retained = handle
             .owns_transcript_claim_for_tests(batch, path.clone())
             .await
@@ -402,7 +455,14 @@ async fn assert_live_receipt_identity(change: ReceiptIdentityChange) {
     };
     let ((report, retained, journal, original, bytes), _) =
         tokio::join!(Box::pin(client), Box::pin(actor.run()));
-    assert_eq!((report.drained, report.completed, report.failed), (1, 0, 1));
+    let completed = u64::from(queue_sibling);
+    assert_eq!(
+        (report.drained, report.completed, report.failed),
+        (1 + completed, completed, 1)
+    );
+    if queue_sibling {
+        assert_eq!(report.submitted_events, 2);
+    }
     assert!(retained);
     assert!(!path.exists());
     assert_eq!(std::fs::read(original).unwrap(), bytes);
