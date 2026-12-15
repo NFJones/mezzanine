@@ -440,6 +440,7 @@ enum HeldPromptChange {
     Config,
     TrustRevocation,
     UnreadableOverlay,
+    RetargetAlias,
     DiskOverlay {
         before: Option<u32>,
         after: Option<u32>,
@@ -456,6 +457,14 @@ fn write_held_prompt_overlay(project: &std::path::Path, lines: u32) {
         ),
     )
     .unwrap();
+}
+
+/// Identical overlay bytes do not authorize a different resolved source.
+#[tokio::test(flavor = "current_thread")]
+async fn async_control_prompt_same_bytes_at_retargeted_alias_rejects_late_history() {
+    for snapshots in [false, true] {
+        qualify_prompt_history_worker(true, snapshots, HeldPromptChange::RetargetAlias).await;
+    }
 }
 
 /// Diagnostic timing only: there is no wall-clock performance threshold.
@@ -525,6 +534,7 @@ async fn qualify_prompt_history_worker_with_archive(
         change,
         HeldPromptChange::TrustRevocation
             | HeldPromptChange::UnreadableOverlay
+            | HeldPromptChange::RetargetAlias
             | HeldPromptChange::DiskOverlay { .. }
     )
     .then(|| {
@@ -536,6 +546,14 @@ async fn qualify_prompt_history_worker_with_archive(
                 ..
             } => write_held_prompt_overlay(&project, lines),
             HeldPromptChange::UnreadableOverlay => write_held_prompt_overlay(&project, 700),
+            HeldPromptChange::RetargetAlias => {
+                write_held_prompt_overlay(&project, 700);
+                let dir = project.join(".mezzanine");
+                let path = dir.join("config.toml");
+                std::fs::rename(&path, dir.join("first.toml")).unwrap();
+                std::fs::copy(dir.join("first.toml"), dir.join("second.toml")).unwrap();
+                std::os::unix::fs::symlink("first.toml", &path).unwrap();
+            }
             _ => {}
         }
         let path = transcript_root.join("trust.json");
@@ -902,6 +920,12 @@ async fn qualify_prompt_history_worker_with_archive(
                 // A lookup loop is a deterministic failure independent of UID.
                 std::fs::remove_file(&path).unwrap();
                 std::os::unix::fs::symlink("config.toml", &path).unwrap();
+                original.connection.clone()
+            } else if change == HeldPromptChange::RetargetAlias {
+                let (project, _, _) = trust_fixture.as_ref().unwrap();
+                let path = project.join(".mezzanine/config.toml");
+                std::fs::remove_file(&path).unwrap();
+                std::os::unix::fs::symlink("second.toml", &path).unwrap();
                 original.connection.clone()
             } else if let Some((project, path, trusted)) = &trust_fixture {
                 let mut revoked = trusted.clone();

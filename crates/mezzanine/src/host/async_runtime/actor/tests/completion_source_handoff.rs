@@ -152,10 +152,16 @@ async fn prompt_overlay_completion_refuses_unreadable_source() {
     assert_prompt_overlay_refuses_disk_change(Some(7), OverlayMutation::SymlinkLoop).await;
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn prompt_overlay_completion_refuses_same_bytes_at_retargeted_alias() {
+    assert_prompt_overlay_refuses_disk_change(Some(7), OverlayMutation::RetargetAlias).await;
+}
+
 enum OverlayMutation {
     Write(u32),
     Remove,
     SymlinkLoop,
+    RetargetAlias,
 }
 
 async fn assert_prompt_overlay_refuses_disk_change(
@@ -176,7 +182,14 @@ async fn assert_prompt_overlay_refuses_disk_change(
         )
     };
     if let Some(lines) = before_lines {
-        std::fs::write(&path, config(lines)).unwrap();
+        if matches!(mutation, OverlayMutation::RetargetAlias) {
+            for name in ["first.toml", "second.toml"] {
+                std::fs::write(root.0.join(".mezzanine").join(name), config(lines)).unwrap();
+            }
+            std::os::unix::fs::symlink("first.toml", &path).unwrap();
+        } else {
+            std::fs::write(&path, config(lines)).unwrap();
+        }
     }
     let mut service = crate::test_support::runtime::RuntimeServiceFixture::new().build();
     let primary = service
@@ -227,6 +240,11 @@ async fn assert_prompt_overlay_refuses_disk_change(
             std::fs::remove_file(&path).unwrap();
             std::os::unix::fs::symlink("config.toml", &path).unwrap();
             "inspect project overlay"
+        }
+        OverlayMutation::RetargetAlias => {
+            std::fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink("second.toml", &path).unwrap();
+            "project overlays changed during prompt preparation"
         }
     };
     let workers = actor.retain_history_workers_for_tests();

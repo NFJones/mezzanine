@@ -214,16 +214,19 @@ pub(crate) struct RuntimePreparedPromptOverlay {
     generation: u64,
     cwd: Option<PathBuf>,
     prepared: Option<PreparedProjectOverlay>,
+    resolved_sources: Vec<PathBuf>,
 }
 
 impl RuntimePromptOverlayWork {
     /// Resolves and parses the candidate without access to the runtime actor.
     pub(crate) fn execute(self) -> Result<RuntimePreparedPromptOverlay> {
+        let mut resolved_sources = Vec::new();
         let prepared = match &self.cwd {
-            Some(cwd) => RuntimeSessionService::prepare_project_overlay(
+            Some(cwd) => RuntimeSessionService::prepare_project_overlay_with_sources(
                 cwd,
                 &self.installed,
                 self.trust.as_ref(),
+                Some(&mut resolved_sources),
             )?,
             None => None,
         };
@@ -234,6 +237,7 @@ impl RuntimePromptOverlayWork {
             generation: self.generation,
             cwd: self.cwd,
             prepared,
+            resolved_sources,
         })
     }
 }
@@ -596,7 +600,7 @@ impl RuntimeSessionService {
         &mut self,
         pane: &str,
         outcome: Result<RuntimePreparedPromptOverlay>,
-    ) -> Result<()> {
+    ) -> Result<Vec<PathBuf>> {
         self.refresh_project_trust_store_from_disk_if_changed()?;
         let prepared = outcome?;
         if self.session.config_generation != prepared.generation
@@ -610,7 +614,11 @@ impl RuntimeSessionService {
                 .prepared
                 .as_ref()
                 .map_or(installed, |config| config.layers.as_slice());
-            if !self.prompt_overlay_sources_match(&cwd, expected)? {
+            if !self.prompt_overlay_sources_match(
+                &cwd,
+                expected,
+                Some(&prepared.resolved_sources),
+            )? {
                 return Err(MezError::conflict(
                     "project overlays changed during prompt preparation",
                 ));
@@ -619,14 +627,26 @@ impl RuntimeSessionService {
         if let Some(config) = prepared.prepared {
             self.install_prepared_project_overlay(config)?;
         }
-        Ok(())
+        Ok(prepared.resolved_sources)
     }
 
     /// Qualifies the installed layer image again after the history worker ran.
     /// This is observation only: a changed layer requires a new prompt admission
     /// so the new configuration and its hooks can be applied in order.
     pub(in crate::runtime) fn check_prompt_overlay_is_current(&self, cwd: &Path) -> Result<()> {
-        if !self.prompt_overlay_sources_match(cwd, self.integration.config_layers())? {
+        self.check_prompt_overlay_sources_are_current(cwd, None)
+    }
+
+    pub(in crate::runtime) fn check_prompt_overlay_sources_are_current(
+        &self,
+        cwd: &Path,
+        resolved_sources: Option<&[PathBuf]>,
+    ) -> Result<()> {
+        if !self.prompt_overlay_sources_match(
+            cwd,
+            self.integration.config_layers(),
+            resolved_sources,
+        )? {
             return Err(MezError::conflict(
                 "project overlays changed during prompt history preparation",
             ));
@@ -637,16 +657,31 @@ impl RuntimeSessionService {
     /// Compare discovered sources with the already composed layer image. The
     /// discovery order determines each layer name, not its position relative
     /// to unrelated installed layers. No candidate text is retained here.
-    fn prompt_overlay_sources_match(&self, cwd: &Path, expected: &[ConfigLayer]) -> Result<bool> {
+    fn prompt_overlay_sources_match(
+        &self,
+        cwd: &Path,
+        expected: &[ConfigLayer],
+        resolved_sources: Option<&[PathBuf]>,
+    ) -> Result<bool> {
         let paths = discover_existing_overlays(&discover_project_root(cwd), cwd)?;
         let overlays = expected
             .iter()
             .filter(|layer| layer.scope == ConfigScope::ProjectOverlay)
             .collect::<Vec<_>>();
-        if paths.len() != overlays.len() {
+        if paths.len() != overlays.len()
+            || resolved_sources.is_some_and(|sources| sources.len() != paths.len())
+        {
             return Ok(false);
         }
         for (index, path) in paths.iter().enumerate() {
+            let source = if let Some(sources) = resolved_sources {
+                if path.canonicalize()? != sources[index] {
+                    return Ok(false);
+                }
+                &sources[index]
+            } else {
+                path
+            };
             let mut matching = overlays
                 .iter()
                 .filter(|layer| layer.path.as_ref() == Some(path));
@@ -657,7 +692,8 @@ impl RuntimeSessionService {
                 || layer.name != project_overlay_name(paths.len(), index)
                 || layer.format != ConfigFormat::from_path(path)?
                 || layer.trusted != project_overlay_is_trusted(self.project_trust_store(), path)
-                || !project_overlay_bytes_match(path, layer.text.as_bytes())?
+                || !project_overlay_bytes_match(source, layer.text.as_bytes())?
+                || (resolved_sources.is_some() && path.canonicalize()? != *source)
             {
                 return Ok(false);
             }
@@ -706,8 +742,21 @@ impl RuntimeSessionService {
         installed: &[ConfigLayer],
         trust_store: Option<&crate::security::project::ProjectTrustStore>,
     ) -> Result<Option<PreparedProjectOverlay>> {
-        let (layers, removal_count) =
-            Self::read_project_overlay_layers(current_dir, installed, trust_store)?;
+        Self::prepare_project_overlay_with_sources(current_dir, installed, trust_store, None)
+    }
+
+    fn prepare_project_overlay_with_sources(
+        current_dir: &Path,
+        installed: &[ConfigLayer],
+        trust_store: Option<&crate::security::project::ProjectTrustStore>,
+        resolved_sources: Option<&mut Vec<PathBuf>>,
+    ) -> Result<Option<PreparedProjectOverlay>> {
+        let (layers, removal_count) = Self::read_project_overlay_layers(
+            current_dir,
+            installed,
+            trust_store,
+            resolved_sources,
+        )?;
         if layers.iter().map(Cow::as_ref).eq(installed) {
             return Ok(None);
         }
@@ -725,6 +774,7 @@ impl RuntimeSessionService {
         current_dir: &Path,
         installed: &'a [ConfigLayer],
         trust_store: Option<&crate::security::project::ProjectTrustStore>,
+        mut resolved_sources: Option<&mut Vec<PathBuf>>,
     ) -> Result<(Vec<Cow<'a, ConfigLayer>>, Option<usize>)> {
         let project_root = discover_project_root(current_dir);
         let overlay_files = discover_existing_overlays(&project_root, current_dir)?;
@@ -746,13 +796,23 @@ impl RuntimeSessionService {
 
         let overlay_count = overlay_files.len();
         for (index, overlay_path) in overlay_files.into_iter().enumerate() {
+            // Read the exact target recorded for the deferred prompt. The
+            // selected name still governs overlay format and trust policy.
+            let text = if let Some(sources) = resolved_sources.as_mut() {
+                let target = overlay_path.canonicalize()?;
+                let text = read_project_overlay_text(&target)?;
+                sources.push(target);
+                text
+            } else {
+                read_project_overlay_text(&overlay_path)?
+            };
             let refreshed = ConfigLayer {
                 name: project_overlay_name(overlay_count, index),
                 path: Some(overlay_path.clone()),
                 format: ConfigFormat::from_path(&overlay_path)?,
                 scope: ConfigScope::ProjectOverlay,
                 trusted: project_overlay_is_trusted(trust_store, &overlay_path),
-                text: read_project_overlay_text(&overlay_path)?,
+                text,
             };
             if let Some(existing) = layers.iter_mut().find(|layer| {
                 layer.scope == ConfigScope::ProjectOverlay

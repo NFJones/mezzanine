@@ -1938,20 +1938,23 @@ impl RuntimeSessionService {
         let result = self
             .check_deferred_prompt_preconditions(pane)
             .and_then(|()| self.adopt_prompt_overlay(pane, outcome))
-            .and_then(|()| self.check_deferred_prompt_hooks(pane, &dispatch.prompt));
+            .and_then(|sources| {
+                self.check_deferred_prompt_hooks(pane, &dispatch.prompt)?;
+                Ok(sources)
+            });
         self.agent.settle_agent_command(
             pane,
             conversation,
             generation,
             if result.is_ok() { Completed } else { Failed },
         );
-        let result = result.and_then(|()| {
+        let result = result.and_then(|sources| {
             self.queue_agent_prompt_history(
                 dispatch.primary_client_id,
                 pane,
                 &dispatch.prompt,
-                Vec::new(),
-                Some(dispatch.permit),
+                dispatch.permit,
+                sources,
             )
         });
         if let Err(error) = &result {
@@ -2130,19 +2133,20 @@ impl RuntimeSessionService {
         primary_client_id: mez_core::ids::ClientId,
         pane_id: &str,
         prompt: &str,
-        steering_receipts: Vec<crate::runtime::agent::RuntimeSteeringReceipt>,
-        permit: Option<std::sync::Arc<tokio::sync::OwnedSemaphorePermit>>,
+        permit: std::sync::Arc<tokio::sync::OwnedSemaphorePermit>,
+        resolved_sources: Vec<std::path::PathBuf>,
     ) -> Result<bool> {
-        let Some(dispatch) = self.reserve_agent_prompt_history(
+        let Some(mut dispatch) = self.reserve_agent_prompt_history(
             primary_client_id,
             pane_id,
             prompt,
-            steering_receipts,
-            permit,
+            Vec::new(),
+            Some(permit),
         )?
         else {
             return Ok(false);
         };
+        dispatch.resolved_overlay_sources = Some(resolved_sources);
         self.publish_agent_prompt_history(dispatch);
         Ok(true)
     }
@@ -2189,6 +2193,7 @@ impl RuntimeSessionService {
             conversation_id,
             config_generation: self.session.config_generation,
             working_directory: self.agent_effective_working_directory(pane_id),
+            resolved_overlay_sources: None,
             compaction_epoch: self.agent_compaction_epoch(pane_id),
             transcript_entries,
             claim_generation,
@@ -2466,7 +2471,10 @@ impl RuntimeSessionService {
                 ));
             }
             if let Some(cwd) = dispatch.working_directory.as_deref() {
-                self.check_prompt_overlay_is_current(cwd)?;
+                self.check_prompt_overlay_sources_are_current(
+                    cwd,
+                    dispatch.resolved_overlay_sources.as_deref(),
+                )?;
             }
             Ok(history)
         }) {

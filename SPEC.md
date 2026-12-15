@@ -14854,9 +14854,11 @@ A distinct ordinary prompt submitted to the same pane while its original prompt
 prepares MUST be refused before it enters recall or accepted-prompt presentation.
 Such a refusal is not steering and MUST NOT cancel the original preparation.
 Before admitting a turn, the runtime MUST also recheck the ordered project
-overlay sources against the layers that authorized the prompt. An observed
-change, addition, removal, or unreadable source MUST prevent admission under
-stale policy. This check does not apply the replacement layers or rerun submit
+overlay sources against the layers that authorized the prompt. For submissions
+with deferred overlay preparation, both checks MUST compare the resolved
+targets against those read during preparation. An observed change, addition,
+removal, alias retarget, or unreadable source MUST prevent admission under stale
+policy. The history check does not apply replacement layers or rerun submit
 hooks for the original submission.
 Accepted prompt-history and checked-bookkeeping completions MUST preserve
 service-owned deferred sources through fitting transfer, not a destructive
