@@ -411,6 +411,11 @@ async fn async_control_prompt_disk_trust_revocation_rejects_late_history() {
     }
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn async_control_prompt_context_read_failure_still_contracts_trust() {
+    qualify_prompt_history_worker(true, false, HeldPromptChange::TrustAndContextFailure).await;
+}
+
 /// Disk-only changes do not advance the actor's config generation.
 #[tokio::test(flavor = "current_thread")]
 async fn async_control_prompt_disk_overlay_change_rejects_late_history() {
@@ -439,6 +444,7 @@ enum HeldPromptChange {
     StopAndRebind,
     Config,
     TrustRevocation,
+    TrustAndContextFailure,
     UnreadableOverlay,
     RetargetAlias,
     DiskOverlay {
@@ -511,7 +517,11 @@ async fn qualify_prompt_history_worker_with_archive(
 
     let started = StdArc::new(tokio::sync::Notify::new());
     let release = StdArc::new(tokio::sync::Notify::new());
-    let mut service = test_service();
+    let mut service = if change == HeldPromptChange::TrustAndContextFailure {
+        test_service_with_event_log()
+    } else {
+        test_service()
+    };
     let transcript_root = std::env::temp_dir().join(format!(
         "mez-async-prompt-history-worker-{:032x}",
         rand::random::<u128>()
@@ -571,6 +581,7 @@ context_window_tokens = 128000
     let trust_fixture = matches!(
         change,
         HeldPromptChange::TrustRevocation
+            | HeldPromptChange::TrustAndContextFailure
             | HeldPromptChange::UnreadableOverlay
             | HeldPromptChange::RetargetAlias
             | HeldPromptChange::DiskOverlay { .. }
@@ -603,6 +614,11 @@ context_window_tokens = 128000
         service.set_project_trust_store(trusted.clone(), Some(path.clone()));
         service.set_pane_current_working_directory("%1", project.clone());
         (project, path, trusted)
+    });
+    let context_fault_path = (change == HeldPromptChange::TrustAndContextFailure).then(|| {
+        let config_root = transcript_root.join("context-config");
+        service.set_config_root(config_root.clone());
+        config_root.join("context-documents.sqlite")
     });
     let conversation = service
         .agent_shell_store_mut()
@@ -972,6 +988,9 @@ context_window_tokens = 128000
                     .unwrap();
                 // No actor request installs the new decision before the callback.
                 revoked.save_to_file(path).unwrap();
+                if let Some(context_fault_path) = &context_fault_path {
+                    std::fs::write(context_fault_path, b"not a SQLite database").unwrap();
+                }
                 original.connection.clone()
             } else {
                 let stop = crate::control::encode_control_body(
@@ -1020,7 +1039,13 @@ context_window_tokens = 128000
             );
             let duplicate = control_request(frame.clone(), connection).await;
             assert_eq!(duplicate.output, original.output);
-            let connection = if change == HeldPromptChange::TrustRevocation {
+            let connection = if matches!(
+                change,
+                HeldPromptChange::TrustRevocation | HeldPromptChange::TrustAndContextFailure
+            ) {
+                if let Some(context_fault_path) = &context_fault_path {
+                    std::fs::remove_file(context_fault_path).unwrap();
+                }
                 let (project, _, _) = trust_fixture.as_ref().unwrap();
                 let restore = crate::control::encode_control_body(
                     &serde_json::json!({
@@ -1208,6 +1233,16 @@ context_window_tokens = 128000
     // Each submission reaches the overlay and history workers before the
     // history gate. Join both even when the original claim was cancelled.
     assert_eq!(joined.unwrap(), if replaced { 4 } else { 2 });
+    if change == HeldPromptChange::TrustAndContextFailure {
+        assert!(
+            exit.service
+                .event_log()
+                .unwrap()
+                .replay_for(&crate::protocol::event::EventAudience::AllPrimaries)
+                .iter()
+                .any(|event| event.payload.contains("external_project_trust_refresh"))
+        );
+    }
     let turns = exit.service.agent_turn_ledger().turns();
     assert_eq!(turns.len(), 1);
     let turn = &turns[0];
