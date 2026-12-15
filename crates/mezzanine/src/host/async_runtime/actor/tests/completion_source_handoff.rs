@@ -1023,7 +1023,12 @@ async fn assert_failed_overlay_install_is_retryable(grant_during_preparation: bo
     let previous_limit = actor.service.terminal_history_limit();
     assert_ne!(previous_limit, 7);
 
-    for (attempt, fail) in [true, true, false].into_iter().enumerate() {
+    let failures: &[bool] = if grant_during_preparation {
+        &[true, true, false, false]
+    } else {
+        &[true, true, false]
+    };
+    for (attempt, &fail) in failures.iter().enumerate() {
         actor
             .service
             .execute_agent_shell_control_command(&primary, "check overlay policy")
@@ -1045,15 +1050,15 @@ async fn assert_failed_overlay_install_is_retryable(grant_during_preparation: bo
             .await
             .unwrap();
         assert!(outcome.is_ok());
-        // The adapter queues checkpoint writes, but reads the old catalog
-        // synchronously during installation. Fail that exact read instead.
+        // Refuse the worker's outgoing catalog observation before any
+        // metadata checkpoint can be queued by the actor.
         let metadata = transcript_root
             .join(&dispatch.conversation_id)
             .join("metadata.json");
         if fail {
             std::fs::create_dir_all(metadata.parent().unwrap()).unwrap();
             std::fs::write(&metadata, "not conversation metadata").unwrap();
-        } else {
+        } else if attempt == 2 {
             std::fs::remove_file(&metadata).unwrap();
         }
         if grant_during_preparation && attempt == 0 {
@@ -1091,13 +1096,13 @@ async fn assert_failed_overlay_install_is_retryable(grant_during_preparation: bo
             );
         } else if grant_during_preparation {
             assert_eq!(actor.service.terminal_history_limit(), 7);
-            let error = result.expect_err("the now-applied hook must refuse this prompt");
-            assert!(
-                error
-                    .message()
-                    .contains("blocking program hook `overlay-guard`"),
-                "{error}"
-            );
+            let error = result.expect_err("neither reconciliation nor the hook admits this prompt");
+            let expected = if attempt == 2 {
+                "prompt overlay preparation is stale"
+            } else {
+                "blocking program hook `overlay-guard`"
+            };
+            assert!(error.message().contains(expected), "{error}");
             assert!(!actor.service.agent_command_is_active("%1"));
             assert!(
                 actor
