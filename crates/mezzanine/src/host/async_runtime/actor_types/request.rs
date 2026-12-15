@@ -1929,6 +1929,11 @@ pub(in crate::host::async_runtime) enum AsyncRuntimeRequest {
         event: Box<crate::runtime::AsyncHookEvent>,
         observation: Box<Result<crate::runtime::RuntimePromptHistoryPolicyObservation>>,
     },
+    /// Requalify the trust publication after its original audit joined.
+    CompleteRetainedTrustObservation {
+        receipt: crate::security::audit::AuditAppendReceipt,
+        observation: Box<Result<crate::runtime::RuntimePromptHistoryPolicyObservation>>,
+    },
     /// Drains bounded host-clipboard read requests for the external worker.
     DrainHostClipboardSideEffects {
         /// Maximum effects returned in one request.
@@ -2239,6 +2244,7 @@ impl AsyncRuntimeRequest {
             | Self::AuthorizeRetainedPromptHook { .. }
             | Self::CompleteRetainedPromptHookAuthorization { .. }
             | Self::CompleteRetainedPromptHookContinuation { .. }
+            | Self::CompleteRetainedTrustObservation { .. }
             | Self::DrainHostClipboardSideEffects { .. }
             | Self::DrainStatusPillSideEffects { .. }
             | Self::DrainPaneIoSideEffects { .. }

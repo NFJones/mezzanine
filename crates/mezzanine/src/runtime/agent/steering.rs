@@ -87,6 +87,7 @@ enum TrustPublication {
     AwaitingAudit {
         decision: Box<PublishedTrustDecision>,
         receipt: AuditAppendReceipt,
+        observing: bool,
     },
 }
 
@@ -324,12 +325,14 @@ impl RuntimeSessionService {
                     hold.publication = TrustPublication::AwaitingAudit {
                         decision: decision.clone(),
                         receipt: receipt.clone(),
+                        observing: false,
                     };
                 }
             }
             return self.observe_retained_steering_trust_audit(&receipt);
         }
         self.wake_retained_steering_for_trust(root, None)
+            .map(|_| ())
     }
 
     fn published_retained_trust_decision(
@@ -337,9 +340,86 @@ impl RuntimeSessionService {
         root: &Path,
     ) -> Option<Box<PublishedTrustDecision>> {
         Some(Box::new(PublishedTrustDecision {
-            record: self.integration.project_trust_store()?.get(root)?.clone(),
+            record: self
+                .integration
+                .project_trust_store()?
+                .records()
+                .find(|record| record.project_root == root)?
+                .clone(),
             revision: self.integration.project_trust_revision().cloned(),
         }))
+    }
+
+    /// Claim a trust read once for the exact accepted, joined audit. The hold
+    /// continues to block explicit Resume until observation is settled.
+    pub(crate) fn begin_retained_trust_observation(
+        &mut self,
+        receipt: &AuditAppendReceipt,
+    ) -> Option<super::super::RuntimePromptHistoryPolicyWork> {
+        if !receipt.worker_joined() || !matches!(receipt.status(), AuditAppendStatus::Accepted) {
+            return None;
+        }
+        let mut first_pane = None;
+        for holds in self.agent.retained_steering_trust_holds.values_mut() {
+            for (pane, hold) in holds {
+                if let TrustPublication::AwaitingAudit {
+                    receipt: original,
+                    observing,
+                    ..
+                } = &mut hold.publication
+                    && original == receipt
+                    && !*observing
+                {
+                    *observing = true;
+                    first_pane.get_or_insert_with(|| pane.clone());
+                }
+            }
+        }
+        first_pane.map(|pane| self.capture_retained_trust_policy_work(&pane))
+    }
+
+    /// An old observation cannot release a later publication or a replaced hold.
+    pub(crate) fn complete_retained_trust_observation(
+        &mut self,
+        receipt: &AuditAppendReceipt,
+        observation: Result<super::super::RuntimePromptHistoryPolicyObservation>,
+    ) -> Result<Option<Vec<super::super::RuntimeAgentHistoryPreparationDispatch>>> {
+        let Some(root) =
+            self.agent
+                .retained_steering_trust_holds
+                .iter()
+                .find_map(|(root, holds)| {
+                    holds
+                        .values()
+                        .any(|hold| {
+                            matches!(&hold.publication,
+                TrustPublication::AwaitingAudit { receipt: original, observing: true, .. }
+                if original == receipt)
+                        })
+                        .then(|| root.clone())
+                })
+        else {
+            return Ok(None);
+        };
+        let generation = self.session.config_generation;
+        let result = observation.and_then(|observation| {
+            self.apply_prompt_history_policy_observation(observation, generation)
+        });
+        if let Err(error) = result {
+            if let Some(holds) = self.agent.retained_steering_trust_holds.get_mut(&root) {
+                for hold in holds.values_mut() {
+                    if matches!(&hold.publication, TrustPublication::AwaitingAudit {
+                        receipt: original, observing: true, ..
+                    } if original == receipt)
+                    {
+                        hold.publication = TrustPublication::Fenced;
+                    }
+                }
+            }
+            return Err(error);
+        }
+        let owners = self.wake_retained_steering_for_trust(&root, Some(receipt))?;
+        Ok(Some(self.take_retained_trust_overlay_preparations(&owners)))
     }
 
     /// A joined receipt is evidence for its original decision only. Do not
@@ -357,7 +437,8 @@ impl RuntimeSessionService {
         let Some(root) = root else { return Ok(()) };
         match receipt.status() {
             AuditAppendStatus::Accepted => {
-                self.wake_retained_steering_for_trust(&root, Some(receipt))?
+                self.refresh_project_trust_store_from_disk_if_changed()?;
+                self.wake_retained_steering_for_trust(&root, Some(receipt))?;
             }
             AuditAppendStatus::ReturnedFailure(error) | AuditAppendStatus::Failed(error) => {
                 // Mark the exact observation once. A fresh authorized decision
@@ -391,23 +472,20 @@ impl RuntimeSessionService {
         &mut self,
         root: &Path,
         receipt: Option<&AuditAppendReceipt>,
-    ) -> Result<()> {
-        if receipt.is_some() {
-            // Force any external trust change to become visible before the
-            // accepted append can release this prompt's publication fence.
-            self.refresh_project_trust_store_from_disk_if_changed()?;
-        }
+    ) -> Result<Vec<(String, String, u64)>> {
         let decision = receipt.and_then(|_| self.published_retained_trust_decision(root));
         let Some(holds) = self.agent.retained_steering_trust_holds.remove(root) else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         let mut first_error = Ok(());
+        let mut resumed = Vec::new();
         for (pane, mut hold) in holds {
             let superseded = if let Some(receipt) = receipt {
                 match &hold.publication {
                     TrustPublication::AwaitingAudit {
                         decision: published,
                         receipt: original,
+                        ..
                     } if original == receipt => decision.as_ref() != Some(published),
                     _ => {
                         self.agent
@@ -468,9 +546,13 @@ impl RuntimeSessionService {
                 continue;
             }
             let result = self.resume_agent_compaction_steering(&pane);
+            if matches!(result, Ok(true)) {
+                let generation = self.agent.agent_command_claim_generation(&pane);
+                resumed.push((pane, hold.conversation, generation));
+            }
             first_error = first_error.and(result.map(|_| ()));
         }
-        first_error
+        first_error.map(|()| resumed)
     }
 
     /// Revalidates original receipt roots without granting fresh binding.

@@ -5514,6 +5514,31 @@ impl AsyncRuntimeSessionActor {
                 self.notify_event_delivery();
                 false
             }
+            AsyncRuntimeRequest::CompleteRetainedTrustObservation {
+                receipt,
+                observation,
+            } => {
+                let previous_sources = self.ready_dispatch_sources();
+                match self
+                    .service
+                    .complete_retained_trust_observation(&receipt, *observation)
+                {
+                    Ok(None) => return false,
+                    Ok(Some(preparations)) => {
+                        self.dispatch_agent_history_preparations(preparations)
+                    }
+                    Err(error) => {
+                        let _ = self.service.append_runtime_diagnostic_event(format!(
+                            r#"{{"kind":"retained_trust_preparation_failed","error_kind":"{:?}"}}"#,
+                            error.kind(),
+                        ));
+                    }
+                }
+                let _ = self.queue_fitting_deferred_service_side_effects();
+                self.queue_newly_ready_dispatch_sources(previous_sources);
+                self.notify_event_delivery();
+                false
+            }
             AsyncRuntimeRequest::DrainHostClipboardSideEffects { limit, reply } => {
                 let _ = reply.send(self.drain_host_clipboard_side_effects(limit));
                 false

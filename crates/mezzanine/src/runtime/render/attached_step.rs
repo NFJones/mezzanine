@@ -449,6 +449,23 @@ impl RuntimeSessionService {
         self.take_matching_agent_history_preparations(None)
     }
 
+    /// An audited trust wake transfers only the overlays it just reserved.
+    pub(in crate::runtime) fn take_retained_trust_overlay_preparations(
+        &mut self,
+        owners: &[(String, String, u64)],
+    ) -> Vec<crate::runtime::RuntimeAgentHistoryPreparationDispatch> {
+        use crate::runtime::RuntimeAgentHistoryPreparationDispatch::PromptOverlay;
+        let pending = std::mem::take(&mut self.presentation.pending_agent_prompt_history);
+        let (ready, waiting) = pending.into_iter().partition(|item| {
+            matches!(item, PromptOverlay(dispatch) if owners.iter().any(|(pane, conversation, generation)| {
+                dispatch.pane_id == *pane && dispatch.conversation_id == *conversation
+                    && dispatch.claim_generation == *generation
+            }))
+        });
+        self.presentation.pending_agent_prompt_history = waiting;
+        ready
+    }
+
     /// A retained hook can transfer its original prompt, not other queued work.
     pub(crate) fn take_matching_agent_history_preparations(
         &mut self,

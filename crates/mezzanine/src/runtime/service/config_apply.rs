@@ -1066,6 +1066,20 @@ impl RuntimeSessionService {
         }
     }
 
+    /// Captures shared trust inputs, independent of the pane's overlay selection.
+    /// The original audit owner is qualified separately before applying the result.
+    pub(in crate::runtime) fn capture_retained_trust_policy_work(
+        &self,
+        pane: &str,
+    ) -> RuntimePromptHistoryPolicyWork {
+        let mut overlay = self.capture_prompt_overlay_work(pane);
+        overlay.cwd = None;
+        RuntimePromptHistoryPolicyWork {
+            overlay,
+            resolved_sources: None,
+        }
+    }
+
     /// Applies a worker observation only after the caller checks its original
     /// pane, history and configuration owner. A trust change still reconciles
     /// shared policy but refuses admission under the old hook decision.
